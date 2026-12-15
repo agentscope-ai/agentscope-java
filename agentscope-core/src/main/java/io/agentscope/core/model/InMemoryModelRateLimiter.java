@@ -77,6 +77,11 @@ public final class InMemoryModelRateLimiter implements ModelRateLimiter {
 
     @Override
     public Mono<Permit> acquire(String modelName) {
+        // A cancelled subscriber may never receive a permit already granted by the sink.
+        return acquirePermit(modelName).doOnDiscard(Permit.class, Permit::release);
+    }
+
+    private Mono<Permit> acquirePermit(String modelName) {
         return Mono.create(
                 sink -> {
                     PendingAcquire pending = null;

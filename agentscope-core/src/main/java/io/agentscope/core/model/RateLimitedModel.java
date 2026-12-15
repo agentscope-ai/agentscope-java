@@ -20,6 +20,7 @@ import io.agentscope.core.tool.search.ToolSearchMode;
 import java.util.List;
 import java.util.Objects;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /**
  * {@link Model} decorator that enforces proactive rate limiting and/or in-flight concurrency
@@ -59,14 +60,13 @@ public final class RateLimitedModel implements Model {
     @Override
     public Flux<ChatResponse> stream(
             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+        // Release before forwarding terminal signals: retry and thenMany may resubscribe inline.
         return Flux.defer(
                 () ->
-                        rateLimiter
-                                .acquire(delegate.getModelName())
-                                .flatMapMany(
-                                        permit ->
-                                                delegate.stream(messages, tools, options)
-                                                        .doFinally(signal -> permit.release())));
+                        Flux.usingWhen(
+                                rateLimiter.acquire(delegate.getModelName()),
+                                permit -> delegate.stream(messages, tools, options),
+                                permit -> Mono.fromRunnable(permit::release)));
     }
 
     @Override

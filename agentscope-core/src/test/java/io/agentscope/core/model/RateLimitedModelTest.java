@@ -27,7 +27,9 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.reactivestreams.Subscription;
 import reactor.core.Disposable;
+import reactor.core.publisher.BaseSubscriber;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Sinks;
 import reactor.test.StepVerifier;
@@ -302,6 +304,92 @@ class RateLimitedModelTest {
         StepVerifier.create(modelB.stream(List.of(), null, null))
                 .expectError(RateLimitExceededException.class)
                 .verify();
+    }
+
+    @Test
+    void synchronousDelegateFailureReleasesPermit() {
+        var failure = new IllegalStateException("stream creation failed");
+        AtomicInteger calls = new AtomicInteger();
+        var model =
+                RateLimitedModel.wrap(
+                        stubModel(
+                                "test",
+                                () -> {
+                                    if (calls.getAndIncrement() == 0) {
+                                        throw failure;
+                                    }
+                                    return Flux.empty();
+                                }),
+                        singleSlotFailFast());
+
+        var stream = model.stream(List.of(), null, null);
+        StepVerifier.create(stream).expectErrorMatches(error -> error == failure).verify();
+        StepVerifier.create(stream).verifyComplete();
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void cancellationBeforeDemandReleasesUndeliveredPermit() {
+        var limiter = new InMemoryModelRateLimiter(singleSlotFailFast());
+        var subscriber =
+                new BaseSubscriber<ModelRateLimiter.Permit>() {
+                    @Override
+                    protected void hookOnSubscribe(Subscription subscription) {
+                        // Leave the permit buffered in the Mono until cancellation.
+                    }
+                };
+        limiter.acquire("test").subscribe(subscriber);
+        subscriber.cancel();
+
+        StepVerifier.create(limiter.acquire("test"))
+                .assertNext(ModelRateLimiter.Permit::release)
+                .verifyComplete();
+    }
+
+    @Test
+    void asyncCompletionReleasesPermitBeforeChainedSubscription() {
+        Sinks.Many<ChatResponse> first = Sinks.many().unicast().onBackpressureBuffer();
+        AtomicInteger calls = new AtomicInteger();
+        var model =
+                RateLimitedModel.wrap(
+                        stubModel(
+                                "test",
+                                () -> calls.getAndIncrement() == 0 ? first.asFlux() : Flux.empty()),
+                        singleSlotFailFast());
+        var stream = model.stream(List.of(), null, null);
+
+        StepVerifier.create(stream.thenMany(stream))
+                .then(() -> first.emitComplete(Sinks.EmitFailureHandler.FAIL_FAST))
+                .verifyComplete();
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void asyncFailureReleasesPermitBeforeRetry() {
+        Sinks.Many<ChatResponse> first = Sinks.many().unicast().onBackpressureBuffer();
+        AtomicInteger calls = new AtomicInteger();
+        var model =
+                RateLimitedModel.wrap(
+                        stubModel(
+                                "test",
+                                () -> calls.getAndIncrement() == 0 ? first.asFlux() : Flux.empty()),
+                        singleSlotFailFast());
+
+        StepVerifier.create(model.stream(List.of(), null, null).retry(1))
+                .then(
+                        () ->
+                                first.emitError(
+                                        new IllegalStateException("retry me"),
+                                        Sinks.EmitFailureHandler.FAIL_FAST))
+                .verifyComplete();
+        assertEquals(2, calls.get());
+    }
+
+    private static RateLimitConfig singleSlotFailFast() {
+        return RateLimitConfig.builder()
+                .maxConcurrentRequests(1)
+                .overflowStrategy(RateLimitConfig.OverflowStrategy.FAIL_FAST)
+                .build();
     }
 
     private static Model stubModel(
