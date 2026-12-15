@@ -20,6 +20,7 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -226,6 +227,8 @@ public final class FileEmbeddingCache implements EmbeddingCache {
                         entries.add(new Entry(path, attrs.lastModifiedTime(), attrs.size()));
                     }
                 }
+            } catch (DirectoryIteratorException e) {
+                throw e.getCause();
             }
         }
         return entries;

@@ -25,10 +25,7 @@ import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.TextBlock;
 import java.io.IOException;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -56,8 +53,9 @@ public final class CachingEmbeddingModel implements EmbeddingModel {
      *
      * @param delegate the model to call on a miss
      * @param cache the cache to use
-     * @param parameters JSON values identifying the deployment and any vector-affecting settings
-     *     beyond model name and dimensions. Use stable, non-secret identifiers. Do not include
+     * @param parameters JSON values for any vector-affecting settings beyond the model name,
+     *     dimensions and optional {@link EmbeddingCacheIdentity}, such as a model revision.
+     *     Use stable, non-secret identifiers. Do not include
      *     credentials, retry policies or timeouts.
      */
     public CachingEmbeddingModel(
@@ -142,18 +140,18 @@ public final class CachingEmbeddingModel implements EmbeddingModel {
             return Optional.empty();
         }
 
-        Map<String, Object> identifier =
-                Map.of(
-                        "provider", delegate.getClass().getName(),
-                        "model", getModelName(),
-                        "dimensions", getDimensions(),
-                        "parameters", parameters,
-                        "block", content);
+        Map<String, Object> identifier = new HashMap<>();
+        identifier.put("provider", delegate.getClass().getName());
+        identifier.put("model", getModelName());
+        identifier.put("dimensions", getDimensions());
+        identifier.put("parameters", parameters);
+        identifier.put("block", content);
+        if (delegate instanceof EmbeddingCacheIdentity identity) {
+            identifier.put("providerParameters", identity.cacheParameters());
+        }
         try {
-            byte[] json = JSON.writeValueAsBytes(identifier);
-            return Optional.of(
-                    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json)));
-        } catch (JsonProcessingException | NoSuchAlgorithmException e) {
+            return Optional.of(EmbeddingUtils.sha256(JSON.writeValueAsBytes(identifier)));
+        } catch (JsonProcessingException e) {
             throw new IllegalStateException("Cannot generate embedding cache key", e);
         }
     }

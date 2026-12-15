@@ -91,8 +91,7 @@ import java.nio.file.Path;
 import java.util.Map;
 
 var cache = new FileEmbeddingCache(Path.of(".embedding-cache"), 10_000, 256);
-var cached = new CachingEmbeddingModel(
-    embeddings, cache, Map.of("deployment", "dashscope-default"));
+var cached = new CachingEmbeddingModel(embeddings, cache, Map.of());
 
 SimpleKnowledge knowledge = SimpleKnowledge.builder()
     .embeddingModel(cached)
@@ -102,11 +101,13 @@ SimpleKnowledge knowledge = SimpleKnowledge.builder()
     .build();
 ```
 
-The key includes the model implementation, name, dimensions, exact text or inline Base64 image/data content, and the configuration map. Include a stable deployment identifier and every other setting that affects the vector, such as the model revision. Keep credentials out of the map. URL references and other unsupported inputs go directly to the model.
+The key includes the model implementation, name, dimensions, exact text or inline Base64 image/data content, and the configuration map. The built-in OpenAI, Ollama and DashScope models also include an endpoint fingerprint. Two servers hosting different weights under the same model name therefore use separate cache entries. URL references and other unsupported inputs go directly to the model.
+
+For deployments that share an endpoint, pass a stable identifier such as `Map.of("deployment", "search-v2")`. Include any other settings that affect the vector, such as a model revision. Keep credentials out of the map. Custom models can supply their own parameters through `EmbeddingCacheIdentity` or rely on the caller's map. The two sets of parameters are kept separate.
 
 When the model reports a positive dimension, the cache ignores stored vectors of any other length. If the provider returns a vector of the wrong length, the caller receives the original response and the cache skips the write.
 
-On a hit, `EmbeddingResponse.isCacheHit()` and `EmbeddingUsage.isCacheHit()` return `true`. The listener receives zero input tokens, total tokens and provider time. On a miss, the original usage passes through. If the provider omits usage, the listener is skipped for that call.
+On a hit, `EmbeddingResponse.isCacheHit()` and `EmbeddingUsage.isCacheHit()` return `true`. The listener receives zero input tokens, total tokens and provider time. On a miss, the original usage passes through. If the provider omits usage, the listener is skipped for that call. If a cache write or eviction fails due to an I/O error, the caller still receives the original response without another provider request.
 
 Use `cache.clear()` to remove the cached vectors. Subscribe to the returned Mono to run the operation. The caller remains responsible for closing the underlying model if it is closeable.
 

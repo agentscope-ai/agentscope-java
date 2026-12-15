@@ -22,31 +22,46 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.alibaba.dashscope.utils.Constants;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.openai.core.ClientOptions;
+import io.agentscope.core.embedding.dashscope.DashScopeMultiModalEmbedding;
+import io.agentscope.core.embedding.dashscope.DashScopeTextEmbedding;
+import io.agentscope.core.embedding.ollama.OllamaTextEmbedding;
+import io.agentscope.core.embedding.openai.OpenAITextEmbedding;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.URLSource;
+import io.agentscope.extensions.model.ollama.OllamaHttpClient;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 @Tag("unit")
@@ -194,6 +209,64 @@ class CachingEmbeddingModelTest {
     }
 
     @Test
+    void isolatesOllamaServersSharingAModelNameAndCacheDirectory() throws IOException {
+        try (var a = new MockWebServer();
+                var b = new MockWebServer()) {
+            a.enqueue(new MockResponse().setBody("{\"embeddings\":[[1,0]]}"));
+            b.enqueue(new MockResponse().setBody("{\"embeddings\":[[0,1]]}"));
+            var first = new OllamaTextEmbedding(a.url("/").toString(), "same", -1, null);
+            var second = new OllamaTextEmbedding(b.url("/").toString(), "same", -1, null);
+            Duration timeout = Duration.ofSeconds(10);
+
+            var left = model(first, Map.of()).embed(TEXT).block(timeout);
+            var right = model(second, Map.of()).embed(TEXT).block(timeout);
+            assertFalse(left.isCacheHit());
+            assertFalse(right.isCacheHit());
+            assertArrayEquals(new double[] {1, 0}, left.getEmbedding());
+            assertArrayEquals(new double[] {0, 1}, right.getEmbedding());
+            assertTrue(model(second, Map.of()).embed(TEXT).block(timeout).isCacheHit());
+            assertEquals(1, a.getRequestCount());
+            assertEquals(1, b.getRequestCount());
+        }
+    }
+
+    @Test
+    void builtInEndpointsAreIndependentOfCallerParameters() {
+        assertEndpoints(
+                url -> new OllamaTextEmbedding(url, "same", -1, null),
+                OllamaHttpClient.DEFAULT_BASE_URL);
+        assertEndpoints(
+                url -> new OpenAITextEmbedding("test", "same", 2, null, url),
+                ClientOptions.PRODUCTION_URL);
+        assertEndpoints(
+                url -> new DashScopeTextEmbedding("test", "same", 2, null, url),
+                Constants.baseHttpApiUrl);
+        assertEndpoints(
+                url -> new DashScopeMultiModalEmbedding("test", "same", 2, null, url),
+                Constants.baseHttpApiUrl);
+    }
+
+    private void assertEndpoints(Function<String, EmbeddingModel> factory, String defaultUrl) {
+        Map<String, String> parameters = Map.of("endpoint", "shared");
+        var a = model(factory.apply("https://example.test/a"), parameters);
+        var b = model(factory.apply("https://example.test/b"), parameters);
+        assertNotEquals(a.cacheKey(TEXT), b.cacheKey(TEXT));
+        assertEquals(
+                model(factory.apply(null), parameters).cacheKey(TEXT),
+                model(factory.apply(defaultUrl), parameters).cacheKey(TEXT));
+    }
+
+    @Test
+    void normalizesOpenAiEndpointWithoutKeyingOnCredentials() {
+        try (var a = new OpenAITextEmbedding("one", "same", 2, null, "https://example.test/v1");
+                var b =
+                        new OpenAITextEmbedding(
+                                "two", "same", 2, null, "https://example.test/v1/")) {
+            assertEquals(model(a, Map.of()).cacheKey(TEXT), model(b, Map.of()).cacheKey(TEXT));
+        }
+    }
+
+    @Test
     void keysInlineMediaByTypeMimeAndContentAndBypassesMutableReferences() {
         var cached = model(provider, Map.of());
         Base64Source inline = new Base64Source("image/png", "QQ==");
@@ -221,6 +294,42 @@ class CachingEmbeddingModelTest {
         cached.embed(url).block();
         cached.embed(url).block();
         assertEquals(4, provider.calls.get());
+    }
+
+    @Test
+    void directoryIterationFailureAfterPublicationPreservesTheProviderResponse() {
+        Path path = directory.resolve("cache");
+        var cache = new FileEmbeddingCache(path, 1, null);
+        var cached = new CachingEmbeddingModel(provider, cache, Map.of());
+        var response = new EmbeddingResponse(new double[] {1, 2}, USAGE);
+        provider.result = Mono.just(response);
+        IOException failure = new IOException("scan failed");
+        AtomicInteger scans = new AtomicInteger();
+        var immediate = Schedulers.immediate();
+        try (var schedulers = mockStatic(Schedulers.class, CALLS_REAL_METHODS);
+                var files = mockStatic(Files.class, CALLS_REAL_METHODS)) {
+            schedulers.when(Schedulers::boundedElastic).thenReturn(immediate);
+            // A failing filter makes the JDK wrap the I/O error during iteration.
+            files.when(() -> Files.newDirectoryStream(path, "*.emb"))
+                    .thenAnswer(
+                            ignored ->
+                                    path.getFileSystem()
+                                            .provider()
+                                            .newDirectoryStream(
+                                                    path,
+                                                    entry -> {
+                                                        scans.incrementAndGet();
+                                                        throw failure;
+                                                    }));
+            assertSame(response, cached.embed(TEXT).block());
+            assertEquals(1, scans.get());
+            StepVerifier.create(cache.clear())
+                    .expectErrorMatches(error -> error == failure)
+                    .verify();
+        }
+        assertTrue(cached.embed(TEXT).block().isCacheHit());
+        assertEquals(1, provider.calls.get());
+        assertEquals(1, provider.subscriptions.get());
     }
 
     @Test
