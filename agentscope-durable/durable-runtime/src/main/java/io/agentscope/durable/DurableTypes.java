@@ -18,6 +18,7 @@ package io.agentscope.durable;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.agentscope.durable.DurableMessages.Input;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -349,7 +350,9 @@ public final class DurableTypes {
         }
 
         private static Long sum(Long left, Long right) {
-            return left == null ? right : right == null ? left : Math.addExact(left, right);
+            if (left == null) return right;
+            if (right == null) return left;
+            return Math.addExact(left, right);
         }
     }
 
@@ -560,6 +563,13 @@ public final class DurableTypes {
         /** Host-only evidence resolves a native tool whose outcome is unknown. */
         public static final String NATIVE_TOOL_RECONCILIATION = "native-tool-reconciliation";
 
+        public static final String REMOTE_SUBAGENT_EVENT = "x.remote-subagent.event";
+
+        public boolean matches(String signalKey) {
+            return key.equals(signalKey)
+                    || REMOTE_SUBAGENT_EVENT.equals(signalKey) && targets.contains(signalKey);
+        }
+
         public WaitCondition(String key, long deadline) {
             this(key, deadline, List.of());
         }
@@ -603,7 +613,30 @@ public final class DurableTypes {
             String name,
             JsonNode arguments,
             String binding,
-            RunStepRef origin) {
+            RunStepRef origin,
+            @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode delegationContext,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String parentCallId) {
+        public ToolCall(
+                String callId,
+                String executor,
+                String name,
+                JsonNode arguments,
+                String binding,
+                RunStepRef origin,
+                JsonNode delegationContext) {
+            this(callId, executor, name, arguments, binding, origin, delegationContext, null);
+        }
+
+        public ToolCall(
+                String callId,
+                String executor,
+                String name,
+                JsonNode arguments,
+                String binding,
+                RunStepRef origin) {
+            this(callId, executor, name, arguments, binding, origin, null);
+        }
+
         /** Direct executors may use an unbound call. Catalog-backed workers require a binding digest. */
         public ToolCall(String callId, String executor, String name, JsonNode arguments) {
             this(callId, executor, name, arguments, null, null);
@@ -616,16 +649,30 @@ public final class DurableTypes {
         }
 
         public ToolCall withOrigin(RunStepRef origin) {
-            return new ToolCall(callId, executor, name, arguments, binding, origin);
+            return new ToolCall(
+                    callId,
+                    executor,
+                    name,
+                    arguments,
+                    binding,
+                    origin,
+                    delegationContext,
+                    parentCallId);
         }
 
         public ToolCall {
+            if (parentCallId != null) {
+                DurableJson.text(parentCallId, "parent call ID");
+                if (parentCallId.equals(callId))
+                    throw new IllegalArgumentException("A tool cannot own itself");
+            }
             if (binding != null && !binding.matches("[a-f0-9]{64}"))
                 throw new IllegalArgumentException("Invalid tool binding digest");
             DurableJson.text(callId, "callId");
             DurableJson.text(executor, "executor");
             DurableJson.text(name, "tool name");
             arguments = DurableJson.copy(arguments);
+            if (delegationContext != null) delegationContext = DurableJson.copy(delegationContext);
         }
     }
 
@@ -653,6 +700,11 @@ public final class DurableTypes {
         NOT_FOUND,
         UNKNOWN;
 
+        /** Outcomes that affect the waiting Thread. */
+        public boolean decision() {
+            return terminal() || this == UNKNOWN;
+        }
+
         public boolean terminal() {
             return this == SUCCEEDED || this == FAILED || this == CANCELLED || this == DENIED;
         }
@@ -663,6 +715,13 @@ public final class DurableTypes {
         public ExecutionResult {
             Objects.requireNonNull(state);
             result = DurableJson.copy(result);
+        }
+
+        /** Keep only the provider handle and execution state until there is a decision. */
+        public ExecutionResult recoveryState() {
+            return state.decision() || result == null && error == null
+                    ? this
+                    : new ExecutionResult(state, handle, null, null);
         }
 
         public static ExecutionResult unknown(String error) {
@@ -705,16 +764,7 @@ public final class DurableTypes {
             RunStepRef appliedAt,
             String reason,
             long updatedAt,
-            Executor.Capabilities executorCapabilities,
-            JsonNode progress,
-            ToolOutputView output) {
-        public ToolExecutionView {
-            progress = DurableJson.copy(progress);
-        }
-    }
-
-    /** Output ranges up to nextOffset may include durable gaps. */
-    public record ToolOutputView(long nextOffset, boolean sealed, boolean hasGaps) {}
+            Executor.Capabilities executorCapabilities) {}
 
     public record DelegationLink(ThreadKey thread, String turnId) {
         public DelegationLink {
@@ -732,9 +782,33 @@ public final class DurableTypes {
         }
     }
 
+    /** Restrictions fixed at delegation. The receiving Harness enforces rules against its tools. */
+    public record DelegationPolicy(boolean readOnly, List<DelegationDeny> denyRules) {
+        public static final String SESSION_METADATA_KEY = "agentscopeDelegationPolicy";
+
+        public DelegationPolicy {
+            denyRules = List.copyOf(denyRules);
+        }
+    }
+
+    public record DelegationDeny(String toolName, String pattern) {
+        public DelegationDeny {
+            DurableJson.text(toolName, "toolName");
+        }
+    }
+
     /** Frozen child binding and input; naming an existing Thread explicitly reuses its context. */
     public record DelegationTarget(
-            ThreadSpec child, JsonNode input, boolean detached, boolean wakeOnCompletion) {
+            ThreadSpec child,
+            JsonNode input,
+            boolean detached,
+            boolean wakeOnCompletion,
+            @JsonInclude(JsonInclude.Include.NON_NULL) DelegationPolicy policy) {
+        public DelegationTarget(
+                ThreadSpec child, JsonNode input, boolean detached, boolean wakeOnCompletion) {
+            this(child, input, detached, wakeOnCompletion, null);
+        }
+
         public DelegationTarget(ThreadSpec child, JsonNode input) {
             this(child, input, false, false);
         }
@@ -747,6 +821,9 @@ public final class DurableTypes {
             Objects.requireNonNull(child);
             if (!detached && wakeOnCompletion)
                 throw new IllegalArgumentException("Completion delivery requires a detached job");
+            if (!detached && policy != null)
+                throw new IllegalArgumentException(
+                        "Delegation policy requires a dedicated child Job");
             input = DurableJson.copy(input);
         }
     }
@@ -757,11 +834,51 @@ public final class DurableTypes {
 
     /** A job's identity is the execution ID of its admission call. */
     public record JobView(
-            String jobId, DelegationLink child, TurnStatus status, JsonNode output, String error) {
+            String jobId,
+            DelegationLink child,
+            TurnStatus status,
+            JsonNode output,
+            String error,
+            WaitCondition waiting,
+            List<String> interactionIds,
+            RemoteJobProgress remote) {
         public JobView {
             output = DurableJson.copy(output);
+            interactionIds = List.copyOf(interactionIds);
         }
     }
+
+    /** Last observed state at the deployment that owns execution. */
+    public record RemoteJobProgress(
+            ThreadKey thread, String turnId, TurnStatus status, boolean confirmed) {}
+
+    public record JobPage(List<JobView> items, String cursor) {}
+
+    public enum JobAction {
+        CANCEL,
+        STEER,
+        ENQUEUE,
+        INTERRUPT
+    }
+
+    /** A control request scoped to the originating Thread. */
+    public record JobCommand(
+            String requestId, String jobId, JobAction action, String turnId, Input input) {
+        public JobCommand {
+            DurableJson.text(requestId, "requestId");
+            DurableJson.text(jobId, "jobId");
+            Objects.requireNonNull(action, "action");
+            if (turnId != null) DurableJson.text(turnId, "turnId");
+            if (action == JobAction.CANCEL ? input != null : input == null)
+                throw new IllegalArgumentException("Invalid job command input");
+            if ((action == JobAction.STEER || action == JobAction.INTERRUPT) && turnId == null
+                    || action == JobAction.ENQUEUE && turnId != null)
+                throw new IllegalArgumentException("Invalid job command target");
+        }
+    }
+
+    /** The control was admitted. Read the child Turn for its execution state. */
+    public record JobCommandReceipt(String jobId, DelegationLink child, JobAction action) {}
 
     /** Bounded child result passed to the originating Thread at a reasoning boundary. */
     public record BackgroundCompletion(
@@ -1024,6 +1141,46 @@ public final class DurableTypes {
         }
     }
 
+    /** Private re-entry record for one approved, Agent-owned tool call. */
+    public record ToolPhase(
+            String binding,
+            String phase,
+            JsonNode checkpoint,
+            WaitCondition waiting,
+            DurableMessages.ToolResponse result,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String executionId) {
+        public ToolPhase(
+                String binding,
+                String phase,
+                JsonNode checkpoint,
+                WaitCondition waiting,
+                DurableMessages.ToolResponse result) {
+            this(binding, phase, checkpoint, waiting, result, null);
+        }
+
+        public ToolPhase {
+            DurableJson.text(binding, "tool binding");
+            DurableJson.text(phase, "tool phase");
+            checkpoint = DurableJson.copy(checkpoint);
+            if (executionId != null) DurableJson.text(executionId, "phase execution ID");
+            if ((result != null && waiting != null)
+                    || (executionId != null && (result != null || waiting != null)))
+                throw new IllegalArgumentException(
+                        "A tool phase can wait for one condition or finish");
+        }
+    }
+
+    /** Tool progress and business writes participate in the same fenced commit. */
+    public record PhaseChanges(Map<String, ToolPhase> tools, List<ThreadState.Write> state) {
+        public PhaseChanges {
+            tools = Map.copyOf(tools);
+            tools.keySet().forEach(id -> DurableJson.text(id, "call ID"));
+            state = List.copyOf(state);
+            if (state.stream().map(ThreadState.Write::name).distinct().count() != state.size())
+                throw new IllegalArgumentException("Duplicate state write");
+        }
+    }
+
     public record Commit(
             String commitId,
             long expectedRevision,
@@ -1038,7 +1195,41 @@ public final class DurableTypes {
             String error,
             JournalAppend journal,
             RunChange run,
-            List<StepChange> steps) {
+            List<StepChange> steps,
+            @JsonInclude(JsonInclude.Include.NON_NULL) PhaseChanges changes) {
+        public Commit(
+                String commitId,
+                long expectedRevision,
+                JsonNode checkpoint,
+                List<ToolCall> tools,
+                List<AppliedResult> appliedResults,
+                List<String> consumedSignals,
+                List<EventInput> events,
+                TurnStatus status,
+                WaitCondition waiting,
+                JsonNode output,
+                String error,
+                JournalAppend journal,
+                RunChange run,
+                List<StepChange> steps) {
+            this(
+                    commitId,
+                    expectedRevision,
+                    checkpoint,
+                    tools,
+                    appliedResults,
+                    consumedSignals,
+                    events,
+                    status,
+                    waiting,
+                    output,
+                    error,
+                    journal,
+                    run,
+                    steps,
+                    null);
+        }
+
         public Commit(
                 String commitId,
                 long expectedRevision,
@@ -1130,11 +1321,15 @@ public final class DurableTypes {
             String stateVersion,
             String position,
             String digest) {
+        boolean matches(ThreadSpec definition) {
+            return "1".equals(schemaVersion)
+                    && definition.harness().equals(harness)
+                    && definition.definitionVersion().equals(definitionVersion)
+                    && definition.stateVersion().equals(stateVersion);
+        }
+
         public void verify(ThreadSpec definition, JsonNode checkpoint) {
-            if (!"1".equals(schemaVersion)
-                    || !definition.harness().equals(harness)
-                    || !definition.definitionVersion().equals(definitionVersion)
-                    || !definition.stateVersion().equals(stateVersion))
+            if (!matches(definition))
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE, "Checkpoint binding/version mismatch");
             if (position == null
@@ -1144,6 +1339,19 @@ public final class DurableTypes {
                         DurableException.Code.INVALID, "Checkpoint integrity check failed");
         }
     }
+
+    /** Eligibility for explicit history operations. A candidate still needs native validation. */
+    public enum CheckpointEligibility {
+        CANDIDATE,
+        UNSETTLED,
+        RESTRICTED,
+        INCOMPATIBLE_BINDING,
+        RESTORER_UNAVAILABLE
+    }
+
+    /** Public metadata and the current seal, without a native checkpoint or journal. */
+    public record CheckpointCandidate(
+            CheckpointMetadata metadata, boolean settled, CheckpointEligibility eligibility) {}
 
     public record CheckpointView(
             ThreadSpec definition,
@@ -1216,7 +1424,13 @@ public final class DurableTypes {
             JournalHead journalHead,
             SessionResources.Version resourceVersion,
             long controlSequence,
-            SessionResources.Version invocationWorkspaceVersion) {
+            SessionResources.Version invocationWorkspaceVersion,
+            @JsonInclude(JsonInclude.Include.NON_NULL) DelegationPolicy delegationPolicy,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, ToolPhase> toolPhases) {
+        public Frame {
+            toolPhases = toolPhases == null ? Map.of() : Map.copyOf(toolPhases);
+        }
+
         Frame atResourceVersion(SessionResources.Version version) {
             return new Frame(
                     definition,
@@ -1230,7 +1444,9 @@ public final class DurableTypes {
                     journalHead,
                     version,
                     controlSequence,
-                    invocationWorkspaceVersion);
+                    invocationWorkspaceVersion,
+                    delegationPolicy,
+                    toolPhases);
         }
     }
 }

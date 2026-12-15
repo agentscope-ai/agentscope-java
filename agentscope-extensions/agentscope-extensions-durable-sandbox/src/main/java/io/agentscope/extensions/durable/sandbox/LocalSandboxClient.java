@@ -30,11 +30,13 @@ import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -66,6 +68,7 @@ public final class LocalSandboxClient implements SandboxClient<SandboxClientOpti
     /** A ready-to-compose provider target; lifecycle and cleanup remain in SandboxBindings. */
     public SandboxBindings.Target target(WorkspaceSpec workspace) {
         return SandboxBindings.Target.using(this, workspace, null, this::identity)
+                .withRecoverableCreation(id -> ensureCreated(workspace, id))
                 .withKeepAlive(
                         sandbox -> {
                             if (!sandbox.isRunning())
@@ -83,17 +86,70 @@ public final class LocalSandboxClient implements SandboxClient<SandboxClientOpti
         if (snapshot != null || options != null)
             throw new IllegalArgumentException(
                     "Local Durable Sandbox uses a root and inline workspace only");
+        return local(workspace, UUID.randomUUID().toString());
+    }
+
+    private LocalSandbox local(WorkspaceSpec workspace, String id) {
+        if (!UUID.fromString(id).toString().equals(id))
+            throw new IllegalArgumentException("Invalid local creation receipt");
         var spec = workspace == null ? new WorkspaceSpec() : workspace;
         var files = new LinkedHashMap<Path, byte[]>();
         var directories = new HashSet<Path>();
         collect(Path.of(""), spec.getEntries(), files, directories);
-        var state =
-                new State(
-                        UUID.randomUUID().toString(),
-                        root.toString(),
-                        spec.getEnvironment(),
-                        false);
+        var state = new State(id, root.toString(), spec.getEnvironment(), false);
         return new LocalSandbox(state, files, directories);
+    }
+
+    private Sandbox ensureCreated(WorkspaceSpec workspace, String id) throws IOException {
+        var sandbox = local(workspace, id);
+        Path directory = sandbox.directory();
+        if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
+            Path staging = Files.createTempDirectory(root, ".create-");
+            try {
+                sandbox.populate(staging);
+                Files.writeString(
+                        staging.resolve(".durable-sandbox-identity"),
+                        id,
+                        StandardOpenOption.CREATE_NEW);
+                try (var paths = Files.walk(staging)) {
+                    for (var path : paths.sorted(Comparator.reverseOrder()).toList()) sync(path);
+                }
+                try {
+                    Files.move(staging, directory, StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException conflict) {
+                    if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) throw conflict;
+                }
+            } finally {
+                removeTree(staging);
+            }
+        }
+        sandbox.requireDirectory();
+        Path marker = directory.resolve(".durable-sandbox-identity");
+        if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)
+                || !Files.readString(marker).equals(id))
+            throw new IOException("Original local Sandbox identity is unconfirmed");
+        sync(root);
+        sandbox.state.setWorkspaceRootReady(true);
+        return sandbox;
+    }
+
+    private static void sync(Path path) throws IOException {
+        try (var channel =
+                FileChannel.open(
+                        path,
+                        Files.isDirectory(path)
+                                ? StandardOpenOption.READ
+                                : StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
+    }
+
+    private static void removeTree(Path directory) throws IOException {
+        if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) return;
+        try (var paths = Files.walk(directory)) {
+            for (var path : paths.sorted(Comparator.reverseOrder()).toList())
+                Files.deleteIfExists(path);
+        }
     }
 
     private static void collect(
@@ -235,13 +291,17 @@ public final class LocalSandboxClient implements SandboxClient<SandboxClientOpti
             }
             attempted = true;
             Files.createDirectory(directory());
-            for (var path : directories) Files.createDirectories(directory().resolve(path));
+            populate(directory());
+            state.setWorkspaceRootReady(true);
+        }
+
+        private void populate(Path directory) throws IOException {
+            for (var path : directories) Files.createDirectories(directory.resolve(path));
             for (var entry : files.entrySet()) {
-                Path path = directory().resolve(entry.getKey());
+                Path path = directory.resolve(entry.getKey());
                 Files.createDirectories(path.getParent());
                 Files.write(path, entry.getValue(), StandardOpenOption.CREATE_NEW);
             }
-            state.setWorkspaceRootReady(true);
         }
 
         private void requireDirectory() throws IOException {
@@ -314,10 +374,7 @@ public final class LocalSandboxClient implements SandboxClient<SandboxClientOpti
         public void shutdown() throws IOException {
             if (!Files.exists(directory(), LinkOption.NOFOLLOW_LINKS)) return;
             requireDirectory();
-            try (var paths = Files.walk(directory())) {
-                for (var path : paths.sorted(Comparator.reverseOrder()).toList())
-                    Files.deleteIfExists(path);
-            }
+            removeTree(directory());
         }
 
         @Override

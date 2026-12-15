@@ -62,35 +62,32 @@ Flush (path 1) is triggered at three different moments:
 
 All three sites share the **same** `flushPrompt`, so customizing it changes all three.
 
+Set it through `HarnessAgent.builder().memory(MemoryConfig.builder().flushPrompt(...).build())`.
+Pre-compaction extraction uses this prompt for both threshold-triggered compaction and
+context-overflow recovery, with either `call()` or `streamEvents()`. Leaving it unset uses
+`MemoryFlushManager.DEFAULT_FLUSH_PROMPT`; it does not change the compaction summary prompt.
+
 Per-call long-term memory flush runs in the background; pre-compaction flush belongs to the compaction step. Native Thread journal commits at execution boundaries: it is not a background copy, and failure to commit required facts stops further execution.
 
 ## Incremental extraction
 
-Native extraction reads up to 256 committed user, assistant or tool-result message events per eligible call. Checkpoints and telemetry do not count; summaries are excluded. Originals enter the journal before compaction or final-answer extraction.
+With native journaling, each eligible flush selects up to 256 committed original messages from at most 4,096 consecutive journal events. Non-message events count only toward the journal scan limit. Unprocessed history remains for later flushes, and large messages are split across batches. Compaction does not extract the same history a second time. Disabling journaling restores context-based extraction, without a durable cursor.
 
-`memory/.flush-state/<thread-hash>.json` stores a boundary event identity, completed sequence and split-message offset, keyed by user/agent/session/thread. Validation reads that boundary, not the journal's beginning. Recreated agents resume from the file; replicas must share the journal and workspace. A replaced journal or position beyond its head stops extraction.
+The per-Thread cursor under `memory/.flush-state/` selects one outcome per starting position. A batch with facts first records a pending delivery there, appends the complete batch to the selected daily ledger, and only then advances the confirmed cursor. Recovery uses the same batch and date, recognizes its marker in the ledger, and does not rerun extraction or admission for that batch. Disabling new extraction does not discard an outstanding delivery. A winning no-op (including `NO_REPLY` or a fully rejected batch) advances the cursor without writing anything to the daily ledger. Concurrent attempts may repeat a model call, but a losing result cannot write its facts.
 
-Deleting a Thread's progress file resets scanning; matching markers in today's ledger still restore recorded batch ends without re-extraction. To force re-extraction, pause extraction for that Thread on all replicas, reconcile the journal and ledger, and back up the ledger. Remove the corresponding markers while retaining fact text, then delete the progress file before resuming extraction. Repair or remove damaged markers before resetting progress too. If a flush ran after progress was deleted, remove the markers and delete progress again; the earlier flush may have restored the recorded end. Re-extraction can duplicate facts.
+Replicas must share the journal and memory workspace. Stop older writers before upgrading a shared workspace; older versions use different local lock paths and do not honor pending deliveries. An outstanding batch written by an older version can still be recognized by its same-day marker. If the underlying journal has changed, extraction stops. Back up and reconcile the ledger before resetting a cursor; deleting it alone does not remove delivery markers.
 
-Each request allows at most 8,192 estimated input tokens, reduced for smaller windows. Output is capped at `min(1,024, window/8)` tokens (1,024 for unknown windows); window reserve follows the context compiler: `min(4,096, window/8)` output tokens plus 2% safety. Each deduplication reference takes at most `min(4,000, inputBudget/4)` characters: `MEMORY.md` head/tail and daily-ledger tail. Oversized messages continue in later batches without splitting Unicode code points. These bounds do not control total retention. The existing renderer truncates tool arguments to 500 characters and each tool-result text block to 1,000; extraction does not read the omitted text.
+The limits bound source selection and model input, not raw file I/O. Extraction still reads whole memory files, and an oversized journal event is rendered in full before a slice is selected. Deduplication assumes the selected ledger remains in place during recovery.
 
-Ledger append precedes progress confirmation. Conditional writes protect cooperating writers. Markers key each batch's start and record its actual end; a retry finding one in the same daily file confirms that end without rerunning extraction or admission, even when budgets change. Failures retain the batch for a later trigger, with no retry worker or automatic skipping. Concurrent attempts can repeat model calls, and cross-day retries can repeat facts; semantic deduplication still relies on the prompt and consolidation.
-
-`flushTimeout` defaults to two minutes across all extraction batches and serial admission calls in a trigger. Timeout releases the background queue or ends inline extraction with a warning; completed batches retain progress. Logs identify the Thread, selected range and last confirmed sequence/offset. For conservative sizing, use `flushTimeout > expected extraction time across all batches + total candidates × judge budget + IO margin`. The 256-message allowance does not bound model calls; split messages add batches. Judge budget is an upper bound on duration. A batch consistently exceeding the timeout repeats without committing; increase `flushTimeout` or reduce admission budget. Legacy retries have no saved position and re-extract the full current context.
-
-Standalone calls queue background extraction. Durable-hosted calls extract during finalization, recording the trigger and selected prefix for replay; the durable adapter selects this mode by setting `MemoryFlushMiddleware.INLINE_CONTEXT_KEY` in the binding context. Hosted workspaces must use `binding.workspace()` through `RemoteFilesystem` for Durable IO receipts; local file access does not receive them.
-
-`flushTrigger` controls native per-call extraction (`ALWAYS`, `NEVER`, `THROTTLED`). Native compaction only retains originals. `journalEnabled(false)` keeps current-context and pre-compaction extraction without persisted progress or equivalent recovery. Public `flushMemories(rc, messages)` retains explicit-input semantics.
-
-Custom filesystems must implement `atomicTextFile`. `RemoteFilesystem` uses the store's `supportsAtomicJournalStorage()` opt-in for text updates too. `CompositeFilesystem` routes the journal through `agents/`, and memory through `MEMORY.md` and `memory/`; each route needs the corresponding capability. `CosBaseStore` and `OssBaseStore` lack this opt-in: either memory route blocks native extraction even with an atomic journal elsewhere. COS/OSS-only workspaces require explicit `journalEnabled(false)` for legacy execution. External edits and archival are outside the conditional-write transaction.
-
-Unsupported extraction reports the backend, Thread and missing capability without advancing progress or falling back to context. Enable conditional writes, then trigger another call to consume pending originals. A process-local 256-entry cache reduces repeated failures of the same type per Thread to DEBUG. Success, a changed failure type, eviction or restart permits another warning.
+The journal route (`agents/`) needs atomic journal storage, and both memory routes (`MEMORY.md` and `memory/`) need conditional text writes. COS/OSS-only storage does not provide these operations; use a capable backend or explicitly disable journaling. Standalone extraction runs in the background; Durable performs it during finalization against the bound workspace to preserve replay. A timeout leaves unconfirmed messages for the next trigger.
 
 ## Optional extraction admission
 
 `MemoryConfig.builder().admission(gate)` accepts a pluggable `MemoryAdmission` (default `null`) before ledger append. Rejections consume the source; errors retain the batch. JEV supplies `new JevMemoryGate(judge).admission()`; see [memory admission](/dev/en/docs/harness/jev/guides/memory-api#connect-to-harness-extraction) for policy and recovery limits.
 
 Flush appends extracted text only after the complete extraction stream finishes normally. Explicit output-limit termination such as `length`, output containing tool blocks even when mixed with text, empty output, `NO_REPLY`, model errors and cancellation do not append partial text to the daily ledger. A missing finish reason remains accepted for older providers that do not report it. If useful facts were not saved, retrieve them from the conversation history and save the confirmed facts explicitly rather than treat a partial extraction as durable memory. Journal extraction retries a page the model truncates with half the input budget, up to three times, and only then leaves it to the next trigger; a page that cannot shrink keeps failing instead of appending partial text.
+
+For context-based Flush without native journaling, `MEMORY.md` keeps only its leading 32,000 characters and today's ledger only its trailing 32,000 characters when replayed as deduplication context; the cut is marked in the prompt and logged at WARN. Native extraction bounds its excerpts separately according to its prompt budget. `MEMORY.md` is meant to be size-bounded by consolidation, but entries appended directly by `memory_save` are not. Without a cap on the excerpts, files can grow beyond the model's input window and keep flush and consolidation from succeeding.
 
 <span id="enable-compaction" />
 
@@ -134,7 +131,6 @@ CompactionConfig.builder()
     .triggerMessages(80)
     .truncateArgs(CompactionConfig.TruncateArgsConfig.builder()
         .maxArgLength(2000)
-        .truncationText("... [truncated] ...")
         .build())
     .build();
 ```
@@ -242,7 +238,7 @@ HarnessAgent.builder()
 | `consolidationMinGap` | `30 min` | Gap between background maintenance runs; the first eligible call runs immediately |
 | `dailyFileRetentionDays` | `90` | Days before a daily log moves to `memory/archive/` |
 | `flushTrigger` | `FlushTrigger.always()` | `ALWAYS` / `NEVER` / `THROTTLED(Duration)` |
-| `flushTimeout` | `2 min` | Total extraction and serial admission time per trigger; size for all batches |
+| `flushTimeout` | `2 min` | Total time per trigger, including journal selection, extraction, and serial admission across all batches |
 
 ## Large tool-result offloading
 
@@ -325,6 +321,8 @@ When memory is enabled, a throttled background job also runs. The first eligible
 Entering maintenance does not necessarily call the model: consolidation skips the LLM request when there are no new daily ledger entries since the last successful consolidation. `FlushTrigger.never()` does not disable this maintenance path.
 
 Consolidation still requires a complete, non-empty, text-only result within the configured memory-body budget before replacing `MEMORY.md`. It advances the watermark marking processed ledger entries only after confirming the write by reading the file back. If confirmation fails, the body may already have been written, but the watermark stays unchanged so the next maintenance pass retries those entries. Do not interpret a write attempt alone as a completed consolidation.
+
+The consolidation input is bounded too. The current `MEMORY.md` keeps only its leading 60,000 characters (never below its body target, so a memory within target is not cut). New ledger entries are merged oldest first, at most 60,000 characters per run; a single entry larger than that is merged head-truncated. When the cap cuts the batch, the watermark stays where it was and the state records how far each ledger has been read, so the next maintenance runs resume there and merge the remaining entries — including anything appended in the meantime, to whichever ledger — before the watermark advances. No entry is skipped: it is only deferred to a later run.
 
 All thresholds are tunable via `.memory(MemoryConfig.builder()...)`, though most projects don't need to touch them.
 

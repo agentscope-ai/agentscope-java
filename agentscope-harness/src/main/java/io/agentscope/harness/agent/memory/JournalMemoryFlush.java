@@ -22,7 +22,6 @@ import io.agentscope.core.journal.JournalEvent;
 import io.agentscope.core.journal.ThreadJournal;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.middleware.ModelCallInput;
-import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.context.ContextTokenEstimator;
@@ -43,7 +42,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicReference;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
@@ -51,6 +49,8 @@ import reactor.core.scheduler.Schedulers;
 final class JournalMemoryFlush {
     private static final Set<String> SOURCE_TYPES =
             Set.of("message/user", "message/assistant", "tool/result");
+    private static final int MAX_SOURCES = 256;
+    private static final int MAX_SOURCE_SCAN_EVENTS = 4096;
 
     // Extraction output is capped, so a dense page can truncate; halving the input budget makes
     // room without giving up the facts it already covers.
@@ -83,6 +83,53 @@ final class JournalMemoryFlush {
 
     private record Extraction(Batch batch, String content) {}
 
+    private record Cutoff(long through, String unrecordedKey) {}
+
+    private record Delivery(Position next, String daily, String entry) {}
+
+    // The top-level fields retain the old cursor format. Only an unfinished delivery adds data.
+    private record PendingCursor(String anchor, long after, int offset, Delivery delivery) {
+        PendingCursor(Position position, Delivery delivery) {
+            this(position.anchor(), position.after(), position.offset(), delivery);
+        }
+
+        Position position() {
+            return new Position(anchor, after, offset);
+        }
+    }
+
+    private record FlushPlan(
+            String identity,
+            AtomicTextFile progress,
+            String before,
+            Position start,
+            Delivery pending,
+            Cutoff cutoff) {}
+
+    private static final class FlushProgress {
+        volatile Position start;
+        volatile Position confirmed;
+        volatile Long through;
+
+        TimeoutException timeout(ThreadKey key) {
+            Position last = confirmed;
+            Position first = start;
+            boolean advanced = last != null && !last.equals(first);
+            return new TimeoutException(
+                    ("Memory extraction timed out %s (thread=%s, startAfter=%d, startOffset=%d,"
+                         + " after=%d, offset=%d, through=%s); increase flushTimeout or reduce"
+                         + " admission budget")
+                            .formatted(
+                                    advanced ? "after partial progress" : "without progress",
+                                    key.storagePath(),
+                                    first == null ? 0 : first.after(),
+                                    first == null ? 0 : first.offset(),
+                                    last == null ? 0 : last.after(),
+                                    last == null ? 0 : last.offset(),
+                                    Objects.toString(through, "unknown")));
+        }
+    }
+
     /** Inputs shared by every retry of one page: only the budget changes when it shrinks. */
     private record BatchSpec(
             ThreadJournal journal,
@@ -95,118 +142,146 @@ final class JournalMemoryFlush {
 
     Mono<Void> flush(RuntimeContext rc, ThreadKey key, ThreadJournal journal, boolean enabled) {
         return Mono.defer(
-                        () -> {
-                            String identity = hash(key.storagePath());
-                            AtomicTextFile progress =
-                                    workspace.atomicMemoryFile(
-                                            rc, "memory/.flush-state/" + identity + ".json");
-                            String before = progress.read();
-                            Position position =
-                                    before == null
-                                            ? new Position("", 0, 0)
-                                            : JsonUtils.getJsonCodec()
-                                                    .fromJson(before, Position.class);
-                            if (position == null)
-                                throw new IllegalStateException("Invalid memory progress: null");
-                            String anchor =
-                                    journal
-                                            .readMetadataAfter(Math.max(0, position.after() - 1), 1)
-                                            .stream()
-                                            .findFirst()
-                                            .map(JournalEvent::eventId)
-                                            .orElse("");
-                            boolean anchorMismatch =
-                                    before != null
-                                            && (position.after() > 0
-                                                    || !position.anchor().isEmpty())
-                                            && !anchor.equals(position.anchor());
-                            boolean positionBeyondHead = position.after() > journal.head().seq();
-                            if (anchorMismatch || positionBeyondHead)
-                                return Mono.error(
-                                        new IllegalStateException(
-                                                "Memory progress does not match this Thread"
-                                                        + " journal"));
-                            if (before == null) position = new Position(anchor, 0, 0);
-                            long through = target(rc, journal, position, enabled);
-                            Clock clock =
-                                    rc.get(Clock.class) == null
-                                            ? Clock.systemDefaultZone()
-                                            : rc.get(Clock.class);
-                            Instant now = clock.instant();
-                            String day = LocalDate.now(clock).toString();
-                            long startAfter = position.after();
-                            int startOffset = position.offset();
-                            var confirmed = new AtomicReference<>(position);
-                            return consume(
-                                            rc,
-                                            journal,
-                                            progress,
-                                            before,
-                                            position,
-                                            through,
-                                            identity,
-                                            "memory/" + day + ".md",
-                                            now,
-                                            confirmed)
-                                    .timeout(timeout)
-                                    .onErrorMap(
-                                            TimeoutException.class,
-                                            error -> {
-                                                Position last = confirmed.get();
-                                                boolean advanced =
-                                                        last.after() != startAfter
-                                                                || last.offset() != startOffset;
-                                                return new TimeoutException(
-                                                        ("Memory extraction timed out %s"
-                                                             + " (thread=%s, startAfter=%d,"
-                                                             + " startOffset=%d, after=%d,"
-                                                             + " offset=%d, through=%d); increase"
-                                                             + " flushTimeout or reduce admission"
-                                                             + " budget")
-                                                                .formatted(
-                                                                        advanced
-                                                                                ? "after partial"
-                                                                                      + " progress"
-                                                                                : "without"
-                                                                                      + " progress",
-                                                                        key.storagePath(),
-                                                                        startAfter,
-                                                                        startOffset,
-                                                                        last.after(),
-                                                                        last.offset(),
-                                                                        through));
-                                            });
-                        })
-                .subscribeOn(Schedulers.boundedElastic());
+                () -> {
+                    var state = new FlushProgress();
+                    return Mono.fromCallable(() -> prepare(rc, key, journal, enabled, state))
+                            .subscribeOn(Schedulers.boundedElastic())
+                            .flatMap(
+                                    plan -> {
+                                        long through = plan.cutoff().through();
+                                        state.through = through;
+                                        Clock clock =
+                                                Objects.requireNonNullElseGet(
+                                                        rc.get(Clock.class),
+                                                        Clock::systemDefaultZone);
+                                        if (plan.cutoff().unrecordedKey() != null) {
+                                            InvocationRecorder recorder =
+                                                    InvocationRecorder.from(rc);
+                                            recorder.append(
+                                                    "memory/extraction",
+                                                    Map.of(
+                                                            "key",
+                                                            plan.cutoff().unrecordedKey(),
+                                                            "through",
+                                                            through),
+                                                    false);
+                                            recorder.flushNow();
+                                        }
+                                        Instant now = clock.instant();
+                                        String before = plan.before();
+                                        Position position = plan.start();
+                                        Delivery pending = plan.pending();
+                                        if (pending != null) {
+                                            append(
+                                                    plan.progress(),
+                                                    before,
+                                                    workspace.atomicMemoryFile(rc, pending.daily()),
+                                                    marker(plan.identity(), position),
+                                                    pending);
+                                            position = pending.next();
+                                            before =
+                                                    confirm(
+                                                            plan.progress(),
+                                                            before,
+                                                            position,
+                                                            state);
+                                        }
+                                        return consume(
+                                                rc,
+                                                journal,
+                                                plan.progress(),
+                                                before,
+                                                position,
+                                                through,
+                                                plan.identity(),
+                                                "memory/"
+                                                        + LocalDate.ofInstant(now, clock.getZone())
+                                                        + ".md",
+                                                now,
+                                                state);
+                                    })
+                            .timeout(timeout)
+                            .onErrorMap(TimeoutException.class, error -> state.timeout(key));
+                });
     }
 
-    private long target(
+    private FlushPlan prepare(
+            RuntimeContext rc,
+            ThreadKey key,
+            ThreadJournal journal,
+            boolean enabled,
+            FlushProgress state) {
+        String identity = hash(key.storagePath());
+        AtomicTextFile progress =
+                workspace.atomicMemoryFile(rc, "memory/.flush-state/" + identity + ".json");
+        String before = progress.read();
+        PendingCursor cursor =
+                before == null
+                        ? new PendingCursor("", 0, 0, null)
+                        : JsonUtils.getJsonCodec().fromJson(before, PendingCursor.class);
+        if (cursor == null) throw new IllegalStateException("Invalid memory progress: null");
+        Position position = cursor.position();
+        String anchor = validatePosition(journal, position, before != null);
+        if (before == null) position = new Position(anchor, 0, 0);
+        if (cursor.delivery() != null) validatePosition(journal, cursor.delivery().next(), true);
+        state.start = position;
+        state.confirmed = position;
+        return new FlushPlan(
+                identity,
+                progress,
+                before,
+                position,
+                cursor.delivery(),
+                target(rc, journal, position, enabled));
+    }
+
+    private static String validatePosition(
+            ThreadJournal journal, Position position, boolean saved) {
+        String anchor =
+                journal.readMetadataAfter(Math.max(0, position.after() - 1), 1).stream()
+                        .findFirst()
+                        .map(JournalEvent::eventId)
+                        .orElse("");
+        boolean anchorMismatch =
+                saved
+                        && (position.after() > 0 || !position.anchor().isEmpty())
+                        && !anchor.equals(position.anchor());
+        if (anchorMismatch || position.after() > journal.head().seq())
+            throw new IllegalStateException("Memory progress does not match this Thread journal");
+        return anchor;
+    }
+
+    private Cutoff target(
             RuntimeContext rc, ThreadJournal journal, Position position, boolean enabled) {
         long head = journal.head().seq();
         if (!Boolean.TRUE.equals(rc.get(MemoryFlushMiddleware.INLINE_CONTEXT_KEY)))
-            return enabled ? prefixThrough(journal, position.after(), head) : position.after();
-        InvocationRecorder recorder = InvocationRecorder.from(rc);
-        if (recorder == null)
+            return new Cutoff(
+                    enabled ? prefixThrough(journal, position.after(), head) : position.after(),
+                    null);
+        if (InvocationRecorder.from(rc) == null)
             throw new IllegalStateException("Inline extraction requires a recorder");
         String key = invocationKey(rc);
-        // A finalization replay must use the original prefix, even after model events were
-        // appended.
-        for (JournalEvent event : journal.scanMetadata(position.after(), head)) {
+        // Decisions belong to the unfinished invocation, not the old source backlog.
+        for (JournalEvent event : journal.scanMetadata(replayFloor(journal, position), head)) {
             if (event.type().equals("memory/extraction") && key.equals(event.data().get("key")))
-                return ((Number) event.data().get("through")).longValue();
+                return new Cutoff(((Number) event.data().get("through")).longValue(), null);
         }
         long through = enabled ? prefixThrough(journal, position.after(), head) : position.after();
-        recorder.append("memory/extraction", Map.of("key", key, "through", through), false);
-        recorder.flushNow();
-        return through;
+        return new Cutoff(through, key);
     }
 
     private static long prefixThrough(ThreadJournal journal, long after, long head) {
+        long limit = after + Math.min(head - after, MAX_SOURCE_SCAN_EVENTS);
         int messages = 0;
-        for (JournalEvent event : journal.scanMetadata(after, head)) {
-            if (SOURCE_TYPES.contains(event.type()) && ++messages == 256) return event.seq();
+        for (JournalEvent event : journal.scanMetadata(after, limit)) {
+            if (SOURCE_TYPES.contains(event.type()) && ++messages == MAX_SOURCES)
+                return event.seq();
         }
-        return head;
+        return limit;
+    }
+
+    private static long replayFloor(ThreadJournal journal, Position position) {
+        return Math.max(position.after(), journal.recoveryPosition());
     }
 
     private Mono<Void> consume(
@@ -219,14 +294,14 @@ final class JournalMemoryFlush {
             String identity,
             String daily,
             Instant now,
-            AtomicReference<Position> confirmed) {
+            FlushProgress state) {
         return Mono.defer(
                 () -> {
                     if (position.after() >= through) return Mono.empty();
                     AtomicTextFile ledger = workspace.atomicMemoryFile(rc, daily);
                     String memory = workspace.atomicMemoryFile(rc, "MEMORY.md").read();
                     String entries = ledger.read();
-                    String marker = "<!-- memory:" + hash(identity + position) + " next:";
+                    String marker = marker(identity, position);
                     Position delivered = delivered(entries, marker);
                     int window = model.getContextWindowSize();
                     int output = window > 0 ? Math.min(1024, Math.max(1, window / 8)) : 1024;
@@ -252,28 +327,38 @@ final class JournalMemoryFlush {
                     Mono<Extraction> extraction =
                             delivered != null
                                     ? Mono.just(new Extraction(new Batch(delivered, ""), ""))
-                                    : extractBatch(rc, spec, limit, SHRINK_ATTEMPTS);
+                                    : extractBatch(
+                                            rc, spec, batch(spec, limit), limit, SHRINK_ATTEMPTS);
                     return extraction
                             .publishOn(Schedulers.boundedElastic())
                             .flatMap(
                                     result -> {
-                                        Position landed =
-                                                append(
-                                                        ledger,
-                                                        marker,
-                                                        result.batch().next(),
-                                                        result.content(),
-                                                        now);
-                                        String next = JsonUtils.getJsonCodec().toJson(landed);
-                                        if (!progress.compareAndSet(before, next))
-                                            return Mono.error(
-                                                    new IllegalStateException(
-                                                            "Concurrent memory extraction; retry on"
-                                                                    + " the next trigger"));
-                                        confirmed.set(landed);
+                                        Position landed = result.batch().next();
+                                        String expected = before;
+                                        if (!result.content().isBlank()) {
+                                            Delivery delivery =
+                                                    new Delivery(
+                                                            landed,
+                                                            daily,
+                                                            entry(
+                                                                    marker,
+                                                                    landed,
+                                                                    result.content(),
+                                                                    now));
+                                            expected =
+                                                    JsonUtils.getJsonCodec()
+                                                            .toJson(
+                                                                    new PendingCursor(
+                                                                            position, delivery));
+                                            // Decide the outcome before publishing. A NO_REPLY can
+                                            // win the same CAS without creating a ledger entry.
+                                            update(progress, before, expected);
+                                            append(progress, expected, ledger, marker, delivery);
+                                        }
+                                        String next = confirm(progress, expected, landed, state);
                                         return consume(
                                                 rc, journal, progress, next, landed, through,
-                                                identity, daily, now, confirmed);
+                                                identity, daily, now, state);
                                     });
                 });
     }
@@ -284,7 +369,8 @@ final class JournalMemoryFlush {
                         () -> {
                             Map<String, Object> decisions = new HashMap<>();
                             for (JournalEvent event :
-                                    journal.scanMetadata(position.after(), journal.head().seq()))
+                                    journal.scanMetadata(
+                                            replayFloor(journal, position), journal.head().seq()))
                                 if (event.type().equals("memory/admission"))
                                     decisions.put(
                                             (String) event.data().get("key"),
@@ -300,15 +386,14 @@ final class JournalMemoryFlush {
      * the same oversized page. A retry that would send the same messages is skipped.
      */
     private Mono<Extraction> extractBatch(
-            RuntimeContext rc, BatchSpec spec, long limit, int shrinks) {
-        Batch batch = batch(spec, limit);
+            RuntimeContext rc, BatchSpec spec, Batch batch, long limit, int shrinks) {
         if (batch.text().isBlank()) return Mono.just(new Extraction(batch, ""));
         return extractor
                 .extract(
                         batch.text(),
                         spec.known(),
                         spec.recent(),
-                        GenerateOptions.builder().maxTokens(spec.output()).build())
+                        model.outputLimitOptions(spec.output()).build())
                 .flatMap(
                         content ->
                                 extractor
@@ -337,17 +422,20 @@ final class JournalMemoryFlush {
             int shrinks,
             Batch rejected,
             Throwable error) {
-        long smaller = limit / 2;
-        if (shrinks == 0 || smaller < MIN_BATCH_TOKENS) return Mono.error(error);
-        Batch candidate;
-        try {
-            candidate = batch(spec, smaller);
-        } catch (RuntimeException tooSmall) {
-            return Mono.error(error);
+        for (long smaller = limit / 2;
+                shrinks > 0 && smaller >= MIN_BATCH_TOKENS;
+                smaller /= 2, shrinks--) {
+            Batch candidate;
+            try {
+                candidate = batch(spec, smaller);
+            } catch (RuntimeException tooSmall) {
+                return Mono.error(error);
+            }
+            if (candidate.text().length() < rejected.text().length()) {
+                return extractBatch(rc, spec, candidate, smaller, shrinks - 1);
+            }
         }
-        // The same messages would produce the same truncated answer; fail as before instead.
-        if (candidate.text().length() >= rejected.text().length()) return Mono.error(error);
-        return extractBatch(rc, spec, smaller, shrinks - 1);
+        return Mono.error(error);
     }
 
     private Mono<MemoryAdmission.Decision> assess(
@@ -408,7 +496,11 @@ final class JournalMemoryFlush {
             if (offset > rendered.length())
                 throw new IllegalStateException("Memory source changed");
             String remaining = rendered.substring(offset);
-            int count = prefix(text.toString(), remaining, spec.known(), spec.recent(), limit);
+            int count =
+                    remaining.isEmpty()
+                            ? 0
+                            : prefix(
+                                    text.toString(), remaining, spec.known(), spec.recent(), limit);
             if (count == 0 && !remaining.isEmpty()) {
                 if (!text.isEmpty()) break;
                 throw new IllegalStateException(
@@ -431,8 +523,7 @@ final class JournalMemoryFlush {
      * search over code-point boundaries.
      */
     private int prefix(String accepted, String remaining, String known, String recent, long limit) {
-        if (remaining.isEmpty() || fits(accepted + remaining, known, recent, limit))
-            return remaining.length();
+        if (fits(accepted + remaining, known, recent, limit)) return remaining.length();
         int low = 0, high = remaining.codePointCount(0, remaining.length());
         while (low < high) {
             int mid = low + (high - low + 1) / 2;
@@ -460,28 +551,58 @@ final class JournalMemoryFlush {
                 .fromJson(entries.substring(start + marker.length(), end), Position.class);
     }
 
-    private static Position append(
-            AtomicTextFile ledger, String marker, Position next, String content, Instant now) {
-        String entry =
-                content.isBlank()
-                        ? ""
-                        : "\n"
-                                + marker
-                                + JsonUtils.getJsonCodec().toJson(next)
-                                + " -->\n## Memory Flush — "
-                                + now
-                                + "\n"
-                                + content
-                                + "\n";
+    private static String marker(String identity, Position position) {
+        return "<!-- memory:" + hash(identity + position) + " next:";
+    }
+
+    private static String entry(String marker, Position next, String content, Instant now) {
+        return "\n"
+                + marker
+                + JsonUtils.getJsonCodec().toJson(next)
+                + " -->\n## Memory Flush — "
+                + now
+                + "\n"
+                + content
+                + "\n";
+    }
+
+    private static void append(
+            AtomicTextFile progress,
+            String claim,
+            AtomicTextFile ledger,
+            String marker,
+            Delivery delivery) {
         for (int attempt = 0; attempt < 20; attempt++) {
             String before = ledger.read();
             Position delivered = delivered(before, marker);
-            if (delivered != null) return delivered;
-            if (entry.isEmpty()
-                    || ledger.compareAndSet(before, Objects.toString(before, "") + entry))
-                return next;
+            if (delivered != null) {
+                if (!delivered.equals(delivery.next())) {
+                    throw new IllegalStateException(
+                            "Memory ledger disagrees with pending delivery");
+                }
+                return;
+            }
+            if (!Objects.equals(claim, progress.read())) throw concurrentExtraction();
+            if (ledger.compareAndSet(before, Objects.toString(before, "") + delivery.entry()))
+                return;
         }
         throw new IllegalStateException("Repeated memory ledger conflict");
+    }
+
+    private static String confirm(
+            AtomicTextFile progress, String before, Position position, FlushProgress state) {
+        String next = JsonUtils.getJsonCodec().toJson(position);
+        update(progress, before, next);
+        state.confirmed = position;
+        return next;
+    }
+
+    private static void update(AtomicTextFile progress, String before, String updated) {
+        if (!progress.compareAndSet(before, updated)) throw concurrentExtraction();
+    }
+
+    private static IllegalStateException concurrentExtraction() {
+        return new IllegalStateException("Concurrent memory extraction; retry on the next trigger");
     }
 
     private static String tail(String value, int size) {

@@ -17,10 +17,12 @@ package io.agentscope.harness.agent.memory;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -31,6 +33,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.JournalEvent;
 import io.agentscope.core.journal.ThreadJournal;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -41,6 +44,7 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.AtomicTextFile;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
@@ -48,6 +52,7 @@ import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.middleware.MemoryFlushMiddleware;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -61,12 +66,16 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.StreamSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.test.StepVerifier;
 
 class JournalMemoryFlushTest {
@@ -124,6 +133,7 @@ class JournalMemoryFlushTest {
             agent.call(List.of(message("Remember this project rule")), rc).block();
         }
         assertEquals(1, judgments.get());
+        assertFalse(Files.exists(directory.resolve("memory/" + java.time.LocalDate.now() + ".md")));
         try (var workspace = new WorkspaceManager(directory)) {
             assertEquals(
                     "",
@@ -370,6 +380,180 @@ class JournalMemoryFlushTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void hostedReplayLookupsDoNotPageThroughTheSettledBacklog(boolean enabled) {
+        ThreadJournal journal = spy(store.open(key, rc));
+        try (var workspace = new WorkspaceManager(directory)) {
+            InvocationRecorder seed = recorder(journal);
+            try {
+                List<Msg> messages = new ArrayList<>();
+                for (int i = 0; i < 32_768; i++) messages.add(message("source-" + i));
+                seed.captureMessages(messages);
+                seed.flushNow();
+            } finally {
+                seed.close();
+            }
+            long recoveryPosition = journal.head().seq();
+            append(journal, "current invocation");
+            AtomicInteger oldEnvelopes = new AtomicInteger();
+            model.contextWindow = 0;
+            model.output = "- a fact requiring admission";
+            withInlineRecorder(
+                    journal,
+                    recoveryPosition,
+                    () -> {
+                        doAnswer(
+                                        call -> {
+                                            @SuppressWarnings("unchecked")
+                                            var events =
+                                                    (Iterable<JournalEvent>) call.callRealMethod();
+                                            return (Iterable<JournalEvent>)
+                                                    () ->
+                                                            StreamSupport.stream(
+                                                                            events.spliterator(),
+                                                                            false)
+                                                                    .peek(
+                                                                            event -> {
+                                                                                if (event.seq()
+                                                                                        <= recoveryPosition)
+                                                                                    oldEnvelopes
+                                                                                            .incrementAndGet();
+                                                                            })
+                                                                    .iterator();
+                                        })
+                                .when(journal)
+                                .scanMetadata(anyLong(), anyLong());
+                        new MemoryFlushManager(
+                                        workspace,
+                                        model,
+                                        null,
+                                        input ->
+                                                Mono.just(
+                                                        new MemoryAdmission.Decision(
+                                                                true, "test", Map.of())))
+                                .flushJournal(rc, key, journal, enabled)
+                                .block(Duration.ofSeconds(10));
+                    });
+
+            // Only source selection and the batch read may scan the settled history.
+            assertEquals(enabled ? 512 : 0, oldEnvelopes.get());
+            assertEquals(enabled ? 1 : 0, model.inputs.size());
+            if (enabled) {
+                assertTrue(model.inputs.get(0).contains("source-255"));
+                assertFalse(model.inputs.get(0).contains("source-256"));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void hostedReplayKeepsTheOriginalCutoffWhenTheGateChanges(boolean originallyEnabled) {
+        ThreadJournal journal = spy(store.open(key, rc));
+        append(journal, "settled source ".repeat(3000));
+        long recoveryPosition = journal.head().seq();
+        append(journal, "original invocation source");
+        rc.put(Clock.class, Clock.fixed(Instant.parse("2026-12-15T00:00:00Z"), ZoneOffset.UTC));
+        model.failOnCall = 2;
+        try (var workspace = new WorkspaceManager(directory)) {
+            var manager = new MemoryFlushManager(workspace, model);
+            withInlineRecorder(
+                    journal,
+                    recoveryPosition,
+                    () -> {
+                        var flush = manager.flushJournal(rc, key, journal, originallyEnabled);
+                        if (originallyEnabled) {
+                            assertThrows(IllegalStateException.class, flush::block);
+                        } else {
+                            flush.block();
+                        }
+                    });
+            assertEquals(originallyEnabled ? 2 : 0, model.inputs.size());
+            append(journal, "not in the original cutoff");
+            withInlineRecorder(
+                    journal,
+                    recoveryPosition,
+                    () -> manager.flushJournal(rc, key, journal, !originallyEnabled).block());
+            if (originallyEnabled) {
+                assertTrue(model.inputs.size() > 2);
+                assertEquals(model.inputs.get(1), model.inputs.get(2));
+                assertTrue(model.inputs.stream().anyMatch(s -> s.contains("original invocation")));
+                assertTrue(model.inputs.stream().noneMatch(s -> s.contains("not in the original")));
+            } else {
+                assertTrue(model.inputs.isEmpty());
+            }
+        }
+    }
+
+    @Test
+    void metadataOnlyHistoryIsTraversedInBoundedPages() {
+        ThreadJournal journal = store.open(key, rc);
+        InvocationRecorder seed = recorder(journal);
+        try {
+            for (int i = 0; i < 4096; i++) seed.append("test/metadata", Map.of(), false);
+            seed.captureMessages(List.of(message("source after metadata backlog")));
+            seed.flushNow();
+        } finally {
+            seed.close();
+        }
+        flush(journal, key);
+        assertTrue(model.inputs.isEmpty(), "a trigger must stop at the envelope budget");
+        flush(journal, key);
+        assertEquals(1, model.inputs.size());
+        assertTrue(model.inputs.get(0).contains("source after metadata backlog"));
+    }
+
+    @Test
+    void flushTimeoutIncludesSourceSelection() {
+        ThreadJournal journal = spy(store.open(key, rc));
+        append(journal, "source behind a slow journal read");
+        append(journal, "another source");
+        long head = journal.head().seq();
+        CountDownLatch selecting = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        doAnswer(
+                        call -> {
+                            selecting.countDown();
+                            resume.await(5, TimeUnit.SECONDS);
+                            return call.callRealMethod();
+                        })
+                .when(journal)
+                .scanMetadata(0, head);
+        try (var workspace = new WorkspaceManager(directory)) {
+            var manager =
+                    new MemoryFlushManager(workspace, model, null, null, Duration.ofSeconds(1));
+            StepVerifier.create(manager.flushJournal(rc, key, journal))
+                    .then(
+                            () -> {
+                                try {
+                                    assertTrue(selecting.await(3, TimeUnit.SECONDS));
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new AssertionError(e);
+                                }
+                            })
+                    .expectErrorSatisfies(error -> assertTrue(error instanceof TimeoutException))
+                    .verify(Duration.ofSeconds(3));
+            assertTrue(model.inputs.isEmpty());
+        } finally {
+            resume.countDown();
+        }
+    }
+
+    private void withInlineRecorder(ThreadJournal journal, long recoveryPosition, Runnable flush) {
+        InvocationRecorder invocation = recorder(journal);
+        // The in-memory fixture does not write the Durable recovery baseline.
+        doReturn(recoveryPosition).when(journal).recoveryPosition();
+        rc.put(InvocationRecorder.CONTEXT_KEY, invocation);
+        rc.put(MemoryFlushMiddleware.INLINE_CONTEXT_KEY, true);
+        try {
+            flush.run();
+        } finally {
+            doReturn(0L).when(journal).recoveryPosition();
+            invocation.close();
+        }
+    }
+
     @Test
     void admissionFiltersPreambleAndRetainsUserIdentityAcrossSessions() {
         ThreadJournal journal = store.open(key, rc);
@@ -488,6 +672,90 @@ class JournalMemoryFlushTest {
         assertEquals("[USER]: " + original, reconstructed);
     }
 
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "incomplete",
+                "failed",
+                "error",
+                "ERROR",
+                "cancelled",
+                "content_filter",
+                "refusalMetadata",
+                "cancelledMetadata"
+            })
+    void rejectedTextDoesNotAdvanceJournalProgress(String reason) throws Exception {
+        ThreadJournal journal = store.open(key, rc);
+        append(journal, "Remember the original decision");
+        model.finishReason = reason.endsWith("Metadata") ? "stop" : reason;
+        model.metadata =
+                switch (reason) {
+                    case "refusalMetadata" -> Map.of("openai.refusal", true);
+                    case "cancelledMetadata" -> Map.of("openai.response.status", "cancelled");
+                    default -> Map.of();
+                };
+        model.output = "- rejected partial text";
+        assertThrows(IllegalStateException.class, () -> flush(journal, key));
+        try (var files = java.nio.file.Files.walk(directory)) {
+            assertFalse(files.anyMatch(path -> path.getFileName().toString().endsWith(".md")));
+        }
+        model.finishReason = "stop";
+        model.metadata = Map.of();
+        model.output = "- accepted fact";
+        flush(store.open(key, rc), key);
+        assertEquals(2, model.inputs.size());
+        assertEquals(model.inputs.get(0), model.inputs.get(1));
+        try (var files = java.nio.file.Files.walk(directory)) {
+            var ledger =
+                    files.filter(path -> path.getFileName().toString().endsWith(".md"))
+                            .findFirst()
+                            .orElseThrow();
+            String content = java.nio.file.Files.readString(ledger);
+            assertTrue(content.contains("- accepted fact"));
+            assertFalse(content.contains("- rejected partial text"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "SAFETY",
+                "OTHER",
+                "BLOCKLIST",
+                "PROHIBITED_CONTENT",
+                "IMAGE_SAFETY",
+                "MODEL_ARMOR"
+            })
+    void blockedEmptyPromptRemainsRetryableAfterReopening(String reason) throws Exception {
+        ThreadJournal journal = store.open(key, rc);
+        append(journal, "Remember the original decision");
+        model.finishReason = reason;
+        model.metadata = Map.of("gemini.promptFeedback.blockReason", reason);
+        model.output = "";
+        assertThrows(IllegalStateException.class, () -> flush(journal, key));
+        assertEquals(1, model.inputs.size());
+        try (var files = java.nio.file.Files.walk(directory)) {
+            assertFalse(files.anyMatch(path -> path.getFileName().toString().endsWith(".md")));
+        }
+        model.finishReason = "stop";
+        model.metadata = Map.of();
+        model.output = "NO_REPLY";
+        flush(store.open(key, rc), key);
+        flush(store.open(key, rc), key);
+        assertEquals(2, model.inputs.size());
+        assertEquals(model.inputs.get(0), model.inputs.get(1));
+    }
+
+    @Test
+    void journalUsesTheModelsOutputLimitField() {
+        ThreadJournal journal = store.open(key, rc);
+        append(journal, "Remember the output limit");
+        flush(journal, key);
+        assertNotNull(model.options.get(0).getMaxCompletionTokens());
+        assertTrue(model.options.get(0).getMaxCompletionTokens() > 0);
+        assertEquals(null, model.options.get(0).getMaxTokens());
+    }
+
     @Test
     void outputLimitRemainsRetryableButEmptySuccessIsConsumed() {
         ThreadJournal journal = store.open(key, rc);
@@ -501,14 +769,38 @@ class JournalMemoryFlushTest {
         assertEquals(2, model.inputs.size());
     }
 
-    @Test
-    void truncatedPageShrinksTheBatchAndKeepsProgress() throws Exception {
+    @ParameterizedTest
+    @CsvSource({
+        "legacy, ''",
+        "legacy, NO_REPLY",
+        "stop, ''",
+        "stop, NO_REPLY",
+        "completed, ''",
+        "completed, NO_REPLY"
+    })
+    void successfulNoopStillConsumesTheJournal(String status, String output) {
+        rc.put(Clock.class, Clock.fixed(Instant.parse("2026-11-13T00:00:00Z"), ZoneOffset.UTC));
+        ThreadJournal journal = store.open(key, rc);
+        append(journal, "No new durable fact");
+        model.finishReason = status.equals("legacy") ? null : status;
+        model.metadata =
+                status.equals("completed") ? Map.of("openai.response.status", status) : Map.of();
+        model.output = output;
+        flush(journal, key);
+        flush(store.open(key, rc), key);
+        assertEquals(1, model.inputs.size());
+        assertFalse(Files.exists(directory.resolve("memory/2026-11-13.md")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {4096, 0})
+    void truncatedPageShrinksTheBatchAndKeepsProgress(int window) throws Exception {
         rc.put(Clock.class, Clock.fixed(Instant.parse("2026-11-13T00:00:00Z"), ZoneOffset.UTC));
         ThreadJournal journal = store.open(key, rc);
         InvocationRecorder recorder = recorder(journal);
         try {
             List<Msg> messages = new ArrayList<>();
-            for (int i = 0; i < 40; i++) messages.add(message("fact-" + i + " " + "x".repeat(300)));
+            for (int i = 0; i < 24; i++) messages.add(message("fact-" + i + " " + "x".repeat(300)));
             recorder.captureMessages(messages);
             recorder.flush().block();
         } finally {
@@ -518,7 +810,7 @@ class JournalMemoryFlushTest {
         Model truncatesOnce =
                 new Model() {
                     public int getContextWindowSize() {
-                        return 4096;
+                        return window;
                     }
 
                     public String getModelName() {
@@ -642,8 +934,9 @@ class JournalMemoryFlushTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void deliveredSplitBatchResumesItsRecordedEndWhenPositionWriteFails(boolean retryNoReply) {
+    @CsvSource({"false,false", "true,false", "true,true"})
+    void deliveredSplitBatchResumesItsRecordedEndWhenPositionWriteFails(
+            boolean retryNoReply, boolean legacyMarkerOnly) throws Exception {
         rc.put(Clock.class, Clock.fixed(Instant.parse("2026-11-13T00:00:00Z"), ZoneOffset.UTC));
         ThreadJournal journal = store.open(key, rc);
         append(journal, "abc😀中".repeat(3000));
@@ -665,16 +958,17 @@ class JournalMemoryFlushTest {
                     @Override
                     public AtomicTextFile atomicMemoryFile(RuntimeContext context, String path) {
                         AtomicTextFile delegate = super.atomicMemoryFile(context, path);
-                        if (!path.contains(".flush-state")) return delegate;
+                        if (!path.equals("memory/2026-11-13.md")) return delegate;
                         return new AtomicTextFile() {
                             public String read() {
                                 return delegate.read();
                             }
 
                             public boolean compareAndSet(String expected, String updated) {
-                                if (fail.getAndSet(false))
+                                boolean changed = delegate.compareAndSet(expected, updated);
+                                if (changed && fail.getAndSet(false))
                                     throw new IllegalStateException("write unavailable");
-                                return delegate.compareAndSet(expected, updated);
+                                return changed;
                             }
                         };
                     }
@@ -683,6 +977,12 @@ class JournalMemoryFlushTest {
             assertThrows(
                     IllegalStateException.class,
                     () -> manager.flushJournal(rc, key, journal).block());
+            if (legacyMarkerOnly) {
+                // An older writer left the ledger marker without a pending cursor.
+                try (var files = Files.list(directory.resolve("memory/.flush-state"))) {
+                    Files.delete(files.filter(Files::isRegularFile).findFirst().orElseThrow());
+                }
+            }
             if (retryNoReply) model.output = "NO_REPLY";
             manager.flushJournal(rc, key, journal).block();
             String ledger = workspace.readMemoryFileUtf8(rc, "memory/2026-11-13.md");
@@ -695,6 +995,83 @@ class JournalMemoryFlushTest {
             int calls = model.inputs.size();
             manager.flushJournal(rc, key, journal).block();
             assertEquals(calls, model.inputs.size());
+        }
+    }
+
+    @Test
+    void disabledRetryPublishesTheClaimedBatchWithoutReplayingAdmission() throws Exception {
+        String originalDay = "memory/2026-11-13.md";
+        String nextDay = "memory/2026-11-14.md";
+        rc.put(Clock.class, Clock.fixed(Instant.parse("2026-11-13T23:59:59Z"), ZoneOffset.UTC));
+        ThreadJournal journal = store.open(key, rc);
+        append(journal, "remember this");
+        long claimedThrough = journal.head().seq();
+        model.output = "- committed fact";
+        AtomicInteger judgments = new AtomicInteger();
+        MemoryAdmission admission =
+                input -> {
+                    judgments.incrementAndGet();
+                    return Mono.just(new MemoryAdmission.Decision(true, "accepted", Map.of()));
+                };
+        try (WorkspaceManager interrupted =
+                new WorkspaceManager(directory) {
+                    @Override
+                    public AtomicTextFile atomicMemoryFile(RuntimeContext context, String path) {
+                        AtomicTextFile delegate = super.atomicMemoryFile(context, path);
+                        if (!path.equals(originalDay)) return delegate;
+                        return new AtomicTextFile() {
+                            public String read() {
+                                return delegate.read();
+                            }
+
+                            public boolean compareAndSet(String expected, String updated) {
+                                throw new IllegalStateException("ledger write unavailable");
+                            }
+                        };
+                    }
+                }) {
+            assertThrows(
+                    IllegalStateException.class,
+                    () ->
+                            new MemoryFlushManager(interrupted, model, null, admission)
+                                    .flushJournal(rc, key, journal)
+                                    .block());
+            assertFalse(Files.exists(directory.resolve(originalDay)));
+            assertEquals(1, model.inputs.size());
+            assertEquals(1, judgments.get());
+        }
+
+        append(journal, "later source must wait until extraction is enabled");
+        rc.put(Clock.class, Clock.fixed(Instant.parse("2026-11-14T00:00:01Z"), ZoneOffset.UTC));
+        RecordingModel retry = new RecordingModel();
+        retry.output = "- must not be extracted while disabled";
+        try (WorkspaceManager reopened = new WorkspaceManager(directory)) {
+            var manager =
+                    new MemoryFlushManager(
+                            reopened,
+                            retry,
+                            null,
+                            input -> Mono.error(new AssertionError("Must not rerun admission")));
+            manager.flushJournal(rc, key, journal, false).block();
+            assertTrue(retry.inputs.isEmpty(), "Retry must reuse the durable decision");
+            String ledger = reopened.readMemoryFileUtf8(rc, originalDay);
+            assertEquals(1, ledger.split("- committed fact", -1).length - 1);
+            assertFalse(Files.exists(directory.resolve(nextDay)));
+            manager.flushJournal(rc, key, journal, false).block();
+            assertEquals(ledger, reopened.readMemoryFileUtf8(rc, originalDay));
+            assertTrue(retry.inputs.isEmpty());
+            try (var files = Files.list(directory.resolve("memory/.flush-state"))) {
+                String confirmed =
+                        Files.readString(
+                                files.filter(Files::isRegularFile).findFirst().orElseThrow());
+                var codec = JsonUtils.getJsonCodec();
+                var legacy = codec.fromJson(confirmed, JournalMemoryFlush.Position.class);
+                assertEquals(claimedThrough, legacy.after());
+                assertEquals(
+                        codec.toJson(legacy),
+                        confirmed,
+                        "Confirmed cursor keeps its original JSON shape");
+            }
         }
     }
 
@@ -779,6 +1156,126 @@ class JournalMemoryFlushTest {
             assertTrue(
                     model.inputs.isEmpty(),
                     "The winning position must survive the conflicting writer");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void publisherCannotRepeatDeliveryAfterAnotherHelperConfirms(boolean pauseAfterAppend)
+            throws Exception {
+        String daily = "memory/2026-11-13.md";
+        rc.put(Clock.class, Clock.fixed(Instant.parse("2026-11-13T00:00:00Z"), ZoneOffset.UTC));
+        ThreadJournal journal = store.open(key, rc);
+        append(journal, "one fact");
+        model.output = "- published once";
+        CountDownLatch paused = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger publishes = new AtomicInteger();
+        try (WorkspaceManager first =
+                        new WorkspaceManager(directory) {
+                            @Override
+                            public AtomicTextFile atomicMemoryFile(
+                                    RuntimeContext context, String path) {
+                                AtomicTextFile delegate = super.atomicMemoryFile(context, path);
+                                if (!path.equals(daily)) return delegate;
+                                return new AtomicTextFile() {
+                                    public String read() {
+                                        return delegate.read();
+                                    }
+
+                                    public boolean compareAndSet(String expected, String updated) {
+                                        publishes.incrementAndGet();
+                                        boolean changed =
+                                                pauseAfterAppend
+                                                        && delegate.compareAndSet(
+                                                                expected, updated);
+                                        paused.countDown();
+                                        try {
+                                            if (!release.await(5, TimeUnit.SECONDS))
+                                                throw new AssertionError(
+                                                        "Publisher was not released");
+                                        } catch (InterruptedException interrupted) {
+                                            Thread.currentThread().interrupt();
+                                            throw new AssertionError(interrupted);
+                                        }
+                                        return pauseAfterAppend
+                                                ? changed
+                                                : delegate.compareAndSet(expected, updated);
+                                    }
+                                };
+                            }
+                        };
+                WorkspaceManager helper = new WorkspaceManager(directory)) {
+            var publisher =
+                    new MemoryFlushManager(first, model)
+                            .flushJournal(rc, key, journal)
+                            .materialize()
+                            .toFuture();
+            try {
+                assertTrue(paused.await(5, TimeUnit.SECONDS));
+                assertEquals(pauseAfterAppend, Files.exists(directory.resolve(daily)));
+                RecordingModel retry = new RecordingModel();
+                var recovery = new MemoryFlushManager(helper, retry);
+                recovery.flushJournal(rc, key, journal, false).block();
+                assertTrue(retry.inputs.isEmpty());
+                String delivered = helper.readMemoryFileUtf8(rc, daily);
+                assertEquals(1, delivered.split("- published once", -1).length - 1);
+
+                release.countDown();
+                assertTrue(publisher.get(5, TimeUnit.SECONDS).isOnError());
+                assertEquals(1, publishes.get());
+                assertEquals(delivered, helper.readMemoryFileUtf8(rc, daily));
+                recovery.flushJournal(rc, key, journal).block();
+                assertTrue(retry.inputs.isEmpty());
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    @Test
+    void staleNonemptyBatchCannotPublishAfterShorterNoReplyBatchWins() throws Exception {
+        rc.put(Clock.class, Clock.fixed(Instant.parse("2026-11-13T00:00:00Z"), ZoneOffset.UTC));
+        ThreadJournal journal = store.open(key, rc);
+        append(journal, "earlier source");
+        RecordingModel winner = new RecordingModel();
+        winner.release = Sinks.one();
+        RecordingModel stale = new RecordingModel();
+        stale.output = "- stale fact";
+        stale.release = Sinks.one();
+        Path ledger = directory.resolve("memory/2026-11-13.md");
+        try (WorkspaceManager first = new WorkspaceManager(directory);
+                WorkspaceManager second = new WorkspaceManager(directory)) {
+            var noReply =
+                    new MemoryFlushManager(first, winner).flushJournal(rc, key, journal).toFuture();
+            try {
+                assertTrue(winner.started.await(5, TimeUnit.SECONDS));
+                append(journal, "later source");
+                var late =
+                        new MemoryFlushManager(second, stale)
+                                .flushJournal(rc, key, journal)
+                                .materialize()
+                                .toFuture();
+                assertTrue(stale.started.await(5, TimeUnit.SECONDS));
+                assertFalse(winner.inputs.get(0).contains("later source"));
+                assertTrue(stale.inputs.get(0).contains("later source"));
+                winner.release.tryEmitEmpty();
+                noReply.get(5, TimeUnit.SECONDS);
+                assertFalse(Files.exists(ledger), "NO_REPLY must not create a ledger");
+                stale.release.tryEmitEmpty();
+                assertTrue(late.get(5, TimeUnit.SECONDS).isOnError());
+                assertFalse(Files.exists(ledger), "Stale output must not reach the ledger");
+
+                model.output = "- later fact";
+                flush(journal, key);
+                assertEquals(1, model.inputs.size());
+                assertFalse(model.inputs.get(0).contains("earlier source"));
+                assertTrue(model.inputs.get(0).contains("later source"));
+                assertEquals(1, Files.readString(ledger).split("- later fact", -1).length - 1);
+            } finally {
+                winner.release.tryEmitEmpty();
+                stale.release.tryEmitEmpty();
+            }
         }
     }
 
@@ -917,13 +1414,17 @@ class JournalMemoryFlushTest {
 
     private static final class RecordingModel implements Model {
         final List<String> inputs = new ArrayList<>();
+        final List<GenerateOptions> options = new ArrayList<>();
         final AtomicBoolean fail = new AtomicBoolean();
         String output = "NO_REPLY";
         String finishReason;
+        Map<String, Object> metadata = Map.of();
         boolean thinking;
         int failOnCall;
         int hangOnCall;
         int contextWindow = 4096;
+        final CountDownLatch started = new CountDownLatch(1);
+        Sinks.One<Void> release;
 
         public int getContextWindowSize() {
             return contextWindow;
@@ -933,24 +1434,39 @@ class JournalMemoryFlushTest {
             return "memory-test";
         }
 
+        @Override
+        public GenerateOptions.Builder outputLimitOptions(int limit) {
+            return GenerateOptions.builder().maxCompletionTokens(limit);
+        }
+
         public Flux<ChatResponse> stream(
                 List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
             inputs.add(messages.get(messages.size() - 1).getTextContent());
+            this.options.add(options);
             if (inputs.size() == hangOnCall) return Flux.never();
             if (fail.get() || inputs.size() == failOnCall)
                 return Flux.error(new IllegalStateException("model unavailable"));
-            return Flux.just(
-                    ChatResponse.builder()
-                            .finishReason(finishReason)
-                            .content(
-                                    thinking
-                                            ? List.of(
-                                                    ThinkingBlock.builder()
-                                                            .thinking("private reasoning")
-                                                            .build(),
-                                                    TextBlock.builder().text(output).build())
-                                            : List.of(TextBlock.builder().text(output).build()))
-                            .build());
+            Flux<ChatResponse> response =
+                    Flux.just(
+                            ChatResponse.builder()
+                                    .finishReason(finishReason)
+                                    .metadata(metadata)
+                                    .content(
+                                            thinking
+                                                    ? List.of(
+                                                            ThinkingBlock.builder()
+                                                                    .thinking("private reasoning")
+                                                                    .build(),
+                                                            TextBlock.builder()
+                                                                    .text(output)
+                                                                    .build())
+                                                    : List.of(
+                                                            TextBlock.builder()
+                                                                    .text(output)
+                                                                    .build()))
+                                    .build());
+            started.countDown();
+            return release == null ? response : release.asMono().thenMany(response);
         }
     }
 }

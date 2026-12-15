@@ -28,7 +28,6 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
-import io.agentscope.core.model.FinishReasons;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.util.JsonUtils;
@@ -106,6 +105,12 @@ public class MemoryFlushManager {
             individually.\
             """;
 
+    /**
+     * Cap on each of the two read-only deduplication contexts, in characters. Together they
+     * stay within the harness's 64k-token fallback input budget, leaving room for the window.
+     */
+    static final int MAX_CONTEXT_CHARS = 32_000;
+
     private final WorkspaceManager workspaceManager;
     private final Model model;
     private final String flushPrompt;
@@ -152,7 +157,8 @@ public class MemoryFlushManager {
      * Extracts long-term memories from messages using the model and writes them to disk.
      *
      * <p>Provides existing MEMORY.md and today's daily file content to the extraction LLM
-     * so it can effectively deduplicate and avoid re-extracting known facts.
+     * so it can effectively deduplicate and avoid re-extracting known facts. Each is capped
+     * at {@link #MAX_CONTEXT_CHARS}.
      */
     public Mono<Void> flushMemories(RuntimeContext rc, List<Msg> messages) {
         String conversationText = serializeMessages(messages);
@@ -160,10 +166,16 @@ public class MemoryFlushManager {
             return Mono.empty();
         }
 
-        String existingMemory = readExistingContent(rc, WorkspaceConstants.MEMORY_MD);
+        String existingMemory =
+                MemoryInputBudget.head(
+                        "MEMORY.md",
+                        readExistingContent(rc, WorkspaceConstants.MEMORY_MD),
+                        MAX_CONTEXT_CHARS);
         String today = LocalDate.now(clock(rc)).format(DateTimeFormatter.ISO_LOCAL_DATE);
         String dailyRelPath = WorkspaceConstants.MEMORY_DIR + "/" + today + ".md";
-        String existingDaily = readExistingContent(rc, dailyRelPath);
+        String existingDaily =
+                MemoryInputBudget.tail(
+                        dailyRelPath, readExistingContent(rc, dailyRelPath), MAX_CONTEXT_CHARS);
 
         return extractFromContext(conversationText, existingMemory, existingDaily)
                 .flatMap(
@@ -231,27 +243,32 @@ public class MemoryFlushManager {
             GenerateOptions options) {
         return ContextModelCalls.auxiliary(
                         model, input(conversationText, existingMemory, existingDaily), options)
-                .reduceWith(
-                        StringBuilder::new,
-                        (sb, response) -> {
-                            if (FinishReasons.indicatesOutputLimit(
-                                    response.getFinishReason(), response.getMetadata()))
-                                throw new TruncatedExtraction(
-                                        "Memory extraction hit its output limit");
-                            if ("content_filter".equals(response.getFinishReason()))
-                                throw new IllegalStateException(
-                                        "Filtered memory extraction response");
-                            if (response.getContent() != null)
-                                for (ContentBlock block : response.getContent())
-                                    if (block instanceof TextBlock text) {
-                                        if (text.getText() != null) sb.append(text.getText());
-                                    } else if (!(block instanceof ThinkingBlock)) {
+                .collect(
+                        MemoryConsolidator.ConsolidationOutput::new,
+                        (output, response) -> {
+                            if (response.getContent() != null) {
+                                for (ContentBlock block : response.getContent()) {
+                                    if (!(block instanceof TextBlock)
+                                            && !(block instanceof ThinkingBlock))
                                         throw new IllegalStateException(
                                                 "Non-text memory extraction response");
-                                    }
-                            return sb;
+                                }
+                            }
+                            output.accept(response);
                         })
-                .map(StringBuilder::toString);
+                .map(
+                        output -> {
+                            if (output.providerAborted())
+                                throw new IllegalStateException(
+                                        "Rejected memory extraction response");
+                            if (output.outputLimited())
+                                throw new TruncatedExtraction(
+                                        "Memory extraction hit its output limit");
+                            if (output.incomplete())
+                                throw new IllegalStateException(
+                                        "Incomplete memory extraction response");
+                            return output.text();
+                        });
     }
 
     Mono<String> admit(

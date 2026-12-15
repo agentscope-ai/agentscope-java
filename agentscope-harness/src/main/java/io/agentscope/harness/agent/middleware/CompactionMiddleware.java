@@ -126,7 +126,21 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                 memoryEnabled ? MemoryConfig.defaults() : null);
     }
 
-    /** Carries the agent's memory settings onto the compaction path; {@code null} disables it. */
+    public CompactionMiddleware(
+            WorkspaceManager workspaceManager,
+            Model model,
+            CompactionConfig config,
+            LearnedContextWindows learnedWindows,
+            boolean memoryEnabled,
+            String flushPrompt) {
+        this(
+                workspaceManager,
+                model,
+                config,
+                learnedWindows,
+                memoryEnabled ? MemoryConfig.builder().flushPrompt(flushPrompt).build() : null);
+    }
+
     public CompactionMiddleware(
             WorkspaceManager workspaceManager,
             Model model,

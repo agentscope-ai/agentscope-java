@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.workspace;
 
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -379,9 +380,9 @@ public class WorkspaceIndex implements AutoCloseable {
         if (path == null || path.isBlank()) {
             return false;
         }
-        if (path.startsWith("memory/.flush-state/") || path.endsWith(".cas-lock")) return false;
-        String name = path.substring(path.lastIndexOf('/') + 1);
-        if (name.startsWith(".memory-") && name.endsWith(".tmp")) return false;
+        if (path.startsWith("memory/.flush-state/") || FilesystemUtils.isRuntimePath(path)) {
+            return false;
+        }
         for (String prefix : INDEXED_PREFIXES) {
             if (path.startsWith(prefix)) {
                 return true;

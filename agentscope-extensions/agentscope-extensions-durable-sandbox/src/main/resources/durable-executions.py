@@ -3,13 +3,17 @@
 """Durable per-execution sandbox journal. Control RPCs never run a long tool inline."""
 import base64
 import codecs
+import errno
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -40,6 +44,14 @@ def identity(pid):
         return [birth, "portable-process"] if birth else None
 
 
+def process_namespace():
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return boot + ":" + os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
+
+
 def alive(owner):
     return owner.get("identity") is not None and identity(owner["pid"]) == owner["identity"]
 
@@ -60,7 +72,7 @@ def file_path(root, value):
     return path
 
 
-def perform(root, job, request):
+def perform(root, job, request, timing):
     tool, args = request["tool"], request["arguments"]
     if tool == "artifact.publish":
         target = file_path(root, args["path"])
@@ -105,7 +117,12 @@ def perform(root, job, request):
         atomic(job / "process.json", {"pid": process.pid, "identity": identity(process.pid)})
         deadline = time.monotonic() + timeout
         stopped = False
+        heartbeat_due = 0
         while process.poll() is None:
+            now = time.monotonic()
+            if heartbeat_due <= now:
+                pulse(job)
+                heartbeat_due = now + 2
             if (job / "cancel").exists() or time.monotonic() >= deadline:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
@@ -116,16 +133,42 @@ def perform(root, job, request):
                 break
             time.sleep(0.1)
         code = process.wait()
+        timing["processExitObservedAt"] = time.time_ns() // 1_000_000
     with (job / "output").open("rb") as output:
         captured = output.read(1024 * 1024 + 1)
     result = {"output": captured[:1024 * 1024].decode(errors="replace"), "exitCode": code, "truncated": len(captured) > 1024 * 1024}
     return ("CANCELLED" if stopped and (job / "cancel").exists() else "FAILED" if stopped or code != 0 else "SUCCEEDED"), result
 
 
+def pulse(job):
+    try:
+        atomic(job / "heartbeat.json", {"observedAt": time.time_ns() // 1_000_000})
+    except OSError:
+        # A missing heartbeat changes observer confidence, not the running tool's outcome.
+        pass
+
+
+def read_result(job):
+    try:
+        with (job / "result.json").open() as source:
+            result = json.load(source)
+            return result if "outputSize" in result else {}
+    except FileNotFoundError:
+        return {}
+
+
 def runner(root, execution):
     job = job_path(root, execution)
-    atomic(job / "owner.json", {"pid": os.getpid(), "identity": identity(os.getpid())})
+    # Only the runner consuming this durable permit can perform the external effect.
+    try:
+        (job / "prepared").rename(job / "started")
+    except FileNotFoundError:
+        return
+    sync_directory(job)
+    atomic(job / "owner.json", {"pid": os.getpid(), "identity": identity(os.getpid()), "pidNamespace": process_namespace()})
+    pulse(job)
     request = json.loads((job / "request.json").read_text())
+    timing = {}
     try:
         if (job / "cancel").exists():
             state = "CANCELLED"
@@ -133,7 +176,7 @@ def runner(root, execution):
                       else {"path": request["arguments"].get("path"), "error": "cancelled"} if request["tool"].startswith("fs.")
                       else {"output": "Cancelled before execution", "exitCode": -1, "truncated": False})
         else:
-            state, result = perform(root, job, request)
+            state, result = perform(root, job, request, timing)
     except Exception as error:
         state = "FAILED"
         if request["tool"] == "artifact.publish":
@@ -143,16 +186,14 @@ def runner(root, execution):
         else:
             result = {"output": str(error), "exitCode": -1, "truncated": False}
     output = job / "output"
-    atomic(job / "result.json", {"state": state, "result": result, "outputSize": output.stat().st_size if output.exists() else 0})
+    atomic(job / "result.json", {"state": state, "result": result, "outputSize": output.stat().st_size if output.exists() else 0, **timing})
 
 
-def output_page(job, request):
+def output_page(job, request, final):
     offset = request["offset"]
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise ValueError("Invalid output cursor")
-    result = job / "result.json"
-    terminal = result.exists()
-    final = json.loads(result.read_text()) if terminal else {}
+    terminal = bool(final)
     output = job / "output"
     available = output.stat().st_size if output.exists() else 0
     size = max(offset, available, final.get("outputSize", available))
@@ -180,31 +221,42 @@ def output_page(job, request):
     return page
 
 
+def prepare(job, request):
+    if job.exists():
+        return
+    job.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(dir=job.parent, prefix=".prepare-"))
+    try:
+        atomic(staging / "request.json", {key: request[key] for key in ("tool", "arguments", "execution")})
+        (staging / "prepared").touch()
+        sync_directory(staging)
+        try:
+            staging.rename(job)
+        except OSError as error:
+            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+        sync_directory(job.parent)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+
+def launch(root, job, request):
+    if not (job / "prepared").exists():
+        return
+    code = base64.b64encode(gzip.compress(Path(__file__).read_bytes())).decode() if "__file__" in globals() else request["program"]
+    command = ["python3", "-c", "import base64,gzip;exec(gzip.decompress(base64.b64decode('" + code + "')))", "run", str(root), request["execution"]]
+    process = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    atomic(job / "launcher.json", {"pid": process.pid, "identity": identity(process.pid), "pidNamespace": process_namespace()})
+
+
 def control(request):
     root = Path.cwd().resolve()
     execution = request["execution"]
     job = job_path(root, execution)
     action = request["operation"]
-    if action == "start":
-        job.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            job.mkdir()
-            sync_directory(job.parent)
-            atomic(job / "request.json", request)
-            code = base64.b64encode(gzip.compress(Path(__file__).read_bytes())).decode() if "__file__" in globals() else request["program"]
-            process = subprocess.Popen(["python3", "-c", "import base64,gzip;exec(gzip.decompress(base64.b64decode('" + code + "')))", "run", str(root), execution], cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            # The runner may not have reached owner.json when the next query arrives.
-            # Preserve its process identity without authorizing another launch.
-            atomic(job / "launcher.json", {"pid": process.pid, "identity": identity(process.pid)})
-        except FileExistsError:
-            original = job / "request.json"
-            if not original.exists():
-                return {"state": "UNKNOWN", "error": "Incomplete original admission"}
-            if original.exists():
-                saved = json.loads(original.read_text())
-                if saved["tool"] != request["tool"] or saved["arguments"] != request["arguments"]:
-                    raise ValueError("Stable execution ID reused for different content")
-        return {"handle": execution}
+    if action in ("prepare", "start"):
+        prepare(job, request)
     if not job.exists():
         return {"state": "NOT_FOUND"}
     original = job / "request.json"
@@ -213,19 +265,52 @@ def control(request):
     saved = json.loads(original.read_text())
     if saved["tool"] != request["tool"] or saved["arguments"] != request["arguments"]:
         raise ValueError("Stable execution ID reused for different content")
-    if action == "output":
-        return output_page(job, request)
+    if action == "prepare":
+        return {"handle": execution}
     if action == "cancel":
         (job / "cancel").touch()
-    result = job / "result.json"
-    if result.exists():
-        return json.loads(result.read_text())
+        sync_directory(job)
+    if action in ("start", "recover", "cancel"):
+        launch(root, job, request)
+    if action == "start":
+        return {"handle": execution}
+    final = read_result(job)
+    if action == "output":
+        return output_page(job, request, final)
+    if final:
+        return {**final, "outputPage": output_page(job, request, final)} if action == "observe" else final
+    response = ({"state": "PENDING"} if (job / "prepared").exists()
+                else observe_runner(job, request.get("diagnostics")))
+    if action == "observe":
+        response["outputPage"] = output_page(job, request, {})
+    return response
+
+
+def observe_runner(job, diagnostics):
+    observer_namespace = process_namespace()
+    runner_namespace = None
     for name in ("owner.json", "launcher.json"):
-        owner = job / name
-        if owner.exists() and alive(json.loads(owner.read_text())):
+        try:
+            identity_record = json.loads((job / name).read_text())
+        except FileNotFoundError:
+            continue
+        owner_namespace = identity_record.get("pidNamespace")
+        if owner_namespace == observer_namespace and alive(identity_record):
             return {"state": "RUNNING"}
-    # A launch marker without a living runner/result is an ambiguous outcome, never a rerun.
-    return {"state": "UNKNOWN"}
+        runner_namespace = runner_namespace or owner_namespace
+    if runner_namespace and runner_namespace != observer_namespace:
+        try:
+            age = time.time_ns() // 1_000_000 - json.loads((job / "heartbeat.json").read_text())["observedAt"]
+            if -2000 <= age <= 8000:
+                return {"state": "RUNNING"}
+        except FileNotFoundError:
+            pass
+    # Without a fresh observation, never reuse UNKNOWN as permission to start again.
+    response = {"state": "UNKNOWN"}
+    if diagnostics:
+        response["runnerPidNamespace"] = runner_namespace
+        response["observerPidNamespace"] = observer_namespace
+    return response
 
 
 if len(sys.argv) > 1 and sys.argv[1] == "run":

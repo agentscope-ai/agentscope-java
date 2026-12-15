@@ -61,35 +61,31 @@ Flush（路径 1）会在以下三个时机被触发：
 
 这三处用的是 **同一份** `flushPrompt`，定制后三处行为一致。
 
+通过 `HarnessAgent.builder().memory(MemoryConfig.builder().flushPrompt(...).build())` 设置。
+无论使用 `call()` 还是 `streamEvents()`，达到阈值触发压缩和上下文溢出恢复时的预提取都会使用这份提示词。
+未设置时使用 `MemoryFlushManager.DEFAULT_FLUSH_PROMPT`；该配置不改变压缩摘要的提示词。
+
 每轮结束后的长期记忆 Flush 在后台执行；压缩前 Flush 属于压缩步骤。原生 Thread 日志 在执行边界提交，不能把它当作异步日志副本：关键事实提交失败会阻止继续执行。
 
 ## 增量抽取
 
-原生抽取每次符合触发条件的调用至多消费 256 条已提交的 user、assistant 或 tool-result 消息事件；checkpoint 和遥测不占额度，摘要不参与。压缩和最终回答抽取之前，原文先进入 Journal。
+启用原生 Thread 日志时，每次符合触发条件的抽取最多扫描 4,096 条连续日志事件，从中选取最多 256 条已提交的原始消息。非消息事件仅计入扫描上限。未处理的历史留待后续抽取，长消息分批处理。压缩不会再次抽取同一段历史。关闭日志后恢复基于上下文的抽取，不保存续读进度。
 
-`memory/.flush-state/<thread-hash>.json` 按 user/agent/session/thread 保存边界事件标识、已完成序号和长消息内偏移。校验只读取边界，不重扫日志开头。重建 agent 后从文件续读；多副本须共享日志与工作区。日志被替换或进度超过 head 时停止抽取。
+每个 Thread 在 `memory/.flush-state/` 中为每个起始位置选择一个抽取结果。有事实的批次先在此记录待投递内容，再将完整批次追加到选定的日账本，最后确认进度。恢复时沿用同一批次和日期，通过账本标记识别已经追加的内容，不会重新执行该批次的抽取或准入。禁用新的抽取不会丢弃待投递结果。如果获胜结果无事实（例如 `NO_REPLY` 或全部候选被拒绝），则直接推进进度，不写日账本。并发尝试可能重复调用模型，但落败结果不能写入事实。
 
-删除该 Thread 的进度文件只重置扫描起点；匹配到当日账本标记时仍恢复已记录终点，不会重抽该批。强制重抽时，先暂停所有副本对该 Thread 的抽取，核对日志与账本并备份账本。保留事实正文，先移除对应标记，再删除进度文件，完成后恢复抽取。损坏标记也须在重置进度前修复或移除。若删除进度后已跑过一轮，须移除标记并再次删除进度，因为该轮可能已恢复记录的终点。重抽可能产生重复。
+多副本须共享日志和记忆工作区。升级共享工作区前请先停止旧版写入进程：旧版使用不同的本地锁路径，也不识别待投递结果。旧版尚未确认进度的批次仍可通过同日账本中的标记识别。日志被替换时抽取会停止。重置进度前先备份并核对账本；只删除进度文件不会移除账本里的投递标记。
 
-每次请求最多使用 8,192 个估算输入 token，小窗口进一步收紧。输出上限为 `min(1,024, window/8)` token（窗口未知时为 1,024）；沿用上下文编译器的 `min(4,096, window/8)` 输出预留和 2% 安全边距。两份去重参考各最多取 `min(4,000, 输入预算/4)` 字符：`MEMORY.md` 头尾和日账本尾部。超长消息分批续读，不拆开 Unicode 码点。这些限制不控制事实总量。现有渲染器仍将工具参数截至 500 字符、每个工具结果文本块截至 1,000 字符；抽取不读取省略部分。
+上述上限约束来源选取和模型输入，不等同于底层文件读取上限：抽取仍会读取完整记忆文件，超长日志事件仍需完整渲染再选取片段。恢复去重依赖所选账本保持在原位。
 
-日账本写入成功后才确认进度。条件写入保护遵守同一协议的写者。标记以批次起点为键并记录实际终点；重试在同一日文件中找到标记，就确认该终点，不再调用抽取或准入，预算变化也不影响。失败批次留待后续触发，没有重试 worker 或自动跳过。并发尝试仍可能重复调用模型，跨日重试仍可能重复事实；语义去重靠 prompt 和 consolidation。
-
-`flushTimeout` 默认两分钟，覆盖一次触发内所有批次的抽取和串行准入。超时释放后台队列，或结束内联抽取并告警；已完成批次保留进度。日志包含 Thread、选定范围和最后确认的序号/偏移。保守配置可按 `flushTimeout > 所有批次预计抽取耗时 + 总候选数 × judge budget + IO 余量` 设置。256 条消息不限制模型调用次数，长消息会增加批次；judge budget 是耗时上限。批次持续超时会反复重做而无法提交，须增大 `flushTimeout` 或降低准入预算。旧模式没有保存位置，重试会重抽当前全量上下文。
-
-独立调用在后台排队抽取；Durable 托管调用在 finalization 内抽取，记录触发决定与日志范围供重放（Durable 适配器通过在 binding context 中设置 `MemoryFlushMiddleware.INLINE_CONTEXT_KEY` 进入该模式）。托管工作区须通过 `RemoteFilesystem` 使用 `binding.workspace()` 才能获得 Durable IO 回执，普通本地文件访问不具备该能力。
-
-`flushTrigger` 控制原生每轮抽取（`ALWAYS`、`NEVER`、`THROTTLED`），原生压缩只保留原文。`journalEnabled(false)` 保留当前上下文和压缩前抽取，但无持久进度或同等恢复保证；公开的 `flushMemories(rc, messages)` 保留显式输入语义。
-
-自定义文件系统须实现 `atomicTextFile`；`RemoteFilesystem` 也以 store 的 `supportsAtomicJournalStorage()` 声明判断条件文本写入能力。`CompositeFilesystem` 的 Journal 走 `agents/`，记忆走 `MEMORY.md` 和 `memory/`，各路由须分别具备对应能力。`CosBaseStore` 和 `OssBaseStore` 均未声明该能力：即使 Journal 使用其他原子后端，COS/OSS 记忆路由仍阻止原生抽取；纯 COS/OSS 工作区须显式设置 `journalEnabled(false)` 使用旧模式。外部编辑和归档不属于条件写入事务。
-
-能力不足时报告后端、Thread 和缺失能力，不推进进度或退回上下文。补齐条件写入能力后，再次调用即可消费保留原文。进程内 256 项缓存将同一 Thread 连续同类失败降为 DEBUG；成功、异常类型变化、淘汰或重启后可再次告警。
+日志路由（`agents/`）需要原子日志存储；两条记忆路由（`MEMORY.md` 和 `memory/`）都需要条件文本写入。纯 COS/OSS 不提供这些操作，须使用支持的后端或显式关闭日志。独立 Agent 在后台抽取；Durable 在结束调用时使用绑定的工作区，以便重放。超时后，尚未确认的消息留给下次处理。
 
 ## 可选抽取准入
 
 `MemoryConfig.builder().admission(gate)` 接受可插拔的 `MemoryAdmission`（默认 `null`），在追加账本前判断候选。拒绝消费来源，错误保留批次。JEV 提供 `new JevMemoryGate(judge).admission()`，政策与恢复限制见[记忆准入](/dev/zh/docs/harness/jev/guides/memory-api#接入-harness-抽取)。
 
 Flush 只在完整的提炼流正常结束后追加提取的文字。明确因输出上限终止（如 `length`）、包含工具块的输出（即使混有文字）、空输出、`NO_REPLY`、模型异常和取消都不会把部分文字追加到日流水账。旧 provider 未报告 finish reason 时仍兼容接受。若有用事实未被保存，应从对话历史取回，并显式保存已确认的事实，不要把部分提炼结果当成持久记忆。Journal 抽取遇到因输出上限被截断的批次时，会把输入预算减半重试，最多三次；仍截断则留给下一次触发，批次无法再缩小时保持失败，不会追加部分文字。
+
+未启用原生日志、基于上下文执行 Flush 时，作为去重上下文的 `MEMORY.md` 只取开头、当日流水账只取结尾，各不超过 32,000 字符；截断会在提示词中标明并记录 WARN 日志。原生抽取则根据自身提示词预算单独限制摘录。`MEMORY.md` 本应受 consolidation 的体积约束，但 `memory_save` 直接追加的内容不受该约束；若摘录不设上限，文件一旦超过模型输入窗口，Flush 与 consolidation 可能持续失败。
 
 <span id="开启压缩" />
 
@@ -133,7 +129,6 @@ CompactionConfig.builder()
     .triggerMessages(80)
     .truncateArgs(CompactionConfig.TruncateArgsConfig.builder()
         .maxArgLength(2000)
-        .truncationText("... [truncated] ...")
         .build())
     .build();
 ```
@@ -241,7 +236,7 @@ HarnessAgent.builder()
 | `consolidationMinGap` | `30 min` | 后台维护运行间隔；第一次符合条件的 call 立即放行 |
 | `dailyFileRetentionDays` | `90` | 多少天后把日流水账归档到 `memory/archive/` |
 | `flushTrigger` | `FlushTrigger.always()` | `ALWAYS` / `NEVER` / `THROTTLED(Duration)` |
-| `flushTimeout` | `2 min` | 每次触发的抽取与串行准入总时限，须覆盖所有批次 |
+| `flushTimeout` | `2 min` | 每次触发的总时限，覆盖日志筛选、抽取和所有批次的串行准入 |
 
 ## 大工具结果卸载
 
@@ -324,6 +319,8 @@ Memory 的记录边界为一行，Session 的记录边界为一条 entry，不�
 进入维护流程不一定会调用模型：如果自上次成功合并以来没有新增日流水账内容，consolidation 会跳过 LLM 请求。`FlushTrigger.never()` 不会关闭这条维护路径。
 
 Consolidation 仍要求结果完整、非空、仅含文字，并在配置的记忆正文预算内，才会替换 `MEMORY.md`。写入后还需回读确认，才会推进标记已处理台账的 watermark。若确认失败，正文可能已经写入，但 watermark 不变，下一次维护会重试这些台账。不能仅凭一次写入尝试就认定合并已完成。
+
+Consolidation 的输入同样有上限。当前 `MEMORY.md` 只取开头 60,000 字符（上限不低于其正文目标，正常体积的文件不会被裁）。新增台账按最旧优先合并，每次最多 60,000 字符；单条超过上限的条目只合并其开头。若上限截断了本批，watermark 保持不动，状态记录每个台账已读到的位置，后续维护从这些位置继续合并剩余条目——包括期间追加到任意台账的新内容——然后才推进 watermark。没有条目会被跳过，只是推迟到后续轮次。
 
 所有阈值都可以通过 `.memory(MemoryConfig.builder()...)` 调，绝大多数项目不需要碰。
 

@@ -77,6 +77,31 @@ class DurableAguiEventAdapterTest {
     }
 
     @Test
+    void childApprovalKeepsDurableIdentityWithoutAnInvocation() {
+        var approval =
+                new PublicEvent(
+                        "1",
+                        "approval",
+                        session,
+                        "child",
+                        "child-turn",
+                        null,
+                        null,
+                        "3",
+                        "approval-cursor",
+                        0,
+                        "interaction.requested",
+                        DurableJson.value(Map.of("id", "confirm", "kind", "confirmation")));
+        var mapped = assertInstanceOf(AguiEvent.Custom.class, adapter.committed(approval).get(0));
+        assertEquals("agentscope.interaction.requested", mapped.name());
+        assertEquals("child", mapped.threadId());
+        assertEquals("child-turn", mapped.runId());
+        var payload = DurableJson.value(mapped.value());
+        assertEquals("approval-cursor", payload.path("cursor").asText());
+        assertEquals("confirm", payload.path("data").path("id").asText());
+    }
+
+    @Test
     void toolOutputPreviewDoesNotBecomeAnAguiToolResult() {
         var data = new ToolOutputDelta("call", "execution", 1, 0, 0, 3, "YWJj");
         var delta =

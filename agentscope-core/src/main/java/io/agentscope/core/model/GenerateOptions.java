@@ -421,6 +421,8 @@ public class GenerateOptions {
      * <p><b>Merge Behavior:</b>
      * <ul>
      *   <li>Primitive fields (temperature, topP, etc.): primary != null ? primary : fallback</li>
+     *   <li>Output limits: maxTokens and maxCompletionTokens are one override group, so a primary
+     *       value in either field replaces both fallback limits</li>
      *   <li>Map fields (additionalHeaders, etc.): merges both maps, with primary values overriding fallback</li>
      *   <li>If primary is null, returns fallback directly</li>
      *   <li>If fallback is null, returns primary directly</li>
@@ -472,7 +474,6 @@ public class GenerateOptions {
         builder.temperature(
                 primary.temperature != null ? primary.temperature : fallback.temperature);
         builder.topP(primary.topP != null ? primary.topP : fallback.topP);
-        // These are alternative output limits; a request override replaces either default.
         boolean outputOverride = primary.maxTokens != null || primary.maxCompletionTokens != null;
         builder.maxTokens(outputOverride ? primary.maxTokens : fallback.maxTokens);
         builder.maxCompletionTokens(

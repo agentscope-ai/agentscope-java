@@ -31,7 +31,11 @@ import static org.mockito.Mockito.when;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.harness.agent.filesystem.AtomicTextFile;
+import io.agentscope.harness.agent.filesystem.model.FileInfo;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
+import io.agentscope.harness.agent.workspace.PathPolicy;
 import io.agentscope.harness.agent.workspace.WorkspaceIndex;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -41,6 +45,7 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -90,33 +95,168 @@ class LocalAtomicTextFileTest {
     }
 
     @Test
-    void atomicWriteArtifactsStayOutOfListingsSearchAndTheWorkspaceIndex() throws Exception {
+    void ordinaryFilesWithArtifactSuffixesStayVisibleAndUnchanged() throws Exception {
         Path target = directory.resolve("memory/entry.md");
+        Files.createDirectories(target.getParent());
+        Path ordinaryLock = target.resolveSibling("entry.md.cas-lock");
+        Path ordinaryTemp = target.resolveSibling(".memory-project.tmp");
+        Files.writeString(ordinaryLock, "project fact");
+        Files.writeString(ordinaryTemp, "project fact");
         assertTrue(new LocalAtomicTextFile(target).compareAndSet(null, "- fact"));
-        assertTrue(Files.exists(target.resolveSibling("entry.md.cas-lock")));
-        Path temporary = target.resolveSibling(".memory-crash.tmp");
-        Files.writeString(temporary, "- fact", StandardCharsets.UTF_8);
-        Path ordinary = target.resolveSibling(".memory-not-temp.md");
-        Files.writeString(ordinary, "- fact", StandardCharsets.UTF_8);
         LocalFilesystem filesystem = new LocalFilesystem(directory);
         RuntimeContext rc = RuntimeContext.empty();
-        assertEquals(2, filesystem.ls(rc, "memory").entries().size());
-        assertTrue(filesystem.glob(rc, "*.cas-lock", "memory").matches().isEmpty());
-        assertTrue(filesystem.glob(rc, ".memory-*.tmp", "memory").matches().isEmpty());
-        assertEquals(1, filesystem.glob(rc, ".memory-*.md", "memory").matches().size());
-        assertTrue(filesystem.grep(rc, "fact", "memory", ".memory-*.tmp").matches().isEmpty());
-        assertTrue(
-                filesystem.grep(rc, "fact", "memory/.memory-crash.tmp", null).matches().isEmpty());
+        assertEquals("project fact", Files.readString(ordinaryLock));
+        assertEquals("project fact", Files.readString(ordinaryTemp));
+        assertEquals(3, filesystem.ls(rc, "memory").entries().size());
+        assertEquals(1, filesystem.glob(rc, "*.cas-lock", "memory").matches().size());
+        assertEquals(1, filesystem.glob(rc, ".memory-*.tmp", "memory").matches().size());
+        assertEquals(
+                1, filesystem.grep(rc, "project fact", "memory", "*.cas-lock").matches().size());
+        assertEquals(
+                1, filesystem.grep(rc, "project fact", "memory", ".memory-*.tmp").matches().size());
         try (WorkspaceIndex index = WorkspaceIndex.open(directory)) {
             index.rebuildFromDisk(directory);
             assertEquals(
-                    java.util.List.of("memory/.memory-not-temp.md", "memory/entry.md"),
+                    List.of(
+                            "memory/.memory-project.tmp",
+                            "memory/entry.md",
+                            "memory/entry.md.cas-lock"),
                     index.listByPrefix("memory/"));
-            index.upsert("memory/entry.md.cas-lock", 0, null);
-            assertFalse(index.exists("memory/entry.md.cas-lock"));
-            index.upsert("memory/.memory-crash.tmp", 0, null);
-            assertFalse(index.exists("memory/.memory-crash.tmp"));
         }
+    }
+
+    @Test
+    void actualAtomicWriteArtifactsStayOutOfToolsAndTheWorkspaceIndex() throws Exception {
+        Path target = directory.toRealPath().resolve("memory/entry.md");
+        Path runtime = target.resolveSibling(".agentscope-runtime");
+        try (MockedStatic<Files> files = mockStatic(Files.class, CALLS_REAL_METHODS)) {
+            files.when(
+                            () ->
+                                    Files.move(
+                                            any(Path.class),
+                                            eq(target),
+                                            eq(StandardCopyOption.ATOMIC_MOVE),
+                                            eq(StandardCopyOption.REPLACE_EXISTING)))
+                    .thenAnswer(
+                            invocation -> {
+                                Path temporary = invocation.getArgument(0);
+                                assertEquals(runtime, temporary.getParent());
+                                assertEquals("- fact", Files.readString(temporary));
+                                return invocation.callRealMethod();
+                            });
+            assertTrue(new LocalAtomicTextFile(target).compareAndSet(null, "- fact"));
+        }
+        Path lock = runtime.resolve("entry.md.cas-lock");
+        assertTrue(Files.isRegularFile(lock));
+        try (var files = Files.list(runtime)) {
+            assertEquals(List.of(lock), files.toList());
+        }
+        Files.writeString(runtime.resolve(".memory-crash.tmp"), "private staged fact");
+
+        LocalFilesystem filesystem = new LocalFilesystem(directory);
+        RuntimeContext rc = RuntimeContext.empty();
+        assertEquals(1, filesystem.ls(rc, "memory").entries().size());
+        assertEquals(1, filesystem.glob(rc, "**/*", "memory").matches().size());
+        assertTrue(
+                filesystem.grep(rc, "private staged fact", "memory", "*.tmp").matches().isEmpty());
+        String internal = "memory/.agentscope-runtime/.memory-crash.tmp";
+        assertFalse(filesystem.exists(rc, internal));
+        assertTrue(filesystem.stat(rc, internal).isEmpty());
+        Files.createSymbolicLink(directory.resolve("runtime-alias"), runtime);
+        assertTrue(filesystem.ls(rc, "runtime-alias").entries().isEmpty());
+        assertTrue(filesystem.glob(rc, "**/*", "runtime-alias").matches().isEmpty());
+        assertTrue(
+                filesystem
+                        .grep(rc, "private staged fact", "runtime-alias", "*.tmp")
+                        .matches()
+                        .isEmpty());
+        assertFalse(filesystem.exists(rc, "runtime-alias/.memory-crash.tmp"));
+        try (WorkspaceIndex index = WorkspaceIndex.open(directory)) {
+            index.rebuildFromDisk(directory);
+            assertEquals(List.of("memory/entry.md"), index.listByPrefix("memory/"));
+            index.upsert(internal, 0, null);
+            assertFalse(index.exists(internal));
+        }
+    }
+
+    @Test
+    void toolsSeeOrdinaryFilesInWorkspaceBelowRuntimeNamedAncestor() throws Exception {
+        Path parent = Files.createDirectory(directory.toRealPath().resolve(".agentscope-runtime"));
+        Path physical = Files.createDirectory(parent.resolve("project"));
+        Path alias = Files.createSymbolicLink(directory.resolve("projects"), parent);
+        Path workspace = alias.resolve("project");
+        Path runtime = Files.createDirectory(physical.resolve(".agentscope-runtime"));
+        Path privateFile = Files.writeString(runtime.resolve("staged.md"), "checkpoint needle");
+        Files.writeString(physical.resolve("README.md"), "checkpoint needle");
+        Files.createSymbolicLink(physical.resolve("runtime-alias"), runtime);
+        Files.createSymbolicLink(physical.resolve("staged-alias.md"), privateFile);
+
+        LocalFilesystem filesystem =
+                new LocalFilesystem(
+                        workspace, LocalFsMode.ROOTED, PathPolicy.of(physical), 10, null);
+        RuntimeContext rc = RuntimeContext.empty();
+        for (Path root : List.of(Path.of("."), workspace, physical)) {
+            var read = filesystem.read(rc, root.resolve("README.md").toString(), 0, 0);
+            assertTrue(read.isSuccess(), read.error());
+            assertEquals(
+                    List.of("README.md"),
+                    filesystem.ls(rc, root.toString()).entries().stream()
+                            .map(FileInfo::path)
+                            .map(path -> Path.of(path).getFileName().toString())
+                            .toList());
+            assertEquals(1, filesystem.glob(rc, "*.md", root.toString()).matches().size());
+            assertEquals(
+                    1,
+                    filesystem
+                            .grep(rc, "checkpoint needle", root.toString(), null)
+                            .matches()
+                            .size());
+            assertFalse(
+                    filesystem.exists(
+                            rc, root.resolve(".agentscope-runtime/staged.md").toString()));
+            assertFalse(
+                    filesystem
+                            .read(rc, root.resolve("staged-alias.md").toString(), 0, 0)
+                            .isSuccess());
+            assertFalse(
+                    filesystem
+                            .write(rc, root.resolve("runtime-alias/new.md").toString(), "private")
+                            .isSuccess());
+        }
+        assertTrue(filesystem.glob(rc, "*.md", "runtime-alias").matches().isEmpty());
+        assertTrue(
+                filesystem
+                        .grep(rc, "checkpoint needle", "runtime-alias", null)
+                        .matches()
+                        .isEmpty());
+        assertFalse(Files.exists(runtime.resolve("new.md")));
+        assertThrows(
+                SecurityException.class,
+                () -> filesystem.write(rc, runtime.resolve("new.md").toString(), "private"));
+        Path draft = workspace.resolve("draft.md");
+        Path published = physical.resolve("published.md");
+        assertTrue(filesystem.write(rc, draft.toString(), "draft").isSuccess());
+        assertTrue(filesystem.move(rc, draft.toString(), published.toString()).isSuccess());
+        assertEquals("draft", Files.readString(published));
+    }
+
+    @Test
+    void workspaceBelowRuntimeNamedAncestorCanPersistAFlushCheckpoint() throws Exception {
+        Path root = Files.createDirectories(directory.resolve(".agentscope-runtime/project"));
+        LocalFilesystem filesystem = new LocalFilesystem(root, true);
+        String checkpoint = "memory/.flush-state/thread.json";
+        RuntimeContext rc = RuntimeContext.empty();
+        try (var workspace = new WorkspaceManager(root, filesystem, null)) {
+            AtomicTextFile file = workspace.atomicMemoryFile(rc, checkpoint);
+            assertTrue(file.compareAndSet(null, "{\"cursor\":1}"));
+            assertEquals("{\"cursor\":1}", workspace.atomicMemoryFile(rc, checkpoint).read());
+        }
+        assertEquals("{\"cursor\":1}", Files.readString(root.resolve(checkpoint)));
+        assertTrue(
+                Files.isRegularFile(
+                        root.resolve(
+                                "memory/.flush-state/.agentscope-runtime/thread.json.cas-lock")));
+        assertEquals(1, filesystem.ls(rc, "memory/.flush-state").entries().size());
     }
 
     @Test
@@ -175,7 +315,7 @@ class LocalAtomicTextFileTest {
             assertThrows(UncheckedIOException.class, () -> file.compareAndSet("old", "new"));
         }
         assertEquals("old", file.read());
-        try (var files = Files.list(directory)) {
+        try (var files = Files.list(directory.resolve(".agentscope-runtime"))) {
             assertTrue(files.noneMatch(path -> path.getFileName().toString().endsWith(".tmp")));
         }
     }
@@ -279,7 +419,7 @@ class LocalAtomicTextFileTest {
     void transientLockDenialRetriesOpenAndLockWithoutLosingConditionality(boolean duringLock)
             throws Exception {
         Path target = directory.toRealPath().resolve("state.json");
-        Path lock = target.resolveSibling("state.json.cas-lock");
+        Path lock = target.resolveSibling(".agentscope-runtime").resolve("state.json.cas-lock");
         Files.writeString(target, "old", StandardCharsets.UTF_8);
         AtomicTextFile file = new LocalAtomicTextFile(target);
         FileChannel denied = mock(FileChannel.class);
@@ -309,7 +449,7 @@ class LocalAtomicTextFileTest {
     @Test
     void persistentLockOpenDenialStopsAfterBoundedRetries() throws Exception {
         Path target = directory.toRealPath().resolve("state.json");
-        Path lock = target.resolveSibling("state.json.cas-lock");
+        Path lock = target.resolveSibling(".agentscope-runtime").resolve("state.json.cas-lock");
         Files.writeString(target, "old", StandardCharsets.UTF_8);
         AtomicTextFile file = new LocalAtomicTextFile(target);
         AtomicInteger opens = new AtomicInteger();
@@ -333,7 +473,7 @@ class LocalAtomicTextFileTest {
     @Test
     void interruptedLockRetryClosesChannelAndPreservesCancellation() throws Exception {
         Path target = directory.toRealPath().resolve("state.json");
-        Path lock = target.resolveSibling("state.json.cas-lock");
+        Path lock = target.resolveSibling(".agentscope-runtime").resolve("state.json.cas-lock");
         Files.writeString(target, "old", StandardCharsets.UTF_8);
         AtomicTextFile file = new LocalAtomicTextFile(target);
         FileChannel denied = mock(FileChannel.class);
@@ -371,7 +511,7 @@ class LocalAtomicTextFileTest {
     @Test
     void otherLockFailureClosesChannelWithoutRetrying() throws Exception {
         Path target = directory.toRealPath().resolve("state.json");
-        Path lock = target.resolveSibling("state.json.cas-lock");
+        Path lock = target.resolveSibling(".agentscope-runtime").resolve("state.json.cas-lock");
         Files.writeString(target, "old", StandardCharsets.UTF_8);
         AtomicTextFile file = new LocalAtomicTextFile(target);
         FileChannel failed = mock(FileChannel.class);

@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.filesystem.local;
 
 import io.agentscope.harness.agent.filesystem.AtomicTextFile;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
@@ -77,11 +78,15 @@ public final class LocalAtomicTextFile implements AtomicTextFile {
         ReentrantLock local = LOCKS[Math.floorMod(path.hashCode(), LOCKS.length)];
         local.lock();
         try {
-            Files.createDirectories(path.getParent());
-            Path lockPath = path.resolveSibling(path.getFileName() + ".cas-lock");
+            Path runtime = path.resolveSibling(FilesystemUtils.RUNTIME_DIRECTORY);
+            Files.createDirectories(runtime);
+            if (!Files.isDirectory(runtime, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Not a runtime directory: " + runtime);
+            }
+            Path lockPath = runtime.resolve(path.getFileName() + ".cas-lock");
             try (var ignored = openLocked(lockPath)) {
                 if (!Objects.equals(expected, read())) return false;
-                Path temp = Files.createTempFile(path.getParent(), ".memory-", ".tmp");
+                Path temp = Files.createTempFile(runtime, ".memory-", ".tmp");
                 try {
                     try (var output = FileChannel.open(temp, StandardOpenOption.WRITE)) {
                         ByteBuffer bytes = StandardCharsets.UTF_8.encode(updated);
