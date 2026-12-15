@@ -600,6 +600,25 @@ ModelRegistry.registerFactory(
 // ReActAgent.builder().model("myprov:my-model-v1")...
 ```
 
+## 语音合成
+
+使用 OpenAI 时引入 `agentscope-extensions-model-openai`，使用 DashScope 时引入 `agentscope-extensions-model-dashscope`。将完整文本传给 `synthesize`，每次订阅都会发起一次新请求。
+
+```java
+import io.agentscope.core.model.tts.TTSModel;
+import io.agentscope.extensions.model.openai.OpenAITTSModel;
+
+TTSModel speech = new OpenAITTSModel(
+        System.getenv("OPENAI_API_KEY"), "gpt-4o-mini-tts", "alloy", true);
+var responses = speech.synthesize("Hello from AgentScope");
+```
+
+设置 `stream=true` 时，逐段解码非空音频块中的 Base64 数据，再按顺序播放。最后一条响应的 `isLast()` 为真，可能只含用量信息。设置 `stream=false` 时，客户端会缓存整段音频并一次返回。服务商未报告用量时，`usage()` 为空。
+
+使用通义千问或 CosyVoice 时，构造 `DashScopeTTSModel` 或 `DashScopeCosyVoiceTTSModel`，依次传入以 `/api/v1` 结尾的地域服务地址、API 密钥、模型名、音色和流式开关。通义千问返回 24 kHz PCM，CosyVoice 返回 MP3。
+
+这三个模型都需要一次传入完整文本，`supportsRealtime()` 返回 `false`。调用 `connect()` 或 `push(text)` 会返回不支持该操作的错误，`close()` 会直接完成。
+
 ## 前端集成
 
 ### 什么是 ModelCard
