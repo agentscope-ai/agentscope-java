@@ -44,7 +44,11 @@ class ShellResolverTest {
         Path shell = Files.createFile(dir.resolve("my-shell"));
 
         ResolvedShell resolved =
-                ShellResolver.resolve(shell.toString(), "Linux", Map.of(), Files::isRegularFile);
+                ShellResolver.resolve(
+                        shell.toString(),
+                        System.getProperty("os.name"),
+                        Map.of(),
+                        Files::isRegularFile);
 
         assertEquals(shell.toString(), resolved.executable());
         assertEquals("-c", resolved.commandFlag());
@@ -61,7 +65,7 @@ class ShellResolverTest {
                         () ->
                                 ShellResolver.resolve(
                                         missing.toString(),
-                                        "Linux",
+                                        System.getProperty("os.name"),
                                         Map.of(),
                                         Files::isRegularFile));
 
@@ -251,7 +255,10 @@ class ShellResolverTest {
                         IllegalArgumentException.class,
                         () ->
                                 ShellResolver.resolve(
-                                        dir.toString(), "Linux", Map.of(), Files::isRegularFile));
+                                        dir.toString(),
+                                        System.getProperty("os.name"),
+                                        Map.of(),
+                                        Files::isRegularFile));
 
         assertTrue(
                 thrown.getMessage().contains("directory"),
