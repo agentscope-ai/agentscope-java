@@ -23,9 +23,9 @@ import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ManagedExecutor;
+import io.agentscope.durable.QueuedExecutor;
+import io.agentscope.durable.QueuedExecutor.Publication;
 import io.agentscope.durable.SessionBackend;
-import io.agentscope.durable.worker.QueuedExecutor;
-import io.agentscope.durable.worker.QueuedExecutor.Publication;
 import io.agentscope.extensions.durable.rocketmq.RocketMqLoop.Subscription;
 import java.time.Duration;
 import java.util.List;
@@ -315,6 +315,23 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
         try (var permit = commands.acquire()) {
             var publication = executor.stageBatch(lease, requests);
             if (publication != null) sendBatch(publication, permit);
+        }
+    }
+
+    @Override
+    public boolean dispatchCancellation(Lease lease, ExecutionRequest request) {
+        bound().ensureOpen();
+        try (var permit = cancellations.acquire()) {
+            var command = executor.stageCancellation(lease, request);
+            if (command != null) {
+                try {
+                    sendControl(command, permit);
+                } catch (RuntimeException failure) {
+                    // The durable outbox will retry. Do not charge the Turn for a send failure.
+                    loop.report(failure);
+                }
+            }
+            return true;
         }
     }
 

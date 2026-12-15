@@ -21,8 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
@@ -38,6 +40,9 @@ import io.agentscope.durable.DurableTypes.ExecutionReconciliation;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
+import io.agentscope.durable.DurableTypes.Failure;
+import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
@@ -50,10 +55,11 @@ import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.Event;
 import io.agentscope.durable.ExecutionMessages.ExecuteBatch;
 import io.agentscope.durable.ExecutionMessages.Kind;
+import io.agentscope.durable.QueuedExecutor;
+import io.agentscope.durable.QueuedExecutor.Publication;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.store.RecordStore;
-import io.agentscope.durable.worker.QueuedExecutor.Publication;
 import io.agentscope.durable.worker.TransactionalExecutionStore.ClaimedPublication;
 import io.agentscope.durable.worker.TransactionalExecutionStore.OutboxDispatch;
 import io.agentscope.durable.worker.TransactionalExecutionStore.PublicationOutcome;
@@ -71,6 +77,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import org.junit.jupiter.api.AfterEach;
@@ -208,35 +215,125 @@ class QueuedExecutorTest {
         }
     }
 
+    private Lease claimTools(SessionBackend backend, List<ToolCall> calls) {
+        backend.create(
+                new SessionSpec(
+                        request.session(),
+                        new ThreadBinding("independent-harness", "v1", "1"),
+                        DurableJson.value(null)));
+        backend.submit(request.thread(), "input", DurableJson.value("input"));
+        var brain = backend.claim(request.thread(), "brain", Duration.ofSeconds(30)).orElseThrow();
+        backend.commit(
+                brain,
+                new Commit(
+                        "intent",
+                        0,
+                        DurableJson.value("native-private"),
+                        calls,
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.WAITING,
+                        null,
+                        null,
+                        null));
+        return backend.claim(request.thread(), "dispatch", Duration.ofSeconds(30)).orElseThrow();
+    }
+
+    @Test
+    void exhaustedRecoveryStillDrivesDirectToolsUntilOnlyEventDrivenWorkRemains() {
+        try (var records = open(directory.resolve("mixed.db"))) {
+            var backend = new TransactionalSessionBackend(records);
+            var direct = new ToolCall("other", "direct", "lookup", DurableJson.value(Map.of()));
+            var lease = claimTools(backend, List.of(request.call(), direct));
+            var tools = backend.frame(lease).tools();
+            var remote =
+                    tools.stream()
+                            .filter(t -> t.request().call().executor().equals("hands"))
+                            .findFirst()
+                            .orElseThrow()
+                            .request();
+            var local =
+                    tools.stream()
+                            .filter(t -> t.request().call().executor().equals("direct"))
+                            .findFirst()
+                            .orElseThrow()
+                            .request();
+            var queue =
+                    singleQueue("hands", records, backend, ignored -> {}, Duration.ofSeconds(5));
+            queue.stageBatch(lease, List.of(remote));
+            backend.beginDispatch(lease, local.executionId());
+            backend.recordFailure(lease, new Failure(false, "stopped", RecoveryPolicy.defaults()));
+            backend.release(lease, Duration.ZERO);
+            var stop =
+                    backend.claim(request.thread(), "stop", Duration.ofSeconds(30)).orElseThrow();
+            queue.stageCancellation(stop, remote);
+            backend.release(stop, Duration.ZERO);
+            var check =
+                    backend.claim(request.thread(), "direct", Duration.ofSeconds(30)).orElseThrow();
+            var cancelled = new ExecutionResult(ExecutionState.CANCELLED, null, null, null);
+            backend.acceptResult(check, local.executionId(), cancelled);
+            backend.release(check, Duration.ZERO);
+            assertTrue(backend.dispatchSchedule(request.thread()).isEmpty());
+            queue.receive(ExecutionMessages.event(remote, 1, cancelled));
+            var finalLease =
+                    backend.claim(request.thread(), "settle", Duration.ofSeconds(30)).orElseThrow();
+            assertFalse(backend.frame(finalLease).turn().recovery().retryAllowed());
+        }
+    }
+
+    @Test
+    void onlyCommittedCancellationParksTheTurnAndSurvivesALostFirstSend() throws Exception {
+        try (var records = open(directory.resolve("cancel.db"))) {
+            var backend = new TransactionalSessionBackend(records);
+            var brain = claimTools(backend, List.of(request.call()));
+            var admitted = backend.frame(brain).tools().get(0).request();
+            var sent = new ArrayList<Command>();
+            var queue = singleQueue("hands", records, backend, sent::add, Duration.ofMillis(1));
+            queue.stageBatch(brain, List.of(admitted));
+            backend.release(brain, Duration.ZERO);
+            backend.cancel(request.thread(), brain.turnId(), "cancel");
+            var stop =
+                    backend.claim(request.thread(), "stop", Duration.ofSeconds(30)).orElseThrow();
+            assertThrows(
+                    IllegalStateException.class,
+                    () ->
+                            backend.stageExecutionCancellation(
+                                    stop,
+                                    admitted,
+                                    tx -> {
+                                        throw new IllegalStateException("rollback");
+                                    }));
+            backend.release(stop, Duration.ZERO);
+            var next =
+                    backend.claim(request.thread(), "replacement", Duration.ofSeconds(30))
+                            .orElseThrow();
+            assertEquals(
+                    DurableException.Code.FENCED,
+                    assertThrows(
+                                    DurableException.class,
+                                    () -> queue.stageCancellation(stop, admitted))
+                            .code());
+            var command = queue.stageCancellation(next, admitted);
+            assertEquals(Kind.CANCEL, command.kind());
+            backend.release(next, Duration.ZERO);
+            assertTrue(backend.dispatchSchedule(request.thread()).isEmpty());
+            // Simulate process loss after staging but before publication.
+            var replacement =
+                    singleQueue("hands", records, backend, sent::add, Duration.ofMillis(1));
+            TimeUnit.MILLISECONDS.sleep(10);
+            replacement.tick(error -> fail(error));
+            assertTrue(sent.contains(command));
+            replacement.acknowledgeCancellation(command);
+            assertTrue(backend.dispatchSchedule(request.thread()).isEmpty());
+        }
+    }
+
     @Test
     void verifiedUnknownOutcomeFlowsThroughTheOriginalOutboxAndResultApplication() {
         try (var records = open(directory.resolve("reconciliation.db"))) {
             var backend = new TransactionalSessionBackend(records);
-            backend.create(
-                    new SessionSpec(
-                            request.session(),
-                            new ThreadBinding("independent-harness", "v1", "1"),
-                            DurableJson.value(null)));
-            var turn = backend.submit(request.thread(), "input", DurableJson.value("input"));
-            var brain =
-                    backend.claim(request.thread(), "brain", Duration.ofSeconds(30)).orElseThrow();
-            backend.commit(
-                    brain,
-                    new Commit(
-                            "intent",
-                            0,
-                            DurableJson.value("native-private"),
-                            List.of(request.call()),
-                            List.of(),
-                            List.of(),
-                            List.of(),
-                            TurnStatus.WAITING,
-                            null,
-                            null,
-                            null));
-            brain =
-                    backend.claim(request.thread(), "dispatch", Duration.ofSeconds(30))
-                            .orElseThrow();
+            var brain = claimTools(backend, List.of(request.call()));
             var admitted = backend.frame(brain).tools().get(0).request();
             backend.beginDispatch(brain, admitted.executionId());
             backend.release(brain, Duration.ZERO);
@@ -319,7 +416,7 @@ class QueuedExecutorTest {
                             reconciled.result(),
                             null));
             assertEquals(
-                    TurnStatus.SUCCEEDED, backend.turn(admitted.thread(), turn.turnId()).status());
+                    TurnStatus.SUCCEEDED, backend.turn(admitted.thread(), brain.turnId()).status());
             assertTrue(backend.execution(admitted.thread(), admitted.executionId()).applied());
         }
     }
@@ -948,27 +1045,60 @@ class QueuedExecutorTest {
     }
 
     @Test
-    void lateSendFailureDoesNotReleaseAnotherHostsPublication() throws InterruptedException {
+    void lateSendFailureDoesNotReleaseAnotherHostsPublication() {
         var publications = new ArrayList<Publication>();
         var controls = new ArrayList<Command>();
         var file = directory.resolve("publication-lease.db");
-        try (var records = open(file)) {
+        var now = new AtomicLong(1_000);
+        try (var database = open(file)) {
+            var records = withTransactionClock(database, now);
             var first = confirmedQueue(records, publications, controls);
             first.startExecution(request);
-            first.tick(error -> fail(error));
+            first.tick(request, error -> fail(error));
+            assertEquals(1, publications.size());
+            var original = publications.get(0);
             var replacement = confirmedQueue(records, publications, controls);
-            replacement.tick(error -> fail(error));
+            now.set(original.deadline() - 1);
+            replacement.tick(request, error -> fail(error));
             assertEquals(1, publications.size());
 
-            Thread.sleep(260);
-            replacement.tick(error -> fail(error));
+            now.set(original.deadline());
+            replacement.tick(request, error -> fail(error));
             assertEquals(2, publications.size());
-            assertEquals(publications.get(0).batch(), publications.get(1).batch());
-            first.publicationFailed(publications.get(0));
-            Thread.sleep(15);
-            replacement.tick(error -> fail(error));
+            var takeover = publications.get(1);
+            assertEquals(original.batch(), takeover.batch());
+            first.publicationFailed(original);
+            now.set(takeover.deadline() - 1);
+            replacement.tick(request, error -> fail(error));
             assertEquals(2, publications.size());
+
+            now.set(takeover.deadline());
+            replacement.tick(request, error -> fail(error));
+            assertEquals(3, publications.size());
+            assertEquals(original.batch(), publications.get(2).batch());
         }
+    }
+
+    private RecordStore withTransactionClock(RecordStore database, AtomicLong now) {
+        var records = mock(RecordStore.class);
+        doAnswer(
+                        call -> {
+                            String scope = call.getArgument(0);
+                            Function<RecordStore.Transaction, Object> action = call.getArgument(1);
+                            return database.transaction(
+                                    scope,
+                                    tx -> {
+                                        var timed =
+                                                mock(
+                                                        RecordStore.Transaction.class,
+                                                        delegatesTo(tx));
+                                        doReturn(now.get()).when(timed).now();
+                                        return action.apply(timed);
+                                    });
+                        })
+                .when(records)
+                .transaction(any(), any());
+        return records;
     }
 
     private QueuedExecutor confirmedQueue(

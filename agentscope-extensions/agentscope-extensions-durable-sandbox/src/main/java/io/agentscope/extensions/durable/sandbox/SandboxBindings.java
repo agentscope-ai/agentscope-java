@@ -214,10 +214,9 @@ public final class SandboxBindings implements AutoCloseable {
         return new Builder();
     }
 
-    /** The tool target contains the neutral Sandbox operation under "operation". */
+    /** Adapt a declared sandbox tool to a specific resource. */
     public Executor executor(Binding resource, ToolBinding tool) {
-        String operation =
-                DurableJson.text(tool.target().required("operation").asText(), "Sandbox operation");
+        String operation = SandboxOperation.operation(tool);
         return new Executor() {
             private void verify(ExecutionRequest request) {
                 tool.verify(request);

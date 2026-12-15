@@ -16,7 +16,10 @@
 package io.agentscope.core.state;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -25,6 +28,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionMode;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -155,6 +159,78 @@ class AgentStateTest {
         assertEquals(
                 original.getPermissionContext().getMode(),
                 decoded.getPermissionContext().getMode());
+    }
+
+    @Test
+    void finalAnswerRetryRoundTripsAndStaysAbsentWhenNone() throws Exception {
+        AgentState plain = AgentState.builder().build();
+        String json = mapper.writeValueAsString(plain);
+        assertFalse(json.contains("\"final_answer_retry\""), () -> json);
+        assertNull(mapper.readValue(json, AgentState.class).getFinalAnswerRetry());
+        assertNull(
+                mapper.readValue("{\"session_id\":\"only-id\"}", AgentState.class)
+                        .getFinalAnswerRetry(),
+                "a state stored before the property existed decodes as none pending");
+
+        plain.setFinalAnswerRetry(
+                List.of(
+                        Msg.builder().role(MsgRole.ASSISTANT).textContent("draft").build(),
+                        Msg.builder().role(MsgRole.USER).textContent("fix").build()));
+
+        AgentState decoded = mapper.readValue(mapper.writeValueAsString(plain), AgentState.class);
+        assertEquals(
+                List.of(MsgRole.ASSISTANT, MsgRole.USER),
+                decoded.getFinalAnswerRetry().stream().map(Msg::getRole).toList());
+        assertEquals(
+                List.of("draft", "fix"),
+                decoded.getFinalAnswerRetry().stream().map(Msg::getTextContent).toList());
+
+        // The way stores and the journal move state around.
+        AgentState restored = AgentState.fromJsonString(plain.toJson());
+        assertEquals(
+                List.of("draft", "fix"),
+                restored.getFinalAnswerRetry().stream().map(Msg::getTextContent).toList(),
+                "through the state's own JSON codec");
+    }
+
+    @Test
+    void builderCarriesFinalAnswerRetryAndEqualitySeesIt() {
+        List<Msg> transcript = List.of(Msg.builder().role(MsgRole.USER).textContent("fix").build());
+
+        // The builder is how state is copied field by field: it must not drop the transcript.
+        AgentState pending =
+                AgentState.builder()
+                        .sessionId("s")
+                        .replyId("r")
+                        .finalAnswerRetry(transcript)
+                        .build();
+        assertEquals(transcript, pending.getFinalAnswerRetry());
+
+        // Copies that share everything else — the sub-contexts are compared by identity — so
+        // the transcript is the only possible difference.
+        AgentState sameTranscript =
+                copyOf(pending).finalAnswerRetry(new ArrayList<>(transcript)).build();
+        AgentState noTranscript = copyOf(pending).build();
+        assertEquals(pending, sameTranscript);
+        assertNotEquals(pending, noTranscript, "a pending transcript is part of the state's value");
+        assertNotEquals(pending.hashCode(), noTranscript.hashCode());
+    }
+
+    /** A builder carrying every field of {@code state} except the pending transcript. */
+    private static AgentState.Builder copyOf(AgentState state) {
+        return AgentState.builder()
+                .sessionId(state.getSessionId())
+                .threadId(state.getThreadId())
+                .userId(state.getUserId())
+                .summary(state.getSummary())
+                .context(state.getContext())
+                .replyId(state.getReplyId())
+                .curIter(state.getCurIter())
+                .shutdownInterrupted(state.isShutdownInterrupted())
+                .permissionContext(state.getPermissionContext())
+                .toolContext(state.getToolContext())
+                .tasksContext(state.getTasksContext())
+                .planModeContext(state.getPlanModeContext());
     }
 
     @Test

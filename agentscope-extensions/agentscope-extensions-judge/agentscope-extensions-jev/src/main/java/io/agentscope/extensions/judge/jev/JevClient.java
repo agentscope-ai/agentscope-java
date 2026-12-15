@@ -108,7 +108,8 @@ public final class JevClient {
                 request.model() == null || request.model().isBlank() ? model : request.model();
 
         SystemOneRequest payload =
-                new SystemOneRequest(request.state(), effectiveModel, request.questions());
+                new SystemOneRequest(
+                        request.state(), effectiveModel, request.questions(), request.assets());
 
         String body;
         try {
@@ -117,19 +118,21 @@ public final class JevClient {
             throw new JevException("Failed to serialize System One request", e);
         }
 
-        HttpRequest httpRequest =
+        HttpRequest.Builder httpRequest =
                 HttpRequest.builder()
                         .url(systemOneUrl())
                         .method("POST")
                         .header("Authorization", "Bearer " + apiKey)
                         .header("Accept", "application/json")
                         .header("Content-Type", "application/json")
-                        .body(body)
-                        .build();
+                        .body(body);
+        if (!payload.assets().isEmpty()) {
+            httpRequest.header("TypeSafe-Danger-Zone-Images", "true");
+        }
 
         HttpResponse response;
         try {
-            response = transport.execute(httpRequest);
+            response = transport.execute(httpRequest.build());
         } catch (HttpTransportException e) {
             throw new JevException(
                     "System One transport failed",
@@ -297,6 +300,9 @@ public final class JevClient {
                 throw new IllegalArgumentException("question ids must not be blank");
             }
             validateQuestion(id, entry.getValue());
+            if (entry.getValue() instanceof BoxQuestion && request.assets().isEmpty()) {
+                throw new IllegalArgumentException("box question '" + id + "' requires an image");
+            }
         }
     }
 
@@ -306,6 +312,8 @@ public final class JevClient {
         }
         if (question instanceof NoulQuestion noul) {
             requireInstructions(id, noul.instructions());
+        } else if (question instanceof BoxQuestion box) {
+            requireInstructions(id, box.instructions());
         } else if (question instanceof ChoiceQuestion choice) {
             requireInstructions(id, choice.instructions());
             if (choice.criteria() == null) {
@@ -371,6 +379,9 @@ public final class JevClient {
         if (question instanceof ScoreQuestion && !(answer instanceof ScoreAnswer)) {
             throw mismatch(id, "score");
         }
+        if (question instanceof BoxQuestion && !(answer instanceof BoxAnswer)) {
+            throw mismatch(id, "box");
+        }
 
         if (answer instanceof NoulAnswer noul) {
             requireProbability(id, noul.noul());
@@ -378,7 +389,24 @@ public final class JevClient {
             validateChoiceAnswer(id, (ChoiceQuestion) question, choice);
         } else if (answer instanceof ScoreAnswer score) {
             validateScoreAnswer(id, (ScoreQuestion) question, score);
+        } else if (answer instanceof BoxAnswer box) {
+            validateBoxAnswer(id, box);
         }
+    }
+
+    private static void validateBoxAnswer(String id, BoxAnswer answer) {
+        BoxAnswer.Box box = answer.box();
+        if (box == null
+                || !validSpan(box.top(), box.bottom())
+                || !validSpan(box.left(), box.right())) {
+            throw new JevException(
+                    "System One answer for question '" + id + "' contains an invalid box");
+        }
+        requireConfidence(id, answer.confidence());
+    }
+
+    private static boolean validSpan(Double start, Double end) {
+        return start != null && end != null && 0 <= start && start < end && end <= 1;
     }
 
     private static JevException mismatch(String id, String expectedType) {

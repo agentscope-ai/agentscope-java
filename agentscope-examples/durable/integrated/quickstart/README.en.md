@@ -1,51 +1,36 @@
-# Quickstart scenario
+# Local Durable quick start
 
-[简体中文](README.md) · [Back to overview](../../README.en.md)
+[简体中文](README.md) · [Back to examples](../../README.en.md)
 
-This scenario puts an AgentScope `ReActAgent`, `DurableRuntime`, and local file Backend in one
-Spring Boot process. It is the smallest integration and recovery example. Its deterministic offline
-model needs no API key.
+The example connects `HarnessAgent` to `DurableRuntime` through `AgentScopeAdapter.forHarness`. SQLite stores Sessions and Turns. Spring Boot provides the command-line entry point. The offline model returns `Durable hello` and needs no API key.
 
-```mermaid
-sequenceDiagram
-    participant App as Spring Boot
-    participant Session
-    participant Runtime
-    participant Agent as ReActAgent
-    participant Store as LocalBackend
-    App->>Session: submit(requestId, "hello")
-    Session->>Store: idempotently admit Turn
-    Runtime->>Agent: execute Run
-    Agent-->>Store: session journal + model call + result
-    Store-->>App: turn.succeeded + cursor
-```
+## Run
 
-`QuickstartExample`:
-
-1. Uses `AgentScopeAdapter.forReAct` to return an Agent builder for each invocation; the adapter
-   injects the native Thread Journal and builds the Agent.
-2. Observes the initial snapshot and incremental events through `session.observe`, submits the Turn,
-   and starts the Runtime.
-3. Checks observable evidence through `turn.listRuns` and `turn.listModelCalls`.
-4. On another start with the same `namespace/sessionId/requestId`, receives the original Turn without
-   another model invocation.
-
-Run:
+With JDK 17 or later and Maven, run this command from the repository root.
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
 ```
 
-The script starts two separate Spring Boot processes against one data directory. Both outputs must
-contain the same Turn ID and `SUCCEEDED`; the first has `modelInvocations=1`, the second has `0`, and
-the Run and model-call records remain queryable. To inspect persistent data, run the JAR directly
-with a fixed `--durable.quickstart.data-directory`.
+[QuickstartExample.java](src/main/java/io/agentscope/durable/examples/quickstart/QuickstartExample.java) contains the agent factory, submission, Session event subscription and recovery logic. The script creates a temporary data directory and starts three JVMs in sequence.
 
-To delegate work from a Turn to background workers, declare the workers on the router and register its root definition with the same `DurableRuntime`. The [Durable guide](../../../../docs/dev/en/docs/harness/durable.md#detached-jobs) shows the setup for local and remote workers.
+| Launch | Action | Expected output |
+| --- | --- | --- |
+| 1 | Call `createSession` and `submit`, keep the printed `turn` and close the runtime | `status=QUEUED`, `modelInvocations=0` |
+| 2 | Reopen the data directory, call `getSession` and `getTurn`, subscribe to the snapshot and events, then call `runtime.start()` and `turn.await(...)` | Same `turn`, `status=SUCCEEDED`, `modelInvocations=1` |
+| 3 | Read the saved answer and execution history by the same Turn ID | `answer=Durable hello`, `modelInvocations=0` |
 
-## Module and configuration
+## Manual run and configuration
 
-Standalone Maven module `agentscope-durable-example-quickstart`, packaged as
-`agentscope-examples/durable/integrated/quickstart/target/agentscope-durable-example-quickstart.jar`. The configuration prefix is `durable.quickstart`
-with properties `data-directory`, `namespace`, `session-id`, `request-id`, `timeout`. Defaults live in `src/main/resources/application.yml`; override them with
-command-line arguments, environment variables, or an external `application.yml`.
+After Maven builds the `agentscope-durable-example-quickstart` module, run its JAR directly to retain the data. Run these commands from the repository root and use a fresh directory for the first launch. Set `TURN_ID` to the value printed by that launch.
+
+```sh
+jar=agentscope-examples/durable/integrated/quickstart/target/agentscope-durable-example-quickstart.jar
+java -jar "$jar" --durable.quickstart.data-directory=./durable-demo --durable.quickstart.start-runtime=false
+TURN_ID='turn value from the first launch'
+java -jar "$jar" --durable.quickstart.data-directory=./durable-demo --durable.quickstart.turn-id="$TURN_ID"
+```
+
+The JAR submits and executes by default. Options under `durable.quickstart` include `data-directory`, `namespace`, `session-id`, `request-id`, `timeout`, `start-runtime` (default true) and `turn-id` (optional). Supplying `turn-id` opens an existing Turn on the main Thread. Omitting it and reusing the same request ID and input retrieves the original submission.
+
+To delegate work from a Turn to background workers, declare the workers on the router and register its root definition with the same `DurableRuntime`. The [Durable guide](../../../../docs/dev/en/docs/durable/applications/super-agent.md#detached-jobs) shows the setup for local and remote workers.
