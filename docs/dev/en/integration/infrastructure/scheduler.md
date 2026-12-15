@@ -21,6 +21,14 @@ The SPI lives in `agentscope-extensions-scheduler-common` so you can plug in oth
 
 Each trigger creates a fresh Agent instance for execution to avoid leaked state.
 
+For manual execution, subscribe to the `Mono` returned by `task.run(...)`, for example with `task.run(input).block()` in blocking application code. Each subscription, including a retry, checks for task cancellation, creates a fresh Agent and increments the execution count once the agent call is successfully assembled. The attempt still counts if the subscriber cancels before the model runs. Preparing a publisher without subscribing leaves the count unchanged.
+
+Cancelling the task prevents subsequent subscriptions from starting, including subscriptions to a publisher prepared before cancellation. It does not by itself interrupt an agent call already in progress.
+
+`run(...)` validates the required name, system prompt, and model before returning the publisher. It captures the task's configured hooks and tool registrations for all subscriptions and retries of that publisher. Call `run(...)` again to pick up changes to the task configuration.
+
+Each new Agent reads the global system hooks when it is constructed, so a retry of the same publisher can observe changes to those hooks. The application retains ownership of model, hook, and tool objects. Configure their mutable state safely before use because the snapshot does not deep-copy them.
+
 ## Quartz mode
 
 ### Add the dependency
