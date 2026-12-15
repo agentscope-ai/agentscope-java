@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.formatter;
 
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.AudioBlock;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
@@ -39,6 +40,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -90,6 +92,42 @@ public abstract class AbstractBaseFormatter<TReq, TResp, TParams>
     }
 
     protected abstract List<TReq> doFormat(List<Msg> msgs);
+
+    /**
+     * Project a batch onto protocols that carry one tool call ID per message. Keep canonical
+     * history intact, including assistant messages containing provider-side tool blocks.
+     * Protocols supporting a list of results natively need no projection.
+     */
+    protected static List<Msg> expandToolResults(List<Msg> messages) {
+        List<Msg> expanded = null;
+        var iterator = messages.listIterator();
+        while (iterator.hasNext()) {
+            Msg message = iterator.next();
+            List<ToolResultBlock> results =
+                    message.getRole() == MsgRole.TOOL && message.getContent().size() > 1
+                            ? message.getContentBlocks(ToolResultBlock.class)
+                            : List.of();
+            if (results.size() < 2) {
+                if (expanded != null) expanded.add(message);
+                continue;
+            }
+            if (expanded == null) {
+                expanded = new ArrayList<>(messages.subList(0, iterator.previousIndex()));
+            }
+            // Keep the original cache boundary on the last result only.
+            Msg prefix = message;
+            if (Boolean.TRUE.equals(PromptCacheMetadata.directive(message))) {
+                var metadata = new HashMap<>(message.getMetadata());
+                metadata.put(MessageMetadataKeys.CACHE_CONTROL, false);
+                prefix = message.withMetadata(metadata);
+            }
+            for (int i = 0; i < results.size(); i++) {
+                Msg source = i == results.size() - 1 ? message : prefix;
+                expanded.add(source.withContent(List.of(results.get(i))));
+            }
+        }
+        return expanded == null ? messages : expanded;
+    }
 
     /**
      * Format AgentScope messages using request-scoped generation options.

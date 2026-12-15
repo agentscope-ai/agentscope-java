@@ -28,13 +28,16 @@ import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.ModelExecutionStore;
 import io.agentscope.durable.ModelExecutionStore.Lease;
+import io.agentscope.durable.ModelExecutions.Key;
 import io.agentscope.durable.ModelExecutions.Outcome;
 import io.agentscope.durable.ModelExecutions.Status;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -71,7 +74,14 @@ public final class ModelWorker implements AutoCloseable {
     private Disposable loop;
 
     public ModelWorker(ModelExecutionStore store, String route, ModelExecutor executor) {
-        this(store, route, executor, Duration.ofSeconds(30), Duration.ofMillis(100));
+        this(
+                store,
+                route,
+                executor,
+                Duration.ofSeconds(30),
+                store.wakeups() instanceof ModelExecutionStore.Notifications
+                        ? Duration.ofSeconds(2)
+                        : Duration.ofMillis(100));
     }
 
     public ModelWorker(
@@ -103,18 +113,24 @@ public final class ModelWorker implements AutoCloseable {
     public synchronized void start() {
         if (closed.get()) throw new IllegalStateException("Model Worker is closed");
         if (loop != null) return;
-        Sinks.Many<Long> hints = Sinks.many().multicast().directBestEffort();
+        Sinks.Many<Optional<Key>> hints =
+                Sinks.many().unicast().onBackpressureBuffer(new ArrayBlockingQueue<>(64));
         try {
-            listener = store.wakeups().subscribe(session -> hints.tryEmitNext(0L));
+            // Bound queued hints even when the provider stalls. Discovery repairs overflow.
+            listener = store.subscribeReady(route, hints::tryEmitNext);
         } catch (RuntimeException error) {
             report(error);
         }
         loop =
-                Flux.merge(Flux.interval(Duration.ZERO, pollInterval), hints.asFlux())
-                        .onBackpressureDrop()
+                Flux.merge(
+                                1,
+                                Flux.interval(Duration.ZERO, pollInterval)
+                                        .onBackpressureDrop()
+                                        .map(ignored -> Optional.<Key>empty()),
+                                hints.asFlux())
                         .concatMap(
-                                ignored ->
-                                        Mono.fromRunnable(this::tick)
+                                key ->
+                                        Mono.fromRunnable(() -> tick(key))
                                                 .subscribeOn(Schedulers.boundedElastic())
                                                 .onErrorResume(
                                                         error -> {
@@ -127,10 +143,14 @@ public final class ModelWorker implements AutoCloseable {
 
     /** Processes at most one execution on the calling worker thread. */
     public void tick() {
+        tick(Optional.empty());
+    }
+
+    private void tick(Optional<Key> hint) {
         if (closed.get() || !active.compareAndSet(false, true)) return;
         try {
-            for (var key : store.ready(route, 16)) {
-                var lease = store.claim(key, UUID.randomUUID().toString(), leaseDuration);
+            for (var key : hint.map(List::of).orElseGet(() -> store.ready(route, 16))) {
+                var lease = store.claim(key, route, UUID.randomUUID().toString(), leaseDuration);
                 if (lease.isPresent()) {
                     execute(lease.get());
                     return;

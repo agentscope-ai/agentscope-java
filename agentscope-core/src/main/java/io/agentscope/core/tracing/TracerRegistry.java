@@ -153,7 +153,7 @@ public class TracerRegistry {
      * <p>New code should register an OpenTelemetry SDK globally and attach {@link
      * OtelTracingMiddleware} to the agent instead.
      */
-    public static void register(Tracer tracer) {
+    public static synchronized void register(Tracer tracer) {
         TracerRegistry.tracer = tracer;
         if (tracer instanceof NoopTracer) {
             disableTracingHook();
@@ -163,10 +163,31 @@ public class TracerRegistry {
     }
 
     public static void resetToNoop() {
-        Tracer previousTracer = TracerRegistry.tracer;
-        TracerRegistry.tracer = new NoopTracer();
-        disableTracingHook();
+        Tracer previousTracer;
+        synchronized (TracerRegistry.class) {
+            previousTracer = TracerRegistry.tracer;
+            TracerRegistry.tracer = new NoopTracer();
+            disableTracingHook();
+        }
         previousTracer.shutdown();
+    }
+
+    /**
+     * Resets to noop and shuts down the tracer only if its identity matches {@code expected}.
+     *
+     * @param expected the tracer to reset
+     * @return false if the registry has been replaced by another tracer, true if reset
+     */
+    public static boolean resetToNoop(Tracer expected) {
+        synchronized (TracerRegistry.class) {
+            if (TracerRegistry.tracer != expected) {
+                return false;
+            }
+            TracerRegistry.tracer = new NoopTracer();
+            disableTracingHook();
+        }
+        expected.shutdown();
+        return true;
     }
 
     public static Tracer get() {

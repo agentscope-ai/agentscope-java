@@ -69,7 +69,16 @@ final class AgentRunMcpChannel implements AutoCloseable {
                         .timeout(Duration.ofSeconds(Math.max(60, opt.getReadTimeoutSeconds())))
                         .protocolVersions("2024-11-05", "2025-03-26")
                         .buildSync();
-        c.initialize().block();
+        try {
+            c.initialize().block();
+        } catch (Throwable t) {
+            try {
+                c.close();
+            } catch (Exception suppressed) {
+                t.addSuppressed(suppressed);
+            }
+            throw t;
+        }
         this.client = c;
     }
 

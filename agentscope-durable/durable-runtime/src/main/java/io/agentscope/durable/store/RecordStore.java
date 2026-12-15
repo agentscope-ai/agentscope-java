@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -37,6 +38,9 @@ public interface RecordStore extends AutoCloseable {
     default Capabilities capabilities() {
         return new Capabilities("custom", false, false);
     }
+
+    /** Bound abandoned idle transactions by the shortest lease served by this store. */
+    default void boundIdleTransactionTime(java.time.Duration leaseDuration) {}
 
     default SessionEventPush sessionEventPush() {
         return null;
@@ -203,6 +207,11 @@ public interface RecordStore extends AutoCloseable {
         for (var scope : scopes)
             results.add(transaction(scope, operation, scope, tx -> change.apply(scope, tx)));
         return results;
+    }
+
+    /** Includes deferred work. Empty means the store has no queue inspection index. */
+    default Optional<Boolean> hasScheduledWork(String queue) {
+        return Optional.empty();
     }
 
     /** Indexed, bounded discovery using authoritative store time; does not grant ownership. */

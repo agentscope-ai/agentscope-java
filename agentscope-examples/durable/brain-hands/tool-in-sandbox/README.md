@@ -53,7 +53,7 @@ Broker ACL 与认证；这不是生产凭据配置。
 两个应用默认使用 `mq-namespace=durable-sandbox`，与 MCP 工具场景隔离。
 可用 `durable.brain-hands-tool-in-sandbox.receive-wait` 配置 Brain 的 dispatch 长轮询
 等待时间，默认值为 `1s`。按
-[Durable LiteTopic 配置](../../../../docs/dev/zh/docs/harness/durable.md) 创建以下 Topic。
+[Durable LiteTopic 配置](../../../../docs/dev/zh/docs/durable/index.md) 创建以下 Topic。
 
 - `durable-sandbox-turn-ready`（NORMAL）
 - `durable-sandbox-turn-signal`

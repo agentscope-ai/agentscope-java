@@ -136,10 +136,14 @@ public final class RemoteSubagentWebhookHandler {
                 return false;
             byte[] expected = DurableWebhookPublisher.sign(secret, id + "." + time + "." + body);
             for (String signature : signatures.split(" ")) {
-                if (signature.startsWith("v1,")
-                        && MessageDigest.isEqual(
-                                expected, Base64.getDecoder().decode(signature.substring(3))))
-                    return true;
+                if (!signature.startsWith("v1,")) continue;
+                byte[] decoded;
+                try {
+                    decoded = Base64.getDecoder().decode(signature.substring(3));
+                } catch (IllegalArgumentException malformed) {
+                    continue;
+                }
+                if (MessageDigest.isEqual(expected, decoded)) return true;
             }
             return false;
         } catch (IllegalArgumentException invalid) {

@@ -3,7 +3,7 @@
 [中文](public-interaction-contract.md)
 
 Executable formats are in [schema.json](schema.json); the
-[Java usage guide](../../docs/dev/en/docs/harness/durable.md) covers application integration.
+[Java usage guide](../../docs/dev/en/docs/durable/index.md) covers application integration.
 Only the current contract is supported: no old entry points, conversion, dual protocol or
 compatibility paths. Reject version mismatches while preserving idempotency, fencing and recovery.
 
@@ -58,6 +58,9 @@ entries can appear on subsequent pages.
 | listTurns / history | session, threadId, cursor, limit | TurnPage / HistoryPage, Thread admission order / first-message order |
 | submit | session, threadId, requestId, input | TurnReceipt(thread, requestId, turnId) |
 | getTurn | session, threadId, turnId | TurnView |
+| getThreadState | session, threadId, name | Latest Thread-owned business value, definition version and revision, or null before its first write |
+| getUsage | session, optionally narrowed by threadId, turnId and runId | Calls, requests, retries and known tokens by provider, model and purpose, with tool reports kept separate |
+| getTaskGraph | session, threadId, turnId | Blockers, Runs, Steps, model calls, tool positions and delegation links at one committed revision |
 | getTurnProgress | session, threadId, turnId | TurnProgress with a consistent cursor, blockers and retained verification facts |
 | getJob | session, parent threadId, jobId, nullable turnId | JobView with the child Turn, waits and interaction IDs. Remote jobs include the last observed remote state and its confirmation flag |
 | listJobs | session, parent threadId, nullable status, cursor, limit | JobPage scoped to the originating Thread. Status filters local child Turns |
@@ -67,12 +70,13 @@ entries can appear on subsequent pages.
 | getModelCall / listModelCalls | session, threadId, turnId, runId, modelCallId / nullable stepId, cursor, limit | ModelCallView / ModelCallPage; read-only request provenance and usage |
 | control | session, threadId, command | CommandReceipt including requestId, turnId, operation, status, cursor, and acceptedAt for accepted commands |
 | cancelActiveTurns | session, requestId, optional threadId | ActiveTurnCancellation with the selected started Turn identities and acceptance time |
-| interactions | session, threadId, turnId | Pending Interactions for that Turn |
+| interactions | session, threadId, turnId, optional answerableOnly | Pending interactions by default. Set true for requests still open to manual responses. Submission checks for conflicts again |
 | snapshot | session, optional filter | Scoped Snapshot consistent with sequence/cursor |
 | events | session, cursor, limit, optional filter | EventPage with events, cursor, highWatermark, scannedSequence, and highWatermarkSequence |
 | eventsBefore | session, cursor, limit | EventPage newest first, strictly before the cursor. A null cursor starts at the latest retained event |
 | getToolExecution | session, threadId, turnId, and exactly one of callId or executionId | Committed tool execution view |
 | checkpoints | session, threadId, after, limit | CheckpointMetadata list; after is a Thread checkpoint position, not event cursor |
+| checkpointHistory | session, threadId, after, limit | Same pagination. Returns metadata, settled and eligibility. CANDIDATE requires validation at restore time. Other values are UNSETTLED, RESTRICTED, INCOMPATIBLE_BINDING and RESTORER_UNAVAILABLE |
 | restore | session, threadId, position, expectedPosition, requestId | CommitReceipt |
 | fork | session, threadId, position, target (ThreadKey), requestId | ThreadView; another Thread in the same namespace, inheriting the source binding |
 | forkSession | session, threadId, position, target (SessionKey), requestId | SessionView; a new Session in the same namespace whose main Thread inherits the source binding and selected checkpoint |
@@ -93,6 +97,10 @@ use `forkSession` for a new destination. It commits the Session and its baseline
 The original request can be retried against that destination after a lost response.
 Authorize namespace listings and every Session operation; fork
 checks source and target separately. Cursors do not replace authorization.
+
+`getUsage` reads a committed snapshot. `total` and `models` cover the same consumption.
+A `model.call.started` event with `collecting=true` receives a queued reply. The dispatch Run owns the call count and the receiving Run owns the reported tokens.
+`tools` counts each tool call once by name and takes the latest `usage` reported via `tool.call.updated`, separately from model totals.
 
 Model calls are diagnostic records under Run/Step, with no new scheduling or control object.
 `model.call.started/ended` describe logical calls; `model.request.started/usage/ended` describe
