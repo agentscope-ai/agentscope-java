@@ -30,6 +30,7 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
 import java.util.List;
 
@@ -52,6 +53,7 @@ public class FilesystemTool {
     private final AbstractFilesystem abstractFilesystem;
     private final WorkspacePathNormalizer pathNormalizer;
     private final int readFileMaxChars;
+    private final CompactionConfig.TruncateArgsConfig truncateArgsConfig;
 
     public FilesystemTool(AbstractFilesystem abstractFilesystem) {
         this(abstractFilesystem, null);
@@ -73,6 +75,23 @@ public class FilesystemTool {
             AbstractFilesystem abstractFilesystem,
             WorkspacePathNormalizer pathNormalizer,
             int readFileMaxChars) {
+        this(abstractFilesystem, pathNormalizer, readFileMaxChars, null);
+    }
+
+    /**
+     * Creates file tools with an application-defined read page limit and optional argument
+     * truncation config used to reject echoed history-omission placeholders on write/edit.
+     *
+     * @param readFileMaxChars maximum Unicode code points per page, at least {@link
+     *     #DEFAULT_READ_CHARS}
+     * @param truncateArgsConfig active argument truncation configuration, or {@code null}
+     * @throws IllegalArgumentException if the limit is smaller than the default page size
+     */
+    public FilesystemTool(
+            AbstractFilesystem abstractFilesystem,
+            WorkspacePathNormalizer pathNormalizer,
+            int readFileMaxChars,
+            CompactionConfig.TruncateArgsConfig truncateArgsConfig) {
         if (readFileMaxChars < DEFAULT_READ_CHARS) {
             throw new IllegalArgumentException(
                     "readFileMaxChars must be at least " + DEFAULT_READ_CHARS);
@@ -80,6 +99,7 @@ public class FilesystemTool {
         this.abstractFilesystem = abstractFilesystem;
         this.pathNormalizer = pathNormalizer;
         this.readFileMaxChars = readFileMaxChars;
+        this.truncateArgsConfig = truncateArgsConfig;
     }
 
     static final int MAX_LISTING_ENTRIES = 200;
@@ -295,6 +315,18 @@ public class FilesystemTool {
             @ToolParam(name = "path", description = "Target file path") String path,
             @ToolParam(name = "content", description = "File content to write") String content) {
         String normalizedPath = norm(path, runtimeContext);
+        ToolResultBlock placeholderError =
+                OmittedArgGuard.rejectIfPlaceholder(
+                        content,
+                        truncateArgsConfig,
+                        "write_file",
+                        "content",
+                        normalizedPath,
+                        "Read the file from workspace, reissue with the complete unabbreviated"
+                                + " content, or write it in smaller chunks.");
+        if (placeholderError != null) {
+            return placeholderError;
+        }
         WriteResult r = abstractFilesystem.write(runtimeContext, normalizedPath, content);
         if (r.isSuccess()) {
             return ToolResultBlock.success("Written to " + r.path());
@@ -336,6 +368,18 @@ public class FilesystemTool {
                     Boolean replaceAll) {
         boolean shouldReplaceAll = Boolean.TRUE.equals(replaceAll);
         String normalizedPath = norm(path, runtimeContext);
+        ToolResultBlock placeholderError =
+                OmittedArgGuard.rejectIfPlaceholder(
+                        newString,
+                        truncateArgsConfig,
+                        "edit_file",
+                        "new_string",
+                        normalizedPath,
+                        "Read the file from workspace, reissue with the complete unabbreviated"
+                                + " content, or apply edits in smaller chunks.");
+        if (placeholderError != null) {
+            return placeholderError;
+        }
         EditResult r =
                 abstractFilesystem.edit(
                         runtimeContext, normalizedPath, oldString, newString, shouldReplaceAll);

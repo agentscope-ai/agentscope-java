@@ -367,7 +367,10 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                                 "memory",
                                 shellWorkspace ? "harness:memory" : "workspace:MEMORY.md",
                                 memoryContent),
-                        new ContextItem("knowledge", "workspace:knowledge", knowledgeBlock),
+                        new ContextItem(
+                                "knowledge",
+                                HarnessContextBuilder.KNOWLEDGE_SOURCE_ID,
+                                knowledgeBlock),
                         new ContextItem(
                                 "additional", "workspace:additional-files", additionalBlock)));
     }

@@ -18,6 +18,7 @@ package io.agentscope.durable;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
+import io.agentscope.durable.DurableTypes.CheckpointCandidate;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
 import io.agentscope.durable.DurableTypes.CheckpointView;
 import io.agentscope.durable.DurableTypes.CommandReceipt;
@@ -137,6 +138,14 @@ public interface SessionBackend extends AutoCloseable {
 
     ThreadView createThread(ThreadSpec specification);
 
+    /** Read committed consumption in one scope. Model admission skips tool projections. */
+    DurableUsage usage(
+            SessionKey session, String threadId, String turnId, String runId, boolean includeTools);
+
+    TurnTaskGraph taskGraph(ThreadKey key, String turnId);
+
+    ThreadState.Stored threadState(ThreadKey key, String name);
+
     ThreadView thread(ThreadKey key);
 
     ThreadPage threads(SessionKey session, String cursor, int limit);
@@ -154,6 +163,12 @@ public interface SessionBackend extends AutoCloseable {
     DurableTypes.HistoryPage history(ThreadKey session, String cursor, int limit);
 
     List<DurableTypes.Interaction> interactions(ThreadKey session, String turnId);
+
+    /** Pending interactions that can still accept a manual response in this snapshot. */
+    default List<DurableTypes.Interaction> answerableInteractions(ThreadKey key, String turnId) {
+        throw new DurableException(
+                DurableException.Code.INCOMPATIBLE, "Answerable interactions are not supported");
+    }
 
     DurableTypes.CommandReceipt control(ThreadKey session, DurableTypes.ControlCommand command);
 
@@ -272,6 +287,39 @@ public interface SessionBackend extends AutoCloseable {
 
     default ClaimOutcome claimOutcome(TurnDispatch dispatch, String owner, Duration duration) {
         throw new UnsupportedOperationException("This backend does not host execution");
+    }
+
+    /** Claims using the recovery policy pinned when a Turn first starts. */
+    default ClaimOutcome claimOutcome(
+            ThreadKey thread, String owner, Duration duration, DurableTypes.RecoveryPolicy policy) {
+        return claimOutcome(thread, owner, duration);
+    }
+
+    default ClaimOutcome claimOutcome(
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy) {
+        return claimOutcome(dispatch, owner, duration);
+    }
+
+    /** Persist the execution host's guarantees in the same transaction that activates a Turn.
+     * Custom stores must support this contract before hosting adapters with restricted features.
+     */
+    default ClaimOutcome claimForExecution(
+            ThreadKey thread,
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy,
+            HarnessAdapter.Features features) {
+        if (!features.supplementalInputs() || !features.modelAccounting())
+            throw new DurableException(
+                    DurableException.Code.INCOMPATIBLE,
+                    "Backend does not support restricted Harness features");
+        return dispatch == null
+                ? claimOutcome(thread, owner, duration, policy)
+                : claimOutcome(dispatch, owner, duration, policy);
     }
 
     /** Indexed backlog of dispatches whose publication is not yet confirmed. */
@@ -469,6 +517,13 @@ public interface SessionBackend extends AutoCloseable {
                 DurableException.Code.INCOMPATIBLE, "Local dispatch storage required");
     }
 
+    /** Persist an outbox cancellation and its event wait in the same fenced Thread write. */
+    default <T> T stageExecutionCancellation(
+            Lease lease, ExecutionRequest request, Function<RecordStore.Transaction, T> stage) {
+        throw new DurableException(
+                DurableException.Code.INCOMPATIBLE, "Local cancellation storage required");
+    }
+
     record ExecutionUpdate(List<ExecutionMessages.Event> accepted, DispatchSchedule schedule) {}
 
     /** Commits transport receipt progress and applies its contiguous events in one Thread write. */
@@ -480,6 +535,9 @@ public interface SessionBackend extends AutoCloseable {
     }
 
     void acceptResult(ThreadKey session, String executionId, ExecutionResult result);
+
+    /** Persist a nonterminal direct executor observation under the active Brain lease. */
+    void acceptResult(Lease lease, String executionId, ExecutionResult result);
 
     void signal(ThreadKey session, String turnId, Signal signal);
 
@@ -504,6 +562,12 @@ public interface SessionBackend extends AutoCloseable {
     EventPage eventsBefore(ThreadKey thread, String cursor, int limit);
 
     List<CheckpointMetadata> checkpoints(ThreadKey session, long after, int limit);
+
+    /** Inspect settlement and binding in storage. The serving Runtime also checks its restorers. */
+    default List<CheckpointCandidate> checkpointHistory(ThreadKey key, long after, int limit) {
+        throw new DurableException(
+                DurableException.Code.INCOMPATIBLE, "Checkpoint eligibility is not supported");
+    }
 
     CheckpointView checkpoint(ThreadKey session, long position);
 

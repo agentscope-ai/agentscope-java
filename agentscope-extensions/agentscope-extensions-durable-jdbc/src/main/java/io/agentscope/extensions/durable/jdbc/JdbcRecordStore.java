@@ -41,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
@@ -147,6 +148,16 @@ public final class JdbcRecordStore implements RecordStore {
 
     private final Connections connections;
     private final Dialect dialect;
+    private final java.util.concurrent.atomic.AtomicLong idleMillis =
+            new java.util.concurrent.atomic.AtomicLong(30_000);
+
+    @Override
+    public void boundIdleTransactionTime(java.time.Duration leaseDuration) {
+        long millis = leaseDuration.toMillis();
+        if (millis < 1) throw new IllegalArgumentException("Positive lease duration required");
+        idleMillis.accumulateAndGet(millis, Math::min);
+    }
+
     private final PostgresSessionEventPush eventPush;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Object drainLock = new Object();
@@ -479,6 +490,22 @@ public final class JdbcRecordStore implements RecordStore {
             connection.setAutoCommit(false);
             try {
                 var transaction = new Scopes(connection, writable, timing);
+                if (writable && dialect == Dialect.POSTGRESQL) {
+                    // Use the shorter of the database limit and the leases served by this host.
+                    try (var statement =
+                            connection.prepareStatement(
+                                    "SELECT set_config('idle_in_transaction_session_timeout', ?"
+                                        + " ,true) WHERE"
+                                        + " current_setting('idle_in_transaction_session_timeout')::interval"
+                                        + " = interval '0' OR"
+                                        + " current_setting('idle_in_transaction_session_timeout')::interval"
+                                        + " > ?::interval")) {
+                        String timeout = idleMillis.get() + "ms";
+                        statement.setString(1, timeout);
+                        statement.setString(2, timeout);
+                        statement.execute();
+                    }
+                }
                 T result = action.apply(transaction);
                 if (writable) {
                     transaction.flushSessionEvents();
@@ -963,6 +990,20 @@ public final class JdbcRecordStore implements RecordStore {
         int second = part.indexOf(':', first + 1);
         int third = part.indexOf(':', second + 1);
         return third < 0 ? "data" : part.substring(second + 1, third);
+    }
+
+    @Override
+    public Optional<Boolean> hasScheduledWork(String queue) {
+        checkKey(queue, 256, "queue");
+        try (var c = connect();
+                var s = c.prepareStatement("SELECT 1 FROM durable_work WHERE queue=? LIMIT 1")) {
+            s.setString(1, queue);
+            try (var rs = s.executeQuery()) {
+                return Optional.of(rs.next());
+            }
+        } catch (SQLException e) {
+            throw unavailable(e);
+        }
     }
 
     @Override

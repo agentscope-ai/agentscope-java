@@ -44,9 +44,12 @@ import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.Executor;
 import io.agentscope.durable.ToolBinding;
 import io.agentscope.durable.TransactionalSessionBackend;
+import io.agentscope.durable.worker.HandsToolResolver;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
 import io.agentscope.durable.worker.WorkerRuntime;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
+import io.agentscope.extensions.durable.sandbox.SandboxBindings;
+import io.agentscope.extensions.durable.sandbox.SandboxOperation;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -88,6 +91,83 @@ class AgentScopeToolExecutorTest {
                                 Map.of("structured", Map.of("value", 7))));
             }
         };
+    }
+
+    @Test
+    void mixedHandsOnlyResolvesSandboxResourcesForVerifiedSandboxTools() {
+        var toolkit = new Toolkit();
+        var calls = new AtomicInteger();
+        toolkit.registerAgentTool(tool(calls, false));
+        var job = AgentScopeToolExecutor.onHands(toolkit, "job", "v1", "hands");
+        var shell = SandboxOperation.EXEC.bind("shell", "v1", "hands", "Run a command");
+        var nativeExecutor =
+                new AgentScopeToolExecutor(toolkit, List.of(job), Duration.ofSeconds(1));
+        var thread = new ThreadKey(new SessionKey("tenant", "session"), "main");
+        var resources = new AtomicInteger();
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("sandbox.db"));
+                var sandboxes =
+                        SandboxBindings.builder()
+                                .stateStore(records)
+                                .resolver(
+                                        binding -> {
+                                            throw new AssertionError(
+                                                    "Unexpected sandbox allocation");
+                                        })
+                                .build()) {
+            var resolve =
+                    new HandsToolResolver(
+                            Map.of(
+                                    job, request -> nativeExecutor,
+                                    shell,
+                                            request -> {
+                                                resources.incrementAndGet();
+                                                return sandboxes.executor(
+                                                        new SandboxBindings.Binding(
+                                                                "tenant",
+                                                                "session",
+                                                                "v1",
+                                                                DurableJson.value(Map.of())),
+                                                        shell);
+                                            }));
+            var ordinary =
+                    new ExecutionRequest(
+                            "id",
+                            thread,
+                            "turn",
+                            job.call("call", DurableJson.value(Map.of("value", 7))));
+            assertEquals(
+                    ExecutionState.SUCCEEDED,
+                    resolve.apply(ordinary).startExecution(ordinary).state());
+            assertEquals(1, calls.get());
+
+            var other = SandboxOperation.DOWNLOAD.bind("shell", "v1", "hands", "Download");
+            var altered =
+                    new ExecutionRequest(
+                            "id", thread, "turn", other.call("call", DurableJson.value(Map.of())));
+            assertThrows(DurableException.class, () -> resolve.apply(altered));
+            assertEquals(0, resources.get());
+
+            var request =
+                    new ExecutionRequest(
+                            "id",
+                            thread,
+                            "turn",
+                            shell.call("call", DurableJson.value(Map.of("command", "pwd"))));
+            assertTrue(resolve.apply(request).capabilities().lookupByExecutionId());
+            assertEquals(1, resources.get());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            sandboxes.executor(
+                                    new SandboxBindings.Binding(
+                                            "tenant", "session", "v1", DurableJson.value(Map.of())),
+                                    job));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            new AgentScopeToolExecutor(
+                                    toolkit, List.of(shell), Duration.ofSeconds(1)));
+        }
     }
 
     @Test

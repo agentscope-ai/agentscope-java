@@ -140,6 +140,19 @@ class HarnessContextRegressionTest {
             assertEquals(3, probe.calls.get());
             assertEquals(4, model.getCallCount());
             assertEquals(1, summary.getCallCount());
+            String summaryPrompt = summary.getLastMessages().get(0).getTextContent();
+            int constraintPos =
+                    summaryPrompt.indexOf(
+                            "Human: Use the exact label RELEASE-07. Wait for my approval before"
+                                    + " publishing.");
+            int toolCallPos = summaryPrompt.indexOf("[tool_call: inspectRelease");
+            assertTrue(
+                    constraintPos >= 0,
+                    "summarization input must retain the latest Human message so follow-up tool"
+                            + " turns keep their user provenance");
+            assertTrue(
+                    toolCallPos > constraintPos,
+                    "latest Human message must precede its tool calls in summarization input");
             List<Msg> request = model.getLastMessages();
             assertTrue(
                     request.stream()

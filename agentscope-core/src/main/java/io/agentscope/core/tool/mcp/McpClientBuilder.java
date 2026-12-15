@@ -25,6 +25,7 @@ import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTranspor
 import io.modelcontextprotocol.client.transport.ServerParameters;
 import io.modelcontextprotocol.client.transport.StdioClientTransport;
 import io.modelcontextprotocol.client.transport.customizer.McpSyncHttpClientRequestCustomizer;
+import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.TypeRef;
 import io.modelcontextprotocol.json.jackson2.JacksonMcpJsonMapper;
 import io.modelcontextprotocol.spec.McpClientTransport;
@@ -235,6 +236,11 @@ public class McpClientBuilder {
      * {@code httpRequestCustomizer(McpSyncHttpClientRequestCustomizer)} API, which
      * provides the HTTP method, endpoint URI, request body, and transport context
      * for each request.
+     *
+     * <p>For request-scoped credentials, write a {@link McpTransportContext} under
+     * {@link McpTransportContext#KEY} in the calling publisher's Reactor context. Clients built
+     * with either {@link #buildSync()} or {@link #buildAsync()} forward it to this customizer.
+     * Thread-local values are not automatically propagated across asynchronous boundaries.
      *
      * <p>Example usage with dynamic OAuth token:
      * <pre>{@code
@@ -588,6 +594,9 @@ public class McpClientBuilder {
     /**
      * Builds a synchronous MCP client wrapper (blocking operations).
      *
+     * <p>The wrapper forwards {@link McpTransportContext#KEY} from each subscription's Reactor
+     * context into the SDK while keeping blocking calls on the boundedElastic scheduler.
+     *
      * @return synchronous client wrapper
      */
     public McpClientWrapper buildSync() {
@@ -609,8 +618,14 @@ public class McpClientBuilder {
         McpSchema.ClientCapabilities clientCapabilities =
                 buildCapabilities(syncElicitationHandler != null);
 
+        ThreadLocal<McpTransportContext> transportContext = new ThreadLocal<>();
         var clientBuilder =
                 McpClient.sync(transport)
+                        .transportContextProvider(
+                                () -> {
+                                    McpTransportContext context = transportContext.get();
+                                    return context == null ? McpTransportContext.EMPTY : context;
+                                })
                         .requestTimeout(requestTimeout)
                         .initializationTimeout(initializationTimeout)
                         .clientInfo(clientInfo)
@@ -622,7 +637,8 @@ public class McpClientBuilder {
 
         McpSyncClient mcpClient = clientBuilder.build();
 
-        McpSyncClientWrapper wrapper = new McpSyncClientWrapper(name, mcpClient, resultCustomizers);
+        McpSyncClientWrapper wrapper =
+                new McpSyncClientWrapper(name, mcpClient, resultCustomizers, transportContext);
         wrapper.setPropagateMeta(propagateMeta);
         return wrapper;
     }

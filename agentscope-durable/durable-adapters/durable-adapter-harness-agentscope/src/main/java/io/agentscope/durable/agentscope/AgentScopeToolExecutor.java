@@ -17,13 +17,18 @@
 package io.agentscope.durable.agentscope;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionDecision;
 import io.agentscope.core.tool.AgentTool;
+import io.agentscope.core.tool.SchemaOnlyTool;
+import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.ToolEmitter;
 import io.agentscope.core.tool.ToolValidator;
@@ -43,6 +48,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import reactor.core.publisher.Mono;
 
 /**
  * Executes borrowed native tools on Hands without an Agent/model or implicit tool retries.
@@ -66,6 +72,9 @@ public final class AgentScopeToolExecutor implements Executor {
         var values = new LinkedHashMap<String, AgentTool>();
         this.bindings.forEach(
                 (name, binding) -> {
+                    if (!"native".equals(binding.target().path("kind").textValue()))
+                        throw new IllegalArgumentException(
+                                "Expected a native tool binding: " + name);
                     var tool = toolkit.getTool(name);
                     if (tool == null || toolkit.isExternalTool(name))
                         throw new IllegalArgumentException(
@@ -76,9 +85,21 @@ public final class AgentScopeToolExecutor implements Executor {
         tools = Map.copyOf(values);
     }
 
+    /** Route a registered native tool to Hands using the schema produced by its Toolkit. */
+    public static ToolBinding onHands(Toolkit toolkit, String name, String version, String route) {
+        var tool = toolkit.getTool(name);
+        if (tool == null || toolkit.isExternalTool(name))
+            throw new IllegalArgumentException("Expected a registered executable tool: " + name);
+        return binding(tool, version, route, DurableJson.value(Map.of()));
+    }
+
     public static ToolBinding binding(
             AgentTool tool, String version, String executor, JsonNode target) {
-        return new ToolBinding(tool.getName(), version, executor, schema(tool), target);
+        if (!(target instanceof ObjectNode object)
+                || object.has("kind") && !"native".equals(object.path("kind").textValue()))
+            throw new IllegalArgumentException("Expected native tool target metadata");
+        var nativeTarget = object.deepCopy().put("kind", "native");
+        return new ToolBinding(tool.getName(), version, executor, schema(tool), nativeTarget);
     }
 
     private static JsonNode schema(AgentTool tool) {
@@ -103,9 +124,25 @@ public final class AgentScopeToolExecutor implements Executor {
     public static void registerSchemas(Toolkit toolkit, Collection<ToolBinding> bindings) {
         for (var binding : ToolBinding.catalog(bindings).values()) {
             var existing = toolkit.getTool(binding.name());
+            var target = binding.target();
+            var descriptor = target.path("descriptor");
+            // McpExecutor.binding freezes the tools/list descriptor alongside the remote name.
+            boolean mcp =
+                    !target.has("kind")
+                            && target.has("server")
+                            && target.has("tool")
+                            && descriptor.isObject();
+            var hint = descriptor.path("annotations").path("readOnlyHint");
+            boolean readOnly = hint.isBoolean() && hint.booleanValue();
             if (existing != null) {
                 verifySchema(binding, existing);
-                continue;
+                if (existing instanceof RoutedMcpTool
+                        && (!mcp || existing.isReadOnly() != readOnly))
+                    throw new DurableException(
+                            DurableException.Code.INCOMPATIBLE,
+                            "MCP permission hint differs from frozen binding");
+                // Preserve the permission checks of native tools and custom implementations.
+                if (!mcp || existing.getClass() != SchemaOnlyTool.class) continue;
             }
             var schema = binding.schema();
             var builder =
@@ -119,7 +156,46 @@ public final class AgentScopeToolExecutor implements Executor {
             if (schema.hasNonNull("strict")) builder.strict(schema.get("strict").asBoolean());
             if (schema.hasNonNull("deferLoading"))
                 builder.deferLoading(schema.get("deferLoading").asBoolean());
-            toolkit.registerSchema(builder.build());
+            if (mcp) {
+                var tool = new RoutedMcpTool(builder.build(), readOnly);
+                if (existing == null) toolkit.registerAgentTool(tool);
+                else toolkit.replaceAgentTool(tool);
+            } else toolkit.registerSchema(builder.build());
+        }
+    }
+
+    /** Mirror native MCP admission without giving the Brain a connection or credentials. */
+    private static final class RoutedMcpTool extends ToolBase {
+        private final ToolSchema schema;
+
+        RoutedMcpTool(ToolSchema schema, boolean readOnly) {
+            super(
+                    ToolBase.builder()
+                            .name(schema.getName())
+                            .description(schema.getDescription())
+                            .inputSchema(schema.getParameters())
+                            .externalTool(true)
+                            .readOnly(readOnly)
+                            .concurrencySafe(false));
+            this.schema = schema;
+        }
+
+        @Override
+        public Map<String, Object> getOutputSchema() {
+            return schema.getOutputSchema();
+        }
+
+        @Override
+        public Mono<PermissionDecision> checkPermissions(
+                Map<String, Object> input, PermissionContextState context) {
+            return Mono.just(
+                    isReadOnly()
+                            ? PermissionDecision.allow("Read-only MCP tool '" + getName() + "'")
+                            : PermissionDecision.ask(
+                                    "MCP tool '"
+                                            + getName()
+                                            + "' requires explicit authorization before each"
+                                            + " call"));
         }
     }
 
@@ -134,7 +210,8 @@ public final class AgentScopeToolExecutor implements Executor {
             throw new DurableException(
                     DurableException.Code.INCOMPATIBLE, "Native tool is unavailable");
         binding.verify(request);
-        if (toolkit.getTool(binding.name()) != tools.get(binding.name()))
+        if (toolkit.isExternalTool(binding.name())
+                || toolkit.getTool(binding.name()) != tools.get(binding.name()))
             throw new DurableException(
                     DurableException.Code.INCOMPATIBLE, "Native tool registration changed");
         verifySchema(binding, tools.get(binding.name()));

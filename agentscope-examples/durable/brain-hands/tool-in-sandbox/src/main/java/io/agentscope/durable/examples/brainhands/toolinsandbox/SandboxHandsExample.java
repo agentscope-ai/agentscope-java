@@ -19,7 +19,8 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.store.RecordStore;
-import io.agentscope.extensions.durable.http.SseHandsWorker;
+import io.agentscope.durable.worker.HandsToolResolver;
+import io.agentscope.durable.worker.SseHandsWorker;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.durable.rocketmq.RocketMqWorker;
 import io.agentscope.extensions.durable.sandbox.LocalSandboxClient;
@@ -54,17 +55,18 @@ public final class SandboxHandsExample implements ApplicationRunner {
         try (var records = JdbcRecordStore.sqlite(directory.resolve("hands.db"));
                 var bindings = sandboxBindings(records, directory)) {
             bindings.start();
+            var tool = SandboxTool.tool();
+            var resolve =
+                    new HandsToolResolver(
+                            Map.of(
+                                    tool,
+                                    request ->
+                                            bindings.executor(
+                                                    resourceBinding(request.session().sessionId()),
+                                                    tool)));
             if (properties.usesSse()) {
                 try (var worker =
-                        SseHandsWorker.builder(
-                                        properties.sseEndpoint(),
-                                        "hands",
-                                        records,
-                                        request ->
-                                                bindings.executor(
-                                                        resourceBinding(
-                                                                request.session().sessionId()),
-                                                        SandboxTool.tool()))
+                        SseHandsWorker.builder(properties.sseEndpoint(), "hands", records, resolve)
                                 .authorize(this::authorize)
                                 .build()) {
                     runWorker(worker::start, worker);
@@ -76,9 +78,7 @@ public final class SandboxHandsExample implements ApplicationRunner {
                                 .build();
                 try (var worker =
                         RocketMqWorker.builder()
-                                .executor(
-                                        "hands",
-                                        bindings.executor(resourceBinding(), SandboxTool.tool()))
+                                .resolver("hands", resolve)
                                 .recordStore(records)
                                 .clientConfiguration(config)
                                 .namespace(properties.getMqNamespace())
