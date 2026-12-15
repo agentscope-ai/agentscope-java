@@ -1,0 +1,266 @@
+/*
+ * Copyright 2024-2026 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.agentscope.core.embedding;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
+import io.agentscope.core.message.ImageBlock;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.URLSource;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import reactor.core.publisher.Mono;
+import reactor.test.StepVerifier;
+
+@Tag("unit")
+class CachingEmbeddingModelTest {
+
+    private static final TextBlock TEXT = text(" Café ");
+    private static final EmbeddingUsage USAGE = new EmbeddingUsage(5, 5, 0.4);
+
+    @TempDir Path directory;
+    private final FakeModel provider = new FakeModel("test", 2);
+
+    @Test
+    void defersProviderUntilMissAndNeverReplaysUsage() {
+        FileEmbeddingCache cache = new FileEmbeddingCache(directory);
+        var cached = new CachingEmbeddingModel(provider, cache, Map.of());
+        assertEquals("test", cached.getModelName());
+        assertEquals(2, cached.getDimensions());
+        Mono<EmbeddingResponse> request = cached.embed(TEXT);
+        assertEquals(0, provider.calls.get());
+
+        EmbeddingResponse miss = request.block();
+        assertSame(USAGE, miss.getUsage());
+        assertFalse(miss.isCacheHit());
+        miss.getEmbedding()[0] = 77;
+
+        EmbeddingResponse hit = request.block();
+        assertArrayEquals(new double[] {1, 2}, hit.getEmbedding());
+        assertTrue(hit.isCacheHit());
+        assertTrue(hit.getUsage().isCacheHit());
+        assertEquals(0, hit.getUsage().getInputTokens());
+        assertEquals(0, hit.getUsage().getTotalTokens());
+        assertEquals(0, hit.getUsage().getTime());
+        assertEquals(1, provider.calls.get());
+        assertEquals(1, provider.subscriptions.get());
+
+        cache.remove(cached.cacheKey(TEXT).orElseThrow()).block();
+        assertFalse(request.block().isCacheHit());
+        assertEquals(2, provider.calls.get());
+    }
+
+    @Test
+    void distinguishesMissingAndRealZeroUsageFromCacheHitsAndReadsLegacyJson() throws IOException {
+        ObjectMapper mapper = new ObjectMapper();
+        String legacy = "{\"inputTokens\":0,\"totalTokens\":0,\"time\":0.0}";
+        EmbeddingUsage zero = mapper.readValue(legacy, EmbeddingUsage.class);
+        assertFalse(zero.isCacheHit());
+        assertEquals(mapper.readTree(legacy), mapper.valueToTree(zero));
+        assertFalse(EmbeddingUsage.builder().build().isCacheHit());
+        var cached = model(provider, Map.of());
+        provider.result = Mono.just(new EmbeddingResponse(new double[] {1, 2}, null));
+        EmbeddingResponse miss = cached.embed(TEXT).block();
+        assertNull(miss.getUsage());
+        assertFalse(miss.isCacheHit());
+        EmbeddingUsage hit = cached.embed(TEXT).block().getUsage();
+        assertTrue(
+                mapper.readValue(mapper.writeValueAsBytes(hit), EmbeddingUsage.class).isCacheHit());
+    }
+
+    @Test
+    void hashesCanonicalJsonAndSnapshotsNestedParameters() throws Exception {
+        Map<String, Object> options = new LinkedHashMap<>();
+        options.put("z", 42);
+        options.put("a", "query");
+        var cached = model(provider, Map.of("options", options, "endpoint", "local"));
+        options.clear();
+        String json =
+                "{\"block\":{\"text\":\" Café \",\"type\":\"text\"},"
+                    + "\"dimensions\":2,\"model\":\"test\","
+                    + "\"parameters\":{\"endpoint\":\"local\",\"options\":{\"a\":\"query\",\"z\":42}},"
+                    + "\"provider\":\""
+                        + FakeModel.class.getName()
+                        + "\"}";
+        String digest =
+                HexFormat.of()
+                        .formatHex(
+                                MessageDigest.getInstance("SHA-256")
+                                        .digest(json.getBytes(StandardCharsets.UTF_8)));
+        assertEquals(digest, cached.cacheKey(TEXT).orElseThrow());
+        assertFalse(cached.embed(TEXT).block().isCacheHit());
+
+        options.put("a", "query");
+        options.put("z", 42);
+        var reopened = model(provider, Map.of("endpoint", "local", "options", options));
+        assertTrue(reopened.embed(TEXT).block().isCacheHit());
+        assertEquals(1, provider.calls.get());
+    }
+
+    @Test
+    void separatesExactContentModelsDimensionsDeploymentsAndSettings() {
+        Map<String, String> parameters = Map.of("endpoint", "one", "task", "query");
+        var cached = model(provider, parameters);
+        cached.embed(TEXT).block();
+        assertFalse(cached.embed(text("Café")).block().isCacheHit());
+        assertFalse(model(new FakeModel("other", 2), parameters).embed(TEXT).block().isCacheHit());
+        assertFalse(model(new FakeModel("test", -1), parameters).embed(TEXT).block().isCacheHit());
+        assertFalse(
+                model(provider, Map.of("endpoint", "two", "task", "query"))
+                        .embed(TEXT)
+                        .block()
+                        .isCacheHit());
+        assertFalse(
+                model(provider, Map.of("endpoint", "one", "task", "document"))
+                        .embed(TEXT)
+                        .block()
+                        .isCacheHit());
+        assertTrue(cached.embed(TEXT).block().isCacheHit());
+    }
+
+    @Test
+    void keysInlineMediaByTypeMimeAndContentAndBypassesMutableReferences() {
+        var cached = model(provider, Map.of());
+        Base64Source inline = new Base64Source("image/png", "QQ==");
+        ImageBlock image = new ImageBlock(inline);
+        assertFalse(cached.embed(image).block().isCacheHit());
+        assertTrue(cached.embed(new ImageBlock(inline)).block().isCacheHit());
+        assertNotEquals(
+                cached.cacheKey(image),
+                cached.cacheKey(new ImageBlock(new Base64Source("image/jpeg", "QQ=="))));
+        assertNotEquals(
+                cached.cacheKey(image),
+                cached.cacheKey(new ImageBlock(new Base64Source("image/png", "Qg=="))));
+        assertNotEquals(
+                cached.cacheKey(image),
+                cached.cacheKey(ImageBlock.builder().source(inline).maxPixels(1024).build()));
+        DataBlock data = DataBlock.builder().source(inline).name("one").build();
+        assertFalse(cached.embed(data).block().isCacheHit());
+        assertTrue(
+                cached.embed(DataBlock.builder().source(inline).name("two").build())
+                        .block()
+                        .isCacheHit());
+
+        ImageBlock url = new ImageBlock(new URLSource("https://example.com/image"));
+        assertTrue(cached.cacheKey(url).isEmpty());
+        cached.embed(url).block();
+        cached.embed(url).block();
+        assertEquals(4, provider.calls.get());
+    }
+
+    @Test
+    void cacheIoFailuresNeverRepeatProviderCallsOrMaskTheirErrors() {
+        EmbeddingCache cache = mock(EmbeddingCache.class);
+        var cached = new CachingEmbeddingModel(provider, cache, Map.of());
+        String key = cached.cacheKey(TEXT).orElseThrow();
+        when(cache.retrieve(key)).thenReturn(Mono.error(new IOException("read failed")));
+        EmbeddingResponse response = new EmbeddingResponse(new double[] {1, 2}, USAGE);
+        provider.result = Mono.just(response);
+        when(cache.store(key, response.getEmbedding()))
+                .thenReturn(Mono.error(new IOException("write failed")));
+        assertSame(response, cached.embed(TEXT).block());
+        assertEquals(1, provider.calls.get());
+
+        IOException failure = new IOException("provider failed");
+        provider.result = Mono.error(failure);
+        StepVerifier.create(cached.embed(TEXT))
+                .expectErrorMatches(error -> error == failure)
+                .verify();
+        assertEquals(2, provider.calls.get());
+        verify(cache).store(key, response.getEmbedding());
+    }
+
+    @Test
+    void propagatesCancellationAndDoesNotCacheEmptyResults() {
+        EmbeddingCache cache = mock(EmbeddingCache.class);
+        var cached = new CachingEmbeddingModel(provider, cache, Map.of());
+        String key = cached.cacheKey(TEXT).orElseThrow();
+        when(cache.retrieve(key)).thenReturn(Mono.empty());
+        AtomicBoolean cancelled = new AtomicBoolean();
+        provider.result = Mono.<EmbeddingResponse>never().doOnCancel(() -> cancelled.set(true));
+        StepVerifier.create(cached.embed(TEXT)).thenCancel().verify();
+        assertTrue(cancelled.get());
+
+        provider.result = Mono.empty();
+        StepVerifier.create(cached.embed(TEXT)).verifyComplete();
+        double[] empty = new double[0];
+        provider.result = Mono.just(new EmbeddingResponse(empty, null));
+        assertSame(empty, cached.embed(TEXT).block().getEmbedding());
+        verify(cache, never()).store(key, empty);
+    }
+
+    private CachingEmbeddingModel model(EmbeddingModel model, Map<String, ?> parameters) {
+        return new CachingEmbeddingModel(model, new FileEmbeddingCache(directory), parameters);
+    }
+
+    private static TextBlock text(String value) {
+        return TextBlock.builder().text(value).build();
+    }
+
+    private static class FakeModel implements EmbeddingModel {
+        private final String name;
+        private final int dimensions;
+        private final AtomicInteger calls = new AtomicInteger();
+        private final AtomicInteger subscriptions = new AtomicInteger();
+        private Mono<EmbeddingResponse> result =
+                Mono.fromSupplier(() -> new EmbeddingResponse(new double[] {1, 2}, USAGE));
+
+        FakeModel(String name, int dimensions) {
+            this.name = name;
+            this.dimensions = dimensions;
+        }
+
+        @Override
+        public Mono<EmbeddingResponse> embed(ContentBlock block) {
+            calls.incrementAndGet();
+            return result.doOnSubscribe(subscription -> subscriptions.incrementAndGet());
+        }
+
+        @Override
+        public String getModelName() {
+            return name;
+        }
+
+        @Override
+        public int getDimensions() {
+            return dimensions;
+        }
+    }
+}

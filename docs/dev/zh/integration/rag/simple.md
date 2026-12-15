@@ -78,6 +78,34 @@ List<Document> hits = knowledge.retrieve(
 
 也可以实现 `EmbeddingModel` 自行扩展。
 
+## 在磁盘上缓存向量
+
+缓存默认关闭。要跨进程重启复用向量，可用以下代码替换快速上手中的第 3 步。示例最多保留 10,000 个文件，总容量上限为 256 MiB。达到限制时优先淘汰最久未访问的条目。单条向量超过容量上限时跳过写入。任一上限传入 `null` 即可取消该项限制。
+
+```java
+import io.agentscope.core.embedding.CachingEmbeddingModel;
+import io.agentscope.core.embedding.FileEmbeddingCache;
+import java.nio.file.Path;
+import java.util.Map;
+
+var cache = new FileEmbeddingCache(Path.of(".embedding-cache"), 10_000, 256);
+var cached = new CachingEmbeddingModel(
+    embeddings, cache, Map.of("deployment", "dashscope-default"));
+
+SimpleKnowledge knowledge = SimpleKnowledge.builder()
+    .embeddingModel(cached)
+    .embeddingStore(store)
+    .usageListener(usage -> System.out.println(
+        "cacheHit=" + usage.isCacheHit() + ", tokens=" + usage.getTotalTokens()))
+    .build();
+```
+
+缓存键包含模型实现类、名称、维度、精确的文本或内嵌 Base64 图片及数据内容，以及传入的配置。请在配置中提供稳定的部署标识和其他会影响向量的参数，例如模型修订版本。不要传入凭据。URL 引用及其他不支持缓存的输入会直接交给原模型。
+
+命中时，`EmbeddingResponse.isCacheHit()` 和 `EmbeddingUsage.isCacheHit()` 均返回 `true`，监听器收到的输入 token 数、总 token 数和模型调用耗时均为零。未命中时透传原始用量。若提供方没有报告用量，本次调用会跳过监听器。
+
+调用 `cache.clear()` 并订阅返回的 Mono 即可清空向量缓存。如果底层模型需要关闭，仍由调用方负责。
+
 ## 内置向量库适配
 
 | 实现 | 部署 |

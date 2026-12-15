@@ -78,6 +78,34 @@ The resulting `Document` objects already carry metadata; pair with `TextChunker`
 
 Implement `EmbeddingModel` to add your own.
 
+## Cache embeddings on disk
+
+Caching is off by default. To reuse vectors across runs, replace step 3 of the quickstart with the following code. The cache keeps at most 10,000 files and 256 MiB. It evicts least recently used entries first and skips a vector larger than the size limit. Pass `null` for either limit to leave it unbounded.
+
+```java
+import io.agentscope.core.embedding.CachingEmbeddingModel;
+import io.agentscope.core.embedding.FileEmbeddingCache;
+import java.nio.file.Path;
+import java.util.Map;
+
+var cache = new FileEmbeddingCache(Path.of(".embedding-cache"), 10_000, 256);
+var cached = new CachingEmbeddingModel(
+    embeddings, cache, Map.of("deployment", "dashscope-default"));
+
+SimpleKnowledge knowledge = SimpleKnowledge.builder()
+    .embeddingModel(cached)
+    .embeddingStore(store)
+    .usageListener(usage -> System.out.println(
+        "cacheHit=" + usage.isCacheHit() + ", tokens=" + usage.getTotalTokens()))
+    .build();
+```
+
+The key includes the model implementation, name, dimensions, exact text or inline Base64 image/data content, and the configuration map. Include a stable deployment identifier and every other setting that affects the vector, such as the model revision. Keep credentials out of the map. URL references and other unsupported inputs go directly to the model.
+
+On a hit, `EmbeddingResponse.isCacheHit()` and `EmbeddingUsage.isCacheHit()` return `true`. The listener receives zero input tokens, total tokens and provider time. On a miss, the original usage passes through. If the provider omits usage, the listener is skipped for that call.
+
+Use `cache.clear()` to remove the cached vectors. Subscribe to the returned Mono to run the operation. The caller remains responsible for closing the underlying model if it is closeable.
+
 ## Built-in vector stores
 
 | Implementation | Deployment |

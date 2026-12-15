@@ -16,6 +16,7 @@
 package io.agentscope.core.embedding;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 /**
@@ -27,6 +28,9 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  */
 public class EmbeddingUsage {
 
+    static final EmbeddingUsage CACHE_HIT = new EmbeddingUsage(0, 0, 0, true);
+
+    private final boolean cacheHit;
     private final int inputTokens;
     private final int totalTokens;
     private final double time;
@@ -38,14 +42,34 @@ public class EmbeddingUsage {
      * @param totalTokens the total number of tokens reported by the provider
      * @param time the end-to-end execution time in seconds, measured on the client side
      */
-    @JsonCreator
     public EmbeddingUsage(
             @JsonProperty("inputTokens") int inputTokens,
             @JsonProperty("totalTokens") int totalTokens,
             @JsonProperty("time") double time) {
-        this.inputTokens = inputTokens;
-        this.totalTokens = totalTokens;
-        this.time = time;
+        this(inputTokens, totalTokens, time, false);
+    }
+
+    @JsonCreator
+    private EmbeddingUsage(
+            @JsonProperty("inputTokens") int inputTokens,
+            @JsonProperty("totalTokens") int totalTokens,
+            @JsonProperty("time") double time,
+            @JsonProperty("cacheHit") boolean cacheHit) {
+        this.cacheHit = cacheHit;
+        this.inputTokens = cacheHit ? 0 : inputTokens;
+        this.totalTokens = cacheHit ? 0 : totalTokens;
+        this.time = cacheHit ? 0 : time;
+    }
+
+    /**
+     * Indicates whether the embedding was read from cache. Cache hits report zero tokens and
+     * zero provider time, even if the original request had billable usage.
+     *
+     * @return true only for cache hits
+     */
+    @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+    public boolean isCacheHit() {
+        return cacheHit;
     }
 
     /**
@@ -77,7 +101,7 @@ public class EmbeddingUsage {
      * the response (including vector parsing) was completed. It is not the server-side
      * processing time reported by the provider.
      *
-     * @return the execution time in seconds
+     * @return the execution time in seconds, or zero for a cache hit
      */
     public double getTime() {
         return time;
