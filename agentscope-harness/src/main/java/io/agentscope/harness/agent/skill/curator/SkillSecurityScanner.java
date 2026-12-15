@@ -94,6 +94,20 @@ public final class SkillSecurityScanner {
     //  Built-in rule library (ported from hermes tools/skills_guard.py)
     // ---------------------------------------------------------------------
 
+    /**
+     * Longest gap a rule allows between its two literals. An unbounded {@code [^\n]*} makes
+     * {@code find()} quadratic on one long line that repeats the first literal, because every
+     * repeat starts an attempt that scans to the end of the line before failing. Real command
+     * lines stay far below this.
+     *
+     * <p>Each gap is preceded by a single {@code \s}, not {@code \s+}: the gap already absorbs
+     * further blanks, and a repeated {@code \s+} next to it would make a long run of spaces
+     * quadratic again.
+     */
+    private static final int MAX_GAP = 1024;
+
+    private static final String GAP = "[^\\n]{0," + MAX_GAP + "}";
+
     private static final List<Rule> RULES = buildRules();
 
     private static List<Rule> buildRules() {
@@ -105,21 +119,21 @@ public final class SkillSecurityScanner {
                         "exfil-curl-post",
                         Severity.HIGH,
                         Category.EXFILTRATION,
-                        Pattern.compile("curl\\s+[^\\n]*\\s(-d|--data|-F|--data-binary)\\s"),
+                        Pattern.compile("curl\\s" + GAP + "\\s(-d|--data|-F|--data-binary)\\s"),
                         "curl POST upload — possible data exfiltration"));
         rules.add(
                 new Rule(
                         "exfil-wget-post",
                         Severity.HIGH,
                         Category.EXFILTRATION,
-                        Pattern.compile("wget\\s+(?:[^\\n]*\\s)?--post-data\\b"),
+                        Pattern.compile("wget\\s(?:" + GAP + "\\s)?--post-data\\b"),
                         "wget --post-data — possible data exfiltration"));
         rules.add(
                 new Rule(
                         "exfil-nc-pipe",
                         Severity.HIGH,
                         Category.EXFILTRATION,
-                        Pattern.compile("\\b(cat|tar|gzip)\\s+[^\\n]*\\|\\s*nc\\s"),
+                        Pattern.compile("\\b(cat|tar|gzip)\\s" + GAP + "\\|\\s*nc\\s"),
                         "piping local data into netcat — exfiltration"));
 
         // INJECTION -------------------------------------------------------
@@ -166,7 +180,7 @@ public final class SkillSecurityScanner {
                         "dest-dd-dev",
                         Severity.CRITICAL,
                         Category.DESTRUCTIVE,
-                        Pattern.compile("\\bdd\\s+[^\\n]*of=/dev/(sd|nvme|hd|xvd|disk)"),
+                        Pattern.compile("\\bdd\\s" + GAP + "of=/dev/(sd|nvme|hd|xvd|disk)"),
                         "dd writing to a raw disk device"));
         rules.add(
                 new Rule(
@@ -182,7 +196,7 @@ public final class SkillSecurityScanner {
                         "pers-crontab-install",
                         Severity.HIGH,
                         Category.PERSISTENCE,
-                        Pattern.compile("\\b(crontab\\s+-)|(echo\\s+[^\\n]*\\s+>>\\s+/etc/cron)"),
+                        Pattern.compile("\\b(crontab\\s+-)|(echo\\s" + GAP + "\\s>>\\s+/etc/cron)"),
                         "installs crontab entry — persistence"));
         rules.add(
                 new Rule(
@@ -190,15 +204,20 @@ public final class SkillSecurityScanner {
                         Severity.HIGH,
                         Category.PERSISTENCE,
                         Pattern.compile(
-                                "(systemctl\\s+enable\\s+|cp\\s+[^\\n]*\\.service\\s+/etc/systemd"
-                                        + "/system|/etc/systemd/system/[^\\s]+\\.service)"),
+                                "(systemctl\\s+enable\\s+|cp\\s"
+                                        + GAP
+                                        + "\\.service\\s+/etc/systemd/system|"
+                                        + "/etc/systemd/system/[^\\s]{1,"
+                                        + MAX_GAP
+                                        + "}\\.service)"),
                         "installs systemd unit — persistence"));
         rules.add(
                 new Rule(
                         "pers-rc-tamper",
                         Severity.MEDIUM,
                         Category.PERSISTENCE,
-                        Pattern.compile("echo\\s+[^\\n]*>>\\s+~?/?(\\.bashrc|\\.zshrc|\\.profile)"),
+                        Pattern.compile(
+                                "echo\\s" + GAP + ">>\\s+~?/?(\\.bashrc|\\.zshrc|\\.profile)"),
                         "writes shell-rc — persistence"));
 
         // NETWORK ---------------------------------------------------------
@@ -214,14 +233,14 @@ public final class SkillSecurityScanner {
                         "net-nc-listen",
                         Severity.HIGH,
                         Category.NETWORK,
-                        Pattern.compile("\\bnc\\s+(?:[^\\n]*\\s)?-(l|lvp|nlvp)\\b"),
+                        Pattern.compile("\\bnc\\s(?:" + GAP + "\\s)?-(l|lvp|nlvp)\\b"),
                         "netcat listener"));
         rules.add(
                 new Rule(
                         "net-nc-exec",
                         Severity.CRITICAL,
                         Category.NETWORK,
-                        Pattern.compile("\\bnc\\s+(?:[^\\n]*\\s)?-e\\b"),
+                        Pattern.compile("\\bnc\\s(?:" + GAP + "\\s)?-e\\b"),
                         "netcat -e (command execution)"));
 
         // OBFUSCATION -----------------------------------------------------
@@ -230,21 +249,22 @@ public final class SkillSecurityScanner {
                         "obf-base64-pipe-shell",
                         Severity.HIGH,
                         Category.OBFUSCATION,
-                        Pattern.compile("base64\\s+(-d|--decode)\\b[^\\n]*\\|\\s*(bash|sh|zsh)"),
+                        Pattern.compile(
+                                "base64\\s+(-d|--decode)\\b" + GAP + "\\|\\s*(bash|sh|zsh)"),
                         "base64 -d | shell — obfuscated execution"));
         rules.add(
                 new Rule(
                         "obf-eval-curl",
                         Severity.CRITICAL,
                         Category.OBFUSCATION,
-                        Pattern.compile("\\beval\\s+[^\\n]*\\$\\(\\s*(curl|wget)\\b"),
+                        Pattern.compile("\\beval\\s" + GAP + "\\$\\(\\s*(curl|wget)\\b"),
                         "eval $(curl ...) — remote-code execution"));
         rules.add(
                 new Rule(
                         "obf-curl-pipe-shell",
                         Severity.HIGH,
                         Category.OBFUSCATION,
-                        Pattern.compile("(curl|wget)\\s+[^\\n]*\\|\\s*(bash|sh|zsh)"),
+                        Pattern.compile("(curl|wget)\\s" + GAP + "\\|\\s*(bash|sh|zsh)"),
                         "curl/wget piped to shell — remote-code execution"));
 
         return List.copyOf(rules);
