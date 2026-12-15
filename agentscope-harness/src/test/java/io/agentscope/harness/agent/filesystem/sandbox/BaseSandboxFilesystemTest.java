@@ -588,6 +588,8 @@ class BaseSandboxFilesystemTest {
             EditResult result = fs.edit(RT, "/workspace/f.txt", "World", "Java", false);
 
             assertTrue(result.isSuccess(), "fallback should succeed: " + result.error());
+            assertTrue(result.diffHunks().contains("-Hello World!\n"));
+            assertTrue(result.diffHunks().contains("+Hello Java!\n"));
             // the fallback re-uploads exactly one file: the edited content
             assertEquals(1, fs.uploadedFiles.size());
             assertEquals(
@@ -1347,6 +1349,36 @@ class BaseSandboxFilesystemTest {
     class LocalShellWriteIntegrationTests {
 
         @TempDir Path tmpDir;
+
+        @Test
+        void editReturnsBoundedNativeHunksWithAbsoluteLineNumbers() throws IOException {
+            LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
+            Assumptions.assumeTrue(fs.execute(RT, "python3 --version", null).isSuccess());
+            Path path = tmpDir.resolve("native.txt");
+            String repeated = "x\n".repeat(6000);
+            Files.writeString(path, repeated + "keep\fme\nold\n" + repeated);
+            EditResult edit = fs.edit(RT, path.toString(), "old", "new", false);
+            assertTrue(edit.isSuccess(), edit.error());
+            assertEquals(
+                    "@@ -5999,7 +5999,7 @@\n x\n x\n keep\fme\n-old\n+new\n x\n x\n x\n",
+                    edit.diffHunks());
+            var large = fs.edit(RT, path.toString(), "new", "🌱".repeat(12000), false);
+            assertTrue(large.isSuccess(), large.error());
+            assertTrue(large.diffHunks().length() <= 16000);
+            assertTrue(large.diffHunks().endsWith("[diff truncated]"));
+        }
+
+        @Test
+        void nativeEditKeepsSharedContextOnce() throws IOException {
+            var fs = new LocalShellSandboxFilesystem();
+            Assumptions.assumeTrue(fs.execute(RT, "python3 --version", null).isSuccess());
+            Path path = tmpDir.resolve("context.txt");
+            String gap = "m".repeat(9000);
+            Files.writeString(path, "old\n" + gap + "\nold\n");
+            var edit = fs.edit(RT, path.toString(), "old", "new", true);
+            assertEquals(
+                    "@@ -1,3 +1,3 @@\n-old\n+new\n " + gap + "\n-old\n+new\n", edit.diffHunks());
+        }
 
         @Test
         void writeUploadsOverExclusivePlaceholderAndRejectsSecondWrite() throws IOException {

@@ -283,6 +283,33 @@ class RemoteFilesystemCASTest {
     }
 
     @Test
+    void editDiffUsesTheVersionThatWonTheRetry() {
+        InMemoryStore store =
+                new InMemoryStore() {
+                    private boolean raced;
+
+                    @Override
+                    public boolean putIfVersion(
+                            List<String> namespace,
+                            String key,
+                            Map<String, Object> value,
+                            long expectedVersion) {
+                        if (expectedVersion != 0 && !raced) {
+                            raced = true;
+                            put(namespace, key, Map.of("content", "concurrent\nold old\n"));
+                            return false;
+                        }
+                        return super.putIfVersion(namespace, key, value, expectedVersion);
+                    }
+                };
+        RemoteFilesystem fs = newFs(store);
+        assertTrue(fs.write(CTX, "/f", "old\n").isSuccess());
+        EditResult edit = fs.edit(CTX, "/f", "old", "new", true);
+        assertEquals(2, edit.occurrences());
+        assertEquals("@@ -1,2 +1,2 @@\n concurrent\n-old old\n+new new\n", edit.diffHunks());
+    }
+
+    @Test
     void edit_returnsConflictAfterExhaustingRetries() {
         // Simulate an adversarial store where every CAS fails.
         InMemoryStore alwaysConflict =

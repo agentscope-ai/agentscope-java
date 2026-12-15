@@ -31,6 +31,7 @@ import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import io.agentscope.harness.agent.filesystem.util.UnifiedDiff;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -49,8 +50,8 @@ import org.slf4j.LoggerFactory;
  * commands. Read uses server-side commands for paginated access. Non-empty writes delegate
  * content transfer to {@link #uploadFiles}. Edit runs a static inline Python script inside the
  * sandbox, with {@code old}/{@code new} passed base64-encoded on the command line (that alphabet
- * has no shell metacharacters, so user content cannot break out of its argument) and the target
- * file itself never leaving the sandbox; it falls back to download via {@link #downloadFiles},
+ * has no shell metacharacters, so user content cannot break out of its argument). The native
+ * script returns status and a bounded diff. Edit falls back to download via {@link #downloadFiles},
  * Java replacement via {@link FilesystemUtils#stringReplacement(String, String, String, boolean)},
  * and re-upload via {@link #uploadFiles} when {@code python3} is unavailable.
  * Exclusive writes require {@link #execute} to run a POSIX-compatible shell whose {@code set -C}
@@ -267,8 +268,8 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
      * Static Python helper executed via heredoc. User content never enters the command string
      * in raw form: {@code old}/{@code new} arrive base64-encoded (an alphabet with no shell
      * metacharacters), {@code sys.argv} carries the target path plus those encoded blobs, and
-     * the script body is a constant. Output is a single {@code __RESULT__{json}} line so parsing
-     * never touches user content.
+     * the script body is a constant. The status line precedes any diff so a truncated preview
+     * cannot turn a successful mutation into a retry.
      */
     private static final String EDIT_SCRIPT =
             """
@@ -347,7 +348,68 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 result({"error": "write_failed", "detail": str(e)})
                 sys.exit(0)
             result({"count": count})
-            """;
+            sys.stdout.flush()
+            # Anchor hunks at actual matches. Repeated lines must not displace the edit.
+            def lines(s):
+                return s.count("\\n") + int(bool(s) and not s.endswith("\\n"))
+            def span(start, n):
+                if not n:
+                    return f"{start},0"
+                return str(start + 1) if n == 1 else f"{start + 1},{n}"
+            def hunks():
+                import io
+                pos = offset = shift = 0
+                match = text.find(old)
+                while match >= 0:
+                    left = text.rfind("\\n", 0, match) + 1
+                    for _ in range(3):
+                        if left:
+                            left = text.rfind("\\n", 0, left - 1) + 1
+                    # Merge overlapping context, keeping unchanged lines only once.
+                    parts = []
+                    end = left
+                    while True:
+                        start = text.rfind("\\n", end, match) + 1 or end
+                        parts.append((" ", text[end:start]))
+                        end = start
+                        while True:
+                            tail = match + len(old)
+                            if tail >= end:
+                                aligned = new.endswith("\\n") or (not new and match == start)
+                                if old.endswith("\\n") and aligned:
+                                    end = tail
+                                else:
+                                    end = text.find("\\n", tail) + 1 or len(text)
+                            match = text.find(old, tail)
+                            if match < 0 or match >= end:
+                                break
+                        removed = text[start:end]
+                        parts.extend((("-", removed), ("+", removed.replace(old, new))))
+                        if match < 0 or end - left > budget or text.count("\\n", end, match) > 6:
+                            break
+                    right = end
+                    for _ in range(3):
+                        right = text.find("\\n", right) + 1 or len(text)
+                    parts.append((" ", text[end:right]))
+                    offset += text.count("\\n", pos, left)
+                    a = sum(lines(s) for prefix, s in parts if prefix != "+")
+                    b = sum(lines(s) for prefix, s in parts if prefix != "-")
+                    yield f"@@ -{span(offset, a)} +{span(offset + shift, b)} @@\\n"
+                    for prefix, part in parts:
+                        for line in io.StringIO(part):
+                            yield prefix + line
+                    pos, offset, shift = right, offset + a, shift + b - a
+            if text != out:
+                budget = %d + 1
+                for line in hunks():
+                    if not line.endswith("\\n"):
+                        line += "\\n\\\\ No newline at end of file\\n"
+                    sys.stdout.buffer.write(line[:budget].encode("utf-8"))
+                    budget -= len(line)
+                    if budget <= 0:
+                        break
+            """
+                    .formatted(UnifiedDiff.MAX_CHARS);
 
     private static final String EDIT_HEREDOC_DELIMITER = "__AGENTSCOPE_EDIT_PY__";
 
@@ -386,8 +448,8 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
      *
      * <p>Runs a static inline Python script in the sandbox, with {@code old}/{@code new} passed
      * base64-encoded on the command line (the base64 alphabet has no shell metacharacters, so
-     * user content cannot break out of its argument). The file itself never crosses the
-     * boundary. Falls back to download → Java replacement → re-upload when {@code python3} is
+     * user content cannot break out of its argument). Only status and a bounded diff are
+     * returned. Falls back to download → Java replacement → re-upload when {@code python3} is
      * missing or the native write fails.
      *
      * <p>Arguments so large that the command would exceed {@link #MAX_INLINE_COMMAND_BYTES} are
@@ -447,7 +509,9 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         String output = execResult.output() != null ? execResult.output() : "";
         int marker = output.indexOf(EDIT_RESULT_MARKER);
         if (marker >= 0) {
-            String payload = output.substring(marker + EDIT_RESULT_MARKER.length());
+            int start = marker + EDIT_RESULT_MARKER.length();
+            int newline = output.indexOf('\n', start);
+            String payload = output.substring(start, newline < 0 ? output.length() : newline);
             if (isWriteFailed(payload)) {
                 // The native path writes target only via a same-directory temp + rename,
                 // so a failure here means target is untouched. Retry through the transfer
@@ -458,7 +522,11 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         payload.trim());
                 return editViaTransfer(runtimeContext, filePath, oldString, newString, replaceAll);
             }
-            return mapNativeResult(filePath, oldString, payload);
+            String hunks = newline < 0 ? "" : output.substring(newline + 1);
+            if (execResult.truncated()) {
+                hunks += UnifiedDiff.TRUNCATED;
+            }
+            return mapNativeResult(filePath, oldString, payload, hunks);
         }
         if (isPythonMissing(execResult)) {
             return editViaTransfer(runtimeContext, filePath, oldString, newString, replaceAll);
@@ -521,7 +589,8 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         || out.contains("not executable"));
     }
 
-    private static EditResult mapNativeResult(String filePath, String oldString, String json) {
+    private static EditResult mapNativeResult(
+            String filePath, String oldString, String json, String hunks) {
         // Parse with a real JSON parser rather than substring matching: the "detail" value
         // embeds exception text that may itself contain user-controlled paths, so scanning the
         // raw payload can misclassify (e.g. a path containing "string_not_found").
@@ -568,7 +637,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             return EditResult.fail("Error editing file '" + filePath + "': " + json.trim());
         }
         if (parsed.count() != null) {
-            return EditResult.ok(filePath, parsed.count());
+            return EditResult.ok(filePath, parsed.count(), UnifiedDiff.bound(hunks));
         }
         return EditResult.fail("Error editing file '" + filePath + "': " + json.trim());
     }
@@ -638,7 +707,10 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             return EditResult.fail("Error writing edited file '" + filePath + "': " + err);
         }
 
-        return EditResult.ok(filePath, occurrences);
+        return EditResult.ok(
+                filePath,
+                occurrences,
+                UnifiedDiff.hunks(content, newContent, oldString, newString));
     }
 
     @Override

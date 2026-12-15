@@ -30,12 +30,14 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.filesystem.util.UnifiedDiff;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 
 /**
@@ -338,7 +340,9 @@ public class FilesystemTool {
         }
         WriteResult r = abstractFilesystem.write(runtimeContext, normalizedPath, content);
         if (r.isSuccess()) {
-            return ToolResultBlock.success("Written to " + r.path());
+            return ToolResultBlock.success("Written to " + r.path())
+                    .withMetadata(
+                            changeMetadata(r.path(), 1, UnifiedDiff.creation(r.path(), content)));
         }
         return ToolResultBlock.error(r.error())
                 .withMetadata(
@@ -392,10 +396,23 @@ public class FilesystemTool {
         EditResult r =
                 abstractFilesystem.edit(
                         runtimeContext, normalizedPath, oldString, newString, shouldReplaceAll);
-        return r.isSuccess()
-                ? ToolResultBlock.success(
-                        "Edited " + r.path() + " (" + r.occurrences() + " replacement(s))")
-                : filesystemError(r.error(), normalizedPath);
+        if (!r.isSuccess()) {
+            return filesystemError(r.error(), normalizedPath);
+        }
+        ToolResultBlock result =
+                ToolResultBlock.success(
+                        "Edited " + r.path() + " (" + r.occurrences() + " replacement(s))");
+        return r.diffHunks() == null
+                ? result
+                : result.withMetadata(
+                        changeMetadata(
+                                r.path(),
+                                r.occurrences(),
+                                UnifiedDiff.edit(r.path(), r.diffHunks())));
+    }
+
+    private static Map<String, Object> changeMetadata(String path, int occurrences, String diff) {
+        return Map.of("file_path", path, "occurrences", occurrences, "diff", diff);
     }
 
     @Tool(

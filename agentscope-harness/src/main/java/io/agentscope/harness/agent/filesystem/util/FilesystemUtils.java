@@ -241,7 +241,7 @@ public final class FilesystemUtils {
     }
 
     /** Normalize CRLF and lone CR to LF. */
-    private static String normalizeLineEndings(String text) {
+    static String normalizeLineEndings(String text) {
         if (text.indexOf('\r') < 0) {
             return text;
         }

@@ -492,6 +492,8 @@ All file tools call through the `AbstractFilesystem` interface, passing the curr
 
 `glob_files` lists the most recently modified files first. Ties are ordered by path. Files with missing or invalid timestamps come last, also in path order. The optional `offset` skips that many matches (default `0`). The default `limit` is 200 and the maximum is 1,000. If the result is truncated, reuse the same path and pattern with the suggested offset. It accounts for the character limit, so a page can contain fewer files than requested.
 
+Successful `write_file` and `edit_file` calls keep their short confirmation text. The built-in filesystems expose `file_path`, `occurrences` and a unified `diff` in `ToolResultBlock.getMetadata()`. Creation uses `--- /dev/null` and fails if the file exists. Edit line numbers refer to the full file. A preview ending in `[diff truncated]` is incomplete. The 16,000-character preview limit does not limit the write.
+
 ### Shell execution (execute)
 
 | Mode | Shell available? | Where it runs |

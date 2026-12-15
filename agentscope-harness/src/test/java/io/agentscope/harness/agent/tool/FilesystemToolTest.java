@@ -36,6 +36,7 @@ import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileData;
@@ -402,6 +403,69 @@ class FilesystemToolTest {
 
         assertEquals("Error: limit must be greater than 0", textOf(result));
         verifyNoInteractions(filesystem);
+    }
+
+    @Test
+    void writeAndEditFile_exposeDiffOnlyInMetadata(@TempDir Path root) throws Exception {
+        tool = new FilesystemTool(new LocalFilesystem(root));
+        String content = "before\n".repeat(10) + "left old right\n" + "gap\n".repeat(12) + "old\n";
+        ToolResultBlock created = tool.writeFile(RT, "demo.txt", content);
+        assertEquals("Written to demo.txt", textOf(created));
+        assertEquals("demo.txt", created.getMetadata().get("file_path"));
+        assertEquals(1, created.getMetadata().get("occurrences"));
+        String added = (String) created.getMetadata().get("diff");
+        assertTrue(added.startsWith("--- /dev/null\n+++ b/demo.txt\n@@ -0,0 +1,24 @@\n+before\n"));
+        ToolResultBlock conflict = tool.writeFile(RT, "demo.txt", "other");
+        assertErrorKind(conflict, ToolErrorKind.CONFLICT, "demo.txt");
+        assertFalse(conflict.getMetadata().containsKey("diff"));
+        assertEquals(content, Files.readString(root.resolve("demo.txt")));
+
+        ToolResultBlock edited = tool.editFile(RT, "demo.txt", "old", "a\nb", true);
+        assertEquals("Edited demo.txt (2 replacement(s))", textOf(edited));
+        assertEquals(2, edited.getMetadata().get("occurrences"));
+        assertEquals("demo.txt", edited.getMetadata().get("file_path"));
+        String diff = (String) edited.getMetadata().get("diff");
+        assertTrue(diff.startsWith("--- a/demo.txt\n+++ b/demo.txt\n@@ -8,7 +8,8 @@\n"), diff);
+        assertTrue(diff.contains("-left old right\n+left a\n+b right\n"), diff);
+        assertTrue(diff.contains("@@ -21,4 +22,5 @@\n"), diff);
+        assertTrue(diff.endsWith("-old\n+a\n+b\n"), diff);
+        assertEquals(content.replace("old", "a\nb"), Files.readString(root.resolve("demo.txt")));
+    }
+
+    @Test
+    void editFile_routedPath_usesPublicPathAndNormalizesCrLf(@TempDir Path root) {
+        var route = new LocalFilesystem(root, true, 10, null);
+        tool = new FilesystemTool(new CompositeFilesystem(filesystem, Map.of("notes/", route)));
+        tool.writeFile(RT, "notes/f", "keep\r\nremove\r\nlast");
+        var edit = tool.editFile(RT, "notes/f", "remove\r\n", "", false);
+        assertEquals("notes/f", edit.getMetadata().get("file_path"));
+        assertEquals(
+                "--- a/notes/f\n"
+                        + "+++ b/notes/f\n"
+                        + "@@ -1,3 +1,2 @@\n"
+                        + " keep\n"
+                        + "-remove\n"
+                        + " last\n"
+                        + "\\ No newline at end of file\n",
+                edit.getMetadata().get("diff"));
+        verifyNoInteractions(filesystem);
+    }
+
+    @Test
+    void writeAndEditFile_largeChanges_boundDiffWithoutTruncatingFile(@TempDir Path root)
+            throws Exception {
+        tool = new FilesystemTool(new LocalFilesystem(root));
+        String large = "🌱".repeat(50000);
+        ToolResultBlock write = tool.writeFile(RT, "large", large);
+        assertEquals(large, Files.readString(root.resolve("large")));
+        ToolResultBlock edit = tool.editFile(RT, "large", large, "ok", false);
+        assertEquals("ok", Files.readString(root.resolve("large")));
+        for (var result : List.of(write, edit)) {
+            String diff = (String) result.getMetadata().get("diff");
+            assertTrue(diff.length() <= 16000);
+            assertTrue(diff.endsWith("[diff truncated]"));
+            assertTrue(diff.codePoints().noneMatch(cp -> cp >= 0xd800 && cp <= 0xdfff));
+        }
     }
 
     @Test
