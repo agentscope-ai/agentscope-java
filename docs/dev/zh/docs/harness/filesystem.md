@@ -32,13 +32,15 @@ en_link: /dev/en/docs/harness/filesystem
 
 | Profile | agent 可见的 `workspaceFs` | 框架内部 `platformFs` | metadata 是否出现在 agent 路径空间 |
 |---------|----------------------------|-----------------------|-----------------------------------|
-| Shell workspace（模式 2 和 3） | 同一个真实工作区 / 沙箱后端，文件工具与 shell 共用 | 带路由的文件系统，仅供框架服务使用 | 否 |
+| Shell workspace（模式 2 和 3） | 主沙箱或本机文件系统（模式 3 保留 overlay 语义） | 保留内部路由的文件系统 | 不挂载内部路由 |
 | Virtual routed（模式 1） | 带路由的 `CompositeFilesystem` | 与 `workspaceFs` 相同 | 是，作为虚拟路径 |
 
-- **Shell workspace。** shell 命令是任意程序：路径出现在命令参数、脚本、配置文件、环境变量乃至二进制里，任何包装层都无法可靠地为它改写 metadata 路由。因此文件工具、产物投递和 shell 使用同一个真实文件系统、同一套路径写法。`memory/`、`skills/`、`plans/`、`AGENTS.md`、`MEMORY.md` 等 metadata **不能**通过文件工具或 shell 访问；它们由 `memory_search` / `memory_get` / `memory_save`、技能加载、计划工具和上下文注入提供，`AGENTS.md` 内容会作为项目规则注入。`CompositeFilesystem` 退为框架内部的 metadata 命名空间路由，服务于 `WorkspaceManager`、记忆、技能、计划和会话/任务服务。不做工作区前缀到 `.` 的重写：文件工具和 shell 把同样的路径原样交给同一真实文件系统。列工作区根目录只会列出工作区，不会列出容器根。
+- **Shell workspace。** 内部路由由框架服务和 `memory_search`、`memory_get`、`memory_save`、`plan_read`、`knowledge_read` 等工具使用；`AGENTS.md` 中的项目规则也会注入上下文。文件工具和 shell 不走这些路由。主后端上的实际文件仍然可见，包括未路由的文件和沙箱投影的模板（如 `AGENTS.md`、`skills/`）。
+- **沙箱路径。** 文件工具把路径原样传给沙箱，不剥除工作区前缀。`.` 指沙箱工作目录，`/` 指容器根目录。
+- **本机 overlay 路径。** shell 从项目目录启动；文件工具仍按工作区 namespace、项目回退和 `LocalFsMode` 解析路径。因此同一相对路径可能指向不同文件。默认写时复制模式下，用文件工具编辑项目相对路径会在工作区生成副本，shell 仍看到原项目文件。
 - **Virtual routed。** 没有 shell 后端时不存在两套路径语义的问题。带路由的 `CompositeFilesystem` 就是 agent 看到的唯一文件系统，metadata 路径是普通的虚拟路径。`.` 表示工作区根；`/` 仍是 backend 显式的虚拟/容器根。
 
-本机 overlay 的 namespace 与 `PathPolicy` 行为不变：工作区相对键仍按用户 / 会话隔离，绝对路径仍按 `LocalFsMode` 校验。
+`list_files` 返回相对于所列目录的条目名称。本机 `grep_files` 和 `glob_files` 即使接收绝对搜索根，工作区内的匹配也使用相对于工作区或调用者 namespace 的路径；若本机路径策略允许访问工作区外的匹配，则保留其绝对路径。
 
 ---
 

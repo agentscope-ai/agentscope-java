@@ -1314,6 +1314,11 @@ public class LocalFilesystem implements AbstractFilesystem {
         return cwd.resolve(target).normalize();
     }
 
+    /** Returns the caller's file-tool working directory for display. */
+    public Path workspaceRoot(RuntimeContext rc) {
+        return cwd.resolve(applyNamespacePrefix(rc, ".")).normalize();
+    }
+
     private String applyNamespacePrefix(RuntimeContext rc, String key) {
         if (namespaceFactory == null || key == null || key.isBlank()) {
             return key;

@@ -33,13 +33,15 @@ Pick one with `filesystem(...)` on `HarnessAgent.Builder` (no call = mode 3 by d
 
 | Profile | Agent-facing `workspaceFs` | Internal `platformFs` | Metadata in agent path space? |
 |---------|----------------------------|-----------------------|-------------------------------|
-| Shell workspace (modes 2 and 3) | The single real workspace/sandbox backend, shared by file tools and shell | Routed filesystem used only by framework services | No |
+| Shell workspace (modes 2 and 3) | Primary sandbox or local filesystem (with overlay semantics in mode 3) | Filesystem with any internal routes attached | Internal routes are not mounted |
 | Virtual routed (mode 1) | The routed `CompositeFilesystem` | Same as `workspaceFs` | Yes, as virtual paths |
 
-- **Shell workspace.** A shell command is an arbitrary program: paths appear in arguments, scripts, config files, environment variables and binaries, so no wrapper can reliably rewrite metadata routes for it. File tools, artifact delivery and shell therefore use the same real filesystem and the same spellings. Metadata such as `memory/`, `skills/`, `plans/`, `AGENTS.md` and `MEMORY.md` is **not** reachable through file tools or shell. It is exposed through `memory_search` / `memory_get` / `memory_save`, skill loading, plan tools and context injection; `AGENTS.md` content is injected as project rules. `CompositeFilesystem` remains a framework-internal metadata namespace router for `WorkspaceManager`, memory, skill, plan and thread services. No workspace-prefix-to-`.` rewriting is applied: file tools pass the exact path to the real filesystem, just as the shell does. Listing the workspace root resolves to the workspace, never the container root.
+- **Shell workspace.** Internal routes are used by framework services and tools such as `memory_search`, `memory_get`, `memory_save`, `plan_read` and `knowledge_read`. Project rules from `AGENTS.md` are also injected as context. File tools and shell do not follow those routes. Physical files on the primary backend remain visible, including unrouted files and sandbox-projected templates such as `AGENTS.md` and `skills/`.
+- **Sandbox paths.** File tools pass the given path to the sandbox without stripping its workspace prefix. `.` refers to the sandbox working directory, while `/` refers to the container root.
+- **Local overlay paths.** Shell starts in the project directory. File tools keep their workspace namespace, project fallback and `LocalFsMode` rules, so the same relative path can resolve to different files in a file tool and in shell. With the default copy-on-write overlay, editing a relative project file writes a workspace copy; shell still sees the original project file.
 - **Virtual routed.** With no shell backend there is no split-brain risk. The routed `CompositeFilesystem` is the one filesystem the agent sees, so metadata paths are ordinary virtual paths. `.` addresses the workspace root; `/` remains the backend's explicit virtual/container root.
 
-Local overlay namespace and `PathPolicy` behaviour is unchanged: workspace-relative keys stay scoped by user/session and absolute paths are still checked against `LocalFsMode`.
+`list_files` returns entry names relative to the directory being listed. For local `grep_files` and `glob_files`, matches inside the workspace are reported relative to the workspace or caller namespace even if the search root was absolute. Matches outside the workspace retain absolute paths when the local path policy allows access.
 
 ---
 

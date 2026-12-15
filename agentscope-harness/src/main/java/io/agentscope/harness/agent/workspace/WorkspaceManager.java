@@ -277,6 +277,33 @@ public class WorkspaceManager implements AutoCloseable {
         return readWithOverride(rc, KNOWLEDGE_DIR + "/" + KNOWLEDGE_MD);
     }
 
+    /** Reads a catalog entry from the configured knowledge backend or its host template. */
+    public String readKnowledgeFile(RuntimeContext rc, String path) {
+        String key = requireSafeRelativePath(path);
+        if (!key.startsWith(KNOWLEDGE_DIR + "/") || Path.of(key).isAbsolute()) {
+            throw new IllegalArgumentException("Expected a path under " + KNOWLEDGE_DIR + "/");
+        }
+        if (filesystem != null) {
+            ReadResult result = filesystem.read(rc, key, 0, 0);
+            if (result.isSuccess() && result.fileData() != null) {
+                return "utf-8".equalsIgnoreCase(result.fileData().encoding())
+                        ? result.fileData().content()
+                        : null;
+            }
+        }
+        try {
+            Path realWorkspace = workspace.toRealPath();
+            Path file = workspace.resolve(key).toRealPath();
+            if (file.startsWith(realWorkspace.resolve(KNOWLEDGE_DIR))
+                    && Files.isRegularFile(file)) {
+                return Files.readString(file, StandardCharsets.UTF_8);
+            }
+        } catch (IOException unavailable) {
+            // The template file need not exist when the configured backend serves knowledge.
+        }
+        return null;
+    }
+
     /**
      * Reads MEMORY.md content. Under a sandbox-backed filesystem this reads the host copy —
      * memory files are cross-call metadata written by the fire-and-forget flush after the
@@ -966,7 +993,7 @@ public class WorkspaceManager implements AutoCloseable {
     }
 
     /** Reads a workspace-relative file whose writes are namespaced, so its fallback stays there. */
-    private String readWritableWorkspaceRelativeUtf8(RuntimeContext rc, String relativePath) {
+    public String readWritableWorkspaceRelativeUtf8(RuntimeContext rc, String relativePath) {
         String normalized = requireSafeRelativePath(relativePath);
         if (normalized.isEmpty()) return "";
         return readNamespacedRuntimeData(rc, normalized);

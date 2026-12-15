@@ -46,6 +46,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
@@ -290,6 +292,17 @@ class CompositeFilesystemTest {
         assertSame(routeBackend, composite.filesystemFor("./AGENTS.md"));
         assertEquals("rules", composite.read(CTX, "./AGENTS.md", 0, 100).fileData().content());
         verify(routeBackend).read(CTX, "/AGENTS.md", 0, 100);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsDotPrefixUsesTheExactFileRoute() {
+        AbstractFilesystem route = mock(AbstractFilesystem.class);
+        when(route.read(CTX, "/AGENTS.md", 0, 100))
+                .thenReturn(ReadResult.success(new FileData("rules", "utf-8")));
+        CompositeFilesystem composite =
+                new CompositeFilesystem(mock(AbstractFilesystem.class), Map.of("AGENTS.md", route));
+        assertEquals("rules", composite.read(CTX, ".\\AGENTS.md", 0, 100).fileData().content());
     }
 
     @Test

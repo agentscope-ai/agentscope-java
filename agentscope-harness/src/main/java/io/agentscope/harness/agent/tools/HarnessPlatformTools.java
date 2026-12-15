@@ -73,7 +73,9 @@ public final class HarnessPlatformTools {
                     // Plan mode
                     "plan_enter",
                     "plan_write",
+                    "plan_read",
                     "plan_exit",
+                    "knowledge_read",
                     // Skills self-learning
                     "skill_manage",
                     "propose_skill");

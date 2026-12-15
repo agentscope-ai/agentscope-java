@@ -28,6 +28,7 @@ import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
+import java.io.File;
 import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
@@ -184,7 +185,7 @@ public class CompositeFilesystem implements AbstractFilesystem {
         if (s == null) {
             return "";
         }
-        String result = s;
+        String result = File.separatorChar == '\\' ? s.replace('\\', '/') : s;
         while (true) {
             int i = 0;
             while (i < result.length() && result.charAt(i) == '/') {

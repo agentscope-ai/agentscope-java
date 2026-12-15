@@ -78,6 +78,11 @@ class ListFilesRootProbeTest {
             assertFalse(
                     insideGrep.contains(workspace.toAbsolutePath().toString().replace('\\', '/')),
                     "a relative grep root must report relative paths: " + insideGrep);
+            String workspaceRoot = workspace.toAbsolutePath().toString();
+            assertTrue(
+                    text(tools.grepFiles(RT, "needle", workspaceRoot, null))
+                            .startsWith("inside.txt:1:"));
+            assertTrue(text(tools.globFiles(RT, "*.txt", workspaceRoot)).startsWith("inside.txt"));
 
             String outsidePath = outside.toAbsolutePath().toString().replace('\\', '/');
             String outsideGrep = text(tools.grepFiles(RT, "needle", parent.toString(), "*.txt"));

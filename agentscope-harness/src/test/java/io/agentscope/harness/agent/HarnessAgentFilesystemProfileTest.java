@@ -27,8 +27,15 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.harness.agent.context.ContextRenderer;
+import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.AgentFilesystemProfile;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
@@ -39,15 +46,22 @@ import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.sandbox.BaseSandboxFilesystem;
+import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
+import io.agentscope.harness.agent.middleware.PlanModeMiddleware;
+import io.agentscope.harness.agent.middleware.WorkspaceContextMiddleware;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.tool.ShellExecuteTool;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 
 /** End-to-end wiring of the agent-facing workspace filesystem and the internal metadata router. */
@@ -149,35 +163,217 @@ class HarnessAgentFilesystemProfileTest {
         assertFalse(command.contains("'/'/*"), command);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void localOverlayKeepsProjectShellAndFileViewWithRoutes(boolean shared, @TempDir Path project)
+            throws Exception {
+        Path store = Files.createDirectories(workspace.resolve("metadata"));
+        Files.writeString(project.resolve("README.md"), "project version");
+        RuntimeContext rc = RuntimeContext.builder().userId("alice").sessionId("test").build();
+        rc.setAgentState(AgentState.builder().build());
+        Path fileRoot = shared ? workspace : workspace.resolve("alice");
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("overlay-test")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .filesystem(
+                                new LocalFilesystemSpec()
+                                        .project(project)
+                                        .sharedLocalWorkspace(shared))
+                        .filesystemRoute("memory/", new LocalFilesystem(store, true, 10))
+                        .build()) {
+            assertEquals(
+                    ToolResultState.SUCCESS,
+                    invoke(
+                                    agent,
+                                    rc,
+                                    "edit_file",
+                                    Map.of(
+                                            "path",
+                                            "README.md",
+                                            "old_string",
+                                            "project version",
+                                            "new_string",
+                                            "workspace version"))
+                            .getState());
+            assertEquals("workspace version", Files.readString(fileRoot.resolve("README.md")));
+            String command =
+                    System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win")
+                            ? "type README.md"
+                            : "cat README.md";
+            String output =
+                    AgentFsProbeSupport.text(
+                            invoke(agent, rc, ShellExecuteTool.NAME, Map.of("command", command)));
+            assertTrue(output.contains("project version"), output);
+            assertFalse(output.contains("workspace version"), output);
+
+            String prompt = workspacePrompt(agent, rc);
+            assertTrue(prompt.contains("Shell commands start in the project directory"), prompt);
+            assertTrue(
+                    prompt.contains("Workspace (file-tool working directory): " + fileRoot + "\n"),
+                    prompt);
+            assertTrue(prompt.contains("Path access policy: ROOTED"), prompt);
+            assertFalse(prompt.contains("Distributed workspace template root"), prompt);
+            assertFalse(prompt.contains("use the same paths in both"), prompt);
+        }
+    }
+
     @Test
-    void explicitProfilePropagatesToGeneralPurposeAndDeclaredSubagents() throws Exception {
+    void routedPlanAndKnowledgeAreReadableThroughRegisteredSemanticTools(@TempDir Path store)
+            throws Exception {
+        Path planStore = Files.createDirectories(store.resolve("plan"));
+        Path knowledgeStore = Files.createDirectories(store.resolve("knowledge"));
+        Files.writeString(knowledgeStore.resolve("spec.md"), "routed specification");
+        Files.writeString(knowledgeStore.resolve("long.md"), "x".repeat(4_000) + "tail");
+        Path templates = Files.createDirectories(workspace.resolve("knowledge"));
+        Files.writeString(templates.resolve("template.md"), "host template");
+        Files.writeString(store.resolve("private.md"), "not a knowledge file");
+        RuntimeContext rc = RuntimeContext.builder().userId("alice").sessionId("test").build();
+        rc.setAgentState(AgentState.builder().build());
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("routes-test")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystemWithShell(workspace))
+                        .filesystemRoute("plans/", new LocalFilesystem(planStore, true, 10))
+                        .filesystemRoute(
+                                "knowledge/", new LocalFilesystem(knowledgeStore, true, 10))
+                        .enablePlanMode()
+                        .build()) {
+            invoke(agent, rc, "plan_write", Map.of("content", "routed plan"));
+            assertEquals("routed plan", Files.readString(planStore.resolve("PLAN.md")));
+            assertEquals(
+                    "routed plan",
+                    AgentFsProbeSupport.text(invoke(agent, rc, "plan_read", Map.of())));
+            assertEquals(
+                    "routed specification",
+                    AgentFsProbeSupport.text(
+                            invoke(
+                                    agent,
+                                    rc,
+                                    "knowledge_read",
+                                    Map.of("path", "knowledge/spec.md"))));
+            assertEquals(
+                    "host template",
+                    AgentFsProbeSupport.text(
+                            invoke(
+                                    agent,
+                                    rc,
+                                    "knowledge_read",
+                                    Map.of("path", "knowledge/template.md"))));
+            assertTrue(
+                    AgentFsProbeSupport.text(
+                                    invoke(
+                                            agent,
+                                            rc,
+                                            "knowledge_read",
+                                            Map.of("path", "knowledge/long.md")))
+                            .endsWith("[nextOffset=4000]"));
+            assertEquals(
+                    "tail",
+                    AgentFsProbeSupport.text(
+                            invoke(
+                                    agent,
+                                    rc,
+                                    "knowledge_read",
+                                    Map.of("path", "knowledge/long.md", "offset", 4_000))));
+            for (String path : List.of("plans/PLAN.md", "knowledge/spec.md")) {
+                assertEquals(
+                        ToolResultState.ERROR,
+                        invoke(agent, rc, "read_file", Map.of("path", path)).getState());
+            }
+            assertEquals(
+                    ToolResultState.ERROR,
+                    invoke(agent, rc, "knowledge_read", Map.of("path", "knowledge/../private.md"))
+                            .getState());
+            String prompt = workspacePrompt(agent, rc);
+            var middleware =
+                    agent.getDelegate().getMiddlewares().stream()
+                            .filter(PlanModeMiddleware.class::isInstance)
+                            .map(PlanModeMiddleware.class::cast)
+                            .findFirst()
+                            .orElseThrow();
+            middleware.onSystemPrompt(agent.getDelegate(), rc, "").block();
+            String planPrompt =
+                    ContextRenderer.render(rc.get(WorkspaceContextMaterials.class).items());
+            assertTrue(
+                    prompt.contains("knowledge_read") && prompt.contains("knowledge/spec.md"),
+                    prompt);
+            assertTrue(planPrompt.contains("Use plan_read"), planPrompt);
+            assertFalse(planPrompt.contains("plans/PLAN.md"), planPrompt);
+        }
+    }
+
+    private static String workspacePrompt(HarnessAgent agent, RuntimeContext rc) {
+        var middleware =
+                agent.getDelegate().getMiddlewares().stream()
+                        .filter(WorkspaceContextMiddleware.class::isInstance)
+                        .map(WorkspaceContextMiddleware.class::cast)
+                        .findFirst()
+                        .orElseThrow();
+        middleware.onSystemPrompt(agent.getDelegate(), rc, "").block();
+        return ContextRenderer.render(rc.get(WorkspaceContextMaterials.class).items());
+    }
+
+    private static ToolResultBlock invoke(
+            HarnessAgent agent, RuntimeContext rc, String name, Map<String, Object> input) {
+        return agent.getDelegate()
+                .getToolkit()
+                .getTool(name)
+                .callAsync(
+                        ToolCallParam.builder()
+                                .runtimeContext(rc)
+                                .agent(agent.getDelegate())
+                                .toolUseBlock(
+                                        ToolUseBlock.builder()
+                                                .id(name)
+                                                .name(name)
+                                                .input(input)
+                                                .build())
+                                .input(input)
+                                .build())
+                .block(Duration.ofSeconds(10));
+    }
+
+    @Test
+    void explicitProfilePropagatesToGeneralPurposeAndDeclaredSubagents(@TempDir Path project)
+            throws Exception {
         Path store = Files.createDirectories(workspace.resolve("meta-store"));
         HarnessAgent.Builder parent =
                 HarnessAgent.builder()
                         .name("t")
                         .model(stubModel())
                         .workspace(workspace)
-                        .abstractFilesystem(new LocalFilesystemWithShell(workspace))
+                        .filesystem(new LocalFilesystemSpec().project(project))
                         .filesystemRoute("memory/", new LocalFilesystem(store, true, 10))
                         .agentFilesystemProfile(AgentFilesystemProfile.VIRTUAL_ROUTED)
                         .subagent(
                                 SubagentDeclaration.builder()
                                         .name("worker")
                                         .description("worker")
+                                        .build())
+                        .subagent(
+                                SubagentDeclaration.builder()
+                                        .name("shared-worker")
+                                        .description("shared worker")
+                                        .workspaceMode(WorkspaceMode.SHARED)
                                         .build());
 
-        var entries = HarnessAgentBuilderSupport.buildSubagentEntries(parent, workspace, null);
-        assertEquals(2, entries.size());
-        for (var entry : entries) {
-            try (HarnessAgent child =
-                    (HarnessAgent) entry.factory().create(RuntimeContext.empty())) {
-                assertInstanceOf(
-                        CompositeFilesystem.class,
-                        child.workspaceFilesystem(),
-                        entry.name() + " must inherit the explicit virtual profile");
-                assertFalse(
-                        toolNames(child).contains(ShellExecuteTool.NAME),
-                        entry.name() + " must not register a shell under VIRTUAL_ROUTED");
+        try (HarnessAgent built = parent.build()) {
+            var manager = built.getSubagentAgentManager(RuntimeContext.empty());
+            for (String name : List.of("general-purpose", "worker", "shared-worker")) {
+                try (HarnessAgent child =
+                        (HarnessAgent) manager.createAgent(name, RuntimeContext.empty())) {
+                    assertInstanceOf(
+                            CompositeFilesystem.class,
+                            child.workspaceFilesystem(),
+                            name + " must inherit the explicit virtual profile");
+                    assertFalse(
+                            toolNames(child).contains(ShellExecuteTool.NAME),
+                            name + " must not register a shell under VIRTUAL_ROUTED");
+                }
             }
         }
     }

@@ -49,6 +49,7 @@ public final class PlanModeTools {
     public static final String PLAN_ENTER = "plan_enter";
 
     public static final String PLAN_WRITE = "plan_write";
+    public static final String PLAN_READ = "plan_read";
     public static final String PLAN_EXIT = "plan_exit";
 
     private PlanModeTools() {}
@@ -143,6 +144,36 @@ public final class PlanModeTools {
             RuntimeContext rc = param.getRuntimeContext();
             String path = manager.writePlan(rc, state, text);
             return Mono.just(result(param, "Plan saved to \"" + path + "\"."));
+        }
+    }
+
+    /** {@code plan_read}: retrieve the plan without using the agent-facing filesystem. */
+    public static final class PlanReadTool extends ToolBase {
+        private final PlanModeManager manager;
+
+        public PlanReadTool(PlanModeManager manager) {
+            super(
+                    ToolBase.builder()
+                            .name(PLAN_READ)
+                            .description(
+                                    "Read the current plan. Content is not proof of" + " approval.")
+                            .inputSchema(Map.of("type", "object", "properties", Map.of()))
+                            .readOnly(true)
+                            .evictable(false));
+            this.manager = manager;
+        }
+
+        @Override
+        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+            AgentState state = stateOf(param);
+            if (state == null) {
+                return Mono.just(ToolResultBlock.error("Agent state unavailable."));
+            }
+            String plan = manager.readPlan(param.getRuntimeContext(), state);
+            return Mono.just(
+                    plan.isBlank()
+                            ? ToolResultBlock.error("No saved plan found.")
+                            : result(param, plan));
         }
     }
 

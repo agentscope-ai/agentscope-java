@@ -21,12 +21,11 @@ import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 /**
  * Selects how the agent-facing filesystem relates to the framework's internal metadata namespace.
  *
- * <p>In {@link #SHELL_WORKSPACE} mode the file tools and the shell share one real workspace or
- * sandbox filesystem ({@code workspaceFs}). Metadata routes such as {@code memory/}, {@code skills/}
- * and {@code MEMORY.md} stay on {@code platformFs}, which is only used by framework services and
- * semantic tools. Shell cannot route paths — commands, scripts, configuration files and binaries
- * can contain paths in ways no wrapper can rewrite — so metadata must not appear in the path space
- * the shell and file tools share.
+ * <p>In {@link #SHELL_WORKSPACE} mode the file tools use the shell-capable primary backend
+ * ({@code workspaceFs}). Sandboxes use the same paths for both; local overlays retain their
+ * workspace/project views. Internal routes stay on {@code platformFs} for framework services and
+ * semantic tools. Ordinary files in the primary backend, including projected templates, remain
+ * visible.
  *
  * <p>In {@link #VIRTUAL_ROUTED} mode there is no shell. The agent sees a single self-consistent
  * virtual filesystem: the routed {@link CompositeFilesystem} is both {@code workspaceFs} and {@code

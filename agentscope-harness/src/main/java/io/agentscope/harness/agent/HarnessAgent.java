@@ -136,6 +136,7 @@ import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
 import io.agentscope.harness.agent.tool.ArtifactDeliveryTool;
 import io.agentscope.harness.agent.tool.FilesystemTool;
+import io.agentscope.harness.agent.tool.KnowledgeReadTool;
 import io.agentscope.harness.agent.tool.MemoryGetTool;
 import io.agentscope.harness.agent.tool.MemorySaveTool;
 import io.agentscope.harness.agent.tool.MemorySearchTool;
@@ -3214,7 +3215,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 markdownMw.setAdditionalContextFiles(additionalContextFiles);
                 markdownMw.setArtifactDeliveryEnabled(artifactDeliveryEnabled);
                 markdownMw.setShellWorkspace(fsLayout.shellWorkspace());
+                markdownMw.setWorkspaceFilesystem(workspaceFs);
                 inner.middleware(markdownMw);
+                if (fsLayout.shellWorkspace()) {
+                    agentToolkit.registerTool(new KnowledgeReadTool(wsManager));
+                }
             }
             if (!disableAtPathExpansion) {
                 inner.middleware(new AtPathExpansionMiddleware(wsManager, workspaceFs));
@@ -3457,6 +3462,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 agentToolkit.registerTool(new PlanModeTools.PlanEnterTool(planModeManager));
                 agentToolkit.registerTool(new PlanModeTools.PlanWriteTool(planModeManager));
                 agentToolkit.registerTool(new PlanModeTools.PlanExitTool(planModeManager));
+                if (fsLayout.shellWorkspace()) {
+                    agentToolkit.registerTool(new PlanModeTools.PlanReadTool(planModeManager));
+                }
                 final Toolkit roToolkit = agentToolkit;
                 java.util.Set<String> planExtraAllowed =
                         planModeAllowShell
@@ -3469,7 +3477,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                     AgentTool t = roToolkit.getTool(toolName);
                                     return t != null && t.isReadOnly();
                                 },
-                                planExtraAllowed));
+                                planExtraAllowed,
+                                fsLayout.shellWorkspace()));
             }
 
             Map<String, AgentTool> frameworkTools = new LinkedHashMap<>();

@@ -109,6 +109,13 @@ public final class PlanModeManager {
         return path;
     }
 
+    /** Reads the current plan in the same runtime scope used when writing it. */
+    public String readPlan(RuntimeContext rc, AgentState state) {
+        String path = state.getPlanModeContext().getCurrentPlanFile();
+        RuntimeContext effective = rc != null ? rc : RuntimeContext.empty();
+        return workspaceManager.readWritableWorkspaceRelativeUtf8(effective, path);
+    }
+
     private String defaultPlanFile() {
         return planDir + "/PLAN.md";
     }
