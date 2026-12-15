@@ -120,7 +120,9 @@ When you start a call or read state, the native `AtomicThreadJournal` can reuse 
 
 After at least 64 more events, invocation startup can create or refresh the index if the prior run completed cleanly. It stores identifiers for duplicate detection and a checkpoint location, with a 4 MiB limit. Inspection alone never writes it. A missing or invalid index, a long tail, or a continuation that needs older facts can require full replay. An index write failure does not invalidate a committed run.
 
-Keep the entire immutable journal. An accelerated read verifies the segments and blobs it uses and does not check every older object for corruption. Full observer scans and transcript exports still have access to the entire history. Custom journal implementations and Durable hosts retain their own recovery rules.
+The index uses a fixed JSON encoding, so application settings such as `NON_EMPTY` cannot drop empty identifier sets. Older or incomplete indexes trigger full replay. The next eligible invocation can rebuild them.
+
+Keep the complete journal and its index in trusted storage. Committed objects must be immutable, and each batch ID must identify a single batch within that journal. The reader checks the boundary batch ID, its parent ID and the digest of all its events. It verifies the segments and blobs it reads, but does not recheck earlier ancestors behind the parent ID. When replacing a journal, discard its index or use a fresh namespace. Full observer scans and transcript exports still have access to the entire history. Custom journal implementations and Durable hosts retain their own recovery rules.
 
 ## Explicit recovery and tool reconciliation
 

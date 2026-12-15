@@ -21,15 +21,27 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.AgentExecutionPosition;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.AssistantMessage;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.state.TaskRequirement;
 import io.agentscope.core.state.TaskVerification;
+import io.agentscope.core.util.JacksonJsonCodec;
 import io.agentscope.core.util.JsonUtils;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -37,7 +49,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import reactor.core.publisher.Flux;
 
+@Isolated
 class RecoveryIndexTest {
     private static final String INDEX = "test/recovery-v1.json";
     private final Storage storage = new Storage();
@@ -95,14 +112,14 @@ class RecoveryIndexTest {
     }
 
     private void append(List<JournalEvent> events) {
+        append("batch-" + original.getId() + "-" + open().head().seq(), events);
+    }
+
+    private void append(String batch, List<JournalEvent> events) {
         var log = open();
         var writer = log.acquire("seed", Duration.ofMinutes(1));
         try {
-            log.commit(
-                    writer,
-                    "batch-" + original.getId() + "-" + log.head().seq(),
-                    log.head().seq(),
-                    events);
+            log.commit(writer, batch, log.head().seq(), events);
         } finally {
             log.release(writer);
         }
@@ -319,5 +336,231 @@ class RecoveryIndexTest {
         other.append(List.of(event(67, "model/chunk", Map.of("body", "b".repeat(70000)))));
         other.storage.values.keySet().removeIf(key -> key.contains("/blobs/"));
         assertThrows(JournalException.class, () -> JournalProjection.read(other.open()));
+    }
+
+    @Test
+    void nonEmptyCodecRefreshesIndexAcrossTwelveCallsWithoutTurnIds() {
+        var previous = JsonUtils.getJsonCodec();
+        var codec = new JacksonJsonCodec();
+        codec.getObjectMapper().setSerializationInclusion(JsonInclude.Include.NON_EMPTY);
+        JsonUtils.setJsonCodec(codec);
+        try {
+            Model model =
+                    new Model() {
+                        public String getModelName() {
+                            return "stub";
+                        }
+
+                        public Flux<ChatResponse> stream(
+                                List<Msg> messages,
+                                List<ToolSchema> tools,
+                                GenerateOptions options) {
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("reply")
+                                                                    .build()))
+                                            .build());
+                        }
+                    };
+            var context = RuntimeContext.builder().userId("user").sessionId("session").build();
+            try (var agent =
+                    ReActAgent.builder()
+                            .name("agent")
+                            .model(model)
+                            .threadJournalStore((key, rc) -> open())
+                            .build()) {
+                for (int i = 1; i <= 12; i++) {
+                    agent.call(List.of(new UserMessage("question " + i)), context)
+                            .block(Duration.ofSeconds(30));
+                    if (i == 5) assertEquals(1, storage.values.get(INDEX).version());
+                    if (i == 9) assertTrue(storage.values.get(INDEX).version() >= 2);
+                }
+                var expected = full();
+                storage.reset();
+                assertEquals(expected, JournalProjection.read(open()));
+                assertEquals(24, agent.getAgentState(context).getContext().size());
+                assertEquals(0, storage.lists);
+            }
+        } finally {
+            JsonUtils.setJsonCodec(previous);
+        }
+    }
+
+    @Test
+    void nonEmptyCodecPreservesEmptyMessageSet() {
+        var previous = JsonUtils.getJsonCodec();
+        var codec = new JacksonJsonCodec();
+        codec.getObjectMapper().setSerializationInclusion(JsonInclude.Include.NON_EMPTY);
+        JsonUtils.setJsonCodec(codec);
+        try {
+            var events = prefix(null, false);
+            events.addAll(boundary());
+            append(events);
+            new InvocationRecorder(open(), null).close();
+            var expected = full();
+            storage.reset();
+            var recorder = new InvocationRecorder(open(), null);
+            try {
+                assertEquals(Set.of(), recorder.acceptedMessageIds());
+                assertEquals(expected, recorder.initial());
+                assertEquals(0, storage.lists);
+            } finally {
+                recorder.close();
+            }
+        } finally {
+            JsonUtils.setJsonCodec(previous);
+        }
+    }
+
+    private List<JournalEvent> prefix(UserMessage message, boolean pending) {
+        var events = new ArrayList<JournalEvent>();
+        events.add(event(1, "run/start", Map.of()));
+        if (message != null) events.add(event(2, "message/user", Map.of("message", message)));
+        while (events.size() < 63) events.add(event(events.size() + 1, "model/chunk", Map.of()));
+        events.add(
+                pending
+                        ? event(64, "tool/dispatch", Map.of("toolCallId", "pending"))
+                        : event(64, "model/chunk", Map.of()));
+        return events;
+    }
+
+    private List<JournalEvent> boundary() {
+        return List.of(
+                event(
+                        65,
+                        "state/checkpoint",
+                        Map.of("stateJson", AgentState.builder().build().toJson())),
+                event(66, "run/end", Map.of("status", "completed")));
+    }
+
+    private void copyIndex(RecoveryIndexTest source) {
+        assertEquals(source.open().head(), open().head());
+        new InvocationRecorder(source.open(), null).close();
+        assertNotNull(source.storage.values.get(INDEX));
+        storage.values.put(INDEX, source.storage.values.get(INDEX));
+        storage.reset();
+    }
+
+    @Test
+    void sameFinalBatchAndEventsCannotHideDispatchInDifferentParent() {
+        var other = new RecoveryIndexTest();
+        var last = boundary();
+        other.append("firstA", prefix(other.original, false));
+        other.append("last", last);
+        append("firstB", prefix(original, true));
+        append("last", last);
+        copyIndex(other);
+        assertPending();
+    }
+
+    @Test
+    void sameParentAndTerminalIdsCannotHideDifferentBoundaryContents() {
+        var other = new RecoveryIndexTest();
+        var events = prefix(original, false);
+        var first = events.subList(0, 63);
+        other.append("first", first);
+        append("first", first);
+        var last = boundary();
+        other.append("last", List.of(events.get(63), last.get(0), last.get(1)));
+        append(
+                "last",
+                List.of(
+                        event(64, "tool/dispatch", Map.of("toolCallId", "pending")),
+                        last.get(0),
+                        last.get(1)));
+        copyIndex(other);
+        assertPending();
+    }
+
+    private void assertPending() {
+        var expected = full();
+        assertEquals(Set.of("pending"), expected.uncertainToolCalls());
+        assertEquals(
+                expected.uncertainToolCalls(), JournalProjection.read(open()).uncertainToolCalls());
+        var error =
+                assertThrows(JournalException.class, () -> new InvocationRecorder(open(), null));
+        assertTrue(error.getMessage().contains("Explicit reconciliation required"));
+        assertTrue(error.getMessage().contains("pending"));
+        storage.values.remove(INDEX);
+        assertEquals(
+                error.getMessage(),
+                assertThrows(JournalException.class, () -> new InvocationRecorder(open(), null))
+                        .getMessage());
+    }
+
+    @Test
+    void sameFinalBatchDoesNotImportForeignMessagesOrLoseRunGuards() {
+        var other = new RecoveryIndexTest();
+        var last = boundary();
+        other.append("firstA", prefix(other.original, false));
+        other.append("last", last);
+        var events = prefix(original, false);
+        events.set(
+                2,
+                new JournalEvent(
+                        JournalEvent.SCHEMA_VERSION,
+                        "e3",
+                        3,
+                        1,
+                        "model/chunk",
+                        "onlyB",
+                        null,
+                        true,
+                        "{}"));
+        append("firstB", events);
+        append("last", last);
+        copyIndex(other);
+        var recorder = new InvocationRecorder(open(), null);
+        try {
+            assertEquals(Set.of(original.getId()), recorder.acceptedMessageIds());
+            assertEquals(full(), recorder.initial());
+        } finally {
+            recorder.close();
+        }
+        storage.values.put(INDEX, other.storage.values.get(INDEX));
+        var error =
+                assertThrows(
+                        JournalException.class,
+                        () -> new InvocationRecorder(open(), null, "onlyB", null));
+        assertTrue(error.getMessage().contains("Run ID already used"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "runs",
+                "turns",
+                "messages",
+                "actions",
+                "boundaryHash",
+                "nullElement",
+                "blankId"
+            })
+    void incompleteChecksummedIndexNeverSeedsRecordedMessages(String invalid) throws Exception {
+        warm();
+        var mapper = new JacksonJsonCodec().getObjectMapper();
+        var envelope = (ObjectNode) mapper.readTree(storage.values.get(INDEX).bytes());
+        var point = (ObjectNode) mapper.readTree(envelope.get("json").asText());
+        point.putArray("messages").add("foreign");
+        switch (invalid) {
+            case "nullElement" -> point.putArray("turns").addNull();
+            case "blankId" -> point.putArray("runs").add(" ");
+            default -> point.remove(invalid);
+        }
+        String json = mapper.writeValueAsString(point);
+        envelope.put("json", json);
+        envelope.put("checksum", AtomicThreadJournal.hash(json.getBytes(StandardCharsets.UTF_8)));
+        storage.values.put(
+                INDEX, new AtomicJournalStorage.Value(2, mapper.writeValueAsBytes(envelope)));
+        var recorder = new InvocationRecorder(open(), null);
+        try {
+            assertEquals(Set.of(original.getId()), recorder.acceptedMessageIds());
+            assertEquals(1, storage.lists);
+        } finally {
+            recorder.close();
+        }
     }
 }

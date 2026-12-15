@@ -16,7 +16,7 @@
 package io.agentscope.core.journal;
 
 import io.agentscope.core.state.AgentState;
-import io.agentscope.core.util.JsonUtils;
+import io.agentscope.core.util.JacksonJsonCodec;
 import io.agentscope.core.util.MessageUtils;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
@@ -28,6 +28,8 @@ import java.util.function.Function;
 
 /** 可丢弃的恢复索引。只记录已验证前缀的位置和去重标识，状态始终来自原始提交。 */
 final class RecoveryIndex {
+    // 索引使用固定的编码规则，避免应用的 NON_EMPTY 等配置丢弃空身份集合。
+    private static final JacksonJsonCodec INDEX_CODEC = new JacksonJsonCodec();
     private static final int REFRESH_EVENTS = 64;
     private static final int MAX_TAIL = 256;
     private static final int MAX_BYTES = 4 * 1024 * 1024;
@@ -50,14 +52,15 @@ final class RecoveryIndex {
             String path,
             long seq,
             String commitId,
-            String endEventId,
+            String boundaryHash,
             long checkpoint,
             Set<String> runs,
             Set<String> turns,
             Set<String> messages,
-            boolean actions) {}
+            Boolean actions) {}
 
-    private record Replay(Point point, List<JournalEvent> events) {}
+    private record Replay(
+            Point point, List<JournalEvent> events, AtomicThreadJournal.Commit headCommit) {}
 
     static JournalProjection read(
             ThreadJournal log,
@@ -96,17 +99,7 @@ final class RecoveryIndex {
                 && state.activeRuns().isEmpty()
                 && state.uncertainToolCalls().isEmpty()
                 && state.asOfSeq() == head.seq()) {
-            save(
-                    new Point(
-                            path,
-                            head.seq(),
-                            head.commitId(),
-                            candidate.endEventId,
-                            candidate.checkpoint,
-                            candidate.runs,
-                            candidate.turns,
-                            messages,
-                            candidate.actions));
+            save(head, replay, candidate, messages);
         }
         return state;
     }
@@ -120,7 +113,6 @@ final class RecoveryIndex {
         long checkpoint;
         String checkpointRun;
         String latestRun;
-        String endEventId;
 
         Candidate(Point previous) {
             if (previous != null) {
@@ -147,7 +139,6 @@ final class RecoveryIndex {
                 }
                 case "run/output", "step/end", "step/phase" -> {}
                 case "run/end" -> {
-                    endEventId = event.eventId();
                     completed =
                             checkpoint > 0
                                     && checkpointRun != null
@@ -167,16 +158,23 @@ final class RecoveryIndex {
             if (value == null) return null;
             var bytes = value.bytes();
             if (bytes.length > MAX_BYTES) return null;
-            var codec = JsonUtils.getJsonCodec();
             var envelope =
-                    codec.fromJson(new String(bytes, StandardCharsets.UTF_8), Envelope.class);
+                    INDEX_CODEC.fromJson(new String(bytes, StandardCharsets.UTF_8), Envelope.class);
             if (!checksum(envelope.json()).equals(envelope.checksum())) return null;
-            var point = codec.fromJson(envelope.json(), Point.class);
+            var point = INDEX_CODEC.fromJson(envelope.json(), Point.class);
             if (!path.equals(point.path())
+                    || point.commitId() == null
+                    || point.boundaryHash() == null
+                    || point.actions() == null
+                    || point.seq() < REFRESH_EVENTS
                     || point.seq() > head.seq()
                     || point.checkpoint() < 1
                     || point.checkpoint() > point.seq()
                     || head.seq() - point.checkpoint() >= MAX_TAIL
+                    || !validIds(point.runs())
+                    || point.runs().isEmpty()
+                    || !validIds(point.turns())
+                    || !validIds(point.messages())
                     || (runId != null && point.runs().contains(runId))
                     || (turnId != null && point.turns().contains(turnId))) return null;
             return suffix(head, point);
@@ -186,10 +184,15 @@ final class RecoveryIndex {
         }
     }
 
+    private static boolean validIds(Set<String> ids) {
+        return ids != null && ids.stream().noneMatch(id -> id == null || id.isBlank());
+    }
+
     private Replay suffix(ThreadJournal.Head head, Point point) {
         var events = new ArrayDeque<JournalEvent>();
         long expected = head.seq();
         String id = head.commitId();
+        AtomicThreadJournal.Commit headCommit = null;
         boolean anchored = false;
         long retainedChars = 0;
         while (expected >= point.checkpoint()) {
@@ -199,9 +202,14 @@ final class RecoveryIndex {
                     || commit.lastSeq() != expected
                     || commit.events().isEmpty()
                     || commit.firstSeq() + commit.events().size() - 1 != expected) return null;
+            if (expected == head.seq()) headCommit = commit;
             if (expected == point.seq()) {
                 var end = commit.events().get(commit.events().size() - 1);
-                anchored = id.equals(point.commitId()) && end.eventId().equals(point.endEventId());
+                anchored =
+                        id.equals(point.commitId())
+                                && boundaryHash(commit).equals(point.boundaryHash())
+                                && point.runs().contains(end.executionRunId())
+                                && (end.turnId() == null || point.turns().contains(end.turnId()));
                 if (!anchored) return null;
             }
             for (int i = commit.events().size() - 1; i >= 0; i--) {
@@ -232,20 +240,39 @@ final class RecoveryIndex {
             var state = AgentState.fromJsonString((String) latest.data().get("stateJson"));
             if (!MessageUtils.pendingToolUseIds(state.getContext()).isEmpty()) return null;
         }
-        return new Replay(point, List.copyOf(events));
+        return new Replay(point, List.copyOf(events), headCommit);
     }
 
     private static String checksum(String json) {
         return AtomicThreadJournal.hash(json.getBytes(StandardCharsets.UTF_8));
     }
 
-    private void save(Point point) {
+    private static String boundaryHash(AtomicThreadJournal.Commit commit) {
+        // commitId 只标识批次。readCommit 已校验整个批次的事件摘要，另绑定其直接父提交。
+        return checksum(commit.parent() + ":" + commit.hash());
+    }
+
+    private void save(
+            ThreadJournal.Head head, Replay replay, Candidate candidate, Set<String> messages) {
         try {
-            var codec = JsonUtils.getJsonCodec();
-            var json = codec.toJson(point);
+            // 增量刷新复用已验证的头提交。完整回放后首次建索引才需要重新读取。
+            var commit = replay == null ? readCommit.apply(head.commitId()) : replay.headCommit();
+            var point =
+                    new Point(
+                            path,
+                            head.seq(),
+                            head.commitId(),
+                            boundaryHash(commit),
+                            candidate.checkpoint,
+                            candidate.runs,
+                            candidate.turns,
+                            messages,
+                            candidate.actions);
+            var json = INDEX_CODEC.toJson(point);
             if (json.length() > MAX_BYTES) return;
             var bytes =
-                    codec.toJson(new Envelope(json, checksum(json)))
+                    INDEX_CODEC
+                            .toJson(new Envelope(json, checksum(json)))
                             .getBytes(StandardCharsets.UTF_8);
             if (bytes.length > MAX_BYTES) return;
             var prior = storage.read(path);
