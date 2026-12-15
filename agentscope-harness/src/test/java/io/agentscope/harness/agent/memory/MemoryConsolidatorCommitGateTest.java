@@ -978,4 +978,124 @@ class MemoryConsolidatorCommitGateTest {
             assertTrue(consolidator.readWatermark(rc).isAfter(Instant.EPOCH));
         }
     }
+
+    // ======================================================================
+    // Output-limit shrink (#4734): when a run hits the model's output limit,
+    // the next run reads a smaller ledger batch so the backlog can drain
+    // across runs. Nothing is committed on the truncated attempt.
+    // ======================================================================
+
+    @Test
+    void outputLimitShrinksTheBatchOnTheNextRunUntilItCommits() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("gate-test");
+        RemoteFilesystem fs = new RemoteFilesystem(store, ns);
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        // Two 25k entries plus a small one: at the full 60k cap the batch is cut after entry
+        // one; at the halved 30k cap entries one and two separate, so the backlog drains
+        // across runs.
+        seedDailyLedger(
+                store,
+                ns,
+                "## Memory Save - 2026-01-01T00:00:00Z\n"
+                        + "y".repeat(25_000)
+                        + "\n\n## Memory Save - 2026-01-01T01:00:00Z\n"
+                        + "z".repeat(25_000)
+                        + "\n\n## Memory Save - 2026-01-01T02:00:00Z\n- fresh fact three\n");
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                Flux.just(
+                                        textChunk("partial body that got cut mid-way throug"),
+                                        finishChunk("length")),
+                                Flux.just(
+                                        textChunk("# Curated\n- merged batch two"),
+                                        finishChunk("stop")),
+                                Flux.just(
+                                        textChunk("# Curated\n- merged batch three"),
+                                        finishChunk("stop"))));
+
+        try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
+            RuntimeContext rc = RuntimeContext.empty();
+            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 4000);
+
+            // Run 1: the 60k batch hits the output limit — nothing is committed, and the
+            // state records the shrink so the next run reads a halved batch.
+            consolidator.consolidate(rc).block();
+
+            assertEquals(
+                    OLD_MEMORY,
+                    wsm.readMemoryMd(rc),
+                    "a length-truncated attempt must not replace MEMORY.md");
+            assertEquals(Instant.EPOCH, consolidator.readWatermark(rc));
+            assertTrue(
+                    wsm.readMemoryFileUtf8(rc, MemoryConsolidator.STATE_REL_PATH)
+                            .contains("shrink=1"),
+                    "the shrink level must be recorded for the next run");
+
+            // Run 2: the halved cap excludes entry two; a complete result commits with the
+            // batch's pending progress.
+            consolidator.consolidate(rc).block();
+
+            String second = ledgerSection(text(model.inputs.get(1).get(1)));
+            assertTrue(second.contains("yyy"), "entry one still fits the halved batch");
+            assertFalse(second.contains("zzz"), "entry two no longer fits the halved batch");
+            assertEquals("# Curated\n- merged batch two", wsm.readMemoryMd(rc));
+            assertEquals(
+                    Instant.EPOCH,
+                    consolidator.readWatermark(rc),
+                    "a committed partial batch must keep the watermark at the pending entries");
+            assertFalse(
+                    wsm.readMemoryFileUtf8(rc, MemoryConsolidator.STATE_REL_PATH)
+                            .contains("shrink="),
+                    "a committed run resets the shrink level");
+
+            // Run 3: the remaining entries are read (still at the smaller cap) and the
+            // watermark finally advances.
+            consolidator.consolidate(rc).block();
+
+            String third = ledgerSection(text(model.inputs.get(2).get(1)));
+            assertTrue(third.contains("zzz"));
+            assertTrue(third.contains("- fresh fact three"));
+            assertFalse(third.contains("yyy"), "consumed entries are not re-sent");
+            assertEquals("# Curated\n- merged batch three", wsm.readMemoryMd(rc));
+            assertTrue(consolidator.readWatermark(rc).isAfter(Instant.EPOCH));
+        }
+    }
+
+    @Test
+    void outputLimitWithoutShrinkableLedgerKeepsEverythingUntouched() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("gate-test");
+        RemoteFilesystem fs = new RemoteFilesystem(store, ns);
+        seedFile(store, ns, "MEMORY.md", OLD_MEMORY);
+        seedDailyLedger(store, ns, "- fresh fact one");
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                Flux.just(
+                                        textChunk("partial body that got cut mid-way throug"),
+                                        finishChunk("length")),
+                                Flux.just(
+                                        textChunk("still cut mid-way through the tiny"),
+                                        finishChunk("length"))));
+
+        try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
+            RuntimeContext rc = RuntimeContext.empty();
+            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
+
+            // Both runs hit the limit, but the ledger is a single tiny entry: shrinking the
+            // cap cannot change the batch, so the state stays put and no shrink is recorded.
+            consolidator.consolidate(rc).block();
+            consolidator.consolidate(rc).block();
+
+            assertEquals(OLD_MEMORY, wsm.readMemoryMd(rc));
+            assertEquals(Instant.EPOCH, consolidator.readWatermark(rc));
+            assertFalse(
+                    wsm.readMemoryFileUtf8(rc, MemoryConsolidator.STATE_REL_PATH)
+                            .contains("shrink="),
+                    "a batch that cannot shrink must not record a shrink level");
+            assertEquals(2, model.inputs.size(), "each run makes exactly one model call");
+        }
+    }
 }

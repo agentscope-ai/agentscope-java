@@ -141,6 +141,25 @@ public class MemoryConsolidator {
      */
     static final int INPUT_CAP_FLOOR_CHARS = 60_000;
 
+    /**
+     * Lower bound for the output-limit shrink: when repeated consolidation runs keep hitting the
+     * model's output limit, each subsequent run reads a halved ledger batch (see {@link
+     * #capForLevel}); below this floor the batch can no longer shrink meaningfully, so the run
+     * keeps the existing memory and watermark instead (#4734).
+     */
+    static final int SHRINK_FLOOR_CHARS = 8_000;
+
+    /**
+     * Ledger-batch cap for the given shrink level: level 0 reads the plain input cap; every later
+     * level halves it, floored at {@link #SHRINK_FLOOR_CHARS}.
+     */
+    static int capForLevel(int level) {
+        if (level <= 0) {
+            return INPUT_CAP_FLOOR_CHARS;
+        }
+        return Math.max(INPUT_CAP_FLOOR_CHARS >> Math.min(level, 30), SHRINK_FLOOR_CHARS);
+    }
+
     private final WorkspaceManager workspaceManager;
     private final Model model;
     private final String consolidationPrompt;
@@ -201,8 +220,11 @@ public class MemoryConsolidator {
         Instant watermark = state.watermark();
         Instant runStart = Instant.now();
 
+        // When earlier runs kept hitting the model's output limit, this run reads a smaller
+        // ledger batch so the pending backlog can still drain (#4734).
+        int capChars = capForLevel(state.shrinkLevel());
         String currentMemory = workspaceManager.readMemoryMd(rc);
-        DailyBatch batch = readDailyBatch(rc, watermark, state.progress());
+        DailyBatch batch = readDailyBatch(rc, watermark, state.progress(), capChars);
         String dailyEntries = batch.entries();
 
         if (dailyEntries.isBlank()) {
@@ -249,6 +271,23 @@ public class MemoryConsolidator {
                         acc -> {
                             String consolidated = acc.text().strip();
                             if (acc.incomplete()) {
+                                int nextCap = capForLevel(state.shrinkLevel() + 1);
+                                if (acc.outputLimited()
+                                        && nextCap < capChars
+                                        && batch.entries().length() > SHRINK_FLOOR_CHARS) {
+                                    log.warn(
+                                            "Consolidation output incomplete (last finish reason"
+                                                    + " {}) — the next run retries with a smaller"
+                                                    + " ledger batch ({} chars)",
+                                            acc.finishReason(),
+                                            nextCap);
+                                    writeState(
+                                            rc,
+                                            state.watermark(),
+                                            state.progress(),
+                                            state.shrinkLevel() + 1);
+                                    return Mono.empty();
+                                }
                                 log.warn(
                                         "Consolidation output incomplete (last finish reason {}) —"
                                                 + " keeping existing MEMORY.md and watermark",
@@ -291,7 +330,7 @@ public class MemoryConsolidator {
                                 // Only part of the selected entries was merged: the watermark
                                 // must not move past the rest, the recorded offsets resume
                                 // the next run.
-                                writeState(rc, watermark, batch.progress());
+                                writeState(rc, watermark, batch.progress(), 0);
                                 log.info(
                                         "MEMORY.md consolidated ({} chars) from a bounded batch"
                                                 + " of new ledger entries; the next run resumes"
@@ -300,7 +339,7 @@ public class MemoryConsolidator {
                                         batch.progress().consumed());
                                 return Mono.empty();
                             }
-                            writeState(rc, runStart, Progress.NONE);
+                            writeState(rc, runStart, Progress.NONE, 0);
                             log.info(
                                     "MEMORY.md consolidated ({} chars), watermark advanced to {}",
                                     consolidated.length(),
@@ -426,7 +465,8 @@ public class MemoryConsolidator {
      * <p>All I/O is done through the {@link AbstractFilesystem} so this works equally well
      * with Local, Sandbox, and Store stores.
      */
-    private DailyBatch readDailyBatch(RuntimeContext rc, Instant watermark, Progress progress) {
+    private DailyBatch readDailyBatch(
+            RuntimeContext rc, Instant watermark, Progress progress, int capChars) {
         AbstractFilesystem fs = workspaceManager.getFilesystem();
         if (fs == null) {
             return DailyBatch.EMPTY;
@@ -483,12 +523,12 @@ public class MemoryConsolidator {
                 }
                 boolean needsHeading = !rel.equals(headedFile);
                 int cost = entry.length() + 2 + (needsHeading ? name.length() + 5 : 0);
-                if (sb.length() > 0 && sb.length() + cost > INPUT_CAP_FLOOR_CHARS) {
+                if (sb.length() > 0 && sb.length() + cost > capChars) {
                     consumed.put(rel, start);
                     return new DailyBatch(sb.toString(), new Progress(consumed));
                 }
-                if (entry.length() > INPUT_CAP_FLOOR_CHARS) {
-                    entry = MemoryInputBudget.head(name, entry, INPUT_CAP_FLOOR_CHARS);
+                if (entry.length() > capChars) {
+                    entry = MemoryInputBudget.head(name, entry, capChars);
                 }
                 if (needsHeading) {
                     sb.append("### ").append(name).append('\n');
@@ -556,11 +596,25 @@ public class MemoryConsolidator {
 
     private static final String PROGRESS_KEY = "progress";
 
-    /** The persisted watermark and, while a bounded backlog is pending, the per-ledger progress. */
-    record ConsolidationState(Instant watermark, Progress progress) {
+    private static final String SHRINK_KEY = "shrink";
+
+    private static final String SHRINK_PREFIX = "shrink=";
+
+    /**
+     * The persisted watermark and, while a bounded backlog is pending, the per-ledger progress —
+     * plus the output-limit shrink level: when consolidation keeps hitting the model's output
+     * limit, the next run reads a smaller ledger batch so the backlog can still drain (#4734).
+     */
+    record ConsolidationState(Instant watermark, Progress progress, int shrinkLevel) {
 
         static final ConsolidationState INITIAL =
-                new ConsolidationState(Instant.EPOCH, Progress.NONE);
+                new ConsolidationState(Instant.EPOCH, Progress.NONE, 0);
+
+        ConsolidationState {
+            if (shrinkLevel < 0) {
+                shrinkLevel = 0;
+            }
+        }
     }
 
     /** Reads the last consolidation Instant, or {@link Instant#EPOCH} if none recorded. */
@@ -577,9 +631,11 @@ public class MemoryConsolidator {
                     Object ts = item.value().get("ts");
                     if (ts instanceof Number n) {
                         Object encoded = item.value().get(PROGRESS_KEY);
+                        Object shrink = item.value().get(SHRINK_KEY);
                         return new ConsolidationState(
                                 Instant.ofEpochMilli(n.longValue()),
-                                encoded instanceof String s ? Progress.parse(s) : Progress.NONE);
+                                encoded instanceof String s ? Progress.parse(s) : Progress.NONE,
+                                shrink instanceof Number sn ? sn.intValue() : 0);
                     }
                 }
             } catch (RuntimeException e) {
@@ -598,11 +654,35 @@ public class MemoryConsolidator {
             if (value == null || value.isBlank()) {
                 return ConsolidationState.INITIAL;
             }
-            // Line 1 is the watermark; the optional lines after it are the reading progress.
+            // Line 1 is the watermark; an optional "shrink=<n>" line follows, then the reading
+            // progress lines (older state files have no shrink line).
             String[] lines = value.strip().split("\\R", 2);
+            int shrinkLevel = 0;
+            String progressText = null;
+            if (lines.length > 1) {
+                String rest = lines[1];
+                if (rest.startsWith(SHRINK_PREFIX)) {
+                    try {
+                        shrinkLevel =
+                                Integer.parseInt(
+                                        rest.substring(SHRINK_PREFIX.length())
+                                                .split("\\R", 2)[0]
+                                                .strip());
+                    } catch (RuntimeException e) {
+                        shrinkLevel = 0;
+                    }
+                    int nl = rest.indexOf('\n');
+                    progressText = nl >= 0 ? rest.substring(nl + 1) : null;
+                } else {
+                    progressText = rest;
+                }
+            }
             return new ConsolidationState(
                     Instant.parse(lines[0].strip()),
-                    lines.length > 1 ? Progress.parse(lines[1]) : Progress.NONE);
+                    progressText != null && !progressText.isBlank()
+                            ? Progress.parse(progressText)
+                            : Progress.NONE,
+                    shrinkLevel);
         } catch (Exception e) {
             log.warn(
                     "Failed to read consolidation watermark at {}: {} — treating as EPOCH",
@@ -613,12 +693,18 @@ public class MemoryConsolidator {
     }
 
     /** Persists the watermark together with the per-ledger progress, when any is pending. */
-    private void writeState(RuntimeContext rc, Instant ts, Progress progress) {
+    private void writeState(RuntimeContext rc, Instant ts, Progress progress, int shrinkLevel) {
         if (baseStore != null) {
-            writeStateToStore(ts, progress);
+            writeStateToStore(ts, progress, shrinkLevel);
         }
         try {
-            String value = progress.pending() ? ts + "\n" + progress.encode() : ts.toString();
+            String value = ts.toString();
+            if (shrinkLevel > 0) {
+                value += "\n" + SHRINK_PREFIX + shrinkLevel;
+            }
+            if (progress.pending()) {
+                value += "\n" + progress.encode();
+            }
             workspaceManager.writeMemoryFileUtf8(rc, STATE_REL_PATH, value);
         } catch (Exception e) {
             log.warn(
@@ -628,11 +714,14 @@ public class MemoryConsolidator {
         }
     }
 
-    private void writeStateToStore(Instant ts, Progress progress) {
+    private void writeStateToStore(Instant ts, Progress progress, int shrinkLevel) {
         Map<String, Object> value = new HashMap<>();
         value.put("ts", ts.toEpochMilli());
         if (progress.pending()) {
             value.put(PROGRESS_KEY, progress.encode());
+        }
+        if (shrinkLevel > 0) {
+            value.put(SHRINK_KEY, shrinkLevel);
         }
         for (int attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
             StoreItem item;
@@ -640,6 +729,11 @@ public class MemoryConsolidator {
                 item = baseStore.get(WATERMARK_NAMESPACE, WATERMARK_KEY);
             } catch (RuntimeException e) {
                 log.warn("Failed to read consolidation watermark for CAS: {}", e.getMessage());
+                return;
+            }
+            if (item == null && shrinkLevel > 0) {
+                // Only a committed result may create the store watermark; a refusal that only
+                // records the shrink level stays in the file-based state (#4734).
                 return;
             }
             long expectedVersion = item != null ? item.version() : 0L;
