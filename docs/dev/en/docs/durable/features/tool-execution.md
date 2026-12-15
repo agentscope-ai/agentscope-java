@@ -189,7 +189,7 @@ sequenceDiagram
     D-->>A: Resume the Turn with the photo
 ```
 
-1. Subscribe to [Session events](/dev/en/docs/durable/features/session-events). On `interaction.requested`, forward the request to an authorized phone. After reconnecting, use `turn.pendingInteractions()` to find outstanding requests.
+1. Subscribe to [Session events](/dev/en/docs/durable/features/session-events). On `interaction.requested`, forward the request to an authorized phone. After reconnecting, use `turn.answerableInteractions()` to find outstanding requests.
 2. The phone requests camera access and uploads the photo with the original interaction ID. The server checks the user, Turn, interaction type, and file contents, and verifies that the client should handle this call.
 3. Deliver the result with `respondTool`. The `false` error flag indicates success. Here, `jpegBase64` contains the Base64-encoded JPEG.
 
@@ -198,8 +198,8 @@ sequenceDiagram
 On the event, find the pending interaction and send the Session, Thread, Turn, and interaction IDs to the phone. This example selects a single photo request. For concurrent requests, match the exact interaction ID from the event.
 
 ```java
-var request = turn.pendingInteractions().stream()
-        .filter(i -> !i.automatic() && "external_execution".equals(i.kind())
+var request = turn.answerableInteractions().stream()
+        .filter(i -> "external_execution".equals(i.kind())
                 && "takePhoto".equals(i.call().path("name").asText()))
         .findFirst().orElseThrow();
 var interactionId = request.id();
@@ -210,8 +210,8 @@ var interactionId = request.id();
 When the phone replies, retrieve `turn` by its original IDs in an authenticated handler. Generate a `responseRequestId` for this reply.
 
 ```java
-var pending = turn.pendingInteractions().stream()
-        .filter(i -> i.id().equals(interactionId) && !i.automatic()
+var pending = turn.answerableInteractions().stream()
+        .filter(i -> i.id().equals(interactionId)
                 && "external_execution".equals(i.kind())
                 && "takePhoto".equals(i.call().path("name").asText()))
         .findFirst().orElseThrow();
@@ -898,9 +898,9 @@ Configure the same hook version and behavior on replacement instances. Avoid ext
 When the approval arrives, check the approver's permissions, interaction ID, and the arguments presented to the user. Pass the user's decision as `approved`, using `false` for denial.
 
 ```java
-var approval = turn.pendingInteractions().stream()
+var approval = turn.answerableInteractions().stream()
         .filter(i -> i.id().equals(interactionId) && "confirmation".equals(i.kind())
-                && !i.automatic() && "refund".equals(i.call().path("name").asText()))
+                && "refund".equals(i.call().path("name").asText()))
         .findFirst().orElseThrow();
 turn.respond(responseRequestId, approval.id(), approved);
 ```
@@ -1006,8 +1006,8 @@ var turn = session.submit("status-1", "Check the billing service");
 The example server supplies no read-only hint. Under the default policy the call requests `confirmation`. On `interaction.requested`, show the request to an authorized user. Use the interaction ID, a request ID for this reply, and the user's decision.
 
 ```java
-var pending = turn.pendingInteractions().stream()
-        .filter(i -> i.id().equals(interactionId) && !i.automatic()
+var pending = turn.answerableInteractions().stream()
+        .filter(i -> i.id().equals(interactionId)
                 && "confirmation".equals(i.kind())
                 && "directory__get_service_status".equals(i.call().path("name").asText()))
         .findFirst().orElseThrow();
@@ -1065,9 +1065,9 @@ var mcp = McpExecutor.pooled(status, request -> {
 }, timeout);
 ```
 
-**Check approval requirements before starting.** A newly registered alias does not inherit the native `McpTool` confirmation behavior for tools without a read-only hint. To require approval, add the policy below after creating the adapter and before starting Runtime. Enforce resource permissions on the execution host as well.
+**Default approval for MCP aliases.** For a new alias registered through `McpExecutor.binding`, AgentScopeAdapter uses the descriptor captured at discovery. In default permission mode, only a Boolean `annotations.readOnlyHint` of `true` marks the tool as read-only. If the hint is missing or false, the Brain asks for confirmation before dispatch. Explicit deny rules still apply. Hands must also authorize access to the resource. Existing native and custom tools retain their own permission checks.
 
-<Accordion title="How do I require confirmation for the MCP alias?">
+<Accordion title="How do I require confirmation even for a read-only MCP alias?">
 
 Insert this policy after creating `adapter` in step 3. Use `.harness("directory", "v1", guarded)`. On `confirmation`, reuse the handler from option 1 with the expected name changed to `service_status`.
 
@@ -1151,7 +1151,7 @@ var resolver = new HandsToolResolver(Map.of(
 
 Replace the single-tool worker resolver with this one. In `authorize`, verify the contract for the requested tool. In `authorizeStart`, check the command, service argument, or SKU as appropriate. Install tools and policies on Hands before exposing them on the Brain. See the [RocketMQ Hands and MCP example](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/brain-hands/mcp-tool).
 
-**Registering several executors.** `DurableRuntime` accepts distinct routes. For different implementations on the same route, dispatch by binding through `HandsToolResolver`. Each call to `WorkerRuntime.Builder.executor(...)` replaces the previous resolver. For several fixed routes use `.providers(Map.of("ci", ciExecutor, "directory", mcp))` once, or supply `.resolver(resolver)`.
+**Registering several executors.** On one Worker, chain `.executor("ci", ciExecutor).executor("directory", mcp)` to add fixed routes. You can also add batches with `.providers(Map.of(...))`. A duplicate route name rejects the entire registration. To dispatch within a route by binding or Session, configure a single `.resolver(resolver)`. A dynamic resolver cannot be combined with fixed routes. Replacement Workers must be able to resolve the original routes.
 
 <Accordion title="How do I control batch concurrency?">
 

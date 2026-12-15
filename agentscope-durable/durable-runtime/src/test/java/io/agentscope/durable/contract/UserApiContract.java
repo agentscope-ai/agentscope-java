@@ -31,6 +31,7 @@ import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableSession;
 import io.agentscope.durable.DurableTypes.BlockerKind;
 import io.agentscope.durable.DurableTypes.CancelTarget;
+import io.agentscope.durable.DurableTypes.CheckpointEligibility;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.EventInput;
@@ -558,6 +559,40 @@ public abstract class UserApiContract {
                         waiting,
                         null,
                         null));
+    }
+
+    @Test
+    void checkpointHistoryIncludesEligibilityButNoPrivateStateOrRestorerAssumption() {
+        var main = session.mainThread();
+        main.submit("one", "test");
+        var lease = claim();
+        backend.commit(
+                lease,
+                new Commit(
+                        "intermediate",
+                        backend.frame(lease).turn().revision(),
+                        DurableJson.value(Map.of("state", false)),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.RUNNING,
+                        null,
+                        null,
+                        null));
+        checkpoint(lease, TurnStatus.SUCCEEDED, null, List.of(), List.of());
+        var legacy = main.checkpoints(0, 2);
+        var first = main.checkpointHistory(0, 1).get(0);
+        assertEquals(CheckpointEligibility.UNSETTLED, first.eligibility());
+        assertFalse(first.settled());
+        var second = main.checkpointHistory(Long.parseLong(first.metadata().position()), 1).get(0);
+        assertTrue(second.settled());
+        assertEquals(CheckpointEligibility.RESTORER_UNAVAILABLE, second.eligibility());
+        assertEquals(legacy, List.of(first.metadata(), second.metadata()));
+        assertEquals(3, DurableJson.value(second).size());
+        assertFalse(DurableJson.value(legacy.get(0)).has("settled"));
+        assertTrue(main.checkpointHistory(2, 1).isEmpty());
+        code(DurableException.Code.INCOMPATIBLE, () -> main.restore(2, 2, "restore"));
     }
 
     @Test
@@ -1347,6 +1382,9 @@ public abstract class UserApiContract {
                 List.of());
         assertEquals(2, turn.pendingInteractions().size());
         assertEquals(
+                List.of("approval"),
+                turn.answerableInteractions().stream().map(i -> i.id()).toList());
+        assertEquals(
                 List.of(new TurnBlocker(BlockerKind.APPROVAL, "approval", null)),
                 turn.progress().blockers());
         code(
@@ -1361,6 +1399,7 @@ public abstract class UserApiContract {
                 List.of(new TurnBlocker(BlockerKind.PAUSED, turn.turnId(), null)),
                 turn.progress().blockers());
         var accepted = turn.respond("answer", "approval", true);
+        assertTrue(api.getSession(key).getTurn(turn.turnId()).answerableInteractions().isEmpty());
         assertEquals(accepted, turn.respond("answer", "approval", true));
         code(DurableException.Code.CONFLICT, () -> turn.respond("answer", "approval", false));
         code(DurableException.Code.CONFLICT, () -> turn.respond("second", "approval", true));

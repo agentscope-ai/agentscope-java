@@ -20,11 +20,11 @@ en_link: /dev/en/docs/durable/adapters/spring-ai
 | [工具执行环境](/dev/zh/docs/durable/features/tool-execution) | 不支持独立托管。客户端内部回调由应用保证幂等。 | 支持显式注册的 `Tool` 和 `Executor`。可按 `executionId` 核实结果，通过 `turn.taskGraph().tools()` 查看进度。 |
 | [多端协作](/dev/zh/docs/durable/features/multi-client) | 支持查看、排队、暂停、恢复和取消。不能插话或由 Durable 审批内部工具。 | 还可通过 `respond` 跨端审批工具。不支持向运行中的 Turn 追加输入。 |
 | [上下文压缩管理](/dev/zh/docs/durable/features/context-compaction) | 未接入。跨 Turn 记忆与压缩由客户端管理。 | 未接入。仅恢复当前 Turn 的文本与工具历史，新 Turn 从新输入开始。 |
-| [配额与使用跟踪](/dev/zh/docs/durable/features/quotas-and-usage) | 仅支持 Runtime 的执行恢复策略。模型重试、预算和用量由应用管理。 | 同样没有模型计量与预算检查。`turn.usage().tools()` 可查托管工具调用次数。 |
+| [配额与使用跟踪](/dev/zh/docs/durable/features/quotas-and-usage) | 仅支持 Runtime 的执行恢复策略。模型重试、预算和用量由应用管理。 | 同样不支持模型计量。`turn.usage().tools()` 可查托管工具调用次数。 |
 
 **接入页面时**，收到 `turn.succeeded` 后读取 `turn.status().output()`。两种入口均不生成 AgentScope 的 Run、Step 和模型调用明细。`message.completed` 可能来自用户输入或审批答复，不能据此判断模型已完成。
 
-两个入口都不处理 `steer` 或 `inject`。新问题用 `submit` 排队，审批用 `respond`。若将插话提交给当前 Turn，未处理的输入可能阻止它成功结束。
+两个入口都拒绝 `steer`、`inject` 和 `convertQueuedToSteer`，原队列保持不变。新问题用 `submit` 排队，审批用 `respond`。模型用量的 `complete()` 返回 `false`。配置 Durable 模型调用次数或 token 上限会在发出请求前使 Turn 失败。
 
 ## 添加依赖
 
@@ -117,10 +117,10 @@ String turnId = turn.turnId();
 
 ```java
 var original = runtime.getSession(key).getTurn(turnId);
-var approval = original.pendingInteractions().stream()
+var approval = original.answerableInteractions().stream()
         .filter(item -> item.id().equals(interactionId))
         .filter(item -> "refund".equals(item.call().path("name").asText()))
-        .filter(item -> "confirmation".equals(item.kind()) && !item.automatic())
+        .filter(item -> "confirmation".equals(item.kind()))
         .findFirst().orElseThrow();
 original.respond(responseRequestId, approval.id(), approved);
 ```

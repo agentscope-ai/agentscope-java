@@ -68,6 +68,7 @@ final class DurableOperations {
                     "events",
                     "eventsBefore",
                     "checkpoints",
+                    "checkpointHistory",
                     "restore",
                     "fork",
                     "forkSession");
@@ -204,7 +205,11 @@ final class DurableOperations {
                     case "cancelActiveTurns" ->
                             backend.cancelActiveTurns(
                                     key, text(p, "requestId"), text(p, "threadId"));
-                    case "interactions" -> backend.interactions(thread, p.path("turnId").asText());
+                    case "interactions" ->
+                            p.path("answerableOnly").asBoolean()
+                                    ? backend.answerableInteractions(
+                                            thread, p.path("turnId").asText())
+                                    : backend.interactions(thread, p.path("turnId").asText());
                     case "snapshot" -> {
                         var selector = filter(key, p);
                         var scope = selector.threadId();
@@ -234,6 +239,9 @@ final class DurableOperations {
                                         : backend.eventsBefore(
                                                 new ThreadKey(key, scope), cursor, limit));
                     }
+                    case "checkpointHistory" ->
+                            runtime.checkpointHistory(
+                                    thread, p.path("after").asLong(), p.path("limit").asInt());
                     case "checkpoints" ->
                             backend.checkpoints(
                                     thread, p.path("after").asLong(), p.path("limit").asInt());

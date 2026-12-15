@@ -2,6 +2,11 @@
 
 This directory contains examples demonstrating core features of AgentScope Java framework.
 
+## Managed Agents and Personal Agent
+
+- [Managed Agents](managed-agents/README.md) ([中文](managed-agents/README_zh.md)) runs the console, Gateway, Agent Service with embedded Durable, and Tool Worker through Docker Compose. The `managed-agents` Maven profile builds the services and Java SDK with this checkout.
+- [Personal Agent](personal-agent/README.md) ([中文](personal-agent/README_zh.md)) runs a local Java Harness with Durable or connects to Managed Agents. The TypeScript SDK, CLI and ACP share sessions in either mode. Managed sessions also work in Web Chat.
+
 ## Complete chat application
 
 [Session Chat](agents/agentscope-chat/README.md) ([中文](agents/agentscope-chat/README_zh.md)) is a standalone Web Chat for durable history, live events, SSE reconnection and checkpoint continuation. It runs with an offline demo model by default, with no API key or frontend build required.
