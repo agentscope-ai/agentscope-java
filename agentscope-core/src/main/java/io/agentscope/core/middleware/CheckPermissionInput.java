@@ -28,8 +28,7 @@ import java.util.Objects;
  * corrupt the eventual tool invocation.
  *
  * @param toolCall the isolated tool-call metadata used to correlate the permission decision
- * @param tool the resolved {@link AgentTool} instance, or {@code null} if not found in the active
- *     toolkit
+ * @param tool the resolved, available {@link AgentTool} instance
  * @param toolInput the isolated, parsed and schema-validated tool input map (never {@code null})
  */
 public record CheckPermissionInput(

@@ -19,7 +19,6 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -834,7 +833,7 @@ class ReActAgentOnCheckPermissionTest {
     }
 
     @Test
-    void interceptsNonToolBaseAgentToolsAndUnknownTools() {
+    void interceptsNonToolBaseAgentTools() {
         DirectAgentTool shellLike = new DirectAgentTool("shell_like");
         Toolkit toolkit = new Toolkit();
         toolkit.registerAgentTool(shellLike);
@@ -883,11 +882,19 @@ class ReActAgentOnCheckPermissionTest {
         agent.call(List.of(userMsg("run"))).block();
         assertSame(shellLike, seenTool.get());
         assertEquals(0, shellLike.executions());
+    }
 
-        // Also interceptable for unknown tool name (tool == null)
-        AtomicReference<AgentTool> seenUnknown = new AtomicReference<>(shellLike);
-        AtomicInteger unknownHookCalls = new AtomicInteger();
-        MiddlewareBase observeUnknown =
+    @Test
+    void unknownAndUngrantedToolsAreIndistinguishableAndNeverReachCheckPermission() {
+        ConfigurableToolBase existingTool =
+                new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.allow("ok")));
+        Toolkit toolkitWithDeploy = new Toolkit();
+        toolkitWithDeploy.registerAgentTool(existingTool);
+        Toolkit emptyToolkit = new Toolkit();
+
+        AtomicInteger ungrantedHookCalls = new AtomicInteger();
+        AtomicInteger missingHookCalls = new AtomicInteger();
+        MiddlewareBase denyMiddlewareForUngranted =
                 new MiddlewareBase() {
                     @Override
                     public Set<ExtensionPoint> activePoints() {
@@ -900,13 +907,29 @@ class ReActAgentOnCheckPermissionTest {
                             RuntimeContext ctx,
                             CheckPermissionInput input,
                             Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
-                        unknownHookCalls.incrementAndGet();
-                        seenUnknown.set(input.tool());
-                        return Mono.just(PermissionDecision.deny("unknown tool rejected"));
+                        ungrantedHookCalls.incrementAndGet();
+                        return Mono.just(PermissionDecision.deny("policy blocked"));
+                    }
+                };
+        MiddlewareBase askMiddlewareForMissing =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+                    }
+
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        missingHookCalls.incrementAndGet();
+                        return Mono.just(PermissionDecision.ask("confirm?"));
                     }
                 };
 
-        ReActAgent unknownAgent =
+        ReActAgent ungrantedAgent =
                 ReActAgent.builder()
                         .name("asst")
                         .model(
@@ -915,17 +938,69 @@ class ReActAgentOnCheckPermissionTest {
                                                 () ->
                                                         Flux.just(
                                                                 toolUseResponse(
-                                                                        "tc2",
-                                                                        "nonexistent",
-                                                                        Map.of())),
+                                                                        "tc1",
+                                                                        "deploy",
+                                                                        Map.of("value", "ok"))),
                                                 () -> Flux.just(textResponse("done")))))
-                        .toolkit(toolkit)
-                        .middleware(observeUnknown)
+                        .toolkit(toolkitWithDeploy)
+                        .middleware(denyMiddlewareForUngranted)
+                        .build();
+        RuntimeContext deniedSurface =
+                RuntimeContext.builder().userId("u1").sessionId("s1").build();
+        deniedSurface.put(CapabilitySurface.class, CapabilitySurface.DENY_ALL);
+
+        List<AgentEvent> ungrantedEvents =
+                ungrantedAgent
+                        .streamEvents(List.of(userMsg("go")), deniedSurface)
+                        .collectList()
+                        .block();
+
+        ReActAgent missingAgent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () ->
+                                                        Flux.just(
+                                                                toolUseResponse(
+                                                                        "tc1",
+                                                                        "deploy",
+                                                                        Map.of("value", "ok"))),
+                                                () -> Flux.just(textResponse("done")))))
+                        .toolkit(emptyToolkit)
+                        .middleware(askMiddlewareForMissing)
                         .build();
 
-        unknownAgent.call(List.of(userMsg("run"))).block();
-        assertEquals(1, unknownHookCalls.get());
-        assertNull(seenUnknown.get());
+        List<AgentEvent> missingEvents =
+                missingAgent.streamEvents(List.of(userMsg("go"))).collectList().block();
+
+        assertNotNull(ungrantedEvents);
+        assertNotNull(missingEvents);
+        assertEquals(0, ungrantedHookCalls.get());
+        assertEquals(0, missingHookCalls.get());
+        assertEquals(
+                0,
+                missingEvents.stream().filter(RequireUserConfirmEvent.class::isInstance).count(),
+                "unknown tool must never trigger human confirmation");
+
+        ToolResultBlock ungrantedRecorded =
+                ungrantedAgent.getAgentState("u1", "s1").getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .findFirst()
+                        .orElseThrow();
+        ToolResultBlock missingRecorded =
+                missingAgent.getAgentState().getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, ungrantedRecorded.getState());
+        assertEquals(ToolResultState.ERROR, missingRecorded.getState());
+        assertEquals(
+                ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, "deploy"),
+                ungrantedRecorded.getMetadata());
+        assertEquals(ungrantedRecorded.getMetadata(), missingRecorded.getMetadata());
+        assertEquals(toolResultText(ungrantedRecorded), toolResultText(missingRecorded));
     }
 
     @Test
@@ -1214,8 +1289,16 @@ class ReActAgentOnCheckPermissionTest {
         assertEquals(ToolResultState.DENIED, recorded.getState());
         assertTrue(toolResultText(recorded).contains("dont_ask mode"));
 
-        // On lightweight path (useEngine == false): PASSTHROUGH allows execution
-        ReActAgent lightAgent =
+        // On lightweight path (useEngine == false): middleware PASSTHROUGH must NOT fail open
+        // to ALLOW, even when the underlying tool itself returns DENY.
+        ConfigurableToolBase selfDenyingTool =
+                new ConfigurableToolBase(
+                        "deploy", in -> Mono.just(PermissionDecision.deny("tool self-denied")));
+        Toolkit selfDenyingToolkit = new Toolkit();
+        selfDenyingToolkit.registerAgentTool(selfDenyingTool);
+
+        // 1. Short-circuit PASSTHROUGH on lightweight path -> ASK (0 executions)
+        ReActAgent lightShortCircuitAgent =
                 ReActAgent.builder()
                         .name("asst")
                         .model(
@@ -1224,16 +1307,56 @@ class ReActAgentOnCheckPermissionTest {
                                                 () ->
                                                         Flux.just(
                                                                 toolUseResponse(
-                                                                        "tc3", "deploy", Map.of())),
-                                                () -> Flux.just(textResponse("done")))))
-                        .toolkit(toolkit)
+                                                                        "tc3", "deploy",
+                                                                        Map.of())))))
+                        .toolkit(selfDenyingToolkit)
                         .middleware(passthroughMw)
                         .build();
 
-        Msg allowedRes = lightAgent.call(List.of(userMsg("go"))).block();
-        assertNotNull(allowedRes);
-        assertEquals(GenerateReason.MODEL_STOP, allowedRes.getGenerateReason());
-        assertEquals(1, tool.executions());
+        Msg lightPaused = lightShortCircuitAgent.call(List.of(userMsg("go"))).block();
+        assertNotNull(lightPaused);
+        assertEquals(GenerateReason.PERMISSION_ASKING, lightPaused.getGenerateReason());
+        assertEquals(0, selfDenyingTool.permissionChecks());
+        assertEquals(0, selfDenyingTool.executions());
+
+        // 2. Post-processing replacing tool DENY with PASSTHROUGH -> ASK (0 executions)
+        MiddlewareBase replaceWithPassthrough =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+                    }
+
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        return next.apply(input)
+                                .map(d -> PermissionDecision.passthrough("replaced"));
+                    }
+                };
+        ReActAgent lightReplaceAgent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () ->
+                                                        Flux.just(
+                                                                toolUseResponse(
+                                                                        "tc4", "deploy",
+                                                                        Map.of())))))
+                        .toolkit(selfDenyingToolkit)
+                        .middleware(replaceWithPassthrough)
+                        .build();
+
+        Msg lightReplacePaused = lightReplaceAgent.call(List.of(userMsg("go"))).block();
+        assertNotNull(lightReplacePaused);
+        assertEquals(GenerateReason.PERMISSION_ASKING, lightReplacePaused.getGenerateReason());
+        assertEquals(1, selfDenyingTool.permissionChecks());
+        assertEquals(0, selfDenyingTool.executions());
     }
 
     @Test
@@ -2203,12 +2326,31 @@ class ReActAgentOnCheckPermissionTest {
     }
 
     @Test
-    void inactiveToolGroupWithInvalidArgsPreservesUnavailableErrorWithoutLeakingSchema() {
+    void inactiveToolGroupWithInvalidArgsPreservesUnavailableErrorWithoutReachingCheckPermission() {
         ConfigurableToolBase tool =
                 new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.allow("ok")));
         Toolkit toolkit = new Toolkit();
         toolkit.createToolGroup("restricted", "restricted tools", false);
         toolkit.registration().agentTool(tool).group("restricted").apply();
+
+        AtomicInteger hookCalls = new AtomicInteger();
+        MiddlewareBase alwaysAsk =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return EnumSet.of(ExtensionPoint.ON_CHECK_PERMISSION);
+                    }
+
+                    @Override
+                    public Mono<PermissionDecision> onCheckPermission(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            CheckPermissionInput input,
+                            Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
+                        hookCalls.incrementAndGet();
+                        return Mono.just(PermissionDecision.ask("approval required"));
+                    }
+                };
 
         ReActAgent agent =
                 ReActAgent.builder()
@@ -2224,11 +2366,20 @@ class ReActAgentOnCheckPermissionTest {
                                                                         Map.of("value", 123))),
                                                 () -> Flux.just(textResponse("done")))))
                         .toolkit(toolkit)
+                        .middleware(alwaysAsk)
                         .build();
 
-        agent.call(List.of(userMsg("go"))).block();
+        List<AgentEvent> events = agent.streamEvents(List.of(userMsg("go"))).collectList().block();
+        assertNotNull(events);
 
+        assertEquals(0, hookCalls.get(), "inactive tool must not enter onCheckPermission");
+        assertEquals(0, tool.permissionChecks());
         assertEquals(0, tool.executions());
+        assertEquals(
+                0,
+                events.stream().filter(RequireUserConfirmEvent.class::isInstance).count(),
+                "inactive tool must not trigger human confirmation");
+
         ToolResultBlock recorded =
                 agent.getAgentState().getContext().stream()
                         .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())

@@ -344,7 +344,7 @@ Input record types per hook (under `io.agentscope.core.middleware`):
 |------|--------------|--------|
 | `onAgent` | `AgentInput` | `msgs: List<Msg>` |
 | `onReasoning` | `ReasoningInput` | `messages: List<Msg>`, `tools: List<ToolSchema>`, `options: GenerateOptions` |
-| `onCheckPermission` | `CheckPermissionInput` | `toolCall: ToolUseBlock` (isolated copy), `tool: AgentTool` (nullable if unresolved), `toolInput: Map<String, Object>` (isolated copy); returns `Mono<PermissionDecision>` |
+| `onCheckPermission` | `CheckPermissionInput` | `toolCall: ToolUseBlock` (isolated copy), `tool: AgentTool` (resolved available tool), `toolInput: Map<String, Object>` (isolated validated copy); returns `Mono<PermissionDecision>` |
 | `onActing` | `ActingInput` | `toolCalls: List<ToolUseBlock>` |
 | `onModelCall` | `ModelCallInput` | `messages`, `tools`, `options`, `model: Model` |
 | `onSystemPrompt` | `String` | The current prompt |
@@ -398,7 +398,7 @@ public class IdentityPermissionMiddleware implements MiddlewareBase {
 }
 ```
 
-`input.toolCall()` and `input.toolInput()` are isolated deep copies (with arguments schema-validated before entering the permission chain), so mutating them or forwarding a modified `CheckPermissionInput` to `next` affects downstream permission checks without mutating the eventual tool execution. Returning a decision without calling `next` short-circuits the built-in engine, while completing empty without a `PermissionDecision` fails the check closed with an `IllegalStateException`. Calls already confirmed by the user (`ToolCallState.ALLOWED`, including `ConfirmResult`-edited calls) bypass `onCheckPermission` along with the engine so HITL resumptions do not re-trigger confirmation loops, and tools blocked by the pre-permission `CapabilitySurface` grant gate never reach this hook.
+`input.toolCall()` and `input.toolInput()` are isolated deep copies (with tool availability and JSON Schema validated before entering the permission chain), so mutating them or forwarding a modified `CheckPermissionInput` to `next` affects downstream permission checks without mutating the eventual tool execution. Returning a decision without calling `next` short-circuits the built-in engine, returning `PermissionDecision.passthrough(...)` fails closed to `ASK` (or `DENY` under `PermissionMode.DONT_ASK`), and completing empty without a `PermissionDecision` fails the check closed with an `IllegalStateException`. Calls already confirmed by the user (`ToolCallState.ALLOWED`, including `ConfirmResult`-edited calls) bypass `onCheckPermission` along with the engine so HITL resumptions do not re-trigger confirmation loops, and ungranted, missing, inactive-group, or schema-invalid tool calls fail fast before reaching this hook.
 
 ### State-ready notification
 

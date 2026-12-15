@@ -344,7 +344,7 @@ public class FullObservabilityMiddleware implements MiddlewareBase {
 |------|--------------|------|
 | `onAgent` | `AgentInput` | `msgs: List<Msg>` |
 | `onReasoning` | `ReasoningInput` | `messages: List<Msg>`, `tools: List<ToolSchema>`, `options: GenerateOptions` |
-| `onCheckPermission` | `CheckPermissionInput` | `toolCall: ToolUseBlock`（隔离副本）、`tool: AgentTool`（未解析到时可为 `null`）、`toolInput: Map<String, Object>`（隔离副本）；返回 `Mono<PermissionDecision>` |
+| `onCheckPermission` | `CheckPermissionInput` | `toolCall: ToolUseBlock`（隔离副本）、`tool: AgentTool`（已解析的可用工具）、`toolInput: Map<String, Object>`（隔离且已校验副本）；返回 `Mono<PermissionDecision>` |
 | `onActing` | `ActingInput` | `toolCalls: List<ToolUseBlock>` |
 | `onModelCall` | `ModelCallInput` | `messages`, `tools`, `options`, `model: Model` |
 | `onSystemPrompt` | `String` | 当前 prompt |
@@ -398,7 +398,7 @@ public class IdentityPermissionMiddleware implements MiddlewareBase {
 }
 ```
 
-传入链路的 `input.toolCall()` 与 `input.toolInput()` 均为深拷贝隔离副本（且入参在进入权限链前已完成 JSON Schema 校验），在钩子内修改或向 `next` 转发改写后的 `CheckPermissionInput` 不会污染后续真实工具调用；不调用 `next` 直接返回决策即可短路内置权限引擎，若返回空 `Mono` 未产出 `PermissionDecision` 则会以 `IllegalStateException` 闭环失败。已由用户确认放行的调用（`ToolCallState.ALLOWED`，包含经 `ConfirmResult` 修改后的调用）会与内置引擎一并旁路，避免 HITL 恢复时重复触发确认循环；被前置 `CapabilitySurface` 授权门禁拦截的未授权工具也不会到达此钩子。
+传入链路的 `input.toolCall()` 与 `input.toolInput()` 均为深拷贝隔离副本（且工具可用性与入参 JSON Schema 均在进入权限链前完成校验），在钩子内修改或向 `next` 转发改写后的 `CheckPermissionInput` 不会污染后续真实工具调用；不调用 `next` 直接返回决策即可短路内置权限引擎，中间件返回 `PermissionDecision.passthrough(...)` 会闭环按 `ASK`（`PermissionMode.DONT_ASK` 下为 `DENY`）处理，返回空 `Mono` 未产出 `PermissionDecision` 则会以 `IllegalStateException` 闭环失败。已由用户确认放行的调用（`ToolCallState.ALLOWED`，包含经 `ConfirmResult` 修改后的调用）会与内置引擎一并旁路，避免 HITL 恢复时重复触发确认循环；未授权、不存在、未激活工具组以及参数 Schema 非法的工具调用都会在到达此钩子前快速失败。
 
 ### 状态就绪通知
 

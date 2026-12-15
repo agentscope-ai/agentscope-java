@@ -4628,7 +4628,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 String replyId,
                 AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder,
                 List<Map.Entry<ToolUseBlock, ToolResultBlock>> ungranted) {
-            GrantPartition validated = partitionBySchemaValidation(plan);
+            GrantPartition validated = partitionByPrePermissionChecks(plan);
             List<ToolUseBlock> granted = validated.granted();
             List<Map.Entry<ToolUseBlock, ToolResultBlock>> preResolved =
                     validated.ungranted().isEmpty()
@@ -5115,10 +5115,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 case ASK -> new PermissionVerdict(use, PermissionBehavior.ASK);
                 case ALLOW -> new PermissionVerdict(use, PermissionBehavior.ALLOW);
                 case PASSTHROUGH -> {
-                    if (!useEngine) {
-                        yield new PermissionVerdict(use, PermissionBehavior.ALLOW);
-                    }
-                    if (permissionEngine.getContext().getMode() == PermissionMode.DONT_ASK) {
+                    // evaluateCorePermission already normalizes ToolBase PASSTHROUGH on the
+                    // lightweight path, so PASSTHROUGH here originates from middleware and must
+                    // never fail open to ALLOW.
+                    if (useEngine
+                            && permissionEngine.getContext().getMode() == PermissionMode.DONT_ASK) {
                         yield new PermissionVerdict(
                                 use,
                                 PermissionBehavior.DENY,
@@ -5238,16 +5239,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         /**
-         * Split a prepared tool batch by JSON Schema validation before permission evaluation.
+         * Split a prepared tool batch by tool availability (existence and group activation) and
+         * JSON Schema validation before permission evaluation.
          *
-         * <p>Mirrors {@code ToolExecutor.executeCore}'s schema check (and {@code
-         * executeStructuredToolUnobserved} for {@link #soTool}) so schema-invalid arguments fail
-         * fast with {@link ToolErrorKind#INVALID_ARGUMENT} without invoking {@link
-         * MiddlewareBase.ExtensionPoint#ON_CHECK_PERMISSION}, {@link PermissionEngine}, or human
-         * confirmation. Unknown tools and inactive tool groups are left to {@code ToolExecutor} so
-         * higher-priority not-found / unavailable errors are preserved without leaking schemas.
+         * <p>Mirrors {@code ToolExecutor.executeCore}'s pre-execution checks (and {@code
+         * executeStructuredToolUnobserved} for {@link #soTool}) so unknown tools, inactive tool
+         * groups, and schema-invalid arguments fail fast with their existing error contracts
+         * without invoking {@link MiddlewareBase.ExtensionPoint#ON_CHECK_PERMISSION}, {@link
+         * PermissionEngine}, or human confirmation. Unknown tools produce the exact same {@link
+         * ToolErrorKind#NOT_FOUND} result as {@link #partitionByGrant} so ungranted and missing
+         * tools remain indistinguishable.
          */
-        private GrantPartition partitionBySchemaValidation(AgentExecutionHost.ToolPlan plan) {
+        private GrantPartition partitionByPrePermissionChecks(AgentExecutionHost.ToolPlan plan) {
             List<ToolUseBlock> valid = new ArrayList<>(plan.calls().size());
             List<Map.Entry<ToolUseBlock, ToolResultBlock>> invalid = new ArrayList<>();
             for (ToolUseBlock tc : plan.calls()) {
@@ -5255,9 +5258,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     valid.add(tc);
                     continue;
                 }
-                ToolResultBlock invalidResult = schemaValidationErrorFor(tc);
-                if (invalidResult != null) {
-                    invalid.add(Map.entry(tc, invalidResult));
+                ToolResultBlock preError = prePermissionErrorFor(tc);
+                if (preError != null) {
+                    invalid.add(Map.entry(tc, preError));
                 } else {
                     valid.add(tc);
                 }
@@ -5265,7 +5268,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             return new GrantPartition(valid, invalid);
         }
 
-        private ToolResultBlock schemaValidationErrorFor(ToolUseBlock tc) {
+        private ToolResultBlock prePermissionErrorFor(ToolUseBlock tc) {
             if (soTool != null && STRUCTURED_OUTPUT_TOOL_NAME.equals(tc.getName())) {
                 String validationError = validateToolUseAgainstSchema(tc, soTool.getParameters());
                 if (validationError == null) {
@@ -5286,11 +5289,22 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
             AgentTool tool = activeToolkit.getTool(tc.getName(), toolRequestConfig);
             if (tool == null) {
-                return null;
+                // Byte-identical to partitionByGrant / ToolExecutor.toolNotFound so unknown and
+                // ungranted tools stay indistinguishable and never reach ON_CHECK_PERMISSION.
+                return ToolResultBlock.error("Tool not found: " + tc.getName())
+                        .withIdAndName(tc.getId(), tc.getName())
+                        .withMetadata(ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, tc.getName()));
             }
             boolean fromRequestConfig = toolRequestConfig.externalTools().containsKey(tc.getName());
             if (!fromRequestConfig && !isToolActiveForCurrentState(tc.getName())) {
-                return null;
+                String errorMsg =
+                        String.format(
+                                "Unauthorized tool call: '%s' is not available", tc.getName());
+                return ToolResultBlock.error(errorMsg)
+                        .withIdAndName(tc.getId(), tc.getName())
+                        .withMetadata(
+                                ToolErrorMetadata.of(
+                                        ToolErrorKind.PERMISSION_DENIED, tc.getName()));
             }
             String validationError = validateToolUseAgainstSchema(tc, tool.getParameters());
             if (validationError == null) {

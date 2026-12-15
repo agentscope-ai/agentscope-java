@@ -230,9 +230,9 @@ public interface MiddlewareBase {
     /**
      * Intercept permission checking for a single tool call.
      *
-     * <p>Runs after the tool has been resolved from the active toolkit and its arguments have
-     * passed JSON Schema validation, and before the resulting {@link PermissionDecision} is
-     * consumed by the agent. Calls already promoted to {@link
+     * <p>Runs after the tool has been resolved and verified available (granted, present, and
+     * active) and its arguments have passed JSON Schema validation, and before the resulting
+     * {@link PermissionDecision} is consumed by the agent. Calls already promoted to {@link
      * io.agentscope.core.message.ToolCallState#ALLOWED} by user confirmation (including {@code
      * ConfirmResult}-edited calls) bypass this hook together with the built-in permission
      * resolution so HITL resumptions do not re-trigger confirmation loops.
