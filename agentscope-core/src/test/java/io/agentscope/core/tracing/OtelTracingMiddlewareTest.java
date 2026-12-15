@@ -17,6 +17,7 @@ package io.agentscope.core.tracing;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -28,6 +29,7 @@ import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
+import io.agentscope.core.event.ModelCallStartEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolResultState;
@@ -922,5 +924,64 @@ class OtelTracingMiddlewareTest {
                 io.agentscope.core.model.GenerateOptions options) {
             return Flux.empty();
         }
+    }
+
+    @Test
+    void onModelCall_surfacesThePreparedContextDigestFromTheStartEvent() {
+        Agent agent = stubAgent("model-agent-manifest", "agent-manifest");
+        ModelCallStartEvent mcs = new ModelCallStartEvent("reply-manifest");
+        mcs.withMetadataEntry("contextTokens", 1234L);
+        mcs.withMetadataEntry("contextTransforms", "history_compaction");
+        mcs.withMetadataEntry("contextValidation", "passed");
+        ModelCallEndEvent mce = new ModelCallEndEvent("reply-manifest", null);
+
+        ModelCallInput input = new ModelCallInput(List.of(), null, null, new StubModel("gpt-4o"));
+        middleware.onModelCall(agent, null, input, in -> Flux.just(mcs, mce)).collectList().block();
+
+        List<SpanData> spans = spanExporter.getFinishedSpanItems();
+        assertEquals(1, spans.size());
+        SpanData span = spans.get(0);
+        assertEquals(
+                1234L,
+                span.getAttributes()
+                        .get(
+                                io.opentelemetry.api.common.AttributeKey.longKey(
+                                        "agentscope.context.estimated_input_tokens")));
+        assertEquals(
+                "history_compaction",
+                span.getAttributes()
+                        .get(
+                                io.opentelemetry.api.common.AttributeKey.stringKey(
+                                        "agentscope.context.transforms")));
+        assertEquals(
+                "passed",
+                span.getAttributes()
+                        .get(
+                                io.opentelemetry.api.common.AttributeKey.stringKey(
+                                        "agentscope.context.validation")));
+    }
+
+    @Test
+    void onModelCall_withoutPreparedDigest_keepsSpanClean() {
+        Agent agent = stubAgent("model-agent-no-digest", "agent-no-digest");
+        ModelCallEndEvent mce = new ModelCallEndEvent("reply-no-digest", null);
+
+        ModelCallInput input = new ModelCallInput(List.of(), null, null, new StubModel("gpt-4o"));
+        middleware.onModelCall(agent, null, input, in -> Flux.just(mce)).collectList().block();
+
+        List<SpanData> spans = spanExporter.getFinishedSpanItems();
+        assertEquals(1, spans.size());
+        assertNull(
+                spans.get(0)
+                        .getAttributes()
+                        .get(
+                                io.opentelemetry.api.common.AttributeKey.stringKey(
+                                        "agentscope.context.transforms")));
+        assertNull(
+                spans.get(0)
+                        .getAttributes()
+                        .get(
+                                io.opentelemetry.api.common.AttributeKey.stringKey(
+                                        "agentscope.context.validation")));
     }
 }
