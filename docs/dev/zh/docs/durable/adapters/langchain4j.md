@@ -20,6 +20,10 @@ en_link: /dev/en/docs/durable/adapters/langchain4j
 | [上下文压缩管理](/dev/zh/docs/durable/features/context-compaction) | 不支持 | 只发送当前 Turn 的文本。应用负责 ChatMemory、跨 Turn 历史和压缩。 |
 | [配额与使用跟踪](/dev/zh/docs/durable/features/quotas-and-usage) | 仅执行恢复 | Runtime 按 `recoveryPolicy` 处理可重试错误。模型请求重试、调用与 token 预算、用量上报由应用负责。 |
 
+此适配器的 `turn.usage().total().complete()` 返回 `false`。配置 Durable 模型调用次数或 token 上限会在执行前使 Turn 失败。运行中发送 `steer`、`inject` 或 `convertQueuedToSteer` 会被拒绝，原队列保持不变。
+
+自定义适配器使用五参数 `HarnessAdapter.Capabilities` 构造器时，两项能力默认关闭。只有实现了补充输入的消费和提交，才能将第六个参数 `new HarnessAdapter.Features(true, false)` 中的第一项设为 `true`。第二项要求适配器在每次调用前检查预算并登记用量。
+
 ## 添加依赖
 
 使用 `io.agentscope:agentscope-durable-runtime` 提供的 `HarnessAdapter` 接口。将 `agentscope.version` 设为项目使用的 AgentScope 版本。示例使用 `langchain4j-core:1.1.0`，模型实现由应用提供。已有模型集成时，保持 LangChain4j 各模块版本一致。

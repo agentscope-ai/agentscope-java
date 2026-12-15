@@ -189,7 +189,7 @@ sequenceDiagram
     D-->>A: 恢复原 Turn，交付照片
 ```
 
-1. 应用订阅[会话事件](/dev/zh/docs/durable/features/session-events)。收到 `interaction.requested` 后，按用户权限把拍摄请求转给手机。断线重连时，可通过 `turn.pendingInteractions()` 找回未完成的请求。
+1. 应用订阅[会话事件](/dev/zh/docs/durable/features/session-events)。收到 `interaction.requested` 后，按用户权限把拍摄请求转给手机。断线重连时，可通过 `turn.answerableInteractions()` 找回未完成的请求。
 2. 手机取得相机授权，上传照片并带回原交互 ID。服务端校验用户、Turn、交互类型和文件内容，确认该请求由客户端处理。
 3. 服务端用 `respondTool` 交付结果。这里的 `false` 表示工具执行成功，`jpegBase64` 是 JPEG 图片的 Base64 数据。
 
@@ -198,8 +198,8 @@ sequenceDiagram
 收到事件后从待办中取出原交互，向手机发送 Session、Thread、Turn 和交互 ID。下面只取一个拍照请求。并发时按事件中的交互 ID 精确匹配，避免把照片交给另一次调用。
 
 ```java
-var request = turn.pendingInteractions().stream()
-        .filter(i -> !i.automatic() && "external_execution".equals(i.kind())
+var request = turn.answerableInteractions().stream()
+        .filter(i -> "external_execution".equals(i.kind())
                 && "takePhoto".equals(i.call().path("name").asText()))
         .findFirst().orElseThrow();
 var interactionId = request.id();
@@ -210,8 +210,8 @@ var interactionId = request.id();
 手机回传后，在已鉴权的服务端处理器里用原标识找回 `turn`，`responseRequestId` 由应用为这次答复生成。
 
 ```java
-var pending = turn.pendingInteractions().stream()
-        .filter(i -> i.id().equals(interactionId) && !i.automatic()
+var pending = turn.answerableInteractions().stream()
+        .filter(i -> i.id().equals(interactionId)
                 && "external_execution".equals(i.kind())
                 && "takePhoto".equals(i.call().path("name").asText()))
         .findFirst().orElseThrow();
@@ -898,9 +898,9 @@ var guarded = adapter.withToolHooks(new AgentScopeToolHooks(
 在服务端收到审批答复后，先校验审批人权限、交互 ID 和用户看到的参数。下面的 `approved` 来自用户选择。拒绝时传 `false`。
 
 ```java
-var approval = turn.pendingInteractions().stream()
+var approval = turn.answerableInteractions().stream()
         .filter(i -> i.id().equals(interactionId) && "confirmation".equals(i.kind())
-                && !i.automatic() && "refund".equals(i.call().path("name").asText()))
+                && "refund".equals(i.call().path("name").asText()))
         .findFirst().orElseThrow();
 turn.respond(responseRequestId, approval.id(), approved);
 ```
@@ -1006,8 +1006,8 @@ var turn = session.submit("status-1", "Check the billing service");
 示例服务未声明只读。默认权限下会产生 `confirmation`。收到 `interaction.requested` 后，向有权限的用户展示请求。用事件中的交互 ID、这次答复的请求 ID 和用户决定处理审批。
 
 ```java
-var pending = turn.pendingInteractions().stream()
-        .filter(i -> i.id().equals(interactionId) && !i.automatic()
+var pending = turn.answerableInteractions().stream()
+        .filter(i -> i.id().equals(interactionId)
                 && "confirmation".equals(i.kind())
                 && "directory__get_service_status".equals(i.call().path("name").asText()))
         .findFirst().orElseThrow();
@@ -1065,9 +1065,9 @@ var mcp = McpExecutor.pooled(status, request -> {
 }, timeout);
 ```
 
-**先确认审批要求。** 用 `ToolBinding` 新注册的别名不会继承原生 `McpTool` 对非只读工具的默认确认逻辑。若需要用户确认，在下面创建 Adapter 后、启动 Runtime 前加上审批策略。执行端仍需检查实际访问权限。
+**MCP 别名的默认审批。** 通过 `McpExecutor.binding` 新注册别名时，AgentScopeAdapter 使用发现时保存的工具描述。默认权限模式下，只有 `annotations.readOnlyHint` 为布尔值 `true` 才按只读工具处理。字段缺失或为 `false` 时，Brain 在派发前请求确认。显式拒绝规则仍然生效，Hands 也要校验实际资源权限。已有的原生工具和自定义工具保留自己的权限检查。
 
-<Accordion title="如何让 MCP 别名也要求用户确认？">
+<Accordion title="如何让只读 MCP 别名也要求确认？">
 
 在第 3 步创建 `adapter` 后插入此策略。将 `guarded` 传给 `.harness("directory", "v1", guarded)`。收到 `confirmation` 后沿用方式一的审批处理器，把工具名判断改成 `service_status`。
 
@@ -1151,7 +1151,7 @@ var resolver = new HandsToolResolver(Map.of(
 
 用这个 `resolver` 替换上面单工具 Worker 的解析器。`authorize` 应按工具名检查对应契约，`authorizeStart` 按工具分别检查命令、服务参数或 SKU。先在 Hands 安装工具和权限，再向 Brain 开放。可对照[通过 RocketMQ Hands 访问 MCP 的示例](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/brain-hands/mcp-tool)。
 
-**多个执行器如何注册？** `DurableRuntime` 可分别注册不同路由。同一个路由下有多种实现时，用 `HandsToolResolver` 按绑定分派。`WorkerRuntime.Builder.executor(...)` 每次设置一个解析器，连续调用会覆盖前一次配置。多个固定路由请一次传给 `.providers(Map.of("ci", ciExecutor, "directory", mcp))`，或者传入 `.resolver(resolver)`。
+**多个执行器如何注册？** 在同一个 Worker 上用 `.executor("ci", ciExecutor).executor("directory", mcp)` 逐个添加固定路由，也可以混用 `.providers(Map.of(...))` 批量添加。重复的路由名会使本次注册失败。若同一路由要按工具绑定或会话选择不同的实现，可单独配置一次 `.resolver(resolver)`。动态解析器与固定路由不能混用。替换实例需提供能解析原路由的配置。
 
 <Accordion title="批量执行时如何选择并发方式？">
 

@@ -51,6 +51,12 @@ When `withModelExecutions(...)` delegates main reasoning to a separate Worker, t
 
 `UNKNOWN` describes the model execution. The adapter determines how this affects the Turn. Explicit retryable provider errors follow a separate retry path. If the wait expires, inspect routing, execution records, and provider status. A timeout alone cannot establish whether the provider ran the request.
 
+### Receive requests over RocketMQ
+
+Create a `RocketMqTurnScheduler` in each process using the same MQ namespace. Pass the local scheduler to `TransactionalModelExecutionStore(records, outputs, scheduler)` on both sides. Also use `withWakeups(scheduler)` on the Brain backend. Share the model ledger and output storage, and match the route configured in `withModelExecutions(...)`.
+
+Calling `worker.start()` subscribes explicitly to that route. On delivery, `claim(key, route, workerId, duration)` checks the route, lease, and Turn state in one transaction. Unrelated Session changes do not query the queue. The default Worker checks once at startup and then checks for due work every two seconds with keyed notifications, or every 100 milliseconds without them. The constructor accepts a custom `pollInterval`. Close the Worker before its scheduler. See [RocketMQ routing](/dev/en/docs/durable/internals/rocketmq-routing).
+
 ## Work after the answer is generated
 
 Harness may still need to organize memory, update the workspace, or finish other tasks. On entry to finalization the adapter records the final answer, native state, execution position, and workspace version. Recovery can reuse that answer and complete outstanding work. For model calls made during finalization, the adapter also verifies order and request digests.

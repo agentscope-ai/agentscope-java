@@ -183,11 +183,8 @@ public class TaskTool {
     @Tool(
             name = "task_list",
             description =
-                    "List all background tasks for the current session with their current statuses."
-                        + " Reads from durable workspace storage — always accurate even after"
-                        + " conversation compaction or node migration. Optionally filter by status"
-                        + " (running, completed, failed, cancelled). Use this to recover task IDs"
-                        + " and state after compaction.")
+                    "List background tasks and their current statuses for this session, optionally"
+                            + " filtered by status. Use this to recover task IDs after compaction.")
     public ToolResultBlock taskList(
             RuntimeContext runtimeContext,
             @ToolParam(

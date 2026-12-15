@@ -135,7 +135,7 @@ worker.start();
 | `durable-hands-updates` | `durable-hands-brain` | LITE，交回执行更新和结果 |
 | `durable-turn-ready` | `durable-turn-ready-runner` | NORMAL，派发就绪 Turn |
 | `durable-turn-signal` | `durable-turn-signal` | LITE，通知 Thread 变更 |
-| `durable-turn-owner` | `durable-turn-owner` | LITE，向当前 Brain 实例发送控制提示 |
+| `durable-turn-owner` | `durable-turn-owner` | LITE，定向通知当前 Brain 实例或独立模型 Worker |
 
 通过 `RocketMqTopology.route(namespace, "hands").subscriptions()` 和 `RocketMqTopology.turns(namespace).subscriptions()` 获取实际名称、类型和订阅模式。同一 Worker 池的副本共用消费组和执行账本。使用独立数据库的不同部署应使用不同的 MQ 命名空间，防止互相消费消息。
 
@@ -238,11 +238,11 @@ var backend = PostgresBackend.builder()
 | 组件 | 下线时的操作 |
 | --- | --- |
 | 应用或 Brain | 停止承接新请求，调用 `runtime.drain(timeout)`。Runtime 停止领取新任务，等待当前调用到达可恢复位置。检查返回值，再关闭订阅和 Runtime。若启用了 MQ 调度，应用还需关闭 `scheduler`。最后关闭 Backend。 |
-| `SseHandsWorker` | 先让新副本连接同一账本和私有入口，再调用旧副本的 `close()`。此组件没有独立的排空接口。新副本可补送已记录的结果。 |
+| `SseHandsWorker` | 新副本连接同一账本和私有入口后，调用旧副本的 `drain(timeout)`。旧副本停止接收命令和领取新任务，等待当前命令受理、执行器调用和结果 POST 确认，随后调用 `close()`。 |
 | `RocketMqWorker` | 调用 `drain(timeout)` 停止受理，等待当前调用和待发送结果，再调用 `close()`。 |
 | 进程内 `WorkerRuntime` | 调用 `drain(timeout)` 等待当前调用返回，再调用 `close()`。独立的外部作业可继续运行。 |
 
-排空超时返回 `false`。如果必须下线，为剩余任务保留账本和工作区。关闭 Worker 不能证明外部操作已取消。
+排空超时返回 `false`。SSE Worker 在关闭前仍会补送结果，包括处于退避期的 POST。可以再次调用 `drain` 等待，已排空的实例不能重新 `start`。如果必须下线，保留账本和工作区，让替换实例接手。排空只等待本地执行器调用和结果确认，外部异步作业可能仍在运行。
 
 ### 观察调度状态
 

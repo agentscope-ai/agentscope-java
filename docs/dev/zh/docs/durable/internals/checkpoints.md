@@ -75,14 +75,14 @@ flowchart TB
 
 | 操作 | API | 条件和影响 |
 | --- | --- | --- |
-| 查找位置 | `thread.checkpoints(after, limit)` | 列出保留的元数据。列表中的位置仍需通过已结清检查 |
+| 查找位置 | `thread.checkpointHistory(after, limit)` | 按位置列出元数据、结清标记和当前宿主上的恢复条件 |
 | 在原 Thread 恢复 | `thread.restore(position, expectedPosition, requestId)` | 目标空闲且当前位置等于预期值。遇到并发冲突时重新读取位置 |
 | 在已有 Session 分叉 | `thread.fork(position, targetThreadKey, requestId)` | 目标在同一命名空间，使用源 Thread 的绑定和新的原生基线 |
 | 分叉到新 Session | `thread.forkSession(position, targetKey, requestId)` | 新会话、主 Thread 和恢复基线一起创建 |
 
 显式恢复会验证检查点摘要、版本、已结清标记及原生状态中的工具结果。带委派权限限制的子 Thread 拒绝公共恢复与分叉。
 
-**自动接管与显式恢复的注册方式不同。** `.harness(...)` 注册的适配器可以继续中断的 Turn。若要调用 `restore`、`fork` 或 `forkSession`，受理请求的 Runtime 还要用同一个 Harness 名称注册 `.checkpoints(...)`。仅提供 API 的进程也要[注册检查点处理器](/dev/zh/docs/durable/applications/managed-agents)，无需构造 Agent。
+**自动接管与显式恢复的注册方式不同。** `.harness(...)` 注册的适配器可以继续中断的 Turn。若要调用 `restore`、`fork` 或 `forkSession`，受理请求的 Runtime 还要用同一个 Harness 名称注册 `.checkpoints(...)`。仅提供 API 的进程也要[注册检查点处理器](/dev/zh/docs/durable/applications/managed-agents/custom-service)，无需构造 Agent。
 
 沿用[快速开始](/dev/zh/docs/durable/quickstart)的 `backend` 和 `adapter`，导入 `io.agentscope.durable.codec.agentscope.AgentScopeCheckpoints`，把 Runtime 初始化改为以下写法。
 
@@ -95,15 +95,28 @@ var runtime = DurableRuntime.builder()
 runtime.start();
 ```
 
-**列出的位置不一定能分叉。** `thread.checkpoints(...)` 按位置递增返回元数据，后续页用上一页末尾的位置作为 `after`。列表不含 `settled` 标记。自动接管可以利用审批中途保存的状态，显式分叉遇到未结清的检查点会返回 `CONFLICT`。
+**怎样选择恢复点？** `thread.checkpointHistory(after, limit)` 按位置递增返回历史记录。第一页从 `0` 开始，下一页用上一页最后一条的 `metadata().position()` 转成 `long` 作为 `after`。原有的 `thread.checkpoints(...)` 仍只返回元数据。两个接口都不会向客户端返回私有状态。
 
-下面沿用快速开始的 `session`。假设只有一次已成功结束的 Turn，Thread 空闲且全部检查点都在第一页内，取最后一个位置作为候选。宿主会再次校验该位置。
+`settled()` 表示执行是否已在该位置结清。终态提交可能沿用原位置，收到终态事件后请刷新最后一页。`eligibility()` 说明能否将该位置作为显式恢复或分叉的候选。
+
+| 值 | 含义 |
+| --- | --- |
+| `CANDIDATE` | 可以尝试。实际恢复时仍要校验原生状态、权限、目标绑定和位置 |
+| `UNSETTLED` | 执行尚未结清。自动接管可以继续原任务，显式分叉会返回 `CONFLICT` |
+| `RESTRICTED` | 子任务受委派策略限制，即使结清也不能恢复或分叉 |
+| `INCOMPATIBLE_BINDING` | 检查点版本或绑定与源 Thread 不匹配 |
+| `RESTORER_UNAVAILABLE` | 受理查询的 Runtime 未注册对应 Harness 的恢复处理器 |
+
+下面沿用快速开始的 `session`，假设所有位置都在第一页，选择最新的候选位置创建分支。没有候选时，界面应禁用分叉操作。
 
 ```java
+import io.agentscope.durable.DurableTypes.CheckpointEligibility;
+
 var thread = session.mainThread();
-var checkpoints = thread.checkpoints(0, 100);
+var checkpoints = thread.checkpointHistory(0, 100);
 long checkpointPosition = checkpoints.stream()
-        .mapToLong(cp -> Long.parseLong(cp.position()))
+        .filter(cp -> cp.eligibility() == CheckpointEligibility.CANDIDATE)
+        .mapToLong(cp -> Long.parseLong(cp.metadata().position()))
         .max().orElseThrow();
 var branch = thread.forkSession(
         checkpointPosition, new SessionKey("demo", "alternate"), "fork-alternate");

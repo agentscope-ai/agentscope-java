@@ -26,6 +26,8 @@ en_link: /dev/en/docs/durable/adapters/spring-ai-alibaba
 | [上下文压缩管理](/dev/zh/docs/durable/features/context-compaction) | 未接入 Harness 压缩。应用在图内管理历史或摘要，写入图状态后可随检查点恢复。 | 仍由图管理。工具结果回填不会自动触发压缩。 |
 | [配额与使用跟踪](/dev/zh/docs/durable/features/quotas-and-usage) | 支持 Runtime 执行恢复策略。图内模型重试、预算和用量由应用管理。 | 可在 `turn.usage().tools()` 查托管工具调用次数。图内模型仍未计量。 |
 
+此适配器的 `turn.usage().total().complete()` 返回 `false`。配置 Durable 模型调用次数或 token 上限会在执行前使 Turn 失败。运行中发送 `steer`、`inject` 或 `convertQueuedToSteer` 会被拒绝，原队列保持不变。
+
 **图进度与任务图的区别。** `turn.taskGraph()` 可查等待条件和托管工具，图节点不会映射为 AgentScope 的 Run、Step 或模型调用。要展示节点内部进度，请接入图自身的观测能力。Turn 成功后通过 `turn.status().output()` 读取图输出。
 
 上表适用于由 Durable 托管整张图的方式。若父图独立运行，只把一个节点委派给 Durable，表中的能力仅覆盖被委派的 Turn。
@@ -141,7 +143,7 @@ if (waiting != null && "x.graph.bank".equals(waiting.key())) {
 }
 ```
 
-同一回执重试时沿用请求 ID。回执早于等待记录到达时，应保存回执并在匹配到等待条件后再投递。恢复后节点读取到 `paid`，最终 `original.status().output().asText()` 为 `paid`。需要用户确认单个工具时，通过 `pendingInteractions()` 找到审批请求，调用 `respond(requestId, interactionId, approved)` 提交布尔决定。
+同一回执重试时沿用请求 ID。回执早于等待记录到达时，应保存回执并在匹配到等待条件后再投递。恢复后节点读取到 `paid`，最终 `original.status().output().asText()` 为 `paid`。需要用户确认单个工具时，通过 `answerableInteractions()` 找到审批请求，调用 `respond(requestId, interactionId, approved)` 提交布尔决定。
 
 ## 为 ReactAgent 接入外部工具
 

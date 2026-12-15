@@ -324,8 +324,33 @@ public class RemoteFilesystemSpec {
         return new OverlayFilesystem(upper, workspaceTemplate);
     }
 
+    /**
+     * Resolves the shared journal backend for a sandbox without mounting any remote file routes.
+     * In USER scope, anonymous sandbox calls fall back to the current session.
+     *
+     * @param agentId resolved agent identity
+     * @param parentAgentId enclosing agent identity for an isolated subagent, or {@code null}
+     * @return remote filesystem for native Thread journals
+     */
+    public RemoteFilesystem sandboxJournalFilesystem(String agentId, String parentAgentId) {
+        NamespaceFactory base = storeNamespace(agentId, true);
+        return remoteForRoute(
+                "sessions",
+                parentAgentId == null
+                        ? base
+                        : rc -> {
+                            List<String> namespace =
+                                    new ArrayList<>(List.of("agents", parentAgentId, "subagents"));
+                            namespace.addAll(base.getNamespace(rc));
+                            return namespace;
+                        });
+    }
+
     private RemoteFilesystem remoteForRoute(String routeSegment, String agentId) {
-        NamespaceFactory base = storeNamespace(agentId);
+        return remoteForRoute(routeSegment, storeNamespace(agentId, false));
+    }
+
+    private RemoteFilesystem remoteForRoute(String routeSegment, NamespaceFactory base) {
         NamespaceFactory extended =
                 rc -> {
                     List<String> ns = new ArrayList<>(base.getNamespace(rc));
@@ -343,18 +368,23 @@ public class RemoteFilesystemSpec {
         return segment.isEmpty() ? "extra" : segment;
     }
 
-    private NamespaceFactory storeNamespace(String agentId) {
+    private NamespaceFactory storeNamespace(String agentId, boolean sessionScopedAnonymous) {
         return rc -> {
             String uid = rc != null ? rc.getUserId() : null;
             String sid = rc != null ? rc.getSessionId() : null;
+            boolean anonymous = uid == null || uid.isBlank();
+            IsolationScope effectiveScope =
+                    sessionScopedAnonymous && anonymous && isolationScope == IsolationScope.USER
+                            ? IsolationScope.SESSION
+                            : isolationScope;
 
-            return switch (isolationScope) {
+            return switch (effectiveScope) {
                 case SESSION -> {
                     String effectiveSid = (sid != null && !sid.isBlank()) ? sid : "default";
                     yield List.of("agents", agentId, "sessions", effectiveSid);
                 }
                 case USER -> {
-                    String effectiveUid = (uid != null && !uid.isBlank()) ? uid : anonymousUserId;
+                    String effectiveUid = anonymous ? anonymousUserId : uid;
                     yield List.of("agents", agentId, "users", effectiveUid);
                 }
                 case AGENT -> List.of("agents", agentId, "shared");

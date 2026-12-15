@@ -40,6 +40,7 @@ import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
+import io.agentscope.durable.HarnessAdapter;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionBackend.ThreadResultDelivery;
 import io.agentscope.durable.SessionResources;
@@ -106,7 +107,11 @@ public final class SessionBackendHandler {
                     result = backend.turns(thread, text(p, "cursor"), p.path("limit").asInt());
             case "history" ->
                     result = backend.history(thread, text(p, "cursor"), p.path("limit").asInt());
-            case "interactions" -> result = backend.interactions(thread, text(p, "turnId"));
+            case "interactions" ->
+                    result =
+                            p.path("answerableOnly").asBoolean()
+                                    ? backend.answerableInteractions(thread, text(p, "turnId"))
+                                    : backend.interactions(thread, text(p, "turnId"));
             case "control" ->
                     result = backend.control(thread, get(p, "command", ControlCommand.class));
             case "cancelActiveTurns" ->
@@ -193,15 +198,21 @@ public final class SessionBackendHandler {
                                     text(p, "stepId"),
                                     text(p, "cursor"),
                                     p.path("limit").asInt());
-            case "claim" ->
-                    result =
-                            backend.claimOutcome(
-                                    thread,
-                                    text(p, "owner"),
-                                    Duration.ofMillis(p.path("duration").asLong()),
-                                    p.hasNonNull("policy")
-                                            ? get(p, "policy", RecoveryPolicy.class)
-                                            : null);
+            case "claim" -> {
+                String owner = text(p, "owner");
+                var duration = Duration.ofMillis(p.path("duration").asLong());
+                var policy = p.hasNonNull("policy") ? get(p, "policy", RecoveryPolicy.class) : null;
+                result =
+                        p.hasNonNull("features")
+                                ? backend.claimForExecution(
+                                        thread,
+                                        null,
+                                        owner,
+                                        duration,
+                                        policy,
+                                        get(p, "features", HarnessAdapter.Features.class))
+                                : backend.claimOutcome(thread, owner, duration, policy);
+            }
             case "leaseControl" -> result = backend.leaseControl(lease);
             case "pendingInputs" -> result = backend.pendingInputs(lease);
             case "renew" ->
@@ -349,6 +360,10 @@ public final class SessionBackendHandler {
                             DurableException.Code.INVALID, "Child result scope differs");
                 result = backend.deliverThreadResult(delivery);
             }
+            case "checkpointHistory" ->
+                    result =
+                            backend.checkpointHistory(
+                                    thread, p.path("after").asLong(), p.path("limit").asInt());
             case "checkpoints" ->
                     result =
                             backend.checkpoints(
