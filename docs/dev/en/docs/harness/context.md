@@ -270,6 +270,8 @@ A summary replaces the conversation only when it is complete and actually smalle
 
 With `flushBeforeCompact(true)`, the compactor also attempts to extract useful facts into long-term memory before summarizing. This is best-effort extraction, not a guarantee that every detail survives. It is separate from native conversation history and from the current task projection. See [Memory](/dev/en/docs/harness/memory) for memory extraction and maintenance.
 
+To keep a synthetic message out of the built-in compaction summary and pre-compaction memory extraction, set both `Msg.METADATA_SYNTHETIC` and `ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY` to the boolean `true` in its metadata. This applies to ordinary compaction and overflow recovery. It does not exclude the message from normal reasoning while it remains in working history, and it cannot remove text already copied into a prior summary.
+
 <span id="what-compaction-does-not-touch" />
 
 Compaction changes the conversation list, not the independently stored task, plan, or permission state. Background subagent work has its own task lifecycle; see [Subagent](/dev/en/docs/harness/subagent) for result delivery and recovery.

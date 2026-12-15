@@ -74,6 +74,13 @@ public class ConversationCompactor {
     /** Marker stored in message name to identify injected summary messages. */
     public static final String SUMMARY_MSG_NAME = "__compaction_summary__";
 
+    /**
+     * Boolean metadata flag for synthetic messages that must not be sent to the compaction
+     * summary or memory-flush model. The message remains eligible for normal reasoning.
+     */
+    public static final String EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY =
+            "agentscope.compaction.exclude_from_model_input";
+
     /** Metadata marker preventing an existing preview from being pruned again. */
     static final String TOOL_RESULT_PRUNED_METADATA_KEY =
             "agentscope.compaction.tool_result_pruned";
@@ -305,7 +312,10 @@ public class ConversationCompactor {
         List<Msg> tail = partition.tail();
         Msg carriedLatestUser = partition.carriedLatestUser();
         boolean hasUnseenTail = partition.hasUnseenTail();
-        List<Msg> flushInput = filterSummaryMessages(replacedPrefix);
+        List<Msg> flushInput =
+                filterSummaryMessages(replacedPrefix).stream()
+                        .filter(message -> !excludedFromCompactionModelInput(message))
+                        .toList();
 
         log.info(
                 "Compaction triggered: total={} msgs / {} tokens, cutoff={}, keeping={} msgs",
@@ -316,7 +326,7 @@ public class ConversationCompactor {
 
         // Step 2: Flush long-term memories only from newly compacted raw messages (best-effort).
         Mono<Void> flushStep =
-                config.isFlushBeforeCompact() && flushManager != null
+                config.isFlushBeforeCompact() && flushManager != null && !flushInput.isEmpty()
                         ? flushManager
                                 .flushMemories(rc, flushInput)
                                 .doOnSuccess(v -> log.debug("Memory flush before compaction done"))
@@ -629,11 +639,10 @@ public class ConversationCompactor {
      * rather than an error, so already-successful lightweight reductions still apply.
      */
     private Mono<Optional<String>> summarizePrefix(List<Msg> prefix, CompactionConfig config) {
-        if (prefix.isEmpty()) {
+        String formatted = formatMessagesForSummary(prefix);
+        if (formatted.isBlank()) {
             return Mono.just(Optional.of("No previous conversation history."));
         }
-
-        String formatted = formatMessagesForSummary(prefix);
         String prompt = config.getSummaryPrompt().replace("{messages}", formatted);
 
         List<Msg> summarizationInput =
@@ -707,9 +716,17 @@ public class ConversationCompactor {
     static String formatMessagesForSummary(List<Msg> messages) {
         return messages.stream()
                 .filter(m -> m.getRole() != null && m.getRole() != MsgRole.SYSTEM)
+                .filter(message -> !excludedFromCompactionModelInput(message))
                 .map(ConversationCompactor::renderMessageForSummary)
                 .filter(s -> !s.isBlank())
                 .collect(Collectors.joining("\n\n"));
+    }
+
+    private static boolean excludedFromCompactionModelInput(Msg message) {
+        Map<String, Object> metadata = message.getMetadata();
+        return metadata != null
+                && Boolean.TRUE.equals(metadata.get(Msg.METADATA_SYNTHETIC))
+                && Boolean.TRUE.equals(metadata.get(EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY));
     }
 
     private static final int SUMMARY_PREVIEW_CHARS = 600;
