@@ -27,9 +27,13 @@ import io.agentscope.core.formatter.JsonSchema;
 import io.agentscope.core.formatter.ResponseFormat;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DocumentBlock;
+import io.agentscope.core.message.ImageBlock;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
@@ -73,6 +77,40 @@ class OpenAIChatFormatterTest {
     @BeforeEach
     void setUp() {
         formatter = new OpenAIChatFormatter();
+    }
+
+    @Test
+    void formatsEachCallInABatchWithoutChangingHistory() {
+        var failure = ToolResultBlock.error("first", "no match");
+        var image =
+                ImageBlock.builder()
+                        .source(URLSource.builder().url("https://example.com/output.png").build())
+                        .build();
+        var success =
+                ToolResultBlock.of(
+                        "second",
+                        "lookup",
+                        List.of(TextBlock.builder().text("found").build(), image));
+        Msg batch = new ToolResultMessage(failure, success);
+        var bypass =
+                batch.withMetadata(
+                        Map.of(MessageMetadataKeys.BYPASS_MULTIAGENT_HISTORY_MERGE, true));
+        for (var target : List.of(formatter, new OpenAIMultiAgentFormatter())) {
+            for (var source : List.of(batch, bypass)) {
+                var result = target.format(List.of(source));
+                assertEquals(
+                        List.of("first", "second"),
+                        result.stream().map(OpenAIMessage::getToolCallId).toList());
+                assertEquals(
+                        List.of("tool", "tool"),
+                        result.stream().map(OpenAIMessage::getRole).toList());
+                assertEquals("[ERROR] no match", result.get(0).getContentAsString());
+                var parts = result.get(1).getContentAsList();
+                assertEquals("found", parts.get(0).getText());
+                assertEquals("https://example.com/output.png", parts.get(1).getImageUrl().getUrl());
+                assertEquals(List.of(failure, success), source.getContent());
+            }
+        }
     }
 
     @Test

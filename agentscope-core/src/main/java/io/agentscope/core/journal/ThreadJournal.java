@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.journal;
 
+import io.agentscope.core.model.GenerateOptions;
 import java.time.Duration;
 import java.util.Iterator;
 import java.util.List;
@@ -25,6 +26,11 @@ import java.util.function.BiFunction;
 /** Blocking persistence SPI; runtime integration schedules it off reactive event-loop threads. */
 public interface ThreadJournal {
     int FORMAT_VERSION = 2;
+
+    /** Select the options to journal without changing the live provider request. */
+    default Object journalOptions(GenerateOptions options) {
+        return options;
+    }
 
     record Head(
             int formatVersion,

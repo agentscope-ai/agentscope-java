@@ -36,6 +36,7 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.message.VideoBlock;
@@ -63,6 +64,31 @@ class DashScopeMultiAgentFormatterTest {
     @BeforeEach
     void setUp() {
         formatter = new DashScopeMultiAgentFormatter();
+    }
+
+    @Test
+    void chatAndMultiAgentKeepEveryToolCallIdInTextAndMultimodalRequests() {
+        List<Msg> history =
+                List.of(
+                        ToolResultMessage.builder()
+                                .result("a", "lookup", "A")
+                                .result("b", "lookup", "B")
+                                .build());
+        var chat = new DashScopeChatFormatter();
+        for (var result :
+                List.of(
+                        chat.format(history),
+                        chat.format(history, null),
+                        chat.formatMultiModal(history),
+                        formatter.format(history),
+                        formatter.formatMultiModal(history))) {
+            assertEquals(
+                    List.of("a", "b"),
+                    result.stream().map(DashScopeMessage::getToolCallId).toList());
+            assertEquals(
+                    List.of("A", "B"),
+                    result.stream().map(DashScopeMessage::getContentAsString).toList());
+        }
     }
 
     @Test
