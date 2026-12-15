@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="386" viewBox="0 0 920 386" role="img" aria-labelledby="title desc">
+  <title id="title">Clients collaborating in one Session</title>
+  <desc id="desc">Web, mobile and console clients send commands and receive independent event streams. The application authorizes access and uses its embedded DurableRuntime to work with the same tasks and events in SessionBackend.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#34566f"/>
+    </marker>
+    <marker id="back" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#177865"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #19364a; text-anchor: middle }
+    .group { font-size: 20px; font-weight: 700 }
+    .name { font-size: 18px; font-weight: 650 }
+    .detail { font-size: 15px }
+    .label, .events { font-size: 15px; font-weight: 600; fill: #34566f }
+    .events { fill: #177865 }
+    .wire { fill: none; stroke: #34566f; stroke-width: 2; marker-end: url(#arrow) }
+    .return { fill: none; stroke: #177865; stroke-width: 2; marker-end: url(#back) }
+    .icon { stroke: #197d70; stroke-width: 2; fill: none; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect x="1" y="1" width="918" height="384" rx="17" fill="#ffffff" stroke="#dae6ee" stroke-width="1.5"/>
+  <rect x="12" y="12" width="214" height="362" rx="15" fill="#edfaf5" stroke="#8ac2ad" stroke-width="1.5"/>
+  <rect x="334" y="12" width="574" height="362" rx="15" fill="#edf6ff" stroke="#9abbd6" stroke-width="1.5"/>
+  <text x="119" y="45" class="group">Clients</text>
+  <text x="119" y="70" class="detail">One cursor per client</text>
+  <rect x="26" y="91" width="186" height="78" rx="12" fill="#ffffff" stroke="#a3cec2" stroke-width="1.5"/>
+  <path class="icon" transform="translate(40 117)" d="M0 1H27V19H0Z M9 25H18M13.5 19V25 M0 6H27"/>
+  <text x="136" y="125" class="name">Web app</text>
+  <text x="136" y="148" class="detail">Submit and steer</text>
+  <rect x="26" y="183" width="186" height="78" rx="12" fill="#ffffff" stroke="#a3cec2" stroke-width="1.5"/>
+  <path class="icon" transform="translate(40 209)" d="M6 0H21Q23 0 23 2V26Q23 28 21 28H6Q4 28 4 26V2Q4 0 6 0Z M11 24H16 M10 4H17"/>
+  <text x="136" y="217" class="name">Mobile app</text>
+  <text x="136" y="240" class="detail">Approve tools</text>
+  <rect x="26" y="275" width="186" height="78" rx="12" fill="#ffffff" stroke="#a3cec2" stroke-width="1.5"/>
+  <path class="icon" transform="translate(40 301)" d="M0 1H27V23H0Z M5 18V13 M13.5 18V7 M22 18V10"/>
+  <text x="136" y="309" class="name">Console</text>
+  <text x="136" y="332" class="detail">Track progress</text>
+  <text x="447" y="45" class="group">Application process</text>
+  <text x="447" y="70" class="detail">Identity and permissions</text>
+  <rect x="350" y="91" width="194" height="103" rx="12" fill="#fff" stroke="#b4c8d6" stroke-width="1.5"/>
+  <text x="447" y="135" class="name">HTTP API</text>
+  <text x="447" y="161" class="detail">Check scope and action</text>
+  <rect x="350" y="250" width="194" height="103" rx="12" fill="#fff" stroke="#b4c8d6" stroke-width="1.5"/>
+  <text x="447" y="294" class="name">SSE</text>
+  <text x="447" y="320" class="detail">Stream scoped events</text>
+  <text x="788" y="45" class="group">Embedded Durable</text>
+  <text x="788" y="70" class="detail">One shared Session</text>
+  <rect x="684" y="91" width="208" height="103" rx="12" fill="#fff" stroke="#b6bde0" stroke-width="1.5"/>
+  <text x="788" y="135" class="name">DurableRuntime</text>
+  <text x="788" y="161" class="detail">Run Turns · serve events</text>
+  <rect x="715" y="250" width="177" height="103" rx="12" fill="#fff" stroke="#b6bde0" stroke-width="1.5"/>
+  <text x="803" y="294" class="name">SessionBackend</text>
+  <text x="803" y="320" class="detail">State and events</text>
+  <path class="wire" d="M226 143H349"/>
+  <text x="288" y="133" class="label">Requests</text>
+  <path class="wire" d="M544 143H683"/>
+  <text x="614" y="133" class="label">Commands</text>
+  <path class="wire" d="M781 194V249"/>
+  <path class="wire" d="M826 250V195"/>
+  <text x="859" y="228" class="label">I/O</text>
+  <path class="return" d="M699 194V302H545"/>
+  <text x="616" y="292" class="events">Events</text>
+  <path class="return" d="M350 302H227"/>
+  <text x="288" y="292" class="events">Updates</text>
+</svg>

@@ -59,6 +59,7 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
 
     @Override
     protected List<OpenAIMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
+        msgs = expandToolResults(msgs);
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
         int resetIndex = ModelProvenance.lastReasoningReplayResetIndex(msgs);
@@ -193,7 +194,8 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
                         OpenAIToolFunction.builder()
                                 .name(toolSchema.getName())
                                 .description(toolSchema.getDescription())
-                                .parameters(toolSchema.getParameters());
+                                .parameters(
+                                        OpenAISchemaFlattener.flatten(toolSchema.getParameters()));
 
                 // Only apply strict parameter if the provider supports it
                 if (supportsStrict() && toolSchema.getStrict() != null) {
@@ -271,6 +273,12 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
             for (Map.Entry<String, Object> entry : params.entrySet()) {
                 String key = entry.getKey();
                 Object value = entry.getValue();
+
+                if (value == null
+                        && ("max_tokens".equals(key) || "max_completion_tokens".equals(key))) {
+                    // A per-request output limit can mask a raw model default for these fields.
+                    continue;
+                }
 
                 switch (key) {
                     case "stop":

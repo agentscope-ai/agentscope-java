@@ -55,6 +55,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Unit tests for GeminiResponseParser.
@@ -120,6 +122,37 @@ class GeminiResponseParserTest {
                         .build();
 
         assertNull(parser.parseResponse(response, startTime).getFinishReason());
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "SAFETY",
+                "OTHER",
+                "BLOCKLIST",
+                "PROHIBITED_CONTENT",
+                "IMAGE_SAFETY",
+                "MODEL_ARMOR"
+            })
+    void promptBlockWithoutCandidatesPreservesTheBlockReason(String reason) {
+        GenerateContentResponse response =
+                GenerateContentResponse.fromJson(
+                        "{\"promptFeedback\":{\"blockReason\":\"" + reason + "\"}}");
+        ChatResponse parsed = parser.parseResponse(response, startTime);
+        assertTrue(parsed.getContent().isEmpty());
+        assertEquals(reason, parsed.getFinishReason());
+        assertEquals(reason, parsed.getMetadata().get("gemini.promptFeedback.blockReason"));
+    }
+
+    @Test
+    void unspecifiedPromptFeedbackDoesNotTurnAnEmptySuccessIntoABlock() {
+        GenerateContentResponse response =
+                GenerateContentResponse.fromJson(
+                        "{\"promptFeedback\":{\"blockReason\":\"BLOCKED_REASON_UNSPECIFIED\"}}");
+        ChatResponse parsed = parser.parseResponse(response, startTime);
+        assertTrue(parsed.getContent().isEmpty());
+        assertNull(parsed.getFinishReason());
+        assertTrue(parsed.getMetadata() == null || parsed.getMetadata().isEmpty());
     }
 
     @Test

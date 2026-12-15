@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="422" viewBox="0 0 1200 422" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Delegating a review across applications</title>
+  <desc id="desc">The orders and review applications each embed DurableRuntime. RemoteSubagentAdapter uses DurableHttp to submit the review and read events. The parent stores the link between the local job and the remote Turn.</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .zone { fill: #ebf6f3; stroke: #75b3a9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="422" fill="#f9fbfc"/>
+
+  <!-- Application processes -->
+  <rect x="16" y="16" width="448" height="390" rx="18" class="group"/>
+  <rect x="736" y="16" width="448" height="390" rx="18" class="zone"/>
+  <text x="240" y="50" class="heading blue">Orders application</text>
+  <text x="960" y="50" class="heading green">Review application</text>
+  <rect x="40" y="82" width="400" height="80" rx="12" class="panel"/>
+  <text x="240" y="107" class="title">orders-router</text>
+  <text x="240" y="138" class="note blue">Start a job and receive a notification</text>
+  <rect x="760" y="82" width="400" height="80" rx="12" class="worker"/>
+  <text x="960" y="107" class="title">code-review</text>
+  <text x="960" y="138" class="note green">Review in a dedicated remote Session</text>
+  <rect x="40" y="201" width="400" height="80" rx="12" class="accent"/>
+  <text x="240" y="226" class="title white">DurableRuntime</text>
+  <text x="240" y="257" class="note white">Store job mapping and event cursor</text>
+  <rect x="760" y="201" width="400" height="80" rx="12" class="accent"/>
+  <text x="960" y="226" class="title white">DurableRuntime</text>
+  <text x="960" y="257" class="note white">Run the remote Turn and save progress</text>
+  <path d="M240 164V199" class="wire" stroke="#305e7e" marker-end="url(#blue)" marker-start="url(#blue)"/>
+  <path d="M960 164V199" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+
+  <!-- HTTP client and endpoint -->
+  <rect x="40" y="320" width="400" height="66" rx="12" class="panel"/>
+  <text x="240" y="338" class="title">RemoteSubagentAdapter</text>
+  <text x="240" y="369" class="note blue">DurableHttp client</text>
+  <rect x="760" y="320" width="400" height="66" rx="12" class="worker"/>
+  <text x="960" y="338" class="title">DurableWebFlux.operations(...)</text>
+  <text x="960" y="369" class="note green">Authorize and route requests</text>
+  <path d="M240 283V318" class="wire" stroke="#305e7e" marker-end="url(#blue)" marker-start="url(#blue)"/>
+  <path d="M960 318V283" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <path d="M442 332H758" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="600" y="310" class="label blue">Submit and poll over HTTP</text>
+  <path d="M758 367H442" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="600" y="387" class="label green">Task ID, events and results</text>
+</svg>

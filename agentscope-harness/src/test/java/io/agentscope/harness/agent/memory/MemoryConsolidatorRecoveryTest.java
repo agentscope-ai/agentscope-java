@@ -33,6 +33,7 @@ import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,6 +57,7 @@ import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
@@ -69,12 +71,25 @@ class MemoryConsolidatorRecoveryTest {
     private static final String LEDGER = "memory/2026-11-01.md";
     private static final String OLD = "# Old\n[user] stable fact";
     private static final String CURATED = "# Curated\n[user] merged";
+    private static final int DEFAULT_RECOVERY_TEXT_CAP =
+            MemoryConfig.ConsolidationRecovery.defaults().maxOutputTokens() * 4;
     private static final Duration TEST_TIMEOUT = Duration.ofSeconds(10);
 
     @TempDir Path workspace;
 
     private static RuntimeContext atInstant(Instant now) {
         return RuntimeContext.builder().put(Clock.class, Clock.fixed(now, ZoneOffset.UTC)).build();
+    }
+
+    private static MemoryConsolidator consolidatorAt(
+            WorkspaceManager wsm, Model model, Instant now) {
+        return new MemoryConsolidator(
+                wsm,
+                model,
+                null,
+                20,
+                MemoryConfig.ConsolidationRecovery.defaults(),
+                Clock.fixed(now, ZoneOffset.UTC));
     }
 
     private static Flux<ChatResponse> output(String text, String reason) {
@@ -297,7 +312,7 @@ class MemoryConsolidatorRecoveryTest {
             assertEquals(
                     concurrent.toString(),
                     wsm.readMemoryFileUtf8(RC, MemoryConsolidator.STATE_REL_PATH));
-            assertEquals(useStore ? Instant.EPOCH : concurrent, consolidator.readWatermark(RC));
+            assertEquals(concurrent, consolidator.readWatermark(RC));
         }
     }
 
@@ -313,15 +328,18 @@ class MemoryConsolidatorRecoveryTest {
         }
     }
 
-    @Test
-    void responsesApiOutputLimitMetadataTriggersRecovery() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void responsesApiOutputLimitMetadataTriggersRecovery(boolean metadataOnly) throws Exception {
         InMemoryStore store = new InMemoryStore();
         Flux<ChatResponse> incomplete =
                 Flux.just(
                         ChatResponse.builder()
-                                .finishReason("incomplete")
+                                .finishReason(metadataOnly ? null : "incomplete")
                                 .metadata(
                                         Map.of(
+                                                "openai.response.status",
+                                                "incomplete",
                                                 "openai.response.incomplete_reason",
                                                 "max_output_tokens"))
                                 .content(List.of(TextBlock.builder().text("partial").build()))
@@ -334,14 +352,54 @@ class MemoryConsolidatorRecoveryTest {
         }
     }
 
-    @Test
-    void indivisibleLedgerIsNotRetriedWithoutASmallerMemoryDraft() throws Exception {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"stop", "completed"})
+    void successfulLegacyAndCompletedResponsesStillCommit(String status) throws Exception {
+        ScriptedModel model =
+                new ScriptedModel(
+                        Flux.just(
+                                ChatResponse.builder()
+                                        .content(List.of(TextBlock.builder().text(CURATED).build()))
+                                        .finishReason(status)
+                                        .metadata(
+                                                "completed".equals(status)
+                                                        ? Map.of("openai.response.status", status)
+                                                        : Map.of())
+                                        .build()));
+        try (WorkspaceManager wsm =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            wsm.writeMemoryFileUtf8(RC, "MEMORY.md", OLD);
+            wsm.writeMemoryFileUtf8(RC, LEDGER, "[user] new fact");
+            new MemoryConsolidator(wsm, model, 20).consolidate(RC).block(TEST_TIMEOUT);
+        }
+        assertEquals(1, model.inputs.size());
+        assertEquals(CURATED, Files.readString(workspace.resolve("MEMORY.md")));
+        try (WorkspaceManager reopened =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            assertTrue(
+                    new MemoryConsolidator(reopened, model, 20)
+                            .readWatermark(RC)
+                            .isAfter(Instant.EPOCH));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"stop", "length"})
+    void indivisibleLedgerGetsOneAttemptWithRecoveryOptions(String finish) throws Exception {
         InMemoryStore store = new InMemoryStore();
-        ScriptedModel model = new ScriptedModel(output("partial", "length"));
+        ScriptedModel model =
+                new ScriptedModel(output("partial", "length"), output(CURATED, finish));
         try (WorkspaceManager wsm = memory(store, OLD, "😀")) {
-            new MemoryConsolidator(wsm, model, 20).consolidate(RC).block();
-            assertEquals(1, model.inputs.size());
-            assertEquals(OLD, wsm.readMemoryMd(RC));
+            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
+            consolidator.consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(2, model.inputs.size());
+            assertEquals(model.userInput(0), model.userInput(1));
+            assertEquals(null, model.options.get(0));
+            assertEquals(8192, model.options.get(1).getMaxTokens());
+            assertEquals("stop".equals(finish) ? CURATED : OLD, wsm.readMemoryMd(RC));
+            assertEquals(
+                    "stop".equals(finish), consolidator.readWatermark(RC).isAfter(Instant.EPOCH));
         }
     }
 
@@ -394,74 +452,188 @@ class MemoryConsolidatorRecoveryTest {
         }
     }
 
-    static Stream<Flux<ChatResponse>> invalidRecoveryResponses() {
+    static Stream<Flux<ChatResponse>> providerFailures() {
         return Stream.of(
-                output("", "stop"),
-                output("filtered", "incomplete"),
+                output("partial provider output", "failed"),
+                output("Error: provider failed", "error"),
+                output("Error: provider failed", "ERROR"),
+                output("partial provider output", "cancelled"),
+                Flux.concat(output("Error: provider failed", "error"), output("", "length")),
                 Flux.just(
                         ChatResponse.builder()
                                 .content(
                                         List.of(
-                                                io.agentscope.core.message.ToolUseBlock.builder()
-                                                        .id("tool")
-                                                        .name("save")
-                                                        .input(Map.of())
+                                                TextBlock.builder()
+                                                        .text("partial provider output")
                                                         .build()))
-                                .finishReason("length")
+                                .metadata(Map.of("openai.response.status", "cancelled"))
+                                .build()),
+                Flux.just(
+                        ChatResponse.builder()
+                                .content(
+                                        List.of(
+                                                TextBlock.builder()
+                                                        .text("partial provider output")
+                                                        .build()))
+                                .metadata(Map.of("openai.response.status", "in_progress"))
+                                .build()),
+                Flux.just(
+                        ChatResponse.builder()
+                                .content(
+                                        List.of(
+                                                TextBlock.builder()
+                                                        .text("partial provider output")
+                                                        .build()))
+                                .metadata(Map.of("openai.response.status", "queued"))
+                                .build()),
+                Flux.just(
+                        ChatResponse.builder()
+                                .metadata(Map.of("gemini.promptFeedback.blockReason", "OTHER"))
+                                .finishReason("OTHER")
                                 .build()));
+    }
+
+    static Stream<Flux<ChatResponse>> invalidRecoveryResponses() {
+        return Stream.concat(
+                providerFailures(),
+                Stream.of(
+                        output("partial despite provider failure", "failed"),
+                        output("", "stop"),
+                        output("filtered", "incomplete"),
+                        Flux.concat(
+                                output("partial text must not be committed", null),
+                                Flux.just(
+                                        ChatResponse.builder()
+                                                .finishReason("content_filter")
+                                                .build())),
+                        output("partial text must not be committed", "SAFETY"),
+                        output("partial text must not be committed", "refusal"),
+                        Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("I cannot help.")
+                                                                .build()))
+                                        .finishReason("stop")
+                                        .metadata(Map.of("openai.refusal", true))
+                                        .build()),
+                        Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        io.agentscope.core.message.ToolUseBlock
+                                                                .builder()
+                                                                .id("tool")
+                                                                .name("save")
+                                                                .input(Map.of())
+                                                                .build()))
+                                        .finishReason("length")
+                                        .build())));
+    }
+
+    @ParameterizedTest
+    @MethodSource("providerFailures")
+    void failedResponsesBodyCannotReplaceMemoryOnNormalCompletion(Flux<ChatResponse> failure)
+            throws Exception {
+        ScriptedModel model = new ScriptedModel(failure, output(CURATED, "stop"));
+        try (WorkspaceManager wsm =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            wsm.writeMemoryFileUtf8(RC, "MEMORY.md", OLD);
+            wsm.writeMemoryFileUtf8(RC, LEDGER, "[user] pending");
+            new MemoryConsolidator(wsm, model, 20).consolidate(RC).block(TEST_TIMEOUT);
+        }
+        assertEquals(1, model.inputs.size());
+        assertEquals(OLD, Files.readString(workspace.resolve("MEMORY.md")));
+        assertFalse(Files.exists(workspace.resolve(MemoryConsolidator.STATE_REL_PATH)));
+    }
+
+    @ParameterizedTest
+    @MethodSource("providerFailures")
+    void failedCompressionNeverCommitsOrStartsTheMerge(Flux<ChatResponse> failure)
+            throws Exception {
+        String old = OLD + "x".repeat(500);
+        String state = Instant.EPOCH + "\n" + LEDGER + "\t17";
+        ScriptedModel model =
+                new ScriptedModel(output("partial", "length"), failure, output(CURATED, "stop"));
+        try (WorkspaceManager wsm =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            wsm.writeMemoryFileUtf8(RC, "MEMORY.md", old);
+            wsm.writeMemoryFileUtf8(RC, LEDGER, "x".repeat(80_000));
+            wsm.writeMemoryFileUtf8(RC, MemoryConsolidator.STATE_REL_PATH, state);
+            new MemoryConsolidator(wsm, model, 20).consolidate(RC).block(TEST_TIMEOUT);
+        }
+        assertEquals(2, model.inputs.size());
+        assertEquals(old, Files.readString(workspace.resolve("MEMORY.md")));
+        assertEquals(state, Files.readString(workspace.resolve(MemoryConsolidator.STATE_REL_PATH)));
     }
 
     @ParameterizedTest
     @MethodSource("invalidRecoveryResponses")
     void invalidRecoveryNeverCommitsOrMakesAnotherAttempt(Flux<ChatResponse> invalid)
             throws Exception {
+        String daily = "x".repeat(17) + "[user] pending ledger" + "y".repeat(80_000);
+        String state = Instant.EPOCH + "\n" + LEDGER + "\t17";
+        ScriptedModel model =
+                new ScriptedModel(output("partial", "length"), invalid, output(CURATED, "stop"));
+        try (WorkspaceManager wsm =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            wsm.writeMemoryFileUtf8(RC, "MEMORY.md", OLD);
+            wsm.writeMemoryFileUtf8(RC, LEDGER, daily);
+            wsm.writeMemoryFileUtf8(RC, MemoryConsolidator.STATE_REL_PATH, state);
+            MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
+            consolidator.consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(2, model.inputs.size());
+        }
+        assertEquals(OLD, Files.readString(workspace.resolve("MEMORY.md")));
+        assertEquals(state, Files.readString(workspace.resolve(MemoryConsolidator.STATE_REL_PATH)));
+        try (WorkspaceManager reopened =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            ScriptedModel next = new ScriptedModel(output(CURATED, "stop"));
+            new MemoryConsolidator(reopened, next, 20).consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(model.userInput(0), next.userInput(0));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void recoveryErrorPropagatesWithoutCommitting(boolean afterCap) throws Exception {
         InMemoryStore store = new InMemoryStore();
-        ScriptedModel model = new ScriptedModel(output("partial", "length"), invalid);
+        Flux<ChatResponse> error = Flux.error(new IllegalStateException("provider unavailable"));
+        Flux<ChatResponse> response =
+                afterCap
+                        ? Flux.concat(
+                                output("x".repeat(DEFAULT_RECOVERY_TEXT_CAP + 1), null), error)
+                        : error;
+        ScriptedModel model =
+                new ScriptedModel(output("partial", "length"), response, output(CURATED, "stop"));
         try (WorkspaceManager wsm = memory(store, OLD, "x".repeat(80_000))) {
             MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
-            consolidator.consolidate(RC).block();
-            assertEquals(2, model.inputs.size());
-            assertEquals(OLD, wsm.readMemoryMd(RC));
-            assertEquals(Instant.EPOCH, consolidator.readWatermark(RC));
-        }
-    }
-
-    @Test
-    void recoveryErrorPropagatesWithoutCommitting() throws Exception {
-        InMemoryStore store = new InMemoryStore();
-        ScriptedModel model =
-                new ScriptedModel(
-                        output("partial", "length"),
-                        Flux.error(new IllegalStateException("provider unavailable")));
-        try (WorkspaceManager wsm = memory(store, OLD, "x".repeat(80_000))) {
-            StepVerifier.create(new MemoryConsolidator(wsm, model, 20).consolidate(RC))
+            StepVerifier.create(consolidator.consolidate(RC))
                     .expectErrorMessage("provider unavailable")
-                    .verify();
+                    .verify(TEST_TIMEOUT);
             assertEquals(2, model.inputs.size());
             assertEquals(OLD, wsm.readMemoryMd(RC));
+            assertEquals(MemoryConsolidator.ConsolidationState.INITIAL, consolidator.readState(RC));
         }
     }
 
     @Test
-    void recoveryDeadlineCoversAStreamThatKeepsEmitting() throws Exception {
+    void recoveryDeadlineCoversAStreamThatKeepsEmittingPastTheCap() throws Exception {
         InMemoryStore store = new InMemoryStore();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        int maxOutputTokens = 1234;
+        Duration deadline = Duration.ofSeconds(10);
+        Flux<ChatResponse> ticking =
+                Flux.defer(
+                        () ->
+                                Flux.interval(Duration.ofSeconds(1))
+                                        .concatMap(tick -> output("x", null)));
+        Flux<ChatResponse> response =
+                Flux.concat(output("x".repeat(maxOutputTokens * 4 + 1), null), ticking)
+                        .doOnCancel(() -> cancelled.set(true));
         ScriptedModel model =
-                new ScriptedModel(
-                        output("partial", "length"),
-                        Flux.defer(
-                                () ->
-                                        Flux.interval(Duration.ofSeconds(1))
-                                                .map(
-                                                        tick ->
-                                                                ChatResponse.builder()
-                                                                        .content(
-                                                                                List.of(
-                                                                                        TextBlock
-                                                                                                .builder()
-                                                                                                .text(
-                                                                                                        "x")
-                                                                                                .build()))
-                                                                        .build())));
+                new ScriptedModel(output("partial", "length"), response, output(CURATED, "stop"));
         try (WorkspaceManager wsm = memory(store, OLD, "x".repeat(80_000))) {
             MemoryConsolidator consolidator =
                     new MemoryConsolidator(
@@ -470,15 +642,17 @@ class MemoryConsolidatorRecoveryTest {
                             null,
                             20,
                             null,
-                            MemoryConfig.ConsolidationRecovery.bounded(
-                                    1234, Duration.ofSeconds(10)));
+                            MemoryConfig.ConsolidationRecovery.bounded(maxOutputTokens, deadline));
             StepVerifier.withVirtualTime(() -> consolidator.consolidate(RC))
-                    .thenAwait(Duration.ofSeconds(10))
-                    .verifyComplete();
+                    .expectSubscription()
+                    .expectNoEvent(Duration.ofSeconds(9))
+                    .thenAwait(Duration.ofSeconds(1))
+                    .expectComplete()
+                    .verify(TEST_TIMEOUT);
+            assertTrue(cancelled.get(), "the recovery deadline must cancel the upstream");
             assertEquals(2, model.inputs.size());
-            assertEquals(1234, model.options.get(1).getMaxTokens());
-            assertEquals(
-                    Duration.ofSeconds(10), model.options.get(1).getExecutionConfig().getTimeout());
+            assertEquals(maxOutputTokens, model.options.get(1).getMaxTokens());
+            assertEquals(deadline, model.options.get(1).getExecutionConfig().getTimeout());
             assertEquals(OLD, wsm.readMemoryMd(RC));
             assertEquals(Instant.EPOCH, consolidator.readWatermark(RC));
         }
@@ -518,15 +692,17 @@ class MemoryConsolidatorRecoveryTest {
     }
 
     @Test
-    void cancellationDuringRecoveryDoesNotCommit() throws Exception {
+    void cancellationDuringRecoveryStillReachesUpstreamAfterTheCap() throws Exception {
         InMemoryStore store = new InMemoryStore();
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch cancelled = new CountDownLatch(1);
         ScriptedModel model =
                 new ScriptedModel(
                         output("partial", "length"),
-                        Flux.<ChatResponse>never()
-                                .doOnSubscribe(ignored -> started.countDown())
+                        Flux.concat(
+                                        output("x".repeat(DEFAULT_RECOVERY_TEXT_CAP + 1), null),
+                                        Flux.<ChatResponse>never()
+                                                .doOnSubscribe(ignored -> started.countDown()))
                                 .doOnCancel(cancelled::countDown));
         try (WorkspaceManager wsm = memory(store, OLD, "x".repeat(80_000))) {
             MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, 20);
@@ -534,7 +710,7 @@ class MemoryConsolidatorRecoveryTest {
             try {
                 assertTrue(
                         started.await(5, TimeUnit.SECONDS),
-                        "recovery must start before cancellation");
+                        "the provider must still be subscribed after the cap");
                 assertEquals(2, model.inputs.size());
             } finally {
                 subscription.dispose();
@@ -548,24 +724,65 @@ class MemoryConsolidatorRecoveryTest {
         }
     }
 
-    @Test
-    void oversizedRecoveryStreamIsCancelledAndNeverTreatedAsACroppedSuccess() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"stop", "length"})
+    void oversizedRecoveryWaitsForCompletionWithoutSavingACroppedBody(String finishReason)
+            throws Exception {
         InMemoryStore store = new InMemoryStore();
         AtomicBoolean cancelled = new AtomicBoolean();
         Flux<ChatResponse> huge =
                 Flux.concat(
                                 output("# Plausible but partial", null),
-                                output("x".repeat(32_750), null),
-                                Flux.<ChatResponse>never())
+                                output(" ".repeat(DEFAULT_RECOVERY_TEXT_CAP), null),
+                                output("", finishReason))
                         .doOnCancel(() -> cancelled.set(true));
         ScriptedModel model =
                 new ScriptedModel(output("partial", "length"), huge, output(CURATED, "stop"));
         try (WorkspaceManager wsm = memory(store, OLD, "x".repeat(80_000))) {
-            new MemoryConsolidator(wsm, model, 20).consolidate(RC).block();
-            assertTrue(cancelled.get());
+            new MemoryConsolidator(wsm, model, 20).consolidate(RC).block(TEST_TIMEOUT);
+            assertFalse(cancelled.get(), "a local overflow must not cancel the provider");
             assertEquals(3, model.inputs.size());
             assertEquals(CURATED, wsm.readMemoryMd(RC));
             assertFalse(model.userInput(2).contains("# Plausible but partial"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"refusal", "content_filter", "incomplete"})
+    void failureAfterTheRecoveryCollectionCapVetoesRetryAndCommit(String finishReason)
+            throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        String prefix = "x".repeat(17);
+        String state = Instant.EPOCH + "\n" + LEDGER + "\t" + prefix.length();
+        Flux<ChatResponse> oversized =
+                Flux.concat(
+                        output("x".repeat(DEFAULT_RECOVERY_TEXT_CAP + 1), null),
+                        output("", finishReason));
+        ScriptedModel model =
+                new ScriptedModel(output("partial", "length"), oversized, output(CURATED, "stop"));
+        try (WorkspaceManager wsm = memory(store, OLD, prefix + "y".repeat(80_000))) {
+            wsm.writeMemoryFileUtf8(RC, MemoryConsolidator.STATE_REL_PATH, state);
+            new MemoryConsolidator(wsm, model, 20).consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(2, model.inputs.size(), "a provider failure must veto the smaller retry");
+            assertEquals(OLD, wsm.readMemoryMd(RC));
+            assertEquals(state, wsm.readMemoryFileUtf8(RC, MemoryConsolidator.STATE_REL_PATH));
+        }
+    }
+
+    @Test
+    void whitespaceOnlyRecoveryDoesNotRetryEvenAfterLocalOverflow() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        ScriptedModel model =
+                new ScriptedModel(
+                        output("partial", "length"),
+                        output(" ".repeat(DEFAULT_RECOVERY_TEXT_CAP + 1), "stop"),
+                        output(CURATED, "stop"));
+        try (WorkspaceManager wsm = memory(store, OLD, "x".repeat(80_000))) {
+            var consolidator = new MemoryConsolidator(wsm, model, 20);
+            consolidator.consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(2, model.inputs.size());
+            assertEquals(OLD, wsm.readMemoryMd(RC));
+            assertEquals(MemoryConsolidator.ConsolidationState.INITIAL, consolidator.readState(RC));
         }
     }
 
@@ -618,23 +835,57 @@ class MemoryConsolidatorRecoveryTest {
         }
     }
 
-    @Test
-    void successfulRecoveryWritesTheSameProgressToFileAndStore() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void upgradeUsesOnlyTheCheckpointBesideTheLedger(boolean scopedCheckpoint) throws Exception {
         InMemoryStore store = new InMemoryStore();
-        ScriptedModel model =
-                new ScriptedModel(output("partial", "length"), output(CURATED, "stop"));
-        try (WorkspaceManager wsm = memory(store, OLD, "x".repeat(80_000))) {
+        var legacy = Map.<String, Object>of("ts", Long.MAX_VALUE, "progress", LEDGER + "\t20");
+        var global = List.of("memory", "consolidation");
+        store.put(global, "watermark", legacy);
+        String prefix = "old prefix\n";
+        try (WorkspaceManager wsm = memory(store, OLD, prefix + "pending tail")) {
+            if (scopedCheckpoint) {
+                wsm.writeMemoryFileUtf8(
+                        RC,
+                        MemoryConsolidator.STATE_REL_PATH,
+                        Instant.EPOCH + "\n" + LEDGER + "\t" + prefix.length());
+            }
+            ScriptedModel model = new ScriptedModel(output(CURATED, "stop"));
             MemoryConsolidator consolidator = new MemoryConsolidator(wsm, model, null, 20, store);
             consolidator.consolidate(RC).block();
-            var value = store.get(List.of("memory", "consolidation"), "watermark").value();
-            assertEquals(0L, value.get("ts"));
-            assertEquals(
-                    consolidator.readState(RC).progress(),
-                    MemoryConsolidator.Progress.parse((String) value.get("progress")));
-            assertEquals(
-                    Instant.EPOCH + "\n" + value.get("progress"),
-                    wsm.readMemoryFileUtf8(RC, MemoryConsolidator.STATE_REL_PATH));
+            assertEquals(!scopedCheckpoint, model.userInput(0).contains(prefix));
+            assertTrue(model.userInput(0).contains("pending tail"));
+            assertEquals(legacy, store.get(global, "watermark").value());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aFreshMemoryBackendDoesNotInheritTheHostCheckpoint(boolean templateOverlay)
+            throws Exception {
+        String pending = "[user] new backend fact";
+        Path hostState = workspace.resolve(MemoryConsolidator.STATE_REL_PATH);
+        Files.createDirectories(hostState.getParent());
+        String stale = Instant.EPOCH + "\n" + LEDGER + "\t" + pending.length();
+        Files.writeString(hostState, stale);
+        var store = new InMemoryStore();
+        var fs =
+                templateOverlay
+                        ? new RemoteFilesystemSpec(store).toFilesystem(workspace, "agent", rc -> NS)
+                        : new RemoteFilesystem(store, NS);
+        var model = new ScriptedModel(output(CURATED, "stop"));
+        try (var manager = new WorkspaceManager(workspace, fs)) {
+            manager.writeMemoryFileUtf8(RC, LEDGER, pending);
+            new MemoryConsolidator(manager, model, 20).consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(1, model.inputs.size(), "the new ledger starts at offset zero");
+            assertTrue(model.userInput(0).contains(pending));
+        }
+        try (var reopened = new WorkspaceManager(workspace, fs)) {
+            new MemoryConsolidator(reopened, model, 20).consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(1, model.inputs.size());
+            assertEquals(CURATED, reopened.readMemoryMd(RC));
+        }
+        assertEquals(stale, Files.readString(hostState));
     }
 
     @Test
@@ -659,34 +910,151 @@ class MemoryConsolidatorRecoveryTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void runtimeClockAheadOfFilesystemDoesNotHideLaterAppends(boolean recover) throws Exception {
+        Instant now = Instant.now();
+        RuntimeContext ahead = atInstant(now.plusSeconds(3600));
+        String firstEntry = "## Before\n[user] first fact";
+        String laterEntry = "\n## After\n[user] later fact";
+        ScriptedModel model =
+                recover
+                        ? new ScriptedModel(
+                                output("partial", "length"),
+                                output(OLD, "stop"),
+                                output(CURATED, "stop"))
+                        : new ScriptedModel(output(CURATED, "stop"));
+        try (WorkspaceManager wsm =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            wsm.writeMemoryFileUtf8(ahead, "MEMORY.md", recover ? OLD + "x".repeat(500) : OLD);
+            wsm.writeMemoryFileUtf8(ahead, LEDGER, firstEntry);
+            new MemoryConsolidator(wsm, model, 20).consolidate(ahead).block(TEST_TIMEOUT);
+            assertEquals(CURATED, wsm.readMemoryMd(ahead));
+
+            Path ledger = workspace.resolve(LEDGER);
+            Files.writeString(ledger, laterEntry, StandardOpenOption.APPEND);
+            Files.setLastModifiedTime(ledger, FileTime.from(Instant.now().plusSeconds(1)));
+        }
+
+        ScriptedModel next = new ScriptedModel(output(CURATED, "stop"));
+        try (WorkspaceManager reopened =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            new MemoryConsolidator(reopened, next, 20).consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(1, next.inputs.size(), "the later ledger append must stay eligible");
+            assertTrue(next.userInput(0).contains(laterEntry.strip()));
+            assertFalse(next.userInput(0).contains(firstEntry));
+        }
+    }
+
+    @Test
+    void ordinaryCommitResumesFromEofAfterSameMillisecondAppendAndReopen() throws Exception {
+        Instant tick = Instant.parse("2026-11-01T12:00:00Z");
+        String original = "## First\n[user] original";
+        try (WorkspaceManager wsm =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            wsm.writeMemoryFileUtf8(RC, LEDGER, original);
+            Files.setLastModifiedTime(workspace.resolve(LEDGER), FileTime.from(tick));
+            consolidatorAt(wsm, new ScriptedModel(output(CURATED, "stop")), tick.plusNanos(500_000))
+                    .consolidate(RC)
+                    .block(TEST_TIMEOUT);
+        }
+        Files.writeString(
+                workspace.resolve(LEDGER), "\n[user] appended", StandardOpenOption.APPEND);
+        Files.setLastModifiedTime(workspace.resolve(LEDGER), FileTime.from(tick));
+        ScriptedModel next = new ScriptedModel(output(CURATED, "stop"));
+        try (WorkspaceManager reopened =
+                new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
+            MemoryConsolidator consolidator = consolidatorAt(reopened, next, tick.plusMillis(2));
+            consolidator.consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(1, next.inputs.size());
+            assertTrue(next.userInput(0).contains("[user] appended"));
+            assertFalse(next.userInput(0).contains(original));
+            consolidator.consolidate(RC).block(TEST_TIMEOUT);
+            assertEquals(1, next.inputs.size(), "no changes after the second commit");
+        }
+    }
+
+    @Test
+    void olderLedgerRetainsItsEofAcrossAnUnrelatedCompleteBatch() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        Instant tick = Instant.parse("2026-11-01T12:00:00Z");
+        String original = "[user] original";
+        String later = "memory/2026-11-02.md";
+        ScriptedModel model =
+                new ScriptedModel(
+                        output(CURATED, "stop"), output(CURATED, "stop"), output(CURATED, "stop"));
+        try (WorkspaceManager wsm = memory(store, OLD, original)) {
+            seed(store, LEDGER, original, tick.minusSeconds(1));
+            consolidatorAt(wsm, model, tick).consolidate(RC).block(TEST_TIMEOUT);
+            seed(store, later, "[user] other day", tick.plusSeconds(1));
+            consolidatorAt(wsm, model, tick.plusSeconds(2)).consolidate(RC).block(TEST_TIMEOUT);
+            seed(store, LEDGER, original + "\n[user] tail", tick.plusSeconds(3));
+            consolidatorAt(wsm, model, tick.plusSeconds(4)).consolidate(RC).block(TEST_TIMEOUT);
+            assertFalse(model.userInput(2).contains(original));
+            assertTrue(model.userInput(2).contains("[user] tail"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sharedStoreCannotApplyAnotherMemorySpacesOffset(boolean differentUser) throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        RuntimeContext a = RuntimeContext.builder().userId("a").build();
+        RuntimeContext b = RuntimeContext.builder().userId(differentUser ? "b" : "a").build();
+        RemoteFilesystem first =
+                new RemoteFilesystem(store, rc -> List.of("first", rc.getUserId()));
+        RemoteFilesystem second =
+                differentUser
+                        ? first
+                        : new RemoteFilesystem(store, rc -> List.of("second", rc.getUserId()));
+        try (WorkspaceManager firstSpace = new WorkspaceManager(workspace, first, null);
+                WorkspaceManager secondSpace = new WorkspaceManager(workspace, second, null)) {
+            firstSpace.writeMemoryFileUtf8(a, LEDGER, "a".repeat(80_000));
+            String fresh = "[user] second space starts here";
+            secondSpace.writeMemoryFileUtf8(b, LEDGER, fresh + "b".repeat(80_000));
+            ScriptedModel firstModel = new ScriptedModel(output(CURATED, "stop"));
+            new MemoryConsolidator(firstSpace, firstModel, null, 20, store)
+                    .consolidate(a)
+                    .block(TEST_TIMEOUT);
+            String state = firstSpace.readMemoryFileUtf8(a, MemoryConsolidator.STATE_REL_PATH);
+            assertTrue(state.contains(LEDGER + "\t"));
+            ScriptedModel secondModel = new ScriptedModel(output(CURATED, "stop"));
+            new MemoryConsolidator(secondSpace, secondModel, null, 20, store)
+                    .consolidate(b)
+                    .block(TEST_TIMEOUT);
+            assertTrue(secondModel.userInput(0).contains(fresh));
+            assertEquals(
+                    state, firstSpace.readMemoryFileUtf8(a, MemoryConsolidator.STATE_REL_PATH));
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"", " \t"})
     void fullRecoveryDoesNotSkipTheFirstAppendToABlankLocalLedger(String blank) throws Exception {
         Instant tick = Instant.parse("2026-11-01T12:00:00Z");
-        RuntimeContext rc = atInstant(tick);
         String later = "memory/2026-11-02.md";
         ScriptedModel model =
                 new ScriptedModel(
                         output("partial", "length"), output(OLD, "stop"), output(CURATED, "stop"));
         try (WorkspaceManager wsm =
                 new WorkspaceManager(workspace, new LocalFilesystem(workspace))) {
-            wsm.writeMemoryFileUtf8(rc, "MEMORY.md", OLD + "x".repeat(500));
-            wsm.writeMemoryFileUtf8(rc, LEDGER, "[user] first ledger");
-            wsm.writeMemoryFileUtf8(rc, later, blank);
+            wsm.writeMemoryFileUtf8(RC, "MEMORY.md", OLD + "x".repeat(500));
+            wsm.writeMemoryFileUtf8(RC, LEDGER, "[user] first ledger");
+            wsm.writeMemoryFileUtf8(RC, later, blank);
             Path file = workspace.resolve(later);
             Files.setLastModifiedTime(
                     workspace.resolve(LEDGER), FileTime.from(tick.minusSeconds(1)));
             Files.setLastModifiedTime(file, FileTime.from(tick.minusSeconds(1)));
-            MemoryConsolidator first = new MemoryConsolidator(wsm, model, 20);
-            first.consolidate(rc).block(TEST_TIMEOUT);
+            MemoryConsolidator first = consolidatorAt(wsm, model, tick);
+            first.consolidate(RC).block(TEST_TIMEOUT);
             assertEquals(3, model.inputs.size());
-            assertEquals(CURATED, wsm.readMemoryMd(rc));
-            assertTrue(first.readWatermark(rc).isAfter(Instant.EPOCH));
+            assertEquals(CURATED, wsm.readMemoryMd(RC));
+            assertTrue(first.readWatermark(RC).isAfter(Instant.EPOCH));
 
             String opening = "[user] first append";
             Files.writeString(file, opening + "x".repeat(100), StandardOpenOption.APPEND);
             Files.setLastModifiedTime(file, FileTime.from(tick.plusMillis(1)));
             ScriptedModel next = new ScriptedModel(output(CURATED, "stop"));
-            new MemoryConsolidator(wsm, next, 20).consolidate(rc).block(TEST_TIMEOUT);
+            consolidatorAt(wsm, next, tick).consolidate(RC).block(TEST_TIMEOUT);
             assertTrue(next.userInput(0).contains(opening));
         }
     }
@@ -783,7 +1151,6 @@ class MemoryConsolidatorRecoveryTest {
             throws Exception {
         InMemoryStore store = new InMemoryStore();
         Instant tick = Instant.parse("2026-11-01T12:00:00Z");
-        RuntimeContext rc = atInstant(tick.plusNanos(123_000));
         String original = "## Original\n" + "x".repeat(20_000);
         String appended = "\n## Append\n" + "y".repeat(20_000);
         ScriptedModel model =
@@ -801,15 +1168,15 @@ class MemoryConsolidatorRecoveryTest {
                         output(CURATED, "stop"));
         try (WorkspaceManager wsm = memory(store, OLD + "x".repeat(500), original)) {
             seed(store, LEDGER, original, tick.minusSeconds(1));
-            MemoryConsolidator first = new MemoryConsolidator(wsm, model, 20);
-            first.consolidate(rc).block(TEST_TIMEOUT);
+            MemoryConsolidator first = consolidatorAt(wsm, model, tick.plusNanos(123_000));
+            first.consolidate(RC).block(TEST_TIMEOUT);
             assertEquals(3, model.inputs.size());
             assertTrue(model.userInput(2).contains(original));
             assertFalse(model.userInput(2).contains("## Append"));
-            assertTrue(first.readWatermark(rc).isAfter(Instant.EPOCH));
+            assertTrue(first.readWatermark(RC).isAfter(Instant.EPOCH));
 
             ScriptedModel next = new ScriptedModel(output(CURATED, "stop"));
-            new MemoryConsolidator(wsm, next, 20).consolidate(rc).block(TEST_TIMEOUT);
+            consolidatorAt(wsm, next, tick).consolidate(RC).block(TEST_TIMEOUT);
             assertEquals(1, next.inputs.size(), "a rounded mtime must not hide the append");
             assertFalse(next.userInput(0).contains("## Original"));
             assertTrue(next.userInput(0).contains("## Append"));

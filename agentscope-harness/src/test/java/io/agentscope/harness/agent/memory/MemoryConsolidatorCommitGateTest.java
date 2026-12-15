@@ -396,7 +396,6 @@ class MemoryConsolidatorCommitGateTest {
 
         try (WorkspaceManager wsm = new WorkspaceManager(workspace, fs)) {
             RuntimeContext rc = RuntimeContext.empty();
-            // Watermark reads prefer the store, so the progress must travel with it.
             MemoryConsolidator consolidator =
                     new MemoryConsolidator(
                             wsm,
@@ -407,11 +406,10 @@ class MemoryConsolidatorCommitGateTest {
 
             consolidator.consolidate(rc).block();
 
-            StoreItem item = store.get(List.of("memory", "consolidation"), "watermark");
-            assertEquals(0L, ((Number) item.value().get("ts")).longValue());
-            Map<String, Integer> progress =
-                    MemoryConsolidator.Progress.parse((String) item.value().get("progress"))
-                            .consumed();
+            StoreItem item = store.get(ns, MemoryConsolidator.STATE_REL_PATH);
+            String[] state = ((String) item.value().get("content")).split("\n", 2);
+            assertEquals(Instant.EPOCH.toString(), state[0]);
+            Map<String, Integer> progress = MemoryConsolidator.Progress.parse(state[1]).consumed();
             assertEquals(2, progress.size(), "one offset per ledger read so far");
             assertEquals(
                     "- fresh fact one".length(),
@@ -426,9 +424,8 @@ class MemoryConsolidatorCommitGateTest {
 
             assertTrue(
                     ledgerSection(text(model.inputs.get(1).get(1))).contains("- fresh fact three"));
-            StoreItem advanced = store.get(List.of("memory", "consolidation"), "watermark");
-            assertTrue(((Number) advanced.value().get("ts")).longValue() > 0);
-            assertNull(advanced.value().get("progress"), "a fully merged run clears the progress");
+            assertTrue(consolidator.readWatermark(rc).isAfter(Instant.EPOCH));
+            assertTrue(consolidator.readState(rc).progress().consumed().get(DAILY_LEDGER) > offset);
         }
     }
 
@@ -1052,9 +1049,7 @@ class MemoryConsolidatorCommitGateTest {
     }
 
     // ======================================================================
-    // With a BaseStore mounted, the watermark lives in the store (CAS write,
-    // store-preferred read): a gate refusal leaves it absent, and only the
-    // confirmed commit creates it.
+    // A remote memory filesystem keeps progress in the same store namespace as its ledgers.
     // ======================================================================
 
     @Test
@@ -1089,17 +1084,14 @@ class MemoryConsolidatorCommitGateTest {
             consolidator.consolidate(rc).block();
 
             assertNull(
-                    store.get(List.of("memory", "consolidation"), "watermark"),
+                    store.get(ns, MemoryConsolidator.STATE_REL_PATH),
                     "a refused result must not create the store watermark");
             assertEquals(Instant.EPOCH, consolidator.readWatermark(rc));
 
             consolidator.consolidate(rc).block();
 
-            StoreItem watermark = store.get(List.of("memory", "consolidation"), "watermark");
+            StoreItem watermark = store.get(ns, MemoryConsolidator.STATE_REL_PATH);
             assertNotNull(watermark, "a committed result must write the store watermark");
-            assertTrue(
-                    ((Number) watermark.value().get("ts")).longValue() > 0,
-                    "the store watermark must carry the run timestamp");
             assertTrue(consolidator.readWatermark(rc).isAfter(Instant.EPOCH));
         }
     }

@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -79,6 +80,8 @@ import reactor.core.publisher.Flux;
 public class OpenAIChatModel extends ChatModelBase {
 
     private static final Logger log = LoggerFactory.getLogger(OpenAIChatModel.class);
+    private static final Pattern COMPLETION_TOKEN_MODEL =
+            Pattern.compile("(?:o[134]|gpt-5(?:\\.[0-9]+)?)(?:-.+)?");
     private static final GenerateOptions DEFAULT_EXECUTION_OPTIONS =
             GenerateOptions.builder()
                     .executionConfig(
@@ -339,9 +342,33 @@ public class OpenAIChatModel extends ChatModelBase {
 
     @Override
     public GenerateOptions.Builder outputLimitOptions(int limit) {
-        return configuredOptions != null && configuredOptions.getMaxCompletionTokens() != null
-                ? GenerateOptions.builder().maxCompletionTokens(limit)
-                : super.outputLimitOptions(limit);
+        if (configuredOptions == null) {
+            return super.outputLimitOptions(limit);
+        }
+        Map<String, Object> raw = configuredOptions.getAdditionalBodyParams();
+        boolean rawCompletion = raw != null && raw.get("max_completion_tokens") != null;
+        boolean rawLegacy = raw != null && raw.get("max_tokens") != null;
+        // Raw body overrides take precedence over typed defaults and name inference.
+        boolean completion =
+                (rawCompletion || rawLegacy)
+                        ? rawCompletion
+                        : configuredOptions.getMaxCompletionTokens() != null
+                                || (configuredOptions.getMaxTokens() == null
+                                        && COMPLETION_TOKEN_MODEL
+                                                .matcher(configuredOptions.getModelName())
+                                                .matches());
+        GenerateOptions.Builder options =
+                completion
+                        ? GenerateOptions.builder().maxCompletionTokens(limit)
+                        : super.outputLimitOptions(limit);
+        // Suppress raw defaults for these keys so the per-request cap is sent exactly once.
+        if (rawCompletion) {
+            options.additionalBodyParam("max_completion_tokens", null);
+        }
+        if (rawLegacy) {
+            options.additionalBodyParam("max_tokens", null);
+        }
+        return options;
     }
 
     @Override

@@ -28,6 +28,7 @@ import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.worker.ExecutionStore.Work;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -181,7 +182,7 @@ public final class WorkerRuntime implements AutoCloseable {
 
     private WorkerRuntime(Builder builder) {
         store = Objects.requireNonNull(builder.store, "store");
-        resolver = Objects.requireNonNull(builder.resolver, "resolver");
+        resolver = builder.buildResolver();
         authorizeStart = builder.authorizeStart;
         lease = builder.lease;
         observationLease =
@@ -576,7 +577,9 @@ public final class WorkerRuntime implements AutoCloseable {
                 job.preview.status(result.state(), result.result());
             result = result.recoveryState();
         }
-        if (!before.result().equals(result)) job.released = store.update(before, result);
+        // Identical UNKNOWN observations still consume the persisted recovery budget.
+        if (job.retry || !before.result().equals(result))
+            job.released = store.update(before, result);
         job.work =
                 new Work(
                         before.key(),
@@ -654,6 +657,16 @@ public final class WorkerRuntime implements AutoCloseable {
         }
     }
 
+    /** Leave admitted but unclaimed offers in the ledger for another discovering Worker. */
+    void quiesceForHandoff() {
+        synchronized (lifecycle) {
+            accepting.set(false);
+            waitingStarts.clear();
+            waitingRecoveries.clear();
+            lifecycle.notifyAll();
+        }
+    }
+
     /** Drain active calls, not the lifetime of detached external effects. A replacement continues those. */
     public boolean drain(Duration timeout) throws InterruptedException {
         if (timeout.isNegative()) throw new IllegalArgumentException("Negative drain timeout");
@@ -714,6 +727,7 @@ public final class WorkerRuntime implements AutoCloseable {
         private LiveEvents liveEvents;
         private ExecutionStore store;
         private Function<ExecutionRequest, Executor> resolver;
+        private Map<String, Executor> routes;
         private Function<ExecutionRequest, Optional<String>> authorizeStart =
                 request -> Optional.empty();
         private Duration lease = Duration.ofSeconds(30);
@@ -752,12 +766,13 @@ public final class WorkerRuntime implements AutoCloseable {
 
         /** Register one fixed execution route. */
         public Builder executor(String route, Executor value) {
-            String name = DurableJson.text(route, "executor name");
-            Executor executor = Objects.requireNonNull(value);
-            return resolver(request -> name.equals(request.call().executor()) ? executor : null);
+            return providers(Map.of(route, value));
         }
 
+        /** Use one dynamic resolver instead of fixed executor routes. */
         public Builder resolver(Function<ExecutionRequest, Executor> value) {
+            if (routes != null || resolver != null)
+                throw new IllegalStateException("Executor routing is already configured");
             resolver = Objects.requireNonNull(value);
             return this;
         }
@@ -768,9 +783,25 @@ public final class WorkerRuntime implements AutoCloseable {
             return this;
         }
 
+        /** Add fixed routes. A duplicate name rejects the whole registration. */
         public Builder providers(Map<String, Executor> values) {
-            var frozen = Map.copyOf(values);
-            return resolver(request -> frozen.get(request.call().executor()));
+            if (resolver != null)
+                throw new IllegalStateException("Cannot combine fixed routes with a resolver");
+            var additions = Map.copyOf(values);
+            for (var route : additions.keySet()) {
+                DurableJson.text(route, "executor name");
+                if (routes != null && routes.containsKey(route))
+                    throw new IllegalArgumentException("Duplicate executor route: " + route);
+            }
+            if (routes == null) routes = new HashMap<>();
+            routes.putAll(additions);
+            return this;
+        }
+
+        private Function<ExecutionRequest, Executor> buildResolver() {
+            if (resolver != null) return resolver;
+            var frozen = Map.copyOf(Objects.requireNonNull(routes, "resolver"));
+            return request -> frozen.get(request.call().executor());
         }
 
         public Builder leaseDuration(Duration value) {

@@ -85,6 +85,11 @@ public final class RoutedSandboxFilesystem implements AbstractSandboxFilesystem 
     }
 
     @Override
+    public ReadResult readStateFile(RuntimeContext runtimeContext, String filePath) {
+        return composite.readStateFile(runtimeContext, filePath);
+    }
+
+    @Override
     public ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit) {
         return composite.read(runtimeContext, filePath, offset, limit);
     }

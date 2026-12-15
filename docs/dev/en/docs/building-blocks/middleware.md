@@ -8,7 +8,7 @@ zh_link: /dev/zh/docs/building-blocks/middleware
 
 Agent middleware lets you inject custom logic (logging, tracing, input rewriting, access control, …) at key points in an agent's execution flow without modifying the agent or model code.
 
-In AgentScope Java, you can hook into the following lifecycle points — covering everything from the outer reply flow down to the raw model API call:
+In AgentScope Java, you can hook into 9 places — covering the full call lifecycle: state binding before the pipeline, the reply flow down to the raw model API call, event production, the final-answer boundary, and post-result completion:
 
 | Position | Type | Description |
 |----------|------|-------------|
@@ -19,28 +19,34 @@ In AgentScope Java, you can hook into the following lifecycle points — coverin
 | `onSystemPrompt` | Transformer | Triggers when the system prompt is assembled; multiple middlewares run in sequence, each transforming the previous output |
 | `onAgentStateReady` | Notification | Fires once per call as soon as this call's `AgentState` is ready — before the input enters the pipeline (pre-call hooks, memory, reasoning) |
 | `onAgentEvent` | Notification | Synchronously observes `recordEvent` events, excluding the outer lifecycle envelope and external injections; read-only and independent of consumer demand |
+| `onFinalAnswer` | Gate | Last word on the final answer before anything ships; the moment any middleware participates, the agent switches to certified delivery (see the [final-answer gate](#final-answer-gate-onfinalanswer) section) |
 | `onAgentFinish` | Awaited notification | Returns `Mono<Void>` after the call result and before the native checkpoint and writer release; retains the active call context. |
 
-The three types differ:
+The four types differ:
 
 - **Onion** — middleware wraps the next handler; you can insert logic before/after `next.apply(input)` and observe the intermediate event stream.
 - **Transformer** — middlewares form a pipeline; the previous output is the next input. There's no "inner layer" concept.
 - **Notification** — one-way synchronous notification without `next` delegation; middlewares run in sequence at a fixed lifecycle point. `onAgentStateReady` runs once per call; `onAgentEvent` runs for each event passing through `recordEvent` and must not block or mutate the event.
+- **Gate** — sequential consultation with the last word on delivery. Unlike the others, it is a mode-switching point: the moment any middleware participates, live answer content is withheld until the chain certifies it.
 
-The diagram below shows how the hooks nest in the agent lifecycle. `onSystemPrompt` is nested inside `onReasoning` because it fires when the reasoning step assembles the system prompt; `onAgentStateReady` fires right after the call's `AgentState` is bound to the `RuntimeContext`, before the input enters the pipeline. `onAgentEvent` follows event production, rather than wrapping a lifecycle step:
+The diagram below shows how the hooks nest in the agent lifecycle. `onSystemPrompt` is nested inside `onReasoning` because it fires when the reasoning step assembles the system prompt; `onAgentStateReady` fires right after the call's `AgentState` is bound to the `RuntimeContext`, before the input enters the pipeline; `onAgentFinish` runs only after a successful result, at the journal's finalization boundary. `onAgentEvent` follows event production, rather than wrapping a lifecycle step:
 
 ```text
 onAgent/
 ├── onAgentStateReady (call-scoped AgentState ready, input not yet in pipeline)
-└── ReAct loop (per round)/
-    ├── onReasoning/
-    │   ├── onSystemPrompt (assemble system prompt)
-    │   └── onModelCall (model API call)
-    └── onActing (per tool call)
+├── ReAct loop (per round)/
+│   ├── onReasoning/
+│   │   ├── onSystemPrompt (assemble system prompt)
+│   │   └── onModelCall (model API call)
+│   └── onActing (per tool call)
+├── onFinalAnswer (final-answer exits: normal finish / maxIters summary / returnDirect)
+└── onAgentFinish (successful call complete, before journal checkpoint/writer release)
 
 Each event passing through recordEvent:
 recordEvent: assign executionIdentity → onAgentEvent → outer BUFFER / forwarding
 ```
+
+`onFinalAnswer` is the only mode-switching point among these hooks — its activation semantics and the certified-delivery mode it switches on are covered in the [final-answer gate](#final-answer-gate-onfinalanswer) section below.
 
 
 <Note>
@@ -52,7 +58,7 @@ recordEvent: assign executionIdentity → onAgentEvent → outer BUFFER / forwar
 
 ## Equipping middleware
 
-AgentScope packs a set of hooks into a single `MiddlewareBase` implementation — one middleware class can implement any subset of these hooks (onion/transformer hooks not implemented default to `next.apply(input)`; notification hooks default to a no-op). Pass the instances to the builder's `middlewares(...)`:
+AgentScope packs a set of hooks into a single `MiddlewareBase` implementation — one middleware class can implement any subset of the 9 hooks (onion/transformer hooks not implemented default to `next.apply(input)`; notification hooks default to a no-op / immediate completion; the gate hook defaults to accepting the candidate). Pass the instances to the builder's `middlewares(...)`:
 
 ```java
 import io.agentscope.core.ReActAgent;
@@ -265,6 +271,8 @@ ReActAgent agent =
 
 The middleware buffers each round's text until the model call ends, because it cannot know whether the round is final until no tool call is observed.
 
+Division of labor with the [final-answer gate](#final-answer-gate-onfinalanswer): this middleware serves gate-free agents that only want a clean stream. Registering any gate makes it redundant but harmless — the gate's guard already withholds every round's live text and publishes only the certified content, so the per-round buffering simply never matters.
+
 ## Custom middleware
 
 Implement `MiddlewareBase` (`io.agentscope.core.middleware`) and override only the hooks you need.
@@ -339,6 +347,8 @@ Input record types per hook (under `io.agentscope.core.middleware`):
 | `onSystemPrompt` | `String` | The current prompt |
 | `onAgentStateReady` | — (direct parameters) | `state: AgentState`, `inputMessages: List<Msg>` |
 | `onAgentEvent` | — (direct parameters) | `event: AgentEvent` (`io.agentscope.core.event`, read-only) |
+| `onFinalAnswer` | `FinalAnswerInput` | `candidate: Msg`, `retryCount: int`, `cumulativeUsage: ChatUsage`, `finishReason: FinishReason` |
+| `onAgentFinish` | — (direct parameters) | `result: Msg` (returns a `Mono<Void>` completion signal) |
 
 To replace fields flowing into the next layer, construct a new input record, then call `next.apply(...)`.
 
@@ -408,6 +418,77 @@ public class EventObservationMiddleware implements MiddlewareBase {
 The example records only the latest event type in per-call context. Keep notification handling non-blocking and read-only with respect to the event: do not perform blocking I/O, mutate the event or its metadata, or try to replace or suppress it. Register the middleware through the existing builder methods; no new configuration or terminal-result API is needed.
 
 By contrast, `next.apply(input).doOnNext(...)` inside `onAgent` observes **stream consumption**. Buffering and external consumer demand can delay that observation, so it cannot guarantee a control decision is ready before the next reasoning step. Collect observations in `onAgentEvent` and apply the policy in `onReasoning` when you need that ordering; the producer notification does not depend on external consumer demand. A child's own middleware can observe its local event before forwarding attaches a child `source` tag. Parent observers that count only the parent's work should still filter forwarded child sources.
+
+### Final-answer gate (`onFinalAnswer`)
+
+Compliance review, PII redaction, format validation, fallback rewriting — they all want a look at the final answer *before* it ships. `onFinalAnswer` is that checkpoint: whenever an output is about to become this call's final answer, the gate middleware is consulted first and has the last word on what gets delivered.
+
+All three exits pass the gate — normal finish, the forced summary after maxIters, and a returnDirect short-circuit — distinguished by `input.finishReason()` (`FINAL_ANSWER` / `MAX_ITERATIONS` / `RETURN_DIRECT`). Stops requested by a hook or middleware — an acting stop included — never pass it, nor does the error summary the framework writes when the summary model itself fails. A returnDirect candidate is identifiable both by the input's finish reason and by the `TOOL_RETURN_DIRECT` generate reason on the candidate message itself — a gate that trusts its own tool code can skip such candidates by finish reason.
+
+The decision is entirely yours:
+
+- `FinalAnswerDecision.accept()` — the candidate counts; deliver it unchanged;
+- `FinalAnswerDecision.accept(replacement)` — deliver the given assistant message instead: it is fed forward to later gates and, if accepted, memorized and delivered as the chain's output;
+- `FinalAnswerDecision.retry(msgs)` — the candidate does not count: the model's original draft is handed back to it with your feedback (user-role messages) and reasoning re-runs. A gate completing empty counts as a plain accept.
+
+```java
+public class ComplianceGate implements MiddlewareBase {
+
+    @Override
+    public Mono<FinalAnswerDecision> onFinalAnswer(RuntimeContext ctx, FinalAnswerInput input) {
+        // Retrying an exhausted summary rarely converges — swap in a fallback instead.
+        if (input.finishReason() == FinishReason.MAX_ITERATIONS) {
+            return Mono.just(FinalAnswerDecision.accept(fallbackMessage()));
+        }
+        // Tool-direct output usually comes from your own tool code — skip by finishReason.
+        if (input.finishReason() == FinishReason.RETURN_DIRECT) {
+            return Mono.just(FinalAnswerDecision.accept());
+        }
+        return Mono.fromCallable(() -> checker.check(textOf(input.candidate())))
+                .subscribeOn(Schedulers.boundedElastic())
+                .map(result -> result.passed()
+                        ? FinalAnswerDecision.accept()
+                        : input.retryCount() >= 3
+                                ? FinalAnswerDecision.accept(fallbackMessage())  // your own budget
+                                : FinalAnswerDecision.retry(reminder(result.issues())));
+    }
+}
+```
+
+#### Activation and certified delivery
+
+`ON_FINAL_ANSWER` is a mode-switching extension point: the moment any middleware participates there, the agent switches to **certified delivery**. Participation takes the hook, not just the declaration: auto-detection lights up exactly the classes that implement `onFinalAnswer`, and an explicit declaration without the hook — an `EnumSet.allOf(ExtensionPoint.class)` written before this point existed, say — changes nothing. A gate is simply a `MiddlewareBase` overriding the hook, following the same `activePoints()` contract as every other point. The hook never receives the agent, so a stateless gate is a pure function whose single instance safely serves any number of agents and concurrent calls; cross-round state belongs in `RuntimeContext` attributes, never in gate fields.
+
+Under certified delivery, the public event stream behaves as follows:
+
+- Live `TextBlock*` / `ThinkingBlock*` events of every round are withheld from the public stream — dropped, not buffered, so nothing can leak on cancel or error. Real-time streaming is consciously sacrificed; drive a "reviewing…" placeholder UI from the content-free `final_answer.reviewing` custom event.
+- The tool-result **content** of a returnDirect-bound batch is withheld too — those outputs are the final-answer candidate. The decision is made up-front from the tool's declaration, so a batch whose tool fails leaves without streamed content. Tool lifecycle events (`ToolResultStart` / `ToolResultEnd`) still stream, and so does the content of batches that cannot short-circuit. An external returnDirect resume records its results in the session journal when they arrive, and ships its `ExternalExecutionResultEvent` only past the verdict.
+- When `call(msgs, MyClass.class)` falls back to the `generate_response` tool, that call's arguments are the candidate, so none of its tool events reach the public stream; the certified payload arrives as the projected text.
+- After the verdict, the certified message (the chain's output — thinking first, then text) is projected in one burst; rejected candidates never reach the public stream — a session journal, when one is enabled, keeps them for audit.
+- `ModelCallEndEvent` still fires live (usage only) and may precede the certified content — assemble text on `TextBlockEnd` / `AgentResultEvent`, never on `ModelCallEnd`.
+- Agents without a gate are byte-for-byte unchanged: live token streaming stays, no gate events appear.
+
+The `final_answer.retry` telemetry event carries only `retryCount` and `finishReason`, never candidate text. The `CUSTOM` channel always bypasses the guard, so by convention it carries narrative progress only — never answer content.
+
+#### Retry transcript and history
+
+A retry puts the rejected draft and the gate's feedback pending on the call's state — execution state, not conversation. Every model request of the retry carries them, appended behind the request and marked synthetic (`agentscope_synthetic`) like the structured-output reminder, so the request still ends with a user turn. The context never holds them and no `onReasoning` middleware sees them; a context builder counts them as fixed input. The certified answer clears them, so the session history holds what was delivered: the question, the tool rounds, the answer. They stay pending only while the turn is unfinished: after a suspension (a hook or middleware stop included), a cancel, or a shutdown, the call that goes on with the turn still carries them. A call that ends any other way — completed, failed, or interrupted by the user — clears them, as does a user message passed to a call.
+
+#### Interaction with structured output
+
+`call(msgs, MyClass.class)` exits pass the gate like any other, and the exit's JSON contract always survives the verdict: a gate error fails the whole structured call (never a silent fallback re-run of the model), and a gate replacement is validated against the schema — a replacement breaking the contract fails the call. A retry round must produce the structured answer again, so a plain-text round can never settle as the typed result.
+
+#### Chain semantics
+
+Multiple gates stack, consulted sequentially in `order()` sequence (higher first; registration order within ties):
+
+- **Working draft feeds forward.** Each gate receives the current working draft: the chain head sees the model's original, later gates see their predecessors' replacements.
+- **Vetoes never short-circuit.** Every gate is consulted — including on the round that trips the fuse — and all feedback of a round is collected in chain order; one round with multiple vetoes counts as a single retry. The retry leaves the model's **original** draft plus the merged feedback pending for the retry round, and re-enters reasoning ignoring `maxIters`.
+- **Dead rounds are discarded whole.** A replacement accepted by a later gate on a vetoed round is fed forward for judging but thrown away at round end.
+- **Two valid orderings — not both at once.** Transforms first + veto gates last: the veto certifies exactly what ships (best for compliance sign-off). Veto gates first + transforms last: the veto judges the model's own words (cleanest correction loop; transforms must then be deterministic assembly, not semantic rewrites). Mixing both would need unbounded re-review loops; the framework does not offer them.
+- **Fail closed.** A gate error fails the whole call — never a silent pass. The framework fuse honors at most 10 retries per turn (not configurable): the 11th veto terminates the call with an error and zero delivery. The count survives the suspensions and handed-off model calls a turn may span. Graceful exhaustion fallback comes from a gate managing its own budget via `input.retryCount()`. The framework bounds a gate's retries, not its latency: a gate bounds its own, and an interrupt requested while a gate deliberates is honored at the verdict boundary.
+
+Purely observational uses (logging, metrics, audit) should not implement the hook — the event stream and invocation journal already serve them, and becoming a gate sacrifices real-time streaming for nothing. If you only want intermediate-round text suppressed without a verdict, register [`FinalAnswerFilterMiddleware`](#finalanswerfiltermiddleware) on a gate-free agent. `input.retryCount()` reports the retries the turn already honored, and `input.cumulativeUsage()` sums the token usage of this call's attempts.
 
 ### Reading RuntimeContext
 
@@ -479,12 +560,19 @@ middlewares = [mw1, mw2]
 // originalPrompt → mw1.onSystemPrompt() → mw2.onSystemPrompt() → final
 ```
 
-Synchronous notification hooks run in `order()` sequence — higher values first, matching the onion entry order. `onAgentStateReady` runs once per call; `onAgentEvent` runs for each event passing through `recordEvent`:
+Synchronous notification hooks run in `order()` sequence — higher values first, matching the onion entry order. `onAgentStateReady` and `onAgentFinish` run once per call; `onAgentEvent` runs for each event passing through `recordEvent`:
 
 ```
 middlewares = [mw1(order=2), mw2(order=1)]
-// onAgentStateReady: mw1 → mw2 (once per call)
+// onAgentStateReady / onAgentFinish: mw1 → mw2 (once per call)
 // onAgentEvent: mw1 → mw2 (per event, before outer BUFFER / forwarding)
+```
+
+Gate middlewares (participating at `ON_FINAL_ANSWER`) are consulted in the same `order()` sequence at each final-answer exit; see [the gate section](#final-answer-gate-onfinalanswer) for the chain rules (feed-forward working draft, no veto short-circuit, merged feedback):
+
+```
+middlewares = [mw1(order=2), mw2(order=1)]
+// onFinalAnswer: mw1 → mw2 → round verdict
 ```
 
 Overall hook execution order across one reply:
@@ -492,11 +580,13 @@ Overall hook execution order across one reply:
 ```
 onAgent
   ├── onAgentStateReady (state bound to RuntimeContext, before input enters pipeline)
-  └── per ReAct round:
-        ├── onReasoning
-        │     ├── prepare model input → onSystemPrompt
-        │     └── onModelCall
-        └── onActing (per tool call)
+  ├── per ReAct round:
+  │     ├── onReasoning
+  │     │     ├── prepare model input → onSystemPrompt
+  │     │     └── onModelCall
+  │     └── onActing (per tool call)
+  ├── onFinalAnswer (each final-answer exit: normal finish / maxIters summary / returnDirect)
+  └── onAgentFinish (successful call complete, before journal checkpoint/writer release)
 
 Each event passing through recordEvent:
 recordEvent: assign executionIdentity → onAgentEvent → outer BUFFER / forwarding

@@ -325,9 +325,12 @@ class ResponsesResponseParserTest {
     void statusFailedTransmittedAsFinishReason() {
         Response response =
                 TestSdkFixtures.response(
-                        List.of(TestSdkFixtures.messageItem("")), ResponseStatus.FAILED, null);
+                        List.of(TestSdkFixtures.messageItem("partial")),
+                        ResponseStatus.FAILED,
+                        null);
         ChatResponse result = parse(response);
         assertEquals("failed", result.getFinishReason());
+        assertEquals("partial", ((TextBlock) result.getContent().get(0)).getText());
     }
 
     @Test
