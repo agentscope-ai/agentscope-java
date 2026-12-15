@@ -192,6 +192,23 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         // Serialize before touching the file and undo a write that fails part-way, so a failed
         // save never leaves part of its tail behind.
         StringBuilder lines = new StringBuilder();
+        // A valid final JSONL record may have no line terminator. Include its separator
+        // in the same rollback-protected write as the new records.
+        if (Files.exists(file)) {
+            try (FileChannel reader = FileChannel.open(file, StandardOpenOption.READ)) {
+                long size = reader.size();
+                if (size > 0) {
+                    ByteBuffer last = ByteBuffer.allocate(1);
+                    if (reader.read(last, size - 1) != 1) {
+                        throw new IOException("Cannot read the last byte of " + file);
+                    }
+                    byte end = last.get(0);
+                    if (end != '\n' && end != '\r') {
+                        lines.append(System.lineSeparator());
+                    }
+                }
+            }
+        }
         for (State item : items) {
             lines.append(JsonUtils.getJsonCodec().toJson(item)).append(System.lineSeparator());
         }
