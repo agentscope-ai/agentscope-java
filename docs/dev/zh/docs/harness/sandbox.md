@@ -54,8 +54,6 @@ Harness 将框架元数据与执行面分离。`AGENTS.md`、`MEMORY.md`、`memo
 
 第一次沙箱后端操作可能是业务文件读取、列目录、上传下载或执行命令。自定义调用必须传递当前调用的 `RuntimeContext`；空上下文无法初始化延迟沙箱。调用结束后，保留的上下文也不能再次触发沙箱获取。
 
-此布局会改变元数据权威来源：旧沙箱副本不会被自动迁移或采用。多副本部署应配置共享元数据存储；pod 本地的 namespaced workspace 只适合单进程。共享模板根（`AGENTS.md`、`skills/`、`subagents/`、`knowledge/`）和按权限收窄的 `.skills-cache` 仍会在沙箱启动时投影进去。
-
 ## IsolationScope —— 谁和谁共享同一沙箱
 
 所有沙箱配置都集中在 `SandboxFilesystemSpec`（如 `DockerFilesystemSpec`）上。核心参数是 `isolationScope`：

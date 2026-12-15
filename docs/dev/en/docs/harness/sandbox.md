@@ -54,8 +54,6 @@ The default `WorkspaceMessageBus` and `WorkspaceAsyncToolRegistry` use independe
 
 The first sandbox-backed operation may be a business-file read, listing, upload/download, or shell command. Custom callers must pass the active call's `RuntimeContext`; an empty context cannot initialize a deferred sandbox. A completed call cannot acquire a sandbox later through a retained context.
 
-Metadata authority changes with this layout: old sandbox copies are not automatically migrated or adopted. Multi-replica deployments should configure a shared metadata store; a pod-local namespaced workspace is suitable only to a single process. Shared template roots (`AGENTS.md`, `skills/`, `subagents/`, `knowledge/`) and the permission-narrowed `.skills-cache` continue to be projected into the sandbox when it starts.
-
 ## IsolationScope — who shares a sandbox
 
 All sandbox configuration lives on the `SandboxFilesystemSpec` (e.g. `DockerFilesystemSpec`). The key parameter is `isolationScope`:
