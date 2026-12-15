@@ -25,6 +25,8 @@ import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.util.JsonUtils;
 import java.time.Duration;
@@ -549,6 +551,77 @@ class ThreadHistoryProjectionTest {
         if (seq > 0) {
             assertEquals("m1", transcript.messages().get(0).getId());
             assertEquals("m" + seq, transcript.messages().get(seq - 1).getId());
+        }
+    }
+
+    @Test
+    void queryResultsDoNotShareNestedStateWithCachedMessages() {
+        var log = new FakeJournal();
+        var nested = Map.<String, Object>of("nested", Map.of("secret", "original"));
+        var use = ToolUseBlock.builder().id("call").name("read").input(nested).build();
+        var result =
+                ToolResultBlock.builder()
+                        .id("call")
+                        .name("read")
+                        .metadata(nested)
+                        .output(List.of(TextBlock.builder().text("ok").build()))
+                        .build();
+        var assistant =
+                Msg.builder().id("a").role(MsgRole.ASSISTANT).metadata(nested).content(use).build();
+        var tool = Msg.builder().id("t").role(MsgRole.TOOL).content(result).build();
+        log.events.add(event(1, "message/assistant", Map.of("message", assistant)));
+        log.events.add(event(2, "tool/result", Map.of("message", tool)));
+        log.head = headOf(2, 1, "commit");
+        var projection = new ThreadHistory.Projection();
+        var expected = json(projection.advanceAndSnapshot(log).messages());
+        projection.findMessage("a").message().getMetadata().clear();
+        ((Map<?, ?>)
+                        projection
+                                .slice(2, null)
+                                .messages()
+                                .get(0)
+                                .getContentBlocks(ToolUseBlock.class)
+                                .get(0)
+                                .getInput()
+                                .get("nested"))
+                .clear();
+        ((Map<?, ?>)
+                        projection
+                                .snapshot()
+                                .messages()
+                                .get(1)
+                                .getContentBlocks(ToolResultBlock.class)
+                                .get(0)
+                                .getMetadata()
+                                .get("nested"))
+                .clear();
+        var search = projection.advanceAndSearchSnapshot(log);
+        ((Map<?, ?>) search.message(0).getMetadata().get("nested")).clear();
+        assertEquals(expected, json(projection.advanceAndSnapshot(log).messages()));
+        assertEquals(expected, json(List.of(search.message(0), search.message(1))));
+        assertEquals(1, log.scanMetadataCalls);
+    }
+
+    @Test
+    void higherHeadFromAnotherNativeChainRebuildsTheEntireView() {
+        var projection = new ThreadHistory.Projection();
+        var key = new ThreadKey("u", "a", "s", "main");
+        for (int count : List.of(1, 2, 260)) {
+            var log = new InMemoryThreadJournalStore().open(key, null);
+            var writer = log.acquire("writer", Duration.ofMinutes(1));
+            for (int seq = 1; seq <= count; seq++) {
+                log.commit(
+                        writer,
+                        "b" + count + "-" + seq,
+                        seq - 1,
+                        List.of(
+                                messageEvent(
+                                        seq, "message/user", "m" + seq, "generation " + count)));
+            }
+            log.release(writer);
+            assertEquals(
+                    json(ThreadHistory.transcript(log).messages()),
+                    json(projection.advanceAndSnapshot(log).messages()));
         }
     }
 }

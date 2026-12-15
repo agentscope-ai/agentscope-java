@@ -40,7 +40,42 @@ public final class ThreadHistory {
 
     public static Transcript transcript(ThreadJournal log) {
         var projection = new Projection();
-        return projection.advanceAndSnapshot(log);
+        projection.advance(log);
+        return new Transcript(projection.asOfSeq, List.copyOf(projection.orderedMessages));
+    }
+
+    private static Msg detached(Msg message) {
+        var codec = JsonUtils.getJsonCodec();
+        return codec.fromJson(codec.toJson(message), Msg.class);
+    }
+
+    /** Stable search window. Only matches requested by the caller need a detached message.
+     * @hidden
+     */
+    public static final class SearchSnapshot {
+        private final long asOfSeq;
+        private final List<Msg> messages;
+
+        private SearchSnapshot(long asOfSeq, List<Msg> messages) {
+            this.asOfSeq = asOfSeq;
+            this.messages = List.copyOf(messages);
+        }
+
+        public long asOfSeq() {
+            return asOfSeq;
+        }
+
+        public int size() {
+            return messages.size();
+        }
+
+        public String contentJson(int index) {
+            return JsonUtils.getJsonCodec().toJson(messages.get(index).getContent());
+        }
+
+        public Msg message(int index) {
+            return detached(messages.get(index));
+        }
     }
 
     /** Shared transcript extraction; ordinary checkpoints never contribute historical messages. */
@@ -88,7 +123,7 @@ public final class ThreadHistory {
 
     /**
      * Incremental, {@code asOfSeq}-consistent transcript projection. Query methods are synchronized
-     * on this instance so a returned snapshot always corresponds to one committed head. A projection
+     * on this instance. Returned messages are detached from the cached state. A projection
      * assumes a single monotonically append-only journal; a replaced or forked journal with a higher
      * sequence number must be observed through a new projection (or after a reset to sequence zero).
      */
@@ -119,6 +154,12 @@ public final class ThreadHistory {
         public synchronized Transcript advanceAndSnapshot(ThreadJournal log) {
             advanceLocked(log);
             return snapshotLocked();
+        }
+
+        /** @hidden */
+        public synchronized SearchSnapshot advanceAndSearchSnapshot(ThreadJournal log) {
+            advanceLocked(log);
+            return new SearchSnapshot(asOfSeq, orderedMessages);
         }
 
         public synchronized MessageView findMessage(String messageId) {
@@ -156,32 +197,31 @@ public final class ThreadHistory {
             if (seq == asOfSeq && commitId != null && commitId.equals(headCommitId)) {
                 return;
             }
-            if (seq > asOfSeq && (asOfSeq == 0 || (commitId != null && headCommitId != null))) {
-                var staged = extract(log, log.scanMetadata(asOfSeq, seq));
-                for (var pending : staged) {
-                    fold(orderedMessages, indexById, pending.overwrite(), pending.message());
-                }
-                asOfSeq = seq;
-                commitId = headCommitId;
-                return;
+            boolean append =
+                    seq > asOfSeq && asOfSeq > 0 && commitId != null && headCommitId != null;
+            var events = log.scanMetadata(append ? asOfSeq : 0, seq);
+            if (append
+                    && events instanceof AtomicThreadJournal.Scan scan
+                    && !commitId.equals(scan.parent())) {
+                append = false;
+                events = log.scanMetadata(0, seq);
             }
-            var rebuiltMessages = new ArrayList<Msg>();
-            var rebuiltIndex = new HashMap<String, Integer>();
-            var staged = extract(log, log.scanMetadata(0, seq));
+            var staged = extract(log, events);
+            if (!append) {
+                orderedMessages.clear();
+                indexById.clear();
+            }
             for (var pending : staged) {
-                fold(rebuiltMessages, rebuiltIndex, pending.overwrite(), pending.message());
+                fold(orderedMessages, indexById, pending.overwrite(), pending.message());
             }
-            orderedMessages.clear();
-            orderedMessages.addAll(rebuiltMessages);
-            indexById.clear();
-            indexById.putAll(rebuiltIndex);
             asOfSeq = seq;
             commitId = headCommitId;
         }
 
         private MessageView findMessageLocked(String messageId) {
             Integer index = indexById.get(messageId);
-            return new MessageView(asOfSeq, index == null ? null : orderedMessages.get(index));
+            return new MessageView(
+                    asOfSeq, index == null ? null : detached(orderedMessages.get(index)));
         }
 
         private HistorySlice sliceLocked(int limit, String beforeMessageId) {
@@ -202,11 +242,14 @@ public final class ThreadHistory {
                     total,
                     windowStart,
                     endIndex,
-                    List.copyOf(orderedMessages.subList(windowStart, endIndex)));
+                    orderedMessages.subList(windowStart, endIndex).stream()
+                            .map(ThreadHistory::detached)
+                            .toList());
         }
 
         private Transcript snapshotLocked() {
-            return new Transcript(asOfSeq, List.copyOf(orderedMessages));
+            return new Transcript(
+                    asOfSeq, orderedMessages.stream().map(ThreadHistory::detached).toList());
         }
     }
 }

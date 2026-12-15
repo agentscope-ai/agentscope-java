@@ -48,6 +48,12 @@ Reads neither claim a writer nor repair state or invoke a model. Harness also su
 
 `ThreadHistory.Transcript` contains complete messages and `asOfSeq`, not a public UI snapshot with task controls, partial text and tool progress. Durable applications restore the UI through Session/Thread/Turn `snapshot()`, `history()` and event APIs instead of inferring Turn state from native logs. See the runnable [recoverable chat example](/dev/en/blogs/best-practices/session-chat).
 
+### Reuse a history projection
+
+For repeated blocking reads of one append-only journal, keep one thread-safe `ThreadHistory.Projection` and call `advanceAndSlice(journal, 20, null)` for the latest page or `advanceAndFindMessage(journal, id)` for one message. Results are detached from the cache. Each read observes its own committed head. Use a new projection when replacing a journal or switching storage namespaces, especially if commit IDs can be reused.
+
+The history tools share a bounded cache within one tool instance. Custom stores can return a stable partition identifier from `ThreadJournalStore.cacheScope`. Filesystem wrappers must report the effective journal backend's `storageNamespace`. Leave the default null value to disable reuse when routing is opaque. A cold read still replays the journal, and search still examines message content.
+
 ## Page through history with tools
 
 The Agent can use `thread_search` and `thread_list` to find earlier evidence without requesting all results at once. Both accept an optional non-negative `offset`, defaulting to `0`. When more results remain, continue with the returned `nextOffset` rather than calculate it from a requested limit or array length. `thread_search` still returns a pure array of matches, with continuation information on the last returned match; `thread_list` places it in its existing trailing note. Keep `query`, `matchMode` and `agentId` unchanged when continuing a search, and keep `agentId` unchanged when continuing a list.

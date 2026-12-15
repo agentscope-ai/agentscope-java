@@ -235,27 +235,26 @@ public class ThreadHistoryTool {
         return slice;
     }
 
-    private ThreadHistory.Transcript cachedSnapshot(
+    private ThreadHistory.SearchSnapshot cachedSnapshot(
             ThreadKey key, RuntimeContext sessionContext, ThreadJournal log) {
         Object scope = store.cacheScope(sessionContext);
         if (scope == null) {
-            return new ThreadHistory.Projection().advanceAndSnapshot(log);
+            return new ThreadHistory.Projection().advanceAndSearchSnapshot(log);
         }
         CacheKey cacheKey = new CacheKey(scope, key);
         CacheEntry entry = cacheEntry(cacheKey);
-        ThreadHistory.Transcript transcript;
+        ThreadHistory.SearchSnapshot transcript;
         long version;
         synchronized (entry.projection) {
             try {
-                transcript = entry.projection.advanceAndSnapshot(log);
+                transcript = entry.projection.advanceAndSearchSnapshot(log);
                 version = ++entry.ioVersion;
             } catch (RuntimeException | Error error) {
                 removeFailedEntry(cacheKey, entry, entry.ioVersion == 0);
                 throw error;
             }
         }
-        cacheAfterQuery(
-                cacheKey, entry, version, transcript.asOfSeq(), transcript.messages().size());
+        cacheAfterQuery(cacheKey, entry, version, transcript.asOfSeq(), transcript.size());
         return transcript;
     }
 
@@ -378,8 +377,8 @@ public class ThreadHistoryTool {
                             .threadId(key.threadId())
                             .build();
             var view = cachedSnapshot(key, sessionContext, store.open(key, sessionContext));
-            for (var message : view.messages()) {
-                String text = JsonUtils.getJsonCodec().toJson(message.getContent());
+            for (int i = 0; i < view.size(); i++) {
+                String text = view.contentJson(i);
                 if (!matcher.test(text.toLowerCase(Locale.ROOT))) {
                     continue;
                 }
@@ -392,6 +391,7 @@ public class ThreadHistoryTool {
                     limitReached = true;
                     break search;
                 }
+                Msg message = view.message(i);
                 Map<String, Object> match = new LinkedHashMap<>();
                 match.put("agentId", key.agentId());
                 match.put("sessionId", key.sessionId());
