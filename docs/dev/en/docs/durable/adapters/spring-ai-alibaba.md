@@ -26,6 +26,8 @@ To run and recover a tool independently, route it through `DurableGraphTool` to 
 | [Context compaction](/dev/en/docs/durable/features/context-compaction) | No Harness compaction. Manage history or summaries inside the graph and store them in graph state for recovery. | The graph still manages context. Applying tool results does not trigger automatic compaction. |
 | [Quotas and usage tracking](/dev/en/docs/durable/features/quotas-and-usage) | Runtime recovery policy only. The application manages model retries, budgets and usage inside the graph. | `turn.usage().tools()` counts managed tool calls. Model calls inside the graph remain unmetered. |
 
+This adapter reports `turn.usage().total().complete() == false`. A Durable model call or token limit fails the Turn before execution. The backend rejects `steer`, `inject` and `convertQueuedToSteer` on an active Turn and preserves the queue.
+
 **Graph progress and the task graph.** `turn.taskGraph()` exposes wait conditions and managed tools. Graph nodes have no corresponding AgentScope Runs, Steps or model call records. Use the graph's own instrumentation for node progress. Read the successful graph output from `turn.status().output()`.
 
 The table covers graphs hosted by Durable. If a standalone parent delegates only one node, this support applies only to the delegated Turn.
@@ -141,7 +143,7 @@ if (waiting != null && "x.graph.bank".equals(waiting.key())) {
 }
 ```
 
-Reuse the same request ID on retries of a receipt. If the receipt arrives early, store it and deliver it once the wait matches. The resumed node reads `paid` and the final `original.status().output().asText()` is `paid`. For a single tool approval, find the interaction via `pendingInteractions()` and submit a boolean with `respond(requestId, interactionId, approved)`.
+Reuse the same request ID on retries of a receipt. If the receipt arrives early, store it and deliver it once the wait matches. The resumed node reads `paid` and the final `original.status().output().asText()` is `paid`. For a single tool approval, find the interaction via `answerableInteractions()` and submit a boolean with `respond(requestId, interactionId, approved)`.
 
 ## Connect external tools to a ReactAgent
 

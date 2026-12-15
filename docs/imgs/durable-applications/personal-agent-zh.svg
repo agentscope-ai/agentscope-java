@@ -1,61 +1,80 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="484" viewBox="0 0 1200 484" font-family="PingFang SC, Helvetica Neue, sans-serif" role="img" aria-labelledby="title">
-<title id="title">个人助手应用连接云端 Agent 和获授权的设备</title>
-<defs>
-<marker id="navy" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="5.3" markerHeight="5.3" orient="auto-start-reverse">
-<path d="M0 0 L10 5 L0 10 Z" fill="#365e78"/>
-</marker>
-<marker id="teal" viewBox="0 0 10 10" refX="9.2" refY="5" markerWidth="5.3" markerHeight="5.3" orient="auto-start-reverse">
-<path d="M0 0 L10 5 L0 10 Z" fill="#147268"/>
-</marker>
-</defs>
-<rect width="1200" height="484" fill="#fbfdfe"/>
-<rect x="18" y="23" width="209" height="74" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
-<text x="122.5" y="58" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">本人 / 协作者</text>
-<text x="122.5" y="82" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">按角色参与</text>
-<path d="M 229 60 H 328" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" marker-start="url(#navy)"/>
-<text x="279" y="47" text-anchor="middle" fill="#365e78" font-size="16" font-weight="540">交互</text>
-<rect x="330" y="23" width="282" height="74" fill="#e7f1f8" stroke="#97b5c8" stroke-width="1.7" rx="11"/>
-<text x="471" y="58" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">手机 · 桌面 · 群聊</text>
-<text x="471" y="82" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">各端独立呈现</text>
-<path d="M 614 60 H 791" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" marker-start="url(#navy)"/>
-<text x="701" y="47" text-anchor="middle" fill="#365e78" font-size="16" font-weight="540">消息 / 进度</text>
-<rect x="793" y="23" width="386" height="74" fill="#e7f1f8" stroke="#97b5c8" stroke-width="1.7" rx="11"/>
-<text x="986" y="58" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">个人助手应用</text>
-<text x="986" y="82" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">身份校验 · 渠道路由 · 可见范围</text>
-<rect x="18" y="147" width="510" height="309" fill="#edf4f9" stroke="#9ab6c7" stroke-width="1.7" rx="14"/>
-<text x="42" y="184" text-anchor="start" fill="#365e78" font-size="23" font-weight="665">云端 Super Agent</text>
-<text x="503" y="182" text-anchor="end" fill="#365e78" font-size="17" font-weight="520">同一 Session</text>
-<rect x="43" y="204" width="460" height="72" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
-<text x="273" y="238" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">主 Agent · Router</text>
-<text x="273" y="262" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">主 Thread · 对话与汇总</text>
-<rect x="43" y="352" width="214" height="78" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
-<text x="150" y="389" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">子 Agent A</text>
-<text x="150" y="413" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">独立 Thread</text>
-<rect x="289" y="352" width="214" height="78" fill="#fff" stroke="#9db5c5" stroke-width="1.7" rx="11"/>
-<text x="396" y="389" text-anchor="middle" fill="#1a394d" font-size="20" font-weight="650">子 Agent B</text>
-<text x="396" y="413" text-anchor="middle" fill="#4d687a" font-size="16" font-weight="500">独立 Thread</text>
-<path d="M 273 277 V 316" fill="none" stroke="#365e78" stroke-width="2.3"/>
-<path d="M 273 316 H 153 V 350" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" />
-<path d="M 273 316 H 393 V 350" stroke="#365e78" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#navy)" />
-<text x="287" y="303" text-anchor="start" fill="#365e78" font-size="16" font-weight="550">并行分工</text>
-<rect x="677" y="184" width="258" height="252" fill="#10645e" stroke="#10645e" stroke-width="1.7" rx="14"/>
-<text x="806" y="222" text-anchor="middle" fill="white" font-size="24" font-weight="650">Durable Runtime</text>
-<rect x="697" y="242" width="218" height="46" fill="#20766e" stroke="#55978f" stroke-width="1.7" rx="8"/>
-<text x="806" y="272" text-anchor="middle" fill="#ffffff" font-size="18" font-weight="540">会话事件流</text>
-<rect x="697" y="302" width="218" height="46" fill="#20766e" stroke="#55978f" stroke-width="1.7" rx="8"/>
-<text x="806" y="332" text-anchor="middle" fill="#ffffff" font-size="18" font-weight="540">父子任务与通知</text>
-<rect x="697" y="362" width="218" height="46" fill="#20766e" stroke="#55978f" stroke-width="1.7" rx="8"/>
-<text x="806" y="392" text-anchor="middle" fill="#ffffff" font-size="18" font-weight="540">工具调用与回执</text>
-<path d="M 874 99 V 182" stroke="#147268" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#teal)" marker-start="url(#teal)"/>
-<text x="891" y="147" text-anchor="start" fill="#147268" font-size="16" font-weight="550">Session API</text>
-<path d="M 529 240 H 675" stroke="#147268" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#teal)" marker-start="url(#teal)"/>
-<text x="603" y="226" text-anchor="middle" fill="#147268" font-size="16" font-weight="540">委派 / 收取结果</text>
-<path d="M 529 389 H 675" stroke="#147268" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#teal)" marker-start="url(#teal)"/>
-<text x="603" y="376" text-anchor="middle" fill="#147268" font-size="16" font-weight="540">认领 / 交付结果</text>
-<rect x="1030" y="278" width="151" height="111" fill="#e4f3ef" stroke="#8ab9b0" stroke-width="1.7" rx="11"/>
-<text x="1105.5" y="331.5" text-anchor="middle" fill="#105f58" font-size="20" font-weight="650">本地 Hands</text>
-<text x="1105.5" y="355.5" text-anchor="middle" fill="#36655f" font-size="16" font-weight="500">获授权的设备</text>
-<path d="M 937 334 H 1028" stroke="#147268" stroke-linejoin="round" fill="none" stroke-width="2.3" marker-end="url(#teal)" marker-start="url(#teal)"/>
-<text x="983" y="321" text-anchor="middle" fill="#147268" font-size="16" font-weight="540">调用</text>
-<text x="983" y="360" text-anchor="middle" fill="#147268" font-size="16" font-weight="540">回执</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-labelledby="title desc" lang="zh">
+  <title id="title">个人助手的会话与设备权限</title>
+  <desc id="desc">多个入口通过云端个人助手访问同一会话。应用内的 DurableRuntime 记录父子任务与交互，获授权设备上的 Hands 执行本地工具。换端审批不会转移文件访问权。</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .zone { fill: #ebf6f3; stroke: #75b3a9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    .neutral { fill: #f0f5f8; stroke: #a1baca }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="520" fill="#f9fbfc"/>
+
+  <!-- Client access -->
+  <rect x="16" y="16" width="250" height="488" rx="18" class="neutral"/>
+  <text x="141" y="50" class="heading blue">对话入口</text>
+  <rect x="32" y="84" width="218" height="100" rx="12" class="panel"/>
+  <text x="141" y="119" class="title">电脑</text>
+  <text x="141" y="150" class="note blue">交办报销 · 查看进度</text>
+  <rect x="32" y="230" width="218" height="100" rx="12" class="panel"/>
+  <text x="141" y="265" class="title">手机</text>
+  <text x="141" y="296" class="note blue">核对金额 · 审批</text>
+  <rect x="32" y="376" width="218" height="100" rx="12" class="panel"/>
+  <text x="141" y="411" class="title">群聊</text>
+  <text x="141" y="442" class="note blue">仅显示获准的摘要</text>
+
+  <!-- Cloud application and its embedded runtime -->
+  <rect x="412" y="16" width="772" height="306" rx="18" class="group"/>
+  <text x="436" y="50" class="heading blue" style="text-anchor: start">云端个人助手应用</text>
+  <text x="1160" y="50" class="note blue" style="text-anchor: end">同一 Session</text>
+  <rect x="434" y="84" width="728" height="84" rx="12" class="panel"/>
+  <text x="798" y="111" class="title">会话 API</text>
+  <text x="798" y="142" class="note blue">校验身份 · 路由消息 · 控制可见范围</text>
+  <path d="M268 105H432" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="350" y="87" class="label blue">提交与审批</text>
+  <path d="M432 148H268" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="350" y="167" class="label green">进展与结果</text>
+  <rect x="434" y="218" width="289" height="84" rx="12" class="panel"/>
+  <text x="578.5" y="245" class="title">主 Agent · 子 Agent</text>
+  <text x="578.5" y="276" class="note blue">主 Thread 与独立子 Thread</text>
+  <rect x="880" y="218" width="282" height="84" rx="12" class="accent"/>
+  <text x="1021" y="245" class="title white">DurableRuntime</text>
+  <text x="1021" y="276" class="note white">内嵌调度 · 等待与通知</text>
+  <path d="M1021 170V216" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="1000" y="192" class="label green" style="text-anchor: end">控制 Turn · 订阅事件</text>
+  <path d="M725 237H878" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="801" y="219" class="label blue">委派</text>
+  <path d="M878 279H725" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="801" y="298" class="label green">交付结果</text>
+
+  <!-- Device permission boundary -->
+  <rect x="412" y="382" width="772" height="122" rx="16" class="zone"/>
+  <text x="436" y="425" class="title green" style="text-anchor: start">获授权的电脑</text>
+  <text x="436" y="462" class="note green" style="text-anchor: start">文件访问权保留在本机</text>
+  <rect x="880" y="398" width="282" height="90" rx="12" class="worker"/>
+  <text x="1021" y="428" class="title">Hands Worker</text>
+  <text x="1021" y="459" class="note green">读取指定发票文件</text>
+  <path d="M935 304V396" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="915" y="350" class="label blue" style="text-anchor: end">工具命令</text>
+  <path d="M1080 396V304" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="1096" y="350" class="label green" style="text-anchor: start">结果</text>
 </svg>

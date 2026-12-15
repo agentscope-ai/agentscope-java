@@ -65,12 +65,13 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | getModelCall / listModelCalls | session、threadId、turnId、runId、modelCallId / stepId（可为 null）、cursor、limit | ModelCallView / ModelCallPage；只读请求来源与用量 |
 | control | session、threadId、command | CommandReceipt 包含 requestId、turnId、operation、status、cursor，已受理命令另有 acceptedAt |
 | cancelActiveTurns | session、requestId、可选 threadId | ActiveTurnCancellation，包含选中的已开始 Turn 身份和受理时间 |
-| interactions | session、threadId、turnId | 该 Turn 的 pending Interaction 列表 |
+| interactions | session、threadId、turnId、可选 answerableOnly | 默认列出 pending 交互。传 true 只返回当前可手动答复的请求，提交时仍校验冲突 |
 | snapshot | session、可选 filter | 与 sequence/cursor 一致且按范围过滤的 Snapshot |
 | events | session、cursor、limit、可选 filter | EventPage 包含 events、cursor、highWatermark、scannedSequence 和 highWatermarkSequence |
 | eventsBefore | session、cursor、limit | 最新事件优先，严格早于 cursor。cursor 为 null 时从最新保留事件开始 |
 | getToolExecution | session、threadId、turnId、callId 或 executionId（两者选一） | 已提交的工具执行视图 |
 | checkpoints | session、threadId、after、limit | CheckpointMetadata 列表；after 是 Thread checkpoint 位置，非事件游标 |
+| checkpointHistory | session、threadId、after、limit | 同样的分页规则。返回 metadata、settled 和 eligibility。CANDIDATE 仍需恢复时核验，其余原因包括 UNSETTLED、RESTRICTED、INCOMPATIBLE_BINDING 和 RESTORER_UNAVAILABLE |
 | restore | session、threadId、position、expectedPosition、requestId | CommitReceipt |
 | fork | session、threadId、position、target（ThreadKey）、requestId | ThreadView；目标为同 namespace 的其他 Thread，继承源冻结绑定 |
 | forkSession | session、threadId、position、target（SessionKey）、requestId | SessionView；同 namespace 内的新 Session，主 Thread 继承源绑定和所选 checkpoint |

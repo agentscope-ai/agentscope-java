@@ -22,6 +22,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.state.AgentState;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class AgentStateRestorerTest {
@@ -54,6 +55,19 @@ class AgentStateRestorerTest {
         assertThat(live.getSummary()).isEqualTo("v0 summary");
         assertThat(live.getContext()).hasSize(1);
         assertThat(live.getContext().get(0).getTextContent()).isEqualTo("msg-1");
+    }
+
+    @Test
+    void restoreDropsAPendingRetryTranscript() {
+        AgentState live = AgentState.builder().sessionId("sess-1").build();
+        String snapshotJson = live.toJson();
+
+        // A gate retry of the live conversation is still unresolved.
+        live.setFinalAnswerRetry(List.of(textMsg(MsgRole.ASSISTANT, "bot", "rejected draft")));
+
+        AgentStateRestorer.restore(live, snapshotJson);
+
+        assertThat(live.getFinalAnswerRetry()).isNull();
     }
 
     @Test

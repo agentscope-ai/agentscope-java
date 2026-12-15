@@ -51,6 +51,12 @@ flowchart TD
 
 这里的 `UNKNOWN` 属于模型执行记录，Turn 的最终状态还要看适配器如何处理。显式返回的可重试供应商错误有独立的重试路径。等待期限耗尽时应检查 Worker 路由、执行记录和供应商状态，超时本身无法证明供应商没有执行。
 
+### 让独立 Worker 通过 RocketMQ 接收请求
+
+在 Brain 和模型 Worker 两端分别创建同一 MQ 命名空间的 `RocketMqTurnScheduler`。将各自的调度器作为 `TransactionalModelExecutionStore(records, outputs, scheduler)` 的第三个参数。Brain 的后端也要使用 `withWakeups(scheduler)`。两端共享模型账本和结果存储，模型路由须与 `withModelExecutions(...)` 一致。
+
+调用 `worker.start()` 后，Worker 显式订阅该路由。收到消息时，`claim(key, route, workerId, duration)` 在领取事务中核对路由、租约和 Turn 状态。无关会话的变更不会触发队列查询。默认构造的 Worker 启动时检查一次待办，之后每 2 秒补查到期记录。未配置按键通知时默认间隔为 100 毫秒。自定义构造器的 `pollInterval` 可调整间隔。关闭时先关闭 Worker，再关闭调度器。详见 [RocketMQ 路由](/dev/zh/docs/durable/internals/rocketmq-routing)。
+
 ## 答复生成后还可能做什么
 
 Harness 可能还要整理记忆、更新工作区或完成其他收尾步骤。进入收尾时，适配器记录最终答复、原生状态、执行位置和工作区版本。如果收尾中断，重建过程可以沿用该答复，继续未完成的工作。收尾阶段自身调用模型时，适配器还会校验调用顺序与请求摘要。

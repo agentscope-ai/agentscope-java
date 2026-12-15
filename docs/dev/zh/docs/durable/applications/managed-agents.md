@@ -8,9 +8,9 @@ en_link: /dev/en/docs/durable/applications/managed-agents
 
 **Managed Agents 是一种向业务团队交付 Agent 的方式。** 开发团队发布 Agent，工单系统、运营后台和消息渠道通过平台的会话 API 使用它。Durable 让这些入口共用一套任务受理、等待、恢复和事件订阅机制。
 
-![托管平台将 Agent 版本、工具和权限关联到会话。执行实例通过 Durable Runtime 认领任务、提交进度，并按需调用工具或沙箱。](/imgs/durable-applications/managed-agents-zh.svg)
+![平台关联版本、工具和权限。托管应用内的会话 API 调用内嵌的 DurableRuntime，后者调度 Agent 执行并保存进度。](/imgs/durable-applications/managed-agents-zh.svg)
 
-图中按职责划分组件。平台管理租户、成员、渠道和资源，Harness 组织上下文、调用模型并选择工具，Durable 保存执行进度和等待条件。可以先把会话 API 和执行实例[部署在同一个应用中](/dev/zh/docs/durable/deployment/in-process)，需要独立扩容时再分开部署。
+图中采用[同进程部署](/dev/zh/docs/durable/deployment/in-process)。平台校验成员权限、选择版本并将请求路由到相应的会话。托管应用内的 `DurableRuntime` 调度 Turn，记录进度和等待条件。Harness 组织上下文、调用模型并选择工具。需要独立扩容时，可以分开部署会话入口和执行实例，执行实例仍在进程内运行 Runtime。
 
 ## 发布一个可恢复的 Agent 版本
 

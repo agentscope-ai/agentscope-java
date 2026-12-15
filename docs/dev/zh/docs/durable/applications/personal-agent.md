@@ -8,9 +8,9 @@ en_link: /dev/en/docs/durable/applications/personal-agent
 
 **Personal Agent 长期服务于同一个人，每项工作都能从原来的位置继续。** 用户可以更换对话入口，也可以授权某台设备执行工具。这两种选择相互独立。手机可以批准报销，电脑上的文件仍由获授权的电脑读取。
 
-![手机、桌面与群聊通过个人助手应用访问云端会话。主 Agent 可向子 Agent 分工，获授权设备上的 Hands 执行本地工具。](/imgs/durable-applications/personal-agent-zh.svg)
+![电脑、手机和群聊按授权访问同一会话。云端个人助手内嵌 DurableRuntime，获授权电脑上的 Hands 读取指定发票。](/imgs/durable-applications/personal-agent-zh.svg)
 
-个人助手可以由应用直接接入 Durable，也可以运行在 [Managed Agents](/dev/zh/docs/durable/applications/managed-agents) 平台上。图中的云端分工和本地 Hands 都按需启用。只处理云端日程的助手，用一个主 Agent 和远程服务就可以开始。
+图中的云端个人助手将 `DurableRuntime` 嵌入应用进程。团队可以自行部署该应用，也可以使用 [Managed Agents](/dev/zh/docs/durable/applications/managed-agents) 平台。子 Agent 分工和设备上的 Hands 都按需启用。只处理云端日程的助手，用一个主 Agent 和远程服务就可以开始。
 
 ## 同一个助手可以有多段对话
 

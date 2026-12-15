@@ -230,6 +230,15 @@ public final class DurableTurn {
         return control(requestId, ControlKind.SIGNAL, key, value, 0);
     }
 
+    /** Manual responses still accepted at read time. Another client may respond before you do. */
+    public List<Interaction> answerableInteractions() {
+        return List.of(
+                DurableJson.convert(
+                        thread.call("interactions", "turnId", id, "answerableOnly", true),
+                        Interaction[].class));
+    }
+
+    /** All pending interactions, including automatic work and replies awaiting application. */
     public List<Interaction> pendingInteractions() {
         return List.of(
                 DurableJson.convert(

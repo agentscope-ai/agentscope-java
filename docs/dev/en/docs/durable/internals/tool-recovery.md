@@ -64,6 +64,14 @@ The execution side records a dispatch attempt before it crosses the external cal
 
 `UNKNOWN` means evidence is insufficient to decide the outcome. Reliable queries, idempotent start, and cancellation reduce the need for manual intervention. See [Tool execution and result delivery](/dev/en/docs/durable/features/interruption-recovery#tool-execution-and-result-delivery) for verification APIs.
 
+### Observe a job after Hands replacement
+
+The Hands ledger counts `UNKNOWN` observations per execution, including identical responses and observations from replacement Workers. By default, automatic checks pause after eight consecutive recorded observations. An authorized operator can reconcile the original execution with evidence. The first cancellation resets the counter for subsequent checks.
+
+With `SandboxBindings`, Workers must share the execution ledger and binding records and have access to the same physical Sandbox. A replacement uses `SandboxClient.resume`, verifies the resource identity and workspace marker, and queries the job using the original handle. Read retained output by byte offset with `output(request, offset)`. Live previews can be lost.
+
+The example uses `LocalSandboxClient` to run local processes. Copying the directory cannot migrate a running process. For remote deployments, verify provider reconnection, command survival, keepalive, and deletion policies. If the instance or operation journal is lost, verify the external outcome before repeating any side effects.
+
 ## How phased tools save progress
 
 In the [refund example](/dev/en/docs/durable/features/tool-execution#define-a-resumable-tool), `defineTask` defines phase handlers. `defineTool` binds them to a tool schema and allowed child operations. `ToolPhaseRunner` advances phases under the original tool call. Each phase belongs to the same Turn without a separate workflow.
