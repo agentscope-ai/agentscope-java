@@ -79,6 +79,7 @@ public final class CachingEmbeddingModel implements EmbeddingModel {
                     }
                     return cache.retrieve(key.get())
                             .onErrorResume(IOException.class, CachingEmbeddingModel::skipCache)
+                            .filter(this::isCacheable)
                             .map(vector -> new EmbeddingResponse(vector, EmbeddingUsage.CACHE_HIT))
                             .switchIfEmpty(Mono.defer(() -> embedAndStore(block, key.get())));
                 });
@@ -89,7 +90,7 @@ public final class CachingEmbeddingModel implements EmbeddingModel {
                 .flatMap(
                         response -> {
                             double[] vector = response.getEmbedding();
-                            if (vector == null || vector.length == 0) {
+                            if (!isCacheable(vector)) {
                                 return Mono.just(response);
                             }
                             return cache.store(key, vector)
@@ -97,6 +98,14 @@ public final class CachingEmbeddingModel implements EmbeddingModel {
                                             IOException.class, CachingEmbeddingModel::skipCache)
                                     .thenReturn(response);
                         });
+    }
+
+    private boolean isCacheable(double[] vector) {
+        if (vector == null || vector.length == 0) {
+            return false;
+        }
+        int dimensions = getDimensions();
+        return dimensions <= 0 || vector.length == dimensions;
     }
 
     private static <T> Mono<T> skipCache(IOException error) {

@@ -82,6 +82,8 @@ Implement `EmbeddingModel` to add your own.
 
 Caching is off by default. To reuse vectors across runs, replace step 3 of the quickstart with the following code. The cache keeps at most 10,000 files and 256 MiB. It evicts least recently used entries first and skips a vector larger than the size limit. Pass `null` for either limit to leave it unbounded.
 
+Limits apply when you store a vector. A file count of zero clears cached vectors on the next write. A size of zero rejects new writes but still enforces the file count limit. You can read any entries that remain.
+
 ```java
 import io.agentscope.core.embedding.CachingEmbeddingModel;
 import io.agentscope.core.embedding.FileEmbeddingCache;
@@ -101,6 +103,8 @@ SimpleKnowledge knowledge = SimpleKnowledge.builder()
 ```
 
 The key includes the model implementation, name, dimensions, exact text or inline Base64 image/data content, and the configuration map. Include a stable deployment identifier and every other setting that affects the vector, such as the model revision. Keep credentials out of the map. URL references and other unsupported inputs go directly to the model.
+
+When the model reports a positive dimension, the cache ignores stored vectors of any other length. If the provider returns a vector of the wrong length, the caller receives the original response and the cache skips the write.
 
 On a hit, `EmbeddingResponse.isCacheHit()` and `EmbeddingUsage.isCacheHit()` return `true`. The listener receives zero input tokens, total tokens and provider time. On a miss, the original usage passes through. If the provider omits usage, the listener is skipped for that call.
 

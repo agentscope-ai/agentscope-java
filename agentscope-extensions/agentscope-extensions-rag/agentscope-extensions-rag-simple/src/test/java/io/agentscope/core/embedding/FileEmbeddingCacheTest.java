@@ -20,10 +20,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.util.Arrays;
@@ -31,7 +35,10 @@ import java.util.List;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 @Tag("unit")
@@ -114,19 +121,43 @@ class FileEmbeddingCacheTest {
         assertArrayEquals(VECTOR, cache.retrieve(C).block());
     }
 
-    @Test
-    void oversizedWriteStillEnforcesTheFileCountAfterReopening() throws IOException {
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void oversizedWriteStillEnforcesTheFileCountAfterReopening(int maxSizeMB) throws IOException {
         FileEmbeddingCache original = new FileEmbeddingCache(directory);
         double[] oversized = new double[131072];
         original.store(A, VECTOR).block();
         original.store(B, oversized).block();
         Files.setLastModifiedTime(file(A), FileTime.fromMillis(1000));
 
-        FileEmbeddingCache reduced = new FileEmbeddingCache(directory, 1, 1);
+        FileEmbeddingCache reduced = new FileEmbeddingCache(directory, 1, maxSizeMB);
         reduced.store(C, oversized).block();
 
         // Reject C and evict A by count. The rejected write must not evict B by size.
         assertEquals(List.of(file(B)), files());
+        assertArrayEquals(oversized, reduced.retrieve(B).block());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 131072})
+    void zeroFileCountEvictsExistingVectorsOnStore(int length) throws IOException {
+        FileEmbeddingCache original = new FileEmbeddingCache(directory);
+        original.store(A, VECTOR).block();
+        original.store(B, VECTOR).block();
+        Path unrelated = Files.writeString(directory.resolve("other.emb"), "keep");
+
+        FileEmbeddingCache reduced = new FileEmbeddingCache(directory, 0, 1);
+        assertArrayEquals(VECTOR, reduced.retrieve(A).block());
+        reduced.store(B, new double[length]).block();
+        assertEquals(List.of(unrelated), files());
+    }
+
+    @Test
+    void zeroSizeRejectsReplacementButKeepsExistingVectorReadable() {
+        new FileEmbeddingCache(directory).store(A, VECTOR).block();
+        FileEmbeddingCache reduced = new FileEmbeddingCache(directory, null, 0);
+        reduced.store(A, new double[] {9}).block();
+        assertArrayEquals(VECTOR, reduced.retrieve(A).block());
     }
 
     @Test
@@ -161,6 +192,37 @@ class FileEmbeddingCacheTest {
         StepVerifier.create(cache.store(B, VECTOR)).expectError(IOException.class).verify();
         assertEquals(2, files().size());
         assertTrue(Files.exists(file(B).resolve("keep")));
+    }
+
+    @Test
+    void evictionContinuesWhenAnotherProcessDeletesAListedFile() throws IOException {
+        FileEmbeddingCache original = new FileEmbeddingCache(directory);
+        original.store(A, VECTOR).block();
+        original.store(B, VECTOR).block();
+        Files.setLastModifiedTime(file(B), FileTime.fromMillis(1000));
+        FileEmbeddingCache reduced = new FileEmbeddingCache(directory, 1, null);
+        Path listed = file(A);
+
+        // Run the scan on this thread so the deletion occurs exactly before the attribute read.
+        var immediate = Schedulers.immediate();
+        try (var schedulers = mockStatic(Schedulers.class, CALLS_REAL_METHODS);
+                var files = mockStatic(Files.class, CALLS_REAL_METHODS)) {
+            schedulers.when(Schedulers::boundedElastic).thenReturn(immediate);
+            files.when(
+                            () ->
+                                    Files.readAttributes(
+                                            listed,
+                                            BasicFileAttributes.class,
+                                            LinkOption.NOFOLLOW_LINKS))
+                    .thenAnswer(
+                            invocation -> {
+                                Files.delete(listed);
+                                return invocation.callRealMethod();
+                            });
+            reduced.store(C, VECTOR).block();
+            files.verify(() -> Files.delete(listed));
+        }
+        assertEquals(List.of(file(C)), files());
     }
 
     @Test

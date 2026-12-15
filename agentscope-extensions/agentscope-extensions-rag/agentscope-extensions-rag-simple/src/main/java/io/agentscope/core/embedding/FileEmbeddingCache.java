@@ -22,6 +22,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -64,7 +65,9 @@ public final class FileEmbeddingCache implements EmbeddingCache {
     }
 
     /**
-     * Creates a cache with independent limits. Zero disables caching.
+     * Creates a cache with independent limits enforced on writes. A zero file count evicts
+     * all entries on the next store. A zero size rejects writes but leaves entries within
+     * the file count limit readable.
      *
      * @param directory directory used for embedding files
      * @param maxFileCount maximum number of files, or null for no limit
@@ -84,10 +87,10 @@ public final class FileEmbeddingCache implements EmbeddingCache {
     @Override
     public Mono<Void> store(String key, double[] embedding) {
         Path target = file(key);
-        if (maxFileCount == 0 || maxBytes == 0 || embedding.length == 0) {
+        if (embedding.length == 0) {
             return Mono.empty();
         }
-        if (sizeOf(embedding.length) > maxBytes) {
+        if (maxFileCount == 0 || sizeOf(embedding.length) > maxBytes) {
             if (maxFileCount == Integer.MAX_VALUE) {
                 return Mono.empty();
             }
@@ -133,9 +136,7 @@ public final class FileEmbeddingCache implements EmbeddingCache {
         Path path = file(key);
         return locked(
                 () -> {
-                    if (maxFileCount == 0
-                            || maxBytes == 0
-                            || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
                         return null;
                     }
                     double[] vector;
@@ -212,9 +213,15 @@ public final class FileEmbeddingCache implements EmbeddingCache {
                             .matches()) {
                         continue;
                     }
-                    var attrs =
-                            Files.readAttributes(
-                                    path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    BasicFileAttributes attrs;
+                    try {
+                        attrs =
+                                Files.readAttributes(
+                                        path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    } catch (NoSuchFileException e) {
+                        // Another process may have evicted the file since it was listed.
+                        continue;
+                    }
                     if (attrs.isRegularFile()) {
                         entries.add(new Entry(path, attrs.lastModifiedTime(), attrs.size()));
                     }

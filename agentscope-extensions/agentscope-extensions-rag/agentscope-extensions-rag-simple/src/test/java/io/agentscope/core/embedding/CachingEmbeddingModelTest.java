@@ -88,6 +88,44 @@ class CachingEmbeddingModelTest {
     }
 
     @Test
+    void returnsMismatchedProviderResponseWithoutCachingIt() {
+        FileEmbeddingCache cache = new FileEmbeddingCache(directory);
+        var cached = new CachingEmbeddingModel(provider, cache, Map.of());
+        EmbeddingResponse mismatch = new EmbeddingResponse(new double[] {9}, USAGE);
+        provider.result = Mono.just(mismatch);
+        assertSame(mismatch, cached.embed(TEXT).block());
+        assertNull(cache.retrieve(cached.cacheKey(TEXT).orElseThrow()).block());
+
+        EmbeddingResponse recovered = new EmbeddingResponse(new double[] {1, 2}, USAGE);
+        provider.result = Mono.just(recovered);
+        assertSame(recovered, cached.embed(TEXT).block());
+        assertTrue(cached.embed(TEXT).block().isCacheHit());
+        assertEquals(2, provider.calls.get());
+    }
+
+    @Test
+    void replacesCachedVectorWithWrongDimensionsOnMiss() {
+        FileEmbeddingCache cache = new FileEmbeddingCache(directory);
+        var cached = new CachingEmbeddingModel(provider, cache, Map.of());
+        cache.store(cached.cacheKey(TEXT).orElseThrow(), new double[] {9}).block();
+
+        assertSame(USAGE, cached.embed(TEXT).block().getUsage());
+        EmbeddingResponse hit = cached.embed(TEXT).block();
+        assertTrue(hit.isCacheHit());
+        assertArrayEquals(new double[] {1, 2}, hit.getEmbedding());
+        assertEquals(1, provider.calls.get());
+    }
+
+    @Test
+    void cachesVectorsWhenDimensionsAreUnspecified() {
+        var unspecified = new FakeModel("test", -1);
+        var cached = model(unspecified, Map.of());
+        assertFalse(cached.embed(TEXT).block().isCacheHit());
+        assertTrue(cached.embed(TEXT).block().isCacheHit());
+        assertEquals(1, unspecified.calls.get());
+    }
+
+    @Test
     void distinguishesMissingAndRealZeroUsageFromCacheHitsAndReadsLegacyJson() throws IOException {
         ObjectMapper mapper = new ObjectMapper();
         String legacy = "{\"inputTokens\":0,\"totalTokens\":0,\"time\":0.0}";
