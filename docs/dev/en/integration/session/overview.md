@@ -54,18 +54,25 @@ For detailed usage and code examples, see each store's documentation:
 
 ## Save progress for one SOP run
 
-For a standard operating procedure (SOP), save a `SopRunState` under a separate key for each run. It tracks progress independently of each agent's conversation. The run derives its phase from the ordered `SopStepRunState` entries.
+Define a standard operating procedure (SOP) once with `Sop`. It fixes the order of the steps and can be reused across runs. In this example, `draft` and `review` are instances of your `SopStepBase` subclasses. Both use the default `SopStepRunState` type.
+
+Create fresh step states in the same order for each run. Save the `SopRunState` under a separate key so that each run's progress stays independent of other runs and the agents' conversations. The run derives its phase from its step states.
 
 ```java
+import io.agentscope.core.sop.Sop;
 import io.agentscope.core.sop.state.SopPhase;
 import io.agentscope.core.sop.state.SopRunState;
 import io.agentscope.core.sop.state.SopStepRunState;
 import java.util.List;
 
-var step = new SopStepRunState();
+var report = new Sop("report", List.of(draft, review));
+var states = report.steps().stream().map(s -> new SopStepRunState()).toList();
+var run = new SopRunState(List.of(), states);
+var step = run.steps().get(0);
 step.setPhase(SopPhase.AWAITING);
-var run = new SopRunState(List.of(), List.of(step));
-stateStore.save("alice", "session-1", "sop-report-1", run);
+stateStore.save("alice", "session-1", "sop-report-" + run.id(), run);
 ```
 
 When a step is waiting, `step.getSubmission() == null` means the executor has yet to submit its work. An empty list counts as a submission, so verification can continue without repeating the work.
+
+Inside `SopStepBase.streamEvents`, call `record(state, passed, message, verifier)` once a verdict is available. Approval completes the step and keeps its submission. Rejection clears the submission and returns the step to `PENDING` while preserving the original input and verification history. The default limit is three attempts per step.
