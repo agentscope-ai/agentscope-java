@@ -137,7 +137,7 @@ Events are the streaming counterpart of messages. While the agent runs, it emits
 
 ### Event lifecycle
 
-Every event carries `getReplyId()`, tying it to the message being assembled. Within a reply, `getBlockId()` or `getToolCallId()` acts as a correlation key for events that belong to the same content-block lifecycle. Events follow a **start → delta → end** pattern:
+Within a reply, `getBlockId()` or `getToolCallId()` acts as a correlation key for events that belong to the same content-block lifecycle. Events follow a **start → delta → end** pattern:
 
 ```mermaid
 sequenceDiagram
@@ -184,7 +184,9 @@ sequenceDiagram
     Agent->>Client: AgentEndEvent
 ```
 
-All events in one reply share the same `replyId`. Within a reply, `blockId` ties text/thinking/data block events together; `toolCallId` ties tool calls and tool results. A `blockId` is scoped to its `replyId` and does not have to be a globally unique generated ID. When a block type can have at most one lifecycle within a reply, an implementation may use a stable type key, such as a fixed key for the text block.
+In `ReActAgent`, `AgentStartEvent` and `AgentEndEvent` carry the logical reply ID available as `state.getReplyId()` in `onAgentStateReady`. Resuming after a confirmation or external tool result keeps this ID; a new reply gets a new one. Use `RuntimeContext.getRunId()` to distinguish individual invocations.
+
+Model and tool events keep their own correlation IDs. Within a model response, `blockId` ties text/thinking/data block events together; `toolCallId` ties tool calls and tool results. A `blockId` is scoped to its `replyId` and does not have to be a globally unique generated ID. When a block type can have at most one lifecycle within a reply, an implementation may use a stable type key, such as a fixed key for the text block.
 
 When a model does not provide an ID for an accumulated tool call, ReAct generates one and reuses it for that call's argument fragments and execution result. Use the ID as an opaque correlation key.
 
@@ -200,12 +202,12 @@ All events extend `AgentEvent` (`io.agentscope.core.event`), which exposes the c
 | `getSource()` | `String` | Source path identifying the originating agent. `null` for top-level agent events; a slash-separated path (e.g. `"main/researcher"`) for events forwarded from a subagent |
 | `getMetadata()` | `Map<String, Object>` | Optional key/value bag. Remote subagent forwards also set `taskId` (`AgentEvent.METADATA_TASK_ID`) to the harness / Agent Protocol task id and `parentSessionId` (`AgentEvent.METADATA_PARENT_SESSION_ID`) to the parent session when events are task-backed |
 
-Events are grouped below; unless noted otherwise, every event also carries `getReplyId()` linking it to the message being assembled.
+Events are grouped below by lifecycle.
 
 
 <Accordion title="Lifecycle events">
 
-**AgentStartEvent** — agent begins a new reply.
+**AgentStartEvent** — agent starts or resumes a reply.
 
     | Method | Type | Description |
     |--------|------|-------------|
@@ -214,7 +216,7 @@ Events are grouped below; unless noted otherwise, every event also carries `getR
     | `getName()` | `String` | Agent name |
     | `getRole()` | `String` | Agent role (default `"assistant"`) |
 
-    **AgentEndEvent** — agent finishes a reply.
+    **AgentEndEvent** — the invocation ends, including when the reply pauses for input.
 
     | Method | Type | Description |
     |--------|------|-------------|

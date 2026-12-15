@@ -457,6 +457,10 @@ class ReActAgentNewLoopReplyTest {
                 agent.streamEvents(List.of(resumeMsg)).collectList().block();
         assertNotNull(resumedEvents);
 
+        assertEquals(
+                ((AgentStartEvent) firstEvents.get(0)).getReplyId(),
+                ((AgentStartEvent) resumedEvents.get(0)).getReplyId());
+
         int iExternalResult = indexOf(resumedEvents, ExternalExecutionResultEvent.class);
         int iModelStart = indexOf(resumedEvents, ModelCallStartEvent.class);
         assertTrue(iExternalResult >= 0, "ExternalExecutionResultEvent expected");

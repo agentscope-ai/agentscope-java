@@ -832,6 +832,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     baseline.contextMutable().addAll(appended);
                 }
                 baseline.setPermissionContext(toSave.getPermissionContext());
+                baseline.setReplyId(toSave.getReplyId());
                 // The running call's pending retry transcript goes with its messages.
                 baseline.setFinalAnswerRetry(toSave.getFinalAnswerRetry());
                 long merged =
@@ -967,6 +968,21 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
     @Override
     protected Mono<Object> acquireCallExecution(
+            List<Msg> msgs, RuntimeContext rc, RunControl control) {
+        // The saved reply is only known after admission and state restoration. Never pre-read
+        // the slot here: a queued invocation could see the preceding call's stale checkpoint.
+        return prepareCallExecution(msgs, rc, control)
+                .transformDeferredContextual(
+                        (acquisition, view) -> {
+                            ReplyEvents reply = view.getOrDefault(ReplyEvents.class, null);
+                            return reply == null
+                                    ? acquisition
+                                    : acquisition.doOnNext(
+                                            scope -> reply.start((CallExecution) scope));
+                        });
+    }
+
+    private Mono<Object> prepareCallExecution(
             List<Msg> msgs, RuntimeContext rc, RunControl control) {
         if (threadJournalStore == null || !journalEnabled) {
             if (rc != null && rc.get(ModelInvocation.class) != null)
@@ -1122,6 +1138,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         // per-call scope (carried on the Reactor Context); the instance field is only a
         // side-channel default for out-of-call accessors.
         CallExecution scope = activateSlotForContext(ctx);
+        if (scope.startsNewReply(ctx, msgs)) {
+            scope.state.setReplyId(null); // Allocate before state-ready middleware observes it.
+        }
         // Expose the call-scoped AgentState on the RuntimeContext so middlewares / tools resolve
         // the active session's state via rc.getAgentState() (call-scoped, concurrency-safe)
         // rather than agent.getAgentState() (not call-scoped under concurrency).
@@ -1660,18 +1679,33 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 .thenMany(events);
     }
 
+    /** Capture the id at admission: the next queued call may already own the state at close. */
+    private final class ReplyEvents {
+        private final FluxSink<AgentEvent> sink;
+        private volatile String replyId;
+
+        private ReplyEvents(FluxSink<AgentEvent> sink) {
+            this.sink = sink;
+        }
+
+        private void start(CallExecution scope) {
+            replyId = scope.state.getReplyId();
+            sink.next(new AgentStartEvent(scope.sessionId, replyId, getName()));
+        }
+
+        private void finish() {
+            if (replyId != null) sink.next(new AgentEndEvent(replyId));
+            sink.complete();
+        }
+    }
+
     private Flux<AgentEvent> buildIdentifiedAgentStream(
             List<Msg> msgs, RuntimeContext context, Function<List<Msg>, Mono<Msg>> doCallFn) {
-        String replyId = UUID.randomUUID().toString().replace("-", "");
         Function<AgentInput, Flux<AgentEvent>> core =
                 input ->
                         Flux.<AgentEvent>create(
                                 sink -> {
-                                    sink.next(
-                                            new AgentStartEvent(
-                                                    threadKey(context).sessionId(),
-                                                    replyId,
-                                                    getName()));
+                                    var reply = new ReplyEvents(sink);
                                     reactor.util.context.Context subscriberCtx =
                                             reactor.util.context.Context.of(sink.contextView());
 
@@ -1695,7 +1729,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             subscriberCtx.hasKey(SubagentEventBus.CONTEXT_KEY);
                                     Disposable lifecycleDisposable =
                                             lifecycle
-                                                    .contextWrite(c -> c.put(EVENT_SINK_KEY, sink))
+                                                    .contextWrite(
+                                                            c ->
+                                                                    c.put(EVENT_SINK_KEY, sink)
+                                                                            .put(
+                                                                                    ReplyEvents
+                                                                                            .class,
+                                                                                    reply))
                                                     .contextWrite(
                                                             c ->
                                                                     isSubagentBusPath
@@ -1706,12 +1746,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                                     (AgentEventEmitter)
                                                                                             sink
                                                                                                     ::next))
-                                                    .doFinally(
-                                                            signal -> {
-                                                                sink.next(
-                                                                        new AgentEndEvent(replyId));
-                                                                sink.complete();
-                                                            })
+                                                    .doFinally(signal -> reply.finish())
                                                     .contextWrite(subscriberCtx)
                                                     .subscribe(
                                                             finalMsg ->
@@ -2826,6 +2861,25 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                         }
                         sink.next(item);
                     });
+        }
+
+        private boolean startsNewReply(RuntimeContext context, List<Msg> msgs) {
+            if (state.isShutdownInterrupted()) return false;
+            var recorder = InvocationRecorder.from(context);
+            if (recorder != null
+                    && recorder.continuesTurn()
+                    && (context.getTurnId() != null || !opensNewUserTurn(msgs))) {
+                // A host can resume the same Turn without a pending tool, even at finalization.
+                return false;
+            }
+            var pending = MessageUtils.pendingToolUseIds(state.contextMutable());
+            if (pending.isEmpty()) return true;
+            // Keep the pending reply through confirmations, external results and empty retries.
+            // Only recovery with new input abandons an orphaned batch and starts a new reply.
+            return enablePendingToolRecovery
+                    && opensNewUserTurn(msgs)
+                    && askingToolCalls(pending).isEmpty()
+                    && msgs.stream().noneMatch(m -> m.hasContentBlocks(ToolResultBlock.class));
         }
 
         private Mono<Msg> doCallInner(List<Msg> msgs) {

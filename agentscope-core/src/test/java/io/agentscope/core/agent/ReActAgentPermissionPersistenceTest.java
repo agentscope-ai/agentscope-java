@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventEmitter;
+import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.event.RequireUserConfirmEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
@@ -61,6 +62,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -104,10 +106,13 @@ class ReActAgentPermissionPersistenceTest {
                     f.legacy.save("permission-user", "permission-session", "agent_state", latest);
                 };
         if (conflictBeforePrompt) f.beforeSuspensionSave = concurrentWrite;
+        var replyId = new AtomicReference<String>();
         try (var agent = f.agent(true)) {
             agent.streamEvents(List.of(), context())
                     .doOnNext(
                             event -> {
+                                if (event instanceof AgentStartEvent start)
+                                    replyId.set(start.getReplyId());
                                 if (!conflictBeforePrompt
                                         && event instanceof RequireUserConfirmEvent)
                                     concurrentWrite.run();
@@ -123,6 +128,7 @@ class ReActAgentPermissionPersistenceTest {
                                 "agent_state",
                                 AgentState.class)
                         .orElseThrow();
+        assertEquals(replyId.get(), saved.getReplyId());
         assertEquals(
                 1,
                 saved.getContext().stream()
@@ -274,6 +280,7 @@ class ReActAgentPermissionPersistenceTest {
         // invocation must wait for that release rather than racing the active lease.
         if (journal) await(f.writerReleased);
         try (var resumed = f.agent(false)) {
+            String replyId = resumed.getAgentState(context()).getReplyId();
             var input =
                     Msg.builder()
                             .role(MsgRole.USER)
@@ -288,6 +295,7 @@ class ReActAgentPermissionPersistenceTest {
                             .build();
             var events =
                     resumed.streamEvents(List.of(input), context()).collectList().block(TIMEOUT);
+            assertEquals(replyId, ((AgentStartEvent) events.get(0)).getReplyId());
             assertFalse(events.stream().anyMatch(RequireUserConfirmEvent.class::isInstance));
             assertTrue(
                     MessageUtils.pendingToolUseIds(resumed.getAgentState(context()).getContext())
