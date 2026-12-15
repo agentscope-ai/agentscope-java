@@ -32,7 +32,11 @@ import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.Comparator;
 import java.util.List;
+import java.util.stream.Stream;
 
 /**
  * File system tools backed by a {@link AbstractFilesystem}, exposing read/write/edit/grep/glob
@@ -106,7 +110,7 @@ public class FilesystemTool {
     static final int MAX_LISTING_CHARS = 16000;
 
     private static String boundedListing(
-            java.util.stream.Stream<String> lines, int total, int limit, String resultLabel) {
+            Stream<String> lines, int total, int limit, String resultLabel, int offset) {
         StringBuilder out = new StringBuilder();
         var iterator = lines.iterator();
         int count = 0;
@@ -121,7 +125,7 @@ public class FilesystemTool {
             if (count++ > 0) out.append('\n');
             out.append(line);
         }
-        if (count == total) {
+        if (offset + count == total) {
             return out.toString();
         }
         String guidance =
@@ -140,6 +144,11 @@ public class FilesystemTool {
                                                 + MAX_SEARCH_LIMIT
                                                 + " reached; narrow the path/pattern to retrieve"
                                                 + " more targeted results.";
+        if ("files".equals(resultLabel) && count > 0) {
+            guidance =
+                    "Continue with offset=%s and limit=%s using the same path and pattern."
+                            .formatted(offset + count, limit);
+        }
         return out
                 + "\n[Results truncated: showing "
                 + count
@@ -440,7 +449,8 @@ public class FilesystemTool {
                         matches.stream().map(m -> m.path() + ":" + m.line() + ":" + m.text()),
                         matches.size(),
                         effectiveLimit,
-                        "matches"));
+                        "matches",
+                        0));
     }
 
     /** Search using the default result limit. */
@@ -455,8 +465,8 @@ public class FilesystemTool {
             description =
                     "Find files by name using a glob pattern (e.g., **/*.java). Use this to locate"
                             + " files by path/name; use grep_files instead to search file"
-                            + " contents. Returns at most 200 files by default to keep tool"
-                            + " output bounded.")
+                            + " contents. Returns newest files first (ties and unknown times by"
+                            + " path), 200 by default. Use offset to continue a truncated listing.")
     public ToolResultBlock globFiles(
             RuntimeContext runtimeContext,
             @ToolParam(name = "pattern", description = "Glob pattern (e.g., **/*.java)")
@@ -472,8 +482,18 @@ public class FilesystemTool {
                                     "Maximum files to return (default/recommended: 200; hard"
                                             + " maximum: 1000)",
                             required = false)
-                    Integer limit) {
+                    Integer limit,
+            @ToolParam(
+                            name = "offset",
+                            description = "Number of matching files to skip (default: 0)",
+                            required = false)
+                    Integer offset) {
         int effectiveLimit = effectiveLimit(limit, DEFAULT_GLOB_LIMIT);
+        int start = offset == null ? 0 : offset;
+        if (start < 0) {
+            return ToolResultBlock.error("offset must be non-negative")
+                    .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
+        }
         if (effectiveLimit < 1) {
             return ToolResultBlock.error("limit must be greater than 0")
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
@@ -486,12 +506,13 @@ public class FilesystemTool {
                     normalizedPath == null || normalizedPath.isBlank() ? "." : normalizedPath);
         }
         List<FileInfo> files = r.matches();
-        if (files == null || files.isEmpty()) {
+        if (files == null || start >= files.size()) {
             return ToolResultBlock.success("No matching files found");
         }
         return ToolResultBlock.success(
                 boundedListing(
-                        files.stream()
+                        newestFirst(files)
+                                .skip(start)
                                 .map(
                                         f ->
                                                 f.path()
@@ -500,7 +521,35 @@ public class FilesystemTool {
                                                                 : " (" + f.size() + " bytes)")),
                         files.size(),
                         effectiveLimit,
-                        "files"));
+                        "files",
+                        start));
+    }
+
+    // Keep backend order intact for other callers, such as skill discovery.
+    private static Stream<FileInfo> newestFirst(List<FileInfo> files) {
+        record Entry(FileInfo file, Instant time) {}
+        return files.stream()
+                .map(file -> new Entry(file, modifiedTime(file.modifiedAt())))
+                .sorted(
+                        Comparator.comparing(
+                                        Entry::time,
+                                        Comparator.nullsLast(Comparator.reverseOrder()))
+                                .thenComparing(entry -> entry.file().path()))
+                .map(Entry::file);
+    }
+
+    private static Instant modifiedTime(String value) {
+        try {
+            return value == null || value.isBlank() ? null : Instant.parse(value);
+        } catch (DateTimeParseException ignored) {
+            return null;
+        }
+    }
+
+    /** Search from the first result using the given limit. */
+    public ToolResultBlock globFiles(
+            RuntimeContext runtimeContext, String pattern, String path, Integer limit) {
+        return globFiles(runtimeContext, pattern, path, limit, null);
     }
 
     /** Search using the default result limit. */
@@ -543,6 +592,7 @@ public class FilesystemTool {
                                                                 : " (" + f.size() + " bytes)")),
                         infos.size(),
                         MAX_LISTING_ENTRIES,
-                        "entries"));
+                        "entries",
+                        0));
     }
 }

@@ -15,12 +15,14 @@
  */
 package io.agentscope.harness.agent.filesystem.sandbox;
 
+import static io.agentscope.harness.agent.tool.ToolResultAssertions.assertText;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -31,6 +33,7 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.tool.FilesystemTool;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -157,6 +160,23 @@ class BaseSandboxFilesystemTest {
             assertEquals(
                     List.of("/workspace/README.md", "/workspace/docs/guide.md"),
                     result.matches().stream().map(FileInfo::path).collect(Collectors.toList()));
+        }
+
+        @Test
+        void globFiles_sortsByTimeWithPathFallback() {
+            var fs =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse("b\t2\t-\nz\t3\t200\na\nx\t1\t100\n", 0, false));
+            var result = new FilesystemTool(fs).globFiles(RT, "*", "/");
+            assertEquals(
+                    "z (3 bytes)\nx (1 bytes)\na (0 bytes)\nb (2 bytes)",
+                    assertText(result, ToolResultState.SUCCESS));
+        }
+
+        @Test
+        void glob_rejectsIncompleteSandboxListing() {
+            var fs = new FixedResponseFilesystem(new ExecuteResponse("a\t2\t100\nb", 0, true));
+            assertFalse(fs.glob(RT, "*", "/").isSuccess());
         }
 
         @Test

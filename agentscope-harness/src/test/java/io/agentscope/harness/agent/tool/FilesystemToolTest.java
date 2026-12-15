@@ -46,12 +46,15 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -402,6 +405,58 @@ class FilesystemToolTest {
     }
 
     @Test
+    void globFiles_local_sortsBeforePagingAndBreaksTiesByPath(@TempDir Path root) throws Exception {
+        for (String name : List.of("z", "a", "recent")) {
+            Path file = Files.writeString(root.resolve(name), name);
+            Files.setLastModifiedTime(
+                    file, FileTime.fromMillis(name.equals("recent") ? 2000 : 1000));
+        }
+        tool = new FilesystemTool(new LocalFilesystem(root));
+        String first = textOf(tool.globFiles(RT, "*", ".", 2, 0));
+        assertTrue(first.startsWith("recent (6 bytes)\na (1 bytes)\n"), first);
+        assertTrue(first.contains("offset=2 and limit=2"), first);
+        assertEquals("z (1 bytes)", textOf(tool.globFiles(RT, "*", ".", 2, 2)));
+        assertEquals(
+                "No matching files found",
+                textOf(tool.globFiles(RT, "*", ".", 2, Integer.MAX_VALUE)));
+    }
+
+    @Test
+    void globFiles_remote_comparesInstantsAndFallsBackToPathForUnknownTimes() {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("test");
+        store.put(ns, "/b", Map.of("content", "b"));
+        store.put(ns, "/a", Map.of("content", "a", "modified_at", "unknown"));
+        store.put(ns, "/x", Map.of("content", "x", "modified_at", "2026-01-01T08:00:00+08:00"));
+        store.put(ns, "/z", Map.of("content", "z", "modified_at", "2026-01-01T00:00:00.123Z"));
+        tool = new FilesystemTool(new RemoteFilesystem(store, ns));
+        assertEquals(
+                "/z (1 bytes)\n/x (1 bytes)\n/a (1 bytes)\n/b (1 bytes)",
+                textOf(tool.globFiles(RT, "*", "/")));
+    }
+
+    @Test
+    void globFiles_characterLimit_resumesAtFirstOmittedResult() {
+        String path = "b".repeat(9000);
+        when(filesystem.glob(RT, "*", "."))
+                .thenReturn(
+                        GlobResult.success(
+                                List.of(
+                                        FileInfo.ofFile("a".repeat(9000), 1, ""),
+                                        FileInfo.ofFile(path, 2, ""))));
+        assertTrue(textOf(tool.globFiles(RT, "*", ".", 10, null)).contains("offset=1"));
+        assertEquals(path + " (2 bytes)", textOf(tool.globFiles(RT, "*", ".", 10, 1)));
+    }
+
+    @Test
+    void globFiles_negativeOffset_rejectsBeforeSearch() {
+        var result = tool.globFiles(RT, "*", ".", null, -1);
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertErrorKind(result, ToolErrorKind.INVALID_ARGUMENT, null);
+        verifyNoInteractions(filesystem);
+    }
+
+    @Test
     void globFiles_omittedLimit_appliesServerDefaultAndReportsTruncation() {
         when(filesystem.glob(RT, "**/*.txt", "."))
                 .thenReturn(GlobResult.success(files(FilesystemTool.DEFAULT_GLOB_LIMIT + 1)));
@@ -438,6 +493,10 @@ class FilesystemToolTest {
 
             assertTrue(properties.containsKey("limit"));
             assertFalse(required.contains("limit"));
+            if (toolName.equals("glob_files")) {
+                assertTrue(properties.containsKey("offset"));
+                assertFalse(required.contains("offset"));
+            }
         }
     }
 
@@ -568,7 +627,7 @@ class FilesystemToolTest {
 
     private static List<FileInfo> files(int count) {
         return IntStream.range(0, count)
-                .mapToObj(i -> FileInfo.ofFile("file-" + i + ".txt", i, ""))
+                .mapToObj(i -> FileInfo.ofFile("file-" + i + ".txt", i, count - i))
                 .toList();
     }
 }

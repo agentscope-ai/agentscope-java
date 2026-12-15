@@ -701,7 +701,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         + escapedPattern
                         + " 2>/dev/null | sort | while IFS= read -r f; do "
                         + "  size=$(stat -c '%s' \"$f\" 2>/dev/null || echo 0); "
-                        + "  mtime=$(stat -c '%Y' \"$f\" 2>/dev/null || echo 0); "
+                        + "  mtime=$(stat -c '%Y' \"$f\" 2>/dev/null || echo -); "
                         + "  printf '%s\\t%s\\t%s\\n' \"$f\" \"$size\" \"$mtime\"; "
                         + "done";
 
@@ -709,6 +709,9 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         if (!result.isSuccess()) {
             return GlobResult.fail(
                     executeFailureMessage(result, "globbing", path != null ? path : "/"));
+        }
+        if (result.truncated()) {
+            return GlobResult.fail("Sandbox listing truncated. Narrow the path or pattern.");
         }
         String output = result.output() != null ? result.output().strip() : "";
 
@@ -725,8 +728,15 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             if (parts.length >= 3) {
                 String filePath = parts[0].trim();
                 long size = parseLongSafe(parts[1]);
-                long mtimeMs = parseEpochSeconds(parts[2]);
-                entries.add(FileInfo.ofFile(filePath, size, mtimeMs));
+                try {
+                    entries.add(
+                            FileInfo.ofFile(
+                                    filePath,
+                                    size,
+                                    Math.multiplyExact(Long.parseLong(parts[2]), 1000L)));
+                } catch (NumberFormatException | ArithmeticException ignored) {
+                    entries.add(FileInfo.ofFile(filePath, size, ""));
+                }
             } else {
                 entries.add(FileInfo.ofFile(line.trim(), 0, ""));
             }

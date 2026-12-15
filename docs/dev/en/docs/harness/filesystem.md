@@ -490,6 +490,8 @@ All file tools call through the `AbstractFilesystem` interface, passing the curr
 | Shared store | `CompositeFilesystem`: routed paths go through KV overlay (remote upper + local template lower); others go local |
 | Sandbox | All file operations forwarded into the sandbox container |
 
+`glob_files` lists the most recently modified files first. Ties are ordered by path. Files with missing or invalid timestamps come last, also in path order. The optional `offset` skips that many matches (default `0`). The default `limit` is 200 and the maximum is 1,000. If the result is truncated, reuse the same path and pattern with the suggested offset. It accounts for the character limit, so a page can contain fewer files than requested.
+
 ### Shell execution (execute)
 
 | Mode | Shell available? | Where it runs |
