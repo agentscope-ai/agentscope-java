@@ -368,6 +368,46 @@ HarnessAgent agent = HarnessAgent.builder()
 
 读链是 workspace → 项目写层 → 共享项目。上层已有同名副本时它会遮蔽项目写层，所以 `write`/`edit`/`upload`/`move` 会拒绝并报出该副本的时间戳与大小。
 
+#### 将用户文件与内部工作区分离
+
+`toolFilesystem(AbstractFilesystem)` 可以为内置文件工具单独配置后端。不设置时，文件工具继续使用工作区文件系统，原有 overlay 行为保持不变。设置后，`read_file`、`write_file`、`edit_file`、`list_files`、`grep_files`、`glob_files`、用户 `@path` 附件和 `deliver_artifact` 都使用这个后端。路径原样传给它；Harness 不会剥离内部 workspace 前缀，也不会在读取失败后回退到内部工作区。
+
+内部工作区应位于所有工具可达根目录之外。例如，本地多用户服务可以使用独立用户文件树，并按每次调用中已认证的用户身份划分命名空间：
+
+```java
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
+import io.agentscope.harness.agent.workspace.PathPolicy;
+import java.nio.file.Path;
+import java.util.List;
+
+NamespaceFactory userNamespace = rc -> {
+    String userId = rc.getUserId(); // 由宿主应用提供已认证的用户身份
+    if (userId == null || !userId.matches("[A-Za-z0-9_-]+")) {
+        throw new SecurityException("Authenticated user ID required");
+    }
+    return List.of(userId);
+};
+LocalFilesystem userFiles = new LocalFilesystem(
+        Path.of("/srv/user-files"), LocalFsMode.ROOTED,
+        PathPolicy.empty(), 10, userNamespace).namespaceBoundary(true);
+
+HarnessAgent agent = HarnessAgent.builder()
+        .model(model)
+        .workspace(Path.of("/srv/agent-runtime"))
+        .toolFilesystem(userFiles)
+        .disableShellTool()
+        .build();
+```
+
+`userId=alice` 时，相对文件路径解析到 `/srv/user-files/alice` 下。后端执行绝对路径与命名空间边界检查，包括符号链接；硬链接和宿主同时替换路径不在这套路径模型的防护范围内。不要把运行时数据放进用户允许访问的目录。自定义后端应自行执行访问策略，并从每个操作的 `RuntimeContext` 获取身份；内置和声明式子 agent 会继承同一个后端实例。
+
+记忆、会话日志、技能仓库等内部服务继续使用 workspace 文件系统。技能正文和引用资源仍通过 `load_skill_through_path` 加载。超大工具结果的文字则保存到工具文件系统，使返回的 `read_file` 路径可以直接读回，而无需重新开放 workspace。切换该配置不会迁移历史记录中已有的 workspace 归档指针。
+
+这个配置只约束上述文件访问入口。Shell 保持原有后端；可以像示例一样禁用，或另行配置隔离的命令执行环境。记忆工具仍需显式启用，工作区上下文注入保持原有配置，因此禁止任意文件访问不等于对模型隐藏有意提供的记忆或技能内容。自定义工具仍需自行约束文件访问。
+
 #### 示例场景：本地开发助手
 
 ```java
