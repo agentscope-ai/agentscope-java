@@ -307,6 +307,31 @@ run.cancel();
 
 </Accordion>
 
+## 错误分类（Error Classification）
+
+`agentscope-core` 在 `io.agentscope.core.exception` 中提供了与模型提供商解耦的错误分类契约，包括 `ErrorClassifier`、`ErrorType`、`ErrorInfo` 以及受众异常基类 `DeveloperOrientedException` 和 `AgentOrientedException`。调用方可在捕获 `call()` / `streamEvents()` 或回复前准备阶段的异常时显式调用分类器（当前阶段不会自动写入回复消息或终止事件）：
+
+```java
+import io.agentscope.core.exception.ErrorClassifier;
+import io.agentscope.core.exception.ErrorInfo;
+import io.agentscope.core.exception.ErrorType;
+
+// 对回复过程中的异常分类（未识别错误兜底为 UNKNOWN）
+ErrorInfo replyError = ErrorClassifier.classify(throwable);
+
+// 对回复开始前的准备阶段异常分类（未识别错误兜底为 SETUP）
+ErrorInfo setupError = ErrorClassifier.classifySetup(throwable);
+
+if (replyError.type() == ErrorType.RATE_LIMIT) {
+    // 基于稳定的枚举或 JSON 键（"rate_limit"）做分支处理与前端本地化
+}
+```
+
+- **稳定的 `ErrorType` 分类键（小写 JSON 值）**：`AUTHENTICATION`（`authentication`，401）、`PERMISSION`（`permission`，403）、`RATE_LIMIT`（`rate_limit`，429）、`INVALID_REQUEST`（`invalid_request`，400/404/422 及其他 4xx）、`UPSTREAM`（`upstream`，5xx）、`CONNECTION`（`connection`，无 HTTP 状态码的网络/超时/传输故障）、`INTERNAL`（`internal`，`DeveloperOrientedException`）、`SETUP`（`setup`，`classifySetup` 对未识别准备阶段错误的兜底）和 `UNKNOWN`（`unknown`，默认兜底）。
+- **无 Provider SDK 依赖的异常链探测**：`ErrorClassifier` 带防环地遍历主 cause 链、`CompositeAgentException` 成员和 suppressed 异常（主因优先于次要清理异常），提取跨核心层与第三方 SDK 异常的 HTTP 状态码（`400`–`599`）及网络/传输故障。
+- **固定安全提示与原始异常边界**：`ErrorClassifier.classify(...)` 与 `ErrorClassifier.classifySetup(...)` 仅返回按 `ErrorType` 预置的固定通用文案，不会复制原始 `Throwable.getMessage()`，避免凭据、内部地址或堆栈泄漏；直接调用 `new ErrorInfo(type, message)` 不会对调用方传入的任意字符串做清洗。
+- **受众异常基类**：`DeveloperOrientedException` 用于面向开发者的框架/契约异常（在无更高优先级 HTTP 状态码或连接错误时归类为 `INTERNAL`）；`AgentOrientedException` 用于面向 Agent 运行时自恢复的异常，与工具层的 `ToolErrorKind` 保持正交。
+
 ## 中断执行（Interrupt）
 
 下面针对 `call` / `streamEvents`。定位正在执行的 Agent 实例或 AgentRun 来中断该次调用，并在结束后释放自有资源。Durable 任务取消使用 `DurableTurn.cancel(requestId)`；中断某次原生调用不等于取消持久任务。
