@@ -100,5 +100,5 @@ AgentScope 接入原生推理循环。Spring AI 可以托管整次客户端调�
 | [快速开始](/dev/zh/docs/durable/quickstart) | 接入 Agent，提交并观察第一个 Turn。 |
 | [核心功能](/dev/zh/docs/durable/features/durable-execution) | 从持久运行开始，了解审批、会话事件和工具执行。 |
 | [生产部署架构](/dev/zh/docs/durable/deployment/in-process) | 从应用同进程部署开始，了解何时分离 Brain 与 Hands，以及如何选择 SSE/HTTP 或 RocketMQ。 |
-| 应用场景 | 用 [Managed Agents](/dev/zh/docs/durable/applications/managed-agents) 托管 Agent 服务，用 [Super Agent](/dev/zh/docs/durable/applications/super-agent) 组织多 Agent 分工，用 [Personal Agent](/dev/zh/docs/durable/applications/personal-agent) 跨设备接续个人任务。 |
+| 应用场景 | 用 [Managed Agents](/dev/zh/docs/durable/applications/managed-agents) 部署托管平台，用 [Personal Agent](/dev/zh/docs/durable/applications/personal-agent) 在本机或托管平台上接续任务，用 [Super Agent](/dev/zh/docs/durable/applications/super-agent) 组织多 Agent 分工。 |
 | [工作原理](/dev/zh/docs/durable/internals/checkpoints) | 了解 Harness 状态重建、[调度与接管](/dev/zh/docs/durable/internals/turn-scheduling)、[模型回复重放](/dev/zh/docs/durable/internals/model-recovery)、[工具结果应用](/dev/zh/docs/durable/internals/tool-recovery)和[跨实例交接](/dev/zh/docs/durable/internals/brain-and-hands)。 |

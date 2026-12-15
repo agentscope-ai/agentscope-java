@@ -182,9 +182,27 @@
                   {
                     "group": "Application scenarios",
                     "pages": [
-                      "dev/en/docs/durable/applications/managed-agents",
-                      "dev/en/docs/durable/applications/super-agent",
-                      "dev/en/docs/durable/applications/personal-agent"
+                      {
+                        "group": "Managed Agents",
+                        "pages": [
+                          "dev/en/docs/durable/applications/managed-agents",
+                          "dev/en/docs/durable/applications/managed-agents/quickstart",
+                        "dev/en/docs/durable/applications/managed-agents/resources",
+                          "dev/en/docs/durable/applications/managed-agents/sessions",
+                          "dev/en/docs/durable/applications/managed-agents/custom-service"
+                        ]
+                      },
+                      {
+                        "group": "Personal Agent",
+                        "pages": [
+                          "dev/en/docs/durable/applications/personal-agent",
+                          "dev/en/docs/durable/applications/personal-agent/local",
+                          "dev/en/docs/durable/applications/personal-agent/collaboration",
+                          "dev/en/docs/durable/applications/personal-agent/sdk",
+                          "dev/en/docs/durable/applications/personal-agent/build-client"
+                        ]
+                      },
+                      "dev/en/docs/durable/applications/super-agent"
                     ]
                   },
                   {
@@ -3717,9 +3735,27 @@
                   {
                     "group": "应用场景",
                     "pages": [
-                      "dev/zh/docs/durable/applications/managed-agents",
-                      "dev/zh/docs/durable/applications/super-agent",
-                      "dev/zh/docs/durable/applications/personal-agent"
+                      {
+                        "group": "Managed Agents",
+                        "pages": [
+                          "dev/zh/docs/durable/applications/managed-agents",
+                          "dev/zh/docs/durable/applications/managed-agents/quickstart",
+                        "dev/zh/docs/durable/applications/managed-agents/resources",
+                          "dev/zh/docs/durable/applications/managed-agents/sessions",
+                          "dev/zh/docs/durable/applications/managed-agents/custom-service"
+                        ]
+                      },
+                      {
+                        "group": "Personal Agent",
+                        "pages": [
+                          "dev/zh/docs/durable/applications/personal-agent",
+                          "dev/zh/docs/durable/applications/personal-agent/local",
+                          "dev/zh/docs/durable/applications/personal-agent/collaboration",
+                          "dev/zh/docs/durable/applications/personal-agent/sdk",
+                          "dev/zh/docs/durable/applications/personal-agent/build-client"
+                        ]
+                      },
+                      "dev/zh/docs/durable/applications/super-agent"
                     ]
                   },
                   {
