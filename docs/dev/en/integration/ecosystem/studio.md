@@ -24,7 +24,6 @@ zh_link: /dev/zh/integration/ecosystem/studio
 
 ```java
 import io.agentscope.core.studio.StudioManager;
-import io.agentscope.core.studio.StudioMessageHook;
 
 // 1) Initialize Studio connection (HTTP + WebSocket)
 StudioManager.init()
@@ -34,16 +33,23 @@ StudioManager.init()
     .initialize()
     .block();
 
-// 2) Attach StudioMessageHook so messages are pushed to Studio
+// 2) Agents created after initialization inherit the automatic Studio hook
 ReActAgent agent = ReActAgent.builder()
     .name("Assistant")
     .model(model)
-    .hook(new StudioMessageHook(StudioManager.getClient()))
     .build();
 
 // 3) Use the Agent normally; Studio mirrors the conversation
 agent.call(msg).block();
 ```
+
+## Lifecycle
+
+Call `StudioManager.shutdown()` when Studio integration is no longer needed. It unregisters and deactivates the automatic message hook, including references held by existing Agents. Reinitialization reuses that hook and switches it to the new client only after the latest initialization succeeds; an older attempt cannot activate a pending client or shut down a newer attempt. Failed or cancelled attempts release their own clients. An initialization shut down or superseded before activation signals `IllegalStateException` instead of completing successfully, so success continuations do not run. While the WebSocket handshake is pending, shutdown or supersession aborts the attempt without waiting for the network timeout; a late acknowledgement cannot activate it. Cleanup only releases a tracer installed by Studio; cancelling an attempt before activation or replacing the global tracer externally does not close that external tracer.
+
+`StudioWebSocketClient.close()` permanently closes the instance. Construct a new client to reconnect; automatic reconnection remains available until the instance is explicitly closed.
+
+Explicitly constructed `StudioMessageHook` instances are not managed by `StudioManager`; avoid attaching an additional hook when using automatic registration.
 
 ## What Studio gives you
 
@@ -64,13 +70,12 @@ agent.call(msg).block();
 
 ## When to disable
 
-In production, you usually don't want this hook attached (every call writes to Studio). Gate it via Spring profile or `@ConditionalOnProperty`:
+In production, you usually don't want Studio enabled (every call writes to Studio). Control initialization with a configuration flag and complete it before constructing Agents:
 
 ```java
-@Bean
-@ConditionalOnProperty("agentscope.studio.enabled")
-StudioMessageHook studioHook() {
+if (studioEnabled) {
     StudioManager.init().studioUrl(url).project(project).initialize().block();
-    return new StudioMessageHook(StudioManager.getClient());
 }
 ```
+
+In Spring, arrange initialization before any Agent beans are constructed. `ApplicationRunner` runs after singleton bean creation and is too late for those Agents to inherit the automatic hook.

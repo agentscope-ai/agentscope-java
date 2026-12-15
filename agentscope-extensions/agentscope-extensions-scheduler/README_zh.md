@@ -116,19 +116,32 @@ AgentConfig agentConfig = AgentConfig.builder()
     .build();
 
 // 【方式二】使用 RuntimeAgentConfig（阶段性方案）
-// 仅当需要绑定工具集时使用。RuntimeAgentConfig 是阶段性产物，主要为了现阶段允许绑定 Tools 工具集
-// 后续版本会调整 toolkit 注入的定义方式
+// 当需要绑定工具集、Hook 或 Skill 等运行时对象时使用
+// 后续版本会调整这些运行时对象的注入方式
 RuntimeAgentConfig agentConfig = RuntimeAgentConfig.builder()
     .name("MyScheduledAgent")  // Agent 名称（将作为 JobHandler 名称）
     .modelConfig(modelConfig)
     .sysPrompt("You are a helpful assistant")
     .toolkit(toolkit)  // 绑定工具集，如：发送通知、报告文件生成、数据清理等
+    .skillRepository(skillRepository)  // 挂载 Skill，可重复调用
     .build();
 
 // 注册 Agent 到调度器，让其能够被定时调度执行
 ScheduleConfig scheduleConfig = ScheduleConfig.builder().build();
 ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
 ```
+
+每次执行创建的新 Agent 都会通过动态 Skill 路径读取配置的 Repository。Repository 由调用方持有并负责关闭，共享 Repository 应支持并发读取；Scheduler 和 Agent 不会自动关闭它。Repository 不会写入 Quartz 或 XXL-Job 的调度元数据。只有持有任务 `RuntimeAgentConfig` 的 JVM 才能访问其中的 Repository 实例。
+
+使用持久化的 Quartz JobStore 时，重启后调用 `schedule(...)` 不会将已有任务重新绑定到新的 `RuntimeAgentConfig`。使用相同的任务名可能导致 Quartz 抛出 `ObjectAlreadyExistsException`。触发已持久化的任务也不会恢复模型或 Repository。
+
+定时 Agent 通过 `load_skill_through_path` 直接从内存或 Skill 原始目录读取资源，不会为代码执行创建临时副本。
+
+Agent 会在自己的 Toolkit 上安装或复用 Core 运行时加载器，调用方的 Toolkit 保持不变。请让 `load_skill_through_path` 在本地执行且不加入工具组，以便模型在 `reset_equipped_tools` 切换工具组后仍能调用它。请勿预设 `skillId` 或 `path`，否则会覆盖模型选择的技能或资源路径。其他预设参数可以保留。
+
+如果加载器被路由到外部、属于任何工具组（包括已启用的组），或预设了上述任一参数，任务会在读取 Repository 或调用模型前失败。混用静态 `SkillHook`、静态 `SkillBox` 加载器或同名自定义工具（包括 Hook 提供的工具）也会导致相同的错误。请移除冲突的注册项或重命名自定义工具。
+
+Repository 读取失败只记录警告并跳过，任务仍可能在没有 Skill 提示的情况下执行完成。定时调用不包含调用方的用户或会话上下文，Repository 返回的 Skill 默认全部可见；`SkillFilter`、`dynamicSkillsEnabled` 和 `skillCodeExecutionEnabled` 沿用 `ReActAgent` 默认值。
 
 > **注意**：注册后，需要在 XXL-Job 管理控制台中配置该 Agent 的调度策略（CRON 表达式、执行频率等），Agent 名称 `MyScheduledAgent` 将作为 JobHandler 名称在控制台中显示。
 
