@@ -16,6 +16,11 @@
 package io.agentscope.extensions.redis.store;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 import java.util.List;
 import java.util.Map;
@@ -52,6 +57,16 @@ class RedisStoreValidationTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> store.put(List.of("a\0b"), "k", Map.of("v", 1)));
+    }
+
+    @Test
+    void listKeysSendsOneBoundedPageToRedis() {
+        var client = mock(UnifiedJedis.class);
+        new RedisStore(client).listKeys(List.of("ws"), "/notes/", 3, 2000);
+        verify(client)
+                .zrangeByLex(
+                        any(byte[].class), any(byte[].class), any(byte[].class), eq(2000), eq(3));
+        verifyNoMoreInteractions(client);
     }
 
     @Test

@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -58,6 +59,8 @@ class PostgresBaseStoreTest {
     @Mock private Statement statement;
     @Mock private PreparedStatement preparedStatement;
     @Mock private ResultSet resultSet;
+    @Mock private PreparedStatement tableStatusStatement;
+    @Mock private ResultSet tableStatus;
 
     private AutoCloseable mocks;
 
@@ -67,14 +70,25 @@ class PostgresBaseStoreTest {
         when(dataSource.getConnection()).thenReturn(connection);
         when(connection.createStatement()).thenReturn(statement);
         when(connection.prepareStatement(anyString())).thenReturn(preparedStatement);
+        when(connection.prepareStatement(startsWith("WITH store_table")))
+                .thenReturn(tableStatusStatement);
         when(connection.prepareStatement(anyString(), anyInt())).thenReturn(preparedStatement);
         when(preparedStatement.executeQuery()).thenReturn(resultSet);
         when(preparedStatement.getConnection()).thenReturn(connection);
+        when(tableStatusStatement.executeQuery()).thenReturn(tableStatus);
+        when(tableStatus.next()).thenReturn(true);
     }
 
     @AfterEach
     void tearDown() throws Exception {
-        reset(dataSource, connection, statement, preparedStatement, resultSet);
+        reset(
+                dataSource,
+                connection,
+                statement,
+                preparedStatement,
+                resultSet,
+                tableStatusStatement,
+                tableStatus);
         if (mocks != null) {
             mocks.close();
         }
@@ -147,7 +161,7 @@ class PostgresBaseStoreTest {
 
     @Test
     void initializeSchemaTrueCreatesTable() throws SQLException {
-        when(resultSet.next()).thenReturn(true);
+        when(connection.getAutoCommit()).thenReturn(true);
         PostgresBaseStore store =
                 PostgresBaseStore.builder(dataSource).initializeSchema(true).build();
         assertNotNull(store);
@@ -164,7 +178,6 @@ class PostgresBaseStoreTest {
 
     @Test
     void initializeSchemaTrueCreatesCustomSchemaAndTable() throws SQLException {
-        when(resultSet.next()).thenReturn(true);
         PostgresBaseStore store =
                 PostgresBaseStore.builder(dataSource)
                         .schemaName("custom_schema")
@@ -385,9 +398,11 @@ class PostgresBaseStoreTest {
                                 sql ->
                                         sql.startsWith("SELECT item_key FROM")
                                                 && sql.contains(
-                                                        "item_key COLLATE pg_catalog.\"C\" >= ?")
+                                                        "item_key::text COLLATE pg_catalog.\"C\" >="
+                                                                + " ?")
                                                 && sql.contains(
-                                                        "item_key COLLATE pg_catalog.\"C\" < ?")
+                                                        "item_key::text COLLATE pg_catalog.\"C\" <"
+                                                                + " ?")
                                                 && sql.contains("ORDER BY item_key\n")));
         verify(connection, never()).createStatement();
         verify(preparedStatement).setString(1, "a\u001Fb\u001F");

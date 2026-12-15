@@ -15,6 +15,9 @@
  */
 package io.agentscope.extensions.mysql.store;
 
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+
 /**
  * H2 dialect for {@link JdbcStore}.
  *
@@ -26,6 +29,22 @@ public class H2JdbcStoreDialect implements JdbcStoreDialect {
     @Override
     public String batchKeyParameter() {
         return "CAST(? AS VARCHAR)";
+    }
+
+    @Override
+    public String getListKeysSql() {
+        // LIKE supplies the index range; INSTR enforces the literal prefix on collated keys.
+        return "SELECT item_key FROM %s WHERE namespace_path = ? AND item_key LIKE ? ESCAPE '"
+                + getLikeEscapeChar()
+                + "' AND INSTR(item_key, ?) = 1 ORDER BY item_key LIMIT ? OFFSET ?";
+    }
+
+    @Override
+    public int bindListKeysAddress(PreparedStatement ps, String namespace, String prefix)
+            throws SQLException {
+        int index = JdbcStoreDialect.super.bindListKeysAddress(ps, namespace, prefix);
+        ps.setString(index, prefix);
+        return index + 1;
     }
 
     @Override

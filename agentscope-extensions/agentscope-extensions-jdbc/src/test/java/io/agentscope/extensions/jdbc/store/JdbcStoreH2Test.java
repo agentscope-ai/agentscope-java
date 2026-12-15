@@ -205,6 +205,7 @@ class JdbcStoreH2Test {
     @Test
     @DisplayName("listKeys pages by key prefix without reading values")
     void listKeysPagesByPrefix() {
+        assertTrue(store.supportsNativeKeyListing());
         List<String> ns = List.of("shared");
         for (int i = 0; i < 5; i++) {
             store.put(ns, "/memory/m" + i + ".md", Map.of("content", "x"));
@@ -259,6 +260,8 @@ class JdbcStoreH2Test {
         var namespace = List.of("ws");
         store.put(namespace, "Note", Map.of("v", 1));
         store.put(namespace, "Note", Map.of("v", 2));
+        assertEquals(List.of(), store.listKeys(namespace, "no", 1, 0));
+        assertEquals(List.of("Note"), store.listKeys(namespace, "No", 1, 0));
         store.put(List.of("ws", "child"), "missing", Map.of());
         var keys = new ArrayList<>(List.of("note", "missing", "NOTE", "note"));
         for (int i = 0; i < 510; i++) {

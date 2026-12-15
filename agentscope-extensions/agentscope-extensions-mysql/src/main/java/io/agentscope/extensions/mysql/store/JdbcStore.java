@@ -83,12 +83,13 @@ public class JdbcStore implements BaseStore {
     /** Default table name used when the builder is not customised. */
     public static final String DEFAULT_TABLE_NAME = "agentscope_store";
 
-    private static final Pattern VALID_TABLE_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    static final Pattern VALID_TABLE_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
     private final DataSource dataSource;
     private final JdbcStoreDialect dialect;
     private final ObjectMapper objectMapper;
     private final String tableName;
+    private volatile Boolean pointReadsForBatch;
 
     // Pre-resolved SQL (table name substituted in once)
     private final String selectSql;
@@ -262,13 +263,14 @@ public class JdbcStore implements BaseStore {
         List<String> result = new ArrayList<>();
         try (Connection c = dataSource.getConnection();
                 PreparedStatement ps = c.prepareStatement(sql)) {
-            ps.setString(1, namespacePath(namespace));
-            ps.setString(2, dialect.listKeysPrefixParameter(prefix == null ? "" : prefix));
-            ps.setInt(3, limit);
-            ps.setInt(4, Math.max(offset, 0));
+            int page =
+                    dialect.bindListKeysAddress(
+                            ps, namespacePath(namespace), prefix == null ? "" : prefix);
+            ps.setInt(page, limit);
+            ps.setInt(page + 1, Math.max(offset, 0));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    result.add(rs.getString(1));
+                    result.add(dialect.listedKey(rs));
                 }
             }
         } catch (SQLException e) {
@@ -282,6 +284,15 @@ public class JdbcStore implements BaseStore {
         if (keys == null || keys.isEmpty()) {
             return List.of();
         }
+        Boolean pointReads = pointReadsForBatch;
+        if (pointReads == null) {
+            pointReads = dialect.requiresPointReadsForBatch(dataSource, tableName);
+            pointReadsForBatch = pointReads;
+        }
+        if (pointReads) {
+            return BaseStore.super.getMany(
+                    namespace, keys.stream().filter(key -> key != null && !key.isEmpty()).toList());
+        }
         List<StoreItem> result = new ArrayList<>(keys.size());
         for (List<String> batch : KeyBatches.of(keys)) {
             result.addAll(readChunk(namespace, batch));
@@ -294,14 +305,14 @@ public class JdbcStore implements BaseStore {
         Map<String, StoreItem> found = new HashMap<>();
         try (Connection c = dataSource.getConnection();
                 PreparedStatement ps = c.prepareStatement(query.sql())) {
-            int index = 1;
-            for (String parameter : query.parameters()) {
-                ps.setString(index++, parameter);
-            }
+            dialect.bindBatchParameters(ps, query.parameters());
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     String key = dialect.batchResultKey(rs, keys);
-                    found.put(key, new StoreItem(key, deserialize(rs.getString(2)), rs.getLong(3)));
+                    found.put(
+                            key,
+                            new StoreItem(
+                                    key, deserialize(dialect.batchResultJson(rs)), rs.getLong(3)));
                 }
             }
         } catch (SQLException e) {

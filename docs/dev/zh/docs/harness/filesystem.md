@@ -110,14 +110,19 @@ SQL 的自定义 JDBC 方言，如需定制精确命名空间查询，请改为�
 而非旧 `getSearchSql`；它同样接收命名空间原值。JDBC 批读沿用数据库单条读取的匹配规则，
 返回请求中的键拼写，并保留重复项。专用 `PostgresBaseStore` 也遵循该规则，包括存量键列使用
 大小写不敏感排序规则时。
+内置 SQL 方言在分页前按字面前缀匹配，保留键列的排序顺序。两个 MySQL JDBC 入口即使使用
+较窄的连接字符集，列键时也返回库中实际的拼写；其他操作沿用原有编码规则。
 
 MongoDB 的单条读取、批读、搜索、写入和删除统一使用 simple（二进制）排序规则比较地址。
 即使集合默认使用其他排序规则，大小写别名也不再匹配已有地址。
 存量非 simple 唯一索引仍可能拒绝别名插入；明确返回重复键错误时，原条目保持不变。
-本次改动不重写存储文档或替换既有索引。初始化需要读取索引元数据（`listIndexes` 权限）；
-非 simple 集合会增加两个 simple 辅助索引，用于地址查找与键排序，需要 `createIndex` 权限。
-建索引及维护索引会增加空间和写入成本。索引定义冲突时会明确拒绝初始化，
-不会静默回退为全集合扫描。
+即使旧版 CAS 改写过元数据中的地址拼写，读取仍以不可变地址为准。初始化需要 `listIndexes`；
+非 simple 集合还需要一个 simple 地址索引（`createIndex` 权限及额外空间和写入成本）。
+该辅助索引冲突时初始化失败；原命名空间/键索引沿用既有迁移策略。
+
+Redis 沿用 `[]` 与 `[""]` 共享地址的历史布局。列键每页只发一次有序集合范围请求，
+较大的偏移量仍需服务端遍历。若条目哈希被独立过期或淘汰，`getMany` 会跳过它。
+页面含有格式无效的索引成员时会明确报错；读取不会修复索引。
 
 专用 `PostgresBaseStore` 按前缀范围查询。存量表没有前缀索引时仍可打开，
 但数据库可能扫描更多记录。请使用实际的 schema 和表名，在事务外添加索引：
@@ -269,7 +274,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | 方法 | 说明 | 默认值 |
 |------|------|-------|
 | `isolationScope(IsolationScope)` | 隔离维度 | 后端默认（默认 `USER`） |
-| `releasePolicy(SandboxReleasePolicy)` | 调用结束后的释放策略（`DELETE` 每次调用后销毁；`RETAIN` 在 E2B、AgentRun 等支持保留的后端上跨调用复用运行中实例） | `DELETE` |
+| `releasePolicy(SandboxReleasePolicy)` | 调用结束后的释放策略（`DELETE` 每次调用后销毁；`RETAIN` 在 Docker、Kubernetes、E2B、AgentRun 上跨调用复用运行中实例） | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | 快照策略 | `NoopSnapshotSpec` |
 | `executionGuard(SandboxExecutionGuard)` | 共享隔离键的并发串行化守卫，包括同键 `RETAIN` 调用 | 无 |
 | `workspaceProjectionEnabled(boolean)` | 是否从宿主投影静态资产到沙箱 | `true` |

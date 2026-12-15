@@ -113,16 +113,22 @@ For the dedicated JDBC extension (`agentscope-extensions-mysql`), override
 JDBC batch reads preserve the database's point-read matching rules and return the requested
 key spelling, including repeated keys. This also applies to the dedicated `PostgresBaseStore`
 when the existing key column uses a case-insensitive collation.
+The built-in SQL dialects match literal key prefixes before pagination, preserving the
+column's sort order. On MySQL both JDBC stores list the stored spelling even when the
+connection uses a narrower character set. Other operations retain their existing encoding rules.
 
 MongoDB uses simple (binary) collation for address comparisons in point reads, batch reads,
 searches, writes and deletes. Case aliases no longer match an existing address in a collection
 with a non-simple default collation. Existing non-simple unique indexes can still reject an
-alias insert; an explicit duplicate-key error leaves the original item intact. This change
-does not rewrite stored documents or replace existing indexes. Initialization requires
-index metadata access (`listIndexes`); non-simple collections receive two auxiliary simple
-indexes for address lookup and key ordering, requiring `createIndex`. Building and maintaining
-these indexes has storage and write costs. A conflicting index definition fails initialization
-instead of silently falling back to a collection scan.
+alias insert. Reads use the immutable address even if an older CAS changed its spelling in
+the metadata. Initialization needs `listIndexes`; non-simple collections also need a simple
+address index (`createIndex`, extra storage and write cost). Conflicts on this auxiliary
+index fail initialization; migration of the original namespace/key index is unchanged.
+
+Redis retains its historical shared address for `[]` and `[""]`. Listing reads the sorted-set
+index in one range request per page. A deep offset still costs server-side traversal.
+If a hash is independently expired or evicted, `getMany` skips it. A page containing a
+malformed index member fails explicitly; reads do not repair the index.
 
 The dedicated `PostgresBaseStore` uses a prefix range query. An existing table can still
 open without the prefix index, but the database may scan more rows. Add the index using
@@ -276,7 +282,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | Method | Description | Default |
 |--------|-------------|---------|
 | `isolationScope(IsolationScope)` | Isolation dimension | store-specific (defaults to `USER`) |
-| `releasePolicy(SandboxReleasePolicy)` | Post-call release policy (`DELETE` destroys after each call; `RETAIN` keeps live instances across calls on supported backends such as E2B and AgentRun) | `DELETE` |
+| `releasePolicy(SandboxReleasePolicy)` | Post-call release policy (`DELETE` destroys after each call; `RETAIN` keeps live instances across calls on Docker, Kubernetes, E2B, and AgentRun) | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | Snapshot strategy | `NoopSnapshotSpec` |
 | `executionGuard(SandboxExecutionGuard)` | Concurrency serialization guard for shared isolation keys, including same-key `RETAIN` calls | none |
 | `workspaceProjectionEnabled(boolean)` | Project static assets from host to sandbox | `true` |

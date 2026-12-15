@@ -76,16 +76,12 @@ class SqliteJdbcStoreTest {
 
     @Test
     void listKeysUsesCustomEscapeBeforePaging() {
+        // Exercise the portable LIKE template used when product detection is unavailable.
         var dialect =
-                new H2JdbcStoreDialect() {
+                new PostgresJdbcStoreDialect(false) {
                     @Override
                     public char getLikeEscapeChar() {
                         return '#';
-                    }
-
-                    @Override
-                    public String getUpsertSql() {
-                        return new SqliteJdbcStoreDialect().getUpsertSql();
                     }
                 };
         var store = JdbcStore.builder(dataSource()).dialect(dialect).initializeSchema(true).build();

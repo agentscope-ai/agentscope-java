@@ -3,7 +3,7 @@ title: "Question types, review outcomes and execution modes"
 zh_link: /dev/zh/docs/harness/jev/concepts
 ---
 
-Choose the result you need: a probability, one choice, or a graded score. Then decide how your application will use it. A well-formed result can still be wrong.
+Choose the result you need: a probability, one choice, a graded score, or a location in an image. Then decide how your application will use it. A well-formed result can still be wrong.
 
 ## Example: a conditional refund
 
@@ -11,13 +11,14 @@ A customer asks you to check an order and refund it only if it has not shipped. 
 
 Even if JEV recommends a refund, verify the order facts and execution permissions. Distinguish the business input, the recommendation and what actually happened.
 
-## Three question types
+## Question types
 
 | Type | API | Result | Use case |
 |---|---|---|---|
 | Yes/no | `NoulQuestion` / `NoulAnswer` | Probability that a statement is true | Is this tool relevant? Is this answer supported? |
 | Single choice | `ChoiceQuestion` / `ChoiceAnswer` | Choice, full distribution and confidence | Model routing or action selection |
 | Graded score | `ScoreQuestion` / `ScoreAnswer` | Distribution across grades, weighted score and confidence | Risk severity or graded evaluation |
+| [Image localization](/dev/en/docs/harness/jev/guides/client) (experimental) | `BoxQuestion` / `BoxAnswer` | Bounding box and confidence | Locate a button in a screenshot |
 
 A `SystemOneRequest` contains shared `state` and questions keyed by ID. Put business evidence in the state and decision criteria in the questions. Keep gold labels and implicit authorization out of the input. When multiple candidates can apply, evaluate each independently instead of asking a mutually exclusive Choice question.
 

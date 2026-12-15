@@ -15,8 +15,51 @@
  */
 package io.agentscope.extensions.mysql.store;
 
+import java.sql.SQLException;
+import javax.sql.DataSource;
+
 /** PostgreSQL dialect for {@link JdbcStore}. */
 public class PostgresJdbcStoreDialect implements JdbcStoreDialect {
+
+    private final boolean postgresql;
+
+    public PostgresJdbcStoreDialect() {
+        this(true);
+    }
+
+    PostgresJdbcStoreDialect(boolean postgresql) {
+        this.postgresql = postgresql;
+    }
+
+    @Override
+    public boolean requiresPointReadsForBatch(DataSource dataSource, String table) {
+        if (!postgresql) {
+            return false;
+        }
+        if (table == null || !JdbcStore.VALID_TABLE_NAME.matcher(table).matches()) {
+            throw new IllegalArgumentException("Invalid store table name: " + table);
+        }
+        // A projected parameter can resolve to text; a point predicate can infer citext.
+        try (var conn = dataSource.getConnection();
+                var stmt = conn.createStatement();
+                var rows = stmt.executeQuery("SELECT item_key FROM " + table + " WHERE 1=0")) {
+            return "citext".equals(rows.getMetaData().getColumnTypeName(1));
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read key type for " + table, e);
+        }
+    }
+
+    @Override
+    public String getListKeysSql() {
+        if (!postgresql) {
+            return JdbcStoreDialect.super.getListKeysSql();
+        }
+        return "SELECT item_key FROM %s WHERE namespace_path = ?"
+                + " AND item_key::text COLLATE pg_catalog.\"C\" LIKE ? ESCAPE '"
+                + getLikeEscapeChar()
+                + "'"
+                + " ORDER BY item_key LIMIT ? OFFSET ?";
+    }
 
     @Override
     public String getCreateTableSql() {

@@ -8,7 +8,7 @@ en_link: /dev/en/docs/building-blocks/middleware
 
 Agent middleware 是在不修改 agent 或 model 代码的前提下，向 agent 执行流程中的关键位置注入自定义逻辑（日志、追踪、输入改写、访问控制等）的机制。
 
-AgentScope Java 中，可以在以下生命周期点位设置 hook，覆盖从外层 reply 流程一路下沉到底层模型 API 调用的全链路：
+AgentScope Java 中，可以在 9 个位置上设置 hook，覆盖完整调用生命周期：流水线前的状态绑定、从外层 reply 流程一路下沉到底层模型 API 调用、事件产出、最终答案边界、以及结果产生后的完成通知：
 
 | 位置 | 类型 | 说明 |
 |------|------|------|
@@ -19,28 +19,34 @@ AgentScope Java 中，可以在以下生命周期点位设置 hook，覆盖从�
 | `onSystemPrompt` | Transformer | 在每次组装 system prompt 时触发；多个 middleware 串行接力，每一个把上一个的输出再做一次变换 |
 | `onAgentStateReady` | Notification | 每次调用触发一次：本次调用的 `AgentState` 就绪时——早于输入进入流水线（pre-call 钩子、记忆、推理） |
 | `onAgentEvent` | Notification | 同步观察经过 `recordEvent` 的事件，不含外层生命周期封装与外部注入；只读且不依赖消费者 demand |
+| `onFinalAnswer` | Gate | 任何内容交付前的最终答案终审；只要有 middleware 参与该点，agent 即切换到认证交付模式（见[最终答案门禁](#最终答案门禁onfinalanswer)一节） |
 | `onAgentFinish` | 等待完成的通知 | 在调用结果产生后、原生 checkpoint 与 writer 释放前返回 `Mono<Void>`；保留当前调用上下文。 |
 
-三种类型的差别：
+四种类型的差别：
 
 - **Onion**（洋葱式）—— middleware 包裹下一层 handler，可以在 `next.apply(input)` 前后插入逻辑、观察中间事件流。
 - **Transformer**（变换式）—— middleware 之间串成流水线，前一个的输出作为后一个的输入，不存在「内层」概念。
 - **Notification**（通知式）—— 单向同步通知，没有 `next` 委托；多个 middleware 在固定的生命周期点位按序执行。`onAgentStateReady` 每次调用触发一次；`onAgentEvent` 对每个经过 `recordEvent` 的事件触发，处理时不得阻塞或改写事件。
+- **Gate**（门禁式）—— 按链序依次问询、对交付持有终审权。与其他类型不同，它是模式切换型扩展点：只要有 middleware 参与，实时答案内容就会被截留，直到链给出裁决。
 
-下图展示这些 hook 在 agent 生命周期中的嵌套关系。`onSystemPrompt` 嵌入在 `onReasoning` 内部，因为它在 reasoning 步骤组装 system prompt 时被触发；`onAgentStateReady` 在本次调用的 `AgentState` 绑定到 `RuntimeContext` 之后、输入进入流水线之前触发。`onAgentEvent` 随事件产出触发，而不是包裹某个生命周期步骤：
+下图展示这些 hook 在 agent 生命周期中的嵌套关系。`onSystemPrompt` 嵌入在 `onReasoning` 内部，因为它在 reasoning 步骤组装 system prompt 时被触发；`onAgentStateReady` 在本次调用的 `AgentState` 绑定到 `RuntimeContext` 之后、输入进入流水线之前触发；`onAgentFinish` 只在成功结果之后、journal 收尾边界执行。`onAgentEvent` 随事件产出触发，而不是包裹某个生命周期步骤：
 
 ```text
 onAgent/
 ├── onAgentStateReady（call 级 AgentState 就绪，输入尚未进入流水线）
-└── ReAct loop（每一轮）/
-    ├── onReasoning/
-    │   ├── onSystemPrompt（组装 system prompt）
-    │   └── onModelCall（模型 API 调用）
-    └── onActing（每次工具调用）
+├── ReAct loop（每一轮）/
+│   ├── onReasoning/
+│   │   ├── onSystemPrompt（组装 system prompt）
+│   │   └── onModelCall（模型 API 调用）
+│   └── onActing（每次工具调用）
+├── onFinalAnswer（最终答案出口：正常结束 / maxIters 摘要 / returnDirect 直出）
+└── onAgentFinish（成功调用收尾，早于 journal checkpoint / writer 释放）
 
 每个经过 recordEvent 的事件：
 recordEvent：赋予 executionIdentity → onAgentEvent → 外层 BUFFER / 转发
 ```
+
+`onFinalAnswer` 是这些 hook 中唯一的模式切换型扩展点——其激活语义与它开启的认证交付模式见下文[最终答案门禁](#最终答案门禁onfinalanswer)一节。
 
 
 <Note>
@@ -52,7 +58,7 @@ recordEvent：赋予 executionIdentity → onAgentEvent → 外层 BUFFER / 转�
 
 ## 装备 Middleware
 
-AgentScope 把一组 hook 装在一个 `MiddlewareBase` 实现里 —— 同一个 middleware 类可以同时实现这些位置中任意子集的 hook（未实现的 Onion / Transformer 位置默认 `next.apply(input)`；通知式位置默认不做任何事）。把实例传给 builder 的 `middlewares(...)` 即可装备：
+AgentScope 把一组 hook 装在一个 `MiddlewareBase` 实现里 —— 同一个 middleware 类可以同时实现 9 个位置中任意子集的 hook（未实现的 Onion / Transformer 位置默认 `next.apply(input)`；通知式位置默认空操作 / 立即完成；门禁式位置默认接受候选）。把实例传给 builder 的 `middlewares(...)` 即可装备：
 
 ```java
 import io.agentscope.core.ReActAgent;
@@ -265,6 +271,8 @@ ReActAgent agent =
 
 由于只有在未观察到工具调用时才能确定当前轮次是最终轮次，该 middleware 会将每轮文本缓冲到模型调用结束。
 
+与[最终答案门禁](#最终答案门禁onfinalanswer)的分工：该 middleware 服务于「无门禁、只要干净流」的 agent。注册任意门禁后它即冗余但无害——门禁守卫本就截留每一轮的实时文本、只发布认证内容，逐轮缓冲因此不再起作用。
+
 ## 自定义 Middleware
 
 实现 `MiddlewareBase` 接口（位于 `io.agentscope.core.middleware`），只重写需要的 hook 即可，其它的不用管。
@@ -339,6 +347,8 @@ public class FullObservabilityMiddleware implements MiddlewareBase {
 | `onSystemPrompt` | `String` | 当前 prompt |
 | `onAgentStateReady` | —（直接参数） | `state: AgentState`, `inputMessages: List<Msg>` |
 | `onAgentEvent` | —（直接参数） | `event: AgentEvent`（`io.agentscope.core.event`，只读） |
+| `onFinalAnswer` | `FinalAnswerInput` | `candidate: Msg`, `retryCount: int`, `cumulativeUsage: ChatUsage`, `finishReason: FinishReason` |
+| `onAgentFinish` | —（直接参数） | `result: Msg`（返回 `Mono<Void>` 完成信号） |
 
 需要替换流入下一层的字段时，构造一个新的 input record 后再调用 `next.apply(...)`。
 
@@ -408,6 +418,77 @@ public class EventObservationMiddleware implements MiddlewareBase {
 示例只在本次调用的上下文中记录最近的事件类型。通知处理必须非阻塞，并对事件保持只读：不要执行阻塞 I/O、修改事件或其 metadata，也不要尝试替换或丢弃事件。通过既有 builder 方法注册 middleware 即可，不需要新配置或终态结果 API。
 
 相对地，`onAgent` 中的 `next.apply(input).doOnNext(...)` 观察的是**流消费**。缓冲和外部消费者 demand 可能延迟观察，因此不能用它保证下一次 reasoning 前控制决策已就绪。需要这一时序时，在 `onAgentEvent` 收集观察结果，再在 `onReasoning` 应用策略；生产侧通知不依赖外部消费者 demand。子 agent 自身的 middleware 可在转发附加子 `source` 标签之前观察本地事件；父观察者若只统计父自身的工作，仍应过滤带子来源的转发事件。
+
+### 最终答案门禁（`onFinalAnswer`）
+
+合规审查、PII 脱敏、格式校验、兜底改写——都想在最终答案**交付之前**过目。`onFinalAnswer` 就是这道关卡：每当一个输出即将成为本次调用的最终答案，门禁 middleware 会被先行问询，并对「交付什么」持有终审权。
+
+三个出口都会过门禁——正常结束、maxIters 之后的强制摘要、以及 returnDirect 直出——通过 `input.finishReason()` 区分（`FINAL_ANSWER` / `MAX_ITERATIONS` / `RETURN_DIRECT`）。钩子或中间件请求的停止（含 acting 停止）从不过门禁，摘要模型自身失败时框架写出的错误摘要也不过。returnDirect 候选既可由入参的 finish reason 识别，也可由候选消息自身的 `TOOL_RETURN_DIRECT` 生成原因识别——信任自己工具代码的门可以按出口直接放行。
+
+决定权完全在你：
+
+- `FinalAnswerDecision.accept()` —— 候选成立，原样交付；
+- `FinalAnswerDecision.accept(replacement)` —— 交付给定的 assistant 消息：replacement 会前喂给后续门禁，若本轮被接受，则作为链产出写入记忆并交付；
+- `FinalAnswerDecision.retry(msgs)` —— 候选不成立：模型的原稿连同你的反馈（user 角色消息）回给模型，推理重跑。门禁空完成按纯 accept 计。
+
+```java
+public class ComplianceGate implements MiddlewareBase {
+
+    @Override
+    public Mono<FinalAnswerDecision> onFinalAnswer(RuntimeContext ctx, FinalAnswerInput input) {
+        // 已耗尽的摘要再试很少收敛——换成兜底内容。
+        if (input.finishReason() == FinishReason.MAX_ITERATIONS) {
+            return Mono.just(FinalAnswerDecision.accept(fallbackMessage()));
+        }
+        // 工具直出通常来自你自己的工具代码——按出口跳过。
+        if (input.finishReason() == FinishReason.RETURN_DIRECT) {
+            return Mono.just(FinalAnswerDecision.accept());
+        }
+        return Mono.fromCallable(() -> checker.check(textOf(input.candidate())))
+                .subscribeOn(Schedulers.boundedElastic())
+                .map(result -> result.passed()
+                        ? FinalAnswerDecision.accept()
+                        : input.retryCount() >= 3
+                                ? FinalAnswerDecision.accept(fallbackMessage())  // 自管预算
+                                : FinalAnswerDecision.retry(reminder(result.issues())));
+    }
+}
+```
+
+#### 激活与认证交付
+
+`ON_FINAL_ANSWER` 是模式切换型扩展点：只要有任意 middleware 参与该点，agent 即切换为**认证交付**。参与要的是钩子，而不只是声明：自动检测只点亮实现了 `onFinalAnswer` 的类，只有声明而没有钩子（例如该点出现之前写下的 `EnumSet.allOf(ExtensionPoint.class)`）不产生任何影响。门就是覆写该钩子的普通 `MiddlewareBase`，参与遵循与其他扩展点相同的 `activePoints()` 契约。该钩子不接收 agent，无状态门因此是纯函数，其实例可安全服务任意多个 agent 与并发调用；跨轮状态应放在 `RuntimeContext` attributes，绝不在门禁字段里。
+
+认证交付下，公共事件流的行为如下：
+
+- 每一轮的实时 `TextBlock*` / `ThinkingBlock*` 事件被截留——丢弃而非缓冲，取消/出错时无物可泄漏。实时流式是有意牺牲的；用无内容的 `final_answer.reviewing` 自定义事件驱动「审查中…」占位 UI。
+- returnDirect 绑定批次的**工具结果内容**同样被截留——这些输出就是最终答案候选。这个判定按工具的声明提前做出，因此工具失败的批次不会有流式内容补发。工具生命周期事件（`ToolResultStart` / `ToolResultEnd`）照常流出，不能短路的批次内容也照常流出。外部 returnDirect 恢复在结果到达时即记入会话日志，其 `ExternalExecutionResultEvent` 同样只在裁决后发布。
+- `call(msgs, MyClass.class)` 回退到 `generate_response` 工具时，该工具的调用参数就是候选，因此它的工具事件一条都不进公共流；认证后的 payload 以投影文本到达。
+- 裁决后，认证消息（链产出——思考在前、文本在后）一次性投影；被否决的候选绝不进入公共流——启用会话日志时由其审计留存。
+- `ModelCallEndEvent` 仍实时发出（仅用量），可能早于认证内容——文本拼装请依赖 `TextBlockEnd` / `AgentResultEvent`，不要依赖 `ModelCallEnd`。
+- 无门禁的 agent 逐字节不变：实时 token 流保留，不出现门禁事件。
+
+`final_answer.retry` 遥测事件只携带 `retryCount` 与 `finishReason`，绝不携带候选文本。`CUSTOM` 通道始终绕过守卫，因此按约定只承载叙事性进度——绝不承载答案内容。
+
+#### 重试记录与历史
+
+重试把被拒原稿和门禁反馈留在本次调用的状态上——这是执行状态，不是会话。重试期间的每个模型请求都带着它们，附加在请求之后，并像结构化输出提醒一样标记为 synthetic（`agentscope_synthetic`），因此请求仍然以一条 user 消息结尾。上下文里从来没有它们，`onReasoning` 中间件也看不到；上下文构建器把它们算作固定输入。认证答案落地后即清除，因此会话历史只保留已交付的内容：问题、工具轮次、答案。只有尚未结束的一轮会让它们保持待定：挂起（含被钩子或中间件请求停止）、取消或关停之后，继续这一轮的调用仍带着它们。调用以其它任何方式结束——完成、失败、被用户中断——都会清除它们，传给调用的用户消息同样清除。
+
+#### 与结构化输出的交互
+
+`call(msgs, MyClass.class)` 的出口同样过门禁，且出口的 JSON 契约始终在裁决后成立：门禁错误使整个结构化调用失败（绝不静默 fallback 重跑模型）；门的 replacement 会按 schema 校验（破坏契约的 replacement 使调用失败）。重试轮必须重新产出结构化答案，普通文本轮绝不可能作为类型化结果收场。
+
+#### 链式语义
+
+多个门禁叠加时，按 `order()` 顺序（大者在前；同序按注册顺序）依次问询：
+
+- **工作稿前喂。** 每个门收到当前工作稿：链首见模型原稿，后续门见其前驱的 replacement。
+- **否决从不短路。** 每个门都会被咨询——包括触发保险丝的那一轮——本轮全部反馈按链序收集；一轮多个否决只计一次重试。重试把模型**原稿**加合并反馈留作重试轮的待定记录，并忽略 `maxIters` 重入推理。
+- **死轮整体作废。** 被否决轮上后位门接受的 replacement 只前喂评审、轮末丢弃。
+- **两种合法排序——不可兼得。** 头部变换 + 尾部否决：否决门认证的正是要交付的内容（最适合合规签发）。头部否决 + 尾部变换：否决门评审的是模型原话（纠错回路最干净；此时变换必须是确定性拼装，而非语义改写）。两者并存需要无收敛保证的复审循环；框架不提供。
+- **失败闭合。** 门禁错误使整个调用失败——绝不静默放行。框架保险丝每一轮最多兑现 10 次重试（不可配置）：第 11 次否决以错误终止调用、零交付。这一轮跨越的挂起和模型调用交接不会让计数归零。优雅耗尽兜底来自门禁通过 `input.retryCount()` 自管预算。框架约束的是门禁的重试次数，而不是它的时延：门禁自管时延；门禁审议期间请求的中断在裁决边界兑现。
+
+纯观察用途（日志、指标、审计）不应实现该钩子——事件流与调用日志已经服务它们，当门用的代价是白白牺牲实时流式。若只需要压制中间轮文本而不需要裁决，请在无门 agent 上注册 [`FinalAnswerFilterMiddleware`](#finalanswerfiltermiddleware)。`input.retryCount()` 报告这一轮已兑现的重试次数，`input.cumulativeUsage()` 汇总本次调用各次尝试的 token 用量。
 
 ### 读取 RuntimeContext
 
@@ -479,12 +560,19 @@ middlewares = [mw1, mw2]
 // originalPrompt → mw1.onSystemPrompt() → mw2.onSystemPrompt() → final
 ```
 
-同步通知式 hook 按 `order()` 顺序执行——数值大者先执行，与洋葱链的进入方向一致。`onAgentStateReady` 每次调用执行一遍；`onAgentEvent` 对每个经过 `recordEvent` 的事件执行一遍：
+同步通知式 hook 按 `order()` 顺序执行——数值大者先执行，与洋葱链的进入方向一致。`onAgentStateReady` 与 `onAgentFinish` 每次调用执行一遍；`onAgentEvent` 对每个经过 `recordEvent` 的事件执行一遍：
 
 ```
 middlewares = [mw1(order=2), mw2(order=1)]
-// onAgentStateReady：mw1 → mw2（每次调用一次）
+// onAgentStateReady / onAgentFinish：mw1 → mw2（每次调用一次）
 // onAgentEvent：mw1 → mw2（每个事件一次，外层 BUFFER / 转发之前）
+```
+
+门禁 middleware（参与 `ON_FINAL_ANSWER` 者）在每个最终答案出口按同样的 `order()` 顺序依次问询；链式规则（工作稿前喂、否决不短路、反馈合并）见[门禁一节](#最终答案门禁onfinalanswer)：
+
+```
+middlewares = [mw1(order=2), mw2(order=1)]
+// onFinalAnswer：mw1 → mw2 → 本轮裁决
 ```
 
 一次 reply 中各 hook 的整体执行顺序遵循 agent 生命周期：
@@ -492,11 +580,13 @@ middlewares = [mw1(order=2), mw2(order=1)]
 ```
 onAgent
   ├── onAgentStateReady（状态绑定到 RuntimeContext，早于输入进入流水线）
-  └── 每一轮 ReAct：
-        ├── onReasoning
-        │     ├── prepare model input → onSystemPrompt
-        │     └── onModelCall
-        └── onActing（本轮每个工具调用一次）
+  ├── 每一轮 ReAct：
+  │     ├── onReasoning
+  │     │     ├── prepare model input → onSystemPrompt
+  │     │     └── onModelCall
+  │     └── onActing（本轮每个工具调用一次）
+  ├── onFinalAnswer（每个最终答案出口：正常结束 / maxIters 摘要 / returnDirect）
+  └── onAgentFinish（成功调用收尾，早于 journal checkpoint / writer 释放）
 
 每个经过 recordEvent 的事件：
 recordEvent：赋予 executionIdentity → onAgentEvent → 外层 BUFFER / 转发

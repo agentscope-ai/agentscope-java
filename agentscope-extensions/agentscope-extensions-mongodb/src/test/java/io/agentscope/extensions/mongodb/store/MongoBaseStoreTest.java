@@ -154,7 +154,7 @@ class MongoBaseStoreTest {
     }
 
     @Test
-    void nonSimpleCollectionsGetNamedNonUniqueSimpleCompoundIndexes() {
+    void nonSimpleCollectionsGetANonUniqueBinaryAddressIndex() {
         mockIndexes(
                 new Document("name", "namespace_1_key_1"),
                 new Document("name", "_id_")
@@ -168,30 +168,26 @@ class MongoBaseStoreTest {
         InOrder order = inOrder(collection);
         order.verify(collection).createIndex(keys.capture(), options.capture());
         order.verify(collection).listIndexes();
-        order.verify(collection, times(2)).createIndex(keys.capture(), options.capture());
+        order.verify(collection).createIndex(keys.capture(), options.capture());
         assertEquals(
                 List.of(
                         new Document("namespace", 1).append("key", 1),
-                        new Document("_id", 1).append("namespace", 1),
-                        new Document("namespace", 1).append("key", 1).append("_id", 1)),
+                        new Document("_id", 1).append("namespace", 1)),
                 keys.getAllValues().stream()
                         .map(key -> Document.parse(key.toBsonDocument().toJson()))
                         .toList());
         assertNull(options.getAllValues().get(0).getCollation());
-        assertEquals(
-                List.of("store_simple_id_namespace", "store_simple_namespace_key_id"),
-                options.getAllValues().subList(1, 3).stream().map(IndexOptions::getName).toList());
-        for (IndexOptions auxiliary : options.getAllValues().subList(1, 3)) {
-            assertEquals("simple", auxiliary.getCollation().getLocale());
-            assertFalse(auxiliary.isUnique());
-        }
+        var auxiliary = options.getAllValues().get(1);
+        assertEquals("store_simple_id_namespace", auxiliary.getName());
+        assertEquals("simple", auxiliary.getCollation().getLocale());
+        assertFalse(auxiliary.isUnique());
         verify(collection, never()).dropIndex(anyString());
         verify(collection, never()).dropIndex(any(Bson.class));
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"store_simple_id_namespace", "store_simple_namespace_key_id"})
-    void auxiliaryIndexConflictsFailWithoutMigration(String indexName) {
+    @Test
+    void auxiliaryIndexConflictsFailWithoutMigration() {
+        String indexName = "store_simple_id_namespace";
         mockIndexes(
                 new Document("name", "_id_")
                         .append("collation", new Document("locale", "en").append("strength", 2)));
@@ -417,12 +413,12 @@ class MongoBaseStoreTest {
     void searchReturnsItems() {
         Document doc1 =
                 new Document()
-                        .append("key", "a")
+                        .append("_id", "ns\u001fa")
                         .append("value", new Document("x", "1"))
                         .append("version", 1L);
         Document doc2 =
                 new Document()
-                        .append("key", "b")
+                        .append("_id", "ns\u001fb")
                         .append("value", new Document("x", "2"))
                         .append("version", 2L);
         ArrayList<Document> docs = new ArrayList<>(List.of(doc1, doc2));
@@ -449,8 +445,8 @@ class MongoBaseStoreTest {
         ArrayList<Document> docs =
                 new ArrayList<>(
                         List.of(
-                                new Document("key", "/memory/a.md"),
-                                new Document("key", "/memory/b.md")));
+                                new Document("_id", "ws\u001f/memory/a.md"),
+                                new Document("_id", "ws\u001f/memory/b.md")));
         when(findIterable.into(any())).thenReturn(docs);
 
         List<String> keys = store.listKeys(List.of("ws"), "/memory/", 100, 0);
@@ -503,10 +499,7 @@ class MongoBaseStoreTest {
         ArgumentCaptor<Bson> filter = ArgumentCaptor.forClass(Bson.class);
         verify(collection).find(filter.capture());
         String nsPath = "ws\u001Fsession\u001F";
-        Bson expected =
-                Filters.and(
-                        Filters.eq("namespace", nsPath),
-                        Filters.in("_id", List.of(nsPath + "a", nsPath + "B")));
+        Bson expected = Filters.in("_id", List.of(nsPath + "a", nsPath + "B"));
         assertEquals(expected.toBsonDocument(), filter.getValue().toBsonDocument());
 
         ArgumentCaptor<Collation> collation = ArgumentCaptor.forClass(Collation.class);
@@ -529,10 +522,10 @@ class MongoBaseStoreTest {
         ArrayList<Document> docs =
                 new ArrayList<>(
                         List.of(
-                                new Document("key", "a")
+                                new Document("_id", "ws\u001fa")
                                         .append("value", new Document("x", "1"))
                                         .append("version", 3L),
-                                new Document("key", "b")
+                                new Document("_id", "ws\u001fb")
                                         .append("value", new Document("x", "2"))
                                         .append("version", 4L)));
         when(findIterable.into(any())).thenReturn(docs);
@@ -541,6 +534,25 @@ class MongoBaseStoreTest {
 
         assertEquals(List.of("b", "a", "b"), items.stream().map(StoreItem::key).toList());
         assertEquals(4L, items.get(0).version());
+    }
+
+    @Test
+    void getManyBoundsAndDeduplicatesWireRequests() {
+        var keys = new ArrayList<String>();
+        for (int i = 0; i < 1001; i++) {
+            keys.add("k" + i);
+            keys.add("k" + i);
+        }
+        store.getMany(List.of("ns"), keys);
+        var filter = ArgumentCaptor.forClass(Bson.class);
+        verify(collection, times(3)).find(filter.capture());
+        int transmitted = 0;
+        for (var batch : filter.getAllValues()) {
+            var ids = batch.toBsonDocument().getDocument("_id").getArray("$in");
+            assertTrue(ids.size() <= 500);
+            transmitted += ids.size();
+        }
+        assertEquals(1001, transmitted);
     }
 
     @Test

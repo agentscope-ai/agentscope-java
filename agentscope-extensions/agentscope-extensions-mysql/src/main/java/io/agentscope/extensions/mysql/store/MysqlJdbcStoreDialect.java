@@ -15,8 +15,95 @@
  */
 package io.agentscope.extensions.mysql.store;
 
+import java.nio.charset.StandardCharsets;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.List;
+
 /** MySQL / MariaDB dialect for {@link JdbcStore}. */
 public class MysqlJdbcStoreDialect implements JdbcStoreDialect {
+
+    @Override
+    public String getListKeysSql() {
+        return "SELECT "
+                + utf8Projection("item_key")
+                + " FROM %s WHERE namespace_path = "
+                + utf8Text("?")
+                + " AND item_key LIKE "
+                + utf8Text("?")
+                + " COLLATE utf8mb4_bin ESCAPE '"
+                + getLikeEscapeChar()
+                + "'"
+                + " ORDER BY item_key LIMIT ? OFFSET ?";
+    }
+
+    @Override
+    public int bindListKeysAddress(PreparedStatement ps, String namespace, String prefix)
+            throws SQLException {
+        // setString can replace unrepresentable characters before the server sees the pattern.
+        bindUtf8(ps, 1, namespace);
+        bindUtf8(ps, 2, listKeysPrefixParameter(prefix));
+        return 3;
+    }
+
+    @Override
+    public String listedKey(ResultSet row) throws SQLException {
+        return readUtf8(row, 1);
+    }
+
+    @Override
+    public String batchSql(String table, String requests) {
+        return "SELECT requested.request_index, "
+                + utf8Projection("item.value_json")
+                + ", item.version FROM "
+                + table
+                + " AS item JOIN ("
+                + requests
+                + ") AS requested ON item.item_key = "
+                + utf8ComparisonValue("requested.item_key")
+                + " WHERE item.namespace_path = "
+                + utf8ComparisonValue("?");
+    }
+
+    @Override
+    public void bindBatchParameters(PreparedStatement ps, List<String> parameters)
+            throws SQLException {
+        int index = 1;
+        for (String parameter : parameters) {
+            bindUtf8(ps, index++, parameter);
+        }
+    }
+
+    @Override
+    public String batchResultJson(ResultSet row) throws SQLException {
+        return readUtf8(row, 2);
+    }
+
+    private static void bindUtf8(PreparedStatement ps, int index, String value)
+            throws SQLException {
+        ps.setBytes(index, value == null ? null : value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String utf8Text(String binaryExpression) {
+        return "CONVERT(CAST(" + binaryExpression + " AS BINARY) USING utf8mb4)";
+    }
+
+    private static String utf8ComparisonValue(String binaryExpression) {
+        // JSON_UNQUOTE makes the value coercible, so the indexed column's collation wins,
+        // including for legacy columns that are not utf8mb4_bin.
+        return "JSON_UNQUOTE(JSON_QUOTE(" + utf8Text(binaryExpression) + "))";
+    }
+
+    private static String utf8Projection(String column) {
+        return "CAST(CONVERT(" + column + " USING utf8mb4) AS BINARY)";
+    }
+
+    private static String readUtf8(ResultSet row, int column) throws SQLException {
+        // A binary projection bypasses character_set_results, even for a lossy connection.
+        byte[] bytes = row.getBytes(column);
+        return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
+    }
 
     @Override
     public String getCreateTableSql() {

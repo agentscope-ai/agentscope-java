@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.jdbc.integration;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -27,6 +28,7 @@ import io.agentscope.core.state.State;
 import io.agentscope.extensions.jdbc.JdbcDistributedStore;
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.skill.JdbcAgentSkillRepository;
+import io.agentscope.extensions.jdbc.store.JdbcStore;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.sandbox.SandboxIsolationKey;
@@ -39,33 +41,90 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import javax.sql.DataSource;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.MethodOrderer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestMethodOrder;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MySQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
- * Testcontainers integration test for MySQL — validates all four components
+ * MySQL integration test that validates all four components
  * (state store, KV store, snapshot, lock) with a real MySQL database.
  *
- * <p>Requires Docker. Run with:
+ * <p>Uses Docker unless AGENTSCOPE_TEST_MYSQL_URL points at a dedicated test database. Run with:
  * {@code mvn -pl agentscope-extensions/agentscope-extensions-jdbc -am verify -Pintegration}
  *
  * @author shanhongyu
  */
-@Testcontainers
 @TestMethodOrder(MethodOrderer.DisplayName.class)
 class MysqlIntegrationTest {
 
-    @Container
-    static final MySQLContainer<?> mysql =
-            new MySQLContainer<>("mysql:8.0").withDatabaseName("agentscope");
+    private static final String JDBC_URL = System.getenv("AGENTSCOPE_TEST_MYSQL_URL");
+    private static MySQLContainer<?> mysql;
+
+    @BeforeAll
+    static void startDatabase() {
+        if (JDBC_URL == null || JDBC_URL.isEmpty()) {
+            mysql = new MySQLContainer<>("mysql:8.0").withDatabaseName("agentscope");
+            mysql.start();
+        }
+    }
+
+    @AfterAll
+    static void stopDatabase() {
+        if (mysql != null) {
+            mysql.stop();
+        }
+    }
 
     record TestState(String value) implements State {}
+
+    @ParameterizedTest(name = "server prepared: {0}")
+    @ValueSource(booleans = {false, true})
+    void kvBatchReadsListedKeysOnALossyConnection(boolean serverPrepared) throws Exception {
+        MysqlDataSource ds = createDataSource();
+        ds.setCharacterEncoding("UTF-8");
+        var dialect = AbstractJdbcDialect.from(ds).build();
+        var store = JdbcStore.builder(ds).dialect(dialect).build();
+        String scope = UUID.randomUUID().toString();
+        var namespace = List.of(scope);
+        var unicodeNamespace = List.of(scope, "文本");
+        StoreItem unicode = new StoreItem("文本", Map.of("body", "中文"), 2L);
+        StoreItem collision = new StoreItem("??", Map.of("body", "替代"), 1L);
+        store.put(namespace, unicode.key(), Map.of());
+        store.put(namespace, unicode.key(), unicode.value());
+        store.put(namespace, collision.key(), collision.value());
+        store.put(unicodeNamespace, unicode.key(), unicode.value());
+        store.put(List.of(scope, "??"), unicode.key(), Map.of("body", "foreign"));
+
+        MysqlDataSource lossy = createDataSource();
+        lossy.setCharacterEncoding("ISO-8859-1");
+        lossy.setCharacterSetResults("latin1");
+        lossy.setUseServerPrepStmts(serverPrepared);
+        lossy.setEmulateUnsupportedPstmts(false);
+        var reader = JdbcStore.builder(lossy).dialect(dialect).build();
+        var listed = reader.listKeys(namespace, "文", 10, 0);
+        var scoped = reader.listKeys(unicodeNamespace, "", 10, 0);
+        assertEquals(List.of(unicode.key()), listed);
+        assertEquals(listed, scoped);
+        var requested = List.of("??", "missing", listed.get(0), "??", listed.get(0));
+        assertAll(
+                () ->
+                        assertEquals(
+                                List.of(collision, unicode, collision, unicode),
+                                reader.getMany(namespace, requested)),
+                () -> assertEquals(List.of(collision), reader.getMany(namespace, List.of("??"))),
+                () ->
+                        assertEquals(
+                                List.of(new StoreItem(unicode.key(), unicode.value(), 1L)),
+                                reader.getMany(unicodeNamespace, scoped)));
+    }
 
     @Test
     @DisplayName("00: KV literal prefix paging and ordered batched reads")
@@ -287,16 +346,17 @@ class MysqlIntegrationTest {
         repo.clearAllSkills("team-a");
     }
 
-    /**
-     * A DataSource on the Testcontainers MySQL database.
-     *
-     * @return the live DataSource
-     */
-    private DataSource createDataSource() {
+    private MysqlDataSource createDataSource() {
         MysqlDataSource ds = new MysqlDataSource();
-        ds.setUrl(mysql.getJdbcUrl());
-        ds.setUser(mysql.getUsername());
-        ds.setPassword(mysql.getPassword());
+        if (mysql == null) {
+            ds.setUrl(JDBC_URL);
+            ds.setUser(System.getenv("AGENTSCOPE_TEST_MYSQL_USER"));
+            ds.setPassword(System.getenv("AGENTSCOPE_TEST_MYSQL_PASSWORD"));
+        } else {
+            ds.setUrl(mysql.getJdbcUrl());
+            ds.setUser(mysql.getUsername());
+            ds.setPassword(mysql.getPassword());
+        }
         return ds;
     }
 }

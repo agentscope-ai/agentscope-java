@@ -37,6 +37,7 @@ import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -93,6 +94,7 @@ class MongoBaseStoreStandaloneIntegrationTest {
                 documents.add(storeDocument("ws\u001F/memory/child\u001F", "/memory/001"));
                 collection.insertMany(documents);
                 MongoBaseStore store = new MongoBaseStore(database, "store");
+                assertTrue(store.supportsNativeKeyListing());
 
                 List<String> namespace = List.of("ws");
                 var point = store.get(namespace, "/memory/001");
@@ -127,18 +129,18 @@ class MongoBaseStoreStandaloneIntegrationTest {
                 }
 
                 List<Document> indexes = collection.listIndexes().into(new ArrayList<>());
-                assertEquals(oldIndexes.size() + 2, indexes.size());
+                assertEquals(oldIndexes.size() + 1, indexes.size());
                 assertTrue(indexes.containsAll(oldIndexes));
-                for (String name :
-                        List.of("store_simple_id_namespace", "store_simple_namespace_key_id")) {
-                    Document index =
-                            indexes.stream()
-                                    .filter(candidate -> name.equals(candidate.getString("name")))
-                                    .findFirst()
-                                    .orElseThrow();
-                    assertFalse(index.getBoolean("unique", false));
-                    assertFalse(index.containsKey("collation"));
-                }
+                Document auxiliary =
+                        indexes.stream()
+                                .filter(
+                                        index ->
+                                                "store_simple_id_namespace"
+                                                        .equals(index.getString("name")))
+                                .findFirst()
+                                .orElseThrow();
+                assertFalse(auxiliary.getBoolean("unique", false));
+                assertFalse(auxiliary.containsKey("collation"));
                 List<Document> before = nativeDocuments(database);
                 MongoBaseStore reopened = new MongoBaseStore(database, "store");
                 assertEquals(indexes, collection.listIndexes().into(new ArrayList<>()));
@@ -156,9 +158,9 @@ class MongoBaseStoreStandaloneIntegrationTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"store_simple_id_namespace", "store_simple_namespace_key_id"})
-    void auxiliaryNameConflictsFailWithoutDroppingAnyExistingIndex(String name) {
+    @Test
+    void auxiliaryNameConflictsFailWithoutDroppingAnyExistingIndex() {
+        String name = "store_simple_id_namespace";
         String databaseName =
                 "agentscope_n1_conflict_" + UUID.randomUUID().toString().replace("-", "");
         try (MongoClient client = MongoClients.create(System.getenv("AGENTSCOPE_TEST_MONGO_URL"))) {
@@ -394,6 +396,73 @@ class MongoBaseStoreStandaloneIntegrationTest {
                 assertEquals(
                         List.of(store.get(List.of("WS"), "foreign")),
                         store.search(List.of("WS"), 10, 0));
+            } finally {
+                database.drop();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ws", "WS"})
+    void oldCollatedCasMetadataDoesNotRenameThePointAddress(String casNamespace) {
+        String name = "agentscope_legacy_cas_" + UUID.randomUUID().toString().replace("-", "");
+        try (MongoClient client = MongoClients.create(System.getenv("AGENTSCOPE_TEST_MONGO_URL"))) {
+            MongoDatabase database = client.getDatabase(name);
+            try {
+                createCollatedCollection(database);
+                var collection = database.getCollection("store");
+                collection.insertOne(storeDocument("ws\u001f", "Note"));
+                // The old CAS matched _id under the collection collation and set both fields.
+                var updated =
+                        collection.findOneAndUpdate(
+                                new Document("_id", casNamespace + "\u001fnote")
+                                        .append("version", 1L),
+                                new Document(
+                                                "$set",
+                                                new Document("namespace", casNamespace + "\u001f")
+                                                        .append("key", "note"))
+                                        .append("$inc", new Document("version", 1L)));
+                assertEquals("ws\u001fNote", updated.getString("_id"));
+                MongoBaseStore store = new MongoBaseStore(database, "store");
+                var ns = List.of("ws");
+                var point = store.get(ns, "Note");
+                assertEquals(2, point.version());
+                assertEquals(List.of("Note"), store.listKeys(ns, "N", 1, 0));
+                assertEquals(List.of(), store.listKeys(ns, "n", 1, 0));
+                assertEquals(
+                        List.of(point, point), store.getMany(ns, List.of("Note", "note", "Note")));
+                assertEquals(List.of(point), store.search(ns, 10, 0));
+                assertEquals(List.of(), store.search(List.of("WS"), 10, 0));
+            } finally {
+                database.drop();
+            }
+        }
+    }
+
+    @Test
+    void repeatedLongKeysDoNotInflateTheFindCommand() {
+        String name = "agentscope_large_batch_" + UUID.randomUUID().toString().replace("-", "");
+        try (var client = MongoClients.create(System.getenv("AGENTSCOPE_TEST_MONGO_URL"))) {
+            var database = client.getDatabase(name);
+            try {
+                var store = new MongoBaseStore(database, "store");
+                var ns = List.of("ws");
+                String key = "k".repeat(32 * 1024);
+                store.put(ns, key, Map.of("v", 1));
+                var point = store.get(ns, key);
+                var requested = Collections.nCopies(600, key);
+                assertEquals(Collections.nCopies(600, point), store.getMany(ns, requested));
+                var distinct = new ArrayList<String>();
+                String prefix = "\u754c".repeat(20_000);
+                for (int i = 0; i < 300; i++) {
+                    distinct.add(prefix + i);
+                }
+                String last = distinct.get(distinct.size() - 1);
+                store.put(ns, last, Map.of("v", 2));
+                distinct.add(0, key);
+                distinct.add(key);
+                assertEquals(
+                        List.of(point, store.get(ns, last), point), store.getMany(ns, distinct));
             } finally {
                 database.drop();
             }

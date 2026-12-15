@@ -19,7 +19,9 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -43,7 +45,9 @@ import redis.clients.jedis.UnifiedJedis;
  *
  * <p>{@code <ns>} is the namespace components joined with {@code "\0"}. A segment cannot
  * contain that separator, and keys must be non-empty and cannot contain it either; the
- * store rejects both instead of letting two different pairs share one Redis key.
+ * store rejects separator-containing inputs. The historical root namespace and singleton empty
+ * segment share one address. Listing reads the sorted set only; if a hash is independently
+ * expired or evicted, batch reads skip its stale member.
  *
  * <h2>Concurrency</h2>
  *
@@ -63,9 +67,6 @@ public class RedisStore implements BaseStore {
     public static final String DEFAULT_KEY_PREFIX = "agentscope:store:";
 
     private static final String NS_SEPARATOR = "\0";
-
-    /** Page size for prefix walks that filter outside the range client-side. */
-    private static final int LIST_PAGE_SIZE = 1000;
 
     /**
      * Atomic put: increments the version unconditionally, writes value + version + index entry.
@@ -181,15 +182,7 @@ public class RedisStore implements BaseStore {
 
     @Override
     public List<StoreItem> search(List<String> namespace, int limit, int offset) {
-        if (limit <= 0) {
-            return List.of();
-        }
-        int safeOffset = Math.max(offset, 0);
-        String idxKey = indexKey(namespace);
-        List<String> keys = jedis.zrangeByLex(idxKey, "-", "+", safeOffset, limit);
-        if (keys == null || keys.isEmpty()) {
-            return List.of();
-        }
+        List<String> keys = listKeys(namespace, "", limit, offset);
         List<StoreItem> items = new ArrayList<>(keys.size());
         for (String k : keys) {
             Map<String, String> hash = jedis.hgetAll(itemKey(namespace, k));
@@ -206,35 +199,34 @@ public class RedisStore implements BaseStore {
         if (limit <= 0) {
             return List.of();
         }
-        String effectivePrefix = prefix == null ? "" : prefix;
-        String index = indexKey(namespace);
-        int skip = Math.max(offset, 0);
-        List<String> result = new ArrayList<>();
-        // Redis orders members by their UTF-8 bytes, so an upper bound derived from the prefix in
-        // UTF-16 order is wrong as soon as a key holds a supplementary character. The walk
-        // therefore
-        // stops at the first key that leaves the prefix.
-        String from = effectivePrefix.isEmpty() ? "-" : "[" + effectivePrefix;
-        while (true) {
-            List<String> page = jedis.zrangeByLex(index, from, "+", 0, LIST_PAGE_SIZE);
-            if (page == null || page.isEmpty()) {
-                return result;
-            }
-            for (String key : page) {
-                if (!key.startsWith(effectivePrefix)) {
-                    return result;
-                }
-                if (skip > 0) {
-                    skip--;
-                    continue;
-                }
-                result.add(key);
-                if (result.size() >= limit) {
-                    return result;
-                }
-            }
-            from = "(" + page.get(page.size() - 1);
+        byte[] lower = ("[" + (prefix == null ? "" : prefix)).getBytes(StandardCharsets.UTF_8);
+        byte[] upper = {'+'};
+        if (lower.length > 1) {
+            // The last byte of a UTF-8 prefix is never 0xff, so it has a bytewise successor.
+            upper = lower.clone();
+            upper[0] = '(';
+            upper[upper.length - 1]++;
         }
+        var page =
+                jedis.zrangeByLex(
+                        indexKey(namespace).getBytes(StandardCharsets.UTF_8),
+                        lower,
+                        upper,
+                        Math.max(0, offset),
+                        limit);
+        return page.stream().map(RedisStore::decodeIndexMember).toList();
+    }
+
+    private static String decodeIndexMember(byte[] member) {
+        String key = new String(member, StandardCharsets.UTF_8);
+        // A malformed UTF-8 sequence must not turn into a different, addressable key.
+        if (key.isEmpty()
+                || key.indexOf('\0') >= 0
+                || (key.indexOf('\uFFFD') >= 0
+                        && !Arrays.equals(member, key.getBytes(StandardCharsets.UTF_8)))) {
+            throw new IllegalStateException("Invalid key in Redis store index");
+        }
+        return key;
     }
 
     @Override

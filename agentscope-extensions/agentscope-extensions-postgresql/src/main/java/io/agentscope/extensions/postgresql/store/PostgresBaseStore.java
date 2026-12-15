@@ -19,6 +19,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -123,8 +124,16 @@ public class PostgresBaseStore implements BaseStore {
 
     private static final String TABLE_STATUS_SQL =
             """
-            SELECT pg_catalog.to_regclass(?) IS NOT NULL,
-                   pg_catalog.to_regnamespace(?) IS NOT NULL
+            WITH store_table AS (SELECT pg_catalog.to_regclass(?) AS relation)
+            SELECT relation IS NOT NULL,
+                   pg_catalog.to_regnamespace(?) IS NOT NULL,
+                   EXISTS (
+                       SELECT 1 FROM pg_catalog.pg_attribute AS a
+                       JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
+                       WHERE a.attrelid = relation AND a.attname = 'item_key'
+                         AND NOT a.attisdropped AND t.typname = 'citext'
+                   )
+            FROM store_table
             """;
 
     private static final String SELECT_SQL =
@@ -176,11 +185,11 @@ public class PostgresBaseStore implements BaseStore {
 
     private static final String KEY_RANGE_PREDICATE =
             "\n"
-                    + "AND item_key COLLATE pg_catalog.\"C\" >= ? AND item_key COLLATE"
+                    + "AND item_key::text COLLATE pg_catalog.\"C\" >= ? AND item_key::text COLLATE"
                     + " pg_catalog.\"C\" < ?";
 
     private static final String KEY_LIKE_PREDICATE =
-            "\nAND item_key COLLATE pg_catalog.\"C\" LIKE ? ESCAPE '!'";
+            "\nAND item_key::text COLLATE pg_catalog.\"C\" LIKE ? ESCAPE '!'";
 
     private static final String GET_MANY_SQL =
             """
@@ -196,6 +205,7 @@ public class PostgresBaseStore implements BaseStore {
     private final String schemaName;
     private final String tableName;
     private final String qualifiedTableName;
+    private final boolean citextKey;
 
     private final String selectSql;
     private final String upsertSql;
@@ -222,9 +232,7 @@ public class PostgresBaseStore implements BaseStore {
         this.listKeysSql = LIST_KEYS_SQL.formatted(qualifiedTableName, "");
         this.listKeysByRangeSql = LIST_KEYS_SQL.formatted(qualifiedTableName, KEY_RANGE_PREDICATE);
         this.listKeysByLikeSql = LIST_KEYS_SQL.formatted(qualifiedTableName, KEY_LIKE_PREDICATE);
-        if (b.initializeSchema) {
-            initializeSchema();
-        }
+        this.citextKey = initializeStore(b.initializeSchema);
     }
 
     /** Creates a builder for {@link PostgresBaseStore}. */
@@ -232,9 +240,9 @@ public class PostgresBaseStore implements BaseStore {
         return new Builder(dataSource);
     }
 
-    private void initializeSchema() {
+    private boolean initializeStore(boolean createTable) {
         try (Connection c = dataSource.getConnection()) {
-            initializeTable(c);
+            return initializeTable(c, createTable);
         } catch (SQLException e) {
             throw new IllegalStateException(
                     "Failed to initialize PostgresBaseStore schema for table " + qualifiedTableName,
@@ -242,28 +250,35 @@ public class PostgresBaseStore implements BaseStore {
         }
     }
 
-    private void initializeTable(Connection c) throws SQLException {
+    private boolean initializeTable(Connection c, boolean createTable) throws SQLException {
         for (int attempt = 0; ; attempt++) {
-            boolean createSchema;
-            try (PreparedStatement ps = c.prepareStatement(TABLE_STATUS_SQL)) {
-                ps.setString(1, qualifiedTableName);
-                ps.setString(2, schemaName == null ? null : "\"" + schemaName + "\"");
-                try (ResultSet rs = ps.executeQuery()) {
-                    rs.next();
-                    if (rs.getBoolean(1)) {
-                        return;
-                    }
-                    createSchema = schemaName != null && !rs.getBoolean(2);
-                }
-            }
-
             boolean autoCommit = c.getAutoCommit();
-            if (autoCommit) {
-                c.setAutoCommit(false);
-            }
-            boolean creatingTable = true;
-            boolean retry = false;
+            // Even the catalog lookup can abort a borrowed transaction (e.g. missing schema USAGE).
+            var savepoint = autoCommit ? null : c.setSavepoint();
+            boolean creatingTable = false;
+            boolean ownTransaction = false;
             try {
+                boolean createSchema;
+                try (PreparedStatement ps = c.prepareStatement(TABLE_STATUS_SQL)) {
+                    ps.setString(1, qualifiedTableName);
+                    ps.setString(2, schemaName == null ? null : "\"" + schemaName + "\"");
+                    try (ResultSet rs = ps.executeQuery()) {
+                        rs.next();
+                        if (rs.getBoolean(1) || !createTable) {
+                            boolean citext = rs.getBoolean(3);
+                            if (!autoCommit) {
+                                c.releaseSavepoint(savepoint);
+                            }
+                            return citext;
+                        }
+                        createSchema = schemaName != null && !rs.getBoolean(2);
+                    }
+                }
+                if (autoCommit) {
+                    c.setAutoCommit(false);
+                    ownTransaction = true;
+                }
+                creatingTable = true;
                 try (Statement st = c.createStatement()) {
                     if (createSchema) {
                         st.executeUpdate("CREATE SCHEMA IF NOT EXISTS \"" + schemaName + "\"");
@@ -276,10 +291,20 @@ public class PostgresBaseStore implements BaseStore {
                             CREATE_PREFIX_INDEX_SQL.formatted(
                                     prefixIndexName(), qualifiedTableName));
                 }
-                c.commit();
+                if (autoCommit) {
+                    c.commit();
+                } else {
+                    c.releaseSavepoint(savepoint);
+                }
             } catch (SQLException e) {
                 try {
-                    c.rollback();
+                    if (ownTransaction) {
+                        c.rollback();
+                        c.setAutoCommit(true);
+                    } else if (!autoCommit) {
+                        c.rollback(savepoint);
+                        c.releaseSavepoint(savepoint);
+                    }
                 } catch (SQLException rollbackFailure) {
                     e.addSuppressed(rollbackFailure);
                     throw e;
@@ -289,15 +314,13 @@ public class PostgresBaseStore implements BaseStore {
                 if (attempt != 0 || !creatingTable || !isSchemaOrTableConflict(e)) {
                     throw e;
                 }
-                retry = true;
+                continue;
             }
 
             if (autoCommit) {
                 c.setAutoCommit(true);
             }
-            if (!retry) {
-                return;
-            }
+            return false;
         }
     }
 
@@ -447,7 +470,7 @@ public class PostgresBaseStore implements BaseStore {
         }
         String nsPath = namespacePath(namespace);
         boolean hasPrefix = prefix != null && !prefix.isEmpty();
-        String upper = hasPrefix ? prefixUpperBound(prefix) : null;
+        String upper = hasPrefix ? KeyPrefixes.upperBound(prefix) : null;
         List<String> result = new ArrayList<>();
         try (Connection c = dataSource.getConnection()) {
             // ASCII successors work in every server encoding. Other scalar successors are
@@ -479,6 +502,11 @@ public class PostgresBaseStore implements BaseStore {
 
     @Override
     public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        // A varchar[] join uses text equality for citext. Point reads may instead use
+        // citext equality, depending on the driver's string parameter type.
+        if (citextKey) {
+            return BaseStore.super.getMany(namespace, keys);
+        }
         if (keys == null || keys.isEmpty()) {
             return List.of();
         }
@@ -574,27 +602,6 @@ public class PostgresBaseStore implements BaseStore {
         return sb.toString();
     }
 
-    /** Finds the first UTF-8 bytewise key after the entire prefix range, if one exists. */
-    private static String prefixUpperBound(String prefix) {
-        for (int end = prefix.length(); end > 0; ) {
-            int cp = prefix.codePointBefore(end);
-            end -= Character.charCount(cp);
-            if (cp == Character.MAX_CODE_POINT) {
-                continue;
-            }
-            if (cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE) {
-                return null;
-            }
-            int successor =
-                    cp == Character.MIN_SURROGATE - 1 ? Character.MAX_SURROGATE + 1 : cp + 1;
-            return new StringBuilder(end + 2)
-                    .append(prefix, 0, end)
-                    .appendCodePoint(successor)
-                    .toString();
-        }
-        return null;
-    }
-
     private static boolean isUtf8(Connection c) throws SQLException {
         try (Statement st = c.createStatement();
                 ResultSet rs = st.executeQuery("SHOW server_encoding")) {
@@ -682,7 +689,7 @@ public class PostgresBaseStore implements BaseStore {
             return this;
         }
 
-        /** Builds the {@link PostgresBaseStore}. */
+        /** Builds the {@link PostgresBaseStore} and reads the key column type. */
         public PostgresBaseStore build() {
             PostgresBaseStore store = new PostgresBaseStore(this);
             LOG.debug("PostgresBaseStore built: table={}", store.qualifiedTableName);

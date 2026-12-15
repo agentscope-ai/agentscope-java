@@ -16,9 +16,11 @@
 package io.agentscope.extensions.redis.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -105,6 +107,36 @@ class RedisStoreKeyListingIntegrationTest {
         assertEquals(6, last.size());
         assertEquals(String.format("/bulk/k%04d", 1000), last.get(0));
         assertEquals(1006, store.listKeys(ns, "/bulk/", 2000, 0).size());
+    }
+
+    @Test
+    void legacyRootAndStaleIndexMembersRemainReadableByTheirOriginalAddresses() {
+        store.put(List.of(), "live", Map.of("v", 1));
+        assertEquals(store.get(List.of(), "live"), store.get(List.of(""), "live"));
+        client.zadd(keyPrefix + "idx:", 0, "stale");
+        var keys = store.listKeys(List.of(""), "", 10, 0);
+        assertEquals(List.of("live", "stale"), keys);
+        assertEquals(List.of(store.get(List.of(), "live")), store.getMany(List.of(), keys));
+    }
+
+    @Test
+    void invalidIndexMembersFailBeforeReturningAnUnaddressablePage() {
+        var ns = List.of("ws");
+        store.put(ns, "live", Map.of());
+        String index = keyPrefix + "idx:ws";
+        for (String invalid : List.of("", "bad\0key")) {
+            client.zadd(index, 0, invalid);
+            assertThrows(IllegalStateException.class, () -> store.listKeys(ns, "", 10, 0));
+            assertThrows(IllegalStateException.class, () -> store.search(ns, 10, 0));
+            client.zrem(index, invalid);
+        }
+        byte[] rawIndex = index.getBytes(StandardCharsets.UTF_8);
+        byte[] malformed = {'b', (byte) 0xff, 'x'};
+        client.zadd(rawIndex, 0, malformed);
+        assertThrows(IllegalStateException.class, () -> store.listKeys(ns, "b", 10, 0));
+        client.zrem(rawIndex, malformed);
+        store.put(ns, "b\ufffd", Map.of());
+        assertEquals(List.of("b\ufffd", "live"), store.listKeys(ns, "", 10, 0));
     }
 
     @Test

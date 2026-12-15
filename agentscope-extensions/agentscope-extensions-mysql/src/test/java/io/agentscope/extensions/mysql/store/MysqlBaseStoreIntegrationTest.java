@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.mysql.store;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -32,6 +33,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Real MySQL fixture; each test owns and removes a separate table. */
 @EnabledIfEnvironmentVariable(named = "AGENTSCOPE_TEST_MYSQL_URL", matches = ".+")
@@ -154,10 +157,80 @@ class MysqlBaseStoreIntegrationTest {
         for (boolean serverPrepared : List.of(false, true)) {
             dataSource.setUseServerPrepStmts(serverPrepared);
             var transcodingStore = reopen(false);
+            assertEquals(List.of("文本"), transcodingStore.listKeys(NAMESPACE, "文", 10, 0));
             assertEquals(expected, transcodingStore.get(NAMESPACE, "文本"));
             assertEquals(
                     List.of(expected, expected),
                     transcodingStore.getMany(NAMESPACE, List.of("文本", "missing", "文本")));
+        }
+    }
+
+    @Test
+    void listKeysUsesLiteralPrefixOnCaseInsensitiveColumn() throws Exception {
+        execute(
+                "ALTER TABLE "
+                        + table
+                        + " MODIFY item_key VARCHAR(255) COLLATE utf8mb4_unicode_ci NOT NULL");
+        store.put(NAMESPACE, "A0", Map.of());
+        store.put(NAMESPACE, "a1", Map.of());
+        store.put(NAMESPACE, "a2", Map.of());
+        assertEquals(List.of("a2"), store.listKeys(NAMESPACE, "a", 1, 1));
+    }
+
+    @ParameterizedTest(name = "server prepared: {0}")
+    @ValueSource(booleans = {false, true})
+    void getManyReadsListedKeysOnALossyConnection(boolean serverPrepared) throws Exception {
+        var unicodeNamespace = List.of("文本");
+        StoreItem unicode = new StoreItem("文本", Map.of("body", "中文"), 2L);
+        StoreItem collision = new StoreItem("??", Map.of("body", "替代"), 1L);
+        store.put(NAMESPACE, unicode.key(), Map.of());
+        store.put(NAMESPACE, unicode.key(), unicode.value());
+        store.put(NAMESPACE, collision.key(), collision.value());
+        store.put(unicodeNamespace, unicode.key(), unicode.value());
+        store.put(List.of("??"), unicode.key(), Map.of("body", "foreign"));
+
+        dataSource.setCharacterEncoding("ISO-8859-1");
+        dataSource.setCharacterSetResults("latin1");
+        dataSource.setUseServerPrepStmts(serverPrepared);
+        dataSource.setEmulateUnsupportedPstmts(false);
+        var reader = reopen(false);
+        var listed = reader.listKeys(NAMESPACE, "文", 10, 0);
+        var scoped = reader.listKeys(unicodeNamespace, "", 10, 0);
+        assertEquals(List.of(unicode.key()), listed);
+        assertEquals(listed, scoped);
+        var requested = List.of("??", "missing", listed.get(0), "??", listed.get(0));
+        assertAll(
+                () ->
+                        assertEquals(
+                                List.of(collision, unicode, collision, unicode),
+                                reader.getMany(NAMESPACE, requested)),
+                () -> assertEquals(List.of(collision), reader.getMany(NAMESPACE, List.of("??"))),
+                () ->
+                        assertEquals(
+                                List.of(new StoreItem(unicode.key(), unicode.value(), 1L)),
+                                reader.getMany(unicodeNamespace, scoped)));
+    }
+
+    @Test
+    void listsOriginalKeysFromALegacyLatin1Column() throws Exception {
+        execute(
+                "ALTER TABLE "
+                        + table
+                        + " MODIFY item_key VARCHAR(255) CHARACTER SET latin1 COLLATE"
+                        + " latin1_swedish_ci NOT NULL");
+        store.put(NAMESPACE, "Étage", Map.of());
+        store.put(NAMESPACE, "eclair", Map.of());
+        assertEquals(List.of("Étage"), store.listKeys(NAMESPACE, "É", 5, 0));
+        var keys = List.of("Étage", "éTAGE", "absent", "éTAGE");
+        for (boolean serverPrepared : List.of(false, true)) {
+            dataSource.setUseServerPrepStmts(serverPrepared);
+            var reopened = reopen(false);
+            assertEquals(
+                    keys.stream()
+                            .map(k -> reopened.get(NAMESPACE, k))
+                            .filter(java.util.Objects::nonNull)
+                            .toList(),
+                    reopened.getMany(NAMESPACE, keys));
         }
     }
 

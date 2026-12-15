@@ -56,6 +56,7 @@ public class JdbcStore implements BaseStore {
     private final DataSource dataSource;
     private final StoreDialect dialect;
     private final ObjectMapper objectMapper;
+    private volatile Boolean pointReadsForBatch;
 
     private JdbcStore(Builder b) {
         this.dataSource = b.dataSource;
@@ -177,6 +178,11 @@ public class JdbcStore implements BaseStore {
     }
 
     @Override
+    public boolean supportsNativeKeyListing() {
+        return true;
+    }
+
+    @Override
     public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
         if (limit <= 0) {
             return List.of();
@@ -193,7 +199,7 @@ public class JdbcStore implements BaseStore {
             bindParams(ps, boundSql.params());
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    result.add(rs.getString(1));
+                    result.add(dialect.storeListedKey(rs));
                 }
             }
         } catch (SQLException e) {
@@ -206,6 +212,15 @@ public class JdbcStore implements BaseStore {
     public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
         if (keys == null || keys.isEmpty()) {
             return List.of();
+        }
+        Boolean pointReads = pointReadsForBatch;
+        if (pointReads == null) {
+            pointReads = dialect.storeRequiresPointReadsForBatch(dataSource);
+            pointReadsForBatch = pointReads;
+        }
+        if (pointReads) {
+            return BaseStore.super.getMany(
+                    namespace, keys.stream().filter(key -> key != null && !key.isEmpty()).toList());
         }
         List<StoreItem> result = new ArrayList<>(keys.size());
         for (List<String> batch : KeyBatches.of(keys)) {
@@ -223,7 +238,12 @@ public class JdbcStore implements BaseStore {
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     String key = dialect.storeBatchResultKey(rs, keys);
-                    found.put(key, new StoreItem(key, deserialize(rs.getString(2)), rs.getLong(3)));
+                    found.put(
+                            key,
+                            new StoreItem(
+                                    key,
+                                    deserialize(dialect.storeBatchResultJson(rs)),
+                                    rs.getLong(3)));
                 }
             }
         } catch (SQLException e) {

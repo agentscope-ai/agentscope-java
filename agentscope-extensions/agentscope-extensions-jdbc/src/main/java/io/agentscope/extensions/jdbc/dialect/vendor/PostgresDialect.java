@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,6 +51,36 @@ public class PostgresDialect extends AbstractJdbcDialect {
     // ------------------------------------------------------------------
     //  StoreDialect
     // ------------------------------------------------------------------
+
+    @Override
+    public boolean storeRequiresPointReadsForBatch(DataSource dataSource) {
+        // A projected parameter can resolve to text; a point predicate can infer citext.
+        try (var conn = dataSource.getConnection();
+                var stmt = conn.createStatement();
+                var rows =
+                        stmt.executeQuery(
+                                "SELECT item_key FROM " + storeTableName() + " WHERE 1=0")) {
+            return "citext".equals(rows.getMetaData().getColumnTypeName(1));
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read key type for " + storeTableName(), e);
+        }
+    }
+
+    @Override
+    public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
+        return new BoundSql(
+                "SELECT item_key FROM "
+                        + storeTableName()
+                        + " WHERE namespace_path = ? AND item_key::text COLLATE pg_catalog.\"C\""
+                        + " LIKE ? ESCAPE '"
+                        + storeLikeEscapeChar()
+                        + "'"
+                        + " ORDER BY item_key LIMIT ? OFFSET ?",
+                namespacePath,
+                likePattern(keyPrefix),
+                limit,
+                offset);
+    }
 
     @Override
     public List<String> storeCreateTableDdls() {

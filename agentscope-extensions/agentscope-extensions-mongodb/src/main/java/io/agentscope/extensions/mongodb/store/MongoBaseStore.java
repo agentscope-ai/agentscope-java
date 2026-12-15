@@ -18,6 +18,7 @@ package io.agentscope.extensions.mongodb.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoWriteException;
+import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
@@ -38,8 +39,10 @@ import io.agentscope.extensions.mongodb.MongoIndexUtils;
 import io.agentscope.extensions.mongodb.MongoKeyEscaper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -51,17 +54,16 @@ import org.bson.conversions.Bson;
  *
  * <p>Each item is stored as a separate MongoDB document. Namespace paths and keys are encoded
  * into a compound {@code _id} for uniqueness, using {@code \\u001F} (ASCII Unit Separator) as
- * the segment delimiter. The {@code namespace} field stores the full namespace path with a
- * trailing separator, enabling prefix-matching via range queries ({@code $gte}/{$lt}) on the
- * compound index — consistent with {@code PostgresBaseStore} and {@code JdbcStore}.
+ * the segment delimiter. A range on this immutable address provides binary prefix ordering.
  *
  * <p>Supports optimistic concurrency via a {@code version} field. Value serialization uses
  * {@link JsonCodec#convertValue} to avoid an intermediate JSON string round-trip.
  *
  * <p>Address comparisons use simple (binary) collation, independently of the collection default.
  * Existing non-simple unique indexes may still reject case aliases; the collation overrides do
- * not change index uniqueness or migrate stored data. Non-simple collections receive auxiliary
- * simple indexes for address lookup and key ordering without replacing their existing indexes.
+ * not migrate stored data. A non-simple collection needs an auxiliary simple index on the
+ * immutable address. Conflicts on that index fail initialization; the existing namespace/key
+ * index retains its normal migration policy.
  */
 public class MongoBaseStore implements BaseStore {
 
@@ -72,6 +74,8 @@ public class MongoBaseStore implements BaseStore {
     private static final String FIELD_VERSION = "version";
 
     private static final Collation SIMPLE_COLLATION = Collation.builder().locale("simple").build();
+    private static final int MAX_BATCH_IDS = 500;
+    private static final int BATCH_BYTE_BUDGET = 8 * 1024 * 1024;
 
     static final char NS_SEPARATOR = '\u001F';
 
@@ -79,6 +83,7 @@ public class MongoBaseStore implements BaseStore {
 
     private final MongoCollection<Document> collection;
     private final JsonCodec codec;
+    private final boolean collatedCollection;
 
     /**
      * Creates a new instance using the shared {@link JsonUtils#getJsonCodec()}.
@@ -102,7 +107,7 @@ public class MongoBaseStore implements BaseStore {
         Objects.requireNonNull(collectionName, "collectionName");
         this.collection = database.getCollection(collectionName);
         this.codec = codec;
-        ensureIndexes();
+        this.collatedCollection = ensureIndexes();
     }
 
     @Override
@@ -118,9 +123,7 @@ public class MongoBaseStore implements BaseStore {
         if (doc == null) {
             return null;
         }
-        Map<String, Object> value = parseValue(doc.get(FIELD_VALUE));
-        long version = doc.containsKey(FIELD_VERSION) ? doc.getLong(FIELD_VERSION) : 0L;
-        return new StoreItem(key, value, version);
+        return toItem(key, doc);
     }
 
     @Override
@@ -226,22 +229,20 @@ public class MongoBaseStore implements BaseStore {
         }
         String nsKey = namespacePath(namespace);
         List<Document> docs =
-                collection
-                        .find(Filters.eq(FIELD_NAMESPACE, nsKey))
-                        .collation(SIMPLE_COLLATION)
-                        .sort(Sorts.ascending(FIELD_KEY))
-                        .skip(Math.max(offset, 0))
-                        .limit(limit)
-                        .projection(Projections.include(FIELD_KEY, FIELD_VALUE, FIELD_VERSION))
+                findPage(nsKey, null, limit, offset)
+                        .projection(Projections.include(FIELD_ID, FIELD_VALUE, FIELD_VERSION))
                         .into(new ArrayList<>());
         List<StoreItem> result = new ArrayList<>(docs.size());
         for (Document doc : docs) {
-            String key = doc.getString(FIELD_KEY);
-            Map<String, Object> value = parseValue(doc.get(FIELD_VALUE));
-            long version = doc.containsKey(FIELD_VERSION) ? doc.getLong(FIELD_VERSION) : 0L;
-            result.add(new StoreItem(key, value, version));
+            String key = doc.getString(FIELD_ID).substring(nsKey.length());
+            result.add(toItem(key, doc));
         }
         return result;
+    }
+
+    @Override
+    public boolean supportsNativeKeyListing() {
+        return true;
     }
 
     @Override
@@ -249,34 +250,45 @@ public class MongoBaseStore implements BaseStore {
         if (limit <= 0) {
             return List.of();
         }
-        // _id is namespacePath + key. The namespace is pinned, so a range on _id is exactly "keys
-        // of this namespace under this prefix", and _id order is key order.
         String nsKey = namespacePath(namespace);
-        String idPrefix = nsKey + (prefix == null ? "" : prefix);
-        String upper = prefixUpperBound(idPrefix);
-        Bson namespaceFilter = Filters.eq(FIELD_NAMESPACE, nsKey);
-        Bson lower = Filters.gte(FIELD_ID, idPrefix);
-        Bson filter =
-                upper == null
-                        ? Filters.and(namespaceFilter, lower)
-                        : Filters.and(namespaceFilter, lower, Filters.lt(FIELD_ID, upper));
         List<Document> docs =
-                collection
-                        .find(filter)
-                        .collation(SIMPLE_COLLATION)
-                        .sort(Sorts.ascending(FIELD_ID))
-                        .skip(Math.max(offset, 0))
-                        .limit(limit)
-                        .projection(Projections.include(FIELD_KEY))
+                findPage(nsKey, prefix == null ? "" : prefix, limit, offset)
+                        .projection(Projections.include(FIELD_ID))
                         .into(new ArrayList<>());
-        List<String> result = new ArrayList<>(docs.size());
-        for (Document doc : docs) {
-            String key = doc.getString(FIELD_KEY);
-            if (key != null) {
-                result.add(key);
+        return docs.stream().map(doc -> doc.getString(FIELD_ID).substring(nsKey.length())).toList();
+    }
+
+    private FindIterable<Document> findPage(String nsKey, String prefix, int limit, int offset) {
+        Bson scope = Filters.eq(FIELD_NAMESPACE, nsKey);
+        String sort = FIELD_KEY;
+        if (collatedCollection || prefix != null) {
+            String start = nsKey + (prefix == null ? "" : prefix);
+            String end = prefixUpperBound(start);
+            if (collatedCollection) {
+                // Old collated CAS updates could change both address fields, but never _id.
+                // Exclude descendants by checking for another delimiter after the namespace.
+                var nextSeparator =
+                        new Document(
+                                "$indexOfBytes",
+                                List.of(
+                                        "$_id",
+                                        String.valueOf(NS_SEPARATOR),
+                                        nsKey.getBytes(StandardCharsets.UTF_8).length));
+                scope = Filters.expr(new Document("$eq", List.of(nextSeparator, -1)));
             }
+            Bson lower = Filters.gte(FIELD_ID, start);
+            scope =
+                    end == null
+                            ? Filters.and(scope, lower)
+                            : Filters.and(scope, lower, Filters.lt(FIELD_ID, end));
+            sort = FIELD_ID;
         }
-        return result;
+        return collection
+                .find(scope)
+                .collation(SIMPLE_COLLATION)
+                .sort(Sorts.ascending(sort))
+                .skip(Math.max(offset, 0))
+                .limit(limit);
     }
 
     @Override
@@ -285,27 +297,28 @@ public class MongoBaseStore implements BaseStore {
             return List.of();
         }
         String nsKey = namespacePath(namespace);
-        List<String> ids = new ArrayList<>(keys.size());
+        var distinct = new LinkedHashSet<String>();
         for (String key : keys) {
             validateKey(key);
-            ids.add(nsKey + key);
+            distinct.add(key);
         }
-        Bson filter = Filters.and(Filters.eq(FIELD_NAMESPACE, nsKey), Filters.in(FIELD_ID, ids));
-        List<Document> docs =
-                collection
-                        .find(filter)
-                        .collation(SIMPLE_COLLATION)
-                        .projection(Projections.include(FIELD_KEY, FIELD_VALUE, FIELD_VERSION))
-                        .into(new ArrayList<>());
         Map<String, StoreItem> found = new HashMap<>();
-        for (Document doc : docs) {
-            String key = doc.getString(FIELD_KEY);
-            if (key == null) {
-                continue;
+        List<String> ids = new ArrayList<>();
+        long bytes = 0;
+        for (String key : distinct) {
+            String id = nsKey + key;
+            // Upper bound for UTF-8 plus BSON element overhead. Leave room for command metadata.
+            long size = 3L * id.length() + 16;
+            if (!ids.isEmpty()
+                    && (ids.size() == MAX_BATCH_IDS || bytes + size > BATCH_BYTE_BUDGET)) {
+                readIds(nsKey, ids, found);
+                ids = new ArrayList<>();
+                bytes = 0;
             }
-            long version = doc.containsKey(FIELD_VERSION) ? doc.getLong(FIELD_VERSION) : 0L;
-            found.put(key, new StoreItem(key, parseValue(doc.get(FIELD_VALUE)), version));
+            ids.add(id);
+            bytes += size;
         }
+        readIds(nsKey, ids, found);
         List<StoreItem> result = new ArrayList<>(keys.size());
         for (String key : keys) {
             StoreItem item = found.get(key);
@@ -325,7 +338,25 @@ public class MongoBaseStore implements BaseStore {
 
     // ────────────────── Internal Helpers ──────────────────
 
-    private void ensureIndexes() {
+    private void readIds(String nsKey, List<String> ids, Map<String, StoreItem> found) {
+        var docs =
+                collection
+                        .find(Filters.in(FIELD_ID, ids))
+                        .collation(SIMPLE_COLLATION)
+                        .projection(Projections.include(FIELD_ID, FIELD_VALUE, FIELD_VERSION))
+                        .into(new ArrayList<>());
+        for (Document doc : docs) {
+            String key = doc.getString(FIELD_ID).substring(nsKey.length());
+            found.put(key, toItem(key, doc));
+        }
+    }
+
+    private StoreItem toItem(String key, Document doc) {
+        long version = doc.containsKey(FIELD_VERSION) ? doc.getLong(FIELD_VERSION) : 0L;
+        return new StoreItem(key, parseValue(doc.get(FIELD_VALUE)), version);
+    }
+
+    private boolean ensureIndexes() {
         MongoIndexUtils.createIndexWithMigration(
                 collection,
                 Indexes.compoundIndex(
@@ -339,20 +370,15 @@ public class MongoBaseStore implements BaseStore {
                 }
                 Document collation = index.get("collation", Document.class);
                 if (collation != null && !"simple".equals(collation.getString("locale"))) {
-                    // Distinct compound patterns avoid _id index restrictions and legacy conflicts.
-                    // Do not migrate these indexes: a conflict must fail without dropping indexes.
+                    // A compound pattern avoids _id index restrictions. Do not migrate conflicts.
                     collection.createIndex(
                             Indexes.ascending(FIELD_ID, FIELD_NAMESPACE),
                             new IndexOptions()
                                     .name("store_simple_id_namespace")
                                     .collation(SIMPLE_COLLATION));
-                    collection.createIndex(
-                            Indexes.ascending(FIELD_NAMESPACE, FIELD_KEY, FIELD_ID),
-                            new IndexOptions()
-                                    .name("store_simple_namespace_key_id")
-                                    .collation(SIMPLE_COLLATION));
+                    return true;
                 }
-                return;
+                return false;
             }
         }
         throw new IllegalStateException(

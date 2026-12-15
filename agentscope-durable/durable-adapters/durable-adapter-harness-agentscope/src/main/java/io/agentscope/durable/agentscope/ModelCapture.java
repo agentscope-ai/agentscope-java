@@ -68,7 +68,7 @@ final class ModelCapture {
         data.put("purpose", purpose);
         data.put("messages", messages);
         data.put("tools", tools);
-        data.put("options", options);
+        data.put("options", QueuedModelRequest.generationOptions(options));
         this.request = freeze(data);
         this.replayHash = replayHash;
         this.providerKey = providerKey;

@@ -18,6 +18,7 @@ package io.agentscope.harness.coding.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -53,12 +54,17 @@ public class SqliteBaseStore implements BaseStore, AutoCloseable {
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
     private final Connection connection;
+    private final boolean utf8;
     private final ObjectMapper mapper = new ObjectMapper();
 
     public SqliteBaseStore(String dbPath) throws SQLException {
         this.connection = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
         this.connection.setAutoCommit(true);
         init();
+        try (Statement stmt = connection.createStatement();
+                ResultSet row = stmt.executeQuery("PRAGMA encoding")) {
+            this.utf8 = row.next() && "UTF-8".equals(row.getString(1));
+        }
     }
 
     private void init() throws SQLException {
@@ -75,10 +81,6 @@ public class SqliteBaseStore implements BaseStore, AutoCloseable {
                     )
                     """);
             stmt.execute("CREATE INDEX IF NOT EXISTS idx_store_ns ON store(namespace)");
-            // SQLite's LIKE is case-insensitive for ASCII by default, while get() uses "=".
-            // The listing must match the key exactly, or exists() sees a directory that ls()
-            // cannot.
-            stmt.execute("PRAGMA case_sensitive_like = ON");
             // Migrate older databases that predate the version column.
             if (!hasColumn("store", "version")) {
                 stmt.execute("ALTER TABLE store ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
@@ -212,23 +214,26 @@ public class SqliteBaseStore implements BaseStore, AutoCloseable {
     }
 
     @Override
+    public boolean supportsNativeKeyListing() {
+        return true;
+    }
+
+    @Override
     public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
         if (limit <= 0) {
             return List.of();
         }
         String literalPrefix = prefix == null ? "" : prefix;
-        // Case-sensitive LIKE keeps the key-prefix index range. SQLite text functions stop at
-        // NUL, so only that uncommon Store key boundary needs a bytewise prefix predicate.
-        boolean bytePrefix = literalPrefix.indexOf('\u0000') >= 0;
+        boolean hasPrefix = !literalPrefix.isEmpty();
+        String upper = utf8 && hasPrefix ? KeyPrefixes.upperBound(literalPrefix) : null;
+        // BINARY uses the database encoding. Use the index range in UTF-8, and literal bytes
+        // when a range is unavailable. Neither form imposes SQLite's LIKE pattern limit.
         String prefixPredicate =
-                bytePrefix
-                        ? " AND instr(CAST(key AS BLOB), CAST(? AS BLOB)) = 1"
-                        : " AND key LIKE ? ESCAPE '!'";
-        String parameter =
-                bytePrefix
-                        ? literalPrefix
-                        : literalPrefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-                                + "%";
+                !hasPrefix
+                        ? ""
+                        : upper != null
+                                ? " AND key COLLATE BINARY >= ? AND key COLLATE BINARY < ?"
+                                : " AND instr(CAST(key AS BLOB), CAST(? AS BLOB)) = 1";
         List<String> result = new ArrayList<>();
         try (PreparedStatement ps =
                 connection.prepareStatement(
@@ -236,9 +241,15 @@ public class SqliteBaseStore implements BaseStore, AutoCloseable {
                                 + prefixPredicate
                                 + " ORDER BY key LIMIT ? OFFSET ?")) {
             ps.setString(1, toNs(namespace));
-            ps.setString(2, parameter);
-            ps.setInt(3, limit);
-            ps.setInt(4, Math.max(offset, 0));
+            int page = 2;
+            if (hasPrefix) {
+                ps.setString(page++, literalPrefix);
+                if (upper != null) {
+                    ps.setString(page++, upper);
+                }
+            }
+            ps.setInt(page, limit);
+            ps.setInt(page + 1, Math.max(offset, 0));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     result.add(rs.getString(1));

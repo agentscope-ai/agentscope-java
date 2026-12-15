@@ -18,6 +18,7 @@ package io.agentscope.extensions.mysql.store;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -150,13 +151,12 @@ public interface JdbcStoreDialect {
      *
      * <p>Bind parameters in order:
      * {@code (namespace_path, encoded_prefix, limit, offset)}. Use {@link #listKeysPrefixParameter}
-     * to encode the prefix for the chosen predicate. Projection must be
-     * {@code (item_key)} in that column order.
+     * to encode the prefix for the chosen predicate, or override {@link #bindListKeysAddress}
+     * if it takes additional arguments. Projection: one key, read by {@link #listedKey}.
      *
      * <p>A directory listing only needs the keys under one prefix. Reading {@code value_json} for
      * every row in the namespace is what made listing grow with the whole workspace instead of with
-     * the directory; {@code item_key LIKE 'prefix%'} is a primary-key prefix range on
-     * {@code (namespace_path, item_key)}.
+     * the directory. Use of the composite key for a range depends on the database and collation.
      */
     default String getListKeysSql() {
         return "SELECT item_key FROM %s"
@@ -176,6 +176,19 @@ public interface JdbcStoreDialect {
         return '!';
     }
 
+    /** Reads the key projection of the listing query. */
+    default String listedKey(ResultSet row) throws SQLException {
+        return row.getString(1);
+    }
+
+    /** Binds the address and returns the parameter index at which to bind the limit. */
+    default int bindListKeysAddress(PreparedStatement ps, String namespace, String prefix)
+            throws SQLException {
+        ps.setString(1, namespace);
+        ps.setString(2, listKeysPrefixParameter(prefix));
+        return 3;
+    }
+
     /** Encodes a literal prefix as the bound argument to {@link #getListKeysSql}. */
     default String listKeysPrefixParameter(String prefix) {
         char escape = getLikeEscapeChar();
@@ -191,6 +204,14 @@ public interface JdbcStoreDialect {
 
     /** SQL and args for a batch read; columns are a request index, value_json and version. */
     record BatchSelect(String sql, List<String> parameters) {}
+
+    /**
+     * Whether the table's key type requires point reads to preserve parameter typing in a
+     * batch. Called lazily with the store's data source; the result is cached by the store.
+     */
+    default boolean requiresPointReadsForBatch(DataSource dataSource, String table) {
+        return false;
+    }
 
     /**
      * Joins requested keys using point-read matching, preserving aliases without depending on
@@ -213,15 +234,27 @@ public interface JdbcStoreDialect {
                 parameters.add(keys.get(i));
             }
         }
-        String sql =
-                "SELECT requested.request_index, item.value_json, item.version FROM "
-                        + table
-                        + " AS item JOIN ("
-                        + requests
-                        + ") AS requested ON item.item_key = requested.item_key"
-                        + " WHERE item.namespace_path = ?";
         parameters.add(namespacePath);
-        return new BatchSelect(sql, parameters);
+        return new BatchSelect(batchSql(table, requests.toString()), parameters);
+    }
+
+    /** SQL for the request join; the namespace parameter follows the requested keys. */
+    default String batchSql(String table, String requests) {
+        return "SELECT requested.request_index, item.value_json, item.version FROM "
+                + table
+                + " AS item JOIN ("
+                + requests
+                + ") AS requested ON item.item_key = requested.item_key"
+                + " WHERE item.namespace_path = ?";
+    }
+
+    /** Binds keys and the namespace in the order returned by {@link #batchSelect}. */
+    default void bindBatchParameters(PreparedStatement ps, List<String> parameters)
+            throws SQLException {
+        int index = 1;
+        for (String parameter : parameters) {
+            ps.setString(index++, parameter);
+        }
     }
 
     /** SQL expression for a requested key; engines may require an explicit parameter type. */
@@ -232,6 +265,11 @@ public interface JdbcStoreDialect {
     /** Resolves the first column returned by {@link #batchSelect} to a requested key. */
     default String batchResultKey(ResultSet row, List<String> keys) throws SQLException {
         return keys.get(row.getInt(1));
+    }
+
+    /** Reads the JSON payload, the second column of {@link #batchSelect}. */
+    default String batchResultJson(ResultSet row) throws SQLException {
+        return row.getString(2);
     }
 
     /**
@@ -254,7 +292,7 @@ public interface JdbcStoreDialect {
                     e);
         }
         if (productName == null || productName.isBlank()) {
-            return new PostgresJdbcStoreDialect();
+            return new PostgresJdbcStoreDialect(false);
         }
         return switch (productName) {
             case "PostgreSQL" -> new PostgresJdbcStoreDialect();
@@ -265,7 +303,7 @@ public interface JdbcStoreDialect {
                 LOG.warn(
                         "Unrecognised JDBC database product '{}'; defaulting to Postgres dialect",
                         productName);
-                yield new PostgresJdbcStoreDialect();
+                yield new PostgresJdbcStoreDialect(false);
             }
         };
     }

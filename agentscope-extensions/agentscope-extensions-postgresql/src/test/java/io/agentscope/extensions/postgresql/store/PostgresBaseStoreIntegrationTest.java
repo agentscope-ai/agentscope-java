@@ -17,18 +17,21 @@ package io.agentscope.extensions.postgresql.store;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.extensions.postgresql.PostgresDistributedStore;
+import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -44,6 +47,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.PGConnection;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -219,6 +223,96 @@ class PostgresBaseStoreIntegrationTest {
         execute("DROP TABLE " + conflictingTable);
         storeBuilder(dataSource).initializeSchema(true).build();
         assertEquals(2, indexCount());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void initializationPreservesTheCallersTransaction(boolean indexConflict) throws Exception {
+        if (indexConflict) {
+            execute("CREATE TABLE " + schema + ".\"" + INDEX + "\" (id int)");
+        }
+        String marker = schema + ".caller_marker";
+        execute("CREATE TABLE " + marker + " (id int)");
+        try (var c = dataSource.getConnection();
+                var st = c.createStatement()) {
+            c.setAutoCommit(false);
+            st.executeUpdate("INSERT INTO " + marker + " VALUES (1)");
+            var builder = storeBuilder(borrowedSource(c)).initializeSchema(true);
+            if (indexConflict) {
+                assertThrows(IllegalStateException.class, builder::build);
+            } else {
+                builder.build();
+            }
+            try (var rs = st.executeQuery("SELECT count(*) FROM " + marker)) {
+                assertTrue(rs.next());
+                assertEquals(1, rs.getInt(1));
+            }
+            c.rollback();
+            try (var rs = st.executeQuery("SELECT count(*) FROM " + marker)) {
+                assertTrue(rs.next());
+                assertEquals(0, rs.getInt(1));
+            }
+            assertEquals(0, indexCount());
+        }
+    }
+
+    @Test
+    void failedCatalogLookupDoesNotAbortTheCallersTransaction() throws Exception {
+        createLegacyTable();
+        var runtime = runtimeDataSource(qualifiedTable);
+        execute("REVOKE USAGE ON SCHEMA " + schema + " FROM " + runtimeRole);
+        try (var c = runtime.getConnection();
+                var st = c.createStatement()) {
+            c.setAutoCommit(false);
+            var builder = storeBuilder(borrowedSource(c)).initializeSchema(true);
+            var error = assertThrows(IllegalStateException.class, builder::build);
+            assertEquals("42501", ((SQLException) error.getCause()).getSQLState());
+            try (var rs = st.executeQuery("SELECT 1")) {
+                assertTrue(rs.next());
+            }
+        }
+    }
+
+    private static DataSource borrowedSource(Connection c) throws SQLException {
+        var borrowed = mock(Connection.class, delegatesTo(c));
+        doNothing().when(borrowed).close();
+        var source = mock(DataSource.class);
+        when(source.getConnection()).thenReturn(borrowed);
+        return source;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void legacyCitextBatchMatchesPointReadsAndKeepsPrefixesLiteral(
+            boolean initializeSchema, boolean unspecifiedStrings) throws Exception {
+        try (var c = dataSource.getConnection();
+                var st = c.createStatement();
+                var rs = st.executeQuery("SELECT to_regtype('citext') IS NOT NULL")) {
+            assumeTrue(rs.next() && rs.getBoolean(1), "fixture has no citext extension");
+        }
+        createLegacyTable();
+        execute("ALTER TABLE " + qualifiedTable + " ALTER COLUMN item_key TYPE citext");
+        dataSource.setStringType(unspecifiedStrings ? "unspecified" : null);
+        var store = storeBuilder(dataSource).initializeSchema(initializeSchema).build();
+        store.put(NAMESPACE, "A%0", Map.of("content", "old"));
+        store.put(NAMESPACE, "A%0", Map.of("content", "latest"));
+        store.put(NAMESPACE, "Ax0", Map.of());
+        store.put(NAMESPACE, "Beta", Map.of("content", "other"));
+        store.put(List.of("ws", "child"), "missing", Map.of());
+
+        assertEquals(List.of("A%0"), store.listKeys(NAMESPACE, "A%", 10, 0));
+        assertEquals(List.of(), store.listKeys(NAMESPACE, "a%", 10, 0));
+
+        var exact = new StoreItem("A%0", Map.of("content", "latest"), 2L);
+        var beta = new StoreItem("Beta", Map.of("content", "other"), 1L);
+        var alias = new StoreItem("a%0", exact.value(), exact.version());
+        assertEquals(exact, store.get(NAMESPACE, "A%0"));
+        assertEquals(beta, store.get(NAMESPACE, "Beta"));
+        assertNull(store.get(NAMESPACE, "missing"));
+        assertEquals(unspecifiedStrings ? alias : null, store.get(NAMESPACE, "a%0"));
+        assertEquals(
+                unspecifiedStrings ? List.of(alias, beta, exact, alias) : List.of(beta, exact),
+                store.getMany(NAMESPACE, List.of("a%0", "Beta", "missing", "A%0", "a%0")));
     }
 
     @Test
