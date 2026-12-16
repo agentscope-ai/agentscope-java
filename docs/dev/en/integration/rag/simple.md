@@ -75,6 +75,9 @@ The resulting `Document` objects already carry metadata; pair with `TextChunker`
 | `DashScopeMultiModalEmbedding` | Alibaba Cloud DashScope | Multimodal (text/image) |
 | `OpenAITextEmbedding` | OpenAI-compatible API | Text |
 | `OllamaTextEmbedding` | Local Ollama | Text |
+| `GeminiEmbeddingModel` | Google Gemini (Developer API / Vertex AI) | Text (`gemini-embedding-001`) & Multimodal (`gemini-embedding-2`) |
+
+`GeminiEmbeddingModel` uses `com.google.genai:google-genai` as an optional dependency—add it to your project when using Gemini embeddings.
 
 Implement `EmbeddingModel` to add your own.
 
