@@ -176,7 +176,7 @@ class HarnessAgentIntegrationExampleTest {
             assertTrue(combined.contains(memoryNote));
             assertTrue(
                     combined.contains("domain_knowledge_context")
-                            || combined.contains("KNOWLEDGE.md"));
+                            || combined.contains("workspace:knowledge"));
             assertTrue(combined.contains(knowledgeLine));
             assertTrue(
                     combined.contains("## Subagents") || combined.contains("Subagents:"),

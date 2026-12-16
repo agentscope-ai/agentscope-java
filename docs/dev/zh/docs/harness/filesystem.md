@@ -35,12 +35,25 @@ en_link: /dev/en/docs/harness/filesystem
 | Shell workspace（模式 2 和 3） | 主沙箱或本机文件系统（模式 3 保留 overlay 语义） | 保留内部路由的文件系统 | 不挂载内部路由 |
 | Virtual routed（模式 1） | 带路由的 `CompositeFilesystem` | 与 `workspaceFs` 相同 | 是，作为虚拟路径 |
 
-- **Shell workspace。** 内部路由由框架服务和 `memory_search`、`memory_get`、`memory_save`、`plan_read`、`knowledge_read` 等工具使用；`AGENTS.md` 中的项目规则也会注入上下文。文件工具和 shell 不走这些路由。主后端上的实际文件仍然可见，包括未路由的文件和沙箱投影的模板（如 `AGENTS.md`、`skills/`）。
+- **Shell workspace。** 内部路由服务于框架托管状态，例如记忆和 Plan Mode 计划，可通过 `memory_get`、`plan_read` 等工具访问。文件工具和 shell 不走这些路由。后端上的实际文件仍按路径策略可见，包括 `AGENTS.md`、`skills/` 等投影模板；项目规则也可以注入上下文。
+- **知识文件。** `knowledge/` 存放工作区参考资料。Shell workspace profile 下，请把文件放在实际工作区（或本机 overlay 的项目层），或通过沙箱投影、挂载提供。此 profile 的知识清单只列普通文件工具可见的文件；未投影的宿主 `knowledge/KNOWLEDGE.md` 仍可作为摘要注入。
 - **沙箱路径。** 文件工具把路径原样传给沙箱，不剥除工作区前缀。`.` 指沙箱工作目录，`/` 指容器根目录。
 - **本机 overlay 路径。** shell 从项目目录启动；文件工具仍按工作区 namespace、项目回退和 `LocalFsMode` 解析路径。因此同一相对路径可能指向不同文件。默认写时复制模式下，用文件工具编辑项目相对路径会在工作区生成副本，shell 仍看到原项目文件。
 - **Virtual routed。** 没有 shell 后端时不存在两套路径语义的问题。带路由的 `CompositeFilesystem` 就是 agent 看到的唯一文件系统，metadata 路径是普通的虚拟路径。`.` 表示工作区根；`/` 仍是 backend 显式的虚拟/容器根。
 
 `list_files` 返回相对于所列目录的条目名称。本机 `grep_files` 和 `glob_files` 即使接收绝对搜索根，工作区内的匹配也使用相对于工作区或调用者 namespace 的路径；若本机路径策略允许访问工作区外的匹配，则保留其绝对路径。
+
+### Shell workspace profile 的可选路由
+
+`filesystemRoute(...)` 是可选配置。Shell workspace profile 只接受以下框架路由：
+
+- `MEMORY.md`、`memory/` 用于长期记忆。若要和流水目录一起路由，根级 `MEMORY.md` 需要单独配置。
+- `plans/` 用于 Plan Mode（启用 Plan Mode 时也接受通过 `planFileDirectory(...)` 配置的目录），`agents/` 用于 agent 运行记录，`.agentscope/bus/` 用于工作区消息总线和异步工具注册表。
+- `AGENTS.md`、`tools.json`、`skills/`、`subagents/` 供框架加载项目规则、工具配置、技能仓库和子 agent 声明。
+
+目录也允许配置更窄的子路径。已知目录的根路径可省略末尾 `/`；更窄的目录路由请保留末尾 `/`。白名单不保证对应功能已经启用，也不检查后端是否提供该功能所需的操作。无论是否路由，Shell workspace profile 都引导 agent 使用记忆和计划工具；profile 本身不改变未路由文件的物理可见性。
+
+`knowledge/`、源码、`large_tool_results/` 等其他路径若配置为路由，构建时会报错。需要 shell 时，请把文件放进实际工作区，或通过挂载、投影提供；不需要 shell 工具、但需要 agent 可见的虚拟路由时，选择 `VIRTUAL_ROUTED`。
 
 ---
 
@@ -373,7 +386,7 @@ HarnessAgent agent = HarnessAgent.builder()
 
 | 路径类型 | 写入位置 | 示例 |
 |----------|---------|------|
-| 工作区元数据 | workspace | `MEMORY.md`、`memory/`、`agents/`、`skills/`、`knowledge/`、`plans/`、`subagents/`、`rules/`、`tools.json` |
+| 写入工作区的保留路径 | workspace | `MEMORY.md`、`memory/`、`agents/`、`skills/`、`knowledge/`、`plans/`、`subagents/`、`rules/`、`tools.json` |
 | 其他所有文件 | 项目目录 | `src/main/java/App.java`、`pom.xml`、`README.md`、`docker-compose.yml` |
 
 ```java

@@ -108,7 +108,7 @@ class HarnessAgentFilesystemRoutesShellTest {
                         .model(stubModel())
                         .workspace(workspace)
                         .abstractFilesystem(new LocalFilesystemWithShell(workspace))
-                        .filesystemRoute("memory-stores", new LocalFilesystem(store))
+                        .filesystemRoute("memory/", new LocalFilesystem(store))
                         .build();
 
         assertTrue(
@@ -127,7 +127,7 @@ class HarnessAgentFilesystemRoutesShellTest {
                         .model(stubModel())
                         .workspace(workspace)
                         .abstractFilesystem(new SandboxBackedFilesystem())
-                        .filesystemRoute("memory-stores", new LocalFilesystem(store))
+                        .filesystemRoute("memory/", new LocalFilesystem(store))
                         .build();
 
         assertTrue(toolNames(agent).contains(ShellExecuteTool.NAME));

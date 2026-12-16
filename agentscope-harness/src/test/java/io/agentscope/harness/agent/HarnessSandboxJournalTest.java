@@ -66,7 +66,8 @@ class HarnessSandboxJournalTest {
         HarnessAgent reopened =
                 builder(workspace)
                         .disableSubagents()
-                        .filesystemRoute("notes/", new LocalFilesystem(directory.resolve("notes")))
+                        .filesystemRoute(
+                                "memory/", new LocalFilesystem(directory.resolve("memory")))
                         .build();
         assertEquals(List.of("first"), userMessages(reopened, ALICE));
         assertEquals(List.of(), userMessages(reopened, BOB));

@@ -54,9 +54,15 @@ public class MemoryGetTool {
     static final int TRAILER_RESERVE = 400;
 
     private final WorkspaceManager workspaceManager;
+    private final boolean suggestWorkspaceFile;
 
     public MemoryGetTool(WorkspaceManager workspaceManager) {
+        this(workspaceManager, true);
+    }
+
+    public MemoryGetTool(WorkspaceManager workspaceManager, boolean suggestWorkspaceFile) {
         this.workspaceManager = workspaceManager;
+        this.suggestWorkspaceFile = suggestWorkspaceFile;
     }
 
     public ToolResultBlock memoryGet(
@@ -128,7 +134,8 @@ public class MemoryGetTool {
                             "Memory file not found or empty: "
                                     + path
                                     + ". Paths are relative to your memory namespace; use"
-                                    + " memory_search to locate the content, or read MEMORY.md.")
+                                    + " memory_search to locate the content"
+                                    + (suggestWorkspaceFile ? ", or read MEMORY.md." : "."))
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, scope));
         }
 

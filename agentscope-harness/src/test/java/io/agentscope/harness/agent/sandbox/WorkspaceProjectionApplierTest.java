@@ -55,6 +55,8 @@ class WorkspaceProjectionApplierTest {
         Files.writeString(host.resolve("MEMORY.md"), "runtime memory");
         Files.createDirectory(host.resolve("skills"));
         Files.writeString(host.resolve("skills/SKILL.md"), "skill template");
+        Files.createDirectory(host.resolve("knowledge"));
+        Files.writeString(host.resolve("knowledge/spec.md"), "reference material");
         Files.createDirectory(host.resolve("plans"));
         Files.writeString(host.resolve("plans/PLAN.md"), "runtime plan");
 
@@ -66,6 +68,8 @@ class WorkspaceProjectionApplierTest {
 
         assertEquals("project rules", Files.readString(projected.resolve("AGENTS.md")));
         assertEquals("skill template", Files.readString(projected.resolve("skills/SKILL.md")));
+        assertEquals(
+                "reference material", Files.readString(projected.resolve("knowledge/spec.md")));
         assertFalse(Files.exists(projected.resolve("MEMORY.md")));
         assertFalse(Files.exists(projected.resolve("plans/PLAN.md")));
     }

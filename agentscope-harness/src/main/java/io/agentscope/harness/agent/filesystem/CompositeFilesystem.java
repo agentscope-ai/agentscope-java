@@ -154,9 +154,9 @@ public class CompositeFilesystem implements AbstractFilesystem {
         // (the convention used by {@code WorkspaceManager.writeUtf8WorkspaceRelative}) and route
         // to the same store. The original {@code entry.prefix()} is preserved in the
         // {@link RouteResult} so path remapping output stays in the prefix's stored form.
-        String matchPath = stripLeadingSlash(path);
+        String matchPath = canonicalRoutePath(path);
         for (RouteEntry entry : sortedRoutes) {
-            String canonicalPrefix = stripLeadingSlash(entry.prefix());
+            String canonicalPrefix = canonicalRoutePath(entry.prefix());
             String prefixNoSlash =
                     canonicalPrefix.endsWith("/")
                             ? canonicalPrefix.substring(0, canonicalPrefix.length() - 1)
@@ -181,7 +181,8 @@ public class CompositeFilesystem implements AbstractFilesystem {
         return new RouteResult(defaultBackend, path, null);
     }
 
-    private static String stripLeadingSlash(String s) {
+    /** Normalizes the leading path syntax used for route matching. */
+    public static String canonicalRoutePath(String s) {
         if (s == null) {
             return "";
         }

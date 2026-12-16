@@ -277,31 +277,12 @@ public class WorkspaceManager implements AutoCloseable {
         return readWithOverride(rc, KNOWLEDGE_DIR + "/" + KNOWLEDGE_MD);
     }
 
-    /** Reads a catalog entry from the configured knowledge backend or its host template. */
-    public String readKnowledgeFile(RuntimeContext rc, String path) {
-        String key = requireSafeRelativePath(path);
-        if (!key.startsWith(KNOWLEDGE_DIR + "/") || Path.of(key).isAbsolute()) {
-            throw new IllegalArgumentException("Expected a path under " + KNOWLEDGE_DIR + "/");
+    /** Reads the knowledge summary from the given filesystem, with a host template fallback. */
+    public String readKnowledgeMd(RuntimeContext rc, AbstractFilesystem source) {
+        if (source == filesystem) {
+            return readKnowledgeMd(rc);
         }
-        if (filesystem != null) {
-            ReadResult result = filesystem.read(rc, key, 0, 0);
-            if (result.isSuccess() && result.fileData() != null) {
-                return "utf-8".equalsIgnoreCase(result.fileData().encoding())
-                        ? result.fileData().content()
-                        : null;
-            }
-        }
-        try {
-            Path realWorkspace = workspace.toRealPath();
-            Path file = workspace.resolve(key).toRealPath();
-            if (file.startsWith(realWorkspace.resolve(KNOWLEDGE_DIR))
-                    && Files.isRegularFile(file)) {
-                return Files.readString(file, StandardCharsets.UTF_8);
-            }
-        } catch (IOException unavailable) {
-            // The template file need not exist when the configured backend serves knowledge.
-        }
-        return null;
+        return readWithOverride(rc, KNOWLEDGE_DIR + "/" + KNOWLEDGE_MD, source);
     }
 
     /**
@@ -1108,7 +1089,12 @@ public class WorkspaceManager implements AutoCloseable {
      * workspace-root copy. Per-identity data uses {@link #readNamespacedRuntimeData} instead.
      */
     private String readWithOverride(RuntimeContext rc, String relativePath) {
-        String fsContent = readTextThroughFilesystem(rc, relativePath);
+        return readWithOverride(rc, relativePath, filesystem);
+    }
+
+    private String readWithOverride(
+            RuntimeContext rc, String relativePath, AbstractFilesystem source) {
+        String fsContent = readTextThroughFilesystem(rc, relativePath, source);
         if (!fsContent.isEmpty()) {
             return fsContent;
         }
@@ -1166,10 +1152,15 @@ public class WorkspaceManager implements AutoCloseable {
     }
 
     private String readTextThroughFilesystem(RuntimeContext rc, String filePath) {
-        if (filesystem == null) {
+        return readTextThroughFilesystem(rc, filePath, filesystem);
+    }
+
+    private String readTextThroughFilesystem(
+            RuntimeContext rc, String filePath, AbstractFilesystem source) {
+        if (source == null) {
             return "";
         }
-        ReadResult r = filesystem.read(rc, filePath, 0, 0);
+        ReadResult r = source.read(rc, filePath, 0, 0);
         if (!r.isSuccess() || r.fileData() == null) {
             return "";
         }

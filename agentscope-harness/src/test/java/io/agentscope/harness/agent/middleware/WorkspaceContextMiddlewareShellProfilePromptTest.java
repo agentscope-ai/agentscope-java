@@ -24,6 +24,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
 import io.agentscope.harness.agent.filesystem.model.FileData;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
@@ -55,14 +56,21 @@ class WorkspaceContextMiddlewareShellProfilePromptTest {
         WorkspaceContextMiddleware middleware = new WorkspaceContextMiddleware(wm);
         middleware.setShellWorkspace(true);
 
-        String prompt =
-                WorkspacePromptTestSupport.render(middleware, RuntimeContext.empty(), "BASE");
+        RuntimeContext rc = RuntimeContext.empty();
+        String prompt = WorkspacePromptTestSupport.render(middleware, rc, "BASE");
 
-        for (String metadataPath :
-                List.of("MEMORY.md", "memory/", "skills/", "plans/", "knowledge/")) {
+        for (String metadataPath : List.of("MEMORY.md", "memory/", "skills/", "plans/")) {
             assertFalse(prompt.contains(metadataPath), metadataPath + " in prompt: " + prompt);
         }
         assertFalse(prompt.contains("Shell commands use the primary backend"));
+        assertFalse(prompt.contains("knowledge/"), prompt);
+        assertTrue(
+                rc.get(WorkspaceContextMaterials.class).items().stream()
+                        .anyMatch(
+                                item ->
+                                        item.kind().equals("knowledge")
+                                                && item.content()
+                                                        .contains("custom knowledge summary")));
         assertTrue(prompt.contains("persona marker: keep this rule"), prompt);
         assertTrue(prompt.contains("memory_search"), prompt);
         assertTrue(prompt.contains("memory_save"), prompt);
@@ -100,6 +108,11 @@ class WorkspaceContextMiddlewareShellProfilePromptTest {
                     @Override
                     public String readAgentsMd(RuntimeContext rc) {
                         return agentsContent;
+                    }
+
+                    @Override
+                    public String readKnowledgeMd(RuntimeContext rc) {
+                        return "custom knowledge summary";
                     }
                 };
         return workspaceManager;

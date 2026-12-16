@@ -19,9 +19,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -43,8 +46,13 @@ import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
+import io.agentscope.harness.agent.filesystem.model.FileData;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
+import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
+import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.model.ReadResult;
+import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.BaseSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.middleware.PlanModeMiddleware;
@@ -52,6 +60,7 @@ import io.agentscope.harness.agent.middleware.WorkspaceContextMiddleware;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.tool.ShellExecuteTool;
+import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -82,6 +91,7 @@ class HarnessAgentFilesystemProfileTest {
                         .abstractFilesystem(primary)
                         .filesystemRoute("memory/", new LocalFilesystem(store, true, 10))
                         .filesystemRoute("MEMORY.md", new LocalFilesystem(store, true, 10))
+                        .enableLongTermMemory()
                         .build();
 
         assertSame(primary, agent.workspaceFilesystem());
@@ -92,8 +102,14 @@ class HarnessAgentFilesystemProfileTest {
         // Internal memory services still reach the routed metadata store.
         agent.getWorkspaceManager()
                 .writeUtf8WorkspaceRelative(RuntimeContext.empty(), "memory/note.md", "note");
-        new io.agentscope.harness.agent.tool.MemorySaveTool(agent.getWorkspaceManager())
-                .memorySave(RuntimeContext.empty(), "- [user] likes tea");
+        ToolResultBlock saved =
+                invoke(
+                        agent,
+                        RuntimeContext.empty(),
+                        "memory_save",
+                        Map.of("content", "- [user] likes tea"));
+        assertEquals(ToolResultState.SUCCESS, saved.getState());
+        assertFalse(AgentFsProbeSupport.text(saved).contains("MEMORY.md"));
         try (var paths = Files.walk(store)) {
             assertTrue(
                     paths.anyMatch(p -> p.getFileName().toString().equals("note.md")),
@@ -219,76 +235,49 @@ class HarnessAgentFilesystemProfileTest {
         }
     }
 
-    @Test
-    void routedPlanAndKnowledgeAreReadableThroughRegisteredSemanticTools(@TempDir Path store)
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shellPlanToolsPreferPlanReadWithOrWithoutARoute(boolean routed, @TempDir Path store)
             throws Exception {
-        Path planStore = Files.createDirectories(store.resolve("plan"));
-        Path knowledgeStore = Files.createDirectories(store.resolve("knowledge"));
-        Files.writeString(knowledgeStore.resolve("spec.md"), "routed specification");
-        Files.writeString(knowledgeStore.resolve("long.md"), "x".repeat(4_000) + "tail");
-        Path templates = Files.createDirectories(workspace.resolve("knowledge"));
-        Files.writeString(templates.resolve("template.md"), "host template");
-        Files.writeString(store.resolve("private.md"), "not a knowledge file");
         RuntimeContext rc = RuntimeContext.builder().userId("alice").sessionId("test").build();
         rc.setAgentState(AgentState.builder().build());
-        try (HarnessAgent agent =
+        var builder =
                 HarnessAgent.builder()
                         .name("routes-test")
                         .model(stubModel())
                         .workspace(workspace)
                         .abstractFilesystem(new LocalFilesystemWithShell(workspace))
-                        .filesystemRoute("plans/", new LocalFilesystem(planStore, true, 10))
-                        .filesystemRoute(
-                                "knowledge/", new LocalFilesystem(knowledgeStore, true, 10))
-                        .enablePlanMode()
-                        .build()) {
-            invoke(agent, rc, "plan_write", Map.of("content", "routed plan"));
-            assertEquals("routed plan", Files.readString(planStore.resolve("PLAN.md")));
+                        .planFileDirectory(routed ? "design-docs" : "plans")
+                        .enablePlanMode();
+        Path planStore = routed ? store : workspace.resolve("plans");
+        if (routed) {
+            builder.filesystemRoute("design-docs", new LocalFilesystem(store, true, 10));
+        }
+        try (HarnessAgent agent = builder.build()) {
+            String entered = AgentFsProbeSupport.text(invoke(agent, rc, "plan_enter", Map.of()));
+            assertTrue(entered.contains("plan_write"), entered);
+            assertFalse(entered.contains("PLAN.md"), entered);
+            String saved =
+                    AgentFsProbeSupport.text(
+                            invoke(agent, rc, "plan_write", Map.of("content", "plan body")));
+            assertTrue(saved.contains("plan_read"), saved);
+            assertFalse(saved.contains("PLAN.md"), saved);
+            assertEquals("plan body", Files.readString(planStore.resolve("PLAN.md")));
             assertEquals(
-                    "routed plan",
+                    "plan body",
                     AgentFsProbeSupport.text(invoke(agent, rc, "plan_read", Map.of())));
-            assertEquals(
-                    "routed specification",
-                    AgentFsProbeSupport.text(
-                            invoke(
-                                    agent,
-                                    rc,
-                                    "knowledge_read",
-                                    Map.of("path", "knowledge/spec.md"))));
-            assertEquals(
-                    "host template",
-                    AgentFsProbeSupport.text(
-                            invoke(
-                                    agent,
-                                    rc,
-                                    "knowledge_read",
-                                    Map.of("path", "knowledge/template.md"))));
-            assertTrue(
-                    AgentFsProbeSupport.text(
-                                    invoke(
-                                            agent,
-                                            rc,
-                                            "knowledge_read",
-                                            Map.of("path", "knowledge/long.md")))
-                            .endsWith("[nextOffset=4000]"));
-            assertEquals(
-                    "tail",
-                    AgentFsProbeSupport.text(
-                            invoke(
-                                    agent,
-                                    rc,
-                                    "knowledge_read",
-                                    Map.of("path", "knowledge/long.md", "offset", 4_000))));
-            for (String path : List.of("plans/PLAN.md", "knowledge/spec.md")) {
-                assertEquals(
-                        ToolResultState.ERROR,
-                        invoke(agent, rc, "read_file", Map.of("path", path)).getState());
+            String planPath = routed ? "design-docs/PLAN.md" : "plans/PLAN.md";
+            var read = invoke(agent, rc, "read_file", Map.of("path", planPath));
+            if (routed) {
+                assertEquals(ToolResultState.ERROR, read.getState());
+            } else {
+                assertEquals("plan body", AgentFsProbeSupport.text(read));
+                String command =
+                        File.separatorChar == '\\' ? "type plans\\PLAN.md" : "cat " + planPath;
+                var shellResult =
+                        invoke(agent, rc, ShellExecuteTool.NAME, Map.of("command", command));
+                assertTrue(AgentFsProbeSupport.text(shellResult).contains("plan body"));
             }
-            assertEquals(
-                    ToolResultState.ERROR,
-                    invoke(agent, rc, "knowledge_read", Map.of("path", "knowledge/../private.md"))
-                            .getState());
-            String prompt = workspacePrompt(agent, rc);
             var middleware =
                     agent.getDelegate().getMiddlewares().stream()
                             .filter(PlanModeMiddleware.class::isInstance)
@@ -296,14 +285,16 @@ class HarnessAgentFilesystemProfileTest {
                             .findFirst()
                             .orElseThrow();
             middleware.onSystemPrompt(agent.getDelegate(), rc, "").block();
-            String planPrompt =
+            String activePrompt =
                     ContextRenderer.render(rc.get(WorkspaceContextMaterials.class).items());
-            assertTrue(
-                    prompt.contains("knowledge_read")
-                            && prompt.contains(Path.of("knowledge", "spec.md").toString()),
-                    prompt);
-            assertTrue(planPrompt.contains("Use plan_read"), planPrompt);
-            assertFalse(planPrompt.contains("plans/PLAN.md"), planPrompt);
+            assertTrue(activePrompt.contains("Use plan_read"), activePrompt);
+            assertFalse(activePrompt.contains("PLAN.md"), activePrompt);
+            rc.getAgentState().getPlanModeContext().setPlanActive(false);
+            middleware.onSystemPrompt(agent.getDelegate(), rc, "").block();
+            String buildPrompt =
+                    ContextRenderer.render(rc.get(WorkspaceContextMaterials.class).items());
+            assertTrue(buildPrompt.contains("Use plan_read"), buildPrompt);
+            assertFalse(buildPrompt.contains("PLAN.md"), buildPrompt);
         }
     }
 
@@ -316,6 +307,222 @@ class HarnessAgentFilesystemProfileTest {
                         .orElseThrow();
         middleware.onSystemPrompt(agent.getDelegate(), rc, "").block();
         return ContextRenderer.render(rc.get(WorkspaceContextMaterials.class).items());
+    }
+
+    @Test
+    void localShellCatalogUsesTheFileToolView(@TempDir Path project) throws Exception {
+        Path knowledge = Files.createDirectories(project.resolve("knowledge"));
+        Files.writeString(knowledge.resolve("spec.md"), "workspace reference");
+        Path hostTemplates = Files.createDirectories(workspace.resolve("knowledge"));
+        Files.writeString(hostTemplates.resolve("host-only.md"), "not in Alice's view");
+        RuntimeContext rc = RuntimeContext.builder().userId("alice").build();
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("knowledge-test")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .filesystem(new LocalFilesystemSpec().project(project))
+                        .build()) {
+            String path = Path.of("knowledge", "spec.md").toString();
+            String prompt = workspacePrompt(agent, rc);
+            assertTrue(prompt.contains("- " + path), prompt);
+            assertTrue(prompt.contains("read_file"), prompt);
+            assertFalse(prompt.contains("host-only.md"), prompt);
+            assertFalse(toolNames(agent).contains("knowledge_read"));
+            assertEquals(
+                    "workspace reference",
+                    AgentFsProbeSupport.text(invoke(agent, rc, "read_file", Map.of("path", path))));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sandboxCatalogOnlyListsFilesVisibleInTheSandbox(boolean projected) throws Exception {
+        Path templates = Files.createDirectories(workspace.resolve("knowledge"));
+        Files.writeString(templates.resolve("KNOWLEDGE.md"), "host summary");
+        Files.writeString(templates.resolve("spec.md"), "host template");
+        RuntimeContext rc = RuntimeContext.empty();
+        String path = "knowledge/spec.md";
+        AbstractSandboxFilesystem primary = mock(AbstractSandboxFilesystem.class);
+        when(primary.readSnapshot(any())).thenCallRealMethod();
+        when(primary.read(any(), anyString(), anyInt(), anyInt()))
+                .thenReturn(ReadResult.fail("Not in sandbox"));
+        when(primary.glob(rc, "*", "knowledge"))
+                .thenReturn(
+                        GlobResult.success(
+                                projected ? List.of(FileInfo.ofFile(path, 14, "")) : List.of()));
+        when(primary.read(rc, path, 0, 0))
+                .thenReturn(
+                        projected
+                                ? ReadResult.success(new FileData("sandbox copy", "utf-8"))
+                                : ReadResult.fail("Not in sandbox"));
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("sandbox-knowledge-test")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .abstractFilesystem(primary)
+                        .build()) {
+            String prompt = workspacePrompt(agent, rc);
+            assertTrue(prompt.contains("host summary"), prompt);
+            assertEquals(projected, prompt.contains("- " + path), prompt);
+            assertEquals(projected, prompt.contains("knowledge file catalog"), prompt);
+            assertFalse(prompt.contains("host template"), prompt);
+            ToolResultBlock result = invoke(agent, rc, "read_file", Map.of("path", path));
+            if (projected) {
+                assertEquals("sandbox copy", AgentFsProbeSupport.text(result));
+            } else {
+                assertEquals(ToolResultState.ERROR, result.getState());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "knowledge",
+                "/knowledge/",
+                "./knowledge/reference/",
+                ".\\knowledge\\",
+                "notes/",
+                "large_tool_results/",
+                "memory-stores",
+                "memory/../notes/",
+                "MEMORY.md/"
+            })
+    void shellProfileRejectsRoutesOutsideTheAllowlist(String route) {
+        var builder =
+                HarnessAgent.builder()
+                        .name("knowledge-route-test")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystemWithShell(workspace))
+                        .filesystemRoute(route, new LocalFilesystem(workspace));
+        var error = assertThrows(IllegalArgumentException.class, builder::build);
+        assertTrue(error.getMessage().contains(route));
+        assertTrue(error.getMessage().contains("actual workspace"));
+        assertTrue(error.getMessage().contains("VIRTUAL_ROUTED (no shell tool)"));
+    }
+
+    @Test
+    void shellProfileAcceptsFrameworkRoutesAndTheirAliases() {
+        var builder =
+                HarnessAgent.builder()
+                        .name("framework-route-test")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystemWithShell(workspace));
+        var store = new LocalFilesystem(workspace, true, 10);
+        for (String route :
+                List.of(
+                        "./MEMORY.md",
+                        "/AGENTS.md",
+                        "tools.json",
+                        "/./memory/archive/",
+                        "plans/",
+                        "agents/",
+                        "skills/",
+                        "subagents/",
+                        ".agentscope/bus")) {
+            builder.filesystemRoute(route, store);
+        }
+        try (HarnessAgent agent = builder.build()) {
+            assertTrue(toolNames(agent).contains(ShellExecuteTool.NAME));
+        }
+    }
+
+    @Test
+    void bareMemoryDirectoryRouteFindsWrittenLedgers(@TempDir Path store) throws Exception {
+        // Exercise Windows path separators in a positive case, not just in the rejection tests.
+        String route = File.separatorChar == '\\' ? ".\\memory" : "/./memory";
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("routed-memory-test")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystemWithShell(workspace))
+                        .filesystemRoute(route, new LocalFilesystem(store, true, 10))
+                        .enableLongTermMemory()
+                        .disableMemoryHooks()
+                        .build()) {
+            RuntimeContext rc = RuntimeContext.empty();
+            var saved =
+                    invoke(agent, rc, "memory_save", Map.of("content", "- [user] likes oolong"));
+            assertEquals(ToolResultState.SUCCESS, saved.getState());
+            var found = invoke(agent, rc, "memory_search", Map.of("query", "oolong"));
+            assertTrue(
+                    AgentFsProbeSupport.text(found).contains("memory/"),
+                    AgentFsProbeSupport.text(found));
+        }
+    }
+
+    @Test
+    void unroutedMemorySaveDoesNotAdvertiseItsWorkspacePath() {
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("local-memory-test")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystemWithShell(workspace))
+                        .enableLongTermMemory()
+                        .disableMemoryHooks()
+                        .build()) {
+            RuntimeContext rc = RuntimeContext.empty();
+            var saved =
+                    invoke(agent, rc, "memory_save", Map.of("content", "- [user] likes oolong"));
+            assertEquals(ToolResultState.SUCCESS, saved.getState());
+            assertFalse(AgentFsProbeSupport.text(saved).contains("MEMORY.md"));
+            String command = File.separatorChar == '\\' ? "type MEMORY.md" : "cat MEMORY.md";
+            var shell = invoke(agent, rc, ShellExecuteTool.NAME, Map.of("command", command));
+            assertTrue(AgentFsProbeSupport.text(shell).contains("likes oolong"));
+            var missing = invoke(agent, rc, "memory_search", Map.of("query", "unmatched phrase"));
+            assertFalse(AgentFsProbeSupport.text(missing).contains("MEMORY.md"));
+        }
+    }
+
+    @Test
+    void virtualProfileStillReadsRoutedKnowledge(@TempDir Path store) throws Exception {
+        Files.writeString(store.resolve("spec.md"), "routed reference");
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("virtual-knowledge-test")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystemWithShell(workspace))
+                        .agentFilesystemProfile(AgentFilesystemProfile.VIRTUAL_ROUTED)
+                        .filesystemRoute("knowledge/", new LocalFilesystem(store, true, 10))
+                        .build()) {
+            assertFalse(toolNames(agent).contains(ShellExecuteTool.NAME));
+            assertEquals(
+                    "routed reference",
+                    AgentFsProbeSupport.text(
+                            invoke(
+                                    agent,
+                                    RuntimeContext.empty(),
+                                    "read_file",
+                                    Map.of("path", "knowledge/spec.md"))));
+        }
+    }
+
+    @Test
+    void directHostShellFileToolDoesNotStripSandboxPrefix() {
+        RuntimeContext rc = RuntimeContext.empty();
+        String path = "/workspace/a.txt";
+        LocalFilesystemWithShell primary = mock(LocalFilesystemWithShell.class);
+        when(primary.read(rc, path, 0, 0))
+                .thenReturn(ReadResult.success(new FileData("host file", "utf-8")));
+
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("host-path-test")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .abstractFilesystem(primary)
+                        .build()) {
+            assertEquals(
+                    "host file",
+                    AgentFsProbeSupport.text(invoke(agent, rc, "read_file", Map.of("path", path))));
+        }
     }
 
     private static ToolResultBlock invoke(

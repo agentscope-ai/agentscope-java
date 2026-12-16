@@ -27,11 +27,13 @@ import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.ProjectAwareOverlay;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
+import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import io.agentscope.harness.agent.sandbox.SandboxWorkspaceRoot;
 import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.PathPolicy;
+import io.agentscope.harness.agent.workspace.WorkspaceConstants;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
@@ -94,12 +96,6 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
     private static final String KNOWLEDGE_FILES_GUIDANCE =
             """
             The knowledge file catalog lists reference paths under `knowledge/`. Use the catalog in HARNESS_CONTEXT when present; if omitted for budget, inspect `knowledge/` with targeted tools. Locate needed paths with grep_files or glob_files, then read_file for relevant content.
-            """;
-
-    private static final String KNOWLEDGE_CATALOG_GUIDANCE_SHELL =
-            """
-            ## Domain Knowledge
-            Use the knowledge reference material in HARNESS_CONTEXT for specs, procedures, schemas, and domain facts relevant to the task. When available, use knowledge_read to open a listed knowledge file, including when it lives outside the file tools' workspace.
             """;
 
     private static final String MEMORY_RECALL_GUIDANCE =
@@ -311,18 +307,28 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
         boolean includeMemoryContext = includeMemoryContext();
         String memoryContent =
                 includeMemoryContext ? workspaceManager.readMemoryMd(rc).strip() : "";
-        String knowledgeContent = workspaceManager.readKnowledgeMd(rc).strip();
-        List<Path> knowledgeFiles = workspaceManager.listKnowledgeFiles(rc);
         Path workspace = workspaceManager.getWorkspace();
         AbstractFilesystem filesystem =
                 workspaceFilesystem != null
                         ? workspaceFilesystem
                         : workspaceManager.getFilesystem();
+        String knowledgeContent =
+                (shellWorkspace
+                                ? workspaceManager.readKnowledgeMd(rc, filesystem)
+                                : workspaceManager.readKnowledgeMd(rc))
+                        .strip();
+        List<String> knowledgeFiles =
+                shellWorkspace
+                        ? listWorkspaceKnowledgeFiles(rc, filesystem)
+                        : workspaceManager.listKnowledgeFiles(rc).stream()
+                                .map(workspace::relativize)
+                                .map(Path::toString)
+                                .toList();
         LocalFilesystemWithShell localUpper = detectLocalUpper(filesystem);
         Path effectiveWorkspace = localUpper == null ? workspace : localUpper.workspaceRoot(rc);
         String sessionContext = buildSessionContextSection(effectiveWorkspace, filesystem);
 
-        String knowledgeBlock = buildKnowledgeBlock(knowledgeContent, knowledgeFiles, workspace);
+        String knowledgeBlock = buildKnowledgeBlock(knowledgeContent, knowledgeFiles);
         String additionalBlock = buildAdditionalContextBlock(rc);
 
         int fixedTokens =
@@ -429,16 +435,12 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
     }
 
     private String buildGuidance(
-            String knowledgeContent, List<Path> knowledgeFiles, boolean shellWorkspace) {
+            String knowledgeContent, List<String> knowledgeFiles, boolean shellWorkspace) {
         StringBuilder sb = new StringBuilder();
         if (!knowledgeContent.isBlank() || !knowledgeFiles.isEmpty()) {
-            if (shellWorkspace) {
-                sb.append(KNOWLEDGE_CATALOG_GUIDANCE_SHELL.strip()).append("\n\n");
-            } else {
-                sb.append(DOMAIN_KNOWLEDGE_GUIDANCE.strip()).append("\n\n");
-                if (!knowledgeFiles.isEmpty()) {
-                    sb.append(KNOWLEDGE_FILES_GUIDANCE.strip()).append("\n\n");
-                }
+            sb.append(DOMAIN_KNOWLEDGE_GUIDANCE.strip()).append("\n\n");
+            if (!knowledgeFiles.isEmpty()) {
+                sb.append(KNOWLEDGE_FILES_GUIDANCE.strip()).append("\n\n");
             }
         }
         if (!disableMemoryTools) {
@@ -785,8 +787,34 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
         return text.substring(0, head) + notice + text.substring(text.length() - (kept - head));
     }
 
-    private String buildKnowledgeBlock(
-            String knowledgeContent, List<Path> knowledgeFiles, Path workspace) {
+    private static List<String> listWorkspaceKnowledgeFiles(
+            RuntimeContext rc, AbstractFilesystem fs) {
+        if (fs == null) {
+            return List.of();
+        }
+        var result = fs.glob(rc, "*", WorkspaceConstants.KNOWLEDGE_DIR);
+        if (!result.isSuccess() || result.matches() == null) {
+            return List.of();
+        }
+        boolean sandbox = isPureSandbox(fs);
+        return result.matches().stream()
+                .filter(file -> !file.isDirectory())
+                .map(FileInfo::path)
+                .filter(path -> path != null && !path.isBlank())
+                .map(path -> sandbox ? path : localKnowledgePath(path))
+                .distinct()
+                .sorted()
+                .toList();
+    }
+
+    private static String localKnowledgePath(String path) {
+        // The local project's virtual lower layer emits /knowledge/... for relative searches.
+        // Reuse the workspace-relative spelling rather than suggesting a host absolute path.
+        String virtualPrefix = "/" + WorkspaceConstants.KNOWLEDGE_DIR + "/";
+        return Path.of(path.startsWith(virtualPrefix) ? path.substring(1) : path).toString();
+    }
+
+    private String buildKnowledgeBlock(String knowledgeContent, List<String> knowledgeFiles) {
         StringBuilder sb = new StringBuilder();
 
         if (!knowledgeContent.isBlank()) {
@@ -798,10 +826,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                 sb.append("\n");
             }
             sb.append("Knowledge files:\n");
-            sb.append(
-                    knowledgeFiles.stream()
-                            .map(f -> "- " + workspace.relativize(f))
-                            .collect(Collectors.joining("\n")));
+            sb.append(knowledgeFiles.stream().map(f -> "- " + f).collect(Collectors.joining("\n")));
             sb.append("\n");
         }
 
