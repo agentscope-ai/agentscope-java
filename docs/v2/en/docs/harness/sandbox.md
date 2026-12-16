@@ -65,7 +65,7 @@ The sandbox snapshots its workspace at each `call()` end and restores at the nex
 - Container gone → reboot from snapshot, restore workspace
 - No snapshot → full init from `WorkspaceSpec` (cold start)
 
-An opened snapshot archive is closed even if workspace setup fails during restoration.
+An opened snapshot archive is closed even if workspace setup fails during restoration. If startup fails, cleanup preserves the previous snapshot and shuts down only SDK-managed sandboxes. A successful retry enables snapshot persistence again. Custom providers extending `AbstractBaseSandbox` can use `doPrepareSandbox()` to include backend setup in this protection.
 
 E2B snapshot read or restore failures fail the call rather than silently starting an empty workspace. A confirmed absent snapshot (including a native snapshot returning HTTP 404) still permits a cold start.
 
