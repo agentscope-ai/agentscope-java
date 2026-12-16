@@ -1014,7 +1014,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         RuntimeContext source = ctx != null ? ctx : RuntimeContext.empty();
         String ctxSessionId = source.getSessionId();
         if (ctxSessionId == null || ctxSessionId.isBlank()) {
-            ctxSessionId = getName();
+            ctxSessionId = getDefaultSessionId();
         }
         AbstractFilesystem sourceFs = source.get(AbstractFilesystem.class);
         SandboxContext sandboxCtx =
