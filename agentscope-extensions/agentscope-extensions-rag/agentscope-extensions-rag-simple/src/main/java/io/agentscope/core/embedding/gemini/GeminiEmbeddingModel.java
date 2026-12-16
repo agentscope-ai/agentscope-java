@@ -714,9 +714,10 @@ public class GeminiEmbeddingModel implements EmbeddingModel, AutoCloseable {
                 throw new IllegalStateException("taskType cannot be blank");
             }
 
+            Boolean effectiveVertexAI = vertexMode ? Boolean.TRUE : vertexAI;
             GeminiEmbeddingClient.ClientConfig clientConfig =
                     new GeminiEmbeddingClient.ClientConfig(
-                            apiKey, baseUrl, apiVersion, project, location, vertexAI);
+                            apiKey, baseUrl, apiVersion, project, location, effectiveVertexAI);
             GeminiEmbeddingClient.RequestConfig requestConfig =
                     new GeminiEmbeddingClient.RequestConfig(
                             dimensions,
