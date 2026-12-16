@@ -682,10 +682,12 @@ executor.streamEvents(input, Handover.class, ctx)
 
 调用验收方时，传入 `Verdict.class`，再通过 `verdict.passed()` 和 `verdict.message()` 读取验收结果和说明。验收结果必填，说明默认为空字符串。
 
-恢复执行时，沿用同一用户、会话和输出类或 schema，再次调用 `streamEvents`。回复列表不能为空，工具调用 ID 必须匹配本轮待处理的请求。即使后续轮次复用了同一个 ID，也要单独处理新请求。
+恢复执行时，沿用同一用户、会话和输出类或 schema，再次调用 `streamEvents`。每次暂停都要从本轮请求事件中获取 `replyId`。回复列表不能为空，工具调用 ID 必须与本轮请求匹配。
 
-- 用 `new SopInput.Confirmations(confirmResults)` 传入[用户确认结果](#用户确认)。可以调整参数，但要保留原工具名。
-- 用 `new SopInput.ExternalResults(executionResults)` 传入[外部工具执行结果](#外部工具执行)。如果提供工具名，必须与原请求一致。暂停标记不能作为执行结果提交。
+- 收到 `RequireUserConfirmEvent` 事件 `request` 后，用 `new SopInput.Confirmations(request.getReplyId(), confirmResults)` 传入[用户确认结果](#用户确认)。可以调整参数，但要保留原工具名。
+- 收到 `RequireExternalExecutionEvent` 事件 `request` 后，用 `new SopInput.ExternalResults(request.getReplyId(), executionResults)` 传入[外部工具执行结果](#外部工具执行)。如果提供工具名，必须与原请求一致。暂停标记不能作为执行结果提交。
+
+即使新一轮复用了工具名和调用 ID，智能体也会拒绝带有旧 `replyId` 的回复。当前请求仍会等待处理，你可以继续提交与它匹配的回复。
 
 如果模型返回的原生结构化输出不是有效 JSON，智能体会保留工具结果，重新生成答案。中断或停止请求不会触发这次重试。如果工具已执行成功，但最终答案校验抛出异常，智能体会先保存已处理的回复和工具结果，再返回错误。保存成功后，重复提交同一份回复会被拒绝。
 

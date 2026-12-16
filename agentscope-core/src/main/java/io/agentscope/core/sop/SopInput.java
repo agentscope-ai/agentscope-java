@@ -30,9 +30,10 @@ public sealed interface SopInput {
         }
     }
 
-    /** User decisions about pending tool calls. These do not settle the step. */
-    record Confirmations(List<ConfirmResult> results) implements SopInput {
+    /** User decisions for the current {@code RequireUserConfirmEvent.getReplyId()}. */
+    record Confirmations(String replyId, List<ConfirmResult> results) implements SopInput {
         public Confirmations {
+            requireReplyId(replyId);
             results = List.copyOf(results);
             if (results.isEmpty()) {
                 throw new IllegalArgumentException("At least one confirmation is required");
@@ -40,9 +41,10 @@ public sealed interface SopInput {
         }
     }
 
-    /** Results of externally executed tools, identified by their original call IDs. */
-    record ExternalResults(List<ToolResultBlock> results) implements SopInput {
+    /** External results for the current {@code RequireExternalExecutionEvent.getReplyId()}. */
+    record ExternalResults(String replyId, List<ToolResultBlock> results) implements SopInput {
         public ExternalResults {
+            requireReplyId(replyId);
             results = List.copyOf(results);
             if (results.isEmpty()) {
                 throw new IllegalArgumentException("At least one external tool result is required");
@@ -50,6 +52,12 @@ public sealed interface SopInput {
             if (results.stream().anyMatch(ToolResultBlock::isSuspended)) {
                 throw new IllegalArgumentException("A suspended tool has no external result yet");
             }
+        }
+    }
+
+    private static void requireReplyId(String replyId) {
+        if (replyId == null || replyId.isBlank()) {
+            throw new IllegalArgumentException("A pending request reply ID is required");
         }
     }
 

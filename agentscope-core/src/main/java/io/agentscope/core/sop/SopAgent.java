@@ -32,7 +32,8 @@ import reactor.core.publisher.Flux;
 
 /**
  * An executor or verifier called by an SOP step. A completed structured reply is carried by
- * {@link AgentResultEvent}. Resume a paused reply with the same session and output schema.
+ * {@link AgentResultEvent}. Resume with the same session and output schema, using the
+ * reply ID from the latest confirmation or external execution request.
  *
  * <p>Subscribing with {@link SopInput.Interrupt} signals the in-flight call for that context
  * and completes without starting another turn. The original stream carries the call's events.
@@ -81,7 +82,8 @@ public interface SopAgent {
                     Function<List<Msg>, Flux<AgentEvent>> stream) {
                 Objects.requireNonNull(context, "context");
                 if (input instanceof SopInput.Messages fresh) {
-                    return stream.apply(fresh.messages());
+                    return stream.apply(fresh.messages())
+                            .contextWrite(ctx -> ctx.put(ToolResume.class, ToolResume.NONE));
                 }
                 if (input instanceof SopInput.Confirmations confirmations) {
                     Msg reply =
@@ -93,12 +95,12 @@ public interface SopAgent {
                                     .build();
                     return stream.apply(List.of(reply))
                             .contextWrite(
-                                    ctx -> ctx.put(ToolResume.class, ToolResume.CONFIRMATIONS));
+                                    ToolResume.CONFIRMATIONS.forRequest(confirmations.replyId()));
                 }
                 if (input instanceof SopInput.ExternalResults external) {
                     return stream.apply(List.of(new ToolResultMessage(external.results())))
                             .contextWrite(
-                                    ctx -> ctx.put(ToolResume.class, ToolResume.EXTERNAL_RESULTS));
+                                    ToolResume.EXTERNAL_RESULTS.forRequest(external.replyId()));
                 }
                 if (input instanceof SopInput.Interrupt) {
                     return Flux.defer(

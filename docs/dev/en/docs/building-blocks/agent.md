@@ -683,10 +683,12 @@ executor.streamEvents(input, Handover.class, ctx)
 
 For a verifier, request `Verdict.class` and read `verdict.passed()` and `verdict.message()`. The decision is required. The message defaults to an empty string.
 
-To resume, call `streamEvents` with the same user, session and output class or schema. Supply a nonempty list and match the tool call IDs to pending requests in the current round. If a later round reuses an ID, handle the new request separately.
+To resume, call `streamEvents` with the same user, session and output class or schema. Use the `replyId` from the event that paused the current round. Supply a nonempty list with matching tool call IDs.
 
-- Pass `new SopInput.Confirmations(confirmResults)` for [user decisions](#user-confirmation). You can adjust the arguments but must keep the original tool name.
-- Pass `new SopInput.ExternalResults(executionResults)` for [external tool results](#external-tool-execution). If you supply a tool name, it must match the request. A suspension marker cannot serve as a result.
+- For a `RequireUserConfirmEvent` named `request`, pass `new SopInput.Confirmations(request.getReplyId(), confirmResults)` for [user decisions](#user-confirmation). You can adjust the arguments but must keep the original tool name.
+- For a `RequireExternalExecutionEvent` named `request`, pass `new SopInput.ExternalResults(request.getReplyId(), executionResults)` for [external tool results](#external-tool-execution). If you supply a tool name, it must match the request. A suspension marker cannot serve as a result.
+
+Even if a later round reuses the tool name and call ID, the agent rejects replies with an earlier `replyId`. The current request stays pending, so you can still submit its matching reply.
 
 If the model returns invalid JSON in native structured output, the agent keeps completed tool results and retries answer generation. Interrupts and stop requests do not trigger this retry. If the final answer check throws after a tool succeeds, the agent saves the consumed reply and tool result before returning the error. Once saved, the same reply cannot be submitted again.
 

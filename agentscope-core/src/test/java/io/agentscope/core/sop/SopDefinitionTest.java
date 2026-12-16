@@ -168,8 +168,8 @@ class SopDefinitionTest {
         ToolResultBlock result = new ToolResultBlock("id", "lookup", List.of());
         List<ToolResultBlock> results = new ArrayList<>(List.of(result));
         var fresh = new SopInput.Messages(messages);
-        var confirmations = new SopInput.Confirmations(decisions);
-        var external = new SopInput.ExternalResults(results);
+        var confirmations = new SopInput.Confirmations("approval", decisions);
+        var external = new SopInput.ExternalResults("external", results);
         messages.clear();
         decisions.clear();
         results.clear();

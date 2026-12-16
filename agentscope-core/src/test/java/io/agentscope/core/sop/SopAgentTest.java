@@ -38,6 +38,7 @@ import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.util.JsonSchemaUtils;
@@ -46,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
@@ -92,12 +94,31 @@ class SopAgentTest {
 
     @Test
     void rejectsMissingResumeResults() {
-        assertThrows(IllegalArgumentException.class, () -> new SopInput.Confirmations(List.of()));
-        assertThrows(IllegalArgumentException.class, () -> new SopInput.ExternalResults(List.of()));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new SopInput.Confirmations("request", List.of()));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new SopInput.ExternalResults("request", List.of()));
         var pending = ToolResultBlock.suspended(new ToolUseBlock("id", "lookup", Map.of()));
         assertThrows(
                 IllegalArgumentException.class,
-                () -> new SopInput.ExternalResults(List.of(pending)));
+                () -> new SopInput.ExternalResults("request", List.of(pending)));
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {"  "})
+    void rejectsMissingReplyId(String replyId) {
+        var call = new ToolUseBlock("id", "lookup", Map.of());
+        var decision = new ConfirmResult(true, call);
+        var result = ToolResultBlock.success("found").withIdAndName("id", "lookup");
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new SopInput.Confirmations(replyId, List.of(decision)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new SopInput.ExternalResults(replyId, List.of(result)));
     }
 
     @ParameterizedTest
@@ -126,10 +147,12 @@ class SopAgentTest {
                             .metadata(Map.of(key, "request"))
                             .build();
             agent.updateAgentState(owner, "paused", state -> state.contextMutable().add(pending));
-            var decision = new SopInput.Confirmations(List.of(new ConfirmResult(false, call)));
+            var decision =
+                    new SopInput.Confirmations("request", List.of(new ConfirmResult(false, call)));
             // Older external callers may supply only the call ID.
             var result =
                     new SopInput.ExternalResults(
+                            "request",
                             List.of(
                                     ToolResultBlock.success("found")
                                             .withIdAndName(call.getId(), null)));
@@ -137,15 +160,35 @@ class SopAgentTest {
 
             rejectResume(editor, reply, context("bob", "shared"));
             rejectResume(editor, asking ? result : decision, owner);
+            rejectResume(
+                    editor,
+                    asking
+                            ? new SopInput.Confirmations("stale", decision.results())
+                            : new SopInput.ExternalResults("stale", result.results()),
+                    owner);
+            Msg rawReply =
+                    asking
+                            ? UserMessage.builder()
+                                    .metadata(
+                                            Map.of(
+                                                    Msg.METADATA_CONFIRM_RESULTS,
+                                                    decision.results()))
+                                    .build()
+                            : new ToolResultMessage(result.results());
+            rejectResume(editor, new SopInput.Messages(List.of(rawReply)), owner);
+            rejectResume(
+                    editor, new SopInput.Messages(List.of(new UserMessage("Continue"))), owner);
             if (asking) {
                 var other = new ToolUseBlock(call.getId(), "other", Map.of());
                 rejectResume(
                         editor,
-                        new SopInput.Confirmations(List.of(new ConfirmResult(true, other))),
+                        new SopInput.Confirmations(
+                                "request", List.of(new ConfirmResult(true, other))),
                         owner);
             } else {
                 var other = ToolResultBlock.success("wrong").withIdAndName(call.getId(), "other");
-                rejectResume(editor, new SopInput.ExternalResults(List.of(other)), owner);
+                rejectResume(
+                        editor, new SopInput.ExternalResults("request", List.of(other)), owner);
             }
             assertEquals(0, model.getCallCount());
             assertEquals(List.of(pending), agent.getAgentState(owner).getContext());

@@ -72,6 +72,7 @@ import reactor.core.publisher.Mono;
 
 class SopAgentResumeTest {
 
+    private static final String LOOKUP_ID = "call-1";
     private final SopInput request =
             new SopInput.Messages(List.of(new UserMessage("Read a record")));
     private final AtomicInteger lookups = new AtomicInteger();
@@ -147,19 +148,7 @@ class SopAgentResumeTest {
                         .build()) {
             SopAgent sop = SopAgent.from(delegate);
             var paused = invoke(sop, request);
-            ToolUseBlock call =
-                    local
-                            ? only(paused, RequireUserConfirmEvent.class).getToolCalls().get(0)
-                            : only(paused, RequireExternalExecutionEvent.class)
-                                    .getToolCalls()
-                                    .get(0);
-            SopInput reply =
-                    local
-                            ? new SopInput.Confirmations(List.of(new ConfirmResult(true, call)))
-                            : new SopInput.ExternalResults(
-                                    List.of(
-                                            ToolResultBlock.success("external record")
-                                                    .withIdAndName(call.getId(), call.getName())));
+            SopInput reply = answerRequest(paused, local, "external record");
 
             assertSame(
                     failure, assertThrows(IllegalStateException.class, () -> invoke(sop, reply)));
@@ -170,11 +159,61 @@ class SopAgentResumeTest {
             var saved =
                     delegate.getAgentState("alice", "report").getContext().stream()
                             .flatMap(msg -> msg.getContentBlocks(ToolResultBlock.class).stream())
-                            .filter(result -> call.getId().equals(result.getId()))
+                            .filter(result -> LOOKUP_ID.equals(result.getId()))
                             .map(result -> ((TextBlock) result.getOutput().get(0)).getText())
                             .toList();
             assertEquals(List.of(local ? "local record" : "external record"), saved);
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void reusedToolIdRejectsThePreviousRoundsReply(boolean nativeOutput, boolean local) {
+        var calls = new AtomicInteger();
+        MockModel model =
+                model(
+                        nativeOutput,
+                        messages -> {
+                            int call = calls.incrementAndGet();
+                            if (call == 1 || call == 3) {
+                                return new ToolUseBlock(
+                                        LOOKUP_ID,
+                                        "lookup",
+                                        Map.of("record", call == 1 ? "A" : "B"));
+                            }
+                            return reply(messages, nativeOutput);
+                        });
+        try (ReActAgent delegate = agent(local ? localLookup(true) : externalLookup(), model)) {
+            SopAgent sop = SopAgent.from(delegate);
+            var first = answerRequest(invoke(sop, request), local, "A");
+            assertHandover(model, invoke(sop, first), "A");
+            var second = answerRequest(invoke(sop, request), local, "B");
+
+            assertThrows(IllegalStateException.class, () -> invoke(sop, first));
+            assertEquals(3, model.getCallCount());
+            assertEquals(local ? 1 : 0, lookups.get());
+
+            var resumed = invoke(sop, second);
+            var result = only(resumed, AgentResultEvent.class).getResult();
+            assertEquals(new Handover("B"), result.getStructuredData(Handover.class));
+            assertEquals(4, model.getCallCount());
+            assertEquals(local ? 2 : 0, lookups.get());
+        }
+    }
+
+    private static SopInput answerRequest(List<AgentEvent> paused, boolean local, String output) {
+        if (local) {
+            var ask = only(paused, RequireUserConfirmEvent.class);
+            return new SopInput.Confirmations(
+                    ask.getReplyId(), List.of(new ConfirmResult(true, ask.getToolCalls().get(0))));
+        }
+        var ask = only(paused, RequireExternalExecutionEvent.class);
+        ToolUseBlock call = ask.getToolCalls().get(0);
+        return new SopInput.ExternalResults(
+                ask.getReplyId(),
+                List.of(
+                        ToolResultBlock.success(output)
+                                .withIdAndName(call.getId(), call.getName())));
     }
 
     @Test
@@ -243,7 +282,7 @@ class SopAgentResumeTest {
                     RuntimeContext.builder().userId("alice").sessionId("report").build();
             var events =
                     sop.streamEvents(
-                                    new SopInput.Confirmations(List.of(approval)),
+                                    new SopInput.Confirmations(ask.getReplyId(), List.of(approval)),
                                     Handover.class,
                                     ctx)
                             .concatMap(
@@ -290,7 +329,9 @@ class SopAgentResumeTest {
                     @Override
                     public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
                         lookups.incrementAndGet();
-                        return Mono.just(ToolResultBlock.success("local record"));
+                        String record =
+                                (String) param.getInput().getOrDefault("record", "local record");
+                        return Mono.just(ToolResultBlock.success(record));
                     }
                 });
         return toolkit;
@@ -307,7 +348,7 @@ class SopAgentResumeTest {
         ConfirmResult answer =
                 new ConfirmResult(
                         confirmed, ask.getToolCalls().get(0), null, confirmed ? null : "declined");
-        var resumed = invoke(sop, new SopInput.Confirmations(List.of(answer)));
+        var resumed = invoke(sop, new SopInput.Confirmations(ask.getReplyId(), List.of(answer)));
         assertEquals(ask.getReplyId(), only(resumed, UserConfirmResultEvent.class).getReplyId());
         assertEquals(confirmed ? 1 : 0, lookups.get());
         return resumed;
@@ -341,7 +382,8 @@ class SopAgentResumeTest {
             ToolResultBlock result =
                     ToolResultBlock.success("external record")
                             .withIdAndName(call.getId(), call.getName());
-            var resumed = invoke(sop, new SopInput.ExternalResults(List.of(result)));
+            var resumed =
+                    invoke(sop, new SopInput.ExternalResults(ask.getReplyId(), List.of(result)));
             assertEquals(
                     ask.getReplyId(),
                     only(resumed, ExternalExecutionResultEvent.class).getReplyId());
@@ -369,7 +411,8 @@ class SopAgentResumeTest {
 
     // Hand over the actual tool result or denial reason received by the model.
     private static ContentBlock reply(List<Msg> messages, boolean nativeOutput) {
-        for (Msg message : messages) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Msg message = messages.get(i);
             for (ToolResultBlock result : message.getContentBlocks(ToolResultBlock.class)) {
                 if (result.isSuspended()) {
                     continue;
@@ -384,7 +427,7 @@ class SopAgentResumeTest {
                 return new ToolUseBlock("done", "generate_response", Map.of("response", handover));
             }
         }
-        return new ToolUseBlock("call-1", "lookup", Map.of());
+        return new ToolUseBlock(LOOKUP_ID, "lookup", Map.of());
     }
 
     private static class StopAfterActing implements MiddlewareBase {

@@ -1979,10 +1979,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
     // ==================== Structured output (per-call) ====================
 
-    /** Reactor context key and value for a structured call that must resume a pending request. */
+    /** The tool request, if any, that a structured call may resume. */
     public enum ToolResume {
+        NONE,
         CONFIRMATIONS,
-        EXTERNAL_RESULTS
+        EXTERNAL_RESULTS;
+
+        private static final Object REPLY_ID_KEY = new Object();
+
+        /** Bind a reply to the request that produced it, even if a tool call ID is reused. */
+        public Context forRequest(String replyId) {
+            return Context.of(ToolResume.class, this, REPLY_ID_KEY, replyId);
+        }
     }
 
     @Override
@@ -2017,7 +2025,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return Mono.deferContextual(
                 cv -> {
                     CallExecution scope = scopeFrom(cv);
-                    scope.toolResume = cv.getOrDefault(ToolResume.class, null);
+                    ToolResume resume = cv.getOrDefault(ToolResume.class, null);
+                    if (resume != null) {
+                        scope.bindToolResume(
+                                resume, cv.getOrDefault(ToolResume.REPLY_ID_KEY, null));
+                    }
                     bindEventSink(scope, cv);
                     List<String> activeGroups = scope.state.getToolContext().getActivatedGroups();
                     boolean hasTools =
@@ -2045,9 +2057,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     ? doNativeStructuredCall(scope, msgs, jsonSchema)
                                     : doFallbackStructuredCall(
                                             scope, jsonSchema, () -> scope.doCallInner(msgs));
-                    if (scope.toolResume != null) {
+                    if (resume != null) {
                         // A nested agent call has its own session and input.
-                        response = response.contextWrite(ctx -> ctx.delete(ToolResume.class));
+                        response =
+                                response.contextWrite(
+                                        ctx ->
+                                                ctx.delete(ToolResume.class)
+                                                        .delete(ToolResume.REPLY_ID_KEY));
                     }
                     // A persistence failure must never trigger another inference.
                     return response.flatMap(result -> saveStateToSession(scope).thenReturn(result))
@@ -2792,6 +2808,27 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     });
         }
 
+        // Check the loaded session before recovery, permission changes or result publication.
+        // A fresh message must not consume an outstanding request via the legacy Msg path.
+        private void bindToolResume(ToolResume resume, String replyId) {
+            String confirmation =
+                    resolvePendingRequestReplyId(Msg.METADATA_CONFIRM_REQUEST_REPLY_ID);
+            String external =
+                    resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
+            if (resume == ToolResume.NONE) {
+                if (!confirmation.isBlank() || !external.isBlank()) {
+                    throw new IllegalStateException(
+                            "A pending tool request requires a matching reply");
+                }
+                return;
+            }
+            String expected = resume == ToolResume.CONFIRMATIONS ? confirmation : external;
+            if (expected.isBlank() || !expected.equals(replyId)) {
+                throw new IllegalStateException("Reply ID does not match the pending tool request");
+            }
+            toolResume = resume;
+        }
+
         private Mono<Msg> doCallInner(List<Msg> msgs) {
             var recorder = InvocationRecorder.from(rc);
             if (recorder != null) {
@@ -2878,11 +2915,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             if (toolResume == ToolResume.CONFIRMATIONS && asking.isEmpty()) {
                 throw new IllegalStateException("No pending tool confirmation");
             }
-            if (toolResume == ToolResume.EXTERNAL_RESULTS
-                    && (!asking.isEmpty()
-                            || resolvePendingRequestReplyId(
-                                            Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID)
-                                    .isBlank())) {
+            if (toolResume == ToolResume.EXTERNAL_RESULTS && !asking.isEmpty()) {
                 throw new IllegalStateException("No pending external tool request");
             }
             if (!asking.isEmpty()) {
