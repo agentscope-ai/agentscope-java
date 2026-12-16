@@ -401,6 +401,8 @@ ChatUiChannel chat = agent.channel(ChatUiChannel.create());  // 恢复能力自�
 文件 I/O 仍通过原文件系统包装器执行。无论路由前缀是否带前导斜杠，列出的路径都可通过
 这些包装器继续读取。
 
+每次生成子智能体任务摘要时，`WorkspaceTaskRepository` 只读取一次当前会话的任务文件，并过滤已交付给父智能体的结果。自定义仓库可覆盖 `TaskRepository.listTaskSummary`，一次读取任务和交付状态。
+
 后台任务的状态默认写到 `workspace/agents/<parentAgentId>/tasks/<sessionId>.json`。这意味着：
 
 - 在共享存储模式（多副本）下，任意节点都能读到任务状态；
