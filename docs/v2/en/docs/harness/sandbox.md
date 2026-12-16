@@ -215,6 +215,8 @@ Resume retains the saved execution directory. Harness file-path normalization an
 
 AgentRun defaults to `/home/agentscope/workspace` and follows the same explicit-root matching and caller-copy rules through `AgentRunFilesystemSpec`. Resume keeps the saved execution root, NAS metadata, readiness, and projection hash even when the current call supplies a different workspace layout; the copied layout is aligned to that saved root.
 
+When polling AgentRun for readiness, the client reads `status` or `state` from the response root first, then from `data` if neither root field contains a string.
+
 For E2B execution, `timeoutSeconds = 0` means no deadline; negative values are rejected. A positive timeout bounds the execution and triggers a best-effort server-side process kill on expiry.
 
 ## Runtime image contract
