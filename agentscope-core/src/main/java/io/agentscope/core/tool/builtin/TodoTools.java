@@ -29,7 +29,9 @@ import io.agentscope.core.tool.ToolParam;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -132,18 +134,21 @@ public class TodoTools {
 
         TaskContextState ctx = state.getTasksContext();
         TaskContextState snapshot = ctx.snapshot();
-        // Preserve ids/created_at for tasks whose content matches an existing one (best-effort),
-        // so stable identifiers survive across full-list rewrites.
-        Map<String, Task> byContent = new LinkedHashMap<>();
+        // Preserve ids/created_at/metadata for tasks whose content matches an existing one
+        // (FIFO per subject so duplicate subjects never collide on the same ID).
+        Map<String, Deque<Task>> byContent = new LinkedHashMap<>();
         for (Task existing : snapshot.getTasks()) {
-            byContent.putIfAbsent(existing.getSubject(), existing);
+            byContent
+                    .computeIfAbsent(existing.getSubject(), k -> new ArrayDeque<>())
+                    .addLast(existing);
         }
 
         List<Task> rebuilt = new ArrayList<>(items.size());
         Set<String> survivingIds = new LinkedHashSet<>();
         Set<String> completedIds = new LinkedHashSet<>();
         for (NormalizedTodo item : items) {
-            Task prior = byContent.get(item.content());
+            Deque<Task> queue = byContent.get(item.content());
+            Task prior = queue == null ? null : queue.pollFirst();
             Map<String, Object> metadata = new LinkedHashMap<>();
             if (prior != null && prior.getMetadata() != null) {
                 metadata.putAll(prior.getMetadata());

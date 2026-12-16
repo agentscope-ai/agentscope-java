@@ -320,6 +320,89 @@ class TaskToolsTest {
     }
 
     @Test
+    void completedTaskCannotReblockDependentsViaAddBlocksOrAddBlockedBy() {
+        AgentState state = AgentState.builder().build();
+        taskTools.taskCreate("Task 1", "D1", null, state);
+        taskTools.taskCreate("Task 2", "D2", null, state);
+        taskTools.taskCreate("Task 3", "D3", null, state);
+
+        taskTools.taskUpdate("1", null, null, null, null, null, List.of("2"), null, state);
+        taskTools.taskUpdate("1", null, null, "completed", null, null, null, null, state);
+        assertEquals(List.of(), findTask(state, "2").getBlockedBy());
+
+        // Re-adding add_blocks on an already completed task must not re-block Task 2.
+        taskTools.taskUpdate("1", null, null, null, null, null, List.of("2"), null, state);
+        assertEquals(List.of(), findTask(state, "2").getBlockedBy());
+
+        // Adding add_blocked_by pointing to an already completed task must not block Task 3.
+        taskTools.taskUpdate("3", null, null, null, null, null, null, List.of("1"), state);
+        assertEquals(List.of(), findTask(state, "3").getBlockedBy());
+
+        // Reopening Task 1 to pending while adding add_blocks in the same call does block Task 2.
+        taskTools.taskUpdate("1", null, null, "pending", null, null, List.of("2"), null, state);
+        assertEquals(List.of("1"), findTask(state, "2").getBlockedBy());
+    }
+
+    @Test
+    void todoWritePreservesDistinctDuplicateSubjectTasksWithoutIdCollision() {
+        AgentState state = AgentState.builder().build();
+        taskTools.taskCreate("A", "first", null, state);
+        taskTools.taskCreate("A", "second", null, state);
+        taskTools.taskUpdate("1", null, null, null, "alice", null, null, null, state);
+        taskTools.taskUpdate("2", null, null, null, "bob", null, null, null, state);
+
+        ToolResultBlock res =
+                todoTools.write(
+                        List.of(
+                                new TodoItem("A", "pending", null),
+                                new TodoItem("A", "pending", null),
+                                new TodoItem("A", "pending", null)),
+                        state);
+        assertEquals(ToolResultState.SUCCESS, res.getState());
+
+        List<Task> tasks = state.getTasksContext().getTasks();
+        assertEquals(3, tasks.size());
+        assertEquals("1", tasks.get(0).getId());
+        assertEquals("first", tasks.get(0).getDescription());
+        assertEquals("alice", tasks.get(0).getOwner());
+        assertEquals("2", tasks.get(1).getId());
+        assertEquals("second", tasks.get(1).getDescription());
+        assertEquals("bob", tasks.get(1).getOwner());
+        // Third duplicate gets a fresh distinct ID instead of colliding with "1" or "2".
+        assertFalse(tasks.get(2).getId().equals("1"));
+        assertFalse(tasks.get(2).getId().equals("2"));
+
+        // Updating ID "1" updates only ID "1" and stays consistent across TaskGet and TaskList.
+        taskTools.taskUpdate("1", null, null, "in_progress", null, null, null, null, state);
+        assertTrue(
+                assertText(taskTools.taskGet("1", state), ToolResultState.SUCCESS)
+                        .contains("Status: in_progress"));
+        assertTrue(
+                assertText(taskTools.taskGet("2", state), ToolResultState.SUCCESS)
+                        .contains("Status: pending"));
+    }
+
+    @Test
+    void updateAcceptsImmutableMapOfMetadata() {
+        AgentState state = AgentState.builder().build();
+        taskTools.taskCreate("Task 1", "D1", null, state);
+
+        assertText(
+                taskTools.taskUpdate(
+                        "1", null, null, null, null, Map.of("priority", "high"), null, null, state),
+                ToolResultState.SUCCESS);
+        assertEquals(Map.of("priority", "high"), findTask(state, "1").getMetadata());
+
+        Map<String, Object> nullKeyMap = new HashMap<>();
+        nullKeyMap.put(null, "bad");
+        assertEquals(
+                ToolResultState.ERROR,
+                taskTools
+                        .taskUpdate("1", null, null, null, null, nullKeyMap, null, null, state)
+                        .getState());
+    }
+
+    @Test
     void completingTaskAutoUnblocksDependents() {
         AgentState state = AgentState.builder().build();
         taskTools.taskCreate("Task 1", "D1", null, state);

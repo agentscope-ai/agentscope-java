@@ -433,7 +433,7 @@ public class TaskTools {
             return ToolResultBlock.error(depError);
         }
 
-        if (metadata != null && metadata.containsKey(null)) {
+        if (hasNullKey(metadata)) {
             return ToolResultBlock.error("Task metadata must not contain null keys.");
         }
 
@@ -452,6 +452,15 @@ public class TaskTools {
         if (description != null) {
             target.description = description;
             updatedFields.add("description");
+        }
+        if (parsedStatus != null) {
+            target.state = parsedStatus;
+            updatedFields.add("status");
+            if (parsedStatus == Task.State.COMPLETED) {
+                for (MutableTask other : working) {
+                    other.blockedBy.remove(taskId);
+                }
+            }
         }
         if (addBlocks != null && !addBlocks.isEmpty()) {
             boolean addedAny = false;
@@ -475,15 +484,6 @@ public class TaskTools {
             }
             if (addedAny) {
                 updatedFields.add("add_blocked_by");
-            }
-        }
-        if (parsedStatus != null) {
-            target.state = parsedStatus;
-            updatedFields.add("status");
-            if (parsedStatus == Task.State.COMPLETED) {
-                for (MutableTask other : working) {
-                    other.blockedBy.remove(taskId);
-                }
             }
         }
         if (owner != null) {
@@ -583,14 +583,29 @@ public class TaskTools {
         return null;
     }
 
-    /** Adds a bidirectional dependency edge: {@code blocker} blocks {@code blocked}. */
+    private static boolean hasNullKey(Map<String, Object> metadata) {
+        if (metadata == null) {
+            return false;
+        }
+        for (Map.Entry<String, Object> entry : metadata.entrySet()) {
+            if (entry.getKey() == null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Adds a bidirectional dependency edge: {@code blocker} blocks {@code blocked}. Completed
+     * blockers never re-enter {@code blocked.blockedBy}.
+     */
     private static boolean addEdge(MutableTask blocker, MutableTask blocked) {
         boolean changed = false;
         if (!blocker.blocks.contains(blocked.id)) {
             blocker.blocks.add(blocked.id);
             changed = true;
         }
-        if (!blocked.blockedBy.contains(blocker.id)) {
+        if (blocker.state != Task.State.COMPLETED && !blocked.blockedBy.contains(blocker.id)) {
             blocked.blockedBy.add(blocker.id);
             changed = true;
         }
