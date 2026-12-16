@@ -24,13 +24,16 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.genai.Client;
 import io.agentscope.core.embedding.EmbeddingException;
 import io.agentscope.core.embedding.EmbeddingResponse;
 import io.agentscope.core.message.Base64Source;
@@ -59,6 +62,8 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 import reactor.core.Disposable;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
@@ -535,6 +540,83 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
             }
 
             assertEquals(2, server.getRequestCount());
+        }
+    }
+
+    @Test
+    @DisplayName("Should propagate inferred Vertex AI mode during lazy SDK client initialization")
+    void propagatesInferredVertexAiModeDuringLazyClientInitialization() {
+        AtomicReference<GeminiEmbeddingClient.ClientConfig> captured = new AtomicReference<>();
+        GeminiEmbeddingClient mockClient = mock(GeminiEmbeddingClient.class);
+        when(mockClient.embedText(any(), any(), any()))
+                .thenReturn(new EmbeddingResponse(new double[] {0.1, 0.2}, null));
+
+        try (GeminiEmbeddingModel model =
+                GeminiEmbeddingModel.builder()
+                        .project("my-gcp-project")
+                        .location("us-central1")
+                        .dimensions(2)
+                        .executionConfig(ExecutionConfig.builder().maxAttempts(1).build())
+                        .clientFactory(
+                                cfg -> {
+                                    captured.set(cfg);
+                                    return mockClient;
+                                })
+                        .build()) {
+            // Client must remain uninitialized until first subscription.
+            assertNull(captured.get());
+
+            EmbeddingResponse response = model.embed(HELLO).block(Duration.ofSeconds(5));
+            assertNotNull(response);
+        }
+
+        GeminiEmbeddingClient.ClientConfig vertexConfig = captured.get();
+        assertNotNull(vertexConfig);
+        assertEquals(Boolean.TRUE, vertexConfig.vertexAI());
+        assertEquals("my-gcp-project", vertexConfig.project());
+        assertEquals("us-central1", vertexConfig.location());
+
+        Client.Builder clientBuilder = mock(Client.Builder.class);
+        Client sdkClient = mock(Client.class);
+        when(clientBuilder.build()).thenReturn(sdkClient);
+        try (MockedStatic<Client> mockedClient = Mockito.mockStatic(Client.class)) {
+            mockedClient.when(Client::builder).thenReturn(clientBuilder);
+
+            assertEquals(sdkClient, GoogleGenAiEmbeddingClient.buildSdkClient(vertexConfig));
+            verify(clientBuilder).vertexAI(true);
+            verify(clientBuilder).project("my-gcp-project");
+            verify(clientBuilder).location("us-central1");
+            verify(clientBuilder).build();
+        }
+
+        // Standard Developer API without vertexAI(...) leaves vertexAI unset for SDK env detection.
+        AtomicReference<GeminiEmbeddingClient.ClientConfig> capturedDev = new AtomicReference<>();
+        try (GeminiEmbeddingModel devModel =
+                GeminiEmbeddingModel.builder()
+                        .apiKey(TEST_API_KEY)
+                        .executionConfig(ExecutionConfig.builder().maxAttempts(1).build())
+                        .clientFactory(
+                                cfg -> {
+                                    capturedDev.set(cfg);
+                                    return mockClient;
+                                })
+                        .build()) {
+            assertNotNull(devModel.embed(HELLO).block(Duration.ofSeconds(5)));
+        }
+
+        GeminiEmbeddingClient.ClientConfig devConfig = capturedDev.get();
+        assertNotNull(devConfig);
+        assertNull(devConfig.vertexAI());
+
+        Client.Builder devClientBuilder = mock(Client.Builder.class);
+        when(devClientBuilder.build()).thenReturn(sdkClient);
+        try (MockedStatic<Client> mockedClient = Mockito.mockStatic(Client.class)) {
+            mockedClient.when(Client::builder).thenReturn(devClientBuilder);
+
+            assertEquals(sdkClient, GoogleGenAiEmbeddingClient.buildSdkClient(devConfig));
+            verify(devClientBuilder).apiKey(TEST_API_KEY);
+            verify(devClientBuilder, never()).vertexAI(anyBoolean());
+            verify(devClientBuilder).build();
         }
     }
 }
