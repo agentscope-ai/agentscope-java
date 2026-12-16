@@ -230,6 +230,7 @@ public class AnthropicChatModel extends ChatModelBase {
         this.formatter = formatter != null ? formatter : new AnthropicChatFormatter();
         this.serverTools = serverTools != null ? List.copyOf(serverTools) : List.of();
         this.formatter.cacheTtl(cacheTtl);
+        configureModelCard("anthropic", modelName);
 
         // Initialize Anthropic client
         // ModelUtils records each framework retry before invoking the provider.
@@ -293,8 +294,14 @@ public class AnthropicChatModel extends ChatModelBase {
                                                 .model(modelName)
                                                 .maxTokens(4096);
 
-                                GenerateOptions effectiveOptions =
+                                GenerateOptions explicit =
                                         GenerateOptions.mergeOptions(options, defaultOptions);
+                                GenerateOptions requestDefaults =
+                                        GenerateOptions.mergeOptions(
+                                                defaultOptions, modelCardDefaults(explicit));
+                                GenerateOptions effectiveOptions =
+                                        GenerateOptions.mergeOptions(options, requestDefaults);
+                                List<String> inputTypes = modelInputTypes(null);
                                 boolean cacheControlEnabled =
                                         effectiveOptions != null
                                                 && Boolean.TRUE.equals(
@@ -321,7 +328,12 @@ public class AnthropicChatModel extends ChatModelBase {
                                                 formatter);
                                 if (!requestScopedCaching) {
                                     List<MessageParam> formattedMessages =
-                                            formatter.format(conversationMessages);
+                                            inputTypes.isEmpty()
+                                                    ? formatter.format(conversationMessages)
+                                                    : formatter.format(
+                                                            conversationMessages,
+                                                            effectiveOptions,
+                                                            inputTypes);
                                     if (cacheControlEnabled) {
                                         formattedMessages =
                                                 formatter.applyCacheControl(formattedMessages);
@@ -331,7 +343,7 @@ public class AnthropicChatModel extends ChatModelBase {
                                     }
                                 }
 
-                                formatter.applyOptions(paramsBuilder, options, defaultOptions);
+                                formatter.applyOptions(paramsBuilder, options, requestDefaults);
                                 formatter.applyTools(paramsBuilder, tools, serverTools);
 
                                 MessageCreateParams params;
@@ -343,7 +355,8 @@ public class AnthropicChatModel extends ChatModelBase {
                                                     conversationMessages,
                                                     effectiveOptions,
                                                     AnthropicToolsHelper
-                                                            .countNonMessageCacheMarkers(prefix));
+                                                            .countNonMessageCacheMarkers(prefix),
+                                                    inputTypes);
                                     params =
                                             AnthropicToolsHelper.applyCacheControlBudget(
                                                     prefix, formattedMessages, formatter);
@@ -616,11 +629,9 @@ public class AnthropicChatModel extends ChatModelBase {
                             proxyConfig,
                             serverTools,
                             cacheTtl);
-            model.setContextWindowSize(
-                    contextWindowSize >= 0
-                            ? contextWindowSize
-                            : ModelContextWindows.resolve(
-                                    modelName, ModelContextWindows.ANTHROPIC));
+            model.configureContextWindow(
+                    contextWindowSize,
+                    ModelContextWindows.resolve(modelName, ModelContextWindows.ANTHROPIC));
             return model;
         }
     }

@@ -17,6 +17,7 @@ package io.agentscope.core.credential;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import io.agentscope.core.model.ChatModelBase;
+import io.agentscope.core.model.ModelRegistry;
 import java.util.List;
 import java.util.UUID;
 import reactor.core.publisher.Mono;
@@ -35,8 +36,15 @@ import reactor.core.publisher.Mono;
 public abstract class CredentialBase {
 
     private final String id;
+    private final String providerId;
 
     protected CredentialBase(String id) {
+        this(id, null);
+    }
+
+    /** Bind catalog lookup to a provider id, independently of the Java model implementation. */
+    protected CredentialBase(String id, String providerId) {
+        this.providerId = providerId;
         this.id = id == null ? UUID.randomUUID().toString().replace("-", "") : id;
     }
 
@@ -52,15 +60,10 @@ public abstract class CredentialBase {
     public abstract Class<? extends ChatModelBase> getChatModelClass();
 
     /**
-     * Enumerate the candidate models available under this credential. The default implementation
-     * throws {@link UnsupportedOperationException}; concrete model discovery is provided by a
-     * future {@code ChatModelBase.listModels} hook.
+     * List local model cards for this provider without using credentials or contacting its API.
+     * Credentials without a catalog emit an empty list.
      */
     public Mono<List<ModelCard>> listModels() {
-        return Mono.error(
-                new UnsupportedOperationException(
-                        getClass().getSimpleName()
-                                + " does not yet support listModels; provide a manual model"
-                                + " catalog or wait for ChatModelBase.listModels support."));
+        return providerId == null ? Mono.just(List.of()) : ModelRegistry.listModels(providerId);
     }
 }

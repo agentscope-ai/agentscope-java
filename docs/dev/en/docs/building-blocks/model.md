@@ -20,9 +20,7 @@ CredentialBase/
     └── OllamaChatModel
 ```
 
-A **Credential** carries a provider's API auth fields (`apiKey`, `baseUrl`, …). Starting from a credential, you can call `listModels()` to enumerate the models available under that provider (returns `Mono<List<ModelCard>>`).
-
-This layering matches the natural UX in a frontend — register the credential first, then pick a model under it — so the UI authenticates once and shows everything that provider supports.
+A **Credential** carries a provider's API auth fields (`apiKey`, `baseUrl`, …). Its `listModels()` method returns a local catalog (`Mono<List<ModelCard>>`), not a live list of models enabled on an account.
 
 ## Model extension modules
 
@@ -618,44 +616,42 @@ ModelRegistry.registerFactory(
 
 `ModelCard` (`credential/ModelCard.java`) is a declarative description of a model's capabilities and constraints. It powers frontends — the model picker, parameter form, and capability toggles can render dynamically against it without hard-coding any provider-specific logic.
 
-Today, `ModelCard` is a minimal record:
+The three-argument constructor and the JSON fields `model_name`, `display_name` and `context_size` still work. A catalog can also supply a `label`, lifecycle information (`status`: `active`, `deprecated` or `sunset`; `release_date` and `deprecated_at`), input/output MIME types and an output token limit. Discovery builds a parameter schema from provider parameter metadata and model capabilities. Providers with custom generation parameters can supply the base schema through `ModelProvider.parameterSchema()`.
 
-| Method | Type | Description |
-|--------|------|-------------|
-| `modelName()` | `String` | Model identifier (e.g. `"claude-sonnet-4-6"`) |
-| `displayName()` | `String` | Human-readable label (e.g. `"Claude Sonnet 4.6"`) |
-| `contextSize()` | `Integer` | Maximum context window (in tokens) |
+Place one YAML or JSON card per file directly under `src/main/resources/models/<providerId>/`, using the SPI provider id. For example, `models/glm/example.yaml`:
 
+```yaml
+name: example-chat
+label: Example Chat
+status: active
+context_size: 8192
+output_size: 1024
+input_types: [text/plain, image/png]
+output_types: [text/plain]
+```
 
-<Note>
+`name` is an alias for `model_name`. If `display_name` is absent, `label` supplies it. The model name and a positive `context_size` are required. A card can supply its own base `parameter_schema`. The generated schema hides thinking and voice parameters when the declared output types do not support them. It includes the continuation-limit metadata and caps the visible `max_tokens` maximum at `output_size`.
 
-The `ModelCard` schema is intentionally minimal at this stage; capability flags (input/output MIME types) and parameter schemas will be added as model-discovery infrastructure matures.
-
-</Note>
-
+Use `parameters_overrides` (also read as `parameter_overrides`) to refine existing properties. A map replaces individual schema keywords; `null` or `hidden: true` removes a property. Overrides do not add unsupported parameters.
 
 ### Fetching ModelCards
 
-Call `CredentialBase#listModels()`, returning `Mono<List<ModelCard>>`:
+Use `credential.listModels()` or look up the provider id directly when no credential class exists. Both return `Mono<List<ModelCard>>` and read the classpath without constructing a model or sending API requests.
 
 ```java
 import io.agentscope.core.credential.ModelCard;
-import io.agentscope.extensions.model.anthropic.credential.AnthropicCredential;
+import io.agentscope.core.model.ModelRegistry;
 import java.util.List;
 
-AnthropicCredential cred = new AnthropicCredential(System.getenv("ANTHROPIC_API_KEY"));
-List<ModelCard> cards = cred.listModels().block();
-
+List<ModelCard> cards = ModelRegistry.listModels("glm").block();
 for (ModelCard card : cards) {
-    System.out.println(
-            card.modelName() + ": context=" + card.contextSize());
+    System.out.println(card.modelName() + ": context=" + card.contextSize());
 }
 ```
 
-`getChatModelClass()` returns the matching `ChatModelBase` subclass — useful for reflectively building a default model:
+The result is sorted by model name. The first valid card for a name wins. Invalid cards are skipped with a warning; a missing catalog yields an empty list. Discovery does not depend on `getChatModelClass()`.
 
-```java
-Class<? extends io.agentscope.core.model.ChatModelBase> modelCls = cred.getChatModelClass();
-```
 
-This design lets frontends discover every model available under a provider with just one credential — no hard-coded provider logic.
+For a model constructed with a matching card, an explicit context window takes precedence over `context_size`. The adapter's usual window is the fallback when there is no card. A supported `default` in `parameters_overrides` fills a missing generation option, but does not override options from the builder or from the current request. Invalid or inapplicable defaults are ignored. Catalog metadata cannot change API keys or endpoints. The `max_continuations` schema entry describes the continuation limit; it does not enable automatic continuation in Java.
+
+Custom formatters can accept the matched card's input MIME types from the model's formatting call. Missing input metadata leaves formatting unchanged.

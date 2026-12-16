@@ -38,7 +38,7 @@ public final class DashScopeCredential extends CredentialBase {
     private final String baseUrl;
 
     private DashScopeCredential(String id, String apiKey, String baseUrl) {
-        super(id);
+        super(id, "dashscope");
         this.apiKey = Objects.requireNonNull(apiKey, "apiKey must not be null");
         this.baseUrl = baseUrl == null ? DEFAULT_BASE_URL : baseUrl;
     }

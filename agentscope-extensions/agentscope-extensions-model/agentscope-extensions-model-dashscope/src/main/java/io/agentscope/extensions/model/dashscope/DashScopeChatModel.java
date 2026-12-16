@@ -215,10 +215,11 @@ public class DashScopeChatModel extends ChatModelBase {
             String publicKey,
             Collection<String> multimodalModelPatterns) {
         this.modelName = modelName;
+        configureModelCard("dashscope", modelName);
         // DashScope only rejects the non-streaming + thinking combination for some open-source
         // thinking models.
         this.stream = stream;
-        this.enableThinking = enableThinking;
+        this.enableThinking = enableThinking != null ? enableThinking : modelCardThinkingEnabled();
         this.enableSearch = enableSearch;
         this.endpointType = endpointType != null ? endpointType : EndpointType.AUTO;
         this.defaultOptions =
@@ -294,18 +295,25 @@ public class DashScopeChatModel extends ChatModelBase {
         Instant start = Instant.now();
         boolean useMultimodal = httpClient.requiresMultimodalApi(modelName, endpointType);
 
-        // Merge options with defaultOptions (options takes precedence)
-        GenerateOptions effectiveOptions = GenerateOptions.mergeOptions(options, defaultOptions);
+        GenerateOptions explicit = GenerateOptions.mergeOptions(options, defaultOptions);
+        GenerateOptions requestDefaults =
+                GenerateOptions.mergeOptions(
+                        defaultOptions,
+                        modelCardDefaults(explicit, Boolean.TRUE.equals(enableThinking)));
+        GenerateOptions effectiveOptions = GenerateOptions.mergeOptions(options, requestDefaults);
+        List<String> inputTypes = modelInputTypes(null);
         ToolChoice toolChoice = effectiveOptions.getToolChoice();
 
         // Format messages using formatter
         List<DashScopeMessage> dashScopeMessages;
         if (useMultimodal) {
             if (formatter instanceof DashScopeChatFormatter chatFormatter) {
-                dashScopeMessages = chatFormatter.formatMultiModal(messages, effectiveOptions);
+                dashScopeMessages =
+                        chatFormatter.formatMultiModal(messages, effectiveOptions, inputTypes);
             } else if (formatter instanceof DashScopeMultiAgentFormatter multiAgentFormatter) {
                 dashScopeMessages =
-                        multiAgentFormatter.formatMultiModal(messages, effectiveOptions);
+                        multiAgentFormatter.formatMultiModal(
+                                messages, effectiveOptions, inputTypes);
             } else {
                 throw new IllegalStateException(
                         "DashScope vision models require DashScopeChatFormatter or"
@@ -313,7 +321,7 @@ public class DashScopeChatModel extends ChatModelBase {
                                 + formatter.getClass().getName());
             }
         } else {
-            dashScopeMessages = formatter.format(messages, effectiveOptions);
+            dashScopeMessages = formatter.format(messages, effectiveOptions, inputTypes);
         }
 
         // Build request using formatter
@@ -325,13 +333,13 @@ public class DashScopeChatModel extends ChatModelBase {
                             dashScopeMessages,
                             stream,
                             options,
-                            defaultOptions,
+                            requestDefaults,
                             tools,
                             toolChoice);
         } else if (formatter instanceof DashScopeMultiAgentFormatter multiAgentFormatter) {
             request = multiAgentFormatter.buildRequest(modelName, dashScopeMessages, stream);
             // Apply options and tools manually for multi-agent formatter
-            multiAgentFormatter.applyOptions(request, options, defaultOptions);
+            multiAgentFormatter.applyOptions(request, options, requestDefaults);
             multiAgentFormatter.applyTools(request, tools);
             multiAgentFormatter.applyToolChoice(request, toolChoice);
         } else {
@@ -875,11 +883,9 @@ public class DashScopeChatModel extends ChatModelBase {
                             finalPublicKeyId,
                             finalPublicKey,
                             multimodalModelPatterns);
-            model.setContextWindowSize(
-                    contextWindowSize >= 0
-                            ? contextWindowSize
-                            : ModelContextWindows.resolve(
-                                    modelName, ModelContextWindows.DASHSCOPE));
+            model.configureContextWindow(
+                    contextWindowSize,
+                    ModelContextWindows.resolve(modelName, ModelContextWindows.DASHSCOPE));
             if (nativeStructuredOutput != null) {
                 model.setNativeStructuredOutput(nativeStructuredOutput);
             }

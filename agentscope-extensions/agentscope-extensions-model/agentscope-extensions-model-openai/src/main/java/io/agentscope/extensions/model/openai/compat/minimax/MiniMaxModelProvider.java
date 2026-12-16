@@ -76,7 +76,11 @@ public final class MiniMaxModelProvider implements ModelProvider {
         // OpenAI-compatible requests, but native json_schema strict output is not documented as a
         // reliable contract across MiniMax-M3 and M2.x models.
         OpenAIChatModel.Builder builder =
-                OpenAIChatModel.builder().apiKey(apiKey).modelName(modelName).stream(stream)
+                OpenAIChatModel.builder()
+                        .catalogProviderId(providerId())
+                        .apiKey(apiKey)
+                        .modelName(modelName)
+                        .stream(stream)
                         .baseUrl(baseUrl)
                         .endpointPath(endpointPath)
                         .formatter(new MiniMaxFormatter())
