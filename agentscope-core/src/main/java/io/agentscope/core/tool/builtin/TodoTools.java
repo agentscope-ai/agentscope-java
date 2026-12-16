@@ -32,8 +32,10 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Built-in task-list tool that lets the agent maintain a structured todo list for the current
@@ -138,6 +140,8 @@ public class TodoTools {
         }
 
         List<Task> rebuilt = new ArrayList<>(items.size());
+        Set<String> survivingIds = new LinkedHashSet<>();
+        Set<String> completedIds = new LinkedHashSet<>();
         for (NormalizedTodo item : items) {
             Task prior = byContent.get(item.content());
             Map<String, Object> metadata = new LinkedHashMap<>();
@@ -150,13 +154,56 @@ public class TodoTools {
             Task.Builder b =
                     Task.builder()
                             .subject(item.content())
-                            .description(item.content())
+                            .description(
+                                    prior != null && prior.getDescription() != null
+                                            ? prior.getDescription()
+                                            : item.content())
                             .state(item.state())
                             .metadata(metadata.isEmpty() ? null : metadata);
             if (prior != null) {
-                b.id(prior.getId()).createdAt(prior.getCreatedAt());
+                b.id(prior.getId())
+                        .createdAt(prior.getCreatedAt())
+                        .owner(prior.getOwner())
+                        .blocks(prior.getBlocks())
+                        .blockedBy(prior.getBlockedBy());
             }
-            rebuilt.add(b.build());
+            Task task = b.build();
+            survivingIds.add(task.getId());
+            if (task.getState() == Task.State.COMPLETED) {
+                completedIds.add(task.getId());
+            }
+            rebuilt.add(task);
+        }
+
+        // Prune dependency references to removed tasks and auto-unblock tasks whose blockers
+        // completed during this rewrite.
+        for (int i = 0; i < rebuilt.size(); i++) {
+            Task t = rebuilt.get(i);
+            if (t.getBlocks().isEmpty() && t.getBlockedBy().isEmpty()) {
+                continue;
+            }
+            List<String> filteredBlocks =
+                    t.getBlocks().stream().filter(survivingIds::contains).toList();
+            List<String> filteredBlockedBy =
+                    t.getBlockedBy().stream()
+                            .filter(id -> survivingIds.contains(id) && !completedIds.contains(id))
+                            .toList();
+            if (filteredBlocks.size() != t.getBlocks().size()
+                    || filteredBlockedBy.size() != t.getBlockedBy().size()) {
+                rebuilt.set(
+                        i,
+                        Task.builder()
+                                .id(t.getId())
+                                .createdAt(t.getCreatedAt())
+                                .subject(t.getSubject())
+                                .description(t.getDescription())
+                                .state(t.getState())
+                                .owner(t.getOwner())
+                                .metadata(t.getMetadata().isEmpty() ? null : t.getMetadata())
+                                .blocks(filteredBlocks)
+                                .blockedBy(filteredBlockedBy)
+                                .build());
+            }
         }
 
         ctx.replaceTasks(rebuilt, snapshot.getRevision());
