@@ -33,9 +33,10 @@ var sandboxGVR = schema.GroupVersionResource{
 	Resource: "sandboxes",
 }
 
-// EXPERIMENTAL: sandbox provisioning is NOT wired into v0.1. The Broker is a
-// reference implementation; SandboxBrokerReconciler does not call it yet.
-// Enabled only via --enable-experimental.
+// EXPERIMENTAL: sandbox provisioning depends on the agent-sandbox.sigs.k8s.io
+// project, which is under active development. Broker is invoked by
+// SandboxBrokerReconciler (see internal/controller/sandbox_broker_controller.go)
+// whenever the controller manager is started with --enable-experimental.
 
 // Broker translates SandboxClaim CRDs into agent-sandbox Sandbox resources.
 type Broker struct {

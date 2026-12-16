@@ -36,11 +36,13 @@ const (
 
 // SandboxClaim represents a request for a sandboxed execution environment.
 //
-// EXPERIMENTAL: Sandbox provisioning is not yet implemented. Creating a
-// SandboxClaim will be accepted and set to Pending phase, but will not
-// provision an actual sandbox. This feature requires the agent-sandbox
-// project (agent-sandbox.sigs.k8s.io) which is under active development.
-// See the project roadmap for planned integration timeline.
+// EXPERIMENTAL: when the controller manager runs with --enable-experimental,
+// SandboxBrokerReconciler provisions a backing agent-sandbox.sigs.k8s.io
+// Sandbox resource for each claim (Pending -> Bound), releases it on idle
+// timeout or claim deletion (-> Released), and requires that upstream
+// agent-sandbox project (still under active development) to be installed in
+// the cluster. Without --enable-experimental, or without a Broker configured,
+// claims remain in Pending with a Provisioned=False condition.
 type SandboxClaim struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
