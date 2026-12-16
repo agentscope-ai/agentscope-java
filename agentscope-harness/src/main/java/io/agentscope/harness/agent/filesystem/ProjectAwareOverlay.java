@@ -29,6 +29,8 @@ import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -228,6 +230,25 @@ public class ProjectAwareOverlay extends OverlayFilesystem implements AbstractSa
     }
 
     @Override
+    public FileUploadResponse uploadFile(
+            RuntimeContext runtimeContext, String path, InputStream content, long contentLength) {
+        String target = toWorkspaceRelativePath(runtimeContext, path);
+        FileUploadResponse response;
+        if (isWorkspacePath(runtimeContext, path)) {
+            response = upper().uploadFile(runtimeContext, target, content, contentLength);
+        } else {
+            WriteResult shadowed = shadowedByWorkspaceCopy(runtimeContext, target);
+            if (shadowed != null) {
+                return FileUploadResponse.fail(path, shadowed.error());
+            }
+            response = projectFs.uploadFile(runtimeContext, target, content, contentLength);
+        }
+        return response.isSuccess()
+                ? FileUploadResponse.success(path)
+                : FileUploadResponse.fail(path, response.error());
+    }
+
+    @Override
     public List<FileUploadResponse> uploadFiles(
             RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files) {
         List<Map.Entry<String, byte[]>> workspaceFiles = new ArrayList<>();
@@ -281,6 +302,17 @@ public class ProjectAwareOverlay extends OverlayFilesystem implements AbstractSa
         }
         String target = toWorkspaceRelativePath(runtimeContext, path);
         return viewFor(runtimeContext, target).exists(runtimeContext, target);
+    }
+
+    @Override
+    public FileDownloadResponse downloadFile(
+            RuntimeContext runtimeContext, String path, OutputStream sink) {
+        String target = toWorkspaceRelativePath(runtimeContext, path);
+        FileDownloadResponse response =
+                viewFor(runtimeContext, target).downloadFile(runtimeContext, target, sink);
+        return response.isSuccess()
+                ? FileDownloadResponse.success(path)
+                : FileDownloadResponse.fail(path, response.error());
     }
 
     @Override

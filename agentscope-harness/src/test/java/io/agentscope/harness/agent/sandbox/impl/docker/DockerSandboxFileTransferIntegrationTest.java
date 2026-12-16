@@ -27,16 +27,26 @@ import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
+import java.io.FilterInputStream;
+import java.io.FilterOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.DigestInputStream;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.StreamSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Real end-to-end round-trip of {@code docker cp} based file transfer against a live Docker
@@ -60,6 +70,8 @@ class DockerSandboxFileTransferIntegrationTest {
     private static final String TEST_IMAGE = "alpine:latest";
 
     private DockerSandbox sandbox;
+
+    @TempDir Path hostDirectory;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -97,6 +109,72 @@ class DockerSandboxFileTransferIntegrationTest {
         byte[] downloaded = sandbox.downloadFile(path);
 
         assertArrayEquals(payload, downloaded, "uploaded and downloaded bytes must be identical");
+    }
+
+    @Test
+    void streamsLargeBinaryFileWithoutClosingCallerStreamsAndKeepsUploadMode() throws Exception {
+        Path source = hostDirectory.resolve("large.bin");
+        Random random = new Random(42L);
+        byte[] buffer = new byte[64 * 1024];
+        try (OutputStream output = Files.newOutputStream(source)) {
+            for (int block = 0; block < 256; block++) {
+                random.nextBytes(buffer);
+                output.write(buffer);
+            }
+        }
+        MessageDigest expected = MessageDigest.getInstance("SHA-256");
+        try (InputStream input = new DigestInputStream(Files.newInputStream(source), expected)) {
+            input.transferTo(OutputStream.nullOutputStream());
+        }
+        AtomicBoolean inputClosed = new AtomicBoolean();
+        String path = "/workspace/streaming/large \"file\".bin";
+        try (InputStream input =
+                new FilterInputStream(Files.newInputStream(source)) {
+                    @Override
+                    public void close() throws IOException {
+                        inputClosed.set(true);
+                        super.close();
+                    }
+                }) {
+            sandbox.uploadFile(path, input, Files.size(source));
+            assertFalse(inputClosed.get());
+        }
+        MessageDigest actual = MessageDigest.getInstance("SHA-256");
+        AtomicBoolean outputClosed = new AtomicBoolean();
+        int[] flushes = {0};
+        try (OutputStream output =
+                new FilterOutputStream(
+                        new DigestOutputStream(OutputStream.nullOutputStream(), actual)) {
+                    @Override
+                    public void write(byte[] bytes, int offset, int length) throws IOException {
+                        out.write(bytes, offset, length);
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        flushes[0]++;
+                        super.flush();
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        outputClosed.set(true);
+                        super.close();
+                    }
+                }) {
+            sandbox.downloadFile(path, output);
+            assertFalse(outputClosed.get());
+            assertEquals(0, flushes[0]);
+        }
+        assertArrayEquals(expected.digest(), actual.digest());
+        assertEquals(
+                "644",
+                sandbox.exec(
+                                RuntimeContext.empty(),
+                                "stat -c '%a' '/workspace/streaming/large \"file\".bin'",
+                                10)
+                        .stdout()
+                        .trim());
     }
 
     @Test

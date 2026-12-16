@@ -27,17 +27,21 @@ import io.agentscope.extensions.sandbox.kubernetes.client.internal.strategy.Gate
 import io.agentscope.extensions.sandbox.kubernetes.client.internal.strategy.InClusterStrategy;
 import io.agentscope.extensions.sandbox.kubernetes.client.internal.strategy.PortForwardStrategy;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -407,6 +411,58 @@ public class SandboxConnector {
         throw new SandboxRequestException("Request failed after " + limit + " attempts");
     }
 
+    /**
+     * Transfers a single-use request or response body without retries. Only GET downloads follow
+     * the existing gateway redirects; uploads must not replay their request body. The exchange
+     * deadline covers response headers, the full body, and writes to the caller-owned sink.
+     * Non-success response bodies are discarded without writing to the sink.
+     * Cancellation stops the exchange but cannot forcibly interrupt a blocking caller stream.
+     */
+    public HttpResponse<Void> sendStreamingRequest(
+            String method,
+            String endpoint,
+            HttpRequest.BodyPublisher body,
+            String contentType,
+            OutputStream sink,
+            Duration exchangeTimeout)
+            throws IOException, InterruptedException {
+        Objects.requireNonNull(sink, "sink");
+        long deadlineNanos = deadline(exchangeTimeout);
+        ensureConnected();
+        HttpRequest.Builder builder =
+                buildRequest(
+                        endpoint, contentType, body == null ? requestTimeout : perAttemptTimeout);
+        builder.method(method, body != null ? body : HttpRequest.BodyPublishers.noBody());
+        AtomicBoolean active = new AtomicBoolean(true);
+        try {
+            return sendAwait(
+                    "GET".equalsIgnoreCase(method) ? httpClient : commandHttpClient,
+                    builder.build(),
+                    info -> {
+                        if (info.statusCode() < 200 || info.statusCode() >= 300) {
+                            return HttpResponse.BodySubscribers.replacing(null);
+                        }
+                        return HttpResponse.BodySubscribers.ofByteArrayConsumer(
+                                chunk -> {
+                                    if (chunk.isPresent()) {
+                                        try {
+                                            if (!active.get()) {
+                                                throw new IOException(
+                                                        "File download has been cancelled");
+                                            }
+                                            sink.write(chunk.get());
+                                        } catch (IOException e) {
+                                            throw new UncheckedIOException(e);
+                                        }
+                                    }
+                                });
+                    },
+                    remainingBudget(deadlineNanos, endpoint));
+        } finally {
+            active.set(false);
+        }
+    }
+
     /** Starts the exchange deadline from the given budget, or the connector default. */
     private static long deadline(Duration exchangeTimeout) {
         Duration budget = exchangeTimeout != null ? exchangeTimeout : DEFAULT_EXCHANGE_TIMEOUT;
@@ -457,6 +513,9 @@ public class SandboxConnector {
         Throwable cause = e.getCause() != null ? e.getCause() : e;
         if (cause instanceof IOException ioException) {
             return ioException;
+        }
+        if (cause instanceof UncheckedIOException ioException) {
+            return ioException.getCause();
         }
         return new IOException("Sandbox request failed for " + request.uri(), cause);
     }

@@ -19,6 +19,12 @@ import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CharsetDecoder;
@@ -27,6 +33,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -85,6 +92,57 @@ public final class FilesystemUtils {
                         .onMalformedInput(CodingErrorAction.REPORT)
                         .onUnmappableCharacter(CodingErrorAction.REPORT);
         return decoder.decode(ByteBuffer.wrap(bytes)).toString();
+    }
+
+    /** Validates upload arguments without consuming the input stream. */
+    public static void validateUpload(InputStream content, long contentLength) {
+        Objects.requireNonNull(content, "File content must not be null");
+        if (contentLength < 0) {
+            throw new IllegalArgumentException("Content length must not be negative");
+        }
+    }
+
+    /**
+     * Copies the declared number of bytes and verifies EOF without closing or flushing either
+     * stream. A failed copy may have already written partial content.
+     */
+    public static void copyExactly(InputStream content, OutputStream sink, long contentLength)
+            throws IOException {
+        validateUpload(content, contentLength);
+        Objects.requireNonNull(sink, "File output stream must not be null");
+        byte[] buffer = new byte[8192];
+        long remaining = contentLength;
+        while (remaining > 0) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedIOException("File upload interrupted");
+            }
+            int read = content.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+            if (read < 0) {
+                throw new EOFException("File content is shorter than the declared length");
+            }
+            sink.write(buffer, 0, read);
+            remaining -= read;
+        }
+        if (content.read() != -1) {
+            throw new IOException("File content exceeds the declared length");
+        }
+    }
+
+    /** Buffers an upload for a backend that only supports byte-array transfers. */
+    public static byte[] readUpload(InputStream content, long contentLength) throws IOException {
+        validateUpload(content, contentLength);
+        if (contentLength > Integer.MAX_VALUE) {
+            throw new IOException("File is too large for the backend's byte-array transfer API");
+        }
+        ByteArrayOutputStream buffer =
+                new ByteArrayOutputStream((int) Math.min(contentLength, 8192));
+        copyExactly(content, buffer, contentLength);
+        return buffer.toByteArray();
+    }
+
+    /** Keeps a failed transfer distinguishable from success when an exception has no message. */
+    public static String transferErrorMessage(Exception exception) {
+        return exception.getMessage() != null ? exception.getMessage() : exception.toString();
     }
 
     private static final Set<String> BINARY_EXTENSIONS =

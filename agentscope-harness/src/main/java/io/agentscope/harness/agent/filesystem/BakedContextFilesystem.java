@@ -25,6 +25,8 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -97,9 +99,21 @@ public final class BakedContextFilesystem implements AbstractFilesystem {
     }
 
     @Override
+    public FileUploadResponse uploadFile(
+            RuntimeContext runtimeContext, String path, InputStream content, long contentLength) {
+        return delegate.uploadFile(bakedRc, path, content, contentLength);
+    }
+
+    @Override
     public List<FileUploadResponse> uploadFiles(
             RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files) {
         return delegate.uploadFiles(bakedRc, files);
+    }
+
+    @Override
+    public FileDownloadResponse downloadFile(
+            RuntimeContext runtimeContext, String path, OutputStream sink) {
+        return delegate.downloadFile(bakedRc, path, sink);
     }
 
     @Override

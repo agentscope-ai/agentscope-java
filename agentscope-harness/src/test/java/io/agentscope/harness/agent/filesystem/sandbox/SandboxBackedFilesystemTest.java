@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.filesystem.sandbox;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -24,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
@@ -32,8 +34,10 @@ import io.agentscope.harness.agent.sandbox.SandboxFileTransfer;
 import io.agentscope.harness.agent.sandbox.SandboxState;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.AbstractMap;
 import java.util.HashMap;
@@ -379,6 +383,199 @@ class SandboxBackedFilesystemTest {
         assertEquals("transfer down", responses.get(0).error());
     }
 
+    @Test
+    void streamingTransfers_useThePerCallSandbox() throws Exception {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        FakeTransferSandbox fallback = new FakeTransferSandbox("/workspace");
+        FakeTransferSandbox selected = new FakeTransferSandbox("/workspace");
+        filesystem.setSandbox(fallback);
+        RuntimeContext context =
+                RuntimeContext.builder()
+                        .put(SandboxAcquireResult.class, SandboxAcquireResult.userManaged(selected))
+                        .build();
+        byte[] content = new byte[] {1, 2, 3};
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+
+        FileUploadResponse upload =
+                filesystem.uploadFile(context, "./结果.bin", new ByteArrayInputStream(content), 3);
+        FileDownloadResponse download = filesystem.downloadFile(context, "./结果.bin", output);
+
+        assertTrue(upload.isSuccess());
+        assertTrue(download.isSuccess());
+        assertEquals("./结果.bin", upload.path());
+        assertEquals("./结果.bin", download.path());
+        assertNull(download.content());
+        assertArrayEquals(content, output.toByteArray());
+        assertEquals(1, selected.streamUploads);
+        assertEquals(1, selected.streamDownloads);
+        assertTrue(fallback.uploaded.isEmpty());
+        assertNull(selected.lastCommand);
+        assertEquals(0, selected.hydrateCalls);
+    }
+
+    @Test
+    void streamingTransfers_doNotRetryFailedNativeTransfers() {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        FakeTransferSandbox sandbox = new FakeTransferSandbox("/workspace");
+        sandbox.failTransfers = true;
+        filesystem.setSandbox(sandbox);
+
+        FileUploadResponse upload =
+                filesystem.uploadFile(RT, "data.bin", new ByteArrayInputStream(new byte[] {1}), 1);
+        FileDownloadResponse download =
+                filesystem.downloadFile(RT, "/workspace/data.bin", new ByteArrayOutputStream());
+
+        assertTrue(!upload.isSuccess());
+        assertTrue(!download.isSuccess());
+        assertEquals("transfer down", upload.error());
+        assertEquals("transfer down", download.error());
+
+        assertEquals(1, sandbox.streamUploads);
+        assertEquals(1, sandbox.streamDownloads);
+        assertEquals(0, sandbox.hydrateCalls);
+        assertNull(sandbox.lastCommand);
+    }
+
+    @Test
+    void streamingTransfers_resolveRelativePathsAtFilesystemRoot() {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        FakeTransferSandbox sandbox = new FakeTransferSandbox("/");
+        sandbox.workspaceSpec.setRoot("/");
+        filesystem.setSandbox(sandbox);
+        byte[] content = new byte[] {4, 5};
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+
+        FileUploadResponse upload =
+                filesystem.uploadFile(
+                        RT, "data.bin", new ByteArrayInputStream(content), content.length);
+        FileDownloadResponse download = filesystem.downloadFile(RT, "data.bin", output);
+
+        assertTrue(upload.isSuccess());
+        assertTrue(download.isSuccess());
+        assertArrayEquals(content, sandbox.uploaded.get("/data.bin"));
+        assertArrayEquals(content, output.toByteArray());
+        assertEquals(1, sandbox.streamUploads);
+        assertEquals(1, sandbox.streamDownloads);
+        assertEquals(0, sandbox.hydrateCalls);
+        assertNull(sandbox.lastCommand);
+    }
+
+    @Test
+    void uploadFile_keepsArchiveFallbackForUnsupportedNativePaths() throws Exception {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        FakeTransferSandbox sandbox = new FakeTransferSandbox("/other");
+        filesystem.setSandbox(sandbox);
+        byte[] content = new byte[] {4, 5};
+
+        FileUploadResponse result =
+                filesystem.uploadFile(
+                        RT, "data.bin", new ByteArrayInputStream(content), content.length);
+
+        assertTrue(result.isSuccess());
+        assertEquals(0, sandbox.streamUploads);
+        assertEquals(1, sandbox.hydrateCalls);
+        assertArchive(sandbox.hydratedArchive, "data.bin", content);
+    }
+
+    @Test
+    void downloadFile_keepsExecFallbackForUnsupportedNativePaths() {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        FakeTransferSandbox sandbox = new FakeTransferSandbox("/other");
+        filesystem.setSandbox(sandbox);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+
+        FileDownloadResponse result = filesystem.downloadFile(RT, "data.bin", output);
+
+        assertTrue(result.isSuccess());
+        assertEquals("data.bin", result.path());
+        assertNull(result.content());
+        assertEquals(0, output.size());
+        assertEquals(0, sandbox.streamDownloads);
+        assertEquals("base64 'data.bin'", sandbox.lastCommand);
+    }
+
+    @Test
+    void uploadFile_reportsInputFailureWithoutRetry() {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        FakeTransferSandbox sandbox = new FakeTransferSandbox("/workspace");
+        filesystem.setSandbox(sandbox);
+        IOException failure = new IOException("input failed");
+        InputStream input =
+                new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        throw failure;
+                    }
+                };
+
+        FileUploadResponse result = filesystem.uploadFile(RT, "data.bin", input, 1);
+
+        assertTrue(!result.isSuccess());
+        assertEquals("input failed", result.error());
+        assertEquals(1, sandbox.streamUploads);
+        assertEquals(0, sandbox.hydrateCalls);
+    }
+
+    @Test
+    void streamingTransfers_reportFailuresWithoutMessages() {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        FakeTransferSandbox sandbox = new FakeTransferSandbox("/workspace");
+        filesystem.setSandbox(sandbox);
+        InputStream input =
+                new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        throw new IOException();
+                    }
+                };
+        OutputStream output =
+                new OutputStream() {
+                    @Override
+                    public void write(int value) throws IOException {
+                        throw new IOException();
+                    }
+                };
+
+        FileUploadResponse upload = filesystem.uploadFile(RT, "data.bin", input, 1);
+        assertTrue(
+                filesystem
+                        .uploadFile(RT, "data.bin", new ByteArrayInputStream(new byte[] {1}), 1)
+                        .isSuccess());
+        FileDownloadResponse download = filesystem.downloadFile(RT, "/workspace/data.bin", output);
+
+        assertTrue(!upload.isSuccess());
+        assertTrue(!download.isSuccess());
+        assertNotNull(upload.error());
+        assertNotNull(download.error());
+        assertEquals(0, sandbox.hydrateCalls);
+        assertNull(sandbox.lastCommand);
+    }
+
+    @Test
+    void streamingTransfers_preserveInterruptFlagWhenReportingFailure() {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        FakeTransferSandbox sandbox = new FakeTransferSandbox("/workspace");
+        sandbox.interruptTransfers = true;
+        filesystem.setSandbox(sandbox);
+        try {
+            FileUploadResponse upload =
+                    filesystem.uploadFile(
+                            RT, "data.bin", new ByteArrayInputStream(new byte[] {1}), 1);
+            assertTrue(!upload.isSuccess());
+            assertTrue(Thread.currentThread().isInterrupted());
+            Thread.interrupted();
+
+            FileDownloadResponse download =
+                    filesystem.downloadFile(RT, "/workspace/data.bin", new ByteArrayOutputStream());
+            assertTrue(!download.isSuccess());
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(0, sandbox.hydrateCalls);
+            assertNull(sandbox.lastCommand);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
     private static void assertArchive(byte[] archive, String expectedPath, byte[] expectedContent)
             throws IOException {
         try (TarArchiveInputStream tar =
@@ -396,10 +593,13 @@ class SandboxBackedFilesystemTest {
         private final String rootPrefix;
         private final Map<String, byte[]> uploaded = new HashMap<>();
         private boolean failTransfers;
+        private boolean interruptTransfers;
+        private int streamUploads;
+        private int streamDownloads;
 
         private FakeTransferSandbox(String root) {
             super(new ExecResult(0, "", "", false));
-            this.rootPrefix = root + "/";
+            this.rootPrefix = "/".equals(root) ? root : root + "/";
         }
 
         @Override
@@ -421,6 +621,31 @@ class SandboxBackedFilesystemTest {
                 throw new IllegalStateException("transfer down");
             }
             return uploaded.get(absolutePath);
+        }
+
+        @Override
+        public void uploadFile(String absolutePath, InputStream content, long contentLength)
+                throws Exception {
+            streamUploads++;
+            if (interruptTransfers) {
+                throw new InterruptedException("upload interrupted");
+            }
+            if (failTransfers) {
+                throw new IllegalStateException("transfer down");
+            }
+            uploaded.put(absolutePath, FilesystemUtils.readUpload(content, contentLength));
+        }
+
+        @Override
+        public void downloadFile(String absolutePath, OutputStream sink) throws Exception {
+            streamDownloads++;
+            if (interruptTransfers) {
+                throw new InterruptedException("download interrupted");
+            }
+            if (failTransfers) {
+                throw new IllegalStateException("transfer down");
+            }
+            sink.write(uploaded.get(absolutePath));
         }
     }
 

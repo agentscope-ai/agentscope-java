@@ -19,10 +19,16 @@ package io.agentscope.harness.agent.filesystem.model;
  * Result of a single file download operation.
  *
  * @param path the file path that was requested
- * @param content file contents as bytes on success, {@code null} on failure
+ * @param content file contents for a successful byte-array download; {@code null} for a streamed
+ *     download or on failure
  * @param error error description on failure, {@code null} on success
  */
 public record FileDownloadResponse(String path, byte[] content, String error) {
+
+    /** Creates a successful streamed download whose bytes were written to the caller's sink. */
+    public static FileDownloadResponse success(String path) {
+        return new FileDownloadResponse(path, null, null);
+    }
 
     public static FileDownloadResponse success(String path, byte[] content) {
         return new FileDownloadResponse(path, content, null);

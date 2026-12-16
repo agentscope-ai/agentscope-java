@@ -28,6 +28,8 @@ import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
@@ -437,6 +439,18 @@ public class CompositeFilesystem implements AbstractFilesystem {
     }
 
     @Override
+    public FileUploadResponse uploadFile(
+            RuntimeContext runtimeContext, String path, InputStream content, long contentLength) {
+        RouteResult route = routeForPath(path);
+        FileUploadResponse response =
+                route.backend()
+                        .uploadFile(runtimeContext, route.backendPath(), content, contentLength);
+        return response.isSuccess()
+                ? FileUploadResponse.success(path)
+                : FileUploadResponse.fail(path, response.error());
+    }
+
+    @Override
     public List<FileUploadResponse> uploadFiles(
             RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files) {
         FileUploadResponse[] results = new FileUploadResponse[files.size()];
@@ -468,6 +482,17 @@ public class CompositeFilesystem implements AbstractFilesystem {
         }
 
         return List.of(results);
+    }
+
+    @Override
+    public FileDownloadResponse downloadFile(
+            RuntimeContext runtimeContext, String path, OutputStream sink) {
+        RouteResult route = routeForPath(path);
+        FileDownloadResponse response =
+                route.backend().downloadFile(runtimeContext, route.backendPath(), sink);
+        return response.isSuccess()
+                ? FileDownloadResponse.success(path)
+                : FileDownloadResponse.fail(path, response.error());
     }
 
     @Override

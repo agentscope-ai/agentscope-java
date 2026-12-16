@@ -490,6 +490,49 @@ All file tools call through the `AbstractFilesystem` interface, passing the curr
 | Shared store | `CompositeFilesystem`: routed paths go through KV overlay (remote upper + local template lower); others go local |
 | Sandbox | All file operations forwarded into the sandbox container |
 
+### Streaming file transfers
+
+Use `AbstractFilesystem.uploadFile(runtimeContext, path, content, contentLength)` and `downloadFile(runtimeContext, path, sink)` to transfer a single file through Java streams. They follow the configured filesystem's path rules, routing, and runtime isolation. For a local-mode agent, obtain its filesystem and pass the same `RuntimeContext` used for agent calls.
+
+The methods return `FileUploadResponse` and `FileDownloadResponse`. Check `isSuccess()` after each transfer and inspect `error()` on failure. A successful streaming download has `content() == null` because the bytes are written to the supplied sink.
+
+```java
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
+import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+RuntimeContext context = RuntimeContext.builder()
+    .userId("alice").sessionId("alice-s1").build();
+AbstractFilesystem filesystem = agent.getWorkspaceManager().getFilesystem();
+Path source = Path.of("input.bin");
+
+try (InputStream content = Files.newInputStream(source)) {
+    FileUploadResponse upload =
+        filesystem.uploadFile(context, "input.bin", content, Files.size(source));
+    if (!upload.isSuccess()) {
+        throw new IOException("Upload failed: " + upload.error());
+    }
+}
+try (OutputStream sink = Files.newOutputStream(Path.of("downloaded.bin"))) {
+    FileDownloadResponse download = filesystem.downloadFile(context, "input.bin", sink);
+    if (!download.isSuccess()) {
+        throw new IOException("Download failed: " + download.error());
+    }
+}
+```
+
+Both methods are synchronous and blocking, so run them outside reactive event-loop threads. The caller owns the streams and must close them, as the example does with try-with-resources. A download does not flush its output stream. If you keep that stream open, flush it when your application needs the bytes to reach its destination. Network timeouts cannot forcibly stop a blocking read or write in a caller-provided stream; configure those streams to complete promptly or enforce their own timeouts.
+
+An upload requires a nonnegative `contentLength` that exactly matches the bytes available through EOF. Keep the source unchanged during the transfer. Transfer failures and length mismatches are reported by failed result objects. An upload can update its destination incrementally, and either operation can leave partial content. Reset or replace the destination before retrying a failed download. The example converts failed results into exceptions to stop its execution.
+
+`LocalFilesystem` and the Docker, E2B, and Kubernetes sandboxes transfer files with bounded client-side buffers on paths supported by their native file APIs. For Kubernetes, configure `fileApiBaseDir` to match the runtime's file API base directory. Unsupported paths and backends can still use the default implementation, which buffers the complete file through the existing `byte[]` APIs. Provider and gateway request size limits still apply. The remote runtime may buffer data independently of the client. These stream methods do not change bulk `uploadFiles` / `downloadFiles` calls, workspace archive transfers, or snapshots.
+
 ### Shell execution (execute)
 
 | Mode | Shell available? | Where it runs |
