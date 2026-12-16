@@ -724,6 +724,32 @@ Each subscription runs one attempt. The stream forwards progress events and stor
 
 On rejection, the phase returns to `PENDING`. The step clears the submission and keeps the feedback in `getVerifications()`. Calling the step again with the same state includes the last critique and the attempt number in the executor's instructions. The step does not retry on its own.
 
+### Run SOP steps in order
+
+Reuse the `Sop` definition and create a new `SopEngine` for each run. In this CLI example, `writer` and `reviewer` are separate `ReActAgent` instances. Each executes one step in the supplied `RuntimeContext` (`ctx`).
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.sop.Sop;
+import io.agentscope.core.sop.SopAgent;
+import io.agentscope.core.sop.SopEngine;
+import io.agentscope.core.sop.SopInput;
+import io.agentscope.core.sop.SopStep;
+import java.util.List;
+
+var draft = new SopStep("Draft", "Summarize the sales figures.", SopAgent.from(writer));
+var edit = new SopStep("Edit", "Polish the summary for publication.", SopAgent.from(reviewer));
+var sop = new Sop("Sales report", List.of(draft, edit));
+var engine = new SopEngine(sop);
+
+engine.streamEvents(new SopInput.Messages(List.of(new UserMessage("Sales totaled EUR 580."))), ctx)
+        .blockLast();
+System.out.println(engine.phase());
+System.out.println(engine.state().steps().get(1).getSubmission());
+```
+
+The first step receives the original request. For each later step, the engine forwards only the preceding step's accepted submission. An agent reused across steps retains its own session history. A rejection, pause, or failure prevents the next step from starting.
+
 ## More capabilities
 
 The following features are configured via the builder. See their respective documentation for details:

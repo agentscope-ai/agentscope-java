@@ -723,6 +723,32 @@ System.out.println(state.getVerifications());
 
 验收拒绝后，状态回到 `PENDING`。步骤会清空本次提交，验收意见保留在 `getVerifications()` 中。用同一份状态再次调用时，执行方会收到上次的修改意见和当前尝试次数。步骤本身不会自动重试。
 
+### 按顺序执行多个 SOP 步骤
+
+同一份 `Sop` 定义可以复用，每次运行都要创建新的 `SopEngine`。下面的命令行示例使用两个独立的 `ReActAgent` 实例 `writer` 和 `reviewer`，它们在传入的 `RuntimeContext`（`ctx`）中各执行一步。
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.sop.Sop;
+import io.agentscope.core.sop.SopAgent;
+import io.agentscope.core.sop.SopEngine;
+import io.agentscope.core.sop.SopInput;
+import io.agentscope.core.sop.SopStep;
+import java.util.List;
+
+var draft = new SopStep("起草", "根据销售数据撰写摘要。", SopAgent.from(writer));
+var edit = new SopStep("编辑", "润色摘要，使其适合发布。", SopAgent.from(reviewer));
+var sop = new Sop("销售报告", List.of(draft, edit));
+var engine = new SopEngine(sop);
+
+engine.streamEvents(new SopInput.Messages(List.of(new UserMessage("销售总额为 580 欧元。"))), ctx)
+        .blockLast();
+System.out.println(engine.phase());
+System.out.println(engine.state().steps().get(1).getSubmission());
+```
+
+引擎将原始请求交给第一步，后续每一步只接收前一步已通过验收的提交内容。如果多个步骤复用同一个智能体，它仍会保留自己的会话历史。验收未通过、步骤暂停或失败时，引擎不会启动下一步。
+
 ## 更多能力
 
 以下能力均通过 builder 配置，详情参见各自的文档页面：
