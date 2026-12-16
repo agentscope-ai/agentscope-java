@@ -299,7 +299,8 @@ class HarnessAgentFilesystemProfileTest {
             String planPrompt =
                     ContextRenderer.render(rc.get(WorkspaceContextMaterials.class).items());
             assertTrue(
-                    prompt.contains("knowledge_read") && prompt.contains("knowledge/spec.md"),
+                    prompt.contains("knowledge_read")
+                            && prompt.contains(Path.of("knowledge", "spec.md").toString()),
                     prompt);
             assertTrue(planPrompt.contains("Use plan_read"), planPrompt);
             assertFalse(planPrompt.contains("plans/PLAN.md"), planPrompt);
