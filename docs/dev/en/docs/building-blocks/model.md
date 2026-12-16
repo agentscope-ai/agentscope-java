@@ -629,6 +629,26 @@ For Qwen or CosyVoice, construct `DashScopeTTSModel` or `DashScopeCosyVoiceTTSMo
 
 These models accept a complete text input and report `supportsRealtime() == false`. The `connect()` and `push(text)` methods return an unsupported-operation error, and `close()` completes without opening a connection.
 
+### Speak a streaming reply
+
+Register the speech model above as middleware. The chat model still generates the text. Only enable this for replies you want to send to the speech provider.
+
+```java
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.middleware.TTSMiddleware;
+
+var agent = ReActAgent.builder()
+        .name("narrator")
+        .model(chatModel)
+        .middleware(new TTSMiddleware(speech))
+        .build();
+var events = agent.streamEvents(messages);
+```
+
+The middleware forwards text as it arrives and queues speech at sentence boundaries, long-text breaks and the end of each text block. Read each `DATA_BLOCK_START`, `DATA_BLOCK_DELTA` and `DATA_BLOCK_END` sequence by reply ID and audio block ID. The `textBlockId` metadata identifies the original text block. Decode each Base64 delta separately. The result and agent end wait for queued audio.
+
+A synthesis error ends any open audio block and emits a `TTSSynthesisFailedEvent` (`CUSTOM` with name `tts.failed`) containing identifiers only. Later sentences can still play. Agent errors propagate unchanged. For models with live sessions, use a dedicated instance per concurrent invocation. Each speech segment opens and closes a session, including on cancellation.
+
 ## Frontend integration
 
 ### What is ModelCard
