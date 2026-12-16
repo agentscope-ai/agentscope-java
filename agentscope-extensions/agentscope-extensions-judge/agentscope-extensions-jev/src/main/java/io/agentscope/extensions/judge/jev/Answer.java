@@ -24,6 +24,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
 @JsonSubTypes({
     @JsonSubTypes.Type(value = NoulAnswer.class, name = "noul"),
     @JsonSubTypes.Type(value = ChoiceAnswer.class, name = "choice"),
-    @JsonSubTypes.Type(value = ScoreAnswer.class, name = "score")
+    @JsonSubTypes.Type(value = ScoreAnswer.class, name = "score"),
+    @JsonSubTypes.Type(value = BoxAnswer.class, name = "box")
 })
-public sealed interface Answer permits NoulAnswer, ChoiceAnswer, ScoreAnswer {}
+public sealed interface Answer permits NoulAnswer, ChoiceAnswer, ScoreAnswer, BoxAnswer {}

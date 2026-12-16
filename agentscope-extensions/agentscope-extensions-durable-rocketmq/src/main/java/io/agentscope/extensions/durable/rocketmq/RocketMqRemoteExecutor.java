@@ -319,6 +319,23 @@ public final class RocketMqRemoteExecutor implements ManagedExecutor, BatchDispa
     }
 
     @Override
+    public boolean dispatchCancellation(Lease lease, ExecutionRequest request) {
+        bound().ensureOpen();
+        try (var permit = cancellations.acquire()) {
+            var command = executor.stageCancellation(lease, request);
+            if (command != null) {
+                try {
+                    sendControl(command, permit);
+                } catch (RuntimeException failure) {
+                    // The durable outbox will retry. Do not charge the Turn for a send failure.
+                    loop.report(failure);
+                }
+            }
+            return true;
+        }
+    }
+
+    @Override
     public ExecutionResult query(ExecutionRequest request, String handle) {
         bound().ensureOpen();
         return executor.query(request, handle);

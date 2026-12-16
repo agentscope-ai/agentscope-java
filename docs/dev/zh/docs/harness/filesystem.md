@@ -236,7 +236,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | 方法 | 说明 | 默认值 |
 |------|------|-------|
 | `isolationScope(IsolationScope)` | 隔离维度 | 后端默认（默认 `USER`） |
-| `releasePolicy(SandboxReleasePolicy)` | 调用结束后的释放策略（`DELETE` 每次调用后销毁；`RETAIN` 在 E2B、AgentRun 等支持保留的后端上跨调用复用运行中实例） | `DELETE` |
+| `releasePolicy(SandboxReleasePolicy)` | 调用结束后的释放策略（`DELETE` 每次调用后销毁；`RETAIN` 在 Docker、Kubernetes、E2B、AgentRun 上跨调用复用运行中实例） | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | 快照策略 | `NoopSnapshotSpec` |
 | `executionGuard(SandboxExecutionGuard)` | 共享隔离键的并发串行化守卫，包括同键 `RETAIN` 调用 | 无 |
 | `workspaceProjectionEnabled(boolean)` | 是否从宿主投影静态资产到沙箱 | `true` |
@@ -290,7 +290,7 @@ agent.call(Msg.user("npm run build"), rc).block();
 - `knowledge/`（知识库）
 - `.skills-cache/`（技能缓存）
 
-投影按内容 SHA-256 做增量比对，没变的文件跳过 hydrate。可通过 `workspaceProjectionRoots(List)` 自定义包含哪些路径，或用 `workspaceProjectionEnabled(false)` 完全关闭。
+投影按内容 SHA-256 比对；工作区保留时，投影未变可跳过 hydrate。新建且未从快照恢复的工作区始终重新注入投影，即使宿主文件没有变化。可通过 `workspaceProjectionRoots(List)` 自定义包含哪些路径，或用 `workspaceProjectionEnabled(false)` 完全关闭。
 
 ---
 

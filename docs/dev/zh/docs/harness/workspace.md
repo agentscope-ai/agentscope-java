@@ -276,8 +276,8 @@ HarnessAgent agent = HarnessAgent.builder()
 ```
 
 - **如何加载**：沙箱启动时，框架把工作区里的"静态资产"（`AGENTS.md` / `skills/` / `subagents/` / `knowledge/` 等 projection roots）打包成 tar，hydrate 进沙箱的 `/workspace`。`AGENTS.md` 等还是按两层读走（先沙箱内、后宿主模板）。
-- **去重 & 增量**：projection 按内容 hash 比对，没变就跳过 hydrate；变了的文件按 SHA-256 增量重写。
-- **运行时产物**：`MEMORY.md`、`memory/`、`agents/<id>/...` 都落在沙箱内，沙箱快照会一起保留——下一次 `call()` 用同 `sessionId` 时连同 `node_modules`、`pip install` 一并恢复。
+- **投影复用**：projection 按内容 hash 比对；工作区保留时，内容未变可跳过 hydrate。新建且未从快照恢复的工作区始终重新注入当前投影。
+- **运行时产物**：`MEMORY.md`、`memory/`、`agents/<id>/...` 都落在沙箱内。若要在容器重建后恢复这些文件以及 `node_modules`、`pip install` 产物，需要配置 `LocalSnapshotSpec` 等持久化快照；默认 `NoopSnapshotSpec` 不保留运行时文件。
 - **最佳实践**：把代码执行 / shell 命令都隔离在沙箱里，宿主只保留工作区"种子"（团队 git 同步过来的人格 + 共享技能 + 知识库）。这也是生产部署不可信代码的首选模式。
 
 **模式 3 · 本机 + shell（默认 `LocalFilesystemSpec` 或不配 filesystem）—— 直读直写**
@@ -474,8 +474,8 @@ knowledge/
 
 加载时：
 
-- `KNOWLEDGE.md` 全文进 `<domain_knowledge_context>`；
-- 同目录下其它文件（任意深度）只列**路径清单**进 prompt，让 agent 用 `read_file` / `grep_files` / `glob_files` 按需读取。
+- `KNOWLEDGE.md` 全文与 `knowledge/` 下其它文件（任意深度）按字典序排列后的路径清单会一起渲染成仅供本轮请求使用的 `HARNESS_CONTEXT` 参考 User 消息（`source="workspace:knowledge"`），通常位于技能目录之后、对话历史之前；细节文件由 agent 用 `read_file` / `grep_files` / `glob_files` 按需读取。
+- 工作区知识仍属于持久历史之外的可选参考材料，输入预算紧张时按策略参与淘汰。
 
 这种"目录里全是细节，prompt 里只放索引"的模式，避免把整个知识库塞进 token 预算。
 

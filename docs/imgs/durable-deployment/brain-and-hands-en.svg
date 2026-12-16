@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="824" height="360" viewBox="0 0 824 360" role="img" aria-labelledby="title desc">
+  <title id="title">Optional deployment with separate Brain and Hands hosts</title>
+  <desc id="desc">In Brain, DurableRuntime drives HarnessAgent through AgentScopeAdapter. Brain sends a tool command with an execution ID to a separate Hands worker. Hands records acceptance, executes the tool and returns the result under the same ID. SessionBackend stores the result so a compatible Brain can resume the original Turn.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#36566c"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #19364a }
+    .host { font-size: 20px; font-weight: 700 }
+    .card { fill: #fff; stroke: #9aafbc; stroke-width: 1.4 }
+    .name { font-size: 20px; font-weight: 650; text-anchor: middle }
+    .detail { font-size: 15px; text-anchor: middle }
+    .edge { font-size: 16px; font-weight: 550; fill: #36566c }
+    .wire { stroke: #36566c; stroke-width: 2; fill: none; marker-end: url(#arrow) }
+  </style>
+  <rect width="824" height="360" rx="14" fill="#fbfdfe"/>
+  <rect x="6" y="6" width="272" height="236" rx="14" fill="#eef5fa" stroke="#9ab4c8"/>
+  <text x="22" y="35" class="host">Brain · Agent host</text>
+  <rect x="23" y="50" width="238" height="64" rx="9" class="card"/>
+  <text x="142" y="77" class="name">HarnessAgent</text>
+  <text x="142" y="100" class="detail">AgentScopeAdapter</text>
+  <path d="M43 166 V117" class="wire"/>
+  <text x="55" y="145" class="edge">Drive agent, apply results</text>
+  <rect x="23" y="168" width="238" height="54" rx="9" class="card"/>
+  <text x="142" y="201" class="name">DurableRuntime</text>
+
+  <rect x="546" y="6" width="272" height="236" rx="14" fill="#ecf6f2" stroke="#88b8a8"/>
+  <text x="562" y="35" class="host">Hands · Tool worker</text>
+  <rect x="563" y="50" width="238" height="64" rx="9" class="card"/>
+  <text x="682" y="77" class="name">Tool environment</text>
+  <text x="682" y="100" class="detail">Sandbox or private service</text>
+  <path d="M583 166 V117" class="wire"/>
+  <text x="595" y="145" class="edge">Execute tool</text>
+  <rect x="563" y="168" width="238" height="54" rx="9" class="card"/>
+  <text x="682" y="201" class="name">WorkerRuntime</text>
+
+  <text x="412" y="109" class="name">Tool execution channel</text>
+  <text x="412" y="133" class="detail">HTTP or RocketMQ</text>
+  <path d="M263 180 H560" class="wire"/>
+  <text x="412" y="169" text-anchor="middle" class="edge">Tool command · executionId</text>
+  <path d="M561 208 H264" class="wire"/>
+  <text x="412" y="232" text-anchor="middle" class="edge">Tool result · same executionId</text>
+
+  <path d="M43 223 V280" class="wire"/>
+  <text x="55" y="266" class="edge">Save or resume a Turn</text>
+  <rect x="6" y="284" width="272" height="70" rx="10" class="card"/>
+  <text x="142" y="314" class="name">SessionBackend</text>
+  <text x="142" y="339" class="detail">Turns, checkpoints and tool results</text>
+  <path d="M583 223 V280" class="wire"/>
+  <text x="595" y="266" class="edge">Record tool status</text>
+  <rect x="546" y="284" width="272" height="70" rx="10" class="card"/>
+  <text x="682" y="314" class="name">ExecutionStore</text>
+  <text x="682" y="339" class="detail">Tool execution records</text>
+</svg>
