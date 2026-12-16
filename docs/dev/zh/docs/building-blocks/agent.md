@@ -693,6 +693,36 @@ executor.streamEvents(input, Handover.class, ctx)
 
 如需中断该会话中正在执行的调用，传入 `new SopInput.Interrupt()` 并订阅返回的事件流。此时智能体会收到中断信号，不会开始新一轮对话。
 
+### 执行并验收一个 SOP 步骤
+
+`SopStep` 先让执行方提交成果，再将原始要求和提交内容一起交给验收方。下面的命令行示例中，`writer` 和 `reviewer` 是已有的 `ReActAgent` 实例。每次独立运行都要创建自己的 `SopStepRunState`。
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.sop.SopAgent;
+import io.agentscope.core.sop.SopInput;
+import io.agentscope.core.sop.SopStep;
+import io.agentscope.core.sop.state.SopStepRunState;
+import java.util.List;
+
+var step = new SopStep("销售摘要", "包含总额和币种。",
+        SopAgent.from(writer), SopAgent.from(reviewer));
+var state = new SopStepRunState();
+var input = new SopInput.Messages(List.of(new UserMessage("请为 580 欧元的销售额写一段摘要。")));
+
+step.streamEvents(input, state, ctx)
+        .doOnNext(event -> System.out.println(event.getType()))
+        .blockLast();
+
+System.out.println(state.getPhase());
+System.out.println(state.getSubmission());
+System.out.println(state.getVerifications());
+```
+
+每次订阅执行一次尝试。事件流转发进度事件，步骤状态保存双方的结构化结果。验收通过后，状态变为 `COMPLETED`，提交内容会保留。省略验收方时，步骤会自动接受结构化的交接内容。
+
+验收拒绝后，状态回到 `PENDING`。步骤会清空本次提交，验收意见保留在 `getVerifications()` 中。用同一份状态再次调用时，执行方会收到上次的修改意见和当前尝试次数。步骤本身不会自动重试。
+
 ## 更多能力
 
 以下能力均通过 builder 配置，详情参见各自的文档页面：

@@ -694,6 +694,36 @@ If the model returns invalid JSON in native structured output, the agent keeps c
 
 To interrupt an active call in that session, pass `new SopInput.Interrupt()` and subscribe to the returned stream. This signals the original call without starting another turn.
 
+### Run one SOP step with a verifier
+
+A `SopStep` asks an executor for a handover and gives the verifier the original request and the submission. In this CLI example, `writer` and `reviewer` are existing `ReActAgent` instances. Each run needs its own `SopStepRunState`.
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.sop.SopAgent;
+import io.agentscope.core.sop.SopInput;
+import io.agentscope.core.sop.SopStep;
+import io.agentscope.core.sop.state.SopStepRunState;
+import java.util.List;
+
+var step = new SopStep("Summary", "Include the total and currency.",
+        SopAgent.from(writer), SopAgent.from(reviewer));
+var state = new SopStepRunState();
+var input = new SopInput.Messages(List.of(new UserMessage("Summarize sales of EUR 580.")));
+
+step.streamEvents(input, state, ctx)
+        .doOnNext(event -> System.out.println(event.getType()))
+        .blockLast();
+
+System.out.println(state.getPhase());
+System.out.println(state.getSubmission());
+System.out.println(state.getVerifications());
+```
+
+Each subscription runs one attempt. The stream forwards progress events and stores the agents' structured results in the step state. On approval, the phase becomes `COMPLETED` and the submission stays available. Omit the verifier to accept a structured handover automatically.
+
+On rejection, the phase returns to `PENDING`. The step clears the submission and keeps the feedback in `getVerifications()`. Calling the step again with the same state includes the last critique and the attempt number in the executor's instructions. The step does not retry on its own.
+
 ## More capabilities
 
 The following features are configured via the builder. See their respective documentation for details:
