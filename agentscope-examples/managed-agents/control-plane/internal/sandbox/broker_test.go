@@ -101,13 +101,38 @@ func TestBrokerProvisionCreatesSandboxAndBindsClaim(t *testing.T) {
 	}
 
 	owners := sandbox.GetOwnerReferences()
-	if len(owners) != 1 || owners[0].Name != claim.Name || owners[0].Kind != "SandboxClaim" {
-		t.Errorf("owner references = %+v, want single SandboxClaim/%s owner", owners, claim.Name)
+	if len(owners) != 0 {
+		t.Errorf("owner references = %+v, want none for a cross-namespace claim", owners)
 	}
 
 	labels := sandbox.GetLabels()
 	if labels["managed.ma.internal/claim"] != claim.Name {
 		t.Errorf("labels = %+v, want managed.ma.internal/claim=%s", labels, claim.Name)
+	}
+}
+
+func TestBrokerProvisionSetsOwnerReferenceInSameNamespace(t *testing.T) {
+	s := newBrokerTestScheme(t)
+	claim := newTestClaim("claim-same-ns")
+	claim.Namespace = "agent-sandboxes"
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(claim).
+		WithStatusSubresource(&v1alpha1.SandboxClaim{}).Build()
+
+	b := NewBroker(c, "agent-sandboxes")
+	ctx := context.Background()
+
+	if err := b.Provision(ctx, claim); err != nil {
+		t.Fatalf("Provision() error = %v", err)
+	}
+
+	var sandbox unstructured.Unstructured
+	sandbox.SetGroupVersionKind(sandboxResourceGVK)
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "agent-sandboxes", Name: "my-agent-claim-same-ns"}, &sandbox); err != nil {
+		t.Fatalf("expected Sandbox resource to exist: %v", err)
+	}
+	owners := sandbox.GetOwnerReferences()
+	if len(owners) != 1 || owners[0].Name != claim.Name || owners[0].Kind != "SandboxClaim" {
+		t.Errorf("owner references = %+v, want single SandboxClaim/%s owner", owners, claim.Name)
 	}
 }
 
@@ -158,5 +183,24 @@ func TestNewBrokerDefaultsNamespace(t *testing.T) {
 	b := NewBroker(nil, "")
 	if b.sandboxNamespace != "agent-sandboxes" {
 		t.Errorf("sandboxNamespace = %q, want %q", b.sandboxNamespace, "agent-sandboxes")
+	}
+}
+
+func TestBrokerReleaseToleratesAlreadyDeletedSandbox(t *testing.T) {
+	s := newBrokerTestScheme(t)
+	claim := newTestClaim("claim-gone")
+	claim.Status = v1alpha1.SandboxClaimStatus{
+		Phase:      v1alpha1.SandboxPhaseBound,
+		SandboxRef: &v1alpha1.ObjectReference{Name: "my-agent-claim-gone", Namespace: "agent-sandboxes"},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(claim).
+		WithStatusSubresource(&v1alpha1.SandboxClaim{}).Build()
+	b := NewBroker(c, "agent-sandboxes")
+
+	if err := b.Release(context.Background(), claim); err != nil {
+		t.Fatalf("Release() error = %v, want nil when the Sandbox is already gone", err)
+	}
+	if claim.Status.Phase != v1alpha1.SandboxPhaseReleased {
+		t.Errorf("Status.Phase = %v, want %v", claim.Status.Phase, v1alpha1.SandboxPhaseReleased)
 	}
 }

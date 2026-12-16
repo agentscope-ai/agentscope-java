@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -77,15 +78,21 @@ func (b *Broker) Provision(ctx context.Context, claim *v1alpha1.SandboxClaim) er
 		"managed.ma.internal/claim":   claim.Name,
 	})
 
-	// Set ownerReference pointing to the SandboxClaim (cascade delete)
-	sandbox.SetOwnerReferences([]metav1.OwnerReference{
-		{
-			APIVersion: v1alpha1.GroupVersion.String(),
-			Kind:       "SandboxClaim",
-			Name:       claim.Name,
-			UID:        claim.UID,
-		},
-	})
+	// OwnerReferences cannot cross namespaces: Kubernetes garbage collection
+	// does not allow a namespaced dependent to reference a namespaced owner in
+	// another namespace. When claim and sandbox share a namespace, keep the
+	// ownerReference as a cascade-delete safety net; otherwise cleanup is
+	// driven explicitly by SandboxBrokerReconciler's finalizer (Broker.Release).
+	if claim.Namespace == b.sandboxNamespace {
+		sandbox.SetOwnerReferences([]metav1.OwnerReference{
+			{
+				APIVersion: v1alpha1.GroupVersion.String(),
+				Kind:       "SandboxClaim",
+				Name:       claim.Name,
+				UID:        claim.UID,
+			},
+		})
+	}
 
 	// Build podTemplate spec from claim
 	spec := map[string]interface{}{}
@@ -168,7 +175,8 @@ func (b *Broker) Release(ctx context.Context, claim *v1alpha1.SandboxClaim) erro
 
 	logger.Info("releasing sandbox", "sandbox", claim.Status.SandboxRef.Name)
 
-	// Delete the sandbox (will cascade via ownerReference anyway, but explicit is clearer)
+	// Delete the sandbox (will cascade via ownerReference when in the same
+	// namespace, but explicit is clearer).
 	sandbox := &unstructured.Unstructured{}
 	sandbox.SetGroupVersionKind(schema.GroupVersionKind{
 		Group:   "agent-sandbox.sigs.k8s.io",
@@ -178,8 +186,8 @@ func (b *Broker) Release(ctx context.Context, claim *v1alpha1.SandboxClaim) erro
 	sandbox.SetName(claim.Status.SandboxRef.Name)
 	sandbox.SetNamespace(claim.Status.SandboxRef.Namespace)
 
-	if err := b.client.Delete(ctx, sandbox); err != nil {
-		logger.Error(err, "failed to delete sandbox resource")
+	if err := b.client.Delete(ctx, sandbox); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting sandbox resource: %w", err)
 	}
 
 	claim.Status.Phase = v1alpha1.SandboxPhaseReleased
