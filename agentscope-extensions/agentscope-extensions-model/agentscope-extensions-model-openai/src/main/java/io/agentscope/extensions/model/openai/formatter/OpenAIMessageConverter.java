@@ -273,7 +273,7 @@ public class OpenAIMessageConverter {
                     } else if (mimeType.startsWith("video/")) {
                         contentParts.add(
                                 OpenAIContentPart.videoUrl(convertVideoSourceToUrl(source)));
-                    } else if (mimeType.startsWith("audio/")) {
+                    } else if (OpenAIConverterUtils.isAudioMediaType(mimeType)) {
                         if (source instanceof Base64Source b64) {
                             String format = detectAudioFormat(b64.getMediaType());
                             contentParts.add(OpenAIContentPart.inputAudio(b64.getData(), format));

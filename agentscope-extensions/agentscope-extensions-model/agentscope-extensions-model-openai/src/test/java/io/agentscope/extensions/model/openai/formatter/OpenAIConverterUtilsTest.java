@@ -79,6 +79,13 @@ class OpenAIConverterUtilsTest {
     }
 
     @Test
+    void testDetectAudioFormatMixedCase() {
+        assertEquals("wav", OpenAIConverterUtils.detectAudioFormat("audio/WAV"));
+        assertEquals("flac", OpenAIConverterUtils.detectAudioFormat("Audio/FlAc"));
+        assertEquals("opus", OpenAIConverterUtils.detectAudioFormat("audio/ogg; codecs=OPUS"));
+    }
+
+    @Test
     void testDetectAudioFormatMp3() {
         String result = OpenAIConverterUtils.detectAudioFormat("audio/mp3");
         assertEquals("mp3", result);
