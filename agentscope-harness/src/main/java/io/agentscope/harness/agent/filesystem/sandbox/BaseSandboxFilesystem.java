@@ -269,7 +269,8 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
      * in raw form: {@code old}/{@code new} arrive base64-encoded (an alphabet with no shell
      * metacharacters), {@code sys.argv} carries the target path plus those encoded blobs, and
      * the script body is a constant. The status line precedes any diff so a truncated preview
-     * cannot turn a successful mutation into a retry.
+     * cannot turn a successful mutation into a retry. Omit comment lines from the command to
+     * leave room for the base64 arguments.
      */
     private static final String EDIT_SCRIPT =
             """
@@ -349,71 +350,94 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 sys.exit(0)
             result({"count": count})
             sys.stdout.flush()
-            # Anchor hunks at actual matches. Repeated lines must not displace the edit.
-            def lines(s):
-                return s.count("\\n") + int(bool(s) and not s.endswith("\\n"))
-            def span(start, n):
-                if not n:
-                    return f"{start},0"
-                return str(start + 1) if n == 1 else f"{start + 1},{n}"
-            def hunks():
-                import io
-                pos = offset = shift = 0
+            """
+                    .replaceAll("(?m)^ *#.*\\n", "");
+
+    private static final String EDIT_DIFF_SCRIPT =
+            """
+            # Keep the status independent of the preview so a transport cutoff cannot retry a write.
+            import io
+            budget = %d + 1
+            def append_lines(body, prefix, source, start, end):
+                while start < end and body.tell() < budget:
+                    body.write(prefix)
+                    limit = min(end, start + budget - body.tell())
+                    stop = source.find("\\n", start, limit) + 1 or limit
+                    body.write(source[start:stop])
+                    if stop == end and source[end - 1] != "\\n":
+                        body.write("\\n\\\\ No newline at end of file\\n")
+                    start = stop
+
+            def line_range(source, start, end, preceding):
+                count = source.count("\\n", start, end)
+                if end > start and source[end - 1] != "\\n":
+                    count += 1
+                if count == 0:
+                    return f"{preceding},0"
+                return str(preceding + 1) if count == 1 else f"{preceding + 1},{count}"
+
+            def preview():
+                preview_buffer = io.StringIO()
+                char_delta = len(new) - len(old)
+                line_delta = new.count("\\n") - old.count("\\n")
+                previous_start = preceding = replacements = 0
                 match = text.find(old)
-                while match >= 0:
+                while match >= 0 and preview_buffer.tell() < budget:
                     left = text.rfind("\\n", 0, match) + 1
                     for _ in range(3):
                         if left:
                             left = text.rfind("\\n", 0, left - 1) + 1
-                    # Merge overlapping context, keeping unchanged lines only once.
-                    parts = []
+                    preceding += text.count("\\n", previous_start, left)
+                    previous_start = left
+                    new_left = left + replacements * char_delta
+                    new_preceding = preceding + replacements * line_delta
+                    body = io.StringIO()
                     end = left
+                    # Group matches on the same line, then merge overlapping context.
                     while True:
                         start = text.rfind("\\n", end, match) + 1 or end
-                        parts.append((" ", text[end:start]))
+                        append_lines(body, " ", text, end, start)
+                        new_start = start + replacements * char_delta
                         end = start
                         while True:
                             tail = match + len(old)
+                            replacements += 1
                             if tail >= end:
-                                aligned = new.endswith("\\n") or (not new and match == start)
-                                if old.endswith("\\n") and aligned:
+                                new_tail = tail + replacements * char_delta
+                                if text[tail-1] == "\\n" and (not new_tail or out[new_tail-1] == "\\n"):
                                     end = tail
                                 else:
                                     end = text.find("\\n", tail) + 1 or len(text)
                             match = text.find(old, tail)
                             if match < 0 or match >= end:
                                 break
-                        removed = text[start:end]
-                        parts.extend((("-", removed), ("+", removed.replace(old, new))))
-                        if match < 0 or end - left > budget or text.count("\\n", end, match) > 6:
+                        append_lines(body, "-", text, start, end)
+                        append_lines(body, "+", out, new_start, end + replacements * char_delta)
+                        if match < 0 or text.count("\\n", end, match) > 6:
                             break
                     right = end
                     for _ in range(3):
                         right = text.find("\\n", right) + 1 or len(text)
-                    parts.append((" ", text[end:right]))
-                    offset += text.count("\\n", pos, left)
-                    a = sum(lines(s) for prefix, s in parts if prefix != "+")
-                    b = sum(lines(s) for prefix, s in parts if prefix != "-")
-                    yield f"@@ -{span(offset, a)} +{span(offset + shift, b)} @@\\n"
-                    for prefix, part in parts:
-                        for line in io.StringIO(part):
-                            yield prefix + line
-                    pos, offset, shift = right, offset + a, shift + b - a
+                    append_lines(body, " ", text, end, right)
+                    old_range = line_range(text, left, right, preceding)
+                    new_range = line_range(out, new_left, right + replacements * char_delta, new_preceding)
+                    preview_buffer.write(f"@@ -{old_range} +{new_range} @@\\n")
+                    preview_buffer.write(body.getvalue())
+                return preview_buffer.getvalue()[:budget]
+
             if text != out:
-                budget = %d + 1
-                for line in hunks():
-                    if not line.endswith("\\n"):
-                        line += "\\n\\\\ No newline at end of file\\n"
-                    sys.stdout.buffer.write(line[:budget].encode("utf-8"))
-                    budget -= len(line)
-                    if budget <= 0:
-                        break
+                print("__DIFF__" + json.dumps(preview()))
             """
-                    .formatted(UnifiedDiff.MAX_CHARS);
+                    .formatted(UnifiedDiff.MAX_CHARS)
+                    .replaceAll("(?m)^ *#.*\\n", "");
+
+    private static final String TRUNCATED_DIFF_SCRIPT =
+            "if text != out: print('__DIFF__' + json.dumps('\\n[diff truncated]'))\n";
 
     private static final String EDIT_HEREDOC_DELIMITER = "__AGENTSCOPE_EDIT_PY__";
 
     private static final String EDIT_RESULT_MARKER = "__RESULT__";
+    private static final String EDIT_DIFF_MARKER = "__DIFF__";
 
     /**
      * Upper bound on the whole command string, in bytes.
@@ -486,17 +510,22 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             return invalid;
         }
 
-        String cmd = buildNativeEditCommand(filePath, oldString, newString, replaceAll);
-        if (cmd == null) {
-            int kib =
-                    commandSizeBytes(nativeEditCommand(filePath, oldString, newString, replaceAll))
-                            / 1024;
-            return EditResult.fail(
-                    "Error: edit arguments are too large ("
-                            + kib
-                            + " KiB encoded, limit "
-                            + (MAX_INLINE_COMMAND_BYTES / 1024)
-                            + " KiB). Split the edit into smaller pieces.");
+        String cmd =
+                nativeEditCommand(filePath, oldString, newString, replaceAll, EDIT_DIFF_SCRIPT);
+        if (commandSizeBytes(cmd) > MAX_INLINE_COMMAND_BYTES) {
+            // Keep the preview script from displacing edits that fit the original command budget.
+            cmd =
+                    nativeEditCommand(
+                            filePath, oldString, newString, replaceAll, TRUNCATED_DIFF_SCRIPT);
+            int commandBytes = commandSizeBytes(cmd);
+            if (commandBytes > MAX_INLINE_COMMAND_BYTES) {
+                return EditResult.fail(
+                        "Error: edit arguments are too large ("
+                                + (commandBytes / 1024)
+                                + " KiB encoded, limit "
+                                + (MAX_INLINE_COMMAND_BYTES / 1024)
+                                + " KiB). Split the edit into smaller pieces.");
+            }
         }
 
         ExecuteResponse execResult;
@@ -522,11 +551,11 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         payload.trim());
                 return editViaTransfer(runtimeContext, filePath, oldString, newString, replaceAll);
             }
-            String hunks = newline < 0 ? "" : output.substring(newline + 1);
-            if (execResult.truncated()) {
-                hunks += UnifiedDiff.TRUNCATED;
-            }
-            return mapNativeResult(filePath, oldString, payload, hunks);
+            return mapNativeResult(
+                    filePath,
+                    oldString,
+                    payload,
+                    nativeDiff(output, newline, execResult.truncated()));
         }
         if (isPythonMissing(execResult)) {
             return editViaTransfer(runtimeContext, filePath, oldString, newString, replaceAll);
@@ -536,20 +565,12 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         return EditResult.fail(executeFailureMessage(execResult, "editing", filePath));
     }
 
-    /**
-     * Builds the native edit command, or returns {@code null} when it would exceed
-     * {@link #MAX_INLINE_COMMAND_BYTES}. {@code old}/{@code new} travel base64-encoded: the
-     * alphabet has no shell metacharacters, so they need no quoting and cannot break out of the
-     * single-quoted argument.
-     */
-    private static String buildNativeEditCommand(
-            String filePath, String oldString, String newString, boolean replaceAll) {
-        String cmd = nativeEditCommand(filePath, oldString, newString, replaceAll);
-        return commandSizeBytes(cmd) > MAX_INLINE_COMMAND_BYTES ? null : cmd;
-    }
-
     private static String nativeEditCommand(
-            String filePath, String oldString, String newString, boolean replaceAll) {
+            String filePath,
+            String oldString,
+            String newString,
+            boolean replaceAll,
+            String previewScript) {
         return "python3 - "
                 + FilesystemUtils.shellQuote(filePath)
                 + " "
@@ -562,6 +583,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 + EDIT_HEREDOC_DELIMITER
                 + "'\n"
                 + EDIT_SCRIPT
+                + previewScript
                 + EDIT_HEREDOC_DELIMITER
                 + "\n__ec=$?; exit $__ec";
     }
@@ -587,6 +609,22 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         || out.contains("no such")
                         || out.contains("permission denied")
                         || out.contains("not executable"));
+    }
+
+    /** Only the JSON line following the status belongs to the preview. Stderr may follow it. */
+    private static String nativeDiff(String output, int newline, boolean truncated) {
+        if (newline < 0 || !output.startsWith(EDIT_DIFF_MARKER, newline + 1)) {
+            return truncated ? UnifiedDiff.TRUNCATED : "";
+        }
+        int start = newline + 1 + EDIT_DIFF_MARKER.length();
+        int end = output.indexOf('\n', start);
+        String json = output.substring(start, end < 0 ? output.length() : end);
+        try {
+            return UnifiedDiff.bound(NATIVE_RESULT_MAPPER.readValue(json, String.class));
+        } catch (Exception ignored) {
+            // The edit already succeeded. Never retry it because a preview was cut off.
+            return UnifiedDiff.TRUNCATED;
+        }
     }
 
     private static EditResult mapNativeResult(
@@ -637,7 +675,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             return EditResult.fail("Error editing file '" + filePath + "': " + json.trim());
         }
         if (parsed.count() != null) {
-            return EditResult.ok(filePath, parsed.count(), UnifiedDiff.bound(hunks));
+            return EditResult.ok(filePath, parsed.count(), hunks);
         }
         return EditResult.fail("Error editing file '" + filePath + "': " + json.trim());
     }
@@ -783,7 +821,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                     executeFailureMessage(result, "globbing", path != null ? path : "/"));
         }
         if (result.truncated()) {
-            return GlobResult.fail("Sandbox listing truncated. Narrow the path or pattern.");
+            return GlobResult.TRUNCATED;
         }
         String output = result.output() != null ? result.output().strip() : "";
 
@@ -805,7 +843,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                             FileInfo.ofFile(
                                     filePath,
                                     size,
-                                    Math.multiplyExact(Long.parseLong(parts[2]), 1000L)));
+                                    Math.multiplyExact(Long.parseLong(parts[2].trim()), 1000L)));
                 } catch (NumberFormatException | ArithmeticException ignored) {
                     entries.add(FileInfo.ofFile(filePath, size, ""));
                 }

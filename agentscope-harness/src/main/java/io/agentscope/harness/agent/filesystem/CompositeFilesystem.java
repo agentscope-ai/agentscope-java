@@ -388,6 +388,9 @@ public class CompositeFilesystem implements AbstractFilesystem {
 
         List<FileInfo> results = new ArrayList<>();
         GlobResult defaultResult = defaultBackend.glob(runtimeContext, pattern, path);
+        if (GlobResult.TRUNCATED.equals(defaultResult)) {
+            return defaultResult;
+        }
         if (defaultResult.isSuccess() && defaultResult.matches() != null) {
             results.addAll(defaultResult.matches());
         }
@@ -426,6 +429,9 @@ public class CompositeFilesystem implements AbstractFilesystem {
             }
             String routePattern = stripRouteFromPattern(pattern, entry.prefix());
             GlobResult routeResult = entry.backend().glob(runtimeContext, routePattern, "/");
+            if (GlobResult.TRUNCATED.equals(routeResult)) {
+                return routeResult;
+            }
             if (routeResult.isSuccess() && routeResult.matches() != null) {
                 for (FileInfo fi : routeResult.matches()) {
                     results.add(remapFileInfo(fi, entry.prefix()));

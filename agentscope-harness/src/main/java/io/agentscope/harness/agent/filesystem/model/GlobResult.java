@@ -25,6 +25,10 @@ import java.util.List;
  */
 public record GlobResult(String error, List<FileInfo> matches) {
 
+    /** A partial listing cannot be merged or paged in a reliable order. */
+    public static final GlobResult TRUNCATED =
+            fail("File listing truncated. Narrow the path or pattern.");
+
     public static GlobResult success(List<FileInfo> matches) {
         return new GlobResult(null, matches);
     }

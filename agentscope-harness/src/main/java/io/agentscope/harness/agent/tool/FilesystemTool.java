@@ -146,10 +146,19 @@ public class FilesystemTool {
                                                 + MAX_SEARCH_LIMIT
                                                 + " reached; narrow the path/pattern to retrieve"
                                                 + " more targeted results.";
-        if ("files".equals(resultLabel) && count > 0) {
-            guidance =
-                    "Continue with offset=%s and limit=%s using the same path and pattern."
-                            .formatted(offset + count, limit);
+        if ("files".equals(resultLabel)) {
+            if (count > 0) {
+                guidance =
+                        "Continue with offset=%s and limit=%s using the same path and pattern."
+                                .formatted(offset + count, limit);
+            } else if (offset + 1 < total) {
+                guidance =
+                        "This entry exceeds the character limit. To skip it, continue with offset="
+                                + (offset + 1)
+                                + " and limit="
+                                + limit
+                                + ".";
+            }
         }
         return out
                 + "\n[Results truncated: showing "
@@ -530,6 +539,7 @@ public class FilesystemTool {
                 boundedListing(
                         newestFirst(files)
                                 .skip(start)
+                                .limit(effectiveLimit)
                                 .map(
                                         f ->
                                                 f.path()

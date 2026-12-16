@@ -513,6 +513,31 @@ class FilesystemToolTest {
     }
 
     @Test
+    void globFiles_oversizedEntry_offersAnExplicitSkipOffset() {
+        String path = "a".repeat(FilesystemTool.MAX_LISTING_CHARS);
+        when(filesystem.glob(RT, "*", "."))
+                .thenReturn(
+                        GlobResult.success(
+                                List.of(
+                                        FileInfo.ofFile(path, 1, ""),
+                                        FileInfo.ofFile("next", 1, ""))));
+        String page = textOf(tool.globFiles(RT, "*", ".", 1, 0));
+        assertTrue(page.contains("skip"), page);
+        assertTrue(page.contains("offset=1"), page);
+        assertEquals("next (1 bytes)", textOf(tool.globFiles(RT, "*", ".", 1, 1)));
+    }
+
+    @Test
+    void writeAndEditFile_truncatedHunks_countAllChangedLines(@TempDir Path root) {
+        tool = new FilesystemTool(new LocalFilesystem(root));
+        var created = tool.writeFile(RT, "large", "x\n".repeat(10000));
+        var edited = tool.editFile(RT, "large", "x\n", "", true);
+        assertTrue(created.getMetadata().get("diff").toString().contains("@@ -0,0 +1,10000 @@"));
+        assertTrue(edited.getMetadata().get("diff").toString().contains("@@ -1,10000 +0,0 @@"));
+        assertEquals(10000, edited.getMetadata().get("occurrences"));
+    }
+
+    @Test
     void globFiles_negativeOffset_rejectsBeforeSearch() {
         var result = tool.globFiles(RT, "*", ".", null, -1);
         assertEquals(ToolResultState.ERROR, result.getState());

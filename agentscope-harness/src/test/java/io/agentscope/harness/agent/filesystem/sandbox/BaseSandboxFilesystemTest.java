@@ -23,6 +23,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.ToolResultState;
+import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
+import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
+import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -176,7 +179,62 @@ class BaseSandboxFilesystemTest {
         @Test
         void glob_rejectsIncompleteSandboxListing() {
             var fs = new FixedResponseFilesystem(new ExecuteResponse("a\t2\t100\nb", 0, true));
-            assertFalse(fs.glob(RT, "*", "/").isSuccess());
+            var complete =
+                    new FixedResponseFilesystem(new ExecuteResponse("z\t1\t200\n", 0, false));
+            for (var backend :
+                    List.of(
+                            fs,
+                            new RoutedSandboxFilesystem(fs, Map.of("docs/", complete)),
+                            new CompositeFilesystem(complete, Map.of("docs/", fs)),
+                            new OverlayFilesystem(fs, complete),
+                            new OverlayFilesystem(complete, fs))) {
+                var result = new FilesystemTool(backend).globFiles(RT, "*", "/");
+                assertTrue(assertText(result, ToolResultState.ERROR).contains("truncated"));
+            }
+        }
+
+        @Test
+        void globFiles_preservesModificationTimesWithCrLf() {
+            var fs =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse("a\t2\t200\r\nz\t1\t100\r\n", 0, false));
+            var result = new FilesystemTool(fs).globFiles(RT, "*", "/");
+            assertEquals("a (2 bytes)\nz (1 bytes)", assertText(result, ToolResultState.SUCCESS));
+        }
+
+        @Test
+        void edit_doesNotIncludeSandboxDiagnosticsInPreview() {
+            var fs =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse(
+                                    "__RESULT__{\"count\": 1}\n\n[stderr] warning", 0, false));
+            assertEquals("", fs.edit(RT, "/f", "old", "old", false).diffHunks());
+            var withDiff =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse(
+                                    "__RESULT__{\"count\": 1}\n"
+                                            + "__DIFF__\"@@ -1 +1 @@\\n"
+                                            + "-old\\n"
+                                            + "+new\\n"
+                                            + "\"\n"
+                                            + "[stderr] warning",
+                                    0,
+                                    false));
+            assertEquals(
+                    "@@ -1 +1 @@\n-old\n+new\n",
+                    withDiff.edit(RT, "/f", "old", "new", false).diffHunks());
+        }
+
+        @Test
+        void edit_cutOffPreviewPreservesSuccessWithoutRetrying() {
+            var fs = new EditSpyFilesystem();
+            fs.withExecuteResult(
+                    new ExecuteResponse("__RESULT__{\"count\": 1}\n__DIFF__\"@@ -1", 0, true));
+            var result = fs.edit(RT, "/f", "old", "new", false);
+            assertTrue(result.isSuccess());
+            assertTrue(result.diffHunks().endsWith("[diff truncated]"));
+            assertEquals(1, fs.executeCalls);
+            assertTrue(fs.downloadedPaths.isEmpty());
         }
 
         @Test
@@ -1366,6 +1424,33 @@ class BaseSandboxFilesystemTest {
             assertTrue(large.isSuccess(), large.error());
             assertTrue(large.diffHunks().length() <= 16000);
             assertTrue(large.diffHunks().endsWith("[diff truncated]"));
+        }
+
+        @Test
+        void nativeEditKeepsRoomForArgumentsNearTheCommandLimit() throws IOException {
+            var fs = new LocalShellSandboxFilesystem();
+            Assumptions.assumeTrue(fs.execute(RT, "python3 --version", null).isSuccess());
+            Path path = tmpDir.resolve("large.txt");
+            Files.writeString(path, "old");
+            String replacement = "x".repeat(83_000);
+            var edit = fs.edit(RT, path.toString(), "old", replacement, false);
+            assertTrue(edit.isSuccess(), edit.error());
+            assertEquals(replacement, Files.readString(path));
+            assertEquals(1, edit.occurrences());
+            assertTrue(edit.diffHunks().endsWith("[diff truncated]"));
+        }
+
+        @Test
+        void nativeEditCountsAllRemovedLinesEvenWhenTruncated() throws IOException {
+            var fs = new LocalShellSandboxFilesystem();
+            Assumptions.assumeTrue(fs.execute(RT, "python3 --version", null).isSuccess());
+            Path path = tmpDir.resolve("large.txt");
+            Files.writeString(path, "x\n".repeat(10000));
+            var edit = fs.edit(RT, path.toString(), "x\n", "", true);
+            assertEquals(0, Files.size(path));
+            assertEquals(10000, edit.occurrences());
+            assertTrue(edit.diffHunks().startsWith("@@ -1,10000 +0,0 @@\n"));
+            assertTrue(edit.diffHunks().endsWith("[diff truncated]"));
         }
 
         @Test

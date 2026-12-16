@@ -66,7 +66,7 @@ thread_history agentId="change-assistant" sessionId="conversation-001" lastN=20
 thread_history agentId="change-assistant" sessionId="conversation-001" lastN=20 beforeMessageId="oldest-returned-id"
 ```
 
-Paged results retain their existing output budgets and previews. To recover one full original message, pass its exact `messageId` to `thread_history`; this original-text read is unchanged and cannot be combined with `beforeMessageId`. Each page's `asOfSeq` describes that page's current view, not a fixed snapshot shared by the pagination sequence. Use the returned IDs for continuation instead of treating `asOfSeq` as a paging cursor.
+Paged results retain their existing output budgets and previews. To recover one message without the paging preview, pass its exact `messageId` to `thread_history`. This option cannot be combined with `beforeMessageId`. Both `thread_search` and `thread_history` exclude file diff previews from matching and results, including exact message reads. The original tool result retains its preview for UI consumers. Each page's `asOfSeq` describes that page's current view, not a fixed snapshot shared by the pagination sequence. Use the returned IDs for continuation instead of treating `asOfSeq` as a paging cursor.
 
 ## Event envelope and reads
 

@@ -25,8 +25,8 @@ public final class UnifiedDiff {
     private final StringBuilder hunk = new StringBuilder();
     private int oldStart = 1;
     private int newStart = 1;
-    private int removed;
-    private int added;
+    private int oldLineCount;
+    private int newLineCount;
 
     private UnifiedDiff() {}
 
@@ -69,10 +69,12 @@ public final class UnifiedDiff {
         int cursor = 0;
         int shift = 0;
         int match = before.indexOf(needle);
-        while (match >= 0 && !diff.full()) {
+        while (match >= 0) {
             int start = before.lastIndexOf('\n', match - 1) + 1;
-            diff.context(before, cursor, start, false);
-            int newStart = start + shift;
+            if (!diff.context(before, cursor, start)) {
+                return diff.finish();
+            }
+            int updatedStartOffset = start + shift;
             // Multiple replacements on one line form a single pair of removed/added spans.
             int end = start;
             do {
@@ -88,10 +90,10 @@ public final class UnifiedDiff {
                 match = before.indexOf(needle, tail);
             } while (match >= 0 && match < end);
             diff.lines('-', before, start, end);
-            diff.lines('+', updated, newStart, end + shift);
+            diff.lines('+', updated, updatedStartOffset, end + shift);
             cursor = end;
         }
-        diff.context(before, cursor, before.length(), true);
+        diff.trailingContext(before, cursor, before.length());
         return diff.finish();
     }
 
@@ -100,8 +102,7 @@ public final class UnifiedDiff {
         return newline < 0 ? text.length() : newline + 1;
     }
 
-    /** Keep up to three common lines on either side, merging overlapping context. */
-    private void context(String text, int from, int to, boolean last) {
+    private int trailingContext(String text, int from, int to) {
         int head = from;
         if (!hunk.isEmpty()) {
             for (int i = 0; i < CONTEXT && head < to; i++) {
@@ -109,32 +110,42 @@ public final class UnifiedDiff {
             }
             lines(' ', text, from, head);
         }
-        if (last || full()) {
-            return;
-        }
+        return head;
+    }
+
+    /** Finish counting the current hunk even when its preview is full. */
+    private boolean context(String text, int from, int to) {
+        int head = trailingContext(text, from, to);
         int tail = to;
         for (int i = 0; i < CONTEXT && tail > head; i++) {
             tail = text.lastIndexOf('\n', tail - 2) + 1;
         }
         if (head < tail) {
             flush();
+            if (full()) {
+                return false;
+            }
             for (int pos = head; pos < tail; pos = lineEnd(text, pos)) {
                 oldStart++;
                 newStart++;
             }
         }
         lines(' ', text, tail, to);
+        return true;
     }
 
     private void lines(char prefix, String text, int start, int end) {
-        while (start < end && !full()) {
+        while (start < end) {
             int next = Math.min(end, lineEnd(text, start));
-            hunk.append(prefix).append(text, start, start + Math.min(next - start, MAX_CHARS));
-            if (text.charAt(next - 1) != '\n') {
-                hunk.append("\n\\ No newline at end of file\n");
+            if (!full()) {
+                int remaining = MAX_CHARS - result.length() - hunk.length();
+                hunk.append(prefix).append(text, start, start + Math.min(next - start, remaining));
+                if (text.charAt(next - 1) != '\n') {
+                    hunk.append("\n\\ No newline at end of file\n");
+                }
             }
-            if (prefix != '+') removed++;
-            if (prefix != '-') added++;
+            if (prefix != '+') oldLineCount++;
+            if (prefix != '-') newLineCount++;
             start = next;
         }
     }
@@ -146,14 +157,14 @@ public final class UnifiedDiff {
     private void flush() {
         if (!hunk.isEmpty()) {
             result.append("@@ -")
-                    .append(range(oldStart, removed))
+                    .append(range(oldStart, oldLineCount))
                     .append(" +")
-                    .append(range(newStart, added))
+                    .append(range(newStart, newLineCount))
                     .append(" @@\n")
                     .append(hunk);
-            oldStart += removed;
-            newStart += added;
-            removed = added = 0;
+            oldStart += oldLineCount;
+            newStart += newLineCount;
+            oldLineCount = newLineCount = 0;
             hunk.setLength(0);
         }
     }
