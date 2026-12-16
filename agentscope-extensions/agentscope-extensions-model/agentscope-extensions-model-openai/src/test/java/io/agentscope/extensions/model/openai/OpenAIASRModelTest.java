@@ -119,7 +119,8 @@ class OpenAIASRModelTest {
     @Test
     void emptySuccessfulBodyDoesNotCompleteWithoutTranscript() throws IOException {
         var model = serve("gpt-4o-transcribe", 200, "");
-        assertThrows(IllegalStateException.class, () ->
-                model.transcribe(new byte[]{1}, "clip.wav").block(Duration.ofSeconds(5)));
+        assertThrows(
+                IllegalStateException.class,
+                () -> model.transcribe(new byte[] {1}, "clip.wav").block(Duration.ofSeconds(5)));
     }
 }
