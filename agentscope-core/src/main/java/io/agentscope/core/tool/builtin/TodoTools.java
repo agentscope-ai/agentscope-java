@@ -180,21 +180,45 @@ public class TodoTools {
             rebuilt.add(task);
         }
 
-        // Prune dependency references to removed tasks and auto-unblock tasks whose blockers
-        // completed during this rewrite.
+        // Prune dependency references to removed tasks, auto-unblock tasks whose blockers
+        // completed, and restore blockedBy when a completed blocker is reopened.
+        Map<String, List<String>> activeBlockersByTarget = new LinkedHashMap<>();
+        for (Task t : rebuilt) {
+            if (t.getState() == Task.State.COMPLETED || t.getBlocks().isEmpty()) {
+                continue;
+            }
+            for (String blockedId : t.getBlocks()) {
+                if (survivingIds.contains(blockedId)) {
+                    activeBlockersByTarget
+                            .computeIfAbsent(blockedId, k -> new ArrayList<>())
+                            .add(t.getId());
+                }
+            }
+        }
+
         for (int i = 0; i < rebuilt.size(); i++) {
             Task t = rebuilt.get(i);
-            if (t.getBlocks().isEmpty() && t.getBlockedBy().isEmpty()) {
+            List<String> activeBlockers = activeBlockersByTarget.getOrDefault(t.getId(), List.of());
+            if (t.getBlocks().isEmpty() && t.getBlockedBy().isEmpty() && activeBlockers.isEmpty()) {
                 continue;
             }
             List<String> filteredBlocks =
                     t.getBlocks().stream().filter(survivingIds::contains).toList();
-            List<String> filteredBlockedBy =
-                    t.getBlockedBy().stream()
-                            .filter(id -> survivingIds.contains(id) && !completedIds.contains(id))
-                            .toList();
-            if (filteredBlocks.size() != t.getBlocks().size()
-                    || filteredBlockedBy.size() != t.getBlockedBy().size()) {
+            List<String> filteredBlockedBy = new ArrayList<>();
+            for (String id : t.getBlockedBy()) {
+                if (survivingIds.contains(id)
+                        && !completedIds.contains(id)
+                        && !filteredBlockedBy.contains(id)) {
+                    filteredBlockedBy.add(id);
+                }
+            }
+            for (String blockerId : activeBlockers) {
+                if (!filteredBlockedBy.contains(blockerId)) {
+                    filteredBlockedBy.add(blockerId);
+                }
+            }
+            if (!filteredBlocks.equals(t.getBlocks())
+                    || !filteredBlockedBy.equals(t.getBlockedBy())) {
                 rebuilt.set(
                         i,
                         Task.builder()

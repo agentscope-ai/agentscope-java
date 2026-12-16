@@ -320,6 +320,110 @@ class TaskToolsTest {
     }
 
     @Test
+    void reopeningCompletedTaskRestoresReverseBlockedByInTaskUpdateAndTodoWrite() {
+        AgentState state = AgentState.builder().build();
+        taskTools.taskCreate("Task A", "DA", null, state);
+        taskTools.taskCreate("Task B", "DB", null, state);
+
+        taskTools.taskUpdate("1", null, null, null, null, null, List.of("2"), null, state);
+        taskTools.taskUpdate("1", null, null, "completed", null, null, null, null, state);
+        assertEquals(List.of("2"), findTask(state, "1").getBlocks());
+        assertEquals(List.of(), findTask(state, "2").getBlockedBy());
+
+        // Status-only reopen via TaskUpdate (without add_blocks) restores reverse blockedBy.
+        taskTools.taskUpdate("1", null, null, "pending", null, null, null, null, state);
+        assertEquals(List.of("2"), findTask(state, "1").getBlocks());
+        assertEquals(List.of("1"), findTask(state, "2").getBlockedBy());
+
+        // Complete via todo_write -> unblocks Task B; reopen via todo_write -> restores blockedBy.
+        todoTools.write(
+                List.of(
+                        new TodoItem("Task A", "completed", null),
+                        new TodoItem("Task B", "pending", null)),
+                state);
+        assertEquals(List.of(), findTask(state, "2").getBlockedBy());
+
+        todoTools.write(
+                List.of(
+                        new TodoItem("Task A", "in_progress", null),
+                        new TodoItem("Task B", "pending", null)),
+                state);
+        assertEquals(List.of("2"), findTask(state, "1").getBlocks());
+        assertEquals(List.of("1"), findTask(state, "2").getBlockedBy());
+    }
+
+    @Test
+    void legacyDuplicateTaskIdRejectedWithoutBypassingSingleInProgress() {
+        // Simulate legacy persisted AgentState with duplicate IDs produced by older TodoTools.
+        Task dup1 =
+                Task.builder()
+                        .id("dup-1")
+                        .subject("A")
+                        .description("first")
+                        .state(Task.State.IN_PROGRESS)
+                        .build();
+        Task dup2 =
+                Task.builder()
+                        .id("dup-1")
+                        .subject("A")
+                        .description("second")
+                        .state(Task.State.PENDING)
+                        .build();
+        Task other =
+                Task.builder()
+                        .id("3")
+                        .subject("Other")
+                        .description("other")
+                        .state(Task.State.PENDING)
+                        .build();
+        AgentState legacy =
+                AgentState.builder()
+                        .tasksContext(
+                                new io.agentscope.core.state.TaskContextState(
+                                        List.of(dup1, dup2, other)))
+                        .build();
+        AgentState restored =
+                JsonUtils.getJsonCodec()
+                        .fromJson(JsonUtils.getJsonCodec().toJson(legacy), AgentState.class);
+        long revBefore = restored.getTasksContext().getRevision();
+
+        // Updating or deleting the ambiguous duplicate ID is rejected without mutating state.
+        assertTrue(
+                assertText(
+                                taskTools.taskUpdate(
+                                        "dup-1",
+                                        null,
+                                        null,
+                                        "in_progress",
+                                        "dev",
+                                        null,
+                                        null,
+                                        null,
+                                        restored),
+                                ToolResultState.ERROR)
+                        .contains("Ambiguous duplicate task ID"));
+        assertEquals(
+                ToolResultState.ERROR,
+                taskTools
+                        .taskUpdate(
+                                "dup-1", null, null, "deleted", null, null, null, null, restored)
+                        .getState());
+        assertEquals(
+                ToolResultState.ERROR,
+                taskTools
+                        .taskUpdate(
+                                "3", null, null, null, null, null, List.of("dup-1"), null, restored)
+                        .getState());
+
+        assertEquals(revBefore, restored.getTasksContext().getRevision());
+        long inProgressCount =
+                restored.getTasksContext().getTasks().stream()
+                        .filter(t -> t.getState() == Task.State.IN_PROGRESS)
+                        .count();
+        assertEquals(1, inProgressCount);
+    }
+
+    @Test
     void completedTaskCannotReblockDependentsViaAddBlocksOrAddBlockedBy() {
         AgentState state = AgentState.builder().build();
         taskTools.taskCreate("Task 1", "D1", null, state);

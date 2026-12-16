@@ -356,16 +356,25 @@ public class TaskTools {
 
         int targetIndex = -1;
         Map<String, Integer> idToIndex = new LinkedHashMap<>();
+        Set<String> duplicateIds = new LinkedHashSet<>();
         for (int i = 0; i < existing.size(); i++) {
             Task t = existing.get(i);
-            idToIndex.put(t.getId(), i);
-            if (taskId.equals(t.getId())) {
+            if (idToIndex.put(t.getId(), i) != null) {
+                duplicateIds.add(t.getId());
+            }
+            if (taskId.equals(t.getId()) && targetIndex < 0) {
                 targetIndex = i;
             }
         }
         if (targetIndex < 0) {
             return ToolResultBlock.error(
                     "TaskNotFoundError: The task (id=" + taskId + ") does not exist.");
+        }
+        if (duplicateIds.contains(taskId)) {
+            return ToolResultBlock.error(
+                    "Ambiguous duplicate task ID (id="
+                            + taskId
+                            + "); cannot safely update or delete task.");
         }
 
         boolean deleteRequested = false;
@@ -414,8 +423,9 @@ public class TaskTools {
         }
 
         if (parsedStatus == Task.State.IN_PROGRESS) {
-            for (Task other : existing) {
-                if (!taskId.equals(other.getId()) && other.getState() == Task.State.IN_PROGRESS) {
+            for (int i = 0; i < existing.size(); i++) {
+                Task other = existing.get(i);
+                if (i != targetIndex && other.getState() == Task.State.IN_PROGRESS) {
                     return ToolResultBlock.error(
                             "At most one task may be in_progress at a time (task id="
                                     + other.getId()
@@ -424,11 +434,12 @@ public class TaskTools {
             }
         }
 
-        String depError = validateDependencyIds(taskId, addBlocks, idToIndex.keySet());
+        String depError =
+                validateDependencyIds(taskId, addBlocks, idToIndex.keySet(), duplicateIds);
         if (depError != null) {
             return ToolResultBlock.error(depError);
         }
-        depError = validateDependencyIds(taskId, addBlockedBy, idToIndex.keySet());
+        depError = validateDependencyIds(taskId, addBlockedBy, idToIndex.keySet(), duplicateIds);
         if (depError != null) {
             return ToolResultBlock.error(depError);
         }
@@ -454,11 +465,22 @@ public class TaskTools {
             updatedFields.add("description");
         }
         if (parsedStatus != null) {
+            boolean wasCompleted = target.state == Task.State.COMPLETED;
             target.state = parsedStatus;
             updatedFields.add("status");
             if (parsedStatus == Task.State.COMPLETED) {
                 for (MutableTask other : working) {
                     other.blockedBy.remove(taskId);
+                }
+            } else if (wasCompleted) {
+                for (String blockedId : target.blocks) {
+                    Integer blockedIndex = idToIndex.get(blockedId);
+                    if (blockedIndex != null && !duplicateIds.contains(blockedId)) {
+                        MutableTask dependent = working.get(blockedIndex);
+                        if (!dependent.blockedBy.contains(taskId)) {
+                            dependent.blockedBy.add(taskId);
+                        }
+                    }
                 }
             }
         }
@@ -565,7 +587,10 @@ public class TaskTools {
     }
 
     private static String validateDependencyIds(
-            String selfId, List<String> targetIds, Set<String> existingIds) {
+            String selfId,
+            List<String> targetIds,
+            Set<String> existingIds,
+            Set<String> duplicateIds) {
         if (targetIds == null) {
             return null;
         }
@@ -578,6 +603,9 @@ public class TaskTools {
             }
             if (!existingIds.contains(targetId)) {
                 return "TaskNotFoundError: Referenced task (id=" + targetId + ") does not exist.";
+            }
+            if (duplicateIds.contains(targetId)) {
+                return "Ambiguous duplicate referenced task ID (id=" + targetId + ").";
             }
         }
         return null;
