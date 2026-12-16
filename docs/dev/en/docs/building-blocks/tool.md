@@ -331,6 +331,23 @@ Three transports are supported:
 
 MCP tools are exposed in the toolkit under the namespace `mcp__{server_name}__{tool_name}` to avoid collisions; tools marked `readOnlyHint` are auto-allowed by the permission system.
 
+### Browse the GitHub MCP Registry
+
+Add `io.agentscope:agentscope-extensions-hub` to browse the registry without registering tools. The client uses the GitHub MCP Registry v0.1 API. Anonymous access is the default; `new GitHubMCPHub(token)` sends a bearer token to the registry only.
+
+```java
+import io.agentscope.extensions.hub.mcp.GitHubMCPHub;
+import io.agentscope.extensions.hub.mcp.MCPHub;
+
+MCPHub hub = new GitHubMCPHub();
+MCPHub.Page page = hub.listMcps("calendar", null, 20).block();
+page.cards().forEach(card -> System.out.println(card.id()));
+```
+
+Each subscription requests one page of 1–100 entries and filters it locally. An empty page is not necessarily the end: pass a non-null `page.nextCursor()` unchanged to the next call. Use `hub.getMcp(card.id())` for the latest detail by full registry name, not the short client name. A missing or unsupported server produces an empty `Mono`.
+
+A card describes the first supported HTTP or SSE endpoint, or a stdio package with an explicit `npx`, `uvx`, `uv`, or `docker` runtime hint. Review the URL, headers or package coordinates and supply your own values for placeholders before configuring `McpClientBuilder`. Discovery never resolves environment variables, installs packages, connects to listed endpoints or registers tools.
+
 ### Registering MCP tools
 
 Use `McpClientBuilder` to build an `McpClientWrapper`, then register it on the `Toolkit`:
