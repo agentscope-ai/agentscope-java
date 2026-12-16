@@ -40,7 +40,7 @@ public record JournalProjection(
         String positionRunId,
         AgentExecutionPosition executionPosition) {
     public static JournalProjection read(ThreadJournal log) {
-        return RecoveryIndex.read(log, null, null, null, event -> {});
+        return RecoveryIndex.read(log);
     }
 
     /** Builds one projection while allowing startup readers to inspect that same metadata prefix. */

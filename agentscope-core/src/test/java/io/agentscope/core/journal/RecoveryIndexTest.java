@@ -18,6 +18,7 @@ package io.agentscope.core.journal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -48,6 +49,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -219,7 +221,7 @@ class RecoveryIndexTest {
         assertTrue(storage.lists > 0);
         var restored = actual.restore().getContext();
         assertEquals(2, restored.size());
-        // 补写的工具消息带有回放时的时间戳。
+        // Synthetic recovered tool result carries the replay timestamp.
         var expected = full().restore().getContext();
         assertEquals(expected.get(0), restored.get(0));
         assertEquals("recovered_call", restored.get(1).getId());
@@ -323,6 +325,12 @@ class RecoveryIndexTest {
         append(events);
         storage.reset();
         assertEquals(323, JournalProjection.read(open()).asOfSeq());
+        assertEquals(0, storage.lists);
+        for (int i = 324; i <= 388; i++) {
+            append(List.of(event(i, "model/chunk", Map.of())));
+        }
+        storage.reset();
+        assertEquals(388, JournalProjection.read(open()).asOfSeq());
         assertEquals(1, storage.lists);
     }
 
@@ -372,17 +380,29 @@ class RecoveryIndexTest {
                             .model(model)
                             .threadJournalStore((key, rc) -> open())
                             .build()) {
+                long previousVersion = 0;
                 for (int i = 1; i <= 12; i++) {
                     agent.call(List.of(new UserMessage("question " + i)), context)
                             .block(Duration.ofSeconds(30));
-                    if (i == 5) assertEquals(1, storage.values.get(INDEX).version());
-                    if (i == 9) assertTrue(storage.values.get(INDEX).version() >= 2);
+                    long seq = open().head().seq();
+                    var index = storage.values.get(INDEX);
+                    if (seq < 64) {
+                        assertNull(index);
+                    } else {
+                        assertNotNull(index);
+                        assertTrue(index.version() > previousVersion);
+                        previousVersion = index.version();
+                    }
                 }
+                assertTrue(previousVersion >= 2);
                 var expected = full();
                 storage.reset();
                 assertEquals(expected, JournalProjection.read(open()));
-                assertEquals(24, agent.getAgentState(context).getContext().size());
+                // ReActAgent commits saveStateToSession (state/checkpoint) before finish() commits
+                // run/output, step/end, and run/end, so suffix replay reads 2 segments.
+                assertEquals(2, storage.segments);
                 assertEquals(0, storage.lists);
+                assertEquals(24, agent.getAgentState(context).getContext().size());
             }
         } finally {
             JsonUtils.setJsonCodec(previous);
@@ -562,5 +582,214 @@ class RecoveryIndexTest {
         } finally {
             recorder.close();
         }
+    }
+
+    @Test
+    void streamingRepliesRefreshIndexAtFinishWithoutFullReplay() {
+        var callIndex = new AtomicInteger();
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return "streaming-stub";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        int call = callIndex.incrementAndGet();
+                        return Flux.range(0, 150)
+                                .map(
+                                        chunk ->
+                                                ChatResponse.builder()
+                                                        .id("reply-" + call)
+                                                        .content(
+                                                                List.of(
+                                                                        TextBlock.builder()
+                                                                                .text(
+                                                                                        "chunk-"
+                                                                                                + chunk
+                                                                                                + " ")
+                                                                                .build()))
+                                                        .build());
+                    }
+                };
+        var context = RuntimeContext.builder().userId("user").sessionId("stream-session").build();
+        try (var agent =
+                ReActAgent.builder()
+                        .name("agent")
+                        .model(model)
+                        .threadJournalStore((key, rc) -> open())
+                        .build()) {
+            long previousVersion = 0;
+            for (int i = 1; i <= 6; i++) {
+                if (i > 1) {
+                    storage.reset();
+                    var state = agent.getAgentState(context);
+                    assertEquals(2 * (i - 1), state.getContext().size());
+                    // Commit N-1 holds state/checkpoint and Commit N holds run/end.
+                    assertEquals(2, storage.segments);
+                    assertEquals(0, storage.lists);
+                }
+                storage.reset();
+                agent.call(List.of(new UserMessage("prompt " + i)), context)
+                        .block(Duration.ofSeconds(30));
+                if (i > 1) {
+                    assertEquals(0, storage.lists);
+                }
+                var index = storage.values.get(INDEX);
+                assertNotNull(index);
+                if (i == 1) {
+                    assertEquals(1, index.version());
+                } else {
+                    assertTrue(index.version() > previousVersion);
+                }
+                previousVersion = index.version();
+            }
+            var expected = full();
+            storage.reset();
+            var actual = JournalProjection.read(open());
+            assertEquals(expected, actual);
+            assertEquals(2, storage.segments);
+            assertEquals(0, storage.lists);
+            assertEquals(12, actual.restore().getContext().size());
+        }
+    }
+
+    @Test
+    void midStreamCrashExceeding256EventsRecoversViaIndexAndHealsOnNextCall() {
+        var context = RuntimeContext.builder().userId("user").sessionId("session").build();
+        Model warmModel =
+                new Model() {
+                    public String getModelName() {
+                        return "streaming-stub";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.range(0, 50)
+                                .map(
+                                        chunk ->
+                                                ChatResponse.builder()
+                                                        .id("warm-reply")
+                                                        .content(
+                                                                List.of(
+                                                                        TextBlock.builder()
+                                                                                .text("w" + chunk)
+                                                                                .build()))
+                                                        .build());
+                    }
+                };
+        try (var agent =
+                ReActAgent.builder()
+                        .name("agent")
+                        .model(warmModel)
+                        .threadJournalStore((key, rc) -> open())
+                        .build()) {
+            agent.call(List.of(new UserMessage("warm")), context).block(Duration.ofSeconds(30));
+        }
+        assertNotNull(storage.values.get(INDEX));
+
+        long seq = open().head().seq();
+        var batch1 = new ArrayList<JournalEvent>();
+        batch1.add(crashEvent(++seq, "run/start"));
+        for (int i = 0; i < 99; i++) batch1.add(crashEvent(++seq, "model/chunk"));
+        append(batch1);
+        var batch2 = new ArrayList<JournalEvent>();
+        for (int i = 0; i < 100; i++) batch2.add(crashEvent(++seq, "model/chunk"));
+        append(batch2);
+        var batch3 = new ArrayList<JournalEvent>();
+        for (int i = 0; i < 101; i++) batch3.add(crashEvent(++seq, "model/chunk"));
+        append(batch3);
+
+        storage.reset();
+        var crashed = JournalProjection.read(open());
+        assertEquals(0, storage.lists);
+        assertEquals(full(), crashed);
+        assertEquals(Set.of("crashed-run"), crashed.activeRuns());
+
+        long versionBefore = storage.values.get(INDEX).version();
+        Model recoveryModel =
+                new Model() {
+                    public String getModelName() {
+                        return "recovery-stub";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("recovered")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        storage.reset();
+        try (var agent =
+                ReActAgent.builder()
+                        .name("agent")
+                        .model(recoveryModel)
+                        .threadJournalStore((key, rc) -> open())
+                        .build()) {
+            agent.call(List.of(new UserMessage("continue")), context).block(Duration.ofSeconds(30));
+        }
+        assertEquals(0, storage.lists);
+        assertTrue(storage.values.get(INDEX).version() > versionBefore);
+        var expected = full();
+        storage.reset();
+        var healed = JournalProjection.read(open());
+        assertEquals(expected, healed);
+        assertEquals(2, storage.segments);
+        assertEquals(0, storage.lists);
+        assertTrue(healed.activeRuns().isEmpty());
+    }
+
+    private static JournalEvent crashEvent(long seq, String type) {
+        return new JournalEvent(
+                JournalEvent.SCHEMA_VERSION,
+                "crash-event-" + seq,
+                seq,
+                1,
+                type,
+                "crashed-run",
+                null,
+                true,
+                "{}");
+    }
+
+    @Test
+    void toolCallRunTracksActionsAtFinishAndPreservesPendingFallback() {
+        var result =
+                Map.of("type", "tool_result", "id", "call-1", "name", "tool", "output", List.of());
+        var state = AgentState.builder().build();
+        var recorder = new InvocationRecorder(open(), null);
+        recorder.start(List.of(), state).block(Duration.ofSeconds(10));
+        recorder.append("tool/dispatch", Map.of("toolCallId", "call-1"));
+        recorder.append("action/end", Map.of("toolCallId", "call-1", "result", result));
+        for (int i = 0; i < 60; i++) {
+            recorder.append("model/chunk", Map.of());
+        }
+        recorder.finish(state, "completed").block(Duration.ofSeconds(10));
+        assertTrue(open().head().seq() >= 64);
+        assertNotNull(storage.values.get(INDEX));
+
+        var pending = AgentState.builder().build();
+        var request = ToolUseBlock.builder().id("call-1").name("tool").input(Map.of()).build();
+        pending.contextMutable().add(AssistantMessage.builder().content(request).build());
+        long nextSeq = open().head().seq() + 1;
+        append(List.of(event(nextSeq, "state/checkpoint", Map.of("stateJson", pending.toJson()))));
+
+        storage.reset();
+        var actual = JournalProjection.read(open());
+        assertTrue(storage.lists > 0);
+        var restored = actual.restore().getContext();
+        assertEquals(2, restored.size());
+        // Synthetic recovered tool result carries the replay timestamp.
+        var expected = full().restore().getContext();
+        assertEquals(expected.get(0), restored.get(0));
+        assertEquals("recovered_call-1", restored.get(1).getId());
+        assertEquals(expected.get(1).getContent(), restored.get(1).getContent());
+        assertTrue(actual.uncertainToolCalls().isEmpty());
     }
 }

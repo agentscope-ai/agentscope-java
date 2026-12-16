@@ -15,36 +15,51 @@
  */
 package io.agentscope.core.journal;
 
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.util.JacksonJsonCodec;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.core.util.MessageUtils;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
-/** 可丢弃的恢复索引。只记录已验证前缀的位置和去重标识，状态始终来自原始提交。 */
+/**
+ * Disposable recovery index storing verified prefix boundaries and deduplication IDs; state still
+ * comes from committed records.
+ */
 final class RecoveryIndex {
-    // 索引使用固定的编码规则，避免应用的 NON_EMPTY 等配置丢弃空身份集合。
+    // Use a fixed JSON codec so application serialization settings such as NON_EMPTY never drop
+    // empty ID sets.
     private static final JacksonJsonCodec INDEX_CODEC = new JacksonJsonCodec();
-    private static final int REFRESH_EVENTS = 64;
-    private static final int MAX_TAIL = 256;
+    private static final int MIN_INDEX_EVENTS = 64;
+    private static final int MAX_TAIL_COMMITS = 64;
+    private static final int MAX_TAIL_EVENTS = 16_384;
+    private static final long MAX_TAIL_CHARS = 32L * 1024 * 1024;
     private static final int MAX_BYTES = 4 * 1024 * 1024;
     private final AtomicJournalStorage storage;
     private final String path;
     private final Function<String, AtomicThreadJournal.Commit> readCommit;
+    private final Function<String, String> boundaryHashFor;
 
     RecoveryIndex(
             AtomicJournalStorage storage,
             String path,
-            Function<String, AtomicThreadJournal.Commit> readCommit) {
+            Function<String, AtomicThreadJournal.Commit> readCommit,
+            Function<String, String> boundaryHashFor) {
         this.storage = storage;
         this.path = path;
         this.readCommit = readCommit;
+        this.boundaryHashFor = boundaryHashFor;
     }
+
+    record Opening(JournalProjection projection, Tracker tracker) {}
 
     private record Envelope(String json, String checksum) {}
 
@@ -62,46 +77,174 @@ final class RecoveryIndex {
     private record Replay(
             Point point, List<JournalEvent> events, AtomicThreadJournal.Commit headCommit) {}
 
-    static JournalProjection read(
+    static JournalProjection read(ThreadJournal log) {
+        if (!(log instanceof AtomicThreadJournal nativeLog))
+            return JournalProjection.read(log, event -> {});
+        var head = log.head();
+        if (head.seq() < MIN_INDEX_EVENTS) {
+            return JournalProjection.fold(log, log.scanMetadata(0, head.seq()), event -> {});
+        }
+        var replay = nativeLog.recoveryIndex().load(head, null, null);
+        var events = replay == null ? log.scanMetadata(0, head.seq()) : replay.events();
+        return JournalProjection.fold(log, events, event -> {});
+    }
+
+    static Opening open(
             ThreadJournal log,
             String runId,
             String turnId,
-            Set<String> messages,
+            Set<String> recordedMessages,
             Consumer<JournalEvent> observer) {
         if (!(log instanceof AtomicThreadJournal nativeLog))
-            return JournalProjection.read(log, observer);
-        var head = log.head();
-        if (head.seq() < REFRESH_EVENTS) {
-            return JournalProjection.fold(log, log.scanMetadata(0, head.seq()), observer);
-        }
-        return nativeLog.recoveryIndex().recover(log, head, runId, turnId, messages, observer);
+            return new Opening(JournalProjection.read(log, observer), null);
+        return nativeLog
+                .recoveryIndex()
+                .recover(log, log.head(), runId, turnId, recordedMessages, observer);
     }
 
-    private JournalProjection recover(
+    private Opening recover(
             ThreadJournal log,
             ThreadJournal.Head head,
             String runId,
             String turnId,
             Set<String> messages,
             Consumer<JournalEvent> observer) {
+        var candidate = new Candidate(null);
+        if (head.seq() < MIN_INDEX_EVENTS) {
+            var state =
+                    JournalProjection.fold(
+                            log,
+                            log.scanMetadata(0, head.seq()),
+                            observer.andThen(candidate::accept));
+            return new Opening(state, new Tracker(log, head, 0, state, candidate, messages));
+        }
         var replay = load(head, runId, turnId);
         var point = replay == null ? null : replay.point();
         if (point != null && messages != null) messages.addAll(point.messages());
+        // Startup holds a writer lease, so collect deduplication IDs during the same metadata pass.
+        candidate = new Candidate(point);
         var events = replay == null ? log.scanMetadata(0, head.seq()) : replay.events();
-        // 只读检查不更新索引。调用启动时已经持有写租约，复用这一遍扫描收集标识。
-        if (messages == null || (point != null && head.seq() - point.seq() < REFRESH_EVENTS)) {
-            return JournalProjection.fold(log, events, observer);
-        }
-        var candidate = new Candidate(point);
         var state = JournalProjection.fold(log, events, observer.andThen(candidate::accept));
-        if (candidate.completed
-                && candidate.eligible
-                && state.activeRuns().isEmpty()
-                && state.uncertainToolCalls().isEmpty()
-                && state.asOfSeq() == head.seq()) {
-            save(head, replay, candidate, messages);
+        long publishedSeq = point == null ? 0 : point.seq();
+        if ((point == null || head.seq() > point.seq())
+                && isPublishable(
+                        head,
+                        state.asOfSeq(),
+                        candidate,
+                        state.activeRuns(),
+                        state.uncertainToolCalls())) {
+            String boundary = replay == null ? null : boundaryHash(replay.headCommit());
+            if (save(head, boundary, candidate, messages)) publishedSeq = head.seq();
         }
-        return state;
+        return new Opening(state, new Tracker(log, head, publishedSeq, state, candidate, messages));
+    }
+
+    private static boolean isPublishable(
+            ThreadJournal.Head head,
+            long asOfSeq,
+            Candidate candidate,
+            Set<String> activeRuns,
+            Set<String> uncertainToolCalls) {
+        return head != null
+                && head.commitId() != null
+                && candidate.completed
+                && candidate.eligible
+                && activeRuns.isEmpty()
+                && uncertainToolCalls.isEmpty()
+                && asOfSeq == head.seq();
+    }
+
+    final class Tracker {
+        private final ThreadJournal log;
+        private final Candidate candidate;
+        private final Set<String> messages;
+        private final Set<String> activeRuns;
+        private final Set<String> uncertainToolCalls;
+        private ThreadJournal.Head lastHead;
+        private long asOfSeq;
+        private long publishedSeq;
+
+        private Tracker(
+                ThreadJournal log,
+                ThreadJournal.Head initialHead,
+                long publishedSeq,
+                JournalProjection initialState,
+                Candidate candidate,
+                Set<String> messages) {
+            this.log = log;
+            this.lastHead = initialHead;
+            this.publishedSeq = publishedSeq;
+            this.asOfSeq = initialState.asOfSeq();
+            this.candidate = candidate;
+            this.messages = messages == null ? new HashSet<>() : new HashSet<>(messages);
+            this.activeRuns = new LinkedHashSet<>(initialState.activeRuns());
+            this.uncertainToolCalls = new LinkedHashSet<>(initialState.uncertainToolCalls());
+        }
+
+        void onCommit(ThreadJournal.Head head, List<JournalEvent> batch) {
+            try {
+                if (!candidate.eligible || batch == null || batch.isEmpty()) return;
+                for (var event : batch) {
+                    if (event.seq() != asOfSeq + 1) {
+                        candidate.eligible = false;
+                        return;
+                    }
+                    candidate.accept(event);
+                    switch (event.type()) {
+                        case "run/start" -> activeRuns.add(event.executionRunId());
+                        case "run/end" -> activeRuns.remove(event.executionRunId());
+                        case "tool/dispatch" ->
+                                uncertainToolCalls.add((String) event.data().get("toolCallId"));
+                        case "action/end" -> {
+                            var data = event.data();
+                            if (data.get("result") != null) {
+                                String id = (String) data.get("toolCallId");
+                                var result =
+                                        JsonUtils.getJsonCodec()
+                                                .convertValue(
+                                                        data.get("result"), ToolResultBlock.class);
+                                if (result.hasUnknownOutcome()
+                                        || (uncertainToolCalls.contains(id)
+                                                && result.getState()
+                                                        == ToolResultState.INTERRUPTED)) {
+                                    uncertainToolCalls.add(id);
+                                } else {
+                                    uncertainToolCalls.remove(id);
+                                }
+                            }
+                        }
+                        case "recovery/applied" -> {
+                            var data = event.data();
+                            if (data.get("interruptedRuns") instanceof List<?> ids)
+                                ids.forEach(activeRuns::remove);
+                            if (data.get("resolvedToolCallIds") instanceof List<?> ids)
+                                ids.forEach(uncertainToolCalls::remove);
+                        }
+                        default -> {}
+                    }
+                    for (var message : ThreadHistory.messages(log, event)) {
+                        messages.add(message.getId());
+                    }
+                    asOfSeq = event.seq();
+                }
+                if (head == null || head.seq() != asOfSeq) {
+                    candidate.eligible = false;
+                    return;
+                }
+                lastHead = head;
+            } catch (RuntimeException ignored) {
+                candidate.eligible = false;
+            }
+        }
+
+        void publishIfEligible() {
+            if (lastHead == null
+                    || lastHead.seq() < MIN_INDEX_EVENTS
+                    || lastHead.seq() <= publishedSeq) return;
+            if (!isPublishable(lastHead, asOfSeq, candidate, activeRuns, uncertainToolCalls))
+                return;
+            if (save(lastHead, null, candidate, messages)) publishedSeq = lastHead.seq();
+        }
     }
 
     private static final class Candidate {
@@ -166,11 +309,11 @@ final class RecoveryIndex {
                     || point.commitId() == null
                     || point.boundaryHash() == null
                     || point.actions() == null
-                    || point.seq() < REFRESH_EVENTS
+                    || point.seq() < MIN_INDEX_EVENTS
                     || point.seq() > head.seq()
                     || point.checkpoint() < 1
                     || point.checkpoint() > point.seq()
-                    || head.seq() - point.checkpoint() >= MAX_TAIL
+                    || head.seq() - point.checkpoint() >= MAX_TAIL_EVENTS
                     || !validIds(point.runs())
                     || point.runs().isEmpty()
                     || !validIds(point.turns())
@@ -179,7 +322,8 @@ final class RecoveryIndex {
                     || (turnId != null && point.turns().contains(turnId))) return null;
             return suffix(head, point);
         } catch (RuntimeException unavailable) {
-            // 损坏的索引不能使正常恢复失败。权威日志的错误仍由完整回放抛出。
+            // A corrupt or unreadable index must never fail recovery; authoritative log errors
+            // still surface on full replay.
             return null;
         }
     }
@@ -195,8 +339,9 @@ final class RecoveryIndex {
         AtomicThreadJournal.Commit headCommit = null;
         boolean anchored = false;
         long retainedChars = 0;
+        int commits = 0;
         while (expected >= point.checkpoint()) {
-            if (id == null) return null;
+            if (++commits > MAX_TAIL_COMMITS || id == null) return null;
             var commit = readCommit.apply(id);
             if (!id.equals(checksum(commit.batchId()))
                     || commit.lastSeq() != expected
@@ -217,14 +362,15 @@ final class RecoveryIndex {
                 if (event.seq() != expected--) return null;
                 if (event.seq() >= point.checkpoint()) {
                     retainedChars += event.payloadJson().length();
-                    if (retainedChars > 32L * 1024 * 1024) return null;
+                    if (retainedChars > MAX_TAIL_CHARS) return null;
                     events.addFirst(event);
                 }
             }
             id = commit.parent();
         }
         if (!anchored || !"state/checkpoint".equals(events.getFirst().type())) return null;
-        // 完整回放可能使用早于恢复点的 action/end 补齐未决调用，不能丢弃这类结果。
+        // Full replay can still resolve pending tool calls with earlier action/end facts, so fall
+        // back rather than dropping them.
         if (point.actions()) {
             var latest = events.getFirst();
             for (var event : events) {
@@ -247,38 +393,50 @@ final class RecoveryIndex {
         return AtomicThreadJournal.hash(json.getBytes(StandardCharsets.UTF_8));
     }
 
-    private static String boundaryHash(AtomicThreadJournal.Commit commit) {
-        // commitId 只标识批次。readCommit 已校验整个批次的事件摘要，另绑定其直接父提交。
-        return checksum(commit.parent() + ":" + commit.hash());
+    static String boundaryHash(String parent, String hash) {
+        // commitId only identifies the batch; bind its immediate parent and verified event digest.
+        return checksum(parent + ":" + hash);
     }
 
-    private void save(
-            ThreadJournal.Head head, Replay replay, Candidate candidate, Set<String> messages) {
+    private static String boundaryHash(AtomicThreadJournal.Commit commit) {
+        return boundaryHash(commit.parent(), commit.hash());
+    }
+
+    private boolean save(
+            ThreadJournal.Head head,
+            String boundaryHash,
+            Candidate candidate,
+            Set<String> messages) {
         try {
-            // 增量刷新复用已验证的头提交。完整回放后首次建索引才需要重新读取。
-            var commit = replay == null ? readCommit.apply(head.commitId()) : replay.headCommit();
+            if (head == null || head.commitId() == null) return false;
+            // Reuse the verified or just-committed boundary hash; fall back to reading the head
+            // commit only when needed.
+            String boundary =
+                    boundaryHash != null ? boundaryHash : boundaryHashFor.apply(head.commitId());
             var point =
                     new Point(
                             path,
                             head.seq(),
                             head.commitId(),
-                            boundaryHash(commit),
+                            boundary,
                             candidate.checkpoint,
                             candidate.runs,
                             candidate.turns,
-                            messages,
+                            messages == null ? Set.of() : messages,
                             candidate.actions);
             var json = INDEX_CODEC.toJson(point);
-            if (json.length() > MAX_BYTES) return;
+            if (json.length() > MAX_BYTES) return false;
             var bytes =
                     INDEX_CODEC
                             .toJson(new Envelope(json, checksum(json)))
                             .getBytes(StandardCharsets.UTF_8);
-            if (bytes.length > MAX_BYTES) return;
+            if (bytes.length > MAX_BYTES) return false;
             var prior = storage.read(path);
-            storage.compareAndSet(path, prior == null ? 0 : prior.version(), bytes);
+            return storage.compareAndSet(path, prior == null ? 0 : prior.version(), bytes);
         } catch (RuntimeException ignored) {
-            // 写入失败仅影响下次回放的读取量，不影响已提交日志的可见性。
+            // Best-effort write: index persistence failures only affect future read cost, never
+            // committed visibility.
+            return false;
         }
     }
 }

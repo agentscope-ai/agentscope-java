@@ -37,6 +37,7 @@ import io.agentscope.core.model.ToolSchema;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
@@ -84,6 +85,74 @@ class SqliteRecoveryTest {
             var state = agent.getAgentState(context);
             assertEquals(14, state.getContext().size());
             assertTrue(state.toJson().contains("resume"));
+            assertEquals(
+                    JournalProjection.read(new AtomicThreadJournal(storage, "thread"), event -> {})
+                            .restore()
+                            .toJson(),
+                    state.toJson());
+        }
+        verify(reopened, never()).listPaths(anyString());
+    }
+
+    @Test
+    void streamingCallsKeepSqliteRecoveryBoundedWithoutListing(@TempDir Path root) {
+        var callIndex = new AtomicInteger();
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return "streaming-stub";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        int call = callIndex.incrementAndGet();
+                        return Flux.range(0, 150)
+                                .map(
+                                        chunk ->
+                                                ChatResponse.builder()
+                                                        .id("reply-" + call)
+                                                        .content(
+                                                                List.of(
+                                                                        TextBlock.builder()
+                                                                                .text(
+                                                                                        "chunk-"
+                                                                                                + chunk
+                                                                                                + " ")
+                                                                                .build()))
+                                                        .build());
+                    }
+                };
+        var context = RuntimeContext.builder().userId("user").sessionId("session").build();
+        var storage = new SqliteJournalStorage(root);
+        try (var agent =
+                ReActAgent.builder()
+                        .name("agent")
+                        .model(model)
+                        .threadJournalStore((key, rc) -> new AtomicThreadJournal(storage, "thread"))
+                        .build()) {
+            for (int i = 0; i < 4; i++) {
+                agent.call(List.of(new UserMessage("input " + i)), context)
+                        .block(Duration.ofSeconds(30));
+            }
+        }
+        assertFalse(storage.listPaths("thread/recovery-").isEmpty());
+        var reopened = spy(new SqliteJournalStorage(root));
+        try (var agent =
+                ReActAgent.builder()
+                        .name("agent")
+                        .model(model)
+                        .threadJournalStore(
+                                (key, rc) -> new AtomicThreadJournal(reopened, "thread"))
+                        .build()) {
+            assertEquals(8, agent.getAgentState(context).getContext().size());
+            for (int i = 4; i < 6; i++) {
+                agent.call(List.of(new UserMessage("resume " + i)), context)
+                        .block(Duration.ofSeconds(30));
+                assertEquals(2 * (i + 1), agent.getAgentState(context).getContext().size());
+            }
+            var state = agent.getAgentState(context);
+            assertEquals(12, state.getContext().size());
+            assertTrue(state.toJson().contains("resume 5"));
             assertEquals(
                     JournalProjection.read(new AtomicThreadJournal(storage, "thread"), event -> {})
                             .restore()
