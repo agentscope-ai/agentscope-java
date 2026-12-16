@@ -63,34 +63,36 @@ public final class UnifiedDiff {
         if (before.equals(updated) || oldString.isEmpty()) {
             return "";
         }
-        String needle = FilesystemUtils.normalizeLineEndings(oldString);
-        int delta = FilesystemUtils.normalizeLineEndings(newString).length() - needle.length();
+        String normalizedOld = FilesystemUtils.normalizeLineEndings(oldString);
+        int replacementLengthDelta =
+                FilesystemUtils.normalizeLineEndings(newString).length() - normalizedOld.length();
         UnifiedDiff diff = new UnifiedDiff();
         int cursor = 0;
-        int shift = 0;
-        int match = before.indexOf(needle);
+        int cumulativeOffset = 0;
+        int match = before.indexOf(normalizedOld);
         while (match >= 0) {
             int start = before.lastIndexOf('\n', match - 1) + 1;
             if (!diff.context(before, cursor, start)) {
                 return diff.finish();
             }
-            int updatedStartOffset = start + shift;
+            int updatedStartOffset = start + cumulativeOffset;
             // Multiple replacements on one line form a single pair of removed/added spans.
             int end = start;
             do {
-                int tail = match + needle.length();
-                shift += delta;
-                if (tail >= end) {
-                    int newTail = tail + shift;
+                int matchEnd = match + normalizedOld.length();
+                cumulativeOffset += replacementLengthDelta;
+                if (matchEnd >= end) {
+                    int updatedMatchEnd = matchEnd + cumulativeOffset;
                     boolean aligned =
-                            before.charAt(tail - 1) == '\n'
-                                    && (newTail == 0 || updated.charAt(newTail - 1) == '\n');
-                    end = aligned ? tail : lineEnd(before, tail);
+                            before.charAt(matchEnd - 1) == '\n'
+                                    && (updatedMatchEnd == 0
+                                            || updated.charAt(updatedMatchEnd - 1) == '\n');
+                    end = aligned ? matchEnd : lineEnd(before, matchEnd);
                 }
-                match = before.indexOf(needle, tail);
+                match = before.indexOf(normalizedOld, matchEnd);
             } while (match >= 0 && match < end);
             diff.lines('-', before, start, end);
-            diff.lines('+', updated, updatedStartOffset, end + shift);
+            diff.lines('+', updated, updatedStartOffset, end + cumulativeOffset);
             cursor = end;
         }
         diff.trailingContext(before, cursor, before.length());

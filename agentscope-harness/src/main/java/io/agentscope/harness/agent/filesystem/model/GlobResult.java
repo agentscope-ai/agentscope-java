@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.filesystem.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.util.List;
 
 /**
@@ -39,5 +40,11 @@ public record GlobResult(String error, List<FileInfo> matches) {
 
     public boolean isSuccess() {
         return error == null;
+    }
+
+    /** Whether the backend returned an incomplete listing that cannot be paged reliably. */
+    @JsonIgnore
+    public boolean isTruncated() {
+        return TRUNCATED.equals(this);
     }
 }
