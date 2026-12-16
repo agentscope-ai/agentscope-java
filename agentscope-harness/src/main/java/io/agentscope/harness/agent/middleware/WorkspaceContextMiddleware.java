@@ -800,7 +800,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
             sb.append("Knowledge files:\n");
             sb.append(
                     knowledgeFiles.stream()
-                            .map(f -> "- " + workspace.relativize(f).toString().replace('\\', '/'))
+                            .map(f -> "- " + workspace.relativize(f))
                             .collect(Collectors.joining("\n")));
             sb.append("\n");
         }
