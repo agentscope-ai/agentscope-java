@@ -600,6 +600,24 @@ ModelRegistry.registerFactory(
 // ReActAgent.builder().model("myprov:my-model-v1")...
 ```
 
+## 语音目录和自定义音色
+
+在服务商凭据上调用 `listTtsModels()` 和 `listAsrModels()` 可离线读取模型卡。合成模型卡提供音色选项、音色参数定义、实时能力和声音克隆能力。`OpenAICredential` 的地址使用 `api.minimax.io` 或 `api.minimaxi.com` 时返回 MiniMax 目录。目录描述服务商能力，实际可用性取决于账号权限。
+
+```java
+import io.agentscope.extensions.model.gemini.GeminiTTSModel;
+import io.agentscope.extensions.model.openai.MiniMaxTTSModel;
+
+var gemini = new GeminiTTSModel(client, "gemini-3.8-flash-tts", "Kore", "cheerful");
+var mini = new MiniMaxTTSModel(apiKey, "speech-2.8-hd", "English_Graceful_Lady", true);
+var wav = gemini.synthesize("Hello");
+var mp3 = mini.synthesize("Hello");
+```
+
+`GeminiTTSModel` 使用调用方管理的 Google 客户端，返回一段 WAV 音频。Gemini 2.5 的风格参数请传 null。`MiniMaxTTSModel` 接收预设或已注册的音色 ID，返回 MP3 片段，请分别解码。
+
+只注册说话人明确授权使用的录音。OpenAI、MiniMax 和 Qwen 使用 `createVoice(bytes, null, options)`，CosyVoice 使用 `createVoice(null, publicUrl, options)`。`VoiceCloningClient.Options` 包含音色名或前缀、录音扩展名和授权 ID。OpenAI 要求使用已获批准的授权 ID。订阅时录音会发给服务商，返回的 ID 可直接作为同一服务商和目标模型的音色参数。注册失败时会收到 `VoiceCloningError`。
+
 ## 语音合成
 
 使用 OpenAI 时引入 `agentscope-extensions-model-openai`，使用 DashScope 时引入 `agentscope-extensions-model-dashscope`。将完整文本传给 `synthesize`，每次订阅都会发起一次新请求。

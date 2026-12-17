@@ -40,6 +40,33 @@ public abstract class CredentialBase {
         this.id = id == null ? UUID.randomUUID().toString().replace("-", "") : id;
     }
 
+    /** Provider key used to discover speech resources. */
+    protected String speechProviderId() {
+        return null;
+    }
+
+    /** Local speech synthesis catalog. No network requests are made. */
+    public Mono<List<TTSModelCard>> listTtsModels() {
+        return Mono.fromCallable(
+                () ->
+                        SpeechCatalog.load(
+                                speechProviderId(),
+                                "tts",
+                                TTSModelCard.class,
+                                getClass().getClassLoader()));
+    }
+
+    /** Local transcription catalog. No network requests are made. */
+    public Mono<List<ASRModelCard>> listAsrModels() {
+        return Mono.fromCallable(
+                () ->
+                        SpeechCatalog.load(
+                                speechProviderId(),
+                                "asr",
+                                ASRModelCard.class,
+                                getClass().getClassLoader()));
+    }
+
     @JsonProperty("id")
     public final String getId() {
         return id;

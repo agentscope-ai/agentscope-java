@@ -123,4 +123,14 @@ public final class OpenAICredential extends CredentialBase {
             return new OpenAICredential(id, apiKey, organization, baseUrl);
         }
     }
+
+    @Override
+    protected String speechProviderId() {
+        if (baseUrl != null) {
+            String host = java.net.URI.create(baseUrl).getHost();
+            if ("api.minimax.io".equalsIgnoreCase(host)
+                    || "api.minimaxi.com".equalsIgnoreCase(host)) return "minimax";
+        }
+        return "openai";
+    }
 }

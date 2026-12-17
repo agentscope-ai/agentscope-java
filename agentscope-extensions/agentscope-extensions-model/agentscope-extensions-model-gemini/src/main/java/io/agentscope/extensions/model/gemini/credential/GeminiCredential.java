@@ -88,4 +88,9 @@ public final class GeminiCredential extends CredentialBase {
             return new GeminiCredential(id, apiKey);
         }
     }
+
+    @Override
+    protected String speechProviderId() {
+        return "gemini";
+    }
 }

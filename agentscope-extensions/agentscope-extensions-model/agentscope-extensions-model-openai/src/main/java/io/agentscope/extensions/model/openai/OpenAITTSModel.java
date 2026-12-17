@@ -90,7 +90,7 @@ public final class OpenAITTSModel extends TTSModelBase {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", model);
         body.put("input", text);
-        body.put("voice", voice);
+        body.put("voice", voice.startsWith("voice_") ? Map.of("id", voice) : voice);
         body.put("response_format", format);
         body.put("speed", speed);
         if (instructions != null) body.put("instructions", instructions);

@@ -610,6 +610,24 @@ ModelRegistry.registerFactory(
 // ReActAgent.builder().model("myprov:my-model-v1")...
 ```
 
+## Speech catalogs and custom voices
+
+Use `listTtsModels()` and `listAsrModels()` on a provider credential to discover packaged model cards without sending a request. TTS cards expose available voices, a voice selection schema, realtime support and cloning capability. `OpenAICredential` selects MiniMax cards for `api.minimax.io` and `api.minimaxi.com`. A catalog entry describes the provider and does not guarantee access for your account.
+
+```java
+import io.agentscope.extensions.model.gemini.GeminiTTSModel;
+import io.agentscope.extensions.model.openai.MiniMaxTTSModel;
+
+var gemini = new GeminiTTSModel(client, "gemini-3.8-flash-tts", "Kore", "cheerful");
+var mini = new MiniMaxTTSModel(apiKey, "speech-2.8-hd", "English_Graceful_Lady", true);
+var wav = gemini.synthesize("Hello");
+var mp3 = mini.synthesize("Hello");
+```
+
+`GeminiTTSModel` takes a caller-owned Google client and emits one WAV recording. Pass null for style on Gemini 2.5. `MiniMaxTTSModel` accepts a preset or enrolled voice ID and produces MP3 chunks. Decode each chunk separately.
+
+Enroll only speakers who have authorized use of their recordings. Call `createVoice(bytes, null, options)` for OpenAI, MiniMax and Qwen, or `createVoice(null, publicUrl, options)` for CosyVoice. `VoiceCloningClient.Options` holds the name or prefix, recording extension and consent ID. OpenAI requires a previously approved consent ID. The recording goes to the provider on subscription. Pass the returned ID as the voice for the same provider and target model. Enrollment errors propagate as `VoiceCloningError`.
+
 ## Text to speech
 
 Add `agentscope-extensions-model-openai` for OpenAI or `agentscope-extensions-model-dashscope` for DashScope. Pass the complete text to `synthesize`. Each subscription starts a new request.
