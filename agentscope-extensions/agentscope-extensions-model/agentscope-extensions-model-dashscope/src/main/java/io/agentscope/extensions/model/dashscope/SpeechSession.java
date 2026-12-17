@@ -22,6 +22,7 @@ import io.agentscope.core.model.transport.websocket.WebSocketRequest;
 import io.agentscope.core.util.JsonUtils;
 import java.time.Duration;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
@@ -53,6 +54,8 @@ final class SpeechSession<R> {
 
     private final class Exchange {
         final Protocol<R> protocol;
+        final Sinks.Empty<Void> stopped = Sinks.empty();
+        final AtomicBoolean finishing = new AtomicBoolean();
         final Sinks.Empty<Void> ready = Sinks.empty();
         final Sinks.Many<R> results =
                 Sinks.many().unicast().onBackpressureBuffer(new ArrayBlockingQueue<>(256));
@@ -61,6 +64,7 @@ final class SpeechSession<R> {
         final Mono<Void> release =
                 Mono.defer(
                                 () -> {
+                                    stopped.tryEmitEmpty();
                                     if (reader != null) reader.dispose();
                                     ready.tryEmitError(
                                             new IllegalStateException("Speech session closed"));
@@ -165,12 +169,22 @@ final class SpeechSession<R> {
 
     Flux<R> finish(Flux<?> input) {
         return Flux.usingWhen(
-                Mono.fromSupplier(this::active),
+                Mono.fromSupplier(
+                        () -> {
+                            Exchange e = active();
+                            if (!e.finishing.compareAndSet(false, true))
+                                throw new IllegalStateException(
+                                        "Speech session already has a consumer");
+                            return e;
+                        }),
                 e -> {
                     Mono<Void> upload =
                             input.concatMap(e::send)
                                     .then(Mono.defer(() -> e.send(e.protocol.finish())));
-                    return Flux.merge(e.results.asFlux(), upload.thenMany(Flux.<R>empty()))
+                    return Flux.merge(
+                                    e.results.asFlux(),
+                                    upload.thenMany(Flux.<R>empty())
+                                            .takeUntilOther(e.stopped.asMono()))
                             .timeout(Duration.ofSeconds(60));
                 },
                 e -> e.release);

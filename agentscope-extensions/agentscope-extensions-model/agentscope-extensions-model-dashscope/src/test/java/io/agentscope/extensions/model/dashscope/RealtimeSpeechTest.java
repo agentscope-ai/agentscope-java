@@ -178,4 +178,32 @@ class RealtimeSpeechTest {
                 .verify(timeout);
         verify(socket).close();
     }
+
+    @Test
+    void explicitCloseCancelsOpenMicrophone() {
+        var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        var microphone = Flux.<byte[]>never().doOnCancel(() -> cancelled.set(true));
+        StepVerifier.create(asr.transcribeStream(microphone))
+                .then(() -> asr.close().block(timeout))
+                .expectComplete()
+                .verify(timeout);
+        assertEquals(true, cancelled.get());
+        assertEquals(1, sent.size());
+        verify(socket).close();
+    }
+
+    @Test
+    void secondConsumerCannotTearDownFirstSession() {
+        StepVerifier.create(tts.synthesizeStream(Flux.never()))
+                .then(
+                        () ->
+                                StepVerifier.create(tts.synthesize(null))
+                                        .expectError(IllegalStateException.class)
+                                        .verify(timeout))
+                .then(() -> emit("{\"type\":\"response.audio.delta\",\"delta\":\"YQ==\"}"))
+                .expectNextMatches(r -> r.audio() != null)
+                .thenCancel()
+                .verify(timeout);
+        verify(socket).close();
+    }
 }
