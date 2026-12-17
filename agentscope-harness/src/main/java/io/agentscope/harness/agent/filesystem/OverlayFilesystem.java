@@ -277,6 +277,9 @@ public class OverlayFilesystem implements AbstractFilesystem {
         GlobResult upperResult = globOrNothing(upper, runtimeContext, pattern, path);
         GlobResult lowerResult = globOrNothing(lower, runtimeContext, pattern, path);
 
+        if (upperResult.isTruncated() || lowerResult.isTruncated()) {
+            return GlobResult.TRUNCATED;
+        }
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
             return lowerResult;
         }

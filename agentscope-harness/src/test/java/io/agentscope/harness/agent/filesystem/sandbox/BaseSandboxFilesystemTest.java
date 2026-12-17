@@ -15,12 +15,17 @@
  */
 package io.agentscope.harness.agent.filesystem.sandbox;
 
+import static io.agentscope.harness.agent.tool.ToolResultAssertions.assertText;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.ToolResultState;
+import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
+import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
+import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -31,6 +36,7 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.tool.FilesystemTool;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -157,6 +163,78 @@ class BaseSandboxFilesystemTest {
             assertEquals(
                     List.of("/workspace/README.md", "/workspace/docs/guide.md"),
                     result.matches().stream().map(FileInfo::path).collect(Collectors.toList()));
+        }
+
+        @Test
+        void globFiles_sortsByTimeWithPathFallback() {
+            var fs =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse("b\t2\t-\nz\t3\t200\na\nx\t1\t100\n", 0, false));
+            var result = new FilesystemTool(fs).globFiles(RT, "*", "/");
+            assertEquals(
+                    "z (3 bytes)\nx (1 bytes)\na (0 bytes)\nb (2 bytes)",
+                    assertText(result, ToolResultState.SUCCESS));
+        }
+
+        @Test
+        void glob_rejectsIncompleteSandboxListing() {
+            var fs = new FixedResponseFilesystem(new ExecuteResponse("a\t2\t100\nb", 0, true));
+            var complete =
+                    new FixedResponseFilesystem(new ExecuteResponse("z\t1\t200\n", 0, false));
+            for (var backend :
+                    List.of(
+                            fs,
+                            new RoutedSandboxFilesystem(fs, Map.of("docs/", complete)),
+                            new CompositeFilesystem(complete, Map.of("docs/", fs)),
+                            new OverlayFilesystem(fs, complete),
+                            new OverlayFilesystem(complete, fs))) {
+                var result = new FilesystemTool(backend).globFiles(RT, "*", "/");
+                assertTrue(assertText(result, ToolResultState.ERROR).contains("truncated"));
+            }
+        }
+
+        @Test
+        void globFiles_preservesModificationTimesWithCrLf() {
+            var fs =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse("a\t2\t200\r\nz\t1\t100\r\n", 0, false));
+            var result = new FilesystemTool(fs).globFiles(RT, "*", "/");
+            assertEquals("a (2 bytes)\nz (1 bytes)", assertText(result, ToolResultState.SUCCESS));
+        }
+
+        @Test
+        void edit_doesNotIncludeSandboxDiagnosticsInPreview() {
+            var fs =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse(
+                                    "__RESULT__{\"count\": 1}\n\n[stderr] warning", 0, false));
+            assertEquals("", fs.edit(RT, "/f", "old", "old", false).diffHunks());
+            var withDiff =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse(
+                                    "__RESULT__{\"count\": 1}\n"
+                                            + "__DIFF__\"@@ -1 +1 @@\\n"
+                                            + "-old\\n"
+                                            + "+new\\n"
+                                            + "\"\n"
+                                            + "[stderr] warning",
+                                    0,
+                                    false));
+            assertEquals(
+                    "@@ -1 +1 @@\n-old\n+new\n",
+                    withDiff.edit(RT, "/f", "old", "new", false).diffHunks());
+        }
+
+        @Test
+        void edit_cutOffPreviewPreservesSuccessWithoutRetrying() {
+            var fs = new EditSpyFilesystem();
+            fs.withExecuteResult(
+                    new ExecuteResponse("__RESULT__{\"count\": 1}\n__DIFF__\"@@ -1", 0, true));
+            var result = fs.edit(RT, "/f", "old", "new", false);
+            assertTrue(result.isSuccess());
+            assertTrue(result.diffHunks().endsWith("[diff truncated]"));
+            assertEquals(1, fs.executeCalls);
+            assertTrue(fs.downloadedPaths.isEmpty());
         }
 
         @Test
@@ -568,6 +646,8 @@ class BaseSandboxFilesystemTest {
             EditResult result = fs.edit(RT, "/workspace/f.txt", "World", "Java", false);
 
             assertTrue(result.isSuccess(), "fallback should succeed: " + result.error());
+            assertTrue(result.diffHunks().contains("-Hello World!\n"));
+            assertTrue(result.diffHunks().contains("+Hello Java!\n"));
             // the fallback re-uploads exactly one file: the edited content
             assertEquals(1, fs.uploadedFiles.size());
             assertEquals(
@@ -1327,6 +1407,63 @@ class BaseSandboxFilesystemTest {
     class LocalShellWriteIntegrationTests {
 
         @TempDir Path tmpDir;
+
+        @Test
+        void editReturnsBoundedNativeHunksWithAbsoluteLineNumbers() throws IOException {
+            LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
+            Assumptions.assumeTrue(fs.execute(RT, "python3 --version", null).isSuccess());
+            Path path = tmpDir.resolve("native.txt");
+            String repeated = "x\n".repeat(6000);
+            Files.writeString(path, repeated + "keep\fme\nold\n" + repeated);
+            EditResult edit = fs.edit(RT, path.toString(), "old", "new", false);
+            assertTrue(edit.isSuccess(), edit.error());
+            assertEquals(
+                    "@@ -5999,7 +5999,7 @@\n x\n x\n keep\fme\n-old\n+new\n x\n x\n x\n",
+                    edit.diffHunks());
+            var large = fs.edit(RT, path.toString(), "new", "🌱".repeat(12000), false);
+            assertTrue(large.isSuccess(), large.error());
+            assertTrue(large.diffHunks().length() <= 16000);
+            assertTrue(large.diffHunks().endsWith("[diff truncated]"));
+        }
+
+        @Test
+        void nativeEditKeepsRoomForArgumentsNearTheCommandLimit() throws IOException {
+            var fs = new LocalShellSandboxFilesystem();
+            Assumptions.assumeTrue(fs.execute(RT, "python3 --version", null).isSuccess());
+            Path path = tmpDir.resolve("large.txt");
+            Files.writeString(path, "old");
+            String replacement = "x".repeat(83_000);
+            var edit = fs.edit(RT, path.toString(), "old", replacement, false);
+            assertTrue(edit.isSuccess(), edit.error());
+            assertEquals(replacement, Files.readString(path));
+            assertEquals(1, edit.occurrences());
+            assertTrue(edit.diffHunks().endsWith("[diff truncated]"));
+        }
+
+        @Test
+        void nativeEditCountsAllRemovedLinesEvenWhenTruncated() throws IOException {
+            var fs = new LocalShellSandboxFilesystem();
+            Assumptions.assumeTrue(fs.execute(RT, "python3 --version", null).isSuccess());
+            Path path = tmpDir.resolve("large.txt");
+            Files.writeString(path, "x\n".repeat(10000));
+            var edit = fs.edit(RT, path.toString(), "x\n", "", true);
+            assertEquals(0, Files.size(path));
+            assertEquals(10000, edit.occurrences());
+            assertTrue(edit.diffHunks().startsWith("@@ -1,10000 +0,0 @@\n"));
+            assertTrue(edit.diffHunks().endsWith("[diff truncated]"));
+        }
+
+        @Test
+        void nativeEditKeepsSharedContextOnce() throws IOException {
+            var fs = new LocalShellSandboxFilesystem();
+            Assumptions.assumeTrue(fs.execute(RT, "python3 --version", null).isSuccess());
+            Path path = tmpDir.resolve("context.txt");
+            String gap = "m".repeat(9000);
+            Files.writeString(path, "old\n" + gap + "\nold\n");
+            var edit = fs.edit(RT, path.toString(), "old", "new", true);
+            assertEquals(
+                    "@@ -1,3 +1,3 @@\n-old\n+new\n " + gap + "\n-old\n+new\n", edit.diffHunks());
+        }
 
         @Test
         void writeUploadsOverExclusivePlaceholderAndRejectsSecondWrite() throws IOException {

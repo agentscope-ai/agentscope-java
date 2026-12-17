@@ -36,6 +36,7 @@ import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileData;
@@ -46,12 +47,15 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -402,6 +406,146 @@ class FilesystemToolTest {
     }
 
     @Test
+    void writeAndEditFile_exposeDiffOnlyInMetadata(@TempDir Path root) throws Exception {
+        tool = new FilesystemTool(new LocalFilesystem(root));
+        String content = "before\n".repeat(10) + "left old right\n" + "gap\n".repeat(12) + "old\n";
+        ToolResultBlock created = tool.writeFile(RT, "demo.txt", content);
+        assertEquals("Written to demo.txt", textOf(created));
+        assertEquals("demo.txt", created.getMetadata().get("file_path"));
+        assertEquals(1, created.getMetadata().get("occurrences"));
+        String added = (String) created.getMetadata().get("diff");
+        assertTrue(added.startsWith("--- /dev/null\n+++ b/demo.txt\n@@ -0,0 +1,24 @@\n+before\n"));
+        ToolResultBlock conflict = tool.writeFile(RT, "demo.txt", "other");
+        assertErrorKind(conflict, ToolErrorKind.CONFLICT, "demo.txt");
+        assertFalse(conflict.getMetadata().containsKey("diff"));
+        assertEquals(content, Files.readString(root.resolve("demo.txt")));
+
+        ToolResultBlock edited = tool.editFile(RT, "demo.txt", "old", "a\nb", true);
+        assertEquals("Edited demo.txt (2 replacement(s))", textOf(edited));
+        assertEquals(2, edited.getMetadata().get("occurrences"));
+        assertEquals("demo.txt", edited.getMetadata().get("file_path"));
+        String diff = (String) edited.getMetadata().get("diff");
+        assertTrue(diff.startsWith("--- a/demo.txt\n+++ b/demo.txt\n@@ -8,7 +8,8 @@\n"), diff);
+        assertTrue(diff.contains("-left old right\n+left a\n+b right\n"), diff);
+        assertTrue(diff.contains("@@ -21,4 +22,5 @@\n"), diff);
+        assertTrue(diff.endsWith("-old\n+a\n+b\n"), diff);
+        assertEquals(content.replace("old", "a\nb"), Files.readString(root.resolve("demo.txt")));
+    }
+
+    @Test
+    void editFile_routedPath_usesPublicPathAndNormalizesCrLf(@TempDir Path root) {
+        var route = new LocalFilesystem(root, true, 10, null);
+        tool = new FilesystemTool(new CompositeFilesystem(filesystem, Map.of("notes/", route)));
+        tool.writeFile(RT, "notes/f", "keep\r\nremove\r\nlast");
+        var edit = tool.editFile(RT, "notes/f", "remove\r\n", "", false);
+        assertEquals("notes/f", edit.getMetadata().get("file_path"));
+        assertEquals(
+                "--- a/notes/f\n"
+                        + "+++ b/notes/f\n"
+                        + "@@ -1,3 +1,2 @@\n"
+                        + " keep\n"
+                        + "-remove\n"
+                        + " last\n"
+                        + "\\ No newline at end of file\n",
+                edit.getMetadata().get("diff"));
+        verifyNoInteractions(filesystem);
+    }
+
+    @Test
+    void writeAndEditFile_largeChanges_boundDiffWithoutTruncatingFile(@TempDir Path root)
+            throws Exception {
+        tool = new FilesystemTool(new LocalFilesystem(root));
+        String large = "🌱".repeat(50000);
+        ToolResultBlock write = tool.writeFile(RT, "large", large);
+        assertEquals(large, Files.readString(root.resolve("large")));
+        ToolResultBlock edit = tool.editFile(RT, "large", large, "ok", false);
+        assertEquals("ok", Files.readString(root.resolve("large")));
+        for (var result : List.of(write, edit)) {
+            String diff = (String) result.getMetadata().get("diff");
+            assertTrue(diff.length() <= 16000);
+            assertTrue(diff.endsWith("[diff truncated]"));
+            assertTrue(diff.codePoints().noneMatch(cp -> cp >= 0xd800 && cp <= 0xdfff));
+        }
+    }
+
+    @Test
+    void globFiles_local_sortsBeforePagingAndBreaksTiesByPath(@TempDir Path root) throws Exception {
+        for (String name : List.of("z", "a", "recent")) {
+            Path file = Files.writeString(root.resolve(name), name);
+            Files.setLastModifiedTime(
+                    file, FileTime.fromMillis(name.equals("recent") ? 2000 : 1000));
+        }
+        tool = new FilesystemTool(new LocalFilesystem(root));
+        String first = textOf(tool.globFiles(RT, "*", ".", 2, 0));
+        assertTrue(first.startsWith("recent (6 bytes)\na (1 bytes)\n"), first);
+        assertTrue(first.contains("offset=2 and limit=2"), first);
+        assertEquals("z (1 bytes)", textOf(tool.globFiles(RT, "*", ".", 2, 2)));
+        assertEquals(
+                "No matching files found",
+                textOf(tool.globFiles(RT, "*", ".", 2, Integer.MAX_VALUE)));
+    }
+
+    @Test
+    void globFiles_remote_comparesInstantsAndFallsBackToPathForUnknownTimes() {
+        InMemoryStore store = new InMemoryStore();
+        List<String> ns = List.of("test");
+        store.put(ns, "/b", Map.of("content", "b"));
+        store.put(ns, "/a", Map.of("content", "a", "modified_at", "unknown"));
+        store.put(ns, "/x", Map.of("content", "x", "modified_at", "2026-01-01T08:00:00+08:00"));
+        store.put(ns, "/z", Map.of("content", "z", "modified_at", "2026-01-01T00:00:00.123Z"));
+        tool = new FilesystemTool(new RemoteFilesystem(store, ns));
+        assertEquals(
+                "/z (1 bytes)\n/x (1 bytes)\n/a (1 bytes)\n/b (1 bytes)",
+                textOf(tool.globFiles(RT, "*", "/")));
+    }
+
+    @Test
+    void globFiles_characterLimit_resumesAtFirstOmittedResult() {
+        String path = "b".repeat(9000);
+        when(filesystem.glob(RT, "*", "."))
+                .thenReturn(
+                        GlobResult.success(
+                                List.of(
+                                        FileInfo.ofFile("a".repeat(9000), 1, ""),
+                                        FileInfo.ofFile(path, 2, ""))));
+        assertTrue(textOf(tool.globFiles(RT, "*", ".", 10, null)).contains("offset=1"));
+        assertEquals(path + " (2 bytes)", textOf(tool.globFiles(RT, "*", ".", 10, 1)));
+    }
+
+    @Test
+    void globFiles_oversizedEntry_offersAnExplicitSkipOffset() {
+        String path = "a".repeat(FilesystemTool.MAX_LISTING_CHARS);
+        when(filesystem.glob(RT, "*", "."))
+                .thenReturn(
+                        GlobResult.success(
+                                List.of(
+                                        FileInfo.ofFile(path, 1, ""),
+                                        FileInfo.ofFile("next", 1, ""))));
+        String page = textOf(tool.globFiles(RT, "*", ".", 1, 0));
+        assertTrue(page.contains("skip"), page);
+        assertTrue(page.contains("offset=1"), page);
+        assertEquals("next (1 bytes)", textOf(tool.globFiles(RT, "*", ".", 1, 1)));
+    }
+
+    @Test
+    void writeAndEditFile_truncatedHunks_countAllChangedLines(@TempDir Path root) {
+        tool = new FilesystemTool(new LocalFilesystem(root));
+        var created = tool.writeFile(RT, "large", "x\n".repeat(10000));
+        var edited = tool.editFile(RT, "large", "x\n", "", true);
+        assertTrue(created.getMetadata().get("diff").toString().contains("@@ -0,0 +1,10000 @@"));
+        assertTrue(edited.getMetadata().get("diff").toString().contains("@@ -1,10000 +0,0 @@"));
+        assertEquals(10000, edited.getMetadata().get("occurrences"));
+    }
+
+    @Test
+    void globFiles_negativeOffset_rejectsBeforeSearch() {
+        var result = tool.globFiles(RT, "*", ".", null, -1);
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertErrorKind(result, ToolErrorKind.INVALID_ARGUMENT, null);
+        verifyNoInteractions(filesystem);
+    }
+
+    @Test
     void globFiles_omittedLimit_appliesServerDefaultAndReportsTruncation() {
         when(filesystem.glob(RT, "**/*.txt", "."))
                 .thenReturn(GlobResult.success(files(FilesystemTool.DEFAULT_GLOB_LIMIT + 1)));
@@ -438,6 +582,10 @@ class FilesystemToolTest {
 
             assertTrue(properties.containsKey("limit"));
             assertFalse(required.contains("limit"));
+            if (toolName.equals("glob_files")) {
+                assertTrue(properties.containsKey("offset"));
+                assertFalse(required.contains("offset"));
+            }
         }
     }
 
@@ -568,7 +716,7 @@ class FilesystemToolTest {
 
     private static List<FileInfo> files(int count) {
         return IntStream.range(0, count)
-                .mapToObj(i -> FileInfo.ofFile("file-" + i + ".txt", i, ""))
+                .mapToObj(i -> FileInfo.ofFile("file-" + i + ".txt", i, count - i))
                 .toList();
     }
 }

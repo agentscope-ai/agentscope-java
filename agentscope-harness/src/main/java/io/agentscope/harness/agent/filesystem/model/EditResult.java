@@ -21,11 +21,21 @@ package io.agentscope.harness.agent.filesystem.model;
  * @param path absolute path of edited file, {@code null} on failure
  * @param error error message on failure, {@code null} on success
  * @param occurrences number of replacements made, {@code null} on failure
+ * @param diffHunks bounded unified diff without file headers, or {@code null} if unavailable
  */
-public record EditResult(String path, String error, Integer occurrences) {
+public record EditResult(String path, String error, Integer occurrences, String diffHunks) {
+
+    /** Compatibility constructor for backends that do not provide a diff. */
+    public EditResult(String path, String error, Integer occurrences) {
+        this(path, error, occurrences, null);
+    }
 
     public static EditResult ok(String path, int occurrences) {
         return new EditResult(path, null, occurrences);
+    }
+
+    public static EditResult ok(String path, int occurrences, String diffHunks) {
+        return new EditResult(path, null, occurrences, diffHunks);
     }
 
     public static EditResult fail(String error) {

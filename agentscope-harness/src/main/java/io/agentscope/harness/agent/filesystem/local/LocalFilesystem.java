@@ -30,6 +30,7 @@ import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import io.agentscope.harness.agent.filesystem.util.UnifiedDiff;
 import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.PathPolicy;
 import java.io.BufferedReader;
@@ -533,7 +534,10 @@ public class LocalFilesystem implements AbstractFilesystem {
             int occurrences = result.occurrences();
 
             Files.writeString(resolved, newContent, StandardCharsets.UTF_8);
-            return EditResult.ok(filePath, occurrences);
+            return EditResult.ok(
+                    filePath,
+                    occurrences,
+                    UnifiedDiff.hunks(content, newContent, oldString, newString));
         } catch (IOException e) {
             return EditResult.fail("Error editing file '" + filePath + "': " + e.getMessage());
         } finally {
