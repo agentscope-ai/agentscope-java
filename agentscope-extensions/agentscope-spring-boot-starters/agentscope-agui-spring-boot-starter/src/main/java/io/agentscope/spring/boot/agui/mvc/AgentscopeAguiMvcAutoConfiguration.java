@@ -25,6 +25,8 @@ import io.agentscope.core.agui.runtime.AguiRequestBodyParser;
 import io.agentscope.core.agui.runtime.AguiRuntimeContextResolver;
 import io.agentscope.spring.boot.agui.common.AguiProperties;
 import io.agentscope.spring.boot.agui.common.ThreadSessionManager;
+import java.util.List;
+import java.util.function.BooleanSupplier;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -33,6 +35,10 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.converter.HttpMessageConverter;
+import org.springframework.http.converter.HttpMessageConverters;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerAdapter;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 /**
@@ -84,6 +90,35 @@ public class AgentscopeAguiMvcAutoConfiguration {
     }
 
     /**
+     * Registers the raw SSE JSON converter with Spring MVC ahead of the general JSON converters.
+     *
+     * <p>Uses the MVC configurer hooks instead of relying only on Boot's converter-bean
+     * collection, so the converter is also installed under {@code @EnableWebMvc} or a custom
+     * converter list. The legacy list hook covers configurers that replace the default list
+     * outright.
+     *
+     * @return the MVC configurer that installs the raw SSE JSON converter
+     */
+    @Bean
+    @ConditionalOnMissingBean(name = "aguiRawSseJsonMessageConverterConfigurer")
+    public WebMvcConfigurer aguiRawSseJsonMessageConverterConfigurer() {
+        RawSseJsonHttpMessageConverter converter = new RawSseJsonHttpMessageConverter();
+        return new WebMvcConfigurer() {
+            @Override
+            public void configureMessageConverters(HttpMessageConverters.ServerBuilder builder) {
+                builder.addCustomConverter(converter);
+            }
+
+            @Override
+            @SuppressWarnings({"deprecation", "removal"})
+            public void extendMessageConverters(List<HttpMessageConverter<?>> converters) {
+                converters.removeIf(RawSseJsonHttpMessageConverter.class::isInstance);
+                converters.add(0, converter);
+            }
+        };
+    }
+
+    /**
      * Creates the AG-UI MVC controller bean.
      *
      * @param registry The agent registry
@@ -100,7 +135,8 @@ public class AgentscopeAguiMvcAutoConfiguration {
             ObjectProvider<AgentEventConverter> eventConvertersProvider,
             ObjectProvider<AguiEventEnricher> eventEnrichersProvider,
             ObjectProvider<AguiRuntimeContextResolver> runtimeContextResolverProvider,
-            ObjectProvider<AguiAgentAdapterFactory> adapterFactoryProvider) {
+            ObjectProvider<AguiAgentAdapterFactory> adapterFactoryProvider,
+            ObjectProvider<RequestMappingHandlerAdapter> handlerAdapterProvider) {
         AguiAdapterConfig config =
                 AguiAdapterConfig.builder()
                         .toolMergeMode(props.getDefaultToolMergeMode())
@@ -122,10 +158,21 @@ public class AgentscopeAguiMvcAutoConfiguration {
                 .agentIdHeader(props.getAgentIdHeader())
                 .sseTimeout(props.getSseTimeout())
                 .interruptOnDisconnect(props.isInterruptOnDisconnect())
+                .streamToolCallResultJson(rawSseJsonStreamingAvailable(handlerAdapterProvider))
                 .runtimeContextResolver(runtimeContextResolverProvider.getIfAvailable())
                 .adapterFactory(adapterFactoryProvider.getIfAvailable())
                 .config(config)
                 .build();
+    }
+
+    private static BooleanSupplier rawSseJsonStreamingAvailable(
+            ObjectProvider<RequestMappingHandlerAdapter> handlerAdapterProvider) {
+        return () -> {
+            RequestMappingHandlerAdapter adapter = handlerAdapterProvider.getIfUnique();
+            return adapter != null
+                    && adapter.getMessageConverters().stream()
+                            .anyMatch(RawSseJsonHttpMessageConverter.class::isInstance);
+        };
     }
 
     /**
