@@ -22,12 +22,16 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.TaskContextProjection;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.Task;
+import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
@@ -378,16 +382,17 @@ class TaskToolsTest {
                         .build();
         AgentState legacy =
                 AgentState.builder()
-                        .tasksContext(
-                                new io.agentscope.core.state.TaskContextState(
-                                        List.of(dup1, dup2, other)))
+                        .tasksContext(new TaskContextState(List.of(dup1, dup2, other)))
                         .build();
         AgentState restored =
                 JsonUtils.getJsonCodec()
                         .fromJson(JsonUtils.getJsonCodec().toJson(legacy), AgentState.class);
         long revBefore = restored.getTasksContext().getRevision();
 
-        // Updating or deleting the ambiguous duplicate ID is rejected without mutating state.
+        // Reading, updating, or deleting the ambiguous duplicate ID is rejected cleanly.
+        assertTrue(
+                assertText(taskTools.taskGet("dup-1", restored), ToolResultState.ERROR)
+                        .contains("Ambiguous duplicate task ID"));
         assertTrue(
                 assertText(
                                 taskTools.taskUpdate(
@@ -592,6 +597,51 @@ class TaskToolsTest {
         taskTools.taskUpdate("2", null, null, "completed", "agent-2", null, null, null, state);
         assertEquals(revAfterGranular + 2, state.getTasksContext().getRevision());
         assertEquals("agent-2", findTask(state, "2").getOwner());
+    }
+
+    @Test
+    void taskToolsMutationInvalidatesTodoWriteReceiptInProjection() {
+        AgentState state = AgentState.builder().build();
+        List<TodoItem> initial = List.of(new TodoItem("Step 1", "in_progress", null));
+        ToolResultBlock receipt = todoTools.write(initial, state);
+
+        List<Msg> history =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.ASSISTANT)
+                                .content(
+                                        ToolUseBlock.builder()
+                                                .id("call-todo-1")
+                                                .name("todo_write")
+                                                .input(Map.of("todos", initial))
+                                                .build())
+                                .build(),
+                        Msg.builder()
+                                .role(MsgRole.TOOL)
+                                .content(
+                                        ToolResultBlock.builder()
+                                                .id("call-todo-1")
+                                                .name("todo_write")
+                                                .output(receipt.getOutput())
+                                                .metadata(receipt.getMetadata())
+                                                .state(receipt.getState())
+                                                .build())
+                                .build());
+
+        // While todo_write receipt matches revision 1, projection omits redundant <TASK_STATE>.
+        List<Msg> beforeMutation =
+                TaskContextProjection.project(history, state.getTasksContext(), false);
+        assertEquals(history.size(), beforeMutation.size());
+
+        // Granular TaskCreate advances revision, invalidating the stale todo_write receipt so
+        // TaskContextProjection emits an up-to-date <TASK_STATE> containing the new task.
+        taskTools.taskCreate("Step 2", "Follow-up step", null, state);
+        List<Msg> afterMutation =
+                TaskContextProjection.project(history, state.getTasksContext(), false);
+        assertEquals(history.size() + 1, afterMutation.size());
+        String projected = afterMutation.get(afterMutation.size() - 1).getTextContent();
+        assertTrue(projected.contains("<TASK_STATE revision=\"2\">"));
+        assertTrue(projected.contains("Step 2"));
     }
 
     @Test

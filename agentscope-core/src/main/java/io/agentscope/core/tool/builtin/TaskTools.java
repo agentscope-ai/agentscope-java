@@ -56,7 +56,12 @@ public class TaskTools {
             - When the user provides multiple tasks or explicitly requests a task list
             - To capture newly discovered follow-up tasks during execution
 
+            ## When NOT to Use This Tool
+            - Skip for a single straightforward task (<3 trivial steps)
+            - Skip for purely conversational or informational requests where tracking adds no value
+
             ## Tips
+            - Use clear, actionable subjects in imperative form and describe what needs to be done.
             - Check `TaskList` first to avoid creating duplicate tasks.
             - After creating tasks, use `TaskUpdate` to set up dependencies (`add_blocks` /
               `add_blocked_by`), claim ownership (`owner`), or transition status.
@@ -77,6 +82,11 @@ public class TaskTools {
             List summary entries for tasks in the current session, optionally filtered by status
             (`pending`, `in_progress`, or `completed`).
 
+            ## When to Use This Tool
+            - To find available tasks (`pending`, unowned, and not blocked) or check overall progress
+            - After completing a task, to check for newly unblocked work
+            - Prefer working on available tasks in ID order (lowest ID first)
+
             Returns each task's ID, status, subject, owner (if assigned), and blocking task IDs.
             Use `TaskGet` with a specific task ID to inspect full details.
             """;
@@ -85,11 +95,20 @@ public class TaskTools {
             """
             Update one or more fields of an existing task by ID.
 
+            ## Completion & Status Rules
+            - Status progresses `pending` -> `in_progress` -> `completed` (or `deleted` to remove).
+            - At most one task may be `in_progress` at a time.
+            - ONLY mark a task `completed` when it is fully accomplished; never mark `completed` if
+              tests are failing, implementation is partial, or unresolved errors/blockers remain
+              (keep it `in_progress` and add a follow-up task for the blocker instead).
+            - Read a task's latest state with `TaskGet` before updating when staleness is possible.
+
             ## Fields You Can Update
-            - **status**: `pending`, `in_progress`, `completed`, or `deleted`. At most one task may
-              be `in_progress` at a time. Marking a task `completed` automatically removes its ID
-              from all downstream tasks' `blockedBy` lists. Setting `deleted` permanently removes
-              the task and strips its ID from every other task's `blocks` and `blockedBy` lists.
+            - **status**: `pending`, `in_progress`, `completed`, or `deleted`. Marking a task
+              `completed` automatically removes its ID from all downstream tasks' `blockedBy` lists;
+              reopening a completed task restores those reverse dependencies. Setting `deleted`
+              permanently removes the task and strips its ID from every other task's `blocks` and
+              `blockedBy` lists.
             - **subject**: New title for the task.
             - **description**: New detailed description.
             - **owner**: Claim or reassign the task owner (blank clears owner).
@@ -191,8 +210,13 @@ public class TaskTools {
         Task found = null;
         for (Task task : state.getTasksContext().getTasks()) {
             if (taskId.equals(task.getId())) {
+                if (found != null) {
+                    return ToolResultBlock.error(
+                            "Ambiguous duplicate task ID (id="
+                                    + taskId
+                                    + "); cannot safely retrieve a single task.");
+                }
                 found = task;
-                break;
             }
         }
         if (found == null) {
