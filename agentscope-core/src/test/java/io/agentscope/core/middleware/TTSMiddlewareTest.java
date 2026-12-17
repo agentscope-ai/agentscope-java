@@ -363,4 +363,43 @@ class TTSMiddlewareTest {
                 .verify(TIMEOUT);
         assertEquals(List.of(first, "tail"), spoken);
     }
+
+    @Test
+    void rejectedConnectionDoesNotCloseAnotherSession() {
+        var closed = new AtomicBoolean();
+        var tts =
+                new TTSModel() {
+                    @Override
+                    public boolean stream() {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean supportsRealtime() {
+                        return true;
+                    }
+
+                    @Override
+                    public Mono<Void> connect() {
+                        return Mono.error(new IllegalStateException("already connected"));
+                    }
+
+                    @Override
+                    public Mono<Void> close() {
+                        return Mono.fromRunnable(() -> closed.set(true));
+                    }
+
+                    @Override
+                    public Flux<TTSResponse> synthesize(String text) {
+                        throw new AssertionError();
+                    }
+                };
+        var text = new TextBlockDeltaEvent("r", "b", "Hello!");
+        StepVerifier.create(speak(tts, Flux.just(text)))
+                .expectNext(text)
+                .expectNextMatches(TTSSynthesisFailedEvent.class::isInstance)
+                .expectComplete()
+                .verify(TIMEOUT);
+        assertFalse(closed.get());
+    }
 }

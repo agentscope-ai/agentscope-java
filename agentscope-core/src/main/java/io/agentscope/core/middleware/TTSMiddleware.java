@@ -94,10 +94,9 @@ public final class TTSMiddleware implements MiddlewareBase {
     private Flux<TTSResponse> synthesize(String text) {
         if (!model.supportsRealtime()) return model.synthesize(text);
         return Flux.usingWhen(
-                Mono.just(model),
+                Mono.defer(model::connect).thenReturn(model),
                 session ->
-                        Mono.defer(session::connect)
-                                .then(Mono.defer(() -> session.push(text)))
+                        Mono.defer(() -> session.push(text))
                                 .thenMany(Flux.defer(() -> session.synthesize(null))),
                 TTSModel::close);
     }
