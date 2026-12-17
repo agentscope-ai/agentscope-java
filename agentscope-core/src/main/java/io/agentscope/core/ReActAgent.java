@@ -7468,6 +7468,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             copy.flatMaxRetries = this.flatMaxRetries;
             copy.flatFallbackModel = this.flatFallbackModel;
             copy.flatFailoverListener = this.flatFailoverListener;
+            copy.flatFallbackModels = this.flatFallbackModels;
             copy.flatStopOnReject = this.flatStopOnReject;
             copy.stateStore = this.stateStore;
             copy.conflictPolicy = this.conflictPolicy;
