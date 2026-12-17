@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.model.asr;
 
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 /** Speech recognition from encoded audio, without a public file URL. */
@@ -31,4 +32,24 @@ public interface ASRModel {
      * @return one transcript, or an error if input or transcription fails
      */
     Mono<ASRResponse> transcribe(byte[] audio, String filename);
+
+    /** Opens a live recognition session. */
+    default Mono<Void> connect() {
+        return Mono.error(new UnsupportedOperationException("Batch ASR"));
+    }
+
+    /** Sends a chunk of PCM to an open session. */
+    default Mono<Void> push(byte[] audio) {
+        return Mono.error(new UnsupportedOperationException("Batch ASR"));
+    }
+
+    /** Finishes the session, optionally sending one last chunk. Partial results are cumulative. */
+    default Flux<ASRResponse> transcribe(byte[] audio) {
+        return Flux.error(new UnsupportedOperationException("Batch ASR"));
+    }
+
+    /** Releases a live session. */
+    default Mono<Void> close() {
+        return Mono.empty();
+    }
 }

@@ -18,11 +18,17 @@ package io.agentscope.core.model.asr;
 import java.util.Objects;
 
 /**
- * A completed transcription.
+ * A partial or completed transcription.
+ * @param isLast whether recognition is complete
  * @param text recognized speech, possibly empty for silence
  * @param usage provider metrics, or null when omitted
  */
-public record ASRResponse(String text, ASRUsage usage) {
+public record ASRResponse(String text, ASRUsage usage, boolean isLast) {
+    /** Batch results are always final. */
+    public ASRResponse(String text, ASRUsage usage) {
+        this(text, usage, true);
+    }
+
     public ASRResponse {
         Objects.requireNonNull(text, "text");
     }

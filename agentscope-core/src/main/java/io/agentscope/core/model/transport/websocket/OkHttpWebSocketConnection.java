@@ -116,6 +116,15 @@ public class OkHttpWebSocketConnection<T> implements WebSocketConnection<T> {
 
     @Override
     public Mono<Void> send(T data) {
+        return sendFrame(data);
+    }
+
+    @Override
+    public Mono<Void> sendBinary(byte[] data) {
+        return sendFrame(data);
+    }
+
+    private Mono<Void> sendFrame(Object data) {
         return Mono.<Void>create(
                         sink -> {
                             if (webSocket == null || closed.get()) {
