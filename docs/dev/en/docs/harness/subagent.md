@@ -126,6 +126,8 @@ The parent creates a subagent with `agent_spawn`; the key knob is `timeout_secon
 - `timeout_seconds > 0` (default 30, max 600) — **synchronous** call; the parent blocks on this step, result returns as the tool result. By default, when the wait expires the in-flight run is **promoted** to a background task (`status: timeout_promoted` + `task_id`) and keeps running.
 - `timeout_seconds = 0` — **background** call; returns a `task_id` immediately, subagent runs in the background.
 
+When a synchronous local subagent asks for tool permission, the parent pauses with `PERMISSION_ASKING`. Use the child tool calls from `RequireUserConfirmEvent` or the message returned by `call()`. Send the corresponding `ConfirmResult` list in `Msg.METADATA_CONFIRM_RESULTS` to the same parent session. The original child handles approval or denial before the parent receives the delegation result.
+
 Both `agent_spawn` and `agent_send` accept the optional boolean `wake_on_completion` per task.
 
 - Omit it to inherit the host's behavior. Existing task records without the field do the same.
