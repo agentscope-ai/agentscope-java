@@ -53,18 +53,20 @@ public class TaskTools {
 
             ## When to Use This Tool
             - Complex multi-step tasks (3+ distinct steps) or non-trivial planning work
-            - When the user provides multiple tasks or explicitly requests a task list
+            - When the user provides multiple tasks, new requirements, or explicitly requests a
+              task list
             - To capture newly discovered follow-up tasks during execution
 
             ## When NOT to Use This Tool
             - Skip for a single straightforward task (<3 trivial steps)
             - Skip for purely conversational or informational requests where tracking adds no value
 
-            ## Tips
+            ## Workflow & Tips
             - Use clear, actionable subjects in imperative form and describe what needs to be done.
             - Check `TaskList` first to avoid creating duplicate tasks.
-            - After creating tasks, use `TaskUpdate` to set up dependencies (`add_blocks` /
-              `add_blocked_by`), claim ownership (`owner`), or transition status.
+            - Use `TaskUpdate` to mark a task `in_progress` before starting work, update it to
+              `completed` promptly once finished, set dependencies (`add_blocks` /
+              `add_blocked_by`), or claim ownership (`owner`).
             """;
 
     private static final String TASK_GET_DESCRIPTION =
@@ -72,8 +74,12 @@ public class TaskTools {
             Retrieve a single task by its ID from the session task list, returning full details
             including subject, status, description, owner, blocks, blockedBy, and metadata.
 
+            ## When to Use This Tool
+            - Before starting work on a task, to read its complete requirements and context
+            - To inspect upstream and downstream dependencies (`blockedBy` and `blocks`)
+
             ## Tips
-            - Verify a task's `blockedBy` list is empty before starting work on it.
+            - Verify a task's `blockedBy` list is empty before beginning work on it.
             - Use `TaskList` to view all tasks in summary form.
             """;
 
@@ -85,7 +91,8 @@ public class TaskTools {
             ## When to Use This Tool
             - To find available tasks (`pending`, unowned, and not blocked) or check overall progress
             - After completing a task, to check for newly unblocked work
-            - Prefer working on available tasks in ID order (lowest ID first)
+            - Prefer working on available tasks in list order unless dependencies or priorities
+              dictate otherwise
 
             Returns each task's ID, status, subject, owner (if assigned), and blocking task IDs.
             Use `TaskGet` with a specific task ID to inspect full details.
@@ -99,9 +106,11 @@ public class TaskTools {
             - Status progresses `pending` -> `in_progress` -> `completed` (or `deleted` to remove).
             - At most one task may be `in_progress` at a time.
             - ONLY mark a task `completed` when it is fully accomplished; never mark `completed` if
-              tests are failing, implementation is partial, or unresolved errors/blockers remain
-              (keep it `in_progress` and add a follow-up task for the blocker instead).
-            - Read a task's latest state with `TaskGet` before updating when staleness is possible.
+              tests are failing, implementation is partial, or unresolved errors/blockers remain.
+            - If a task is blocked or needs a follow-up task first, either keep it `in_progress`
+              while resolving in place, or return it to `pending` before marking another task
+              `in_progress`.
+            - Read a task's latest state with `TaskGet` before updating it.
 
             ## Fields You Can Update
             - **status**: `pending`, `in_progress`, `completed`, or `deleted`. Marking a task
@@ -494,7 +503,7 @@ public class TaskTools {
             updatedFields.add("status");
             if (parsedStatus == Task.State.COMPLETED) {
                 for (MutableTask other : working) {
-                    other.blockedBy.remove(taskId);
+                    other.blockedBy.removeIf(taskId::equals);
                 }
             } else if (wasCompleted) {
                 for (String blockedId : target.blocks) {

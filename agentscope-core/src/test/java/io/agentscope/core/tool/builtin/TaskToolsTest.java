@@ -512,6 +512,33 @@ class TaskToolsTest {
     }
 
     @Test
+    void completingTaskRemovesDuplicateBlockerReferencesFromLegacyState() {
+        Task blocker =
+                Task.builder()
+                        .id("1")
+                        .subject("Blocker")
+                        .description("Upstream")
+                        .blocks(List.of("2", "2"))
+                        .build();
+        Task dependent =
+                Task.builder()
+                        .id("2")
+                        .subject("Dependent")
+                        .description("Downstream")
+                        .blockedBy(List.of("1", "1"))
+                        .build();
+        AgentState state =
+                AgentState.builder()
+                        .tasksContext(new TaskContextState(List.of(blocker, dependent)))
+                        .build();
+
+        assertText(
+                taskTools.taskUpdate("1", null, null, "completed", null, null, null, null, state),
+                ToolResultState.SUCCESS);
+        assertEquals(List.of(), findTask(state, "2").getBlockedBy());
+    }
+
+    @Test
     void completingTaskAutoUnblocksDependents() {
         AgentState state = AgentState.builder().build();
         taskTools.taskCreate("Task 1", "D1", null, state);
