@@ -23,6 +23,7 @@ import io.agentscope.core.state.Task;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -91,8 +92,8 @@ public class TaskTools {
             ## When to Use This Tool
             - To find available tasks (`pending`, unowned, and not blocked) or check overall progress
             - After completing a task, to check for newly unblocked work
-            - Prefer working on available tasks in list order unless dependencies or priorities
-              dictate otherwise
+            - Prefer available tasks in list order unless dependencies dictate otherwise; use
+              `TaskGet` to inspect additional metadata such as priority
 
             Returns each task's ID, status, subject, owner (if assigned), and blocking task IDs.
             Use `TaskGet` with a specific task ID to inspect full details.
@@ -103,13 +104,16 @@ public class TaskTools {
             Update one or more fields of an existing task by ID.
 
             ## Completion & Status Rules
-            - Status progresses `pending` -> `in_progress` -> `completed` (or `deleted` to remove).
+            - Valid statuses are `pending`, `in_progress`, and `completed` (or `deleted` to remove).
+              The typical progression is `pending` -> `in_progress` -> `completed`.
             - At most one task may be `in_progress` at a time.
+            - Before setting a task to `in_progress`, verify its `blockedBy` list is empty.
             - ONLY mark a task `completed` when it is fully accomplished; never mark `completed` if
               tests are failing, implementation is partial, or unresolved errors/blockers remain.
-            - If a task is blocked or needs a follow-up task first, either keep it `in_progress`
-              while resolving in place, or return it to `pending` before marking another task
-              `in_progress`.
+            - If an `in_progress` task becomes blocked, do not mark it `completed`. Either keep it
+              `in_progress` while resolving the blocker in place, or create/identify the follow-up
+              task, record it with `add_blocked_by`, and then return the blocked task to `pending`
+              before marking another task `in_progress`.
             - Read a task's latest state with `TaskGet` before updating it.
 
             ## Fields You Can Update
@@ -123,8 +127,10 @@ public class TaskTools {
             - **owner**: Claim or reassign the task owner (blank clears owner).
             - **metadata**: Key-level merge into existing metadata; set a key to `null` to delete
               that key.
-            - **add_blocks**: Task IDs that cannot start until this task completes.
-            - **add_blocked_by**: Task IDs that must complete before this task can start.
+            - **add_blocks**: Task IDs that cannot start until this task completes. Dependency IDs
+              must reference existing tasks and must not reference the task itself.
+            - **add_blocked_by**: Task IDs that must complete before this task can start. Dependency
+              IDs must reference existing tasks and must not reference the task itself.
             """;
 
     /**
@@ -427,6 +433,24 @@ public class TaskTools {
             }
         }
 
+        if (subject != null && subject.isBlank()) {
+            return ToolResultBlock.error("Task subject must not be blank.");
+        }
+
+        String depError =
+                validateDependencyIds(taskId, addBlocks, idToIndex.keySet(), duplicateIds);
+        if (depError != null) {
+            return ToolResultBlock.error(depError);
+        }
+        depError = validateDependencyIds(taskId, addBlockedBy, idToIndex.keySet(), duplicateIds);
+        if (depError != null) {
+            return ToolResultBlock.error(depError);
+        }
+
+        if (hasNullKey(metadata)) {
+            return ToolResultBlock.error("Task metadata must not contain null keys.");
+        }
+
         if (deleteRequested) {
             List<Task> remaining = new ArrayList<>(existing.size() - 1);
             for (int i = 0; i < existing.size(); i++) {
@@ -451,10 +475,6 @@ public class TaskTools {
             return success("Task (id=" + taskId + ") has been deleted.");
         }
 
-        if (subject != null && subject.isBlank()) {
-            return ToolResultBlock.error("Task subject must not be blank.");
-        }
-
         if (parsedStatus == Task.State.IN_PROGRESS) {
             for (int i = 0; i < existing.size(); i++) {
                 Task other = existing.get(i);
@@ -465,20 +485,6 @@ public class TaskTools {
                                     + " is already in_progress).");
                 }
             }
-        }
-
-        String depError =
-                validateDependencyIds(taskId, addBlocks, idToIndex.keySet(), duplicateIds);
-        if (depError != null) {
-            return ToolResultBlock.error(depError);
-        }
-        depError = validateDependencyIds(taskId, addBlockedBy, idToIndex.keySet(), duplicateIds);
-        if (depError != null) {
-            return ToolResultBlock.error(depError);
-        }
-
-        if (hasNullKey(metadata)) {
-            return ToolResultBlock.error("Task metadata must not contain null keys.");
         }
 
         List<MutableTask> working = new ArrayList<>(existing.size());
@@ -589,18 +595,18 @@ public class TaskTools {
     }
 
     private static String nextSequentialId(List<Task> existing) {
-        long maxNumeric = 0;
+        BigInteger maxNumeric = BigInteger.ZERO;
         for (Task t : existing) {
             try {
-                long parsed = Long.parseLong(t.getId());
-                if (parsed > maxNumeric) {
+                BigInteger parsed = new BigInteger(t.getId());
+                if (parsed.compareTo(maxNumeric) > 0) {
                     maxNumeric = parsed;
                 }
             } catch (NumberFormatException ignored) {
                 // Ignore non-numeric IDs (e.g. legacy UUIDs from todo_write).
             }
         }
-        return String.valueOf(maxNumeric + 1);
+        return maxNumeric.add(BigInteger.ONE).toString();
     }
 
     private static Map<String, Object> sanitizeCreateMetadata(Map<String, Object> metadata) {

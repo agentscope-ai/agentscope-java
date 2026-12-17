@@ -80,6 +80,56 @@ class TaskToolsTest {
     }
 
     @Test
+    void createHandlesLongMaxValueIdWithoutOverflow() {
+        Task maxTask =
+                Task.builder()
+                        .id(String.valueOf(Long.MAX_VALUE))
+                        .subject("Max ID task")
+                        .description("Large ID")
+                        .build();
+        Task minTask =
+                Task.builder()
+                        .id(String.valueOf(Long.MIN_VALUE))
+                        .subject("Min ID task")
+                        .description("Negative ID")
+                        .build();
+        AgentState state =
+                AgentState.builder()
+                        .tasksContext(new TaskContextState(List.of(maxTask, minTask)))
+                        .build();
+
+        assertText(
+                taskTools.taskCreate("Next task", "Should not overflow", null, state),
+                ToolResultState.SUCCESS);
+
+        List<Task> tasks = state.getTasksContext().getTasks();
+        assertEquals(3, tasks.size());
+        assertEquals("9223372036854775808", tasks.get(2).getId());
+    }
+
+    @Test
+    void deleteWithInvalidCompanionArgumentsFailsWithoutDeleting() {
+        AgentState state = AgentState.builder().build();
+        taskTools.taskCreate("Task 1", "D1", null, state);
+        long revBefore = state.getTasksContext().getRevision();
+
+        assertEquals(
+                ToolResultState.ERROR,
+                taskTools
+                        .taskUpdate(
+                                "1", null, null, "deleted", null, null, List.of("999"), null, state)
+                        .getState());
+        assertEquals(
+                ToolResultState.ERROR,
+                taskTools
+                        .taskUpdate("1", "   ", null, "deleted", null, null, null, null, state)
+                        .getState());
+
+        assertEquals(revBefore, state.getTasksContext().getRevision());
+        assertNotNull(findTask(state, "1"));
+    }
+
+    @Test
     void createIgnoresNonNumericLegacyIdsWhenComputingNextId() {
         AgentState state = AgentState.builder().build();
         todoTools.write(List.of(new TodoItem("Legacy UUID task", "pending", null)), state);
