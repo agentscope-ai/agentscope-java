@@ -54,6 +54,22 @@ GenerateOptions.builder()
 
 Unsupported values and combinations are rejected by the Gemini API.
 
+## Function tool parameters
+
+The Gemini formatter sends local tools through `parametersJsonSchema`. It inlines local
+references and combines compatible `allOf` constraints without changing your `ToolSchema`.
+Like AgentScope's input validator, the formatter uses JSON Schema Draft 2020-12. It removes
+the OpenAPI-only `nullable` annotation without changing `required` or widening the type.
+To allow null, use an explicit type such as `type: ["string", "null"]`.
+
+Keep the root type as `object`. For conditional parameters, put self-contained alternatives
+inside a nested property. Gemini can ignore union branches alongside `properties`.
+
+Only disjoint `oneOf` alternatives can become `anyOf`, and only uniform tuples with a
+compatible tail can use a single `items` schema. Recursive references, other declared dialects and
+opaque structured extensions are passed through unchanged. If your endpoint rejects one of these schemas,
+simplify the tool declaration rather than relying on the formatter to widen it.
+
 ## Server-side tools
 
 Gemini built-in tools run on the model provider instead of the local AgentScope toolkit. Build a
