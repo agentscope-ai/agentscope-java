@@ -17,6 +17,7 @@ package io.agentscope.core.sop.state;
 
 import com.fasterxml.jackson.annotation.JsonAnyGetter;
 import com.fasterxml.jackson.annotation.JsonAnySetter;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
@@ -40,15 +41,45 @@ import java.util.Objects;
  */
 public class SopStepRunState {
 
-    private SopPhase phase = SopPhase.PENDING;
+    private volatile SopPhase phase = SopPhase.PENDING;
     private List<Msg> given = List.of();
     private List<ContentBlock> submission;
+    private volatile PendingReply pendingReply;
+    private boolean agentPaused;
     private final List<VerificationResult> verifications = new ArrayList<>();
 
     @JsonAnyGetter
     @JsonAnySetter
     @JsonDeserialize(contentUsing = ExtraFieldReader.class)
     private final Map<String, Object> extraFields = new LinkedHashMap<>();
+
+    /** The request and session that own a paused attempt, even after a save and reload. */
+    public record PendingReply(
+            String replyId,
+            boolean confirmation,
+            String userId,
+            String sessionId,
+            String threadId) {}
+
+    /** Older snapshots and steps that are not waiting have no pending request. */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public PendingReply getPendingReply() {
+        return pendingReply;
+    }
+
+    public void setPendingReply(PendingReply pendingReply) {
+        this.pendingReply = pendingReply;
+    }
+
+    /** Resume the active agent without adding a second copy of its instructions. */
+    @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+    public boolean isAgentPaused() {
+        return agentPaused;
+    }
+
+    public void setAgentPaused(boolean agentPaused) {
+        this.agentPaused = agentPaused;
+    }
 
     public SopPhase getPhase() {
         return phase;
@@ -156,12 +187,21 @@ public class SopStepRunState {
                 && phase == other.phase
                 && given.equals(other.given)
                 && Objects.equals(submission, other.submission)
+                && Objects.equals(pendingReply, other.pendingReply)
+                && agentPaused == other.agentPaused
                 && verifications.equals(other.verifications)
                 && extraProperties().equals(other.extraProperties());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(phase, given, submission, verifications, extraProperties());
+        return Objects.hash(
+                phase,
+                given,
+                submission,
+                pendingReply,
+                agentPaused,
+                verifications,
+                extraProperties());
     }
 }

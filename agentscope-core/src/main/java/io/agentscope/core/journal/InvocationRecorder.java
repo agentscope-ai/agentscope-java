@@ -111,6 +111,7 @@ public final class InvocationRecorder {
     private final Set<String> inputMessages = new HashSet<>();
     private final Disposable heartbeat;
     private final JournalProjection initial;
+    private final Set<String> initialInteractionIds;
     private final JournalExporter exporter;
     private static final Logger LOGGER = LoggerFactory.getLogger(InvocationRecorder.class);
 
@@ -133,6 +134,7 @@ public final class InvocationRecorder {
         this.writer = log.acquire(runId, LEASE);
         try {
             var history = new InvocationHistory(turnId);
+            var interactions = new LinkedHashMap<String, JournalEvent>();
             long recoveryAfter = log.recoveryPosition();
             initial =
                     JournalProjection.read(
@@ -143,6 +145,7 @@ public final class InvocationRecorder {
                                             "Run ID already used; prepare a new execution to"
                                                     + " resume");
                                 history.accept(event);
+                                ThreadInteractions.apply(interactions, event);
                                 if (recoveryAfter > 0 && event.seq() == recoveryAfter + 1) {
                                     var baseline = log.materialize(event).data().get("stateJson");
                                     if (!(baseline instanceof String state))
@@ -155,6 +158,7 @@ public final class InvocationRecorder {
                                 for (var message : ThreadHistory.messages(log, event))
                                     recordedMessages.add(message.getId());
                             });
+            initialInteractionIds = Set.copyOf(interactions.keySet());
             durableSeq = initial.asOfSeq();
             if (!initial.uncertainToolCalls().isEmpty())
                 throw new JournalException(
@@ -341,6 +345,14 @@ public final class InvocationRecorder {
 
     public JournalProjection initial() {
         return initial;
+    }
+
+    /**
+     * Requests still open at the same committed prefix as {@link #initial()}.
+     * @hidden
+     */
+    public Set<String> initialInteractionIds() {
+        return initialInteractionIds;
     }
 
     /**

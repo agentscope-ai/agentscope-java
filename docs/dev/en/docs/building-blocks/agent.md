@@ -720,7 +720,7 @@ System.out.println(state.getSubmission());
 System.out.println(state.getVerifications());
 ```
 
-Each subscription runs one attempt. The stream forwards progress events and stores the agents' structured results in the step state. On approval, the phase becomes `COMPLETED` and the submission stays available. Omit the verifier to accept a structured handover automatically.
+Calling `SopStep` directly runs at most one attempt per subscription. The stream forwards progress events and stores the agents' structured results in the step state. On approval, the phase becomes `COMPLETED` and the submission stays available. Omit the verifier to accept a structured handover automatically.
 
 On rejection, the phase returns to `PENDING`. The step clears the submission and keeps the feedback in `getVerifications()`. Calling the step again with the same state includes the last critique and the attempt number in the executor's instructions. The step does not retry on its own.
 
@@ -729,6 +729,7 @@ On rejection, the phase returns to `PENDING`. The step clears the submission and
 Reuse the `Sop` definition and create a new `SopEngine` for each run. In this CLI example, `writer` and `reviewer` are separate `ReActAgent` instances. Each executes one step in the supplied `RuntimeContext` (`ctx`).
 
 ```java
+import io.agentscope.core.event.CustomEvent;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.sop.Sop;
 import io.agentscope.core.sop.SopAgent;
@@ -743,12 +744,36 @@ var sop = new Sop("Sales report", List.of(draft, edit));
 var engine = new SopEngine(sop);
 
 engine.streamEvents(new SopInput.Messages(List.of(new UserMessage("Sales totaled EUR 580."))), ctx)
+        .doOnNext(event -> {
+            if (event instanceof CustomEvent signal) {
+                System.out.println(signal.getName() + " " + signal.getValue());
+            }
+        })
         .blockLast();
 System.out.println(engine.phase());
 System.out.println(engine.state().steps().get(1).getSubmission());
 ```
 
-The first step receives the original request. For each later step, the engine forwards only the preceding step's accepted submission. An agent reused across steps retains its own session history. A rejection, pause, or failure prevents the next step from starting.
+The first step receives the original request. For each later step, the engine forwards only the preceding step's accepted submission. An agent reused across steps retains its own session history. The engine assigns a new `runId` to each `ReActAgent` invocation, including retries, while keeping the same user, session and thread.
+
+After a rejection, the engine **retries only the current step** and includes the latest feedback. The fifth `SopStep` constructor argument, `maxAttempts`, defaults to 3 including the first attempt. A final rejection sets the step to `FAILED` and stops the run. Exceptions propagate to the caller without triggering a retry.
+
+The example prints two kinds of `CustomEvent` that track **step progress**.
+
+- `SOP_STEP_STARTED` carries the step name (`step`) and the attempt number (`attempt`, starting at 1). Resuming a paused attempt keeps its number.
+- `SOP_STEP_ENDED` carries `step` and the updated `phase` in lowercase. For example, two consecutive rejections with `maxAttempts` set to 2 produce `pending` and then `failed`. The state already reflects that outcome when the event arrives.
+
+When a step needs user confirmation or an external tool result, it enters `AWAITING` and the stream ends. To **resume the step**, use the current request's `replyId` to construct a `SopInput.Confirmations` or `SopInput.ExternalResults` reply. Subscribe to `engine.streamEvents(reply, ctx)` with the same context. Only the waiting executor or verifier resumes. If the verifier paused, the executor's submission stays available.
+
+To abandon a waiting tool request, subscribe to `engine.streamEvents(new SopInput.Interrupt(), ctx)`. The step clears its submission and returns to `PENDING` without consuming an attempt. It stays idle until you subscribe to `engine.streamEvents(ctx)`. Use `new SopInput.Interrupt(replyId)` to target a specific request. This ID is required when the saved step predates request tracking.
+
+You can also interrupt a running step with `new SopInput.Interrupt()`. If you interrupt from the `SOP_STEP_STARTED` listener, the step stays idle and keeps its attempt number. Interrupting a queued call leaves other calls in the same session running. The engine stops before starting the next step. Interrupting cannot undo work that a tool has already performed.
+
+If middleware or the execution host pauses a step, subscribe to `engine.streamEvents(ctx)` to continue it. The pause does not count as a rejection. If middleware stopped a tool reply before the agent accepted it, the step stays in `AWAITING` and you can submit the same reply again.
+
+To save progress, read `engine.state()` when you receive `SOP_STEP_ENDED` and serialize it then. The engine rejects snapshots containing a step that is still `RUNNING`. If a connection drops while you submit a reply, check the saved request before retrying. A successful write can outlive the connection.
+
+To restore saved progress, pass the stored `SopRunState` to `new SopEngine(sop, restoredState)`. Keep the same steps in the same order and restore each agent's conversation separately. The engine skips completed steps. Use the original user, session and thread for the entire run, including after an interruption. Load older snapshots without an owner only from storage scoped to the original session.
 
 ## More capabilities
 

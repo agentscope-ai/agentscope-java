@@ -35,6 +35,8 @@ import static org.mockito.Mockito.when;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.ConfirmResult;
+import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.RequestStopEvent;
 import io.agentscope.core.event.RequireExternalExecutionEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
@@ -47,13 +49,20 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.sop.state.SopStepRunState;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
 import reactor.test.publisher.PublisherProbe;
+import reactor.test.publisher.TestPublisher;
 
 class SopStepTest {
 
@@ -212,6 +221,52 @@ class SopStepTest {
     }
 
     @Test
+    void cancelledReviewCannotOverwriteTheNextVerdict() throws Exception {
+        var first = TestPublisher.<AgentEvent>create();
+        var settling = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(writer.streamEvents(any(), eq(Handover.class), same(context)))
+                .thenReturn(Flux.just(handover("draft")));
+        when(reviewer.streamEvents(any(), eq(Verdict.class), same(context)))
+                .thenReturn(first.flux())
+                .thenReturn(Flux.just(result(Map.of("passed", true))));
+        when(reviewer.getName())
+                .thenAnswer(
+                        ignored -> {
+                            // Hold the first verdict just before it would be recorded.
+                            settling.countDown();
+                            assertTrue(release.await(10, TimeUnit.SECONDS));
+                            return "first";
+                        })
+                .thenReturn("second");
+
+        var engine = new SopEngine(new Sop("report", List.of(step)));
+        var subscription = engine.streamEvents(input, context).subscribe();
+        var stale = CompletableFuture.runAsync(() -> first.emit(result(Map.of("passed", false))));
+        try {
+            assertTrue(settling.await(5, TimeUnit.SECONDS));
+            subscription.dispose();
+            assertEquals(PENDING, engine.phase());
+            StepVerifier.create(engine.streamEvents(context).then())
+                    .expectComplete()
+                    .verify(Duration.ofSeconds(5));
+            assertEquals(COMPLETED, engine.phase());
+        } finally {
+            release.countDown();
+            subscription.dispose();
+            stale.get(5, TimeUnit.SECONDS);
+        }
+
+        var progress = engine.state().steps().get(0);
+        assertEquals(COMPLETED, progress.getPhase());
+        assertEquals(List.of(text("draft")), progress.getSubmission());
+        assertEquals(1, progress.getVerifications().size());
+        assertTrue(progress.getVerifications().get(0).passed());
+        assertEquals("second", progress.getVerifications().get(0).verifier());
+        verify(writer).streamEvents(any(), eq(Handover.class), same(context));
+    }
+
+    @Test
     void anInterruptedReviewDoesNotChargeAnAttempt() {
         var progress = new TextBlockDeltaEvent("review", "text", "checking");
         var interrupt = new SopInput.Interrupt();
@@ -234,6 +289,34 @@ class SopStepTest {
         assertTrue(state.getVerifications().isEmpty());
     }
 
+    @ParameterizedTest
+    @EnumSource(
+            value = GenerateReason.class,
+            names = {
+                "MIDDLEWARE_STOP_REQUESTED",
+                "REASONING_STOP_REQUESTED",
+                "ACTING_STOP_REQUESTED",
+                "ALL_TOOLS_DENIED"
+            })
+    void aStoppedReviewKeepsTheDraftForExplicitResume(GenerateReason reason) {
+        var stop = new AssistantMessage("Stopped").withGenerateReason(reason);
+        when(writer.streamEvents(any(), eq(Handover.class), same(context)))
+                .thenReturn(Flux.just(handover("draft")));
+        when(reviewer.getName()).thenReturn("editor");
+        when(reviewer.streamEvents(any(), eq(Verdict.class), same(context)))
+                .thenReturn(Flux.just(new AgentResultEvent(stop)))
+                .thenReturn(Flux.just(result(Map.of("passed", true))));
+
+        StepVerifier.create(step.streamEvents(input, state, context)).verifyComplete();
+        assertEquals(PENDING, state.getPhase());
+        assertEquals(List.of(text("draft")), state.getSubmission());
+        assertTrue(state.getVerifications().isEmpty());
+
+        StepVerifier.create(step.streamEvents(input, state, context)).verifyComplete();
+        assertEquals(COMPLETED, state.getPhase());
+        verify(writer).streamEvents(any(), eq(Handover.class), same(context));
+    }
+
     @Test
     void aStopRequestDoesNotTurnIntoAMissingHandover() {
         var stop = new RequestStopEvent("Stop before review");
@@ -245,6 +328,36 @@ class SopStepTest {
         assertEquals(PENDING, state.getPhase());
         assertTrue(state.getVerifications().isEmpty());
         verifyNoInteractions(reviewer);
+    }
+
+    @Test
+    void aConsumedReplyFromAnOlderSnapshotIsNotRequestedAgainAfterReviewFailure() {
+        // Snapshots saved before request tracking have a phase and a submission but no reply ID.
+        state.setPhase(AWAITING);
+        state.setGiven(input.messages());
+        state.setSubmission(List.of(text("draft")));
+        var reply =
+                new SopInput.ExternalResults(
+                        "id",
+                        List.of(ToolResultBlock.success("OK").withIdAndName("call", "lookup")));
+        var accepted = new ExternalExecutionResultEvent(reply.replyId(), reply.results());
+        when(reviewer.streamEvents(same(reply), eq(Verdict.class), same(context)))
+                .thenReturn(
+                        Flux.<AgentEvent>just(accepted)
+                                .concatWith(Flux.error(new IllegalStateException("offline"))));
+        when(reviewer.streamEvents(any(SopInput.Messages.class), eq(Verdict.class), same(context)))
+                .thenReturn(Flux.just(result(Map.of("passed", true))));
+
+        StepVerifier.create(step.streamEvents(reply, state, context))
+                .expectNext(accepted)
+                .verifyErrorMessage("offline");
+        assertEquals(PENDING, state.getPhase());
+        assertTrue(state.getVerifications().isEmpty());
+        StepVerifier.create(step.streamEvents(reply, state, context))
+                .verifyError(IllegalStateException.class);
+        StepVerifier.create(step.streamEvents(input, state, context)).verifyComplete();
+        verifyNoInteractions(writer);
+        assertEquals(COMPLETED, state.getPhase());
     }
 
     @Test
@@ -269,8 +382,18 @@ class SopStepTest {
         assertEquals(AWAITING, state.getPhase());
         assertTrue(state.getVerifications().isEmpty());
         assertEquals(List.of(text("draft")), state.getSubmission());
+        var wrongKind =
+                new SopInput.Confirmations(
+                        "reply", List.of(new ConfirmResult(true, request.getToolCalls().get(0))));
+        StepVerifier.create(step.streamEvents(wrongKind, state, context))
+                .verifyError(IllegalStateException.class);
+        StepVerifier.create(step.streamEvents(new SopInput.Interrupt("stale"), state, context))
+                .verifyError(IllegalStateException.class);
+        assertEquals(AWAITING, state.getPhase());
+        assertEquals("reply", state.getPendingReply().replyId());
         StepVerifier.create(step.streamEvents(reply, state, context)).verifyComplete();
         assertEquals(COMPLETED, state.getPhase());
+        assertNull(state.getPendingReply());
         verify(writer).streamEvents(any(), eq(Handover.class), same(context));
     }
 

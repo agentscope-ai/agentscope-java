@@ -186,18 +186,22 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
+import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
 import reactor.core.publisher.Mono;
 import reactor.util.context.Context;
+import reactor.util.context.ContextView;
 
 /**
  * ReAct (Reasoning and Acting) Agent implementation.
@@ -623,10 +627,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
      */
     private Mono<Void> saveStateToSession(CallExecution scope) {
         InvocationRecorder recorder = InvocationRecorder.from(scope.rc);
-        if (recorder != null)
-            return recorder.checkpoint(scope.state, "state_save")
-                    .then(mirrorMainThreadState(scope));
-        return saveStoredState(scope);
+        // The journal, when configured, is authoritative even if its file mirror fails.
+        Mono<Void> primary =
+                recorder == null
+                        ? saveStoredState(scope)
+                        : recorder.checkpoint(scope.state, "state_save");
+        if (recorder != null && scope.replyApplied && !scope.replyCommitted.get()) {
+            // Journal commits outlive a disconnected subscriber. Observe that specific
+            // checkpoint even if a subsequent run/end write fails during cleanup.
+            primary = primary.doOnSuccess(ignored -> scope.acknowledgeReply()).cache();
+        }
+        Mono<Void> saved = primary.doOnSuccess(ignored -> scope.stateSaved());
+        return recorder == null ? saved : saved.then(mirrorMainThreadState(scope));
     }
 
     /** Keeps the AgentScope 2.0 state slot readable after a committed main-Thread checkpoint. */
@@ -675,35 +687,38 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         if (stateStore == null) {
             return Mono.empty();
         }
-        ThreadKey key = threadKey(scope.rc);
-        AgentState toSave = scope.state;
         return Mono.<Void>fromRunnable(
                         () -> {
                             CompletableFuture<Void> write = scope.beginStateWrite();
                             if (write == null) {
                                 // The call was cancelled before this write started; a cancelled
-                                // call no longer owns the session, so it must not write it.
-                                return;
+                                // call no longer owns the session. Never signal a successful
+                                // checkpoint for a write that did not happen.
+                                throw new CancellationException("Session write cancelled");
                             }
                             try {
-                                // Save under the exact identity this call loaded the state with.
-                                long newVersion =
-                                        persistAgentStateCas(
-                                                key,
-                                                scope.userId,
-                                                scope.sessionId,
-                                                toSave,
-                                                scope.loadedVersion,
-                                                scope.loadedContextSize);
-                                if (newVersion != AgentStateStore.UNVERSIONED) {
-                                    scope.loadedVersion = newVersion;
-                                }
+                                persistCallState(scope);
+                                // The subscriber can disconnect while the store is writing.
+                                // Its successful write still consumes the original request.
+                                scope.acknowledgeReply();
                             } finally {
                                 write.complete(null);
                             }
-                            scope.loadedContextSize = toSave.getContext().size();
                         })
                 .subscribeOn(ModelSchedulers.requests());
+    }
+
+    private void persistCallState(CallExecution scope) {
+        long version =
+                persistAgentStateCas(
+                        threadKey(scope.rc),
+                        scope.userId,
+                        scope.sessionId,
+                        scope.state,
+                        scope.loadedVersion,
+                        scope.loadedContextSize);
+        if (version != AgentStateStore.UNVERSIONED) scope.loadedVersion = version;
+        scope.loadedContextSize = scope.state.getContext().size();
     }
 
     /**
@@ -724,6 +739,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
         // A failed call ends its turn; a host pause is a suspension and keeps it.
         if (!(callFailure instanceof AgentExecutionHost.Paused)) {
+            if (scope.replyApplied || (scope.replyAccepted != null && scope.currentBatch != null)) {
+                scope.reconcileResumedTools();
+            }
             scope.state.setFinalAnswerRetry(null);
         }
         return saveStateToSession(scope)
@@ -1097,16 +1115,25 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     protected Mono<Void> releaseCallExecution(Object scope, String status) {
         if (!(scope instanceof CallExecution ce)) return Mono.empty();
         InvocationRecorder recorder = InvocationRecorder.from(ce.rc);
-        Mono<Void> finish;
-        if (recorder == null) {
-            // Cancelling cannot abort a state write already running on boundedElastic. Hold the
-            // session gate until it lands, so the next same-session call loads after it instead
-            // of being overwritten by it.
-            finish = Mono.empty();
-        } else {
-            finish = recorder.finish(ce.state, status);
+        if (!"cancelled".equals(status)) {
+            return recorder == null ? Mono.empty() : recorder.finish(ce.state, status);
         }
-        return "cancelled".equals(status) ? finish.then(Mono.defer(ce::closeStateWrites)) : finish;
+        // Cancelling cannot abort a running state write. Keep the session gate until
+        // it lands and we have accounted for any tools executed on this approval.
+        return ce.closeStateWrites()
+                .then(
+                        Mono.defer(
+                                () -> {
+                                    // Native cancellation keeps its existing journal recovery
+                                    // policy for dispatched tools whose outcome is unknown.
+                                    boolean changed =
+                                            ce.replyAccepted != null && ce.reconcileStoppedTools();
+                                    if (recorder != null) return recorder.finish(ce.state, status);
+                                    if (!changed || stateStore == null) return Mono.empty();
+                                    return Mono.<Void>fromRunnable(() -> persistCallState(ce))
+                                            .subscribeOn(ModelSchedulers.requests());
+                                }))
+                .doOnSuccess(ignored -> ce.acknowledgeReply());
     }
 
     @Override
@@ -1496,6 +1523,49 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     }
 
     /**
+     * Abandon a suspended confirmation or external execution without running the tool or
+     * calling the model. Validate the request against the loaded session under the same
+     * execution gate as a normal reply, and keep the rest of the conversation intact.
+     */
+    public Mono<Void> abandonToolRequest(String replyId, RuntimeContext context) {
+        Objects.requireNonNull(context, "context");
+        if (replyId == null || replyId.isBlank()) {
+            throw new IllegalArgumentException("A pending request reply ID is required");
+        }
+        return Mono.defer(
+                () -> {
+                    var saved = new AtomicBoolean();
+                    Mono<Msg> abandon =
+                            Mono.deferContextual(
+                                    view -> {
+                                        CallExecution scope = scopeFrom(view);
+                                        scope.abandonToolRequest(replyId);
+                                        // A failed save leaves the original request resumable.
+                                        // Cancellation cleanup owns any in-flight write.
+                                        scope.replyAccepted =
+                                                view.getOrDefault(
+                                                        ToolResume.ACCEPTED_KEY, partial -> {});
+                                        scope.replyValidated =
+                                                view.getOrDefault(ToolResume.VALIDATED_KEY, null);
+                                        scope.markReplyApplied();
+                                        return saveStateToSession(scope)
+                                                .doOnSuccess(unused -> saved.set(true))
+                                                .then(Mono.empty());
+                                    });
+                    // Middleware may finish a call before it reaches the session.
+                    return callInternal(List.of(), context, ignored -> abandon)
+                            .doOnSuccess(
+                                    ignored -> {
+                                        if (!saved.get()) {
+                                            throw new IllegalStateException(
+                                                    "Tool request was not abandoned");
+                                        }
+                                    })
+                            .then();
+                });
+    }
+
+    /**
      * Interrupts the in-flight call for a specific {@code (userId, sessionId)} session.
      *
      * @param userId the user id ({@code null} = anonymous / single-tenant)
@@ -1612,10 +1682,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     turnId,
                                     control.runId());
                     effective.put(ExecutionIdentity.CONTEXT_KEY, identity);
+                    // Only this call may consume the reply or publish a prompt to its step.
+                    // Middleware and hooks can invoke other agents before entering doCallFn.
+                    var resume = ToolResume.capture(view);
+                    Function<List<Msg>, Mono<Msg>> target =
+                            resume.isEmpty()
+                                    ? doCallFn
+                                    : input -> doCallFn.apply(input).contextWrite(resume);
                     Flux<AgentEvent> events =
                             resolveModelAtEntry(
                                     effective,
-                                    buildIdentifiedAgentStream(msgs, effective, doCallFn)
+                                    buildIdentifiedAgentStream(msgs, effective, target, control)
                                             .doOnNext(
                                                     event -> {
                                                         if (event.getSource() == null
@@ -1628,9 +1705,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                 || signal.isOnError())
                                                             source.setAgentState(
                                                                     effective.getAgentState());
-                                                    })
-                                            .contextWrite(control::attach));
-                    if (inherited != null) return events;
+                                                    }));
+                    if (!resume.isEmpty()) events = events.contextWrite(ToolResume::clear);
+                    if (inherited != null) return events.contextWrite(RunControl::detach);
                     return events.doOnComplete(() -> control.finish(AgentRun.Status.COMPLETED))
                             .doOnError(error -> control.finish(AgentRun.Status.FAILED))
                             .doOnCancel(control::cancel);
@@ -1656,7 +1733,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     }
 
     private Flux<AgentEvent> buildIdentifiedAgentStream(
-            List<Msg> msgs, RuntimeContext context, Function<List<Msg>, Mono<Msg>> doCallFn) {
+            List<Msg> msgs,
+            RuntimeContext context,
+            Function<List<Msg>, Mono<Msg>> doCallFn,
+            RunControl control) {
         String replyId = UUID.randomUUID().toString().replace("-", "");
         Function<AgentInput, Flux<AgentEvent>> core =
                 input ->
@@ -1672,7 +1752,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
                                     // Call runLifecycle directly — NOT call() — to avoid the
                                     // onAgent chain being applied a second time.
-                                    Mono<Msg> lifecycle = runLifecycle(input.msgs(), doCallFn);
+                                    Mono<Msg> lifecycle =
+                                            runLifecycle(input.msgs(), doCallFn)
+                                                    .contextWrite(control::attach);
                                     if (context != null) {
                                         lifecycle =
                                                 lifecycle.contextWrite(
@@ -1986,6 +2068,65 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         EXTERNAL_RESULTS;
 
         private static final Object REPLY_ID_KEY = new Object();
+        private static final Object ACCEPTED_KEY = new Object();
+        private static final Object VALIDATED_KEY = new Object();
+        private static final Object INTERRUPTED_KEY = new Object();
+        private static final Object PROMPT_KEY = new Object();
+        private static final List<Object> KEYS =
+                List.of(
+                        ToolResume.class,
+                        REPLY_ID_KEY,
+                        ACCEPTED_KEY,
+                        VALIDATED_KEY,
+                        INTERRUPTED_KEY,
+                        PROMPT_KEY);
+
+        private static Context capture(ContextView view) {
+            Context binding = Context.empty();
+            if (view.hasKey(ToolResume.class) || view.hasKey(ACCEPTED_KEY)) {
+                for (Object key : KEYS) {
+                    if (view.hasKey(key)) binding = binding.put(key, view.get(key));
+                }
+            }
+            return binding;
+        }
+
+        private static Context clear(Context ctx) {
+            for (Object key : KEYS) ctx = ctx.delete(key);
+            return ctx;
+        }
+
+        /**
+         * Transfer a saved request to the current step before queuing the public event.
+         * A cancelled step declines delivery so the session can close the request.
+         * @hidden
+         */
+        public static Context onPrompt(Predicate<AgentEvent> receiver) {
+            return Context.of(PROMPT_KEY, receiver);
+        }
+
+        /** Observe a committed reply even when a final-answer gate withholds its content. */
+        public static Context onAccepted(Runnable callback) {
+            return Context.of(ACCEPTED_KEY, (Consumer<Boolean>) partial -> callback.run());
+        }
+
+        /**
+         * Bind an older SOP run to its verified session before its first reply write.
+         * The request itself remains pending until the decision commits.
+         * @hidden
+         */
+        public static Context onValidated(Runnable callback) {
+            return Context.of(VALIDATED_KEY, callback);
+        }
+
+        /**
+         * Report whether a committed reply left unanswered calls in the batch.
+         * Check the enclosing step's interruption signal after agent middleware.
+         * @hidden
+         */
+        public static Context onReply(Consumer<Boolean> accepted, BooleanSupplier interrupted) {
+            return Context.of(ACCEPTED_KEY, accepted, INTERRUPTED_KEY, interrupted);
+        }
 
         /** Bind a reply to the request that produced it, even if a tool call ID is reused. */
         public Context forRequest(String replyId) {
@@ -2027,8 +2168,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     CallExecution scope = scopeFrom(cv);
                     ToolResume resume = cv.getOrDefault(ToolResume.class, null);
                     if (resume != null) {
+                        BooleanSupplier interrupted =
+                                cv.getOrDefault(ToolResume.INTERRUPTED_KEY, () -> false);
+                        if (interrupted.getAsBoolean()) {
+                            return Mono.error(new InterruptedException("SOP step interrupted"));
+                        }
                         scope.bindToolResume(
                                 resume, cv.getOrDefault(ToolResume.REPLY_ID_KEY, null));
+                        scope.replyAccepted =
+                                cv.getOrDefault(ToolResume.ACCEPTED_KEY, partial -> {});
+                        scope.replyValidated = cv.getOrDefault(ToolResume.VALIDATED_KEY, null);
+                        scope.promptReceiver = cv.getOrDefault(ToolResume.PROMPT_KEY, null);
                     }
                     bindEventSink(scope, cv);
                     List<String> activeGroups = scope.state.getToolContext().getActivatedGroups();
@@ -2059,19 +2209,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             scope, jsonSchema, () -> scope.doCallInner(msgs));
                     if (resume != null) {
                         // A nested agent call has its own session and input.
-                        response =
-                                response.contextWrite(
-                                        ctx ->
-                                                ctx.delete(ToolResume.class)
-                                                        .delete(ToolResume.REPLY_ID_KEY));
+                        response = response.contextWrite(ToolResume::clear);
                     }
+                    // Publish an external prompt only after the whole batch (including any
+                    // local results) and its reply ID have been saved.
+                    Mono<Void> save = Mono.defer(() -> saveStateToSession(scope));
                     // A persistence failure must never trigger another inference.
-                    return response.flatMap(result -> saveStateToSession(scope).thenReturn(result))
-                            .switchIfEmpty(
-                                    Mono.defer(
-                                            () ->
-                                                    saveStateToSession(scope)
-                                                            .then(Mono.<Msg>empty())));
+                    return response.flatMap(result -> save.thenReturn(result))
+                            .switchIfEmpty(save.then(Mono.empty()));
                 });
     }
 
@@ -2752,6 +2897,105 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         private ToolResume toolResume;
+        private Consumer<Boolean> replyAccepted;
+        private Runnable replyValidated;
+        private final AtomicBoolean replyCommitted = new AtomicBoolean();
+        private Predicate<AgentEvent> promptReceiver;
+        private volatile String undeliveredPrompt;
+        private Set<String> unanswered = Set.of();
+        private AgentEvent pendingPrompt;
+        private volatile boolean replyApplied;
+        private volatile AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>>
+                currentBatch;
+
+        private void markReplyApplied() {
+            if (replyValidated != null) replyValidated.run();
+            replyApplied = true;
+        }
+
+        private void acknowledgeReply() {
+            if (replyApplied && replyCommitted.compareAndSet(false, true)) {
+                replyAccepted.accept(!unanswered.isEmpty());
+            }
+        }
+
+        private void stateSaved() {
+            acknowledgeReply();
+            if (pendingPrompt != null) {
+                // An interrupt may arrive while the request is being written. Keep
+                // it undelivered so interrupt cleanup closes it in the same session.
+                if (promptReceiver != null) throwIfInterrupted();
+                publishPrompt(pendingPrompt);
+            }
+        }
+
+        private void publishPrompt(AgentEvent event) {
+            pendingPrompt = null;
+            if (promptReceiver != null) {
+                // Serialize the handoff with closeStateWrites. The event stream may
+                // buffer this prompt until after the call has released its session.
+                synchronized (stateWriteLock) {
+                    if (stateWritesClosed || !promptReceiver.test(event)) return;
+                    undeliveredPrompt = null;
+                }
+            }
+            emitEvent(event);
+        }
+
+        private Mono<Void> commitReply(List<AgentEvent> events) {
+            // Hold back public events and approved side effects until the save succeeds.
+            return saveStateToSession(this)
+                    .doOnSuccess(ignored -> events.forEach(this::emitEvent))
+                    // A subscriber may interrupt synchronously at the reply event.
+                    .then(checkInterrupted());
+        }
+
+        private void reconcileResumedTools() {
+            // A subsequent suspension owns its own identity. Leave that request intact.
+            if (!resolvePendingRequestReplyId(Msg.METADATA_CONFIRM_REQUEST_REPLY_ID).isEmpty())
+                return;
+            boolean suspended =
+                    !resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID)
+                            .isEmpty();
+            if (!suspended && !unanswered.isEmpty()) {
+                boolean confirming =
+                        toolResume == ToolResume.CONFIRMATIONS
+                                || (toolResume == null && !askingToolCalls(unanswered).isEmpty());
+                interruptInteractions(unanswered, confirming);
+                unanswered = Set.of();
+            }
+            var outstanding =
+                    MessageUtils.extractPendingToolCalls(state.contextMutable(), getName());
+            if (outstanding.isEmpty()) return;
+            var completed = new HashMap<String, ToolResultBlock>();
+            var batch = currentBatch;
+            if (batch != null) {
+                for (var pair : batch.get()) {
+                    if (!pair.getValue().isSuspended()) {
+                        completed.put(pair.getKey().getId(), pair.getValue());
+                    }
+                }
+            }
+            for (var call : outstanding) {
+                var result = completed.get(call.getId());
+                if (result == null) {
+                    if (suspended) continue;
+                    result =
+                            ToolResultBlock.error(
+                                            call.getId(),
+                                            "Interrupted before a result was recorded.")
+                                    .withState(ToolResultState.INTERRUPTED);
+                } else {
+                    result = result.withState(result.completedState());
+                }
+                Msg message =
+                        isReturnDirectDeclaration(call)
+                                ? buildReturnDirectPlaceholderMsg(call, result)
+                                : ToolResultMessageBuilder.buildToolResultMsg(
+                                        result, call, getName());
+                state.contextMutable().add(message);
+            }
+        }
 
         CallExecution(
                 AgentState state,
@@ -2780,6 +3024,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     ? Mono.error(
                                             new InterruptedException("Agent execution interrupted"))
                                     : Mono.empty());
+        }
+
+        // Synchronous callbacks cannot return an error publisher. Propagate the same
+        // signal through Reactor to the agent's normal interruption handler.
+        private void throwIfInterrupted() {
+            if (interruption.isInterrupted()) {
+                throw Exceptions.propagate(new InterruptedException("Agent execution interrupted"));
+            }
         }
 
         /**
@@ -2827,6 +3079,64 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 throw new IllegalStateException("Reply ID does not match the pending tool request");
             }
             toolResume = resume;
+        }
+
+        private boolean reconcileStoppedTools() {
+            String undelivered = undeliveredPrompt;
+            if (undelivered == null
+                    && !replyApplied
+                    && currentBatch == null
+                    && unanswered.isEmpty()) return false;
+            // Keep completed tools in a mixed batch before abandoning its unsent
+            // request. A prompt already observed by the step must stay resumable.
+            reconcileResumedTools();
+            if (undelivered != null) {
+                pendingPrompt = null;
+                undeliveredPrompt = null;
+                abandonToolRequest(undelivered);
+            }
+            return true;
+        }
+
+        private void abandonToolRequest(String replyId) {
+            Set<String> pending = MessageUtils.pendingToolUseIds(state.contextMutable());
+            if (pending.isEmpty()) {
+                throw new IllegalStateException("No pending tool request");
+            }
+            var asking = askingToolCalls(pending);
+            boolean confirming = !asking.isEmpty();
+            bindToolResume(
+                    confirming ? ToolResume.CONFIRMATIONS : ToolResume.EXTERNAL_RESULTS, replyId);
+            // A confirmation may cover only part of the batch.
+            interruptInteractions(
+                    confirming ? asking.stream().map(ToolUseBlock::getId).toList() : pending,
+                    confirming);
+            clearPendingRequestReplyId(
+                    confirming
+                            ? Msg.METADATA_CONFIRM_REQUEST_REPLY_ID
+                            : Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
+            synthesizeErrorResultsForPendingToolCalls(
+                    !confirming && promptReceiver != null
+                            ? ToolResultState.INTERRUPTED
+                            : ToolResultState.ERROR);
+            state.setFinalAnswerRetry(null);
+        }
+
+        private void interruptInteractions(Iterable<String> ids, boolean confirming) {
+            var recorder = InvocationRecorder.from(rc);
+            if (recorder != null) {
+                for (String id : ids) {
+                    recorder.append(
+                            "interaction/resolved",
+                            Map.of(
+                                    "requestId",
+                                    id,
+                                    "kind",
+                                    confirming ? "confirmation" : "external_execution",
+                                    "status",
+                                    "interrupted"));
+                }
+            }
         }
 
         private Mono<Msg> doCallInner(List<Msg> msgs) {
@@ -2912,6 +3222,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             // Permission HITL: if any pending tool is ASKING, the caller MUST supply
             // ConfirmResults (via Msg.METADATA_CONFIRM_RESULTS) before we can proceed.
             List<ToolUseBlock> asking = askingToolCalls(pendingIds);
+            // An SOP may pause between applying a partial reply and reissuing the
+            // remaining questions. bindToolResume already excluded a live reply ID.
+            if (promptReceiver != null && toolResume == null && msgs.isEmpty()) {
+                // If interrupted again, close just the unanswered interactions in this batch.
+                // An approved local call can also be pending without an open interaction.
+                if (recorder != null && !recorder.initialInteractionIds().isEmpty()) {
+                    unanswered = new LinkedHashSet<>(recorder.initialInteractionIds());
+                    unanswered.retainAll(pendingIds);
+                }
+                return resumeAgent();
+            }
             if (toolResume == ToolResume.CONFIRMATIONS && asking.isEmpty()) {
                 throw new IllegalStateException("No pending tool confirmation");
             }
@@ -2919,14 +3240,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 throw new IllegalStateException("No pending external tool request");
             }
             if (!asking.isEmpty()) {
-                validateAndAcceptConfirmResults(msgs, asking);
-                return resumeAgent();
+                return validateAndAcceptConfirmResults(msgs, asking)
+                        .then(Mono.defer(this::resumeAgent));
             }
 
             // Pending-tool-call recovery: auto-patch orphaned pending tool calls with synthetic
             // error results so the agent can continue instead of crashing. This must happen after
             // the permission HITL flow so ASKING tool calls are handled by confirmation first.
-            if (enablePendingToolRecovery) {
+            // A failed journal commit can leave a tool declaration but no request
+            // to answer. Only the SOP walker has already ruled out a live request.
+            if (enablePendingToolRecovery || (promptReceiver != null && toolResume == null)) {
                 maybePatchPendingToolCalls(msgs, pendingIds);
                 pendingIds = MessageUtils.pendingToolUseIds(state.contextMutable());
                 if (pendingIds.isEmpty()) {
@@ -2976,21 +3299,27 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 // finalizeReturnDirect — a rejection or replacement never ships the
                 // raw results.
                 boolean deferResultEvent = returnDirectResume && finalAnswerGateEngine.active();
-                validateAndAddToolResults(
-                        msgs,
-                        returnDirectResume ? placeholderToolResultMsgs(msgs) : msgs,
-                        pendingIds,
-                        !deferResultEvent);
-                if (returnDirectResume) {
-                    return finalizeReturnDirect(
-                            lastSessionIteration,
-                            externalPairs,
-                            externalReplyId,
-                            deferResultEvent ? providedResults : null);
-                }
-                return !MessageUtils.pendingToolUseIds(state.contextMutable()).isEmpty()
-                        ? resumeAgent()
-                        : executeIteration(lastSessionIteration + 1);
+                Mono<Void> accepted =
+                        validateAndAddToolResults(
+                                msgs,
+                                returnDirectResume ? placeholderToolResultMsgs(msgs) : msgs,
+                                pendingIds,
+                                !deferResultEvent);
+                return accepted.then(
+                        Mono.defer(
+                                () -> {
+                                    if (returnDirectResume) {
+                                        return finalizeReturnDirect(
+                                                lastSessionIteration,
+                                                externalPairs,
+                                                externalReplyId,
+                                                deferResultEvent ? providedResults : null);
+                                    }
+                                    return !MessageUtils.pendingToolUseIds(state.contextMutable())
+                                                    .isEmpty()
+                                            ? resumeAgent()
+                                            : executeIteration(lastSessionIteration + 1);
+                                }));
             }
 
             // Recovery was disabled and user did not provide tool results — unrecoverable.
@@ -3039,7 +3368,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * stale or unrelated tool call. Once accepted, the normalized results are applied to agent
          * state and the correlated resume event is emitted.
          */
-        private void validateAndAcceptConfirmResults(List<Msg> msgs, List<ToolUseBlock> asking) {
+        private Mono<Void> validateAndAcceptConfirmResults(
+                List<Msg> msgs, List<ToolUseBlock> asking) {
             List<ConfirmResult> results = extractConfirmResults(msgs);
             if (results.isEmpty()) {
                 String pendingSummary =
@@ -3115,10 +3445,22 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 replyId = UUID.randomUUID().toString().replace("-", "");
                 log.warn("Missing confirmation reply id; generated fallback {}", replyId);
             }
-            publishEvent(new UserConfirmResultEvent(replyId, normalized));
+            var decision = new UserConfirmResultEvent(replyId, normalized);
+            if (toolResume == null) {
+                publishEvent(decision);
+                clearPendingRequestReplyId(Msg.METADATA_CONFIRM_REQUEST_REPLY_ID);
+                applyConfirmResults(normalized, replyId, this::publishEvent);
+                return Mono.empty();
+            }
+            List<AgentEvent> events = new ArrayList<>();
+            events.add(decision);
             clearPendingRequestReplyId(Msg.METADATA_CONFIRM_REQUEST_REPLY_ID);
-
-            applyConfirmResults(normalized, replyId);
+            applyConfirmResults(normalized, replyId, events::add);
+            unanswered = new LinkedHashSet<>(expected.keySet());
+            unanswered.removeAll(providedIds);
+            markReplyApplied();
+            events.forEach(this::recordEvent);
+            return commitReply(events);
         }
 
         /** Resolve the reply id for the pending HITL request stored on the last assistant message. */
@@ -3148,6 +3490,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     state.contextMutable(),
                     MsgRole.ASSISTANT,
                     lastAssistant.withMetadata(metadata));
+            if (promptReceiver != null) undeliveredPrompt = replyId;
         }
 
         /** Remove HITL correlation metadata after the resume payload is accepted. */
@@ -3181,7 +3524,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          *       tool-result event lifecycle.</li>
          * </ul>
          */
-        private void applyConfirmResults(List<ConfirmResult> results, String replyId) {
+        private void applyConfirmResults(
+                List<ConfirmResult> results, String replyId, Consumer<AgentEvent> publish) {
             // Replace ASKING ToolUseBlocks with possibly-modified ones from the user, and
             // promote them to ALLOWED. Collect denied ones for separate handling.
             List<Map.Entry<ToolUseBlock, String>> deniedToolCalls = new ArrayList<>();
@@ -3233,7 +3577,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                         ToolResultMessageBuilder.buildToolResultMsg(
                                 deniedResult, denied, getName());
                 state.contextMutable().add(deniedMsg);
-                deniedToolResultEvents(denied, replyId, reasonText).forEach(this::publishEvent);
+                deniedToolResultEvents(denied, replyId, reasonText).forEach(publish);
             }
         }
 
@@ -3307,7 +3651,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * message becomes the last assistant message and pending-tool detection no longer
          * detects the pending calls.
          */
-        private void synthesizeErrorResultsForPendingToolCalls() {
+        private void synthesizeErrorResultsForPendingToolCalls(ToolResultState outcome) {
             List<ToolUseBlock> pendingToolCalls =
                     MessageUtils.extractPendingToolCalls(state.contextMutable(), getName());
             if (pendingToolCalls.isEmpty()) {
@@ -3316,9 +3660,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             for (ToolUseBlock toolCall : pendingToolCalls) {
                 ToolResultBlock errorResult =
                         ToolResultBlock.error(
-                                toolCall.getId(),
-                                "Tool execution was interrupted before it could run. Tool: "
-                                        + toolCall.getName());
+                                        toolCall.getId(),
+                                        "Tool execution was interrupted before it could run. Tool: "
+                                                + toolCall.getName())
+                                .withState(outcome);
                 Msg toolResultMsg =
                         ToolResultMessageBuilder.buildToolResultMsg(
                                 errorResult, toolCall, getName());
@@ -3385,13 +3730,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          *     now; {@code false} only records it, for the caller to emit later
          * @throws IllegalStateException if validation fails
          */
-        private void validateAndAddToolResults(
+        private Mono<Void> validateAndAddToolResults(
                 List<Msg> msgs,
                 List<Msg> msgsToPersist,
                 Set<String> pendingIds,
                 boolean publishResultEvent) {
             if (msgs == null || msgs.isEmpty()) {
-                return;
+                return Mono.empty();
             }
 
             List<ToolResultBlock> results =
@@ -3442,9 +3787,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
             String replyId =
                     resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
-            if (!replyId.isEmpty()) {
-                ExternalExecutionResultEvent event =
-                        new ExternalExecutionResultEvent(replyId, results);
+            ExternalExecutionResultEvent event = new ExternalExecutionResultEvent(replyId, results);
+            if (toolResume == null && !replyId.isEmpty()) {
                 // A gate defers only the public emission of a returnDirect resume: the journal
                 // must record the supplied results whatever the verdict turns out to be.
                 if (publishResultEvent) {
@@ -3452,13 +3796,24 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 } else {
                     recordEvent(event);
                 }
+            }
+            if (!replyId.isEmpty()) {
                 clearPendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
             }
             state.contextMutable().addAll(msgsToPersist);
+            if (toolResume != null) {
+                unanswered = new LinkedHashSet<>(pendingIds);
+                unanswered.removeAll(providedIds);
+                markReplyApplied();
+                recordEvent(event);
+            }
             // Capture the acting continuation before the next iteration advances its Step.
             // The host commits this checkpoint with result application, never just receipt.
             var recorder = InvocationRecorder.from(rc);
             if (recorder != null) recorder.captureState(state, "external_results_applied");
+            return toolResume == null
+                    ? Mono.empty()
+                    : commitReply(publishResultEvent ? List.of(event) : List.of());
         }
 
         /**
@@ -3644,6 +3999,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         private Mono<LoopState> reasoningAtBoundary(int iter, boolean ignoreMaxIters) {
+            currentBatch = null;
             lastSessionIteration = iter;
             // Check maxIters unless ignoreMaxIters is set
             if (!ignoreMaxIters && iter >= maxIters) {
@@ -4452,13 +4808,22 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder =
                     new AtomicReference<>(List.of());
 
+            // An interrupt can arrive in the result callback, before acting has written
+            // the batch to the conversation. Ordinary calls need these results too.
+            currentBatch = resultHolder;
             AtomicReference<RequestStopEvent> actingStopRequested = new AtomicReference<>();
             return hookDispatcher
                     .firePreActing(executableToolCalls, toolkit)
                     .flatMap(
                             toolCalls -> {
                                 Function<ActingInput, Flux<AgentEvent>> actingCore =
-                                        ai -> actingStream(ai.toolCalls(), replyId, resultHolder);
+                                        ai ->
+                                                Flux.defer(
+                                                        () ->
+                                                                actingStream(
+                                                                        ai.toolCalls(),
+                                                                        replyId,
+                                                                        resultHolder));
                                 Flux<AgentEvent> stream =
                                         MiddlewareChain.build(
                                                         middlewaresAt(
@@ -4475,7 +4840,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         actingStopRequested.compareAndSet(null, rs);
                                                     }
                                                 })
-                                        .then(Mono.defer(() -> Mono.just(resultHolder.get())));
+                                        .then(checkInterrupted())
+                                        .onErrorResume(
+                                                InterruptedException.class,
+                                                error ->
+                                                        finishInterruptedBatch(
+                                                                resultHolder.get(), error))
+                                        .then(Mono.fromSupplier(resultHolder::get));
                             })
                     .flatMap(
                             results -> {
@@ -4586,6 +4957,21 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             });
         }
 
+        // Before interrupt reconciliation, process completed calls exactly once through the
+        // host and hooks. Leave suspended and unstarted calls for the interruption handler.
+        private Mono<Void> finishInterruptedBatch(
+                List<Map.Entry<ToolUseBlock, ToolResultBlock>> results,
+                InterruptedException error) {
+            return Flux.fromIterable(results)
+                    .filter(
+                            e ->
+                                    !e.getValue().isSuspended()
+                                            && e.getValue().getState()
+                                                    != ToolResultState.INTERRUPTED)
+                    .concatMap(e -> notifyPostActingHook(e, isReturnDirectDeclaration(e.getKey())))
+                    .then(Mono.error(error));
+        }
+
         /**
          * Stream fine-grained {@link AgentEvent}s from tool execution during the acting phase.
          *
@@ -4603,6 +4989,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 String replyId,
                 AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder) {
 
+            // Middleware may have waited since the last interrupt check.
+            throwIfInterrupted();
             // Grant gate ordered before the permission pipeline: an ungranted backend call
             // must not reach human confirmation — to the model it does not exist. Such calls
             // are resolved here with the executor gate's byte-identical not-found wording;
@@ -4610,6 +4998,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             GrantPartition batch = partitionByGrant(toolCalls);
             List<ToolUseBlock> granted = batch.granted();
             List<Map.Entry<ToolUseBlock, ToolResultBlock>> ungranted = batch.ungranted();
+            for (var entry : ungranted) {
+                resolveAutomaticConfirmation(entry.getKey(), false);
+            }
             if (granted.isEmpty()) {
                 // Every call ungranted: resolve the whole batch without the permission
                 // pipeline (no confirmation can be requested for non-existent tools).
@@ -4630,11 +5021,21 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 if (event instanceof RequireUserConfirmEvent) {
                                     // Commit both the ASKING state/reply identity and the native
                                     // interaction request before subscribers can see the prompt.
-                                    // Do not record it again when forwarding after the save.
+                                    // Keep the SOP prompt for recovery if the first save fails.
                                     recordEvent(event);
+                                    if (replyAccepted != null) {
+                                        pendingPrompt = event;
+                                        return saveStateToSession(this).thenReturn(event);
+                                    }
                                     return saveStateToSession(this)
                                             .thenReturn(event)
-                                            .doOnNext(this::emitEvent);
+                                            .doOnNext(this::publishPrompt);
+                                }
+                                if (event instanceof RequireExternalExecutionEvent
+                                        && replyAccepted != null) {
+                                    recordEvent(event);
+                                    pendingPrompt = event;
+                                    return Mono.just(event);
                                 }
                                 // Through the gate's guard like the reasoning events: it lets
                                 // everything but the structured-output tool's lifecycle pass.
@@ -4652,6 +5053,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             return evaluatePermissions(plan)
                     .flatMapMany(
                             gate -> {
+                                // Both the host and permission checks can wait asynchronously.
+                                if (interruption.isInterrupted()) {
+                                    return Flux.error(
+                                            new InterruptedException(
+                                                    "Agent execution interrupted"));
+                                }
                                 List<ToolUseBlock> pending = gate.pendingAsk();
                                 Set<String> autoDenied = gate.autoDeniedIds();
 
@@ -4662,22 +5069,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 // update (same rationale as DENIED).
                                 Map<String, ToolCallState> stateUpdates = new HashMap<>();
                                 for (ToolUseBlock tc : granted) {
-                                    if (autoDenied.contains(tc.getId())) {
-                                        // DENIED tools don't need a state change — they'll get a
-                                        // DENIED ToolResultBlock and won't reappear in pending.
-                                        continue;
+                                    String id = tc.getId();
+                                    boolean denied = autoDenied.contains(id);
+                                    boolean asking =
+                                            pending.stream().anyMatch(p -> p.getId().equals(id));
+                                    if (!asking) resolveAutomaticConfirmation(tc, !denied);
+                                    if (!denied) {
+                                        stateUpdates.put(
+                                                id,
+                                                asking
+                                                        ? ToolCallState.ASKING
+                                                        : ToolCallState.ALLOWED);
                                     }
-                                    stateUpdates.put(
-                                            tc.getId(),
-                                            pending.stream()
-                                                            .anyMatch(
-                                                                    p ->
-                                                                            p.getId()
-                                                                                    .equals(
-                                                                                            tc
-                                                                                                    .getId()))
-                                                    ? ToolCallState.ASKING
-                                                    : ToolCallState.ALLOWED);
                                 }
                                 updateToolCallStates(stateUpdates);
 
@@ -4728,6 +5131,24 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         "permission asking",
                                                         GenerateReason.PERMISSION_ASKING)));
                             });
+        }
+
+        // A rule remembered with a partial reply can settle a sibling call without another
+        // user decision. Close only its prior interaction, never synthesize a user reply.
+        private void resolveAutomaticConfirmation(ToolUseBlock call, boolean allowed) {
+            if (call.getState() != ToolCallState.ASKING) return;
+            var recorder = InvocationRecorder.from(rc);
+            if (recorder == null) return;
+            recorder.append(
+                    "interaction/resolved",
+                    Map.of(
+                            "requestId",
+                            call.getId(),
+                            "kind",
+                            "confirmation",
+                            "status",
+                            allowed ? "allowed" : "denied"));
+            if (!unanswered.isEmpty()) unanswered.remove(call.getId());
         }
 
         /**
@@ -4921,21 +5342,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                                             ungranted,
                                                                                             deniedEntries,
                                                                                             results));
-                                                                            List<ToolUseBlock>
-                                                                                    suspendedCalls =
-                                                                                            getSuspendedToolCalls(
-                                                                                                    results);
-                                                                            if (!suspendedCalls
-                                                                                    .isEmpty()) {
-                                                                                persistPendingRequestReplyId(
-                                                                                        Msg
-                                                                                                .METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID,
-                                                                                        replyId);
-                                                                                sink.next(
-                                                                                        new RequireExternalExecutionEvent(
-                                                                                                replyId,
-                                                                                                suspendedCalls));
-                                                                            }
+                                                                            requestExternalTools(
+                                                                                    results,
+                                                                                    replyId, sink);
                                                                             sink.complete();
                                                                         },
                                                                         sink::error);
@@ -5195,12 +5604,36 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             return merged;
         }
 
-        private List<ToolUseBlock> getSuspendedToolCalls(
-                List<Map.Entry<ToolUseBlock, ToolResultBlock>> results) {
-            return results.stream()
-                    .filter(entry -> entry.getValue().isSuspended())
-                    .map(Map.Entry::getKey)
-                    .toList();
+        private void requestExternalTools(
+                List<Map.Entry<ToolUseBlock, ToolResultBlock>> results,
+                String replyId,
+                FluxSink<AgentEvent> sink) {
+            var calls =
+                    results.stream()
+                            .filter(entry -> entry.getValue().isSuspended())
+                            .map(Map.Entry::getKey)
+                            .toList();
+            if (calls.isEmpty() || sink.isCancelled()) return;
+            var request = new RequireExternalExecutionEvent(replyId, calls);
+            if (interruption.isInterrupted()) {
+                endInterruptedExternalTools(request);
+                return;
+            }
+            persistPendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID, replyId);
+            sink.next(request);
+        }
+
+        // Suspended tools emitted a start, but no caller will provide the matching
+        // result when the request is interrupted before delivery.
+        private void endInterruptedExternalTools(RequireExternalExecutionEvent request) {
+            for (var call : request.getToolCalls()) {
+                finalAnswerGateEngine.publishEvent(
+                        new ToolResultEndEvent(
+                                request.getReplyId(),
+                                call.getId(),
+                                call.getName(),
+                                ToolResultState.INTERRUPTED));
+            }
         }
 
         /**
@@ -5252,10 +5685,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
 
             @Override
+            public boolean isInterrupted() {
+                return interruption.isInterrupted() || sink.isCancelled();
+            }
+
+            @Override
             public void onStart(ToolUseBlock call) {
                 // Idempotent: the executor fires this once per invocation, and the batch error
                 // fallback calls it defensively for calls that never reached the executor.
-                if (!startedCalls.add(call.getId())) return;
+                if (isInterrupted() || !startedCalls.add(call.getId())) return;
                 emit(new ToolResultStartEvent(replyId, call.getId(), call.getName()));
             }
 
@@ -5288,7 +5726,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             snapshot.add(Map.entry(call, result));
                             return List.copyOf(snapshot);
                         });
-                if (result.isSuspended()) return;
+                // Calls still queued when the batch stopped never emitted a start.
+                if (result.isSuspended() || !startedCalls.contains(call.getId())) return;
                 Map<String, Object> metadata = result.getMetadata();
                 if (!withholdContent && result.getOutput() != null) {
                     for (ContentBlock block : result.getOutput()) {
@@ -5390,7 +5829,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         private Mono<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> executeToolCalls(
                 List<ToolUseBlock> toolCalls, ToolResultCallback callback) {
-            return dispatchToolCalls(toolCalls, callback)
+            return checkInterrupted()
+                    .then(Mono.defer(() -> dispatchToolCalls(toolCalls, callback)))
                     .map(
                             results ->
                                     IntStream.range(0, toolCalls.size())
@@ -5407,8 +5847,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 if (ActionObservationException.causedBy(error)
                                         || JournalException.causedBy(error))
                                     return Mono.error(error);
-                                if (error instanceof InterruptedException) {
-                                    return Mono.error(error);
+                                if (Exceptions.unwrap(error)
+                                        instanceof InterruptedException interrupted) {
+                                    return Mono.error(interrupted);
                                 }
                                 // Generate error tool results for all pending tool calls.
                                 // Only catch Exception subclasses; critical JVM errors
@@ -5508,6 +5949,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             use -> {
                                                 if (STRUCTURED_OUTPUT_TOOL_NAME.equals(
                                                         use.getName())) {
+                                                    throwIfInterrupted();
                                                     return executeStructuredTool(use)
                                                             .doOnSubscribe(
                                                                     s -> callback.onStart(use))
@@ -6511,7 +6953,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     // Reconcile any pending tool calls before appending the recovery message.
                     // The tool_use written during reasoning would otherwise be persisted with no
                     // matching tool result, leaving the AgentState inconsistent for the next run.
-                    scope.synthesizeErrorResultsForPendingToolCalls();
+                    if (scope.undeliveredPrompt != null
+                            && scope.pendingPrompt
+                                    instanceof RequireExternalExecutionEvent pending) {
+                        scope.endInterruptedExternalTools(pending);
+                    }
+                    if (!scope.reconcileStoppedTools()) {
+                        scope.synthesizeErrorResultsForPendingToolCalls(ToolResultState.ERROR);
+                    }
                     scope.state.setFinalAnswerRetry(null);
                     String recoveryText =
                             "I noticed that you have interrupted me. What can I do for you?";

@@ -21,9 +21,14 @@ import io.agentscope.core.message.ToolUseBlock;
 /**
  * Callback for tool invocation lifecycle notifications.
  *
- * <p>All methods default to no-ops and may be overridden as needed.
+ * <p>Notifications default to no-ops. Calls proceed unless the caller signals interruption.
  */
 public interface ToolExecutionCallback {
+    /** Whether the caller interrupted this batch before a queued invocation could start. */
+    default boolean isInterrupted() {
+        return false;
+    }
+
     /**
      * Notify that a tool invocation is starting — fired when the executor begins the invocation
      * (when the call's turn arrives), not when the batch is admitted.

@@ -719,7 +719,7 @@ System.out.println(state.getSubmission());
 System.out.println(state.getVerifications());
 ```
 
-每次订阅执行一次尝试。事件流转发进度事件，步骤状态保存双方的结构化结果。验收通过后，状态变为 `COMPLETED`，提交内容会保留。省略验收方时，步骤会自动接受结构化的交接内容。
+直接调用 `SopStep` 时，每次订阅最多执行一次尝试。事件流转发进度事件，步骤状态保存双方的结构化结果。验收通过后，状态变为 `COMPLETED`，提交内容会保留。省略验收方时，步骤会自动接受结构化的交接内容。
 
 验收拒绝后，状态回到 `PENDING`。步骤会清空本次提交，验收意见保留在 `getVerifications()` 中。用同一份状态再次调用时，执行方会收到上次的修改意见和当前尝试次数。步骤本身不会自动重试。
 
@@ -728,6 +728,7 @@ System.out.println(state.getVerifications());
 同一份 `Sop` 定义可以复用，每次运行都要创建新的 `SopEngine`。下面的命令行示例使用两个独立的 `ReActAgent` 实例 `writer` 和 `reviewer`，它们在传入的 `RuntimeContext`（`ctx`）中各执行一步。
 
 ```java
+import io.agentscope.core.event.CustomEvent;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.sop.Sop;
 import io.agentscope.core.sop.SopAgent;
@@ -742,12 +743,36 @@ var sop = new Sop("销售报告", List.of(draft, edit));
 var engine = new SopEngine(sop);
 
 engine.streamEvents(new SopInput.Messages(List.of(new UserMessage("销售总额为 580 欧元。"))), ctx)
+        .doOnNext(event -> {
+            if (event instanceof CustomEvent signal) {
+                System.out.println(signal.getName() + " " + signal.getValue());
+            }
+        })
         .blockLast();
 System.out.println(engine.phase());
 System.out.println(engine.state().steps().get(1).getSubmission());
 ```
 
-引擎将原始请求交给第一步，后续每一步只接收前一步已通过验收的提交内容。如果多个步骤复用同一个智能体，它仍会保留自己的会话历史。验收未通过、步骤暂停或失败时，引擎不会启动下一步。
+引擎将原始请求交给第一步，后续每一步只接收前一步已通过验收的提交内容。如果多个步骤复用同一个智能体，它仍会保留自己的会话历史。引擎每次调用 `ReActAgent` 时都会分配新的 `runId`，包括重试时。用户、会话和线程保持不变。
+
+验收未通过时，引擎**只重试当前步骤**，并带上最近一次的修改意见。`SopStep` 构造方法的第 5 个参数 `maxAttempts` 默认为 3 次，包含首次尝试。最后一次仍未通过时，步骤状态变为 `FAILED`，流程停止。异常会直接传给调用方，不触发自动重试。
+
+示例会打印引擎发出的两种**步骤进度**事件（`CustomEvent`）。
+
+- `SOP_STEP_STARTED` 包含步骤名 `step` 和从 1 开始的尝试编号 `attempt`。暂停后继续执行时，编号保持不变。
+- `SOP_STEP_ENDED` 包含 `step` 和更新后的状态 `phase`，状态值为小写字符串。例如，将 `maxAttempts` 设为 2 后，若连续两次验收未通过，收到的状态依次为 `pending` 和 `failed`。收到事件时，步骤状态已经更新。
+
+需要用户确认或外部工具结果时，步骤进入 `AWAITING`，本次事件流结束。要**恢复该步骤**，用当前请求的 `replyId` 构造 `SopInput.Confirmations` 或 `SopInput.ExternalResults` 回复，沿用同一个上下文订阅 `engine.streamEvents(reply, ctx)`。引擎只恢复正在等待的执行方或验收方。若暂停的是验收方，引擎会沿用已有的提交。
+
+要放弃正在等待回复的工具请求，订阅 `engine.streamEvents(new SopInput.Interrupt(), ctx)`。步骤会清空提交并回到 `PENDING`，不扣减尝试次数。引擎会等到你订阅 `engine.streamEvents(ctx)` 后再重新执行该步骤。如需指定要放弃的请求，使用 `new SopInput.Interrupt(replyId)`。如果旧版步骤记录没有保存请求编号，中断时必须传入原始编号。
+
+也可以用 `new SopInput.Interrupt()` 中断正在运行的步骤。在收到 `SOP_STEP_STARTED` 的回调中立即中断，步骤不会执行，尝试编号保持不变。中断排队中的调用时，同一会话里的其他调用继续执行。引擎会在启动下一步前停止。中断无法撤销工具已经完成的操作。
+
+如果中间件或执行宿主暂停了步骤，订阅 `engine.streamEvents(ctx)` 即可继续。暂停不计为验收拒绝。如果中间件在智能体接收工具回复前拦下了回复，步骤会保持 `AWAITING`，可以重新提交同一份回复。
+
+要保存进度，请在收到 `SOP_STEP_ENDED` 时读取 `engine.state()` 并立即序列化。如果快照中仍有步骤处于 `RUNNING`，引擎会拒绝恢复。提交回复时如果连接断开，写入仍可能成功。重试前请先核对保存的请求。
+
+要从已保存的进度继续，调用 `new SopEngine(sop, restoredState)` 并传入保存的 `SopRunState`。请保持步骤和顺序不变，并单独恢复各个智能体的会话。引擎会跳过已完成的步骤。整个流程都要沿用原用户、会话和线程，中断后也一样。如果旧版快照没有记录所属身份，请只从原会话对应的存储中加载。
 
 ## 更多能力
 

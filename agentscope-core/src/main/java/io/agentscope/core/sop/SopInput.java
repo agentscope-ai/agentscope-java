@@ -61,6 +61,14 @@ public sealed interface SopInput {
         }
     }
 
-    /** Abandon the current attempt without recording a verdict. */
-    record Interrupt() implements SopInput {}
+    /** Stop a live call or abandon a paused attempt, optionally targeting an exact request. */
+    record Interrupt(String replyId) implements SopInput {
+        public Interrupt() {
+            this(null);
+        }
+
+        public Interrupt {
+            if (replyId != null) requireReplyId(replyId);
+        }
+    }
 }

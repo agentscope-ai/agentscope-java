@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.sop.state;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.state.State;
@@ -29,8 +30,20 @@ import java.util.UUID;
  * The input and step lists have fixed order. Each run owns its mutable step states.
  */
 public record SopRunState(
-        String id, List<Msg> inputs, List<SopStepRunState> steps, String createdAt)
+        String id,
+        List<Msg> inputs,
+        List<SopStepRunState> steps,
+        String createdAt,
+        @JsonInclude(JsonInclude.Include.NON_NULL) Owner owner)
         implements State {
+
+    /** The session that started this run, independent of any outstanding tool request. */
+    public record Owner(String userId, String sessionId, String threadId) {}
+
+    /** Runs created before session tracking have no owner until execution resumes. */
+    public SopRunState(String id, List<Msg> inputs, List<SopStepRunState> steps, String createdAt) {
+        this(id, inputs, steps, createdAt, null);
+    }
 
     /** Start a run with a fresh identity and the supplied per-run step states. */
     public SopRunState(List<Msg> inputs, List<SopStepRunState> steps) {
