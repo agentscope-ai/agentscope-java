@@ -539,16 +539,28 @@ class ToolGroupManager {
             String previousGroupName,
             String newGroupName,
             boolean preservePrevious) {
+        return transitionRegistrationGroup(
+                toolName, previousGroupName, newGroupName, preservePrevious, () -> {});
+    }
+
+    GroupTransition transitionRegistrationGroup(
+            String toolName,
+            String previousGroupName,
+            String newGroupName,
+            boolean preservePrevious,
+            Runnable beforeMutate) {
         synchronized (groupLock) {
+            if (newGroupName != null && !toolGroups.containsKey(newGroupName)) {
+                throw new IllegalArgumentException(
+                        String.format("Tool group '%s' does not exist", newGroupName));
+            }
+            beforeMutate.run();
             Set<String> previousGroups = getGroupsOfTool(toolName);
             boolean hadGroupsBefore = !previousGroups.isEmpty();
             String addedGroup = null;
             if (newGroupName != null) {
                 boolean alreadyMember = previousGroups.contains(newGroupName);
-                if (!addToolToGroupLocked(newGroupName, toolName)) {
-                    throw new IllegalArgumentException(
-                            String.format("Tool group '%s' does not exist", newGroupName));
-                }
+                addToolToGroupLocked(newGroupName, toolName);
                 if (!alreadyMember) {
                     addedGroup = newGroupName;
                 }
@@ -566,13 +578,11 @@ class ToolGroupManager {
     }
 
     /**
-     * Reverts only the group delta owned by a failed registration transition. When the tool was
-     * grouped before the transition and no group survives once the transition's added group is
-     * discounted, {@code hideBeforeRemoval} runs before clearing the group index so concurrent
-     * readers never observe it as ungrouped.
+     * Reverts only the group delta owned by a failed registration transition. Returns {@code false}
+     * when the tool was grouped before the transition and no group survives once the transition's
+     * added group is discounted.
      */
-    boolean rollbackRegistrationGroup(
-            String toolName, GroupTransition transition, Runnable hideBeforeRemoval) {
+    boolean rollbackRegistrationGroup(String toolName, GroupTransition transition) {
         synchronized (groupLock) {
             GroupTransition delta = transition != null ? transition : GroupTransition.NONE;
             if (delta.removedGroup() != null) {
@@ -590,7 +600,6 @@ class ToolGroupManager {
                 }
             }
             if (delta.hadGroupsBefore() && !hasSurvivingGroup) {
-                hideBeforeRemoval.run();
                 removeToolFromAllGroupsLocked(toolName);
                 return false;
             }

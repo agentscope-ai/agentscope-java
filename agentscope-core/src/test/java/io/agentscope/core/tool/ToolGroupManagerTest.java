@@ -615,11 +615,17 @@ class ToolGroupManagerTest {
         manager.createToolGroup("source-inactive", "Source", false);
         manager.addToolToGroup("source-inactive", "guarded");
 
+        AtomicBoolean beforeMutateRan = new AtomicBoolean();
         assertThrows(
                 IllegalArgumentException.class,
                 () ->
                         manager.transitionRegistrationGroup(
-                                "guarded", "source-inactive", "missing-target", false));
+                                "guarded",
+                                "source-inactive",
+                                "missing-target",
+                                false,
+                                () -> beforeMutateRan.set(true)));
+        assertFalse(beforeMutateRan.get());
         assertEquals(Set.of("source-inactive"), manager.getGroupsOfTool("guarded"));
         assertFalse(manager.isActiveTool("guarded", List.of()));
     }
@@ -636,24 +642,16 @@ class ToolGroupManagerTest {
                 manager.transitionRegistrationGroup("t1", "ga", "gb", false);
         assertEquals(new ToolGroupManager.GroupTransition("gb", "ga", true), delta);
         manager.addToolToGroup("manual", "t1");
-        AtomicBoolean hidden = new AtomicBoolean();
-        assertTrue(manager.rollbackRegistrationGroup("t1", delta, () -> hidden.set(true)));
-        assertFalse(hidden.get());
+        assertTrue(manager.rollbackRegistrationGroup("t1", delta));
         assertEquals(Set.of("ga", "manual"), manager.getGroupsOfTool("t1"));
         assertFalse(manager.getToolGroup("gb").containsTool("t1"));
 
-        // 2. Complete deletion of prior group with no surviving manual group hides before removal.
+        // 2. Complete deletion of prior group with no surviving manual group declines restore.
         manager.removeToolFromGroup("manual", "t1");
         ToolGroupManager.GroupTransition doomedDelta =
                 manager.transitionRegistrationGroup("t1", "ga", "gb", false);
         manager.removeToolGroups(List.of("ga"));
-        AtomicBoolean sawHiddenBeforeUngroup = new AtomicBoolean();
-        assertFalse(
-                manager.rollbackRegistrationGroup(
-                        "t1",
-                        doomedDelta,
-                        () -> sawHiddenBeforeUngroup.set(manager.isGroupedTool("t1"))));
-        assertTrue(sawHiddenBeforeUngroup.get(), "must hide binding while still grouped in gb");
+        assertFalse(manager.rollbackRegistrationGroup("t1", doomedDelta));
         assertTrue(manager.getGroupsOfTool("t1").isEmpty());
         assertFalse(manager.getToolGroup("gb").containsTool("t1"));
 
@@ -661,8 +659,7 @@ class ToolGroupManagerTest {
         ToolGroupManager.GroupTransition fromUngrouped =
                 manager.transitionRegistrationGroup("t2", null, "gb", true);
         assertEquals(new ToolGroupManager.GroupTransition("gb", null, false), fromUngrouped);
-        assertTrue(manager.rollbackRegistrationGroup("t2", fromUngrouped, () -> hidden.set(true)));
-        assertFalse(hidden.get());
+        assertTrue(manager.rollbackRegistrationGroup("t2", fromUngrouped));
         assertTrue(manager.getGroupsOfTool("t2").isEmpty());
     }
 
@@ -752,7 +749,7 @@ class ToolGroupManagerTest {
                     manager.transitionRegistrationGroup("delete_db", "group-a", "group-b", false);
             interceptRestore.set(true);
 
-            assertTrue(manager.rollbackRegistrationGroup("delete_db", move, () -> {}));
+            assertTrue(manager.rollbackRegistrationGroup("delete_db", move));
             assertEquals(Set.of("delete_db"), restoreRemoveFuture.get().get(5, TimeUnit.SECONDS));
             assertFalse(manager.isGroupedTool("delete_db"));
         } finally {

@@ -524,7 +524,7 @@ class ToolRegistryTest {
 
         assertThrows(
                 NullPointerException.class,
-                () -> registry.replaceToolIfSame("swap", updated, null, hide -> true));
+                () -> registry.replaceToolIfSame("swap", updated, null, () -> true));
         assertThrows(
                 NullPointerException.class,
                 () ->
@@ -532,7 +532,7 @@ class ToolRegistryTest {
                                 "swap",
                                 updated,
                                 new RegisteredToolFunction(null, null, "mcp"),
-                                hide -> true));
+                                () -> true));
 
         // Non-matching or absent bindings return false without running restoreGroups.
         boolean[] callbackRan = {false};
@@ -541,26 +541,37 @@ class ToolRegistryTest {
                         "swap",
                         initial,
                         initialReg,
-                        hide -> {
+                        () -> {
                             callbackRan[0] = true;
                             return true;
                         }),
                 "mismatched expected instance must return false without invoking restoreGroups");
         assertFalse(callbackRan[0]);
 
-        // Successful restore keeps binding and metadata aligned.
-        assertTrue(registry.replaceToolIfSame("swap", updated, initialReg, hide -> true));
+        // Successful restore hides displaced binding and keeps restored binding/metadata aligned.
+        assertTrue(registry.replaceToolIfSame("swap", updated, initialReg, () -> true));
+        assertTrue(updatedReg.isRemoved());
+        assertFalse(registry.isCurrentRegistration("swap", updatedReg));
+        assertTrue(registry.isCurrentRegistration("swap", initialReg));
         assertSame(initial, registry.getTool("swap"));
         assertSame(initialReg, registry.getRegisteredTool("swap"));
 
-        // When no prior groups survive, hide hides the binding immediately inside the callback.
+        // Restoring a fresh copy after displacement keeps the original incarnation permanently
+        // non-current (no ABA reuse).
+        RegisteredToolFunction restoredCopy = updatedReg.copy();
+        assertTrue(registry.replaceToolIfSame("swap", initial, restoredCopy, () -> true));
+        assertFalse(registry.isCurrentRegistration("swap", initialReg));
+        assertFalse(registry.isCurrentRegistration("swap", updatedReg));
+        assertTrue(registry.isCurrentRegistration("swap", restoredCopy));
+        assertTrue(registry.replaceToolIfSame("swap", updated, initialReg.copy(), () -> true));
+
+        // Current binding is hidden before restoreGroups runs so readers never see it mid-cleanup.
         assertTrue(
                 registry.replaceToolIfSame(
                         "swap",
                         initial,
-                        updatedReg,
-                        hide -> {
-                            hide.run();
+                        updatedReg.copy(),
+                        () -> {
                             assertNull(registry.getTool("swap"));
                             assertNull(registry.getRegisteredTool("swap"));
                             assertFalse(registry.getToolNames().contains("swap"));
@@ -574,8 +585,8 @@ class ToolRegistryTest {
                 registry.replaceToolIfSame(
                         "swap",
                         initial,
-                        updatedReg,
-                        hide -> {
+                        updatedReg.copy(),
+                        () -> {
                             callbackRan[0] = true;
                             return true;
                         }),

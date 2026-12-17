@@ -23,8 +23,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 
 /**
  * Stores each tool and its metadata in one registration. Per-name atomic updates prevent
@@ -223,6 +223,11 @@ class ToolRegistry {
         return registration == null || registration.isRemoved() ? null : registration;
     }
 
+    /** Returns {@code true} when {@code expected} is still the live, non-removed registration. */
+    boolean isCurrentRegistration(String name, RegisteredToolFunction expected) {
+        return expected != null && !expected.isRemoved() && getRegisteredTool(name) == expected;
+    }
+
     /**
      * Get all tool names.
      *
@@ -265,7 +270,10 @@ class ToolRegistry {
         if (toolName == null || toolName.isBlank()) {
             throw new IllegalArgumentException("Tool name cannot be null or blank");
         }
-        registeredTools.remove(toolName);
+        RegisteredToolFunction removed = registeredTools.remove(toolName);
+        if (removed != null) {
+            removed.markRemoved();
+        }
     }
 
     /**
@@ -301,14 +309,14 @@ class ToolRegistry {
     }
 
     /**
-     * Atomically restores {@code replacement} when {@code expected} is still bound, or hides and
-     * removes the binding when {@code restoreGroups} declines restoration.
+     * Atomically hides the current binding and restores {@code replacement} when {@code expected}
+     * is still bound, or unlinks the binding when {@code restoreGroups} declines restoration.
      */
     boolean replaceToolIfSame(
             String toolName,
             AgentTool expected,
             RegisteredToolFunction replacement,
-            Predicate<Runnable> restoreGroups) {
+            BooleanSupplier restoreGroups) {
         Objects.requireNonNull(replacement, "replacement cannot be null");
         Objects.requireNonNull(replacement.getTool(), "replacement tool cannot be null");
         AtomicBoolean handled = new AtomicBoolean(false);
@@ -319,7 +327,8 @@ class ToolRegistry {
                         return registration;
                     }
                     handled.set(true);
-                    return restoreGroups.test(registration::markRemoved) ? replacement : null;
+                    registration.markRemoved();
+                    return restoreGroups.getAsBoolean() ? replacement : null;
                 });
         return handled.get();
     }
@@ -347,15 +356,7 @@ class ToolRegistry {
         registeredTools.forEach(
                 (toolName, registration) -> {
                     if (!registration.isRemoved()) {
-                        target.registerTool(
-                                toolName,
-                                registration.getTool(),
-                                new RegisteredToolFunction(
-                                        registration.getTool(),
-                                        registration.getExtendedModel(),
-                                        registration.getMcpClientName(),
-                                        registration.getPresetParameters(),
-                                        registration.getGroupName()));
+                        target.registerTool(toolName, registration.getTool(), registration.copy());
                     }
                 });
     }

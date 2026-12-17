@@ -15,12 +15,14 @@
  */
 package io.agentscope.core.tool;
 
+import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.model.ToolSchema;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Provides tool schemas in various formats for model consumption.
@@ -66,7 +68,7 @@ class ToolSchemaProvider {
      * @return List of ToolSchema objects
      */
     List<ToolSchema> getToolSchemas() {
-        return buildSchemas(groupManager.getActiveToolNames());
+        return buildSchemas(groupManager::getActiveToolNames, null);
     }
 
     /**
@@ -78,13 +80,19 @@ class ToolSchemaProvider {
      * @return List of ToolSchema objects visible for the supplied groups (plus all ungrouped tools)
      */
     List<ToolSchema> getToolSchemas(Collection<String> activeGroups) {
-        return buildSchemas(groupManager.getActiveToolNames(activeGroups));
+        return getToolSchemas(activeGroups, null);
     }
 
-    private List<ToolSchema> buildSchemas(Set<String> activeTools) {
+    List<ToolSchema> getToolSchemas(Collection<String> activeGroups, CapabilitySurface surface) {
+        return buildSchemas(() -> groupManager.getActiveToolNames(activeGroups), surface);
+    }
+
+    private List<ToolSchema> buildSchemas(
+            Supplier<Set<String>> activeToolsSupplier, CapabilitySurface surface) {
         List<ToolSchema> schemas = new ArrayList<>();
         List<RegisteredToolFunction> registeredTools =
                 new ArrayList<>(toolRegistry.getAllRegisteredTools().values());
+        Set<String> activeTools = activeToolsSupplier.get();
 
         for (RegisteredToolFunction registered : registeredTools) {
             AgentTool tool = registered.getTool();
@@ -93,6 +101,13 @@ class ToolSchemaProvider {
             // Filter: include ungrouped tools, or tools in any active group
             if (groupManager.isGroupedTool(toolName) && !activeTools.contains(toolName)) {
                 continue; // Skip inactive grouped tools
+            }
+            if (surface != null
+                    && !surface.allowsTool(tool, groupManager.getGroupsOfTool(toolName))) {
+                continue;
+            }
+            if (!toolRegistry.isCurrentRegistration(toolName, registered)) {
+                continue;
             }
 
             ToolSchema schema =

@@ -703,23 +703,22 @@ class McpClientManager {
                 && previousMcp.isFromSameSource(currentMcp)) {
             String toolName = tool.getName();
             ToolGroupManager.GroupTransition transition = displaced.groupTransition();
+            RegisteredToolFunction restored = displaced.registration().copy();
             if (toolRegistry.replaceToolIfSame(
                     toolName,
                     tool,
-                    displaced.registration(),
-                    hideCurrent -> {
+                    restored,
+                    () -> {
                         if (mcpClients.get(clientName) != claim) {
-                            hideCurrent.run();
                             groupManager.removeToolFromAllGroups(toolName);
                             return false;
                         }
-                        return groupManager.rollbackRegistrationGroup(
-                                toolName, transition, hideCurrent);
+                        return groupManager.rollbackRegistrationGroup(toolName, transition);
                     })) {
                 if (mcpClients.get(clientName) != claim) {
-                    removeToolBinding(displaced.registration().getTool());
+                    removeToolBinding(restored.getTool());
                 } else {
-                    claim.recordRestored(displaced.registration().getTool(), toolRegistry);
+                    claim.recordRestored(restored.getTool(), toolRegistry);
                 }
                 return;
             }

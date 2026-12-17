@@ -131,6 +131,11 @@ class RegisteredToolFunction {
         return removed;
     }
 
+    RegisteredToolFunction copy() {
+        return new RegisteredToolFunction(
+                tool, extendedModel, mcpClientName, presetParameters, groupName);
+    }
+
     /**
      * Gets the preset parameters for this tool.
      *

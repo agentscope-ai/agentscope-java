@@ -15,15 +15,20 @@
  */
 package io.agentscope.core.tool;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.CapabilitySurface;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
@@ -46,6 +51,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
+import org.mockito.stubbing.Answer;
 import reactor.core.Disposable;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -902,6 +908,370 @@ class ToolkitMcpRefreshTest {
     }
 
     @Test
+    void capturedInactiveBindingsRemainUnavailableAcrossRollbackAndEmptyCatalogRetirement()
+            throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(4);
+        try {
+            Toolkit toolkit = new Toolkit(ToolkitConfig.builder().allowToolDeletion(true).build());
+            toolkit.registerAgentTool(localTool("conflict_local", "local"));
+            toolkit.createToolGroup("group-a", "Inactive A", false);
+            toolkit.createToolGroup("group-b", "Inactive B", false);
+            toolkit.createToolGroup("granted-active", "Granted Active", true);
+            CapabilitySurface restrictedSurface =
+                    new CapabilitySurface(Set.of(), Set.of("granted-active"), Set.of("p0"));
+
+            // "p0" hashes to 3520 (bucket 0 in ConcurrentHashMap sizes 16/32/64), so
+            // ToolSchemaProvider visits it after snapshotting getAllRegisteredTools() and before
+            // checking "p9_secret" or "p8_new_secret".
+            PausingProbeTool schemaProbe = new PausingProbeTool("p0");
+            toolkit.registerAgentTool(schemaProbe);
+
+            AtomicReference<List<McpSchema.Tool>> catalog =
+                    new AtomicReference<>(List.of(remoteTool("p9_secret", "v1")));
+            FakeMcpClientWrapper client =
+                    new FakeMcpClientWrapper(
+                            "captured-binding-mcp", () -> Mono.just(catalog.get()));
+            toolkit.registration().mcpClient(client).group("group-a").apply();
+
+            // 1a. Rollback of displaced inactive tool whose prior group was deleted.
+            catalog.set(
+                    List.of(
+                            remoteTool("p9_secret", "v2"),
+                            hookedRemoteTool(
+                                    "conflict_local",
+                                    "boom",
+                                    () -> toolkit.removeToolGroups(List.of("group-a")))));
+            CapturedReadOutcome rbDisplaced =
+                    runWithCapturedReaders(
+                            executor,
+                            toolkit,
+                            schemaProbe,
+                            "rb",
+                            "p9_secret",
+                            () ->
+                                    assertThrows(
+                                            IllegalStateException.class,
+                                            () ->
+                                                    toolkit.registration()
+                                                            .mcpClient(client)
+                                                            .group("group-b")
+                                                            .apply()));
+            assertNull(toolkit.getTool("p9_secret"));
+            int rbCalls = client.callCount();
+
+            // 1b. Rollback of newly-added inactive tool ("p8_new_secret") captured mid-batch.
+            CountDownLatch newCallEntered = new CountDownLatch(1);
+            CountDownLatch newRelease = new CountDownLatch(1);
+            AtomicReference<Future<List<ToolSchema>>> newSchemaFuture = new AtomicReference<>();
+            AtomicReference<Future<ToolResultBlock>> newCallFuture = new AtomicReference<>();
+            catalog.set(
+                    List.of(
+                            remoteTool("p8_new_secret", "v1"),
+                            hookedRemoteTool(
+                                    "conflict_local",
+                                    "boom",
+                                    () -> {
+                                        schemaProbe.armPause();
+                                        newSchemaFuture.set(
+                                                executor.submit(() -> toolkit.getToolSchemas()));
+                                        newCallFuture.set(
+                                                submitPausedBeforeMetadataCall(
+                                                        executor,
+                                                        toolkit,
+                                                        "rb-new",
+                                                        "p8_new_secret",
+                                                        newCallEntered,
+                                                        newRelease));
+                                        try {
+                                            schemaProbe.awaitPaused();
+                                            assertTrue(newCallEntered.await(10, TimeUnit.SECONDS));
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                            throw new AssertionError(e);
+                                        }
+                                    })));
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> toolkit.registration().mcpClient(client).group("group-b").apply());
+            assertNull(toolkit.getTool("p8_new_secret"));
+            schemaProbe.releasePaused();
+            newRelease.countDown();
+            List<ToolSchema> newRbSchemas = newSchemaFuture.get().get(10, TimeUnit.SECONDS);
+            ToolResultBlock newRbResult = newCallFuture.get().get(10, TimeUnit.SECONDS);
+
+            // 1c. Temporary granted-active refresh that fails and rolls back to inactive group-b:
+            // release pre-captured readers mid-batch while "p9_secret" is live in "granted-active".
+            catalog.set(List.of(remoteTool("p9_secret", "v1")));
+            toolkit.registration().mcpClient(client).group("group-b").apply();
+
+            schemaProbe.armPause();
+            Future<List<ToolSchema>> abaSchemas =
+                    executor.submit(
+                            () ->
+                                    toolkit.getToolSchemas(
+                                            List.of("granted-active"),
+                                            ToolRequestConfig.NONE,
+                                            restrictedSurface));
+            schemaProbe.awaitPaused();
+
+            CountDownLatch abaGrantEntered = new CountDownLatch(1);
+            CountDownLatch abaGrantRelease = new CountDownLatch(1);
+            RuntimeContext abaRc =
+                    pausingAfterResolveContext(abaGrantEntered, abaGrantRelease, true);
+            abaRc.put(CapabilitySurface.class, restrictedSurface);
+            Future<ToolResultBlock> abaCall =
+                    submitPausedCall(executor, toolkit, "rb-aba", "p9_secret", abaRc);
+            assertTrue(abaGrantEntered.await(10, TimeUnit.SECONDS));
+
+            AtomicReference<List<ToolSchema>> abaSchemasMidBatch = new AtomicReference<>();
+            AtomicReference<ToolResultBlock> abaCallMidBatch = new AtomicReference<>();
+            catalog.set(
+                    List.of(
+                            remoteTool("p9_secret", "v2"),
+                            hookedRemoteTool(
+                                    "conflict_local",
+                                    "boom",
+                                    () -> {
+                                        assertEquals(
+                                                Set.of("granted-active"),
+                                                toolkit.getToolGroupsOf("p9_secret"));
+                                        schemaProbe.releasePaused();
+                                        abaGrantRelease.countDown();
+                                        try {
+                                            abaSchemasMidBatch.set(
+                                                    abaSchemas.get(10, TimeUnit.SECONDS));
+                                            abaCallMidBatch.set(abaCall.get(10, TimeUnit.SECONDS));
+                                        } catch (Exception e) {
+                                            throw new AssertionError(e);
+                                        }
+                                    })));
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> toolkit.registration().mcpClient(client).group("granted-active").apply());
+            assertEquals(Set.of("group-b"), toolkit.getToolGroupsOf("p9_secret"));
+
+            // 2. Successful empty-catalog retirement.
+            catalog.set(List.of());
+            CapturedReadOutcome retired =
+                    runWithCapturedReaders(
+                            executor,
+                            toolkit,
+                            schemaProbe,
+                            "ret",
+                            "p9_secret",
+                            () ->
+                                    toolkit.registration()
+                                            .mcpClient(client)
+                                            .group("group-b")
+                                            .apply());
+            assertNull(toolkit.getTool("p9_secret"));
+            int totalCalls = client.callCount();
+
+            assertAll(
+                    () ->
+                            assertFalse(
+                                    rbDisplaced.schemas().stream()
+                                            .anyMatch(s -> "p9_secret".equals(s.getName()))),
+                    () ->
+                            assertEquals(
+                                    ToolResultState.ERROR, rbDisplaced.preMetaResult().getState()),
+                    () ->
+                            assertEquals(
+                                    ToolResultState.ERROR,
+                                    rbDisplaced.preActiveResult().getState()),
+                    () -> assertEquals(0, rbCalls),
+                    () ->
+                            assertFalse(
+                                    newRbSchemas.stream()
+                                            .anyMatch(s -> "p8_new_secret".equals(s.getName()))),
+                    () -> assertEquals(ToolResultState.ERROR, newRbResult.getState()),
+                    () ->
+                            assertFalse(
+                                    abaSchemasMidBatch.get().stream()
+                                            .anyMatch(s -> "p9_secret".equals(s.getName()))),
+                    () -> assertEquals(ToolResultState.ERROR, abaCallMidBatch.get().getState()),
+                    () ->
+                            assertFalse(
+                                    retired.schemas().stream()
+                                            .anyMatch(s -> "p9_secret".equals(s.getName()))),
+                    () -> assertEquals(ToolResultState.ERROR, retired.preMetaResult().getState()),
+                    () -> assertEquals(ToolResultState.ERROR, retired.preActiveResult().getState()),
+                    () -> assertEquals(0, totalCalls));
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private record CapturedReadOutcome(
+            List<ToolSchema> schemas,
+            ToolResultBlock preMetaResult,
+            ToolResultBlock preActiveResult) {}
+
+    private static CapturedReadOutcome runWithCapturedReaders(
+            ExecutorService executor,
+            Toolkit toolkit,
+            PausingProbeTool schemaProbe,
+            String idPrefix,
+            String toolName,
+            Runnable cleanup)
+            throws Exception {
+        schemaProbe.armPause();
+        Future<List<ToolSchema>> schemas = executor.submit(() -> toolkit.getToolSchemas());
+        schemaProbe.awaitPaused();
+
+        CountDownLatch preMetaEntered = new CountDownLatch(1);
+        CountDownLatch preActiveEntered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Future<ToolResultBlock> callPreMeta =
+                submitPausedBeforeMetadataCall(
+                        executor, toolkit, idPrefix + "-1", toolName, preMetaEntered, release);
+        Future<ToolResultBlock> callPreActive =
+                submitPausedCall(
+                        executor,
+                        toolkit,
+                        idPrefix + "-2",
+                        toolName,
+                        pausingAfterResolveContext(preActiveEntered, release, false));
+        assertTrue(preMetaEntered.await(10, TimeUnit.SECONDS));
+        assertTrue(preActiveEntered.await(10, TimeUnit.SECONDS));
+
+        cleanup.run();
+
+        schemaProbe.releasePaused();
+        release.countDown();
+        return new CapturedReadOutcome(
+                schemas.get(10, TimeUnit.SECONDS),
+                callPreMeta.get(10, TimeUnit.SECONDS),
+                callPreActive.get(10, TimeUnit.SECONDS));
+    }
+
+    private static Future<ToolResultBlock> submitPausedBeforeMetadataCall(
+            ExecutorService executor,
+            Toolkit toolkit,
+            String callId,
+            String toolName,
+            CountDownLatch entered,
+            CountDownLatch release) {
+        ToolUseBlock callSpy =
+                spy(ToolUseBlock.builder().id(callId).name(toolName).input(Map.of()).build());
+        AtomicInteger nameReads = new AtomicInteger();
+        doAnswer(
+                        invocation -> {
+                            // 1st getName() resolves AgentTool; 2nd runs right before
+                            // getRegisteredTool.
+                            if (nameReads.incrementAndGet() == 2) {
+                                entered.countDown();
+                                assertTrue(release.await(10, TimeUnit.SECONDS));
+                            }
+                            return invocation.callRealMethod();
+                        })
+                .when(callSpy)
+                .getName();
+        return executor.submit(
+                () ->
+                        toolkit.callTool(ToolCallParam.builder().toolUseBlock(callSpy).build())
+                                .block(Duration.ofSeconds(5)));
+    }
+
+    private static Future<ToolResultBlock> submitPausedCall(
+            ExecutorService executor,
+            Toolkit toolkit,
+            String callId,
+            String toolName,
+            RuntimeContext runtimeContext) {
+        return executor.submit(
+                () ->
+                        toolkit.callTool(
+                                        ToolCallParam.builder()
+                                                .toolUseBlock(
+                                                        ToolUseBlock.builder()
+                                                                .id(callId)
+                                                                .name(toolName)
+                                                                .input(Map.of())
+                                                                .build())
+                                                .runtimeContext(runtimeContext)
+                                                .build())
+                                .block(Duration.ofSeconds(5)));
+    }
+
+    private static RuntimeContext pausingAfterResolveContext(
+            CountDownLatch entered, CountDownLatch release, boolean pauseAtGrantCheck) {
+        RuntimeContext rc = spy(RuntimeContext.empty());
+        CountDownLatch once = new CountDownLatch(1);
+        Answer<Object> pauseOnce =
+                invocation -> {
+                    if (once.getCount() > 0) {
+                        once.countDown();
+                        entered.countDown();
+                        assertTrue(release.await(10, TimeUnit.SECONDS));
+                    }
+                    return invocation.callRealMethod();
+                };
+        if (pauseAtGrantCheck) {
+            doAnswer(pauseOnce).when(rc).get(CapabilitySurface.class);
+        } else {
+            doAnswer(pauseOnce).when(rc).getAgentState();
+        }
+        return rc;
+    }
+
+    private static final class PausingProbeTool implements AgentTool {
+        private final String name;
+        private volatile boolean armed;
+        private volatile CountDownLatch paused = new CountDownLatch(1);
+        private volatile CountDownLatch release = new CountDownLatch(1);
+
+        private PausingProbeTool(String name) {
+            this.name = name;
+        }
+
+        private void armPause() {
+            this.paused = new CountDownLatch(1);
+            this.release = new CountDownLatch(1);
+            this.armed = true;
+        }
+
+        private void awaitPaused() throws InterruptedException {
+            assertTrue(paused.await(10, TimeUnit.SECONDS));
+        }
+
+        private void releasePaused() {
+            release.countDown();
+        }
+
+        @Override
+        public String getName() {
+            return name;
+        }
+
+        @Override
+        public String getDescription() {
+            if (armed) {
+                armed = false;
+                paused.countDown();
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }
+            return "probe";
+        }
+
+        @Override
+        public Map<String, Object> getParameters() {
+            return Map.of("type", "object", "properties", Map.of());
+        }
+
+        @Override
+        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+            return Mono.just(ToolResultBlock.text("probe"));
+        }
+    }
+
+    @Test
     void failedRefreshRollbackPreservesConcurrentManualGroupAdditions() {
         Toolkit toolkit = new Toolkit(ToolkitConfig.builder().allowToolDeletion(true).build());
         toolkit.registerAgentTool(localTool("conflict_local", "local"));
@@ -1122,6 +1492,7 @@ class ToolkitMcpRefreshTest {
     private static final class FakeMcpClientWrapper extends McpClientWrapper {
         private final Supplier<Mono<List<McpSchema.Tool>>> listToolsSupplier;
         private final AtomicInteger closeCount = new AtomicInteger();
+        private final AtomicInteger callCount = new AtomicInteger();
 
         private FakeMcpClientWrapper(
                 String name, Supplier<Mono<List<McpSchema.Tool>>> listToolsSupplier) {
@@ -1149,6 +1520,7 @@ class ToolkitMcpRefreshTest {
         @Override
         public Mono<McpSchema.CallToolResult> callTool(
                 String toolName, Map<String, Object> arguments, Map<String, Object> meta) {
+            callCount.incrementAndGet();
             return Mono.just(
                     McpSchema.CallToolResult.builder().content(List.of()).isError(false).build());
         }
@@ -1161,6 +1533,10 @@ class ToolkitMcpRefreshTest {
 
         int closeCount() {
             return closeCount.get();
+        }
+
+        int callCount() {
+            return callCount.get();
         }
     }
 }

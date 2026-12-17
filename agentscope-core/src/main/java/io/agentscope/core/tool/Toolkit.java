@@ -330,7 +330,12 @@ public class Toolkit {
                                             toolName,
                                             existing == null ? null : existing.getGroupName(),
                                             groupName,
-                                            !replaceMcpGroup);
+                                            !replaceMcpGroup,
+                                            () -> {
+                                                if (existing != null) {
+                                                    existing.markRemoved();
+                                                }
+                                            });
                             if (onGroupTransition != null) {
                                 onGroupTransition.accept(
                                         existing == null
@@ -561,12 +566,8 @@ public class Toolkit {
         Stream<ToolSchema> backend =
                 config.hidesBackend()
                         ? Stream.<ToolSchema>empty()
-                        : schemaProvider.getToolSchemas(activeGroups).stream()
-                                .filter(s -> !config.overrides(s.getName()))
-                                .filter(
-                                        s ->
-                                                surface == null
-                                                        || isToolGranted(s.getName(), surface));
+                        : schemaProvider.getToolSchemas(activeGroups, surface).stream()
+                                .filter(s -> !config.overrides(s.getName()));
         List<ToolSchema> schemas =
                 Stream.concat(
                                 backend,
@@ -574,17 +575,6 @@ public class Toolkit {
                                         .map(Toolkit::externalToolSchema))
                         .toList();
         return surface != null ? rewriteMetaToolSchema(schemas, config, surface) : schemas;
-    }
-
-    /**
-     * @param toolName the backend tool name
-     * @param surface the per-request grant set (non-null)
-     * @return {@code true} when the tool passes the grant layer; a missing registry entry
-     *     counts as denied (trimmed = non-existent)
-     */
-    private boolean isToolGranted(String toolName, CapabilitySurface surface) {
-        AgentTool tool = toolRegistry.getTool(toolName);
-        return tool != null && surface.allowsTool(tool, groupManager.getGroupsOfTool(toolName));
     }
 
     /** Maps an external (schema-only) tool to its composed schema; never grant-trimmed. */
