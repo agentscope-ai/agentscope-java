@@ -35,7 +35,7 @@ public final class AnthropicCredential extends CredentialBase {
     private final String baseUrl;
 
     private AnthropicCredential(String id, String apiKey, String baseUrl) {
-        super(id);
+        super(id, "anthropic");
         this.apiKey = Objects.requireNonNull(apiKey, "apiKey must not be null");
         this.baseUrl = baseUrl;
     }

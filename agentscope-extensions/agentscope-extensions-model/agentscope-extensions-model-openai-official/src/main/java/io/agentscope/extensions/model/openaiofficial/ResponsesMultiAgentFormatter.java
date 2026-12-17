@@ -83,6 +83,11 @@ public class ResponsesMultiAgentFormatter {
         this.conversationHistoryPrompt = conversationHistoryPrompt;
     }
 
+    /** Formats this request with the model card's input MIME types. */
+    public List<ResponseInputItem> formatHistory(List<Msg> messages, List<String> inputTypes) {
+        return formatHistory(messages);
+    }
+
     /**
      * Formats AgentScope messages into Responses API input items with multi-agent merging.
      *

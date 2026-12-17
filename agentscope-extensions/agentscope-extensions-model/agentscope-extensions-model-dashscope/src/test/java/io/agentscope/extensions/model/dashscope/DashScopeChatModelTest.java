@@ -44,6 +44,10 @@ import io.agentscope.extensions.model.dashscope.formatter.DashScopeMultiAgentFor
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -57,6 +61,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
@@ -138,6 +143,52 @@ class DashScopeChatModelTest {
                         .build();
 
         assertNotNull(nonStreamingModel, "Non-streaming model should be created");
+    }
+
+    @Test
+    void catalogThinkingBudgetIsSuppressedWhenTheCallerDisablesThinking(@TempDir Path root)
+            throws Exception {
+        var directory = Files.createDirectories(root.resolve("models/dashscope"));
+        Files.writeString(
+                directory.resolve("fixture.yaml"),
+                """
+                name: qwen-plus-catalog-fixture
+                context_size: 24321
+                output_types: [text/plain, application/x-thinking]
+                parameter_overrides:
+                  thinking_enable: {default: true}
+                  thinking_budget: {default: 200}
+                """);
+
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        try (URLClassLoader resources =
+                new URLClassLoader(new URL[] {root.toUri().toURL()}, previous)) {
+            thread.setContextClassLoader(resources);
+            var builder =
+                    DashScopeChatModel.builder()
+                            .apiKey(mockApiKey)
+                            .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                            .modelName("qwen-plus-catalog-fixture")
+                            .stream(false);
+            for (boolean enabled : List.of(true, false)) {
+                var chat = enabled ? builder.build() : builder.enableThinking(false).build();
+                assertEquals(24321, chat.getContextWindowSize());
+                mockServer.enqueue(
+                        new MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody("{\"request_id\":\"test\",\"output\":{\"choices\":[]}}"));
+                chat.stream(testMessages(), List.of(), null)
+                        .blockLast(java.time.Duration.ofSeconds(10));
+                var request = mockServer.takeRequest(2, java.util.concurrent.TimeUnit.SECONDS);
+                assertNotNull(request);
+                String body = request.getBody().readUtf8();
+                assertTrue(body.contains("\"enable_thinking\":" + enabled), body);
+                assertEquals(enabled, body.contains("\"thinking_budget\":200"), body);
+            }
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
     }
 
     @Test

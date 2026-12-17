@@ -41,7 +41,7 @@ public final class DeepSeekCredential extends CredentialBase {
     private final String baseUrl;
 
     private DeepSeekCredential(String id, String apiKey, String baseUrl) {
-        super(id);
+        super(id, "deepseek");
         this.apiKey = Objects.requireNonNull(apiKey, "apiKey must not be null");
         this.baseUrl = baseUrl == null ? DEFAULT_BASE_URL : baseUrl;
     }

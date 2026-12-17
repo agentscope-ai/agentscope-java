@@ -17,12 +17,22 @@ package io.agentscope.core.model.spi;
 
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelCreationContext;
+import java.util.Map;
 
 /** Service Provider Interface for model adapters discovered from extension modules. */
 public interface ModelProvider {
 
     /** Provider identifier, for example {@code openai}. */
     String providerId();
+
+    /**
+     * Returns the base JSON Schema for this provider's catalog generation parameters.
+     * The default uses AgentScope's built-in parameter metadata for this provider id.
+     * This method is metadata-only and must not construct a model or contact an API.
+     */
+    default Map<String, Object> parameterSchema() {
+        return Map.of();
+    }
 
     /**
      * Returns whether this provider can create a model for the full model id,

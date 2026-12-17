@@ -34,7 +34,7 @@ public final class GeminiCredential extends CredentialBase {
     private final String apiKey;
 
     private GeminiCredential(String id, String apiKey) {
-        super(id);
+        super(id, "gemini");
         this.apiKey = Objects.requireNonNull(apiKey, "apiKey must not be null");
     }
 

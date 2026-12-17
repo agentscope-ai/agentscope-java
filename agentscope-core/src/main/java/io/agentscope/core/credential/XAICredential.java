@@ -37,7 +37,7 @@ public final class XAICredential extends CredentialBase {
     private final String apiKey;
 
     private XAICredential(String id, String apiKey) {
-        super(id);
+        super(id, "xai");
         this.apiKey = Objects.requireNonNull(apiKey, "apiKey must not be null");
     }
 
