@@ -26,11 +26,35 @@ import io.agentscope.core.model.transport.HttpRequest;
 import io.agentscope.core.model.transport.HttpResponse;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.extensions.model.dashscope.credential.DashScopeCredential;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
 
 class DashScopeTTSModelTest {
+    @Test
+    void catalogMatchesSynthesizedAudio() {
+        var credential = DashScopeCredential.builder().apiKey("offline").build();
+        int checked = 0;
+        for (var card : credential.listTtsModels().block()) {
+            var transport = new FakeTransport();
+            var name = card.name();
+            if (!name.startsWith("cosyvoice-") && !name.equals("qwen3-tts-flash")) continue;
+            var model =
+                    name.startsWith("cosyvoice-")
+                            ? new DashScopeCosyVoiceTTSModel(
+                                    URL, "test", name, "longanyang", false, transport)
+                            : new DashScopeTTSModel(URL, "test", name, "Cherry", true, transport);
+            assertEquals(
+                    List.of(model.synthesize("hi").blockFirst().mediaType()),
+                    card.outputTypes(),
+                    name);
+            checked++;
+        }
+        assertEquals(5, checked);
+    }
+
     private static final String URL = "https://example.invalid/api/v1/";
     private static final String EVENTS =
             """

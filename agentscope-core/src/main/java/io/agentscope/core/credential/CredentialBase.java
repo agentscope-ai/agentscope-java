@@ -20,6 +20,7 @@ import io.agentscope.core.model.ChatModelBase;
 import java.util.List;
 import java.util.UUID;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * Credential metadata for a model provider.
@@ -48,23 +49,25 @@ public abstract class CredentialBase {
     /** Local speech synthesis catalog. No network requests are made. */
     public Mono<List<TTSModelCard>> listTtsModels() {
         return Mono.fromCallable(
-                () ->
-                        SpeechCatalog.load(
-                                speechProviderId(),
-                                "tts",
-                                TTSModelCard.class,
-                                getClass().getClassLoader()));
+                        () ->
+                                SpeechCatalog.load(
+                                        speechProviderId(),
+                                        "tts",
+                                        TTSModelCard.class,
+                                        getClass().getClassLoader()))
+                .subscribeOn(Schedulers.boundedElastic());
     }
 
     /** Local transcription catalog. No network requests are made. */
     public Mono<List<ASRModelCard>> listAsrModels() {
         return Mono.fromCallable(
-                () ->
-                        SpeechCatalog.load(
-                                speechProviderId(),
-                                "asr",
-                                ASRModelCard.class,
-                                getClass().getClassLoader()));
+                        () ->
+                                SpeechCatalog.load(
+                                        speechProviderId(),
+                                        "asr",
+                                        ASRModelCard.class,
+                                        getClass().getClassLoader()))
+                .subscribeOn(Schedulers.boundedElastic());
     }
 
     @JsonProperty("id")

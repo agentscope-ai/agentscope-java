@@ -18,16 +18,72 @@ package io.agentscope.extensions.model.gemini;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.google.genai.Client;
 import com.google.genai.types.GenerateContentResponse;
+import com.google.genai.types.HttpOptions;
+import com.sun.net.httpserver.HttpServer;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.extensions.model.gemini.credential.GeminiCredential;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Base64;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import org.junit.jupiter.api.Test;
 
 class GeminiTTSModelTest {
+    @Test
+    void sendsSpeechToRequestedApiVersion() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var paths = new ConcurrentLinkedQueue<String>();
+        server.createContext(
+                "/",
+                exchange -> {
+                    try (exchange) {
+                        paths.add(exchange.getRequestURI().getPath());
+                        exchange.getRequestBody().readAllBytes();
+                        var audio =
+                                """
+                                {"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"AQI="}}]}}]}
+                                """
+                                        .getBytes(StandardCharsets.UTF_8);
+                        exchange.getResponseHeaders().set("Content-Type", "application/json");
+                        exchange.sendResponseHeaders(200, audio.length);
+                        exchange.getResponseBody().write(audio);
+                    }
+                });
+        server.start();
+        try {
+            String name = "gemini-2.5-flash-preview-tts";
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            for (String version : new String[] {null, "v1"}) {
+                var options = HttpOptions.builder().baseUrl(baseUrl);
+                if (version != null) options.apiVersion(version);
+                try (var client =
+                        Client.builder()
+                                .apiKey("offline")
+                                .vertexAI(false)
+                                .httpOptions(options.build())
+                                .build()) {
+                    new GeminiTTSModel(client, name, "Kore", null)
+                            .synthesize("hello")
+                            .blockLast(Duration.ofSeconds(8));
+                }
+            }
+            String suffix = "/models/" + name + ":generateContent";
+            String env = System.getenv("GOOGLE_GENAI_API_VERSION");
+            assertEquals(
+                    "/" + (env == null || env.isBlank() ? "v1beta" : env) + suffix, paths.remove());
+            assertEquals("/v1" + suffix, paths.remove());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     @Test
     void configuresStyleAndWrapsPcmOnce() {
         var model =
@@ -77,7 +133,15 @@ class GeminiTTSModelTest {
     @Test
     void discoversGeminiPresets() {
         var credential = GeminiCredential.builder().apiKey("offline").build();
-        assertEquals(4, credential.listTtsModels().block().size());
+        var cards = credential.listTtsModels().block();
+        assertEquals(4, cards.size());
+        for (var card : cards) {
+            var properties = (Map<?, ?>) card.parameterSchema().get("properties");
+            assertEquals(
+                    card.name().startsWith("gemini-3.8-"),
+                    properties.containsKey("style"),
+                    card.name());
+        }
         assertTrue(credential.listAsrModels().block().isEmpty());
     }
 }

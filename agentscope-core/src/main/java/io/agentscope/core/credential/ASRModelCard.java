@@ -39,6 +39,6 @@ public record ASRModelCard(
 
     /** JSON schema for this model's recognition parameters. */
     public Map<String, Object> parameterSchema() {
-        return Map.of("type", "object", "properties", parameterOverrides);
+        return SpeechParameterSchema.asr(this);
     }
 }

@@ -19,6 +19,7 @@ import com.google.genai.Client;
 import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponse;
+import com.google.genai.types.HttpOptions;
 import com.google.genai.types.Part;
 import com.google.genai.types.PrebuiltVoiceConfig;
 import com.google.genai.types.SpeechConfig;
@@ -45,19 +46,31 @@ public final class GeminiTTSModel extends TTSModelBase {
 
     /** Uses a caller-owned Google client. Set style to null for models without structured styles. */
     public GeminiTTSModel(Client client, String model, String voice, String style) {
-        this(client.async.models::generateContent, model, voice, style);
+        this(
+                client.async.models::generateContent,
+                model,
+                voice,
+                style,
+                !client.vertexAI() && client.isDefaultApiVersion());
     }
 
     GeminiTTSModel(Generate generate, String model, String voice, String style) {
+        this(generate, model, voice, style, true);
+    }
+
+    private GeminiTTSModel(
+            Generate generate, String model, String voice, String style, boolean useBeta) {
         super(false, "audio/wav");
         this.generate = generate;
         this.model = model;
         this.style = style;
         if (style != null && !style.isBlank() && !model.startsWith("gemini-3.8-"))
             throw new IllegalArgumentException("Structured speech style requires Gemini 3.8");
+        var builder = GenerateContentConfig.builder();
+        // Leave Vertex and explicit client or environment versions untouched.
+        if (useBeta) builder.httpOptions(HttpOptions.builder().apiVersion("v1beta"));
         config =
-                GenerateContentConfig.builder()
-                        .responseModalities("AUDIO")
+                builder.responseModalities("AUDIO")
                         .speechConfig(
                                 SpeechConfig.builder()
                                         .voiceConfig(

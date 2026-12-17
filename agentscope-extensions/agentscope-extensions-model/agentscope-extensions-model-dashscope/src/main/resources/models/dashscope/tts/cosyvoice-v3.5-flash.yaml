@@ -10,7 +10,7 @@ input_types:
   - text/plain
 
 output_types:
-  - audio/wav
+  - audio/mpeg
 
 voices: []
 

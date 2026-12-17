@@ -41,10 +41,6 @@ public record TTSModelCard(
 
     /** Voice selection schema populated from provider presets. */
     public Map<String, Object> parameterSchema() {
-        Map<String, Object> properties = new java.util.LinkedHashMap<>(parameterOverrides);
-        if (!voices.isEmpty())
-            properties.put(
-                    "voice", Map.of("type", "string", "enum", voices, "default", voices.get(0)));
-        return Map.of("type", "object", "properties", Map.copyOf(properties));
+        return SpeechParameterSchema.tts(this);
     }
 }

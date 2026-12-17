@@ -9,7 +9,7 @@ input_types:
   - text/plain
 
 output_types:
-  - audio/wav
+  - audio/pcm;rate=24000
 
 voices:
   # Source: https://help.aliyun.com/zh/model-studio/qwen-tts-voice-list
