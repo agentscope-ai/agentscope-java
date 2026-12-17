@@ -250,6 +250,7 @@ public class SandboxException extends RuntimeException {
         private final String stdout;
         private final String stderr;
         private final boolean timedOut;
+        private final boolean truncated;
 
         /**
          * Creates an exec exception.
@@ -263,13 +264,22 @@ public class SandboxException extends RuntimeException {
         }
 
         public ExecException(int exitCode, String stdout, String stderr, boolean timedOut) {
+            this(new ExecResult(exitCode, stdout, stderr, false), timedOut);
+        }
+
+        public ExecException(ExecResult result) {
+            this(result, false);
+        }
+
+        private ExecException(ExecResult result, boolean timedOut) {
             super(
                     SandboxErrorCode.EXEC_NONZERO,
-                    "Command exited with code " + exitCode + ": " + stderr);
-            this.exitCode = exitCode;
-            this.stdout = stdout;
-            this.stderr = stderr;
+                    "Command exited with code " + result.exitCode() + ": " + result.stderr());
+            this.exitCode = result.exitCode();
+            this.stdout = result.stdout();
+            this.stderr = result.stderr();
             this.timedOut = timedOut;
+            this.truncated = result.truncated();
         }
 
         /**
@@ -301,6 +311,10 @@ public class SandboxException extends RuntimeException {
 
         public boolean isTimedOut() {
             return timedOut;
+        }
+
+        public boolean isTruncated() {
+            return truncated;
         }
     }
 

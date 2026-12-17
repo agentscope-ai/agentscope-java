@@ -133,7 +133,7 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
                             + (e.getStderr() != null && !e.getStderr().isBlank()
                                     ? "\n" + e.getStderr()
                                     : "");
-            return new ExecuteResponse(combined, e.getExitCode(), false, e.isTimedOut());
+            return new ExecuteResponse(combined, e.getExitCode(), e.isTruncated(), e.isTimedOut());
         } catch (Exception e) {
             log.error("[sandbox-fs] execute failed: {}", command, e);
             return new ExecuteResponse("Internal sandbox error: " + e.getMessage(), -1, false);
