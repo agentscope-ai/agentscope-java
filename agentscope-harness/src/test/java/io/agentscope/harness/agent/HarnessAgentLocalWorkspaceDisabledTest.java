@@ -134,7 +134,7 @@ class HarnessAgentLocalWorkspaceDisabledTest {
                         .disableDynamicSkills()
                         .disableDefaultWorkspaceSkills()
                         .disableWorkspaceContext()
-                        .disableTranscript()
+                        .journalEnabled(false)
                         .disableCompaction()
                         .disableToolResultEviction()
                         .taskRepository(new NoopTaskRepository())
@@ -165,7 +165,7 @@ class HarnessAgentLocalWorkspaceDisabledTest {
                                         .disableDynamicSkills()
                                         .disableDefaultWorkspaceSkills()
                                         .disableWorkspaceContext()
-                                        .disableTranscript()
+                                        .journalEnabled(false)
                                         .build());
         assertTrue(ex.getMessage().contains("disableLocalWorkspace()"));
         assertTrue(ex.getMessage().contains("taskRepository"));
@@ -196,6 +196,20 @@ class HarnessAgentLocalWorkspaceDisabledTest {
                 "ReActAgent", HarnessAgent.resolveEphemeralWorkspace("").getFileName().toString());
     }
 
+    @Test
+    void disabledBuild_withJournalLeftOn_keepsSessionHistoryOutOfWorkingDirectory() {
+        try (HarnessAgent agent = buildFullyDisabledAgent().journalEnabled(true).build()) {
+            agent.call("hello", RuntimeContext.empty()).block();
+            assertFalse(
+                    Files.exists(workingDirectory.resolve(".agentscope")),
+                    "the default thread journal must not create .agentscope under the working"
+                            + " directory");
+            assertTrue(
+                    Files.isDirectory(HarnessAgent.resolveEphemeralWorkspace("ws-disabled")),
+                    "the default thread journal must fall back to the ephemeral temp workspace");
+        }
+    }
+
     private static HarnessAgent.Builder buildFullyDisabledAgent() {
         return HarnessAgent.builder()
                 .name("ws-disabled")
@@ -210,7 +224,7 @@ class HarnessAgentLocalWorkspaceDisabledTest {
                 .disableDynamicSkills()
                 .disableDefaultWorkspaceSkills()
                 .disableWorkspaceContext()
-                .disableTranscript()
+                .journalEnabled(false)
                 .disableCompaction()
                 .disableToolResultEviction()
                 .taskRepository(new NoopTaskRepository());

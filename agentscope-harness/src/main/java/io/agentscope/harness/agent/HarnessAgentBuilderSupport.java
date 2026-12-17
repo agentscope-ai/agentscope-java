@@ -175,7 +175,7 @@ final class HarnessAgentBuilderSupport {
         if (b.disableLocalWorkspace) {
             // No default local filesystem: nothing to materialise under the working directory.
             // Workspace-backed components (WorkspaceMessageBus, WorkspaceAsyncToolRegistry,
-            // workspace task repository, transcript-on-disk, skills staging…) are consequently
+            // workspace task repository, on-disk thread journal, skills staging…) are consequently
             // skipped or require an explicit custom implementation — exactly the intent for
             // SaaS/sandboxed builds that never want a .agentscope directory locally.
             return null;

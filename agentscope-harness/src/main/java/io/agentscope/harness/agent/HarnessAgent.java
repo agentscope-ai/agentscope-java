@@ -2884,8 +2884,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
          *       mode, e.g. {@link #disableFilesystemTools()}, {@link #disableShellTool()},
          *       {@link #disableMemoryTools()}, {@link #disableMemoryHooks()},
          *       {@link #disableDynamicSkills()}, {@link #disableDefaultWorkspaceSkills()} and
-         *       {@link #disableTranscript()}. Any such subsystem that is left enabled reads and
-         *       writes the ephemeral temp workspace instead of {@code ${user.dir}} — note that
+         *       {@link #journalEnabled(boolean)} (the native thread journal is on by default).
+         *       Any such subsystem that is left enabled reads and writes the ephemeral temp
+         *       workspace instead of {@code ${user.dir}} — note that
          *       artifacts under the JVM temp directory are <strong>not durable</strong>: an OS
          *       tmp reaper may sweep them at any time, so rely on this mode only when those
          *       subsystems are off or their state lives in a remote / distributed store.</li>
@@ -3345,8 +3346,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
             ToolResultEvictionMiddleware contextEviction =
                     !disableToolResultEviction
-                            && toolResultEvictionConfig != null
-                            && filesystem != null
+                                    && toolResultEvictionConfig != null
+                                    && filesystem != null
                             ? new ToolResultEvictionMiddleware(filesystem, toolResultEvictionConfig)
                             : null;
             if (!disableRepeatedFailureGuard) {
