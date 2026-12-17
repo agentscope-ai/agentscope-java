@@ -55,7 +55,19 @@ final class SpeechParameterSchema {
             fields.put(
                     "language_hints", Map.of("type", "array", "items", Map.of("type", "string")));
             fields.put("keep_dialect", Map.of("type", "boolean"));
-            fields.put("speaker_diarization_enabled", Map.of("type", "boolean"));
+            if (card.realtime()) {
+                fields.put(
+                        "vad_model",
+                        Map.of(
+                                "type",
+                                "string",
+                                "enum",
+                                java.util.List.of("near_meeting_16k", "far_field_meeting_16k")));
+                fields.put("vocabulary_id", Map.of("type", "string"));
+                fields.put("semantic_punctuation_enabled", Map.of("type", "boolean"));
+            } else {
+                fields.put("speaker_diarization_enabled", Map.of("type", "boolean"));
+            }
             fields.put(
                     "vocabulary",
                     Map.of("type", "object", "additionalProperties", Map.of("type", "integer")));

@@ -21,13 +21,42 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.model.asr.ASRUsage;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.extensions.model.dashscope.credential.DashScopeCredential;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Map;
+import java.util.Set;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import org.junit.jupiter.api.Test;
 
 class DashScopeASRModelTest {
+    @Test
+    void qwenCatalogSeparatesBatchAndRealtimeParameters() {
+        var cards =
+                DashScopeCredential.builder()
+                        .apiKey("offline")
+                        .build()
+                        .listAsrModels()
+                        .block(Duration.ofSeconds(5));
+        var expected =
+                Map.of(
+                        "qwen-audio-3.1-asr-flash",
+                                Set.of("keep_dialect", "speaker_diarization_enabled"),
+                        "qwen-audio-3.1-asr-flash-streaming",
+                                Set.of("keep_dialect", "semantic_punctuation_enabled"));
+        expected.forEach(
+                (name, fields) -> {
+                    var card =
+                            cards.stream()
+                                    .filter(c -> name.equals(c.name()))
+                                    .findFirst()
+                                    .orElseThrow();
+                    var properties = (Map<?, ?>) card.parameterSchema().get("properties");
+                    assertEquals(fields, properties.keySet(), name);
+                });
+    }
+
     @Test
     void sendsNativeAudioDataAndDecodesTranscript() throws Exception {
         try (MockWebServer server = new MockWebServer()) {

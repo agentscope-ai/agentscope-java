@@ -77,7 +77,10 @@ class GeminiTTSModelTest {
             String suffix = "/models/" + name + ":generateContent";
             String env = System.getenv("GOOGLE_GENAI_API_VERSION");
             assertEquals(
-                    "/" + (env == null || env.isBlank() ? "v1beta" : env) + suffix, paths.remove());
+                    "/"
+                            + (env == null || env.isBlank() || "beta".equals(env) ? "v1beta" : env)
+                            + suffix,
+                    paths.remove());
             assertEquals("/v1" + suffix, paths.remove());
         } finally {
             server.stop(0);
