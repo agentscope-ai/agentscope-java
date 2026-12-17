@@ -50,6 +50,7 @@ import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -262,6 +263,84 @@ class CompactionMiddlewareTest {
         assertEquals(1, facts.stream().filter(e -> e.type().equals("run/end")).count());
         assertTrue(facts.stream().allMatch(e -> run.runId().equals(e.executionRunId())));
         assertTrue(facts.stream().filter(e -> e.type().equals("model/end")).count() >= 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void overflowRecoveryExcludesSyntheticOptOutFromSummaryModel(boolean journalEnabled) {
+        Msg excluded =
+                userMessage("private temporary material" + PAD)
+                        .withMetadata(
+                                Map.of(
+                                        Msg.METADATA_SYNTHETIC,
+                                        true,
+                                        ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY,
+                                        true));
+        var reasoningCalls = new AtomicInteger();
+        var prompts = new ArrayList<String>();
+        ChatModelBase reasoningModel =
+                new ChatModelBase() {
+                    public String getModelName() {
+                        return "overflow-once";
+                    }
+
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (reasoningCalls.getAndIncrement() == 0) {
+                            assertTrue(messages.contains(excluded));
+                            return Flux.error(new IllegalStateException("context_length_exceeded"));
+                        }
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(TextBlock.builder().text("answer").build()))
+                                        .build());
+                    }
+                };
+        ChatModelBase summaryModel =
+                new ChatModelBase() {
+                    public String getModelName() {
+                        return "recording-summary";
+                    }
+
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        prompts.add(messages.get(0).getTextContent());
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("summary")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        var recovery = new CompactionMiddleware(null, summaryModel, fixedConfig());
+        var builder =
+                ReActAgent.builder()
+                        .name("overflow-opt-out")
+                        .model(reasoningModel)
+                        .middleware(recovery.overflowRecovery());
+        if (journalEnabled) {
+            builder.threadJournalStore(new InMemoryThreadJournalStore());
+        } else {
+            builder.journalEnabled(false);
+        }
+        try (var agent = builder.build()) {
+            var run =
+                    agent.prepareCall(
+                            List.of(
+                                    userMessage("previous genuine request" + PAD),
+                                    excluded,
+                                    userMessage("latest request")),
+                            context("user", "overflow-opt-out"));
+            assertEquals("answer", run.stream().blockLast(Duration.ofSeconds(10)).getTextContent());
+        }
+        assertEquals(2, reasoningCalls.get());
+        assertEquals(1, prompts.size());
+        assertTrue(prompts.get(0).contains("previous genuine request"));
+        assertFalse(prompts.get(0).contains("private temporary material"));
     }
 
     /** An ordinary compaction failure skips compaction and invokes original reasoning once. */

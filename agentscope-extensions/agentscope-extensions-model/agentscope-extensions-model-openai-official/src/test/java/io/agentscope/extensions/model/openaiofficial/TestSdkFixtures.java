@@ -191,10 +191,10 @@ public final class TestSdkFixtures {
      * Creates a Headers object with an X-Should-Retry header value.
      *
      * @param shouldRetry the X-Should-Retry value ("true" or "false")
-     * @return headers containing the X-Should-Retry entry
+     * @return optional headers containing the X-Should-Retry entry
      */
-    public static Headers headersWithShouldRetry(String shouldRetry) {
-        return Headers.builder().put("X-Should-Retry", shouldRetry).build();
+    public static Optional<Headers> headersWithShouldRetry(String shouldRetry) {
+        return Optional.of(Headers.builder().put("X-Should-Retry", shouldRetry).build());
     }
 
     /**

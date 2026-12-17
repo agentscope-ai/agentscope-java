@@ -22,6 +22,7 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableProtocol.Endpoint;
 import io.agentscope.durable.DurableTypes;
 import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
+import io.agentscope.durable.DurableTypes.CheckpointCandidate;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
 import io.agentscope.durable.DurableTypes.CheckpointView;
 import io.agentscope.durable.DurableTypes.CommandReceipt;
@@ -70,10 +71,15 @@ import io.agentscope.durable.DurableTypes.TurnProgress;
 import io.agentscope.durable.DurableTypes.TurnReceipt;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
+import io.agentscope.durable.DurableUsage;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.Executor;
+import io.agentscope.durable.HarnessAdapter;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionResources;
+import io.agentscope.durable.ThreadState;
+import io.agentscope.durable.TurnDispatch;
+import io.agentscope.durable.TurnTaskGraph;
 import io.agentscope.durable.store.ObjectStore.Reference;
 import java.net.URI;
 import java.time.Duration;
@@ -124,6 +130,39 @@ public final class HttpSessionBackend implements SessionBackend {
     }
 
     @Override
+    public DurableUsage usage(
+            SessionKey session,
+            String threadId,
+            String turnId,
+            String runId,
+            boolean includeTools) {
+        return as(
+                call(
+                        "usage",
+                        "session",
+                        session,
+                        "threadId",
+                        threadId,
+                        "turnId",
+                        turnId,
+                        "runId",
+                        runId,
+                        "includeTools",
+                        includeTools),
+                DurableUsage.class);
+    }
+
+    @Override
+    public TurnTaskGraph taskGraph(ThreadKey key, String turnId) {
+        return as(call("taskGraph", "thread", key, "turnId", turnId), TurnTaskGraph.class);
+    }
+
+    @Override
+    public ThreadState.Stored threadState(ThreadKey key, String name) {
+        return as(call("threadState", "thread", key, "name", name), ThreadState.Stored.class);
+    }
+
+    @Override
     public ThreadView thread(ThreadKey key) {
         return as(call("thread", "thread", key), ThreadView.class);
     }
@@ -162,6 +201,21 @@ public final class HttpSessionBackend implements SessionBackend {
         return as(
                 call("history", "thread", key, "cursor", cursor, "limit", limit),
                 HistoryPage.class);
+    }
+
+    @Override
+    public List<Interaction> answerableInteractions(ThreadKey key, String turnId) {
+        return List.of(
+                as(
+                        call(
+                                "interactions",
+                                "thread",
+                                key,
+                                "turnId",
+                                turnId,
+                                "answerableOnly",
+                                true),
+                        Interaction[].class));
     }
 
     @Override
@@ -348,6 +402,32 @@ public final class HttpSessionBackend implements SessionBackend {
                         duration.toMillis(),
                         "policy",
                         policy),
+                ClaimOutcome.class);
+    }
+
+    @Override
+    public ClaimOutcome claimForExecution(
+            ThreadKey thread,
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy,
+            HarnessAdapter.Features features) {
+        if (dispatch != null)
+            throw new UnsupportedOperationException("HTTP Backend cannot claim MQ dispatches");
+        return as(
+                call(
+                        "claim",
+                        "thread",
+                        thread,
+                        "owner",
+                        owner,
+                        "duration",
+                        duration.toMillis(),
+                        "policy",
+                        policy,
+                        "features",
+                        features),
                 ClaimOutcome.class);
     }
 
@@ -637,6 +717,14 @@ public final class HttpSessionBackend implements SessionBackend {
         return as(
                 call("eventsBefore", "session", session, "cursor", cursor, "limit", limit),
                 EventPage.class);
+    }
+
+    @Override
+    public List<CheckpointCandidate> checkpointHistory(ThreadKey key, long after, int limit) {
+        return List.of(
+                as(
+                        call("checkpointHistory", "thread", key, "after", after, "limit", limit),
+                        CheckpointCandidate[].class));
     }
 
     @Override
