@@ -1629,6 +1629,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         boolean skillCuratorEnabled = false;
         SkillCuratorConfig skillCuratorConfig;
         io.agentscope.core.skill.SkillFilter skillFilter;
+        IsolationScope skillScope;
         PermissionContextState permissionContextOverride;
 
         boolean planModeEnabled = false;
@@ -2202,6 +2203,18 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     }
                 }
             }
+            return this;
+        }
+
+        /**
+         * Overrides the filesystem scope for staging marketplace skills in {@code .skills-cache}.
+         * This does not change the filesystem namespace or which skills are visible.
+         * Only share a cache across callers with the same skill contents and visibility.
+         *
+         * @param scope the cache scope, or {@code null} to follow the filesystem scope
+         */
+        public Builder skillScope(IsolationScope scope) {
+            this.skillScope = scope;
             return this;
         }
 
@@ -3564,7 +3577,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                         visibilityFilter,
                                         stager,
                                         shellPolicy);
-                skillMiddleware.isolationScope(fsIsolationScope);
+                skillMiddleware.isolationScope(skillScope != null ? skillScope : fsIsolationScope);
                 inner.middleware(skillMiddleware);
 
                 // Harness owns both the live and frozen repository paths.

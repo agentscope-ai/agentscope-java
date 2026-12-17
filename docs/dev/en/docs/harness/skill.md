@@ -317,15 +317,24 @@ When a skill ships scripts (e.g. `scripts/run-checks.sh`), the agent needs an ab
 
 | FS mode (shell available?) | Workspace skill `<files-root>` | Marketplace skill `<files-root>` |
 |----------------------------|--------------------------------|-----------------------------------|
-| Sandbox | `/workspace/skills/<name>` | `/workspace/.skills-cache/<source>/<name>` |
-| Local-with-shell | `<wsRoot>/skills/<name>` | `<wsRoot>/.skills-cache/<source>/<name>` |
+| Sandbox | `/workspace/skills/<name>` | `/workspace/.skills-cache/<scope>/<source>/<name>` |
+| Local-with-shell | `<wsRoot>/skills/<name>` | `<wsRoot>/.skills-cache/<scope>/<source>/<name>` |
 | Local without shell / Composite | (not rendered — no shell tool registered) | (not rendered) |
 
 So the agent's shell call is always `execute("python3 <files-root>/scripts/foo.py")` — no path guessing, no per-source variations to remember.
 
 ### Where marketplace files actually live
 
-Marketplace skill resources start as in-memory bytes. For shell execution to work, harness materializes them to `<wsRoot>/.skills-cache/<source>/<name>/` before each reasoning step:
+By default, the skill cache follows the filesystem's isolation scope. For example, `SESSION` stages a separate copy for each session. Set `skillScope` to reuse one copy in the agent's workspace while keeping session files separate.
+
+```java
+builder.filesystem(new LocalFilesystemSpec().isolationScope(IsolationScope.SESSION))
+       .skillScope(IsolationScope.AGENT);
+```
+
+`AGENT` and `GLOBAL` use the workspace's `_shared` cache directory. Only share a cache when callers see the same skills with the same contents. Each call can clean up obsolete files in its own cache directory. Built-in general-purpose and declared subagents inherit the override. Pass `null` to restore the filesystem default.
+
+Marketplace skill resources start as in-memory bytes. For shell execution to work, harness materializes them to `<wsRoot>/.skills-cache/<scope>/<source>/<name>/` before each reasoning step:
 
 - Per-file SHA-256 dedup — only changed files are rewritten
 - Orphan directories (skills no longer published, or repos removed from the builder) are cleaned up in the same pass
@@ -346,11 +355,11 @@ Two classes of skills can run in the container, with different staging points:
 | Source | Where it lives before the sandbox | Path inside the sandbox |
 |--------|-----------------------------------|-------------------------|
 | Workspace skills (Layer 3 `workspace/skills/`, Layer 4 `<userId>/skills/`) | already in the workspace tree | `/workspace/skills/<name>` |
-| Marketplace skills (Layer 1 project-global, Layer 2 Git / MySQL / Nacos / classpath) | start as in-memory bytes | `/workspace/.skills-cache/<source>/<name>` |
+| Marketplace skills (Layer 1 project-global, Layer 2 Git / MySQL / Nacos / classpath) | start as in-memory bytes | `/workspace/.skills-cache/<scope>/<source>/<name>` |
 
 ### Step 1: materialize marketplace skills to the host
 
-Marketplace skill resources arrive as in-memory bytes — shell can't execute those directly. Before each reasoning step, `MarketplaceStager` writes them to the host at `<wsRoot>/.skills-cache/<source>/<name>/`:
+Marketplace skill resources arrive as in-memory bytes — shell can't execute those directly. Before each reasoning step, `MarketplaceStager` writes them to the host at `<wsRoot>/.skills-cache/<scope>/<source>/<name>/`:
 
 - **Per-file SHA-256 dedup** — only changed files are rewritten; unchanged ones are skipped.
 - **Orphan cleanup** — directories left by skills that are no longer published, or by repos removed from the builder, are deleted in the same pass.
@@ -382,7 +391,7 @@ In sandbox mode, each skill's `<files-root>` in the `<available_skills>` block i
 | Skill type | `<files-root>` |
 |------------|----------------|
 | Workspace skill | `/workspace/skills/<name>` |
-| Marketplace skill | `/workspace/.skills-cache/<source>/<name>` |
+| Marketplace skill | `/workspace/.skills-cache/<scope>/<source>/<name>` |
 
 So the agent simply issues:
 
