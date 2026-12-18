@@ -237,26 +237,24 @@ public class Mem0LongTermMemory implements LongTermMemory {
      *
      * <p>The search request includes:
      * <ul>
-     *   <li>Standard filters: userId, agentId, runId (added by builder convenience methods)</li>
      *   <li>Custom metadata filters: merged into filters via builder.getFilters()</li>
+     *   <li>Standard filters: userId, agentId, runId (added after the metadata so they always win)</li>
      * </ul>
      *
      * @param query The search query string
      * @return A configured Mem0SearchRequest for v2 API
      */
     private Mem0SearchRequest buildSearchRequest(String query) {
-        Mem0SearchRequest.Builder builder =
-                Mem0SearchRequest.builder()
-                        .query(query)
-                        .userId(userId)
-                        .agentId(agentId)
-                        .runId(runId)
-                        .topK(5);
+        Mem0SearchRequest.Builder builder = Mem0SearchRequest.builder().query(query).topK(5);
 
-        // Merge custom metadata into filters if present
+        // Custom metadata goes in first: a metadata key that collides with agent_id, user_id or
+        // run_id must not replace the identifier filters below, otherwise retrieval would escape
+        // the configured (agent, user, run) scope.
         if (metadata != null && !metadata.isEmpty()) {
             builder.getFilters().putAll(metadata);
         }
+
+        builder.userId(userId).agentId(agentId).runId(runId);
 
         return builder.build();
     }
