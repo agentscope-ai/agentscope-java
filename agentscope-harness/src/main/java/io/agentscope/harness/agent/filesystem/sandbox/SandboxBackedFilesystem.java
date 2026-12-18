@@ -116,6 +116,21 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     }
 
     @Override
+    EditScope editScope(RuntimeContext context) {
+        Sandbox active = requireSandbox(context);
+        // A concurrent setSandbox must not redirect a waiting edit or its upload.
+        if (context == null || context.get(SandboxAcquireResult.class) == null) {
+            context =
+                    RuntimeContext.builder(context)
+                            .put(
+                                    SandboxAcquireResult.class,
+                                    SandboxAcquireResult.userManaged(active))
+                            .build();
+        }
+        return new EditScope(active, context);
+    }
+
+    @Override
     public ExecuteResponse execute(
             RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
         Sandbox active = requireSandbox(runtimeContext);
