@@ -54,6 +54,21 @@ GenerateOptions.builder()
 
 不支持的取值和组合由 Gemini API 拒绝。
 
+## 函数工具参数
+
+Gemini 格式化器通过 `parametersJsonSchema` 发送本地工具的参数定义。它会展开本地引用，
+合并兼容的 `allOf` 约束，不修改原始 `ToolSchema`。
+格式化器和 AgentScope 输入校验器都使用 JSON Schema Draft 2020-12。格式化器会移除
+OpenAPI 的 `nullable` 标记，但不会修改 `required` 或放宽类型约束。如需允许空值，
+请显式使用 `type: ["string", "null"]` 等类型声明。
+
+根类型应为 `object`。条件参数请放在嵌套属性中，并为每个分支提供完整定义。
+Gemini 可能会忽略与 `properties` 同级的联合类型分支。
+
+只有互斥的 `oneOf` 分支才会转换为 `anyOf`。只有各位置约束相同、且尾部约束兼容的元组
+才会转换为单一的 `items` 定义。递归引用、声明了其他方言或带有未知结构化扩展的参数定义保持原样。
+如果服务端不接受这类定义，请简化工具参数，格式化器不会自动放宽约束。
+
 ## 服务端工具
 
 Gemini 内置工具由模型服务商执行，不会通过 AgentScope 本地 Toolkit 执行。使用显式 model
