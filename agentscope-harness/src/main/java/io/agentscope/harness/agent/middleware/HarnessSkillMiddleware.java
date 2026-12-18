@@ -388,7 +388,10 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
         return new SkillResources() {
             @Override
             public Optional<String> read(String relativePath) {
-                return SkillFileSystemHelper.readResource(originDir, relativePath);
+                // Guarded read-through: oversized resources stay out of the context (the
+                // caller surfaces a path hint instead), and SKILL.md is served whole so
+                // head-only skills keep byte-identical bodies.
+                return SkillFileSystemHelper.readResourceFromDir(originDir, relativePath);
             }
 
             @Override
