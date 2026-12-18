@@ -360,6 +360,13 @@
                 <version>${project.version}</version>
             </dependency>
 
+            <!-- AgentScope Hub Extension -->
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-extensions-hub</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+
             <!-- AgentScope Git Skill Repository Extension -->
             <dependency>
                 <groupId>io.agentscope</groupId>
