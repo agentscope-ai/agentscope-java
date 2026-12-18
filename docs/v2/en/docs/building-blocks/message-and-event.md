@@ -323,7 +323,7 @@ Events are grouped below; unless noted otherwise, every event also carries `getR
 
 **ModelCallStartEvent** — model API call starts (carries `modelName`).
 
-    **ModelCallEndEvent** — model API call completes (carries `inputTokens` / `outputTokens`).
+    **ModelCallEndEvent** — model API call completes (carries `inputTokens` / `outputTokens`; `finishReason` is the provider's completion signal, e.g. `stop` / `length` — null means the provider never confirmed completion).
 
 </Accordion>
 
