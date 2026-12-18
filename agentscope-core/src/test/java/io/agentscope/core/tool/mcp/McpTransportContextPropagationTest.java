@@ -16,6 +16,7 @@
 package io.agentscope.core.tool.mcp;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -25,6 +26,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.ToolProgressEvent;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolResultBlock;
@@ -132,6 +134,76 @@ class McpTransportContextPropagationTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "false, true, true",
+        "true, true, true",
+        "false, false, true",
+        "true, false, true",
+        "false, true, false",
+        "true, true, false"
+    })
+    void forwardsProgressBeforeFinalResultOnlyWhenOptedIn(
+            boolean async, boolean streamProgress, boolean propagateMeta) throws Exception {
+        try (TestServer server = new TestServer(1);
+                McpClientWrapper client = server.client(async, streamProgress, propagateMeta)) {
+            server.sendProgress = true;
+            boolean expected = streamProgress && propagateMeta;
+            Toolkit toolkit = new Toolkit();
+            withToken(toolkit.registerMcpClient(client), "bootstrap").block(TIMEOUT);
+            String toolName = toolkit.getToolNames().iterator().next();
+            ReActAgent agent =
+                    ReActAgent.builder()
+                            .name("progress-agent")
+                            .model(new EchoModel(toolName))
+                            .toolkit(toolkit)
+                            .build();
+            var events =
+                    agent.streamEvents(
+                                    "echo",
+                                    RuntimeContext.builder()
+                                            .sessionId("progress-session")
+                                            .userId("alice")
+                                            .build())
+                            .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, token("alice")))
+                            .doOnNext(
+                                    event -> {
+                                        if (event instanceof ToolProgressEvent) {
+                                            server.progressObserved.countDown();
+                                        }
+                                    })
+                            .collectList()
+                            .block(TIMEOUT);
+            var progress =
+                    events.stream()
+                            .filter(ToolProgressEvent.class::isInstance)
+                            .map(ToolProgressEvent.class::cast)
+                            .toList();
+            var result =
+                    events.stream()
+                            .filter(AgentResultEvent.class::isInstance)
+                            .map(AgentResultEvent.class::cast)
+                            .findFirst()
+                            .orElseThrow();
+            assertEquals("Bearer alice", result.getResult().getTextContent());
+            assertEquals(expected ? 1 : 0, progress.size());
+            if (expected) {
+                assertTrue(server.progressObservedBeforeResult);
+                assertTrue(progress.get(0).getText().contains("working"));
+                assertEquals(toolName, progress.get(0).getToolCallName());
+                assertTrue(events.indexOf(progress.get(0)) < events.indexOf(result));
+                assertTrue(server.toolMeta.path("progressToken").isTextual());
+                assertEquals(
+                        progress.get(0).getToolCallId(),
+                        server.toolMeta.path("io.agentscope/toolCallId").asText());
+            } else {
+                assertFalse(server.toolMeta.has("progressToken"));
+                if (!propagateMeta)
+                    assertTrue(server.toolMeta.isMissingNode() || server.toolMeta.isNull());
+            }
+        }
+    }
+
     @Test
     void wrappingAnExternalSyncClientPreservesItsContextProvider() throws Exception {
         try (TestServer server = new TestServer(1)) {
@@ -218,6 +290,10 @@ class McpTransportContextPropagationTest {
         private final HttpServer server;
         private final boolean sse;
         private volatile OutputStream eventStream;
+        private volatile boolean sendProgress;
+        private final CountDownLatch progressObserved = new CountDownLatch(1);
+        private volatile boolean progressObservedBeforeResult;
+        private volatile JsonNode toolMeta;
 
         TestServer(int concurrentCalls) throws IOException {
             this(concurrentCalls, false);
@@ -246,7 +322,15 @@ class McpTransportContextPropagationTest {
         }
 
         private McpClientWrapper client(boolean async) {
-            McpClientBuilder builder = McpClientBuilder.create("echo");
+            return client(async, false, true);
+        }
+
+        private McpClientWrapper client(
+                boolean async, boolean streamProgress, boolean propagateMeta) {
+            McpClientBuilder builder =
+                    McpClientBuilder.create("echo")
+                            .streamProgress(streamProgress)
+                            .propagateMeta(propagateMeta);
             builder = sse ? builder.sseTransport(url()) : builder.streamableHttpTransport(url());
             builder.httpRequestCustomizer(customizer())
                     .timeout(TIMEOUT)
@@ -303,6 +387,7 @@ class McpTransportContextPropagationTest {
                                                     "inputSchema", Map.of("type", "object"),
                                                     "annotations", Map.of("readOnlyHint", true))));
                 } else if (method.equals("tools/call")) {
+                    toolMeta = request.path("params").path("_meta");
                     concurrentCalls.countDown();
                     try {
                         if (!concurrentCalls.await(5, TimeUnit.SECONDS)) {
@@ -330,7 +415,50 @@ class McpTransportContextPropagationTest {
                                         request.get("id"),
                                         "result",
                                         result));
-                if (sse) {
+                if (sendProgress && method.equals("tools/call") && toolMeta.has("progressToken")) {
+                    exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+                    exchange.sendResponseHeaders(200, 0);
+                    Object progressToken = toolMeta.path("progressToken").asText();
+                    // A mismatched token must never be delivered to the current tool.
+                    for (Object id : List.of("unrelated-token", progressToken)) {
+                        byte[] notification =
+                                mapper.writeValueAsBytes(
+                                        Map.of(
+                                                "jsonrpc",
+                                                "2.0",
+                                                "method",
+                                                "notifications/progress",
+                                                "params",
+                                                Map.of(
+                                                        "progressToken",
+                                                        id,
+                                                        "progress",
+                                                        1,
+                                                        "total",
+                                                        2,
+                                                        "message",
+                                                        "working")));
+                        exchange.getResponseBody()
+                                .write(
+                                        ("data: "
+                                                        + new String(
+                                                                notification,
+                                                                StandardCharsets.UTF_8)
+                                                        + "\n\n")
+                                                .getBytes(StandardCharsets.UTF_8));
+                        exchange.getResponseBody().flush();
+                    }
+                    try {
+                        progressObservedBeforeResult = progressObserved.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException(e);
+                    }
+                    exchange.getResponseBody()
+                            .write(
+                                    ("data: " + new String(bytes, StandardCharsets.UTF_8) + "\n\n")
+                                            .getBytes(StandardCharsets.UTF_8));
+                } else if (sse) {
                     exchange.sendResponseHeaders(202, -1);
                     writeEvent("message", new String(bytes, StandardCharsets.UTF_8));
                 } else {
