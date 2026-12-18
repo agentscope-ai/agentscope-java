@@ -63,13 +63,17 @@ AgentScope 当前提供以下内置 tool：
 | Tool | 说明 | 只读 |
 |------|------|------|
 | `TodoTools.todoWrite` | 维护当前会话的结构化任务列表（全列表替换语义；`todo_write` 返回不可变短回执，Java 兼容方法 `todoWrite(...)` 保持完整清单输出） | 否 |
+| `PowerShellTool` | 执行 PowerShell 命令：缓存 `pwsh` → `powershell.exe` 探测、UTF-16LE `-EncodedCommand` 执行、CLIXML stderr 解码（默认 `ASK` 权限） | 否 |
 
 使用方式：
 
 ```java
 Toolkit toolkit = new Toolkit();
 toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
+toolkit.registerTool(new io.agentscope.core.tool.coding.PowerShellTool());
 ```
+
+`PowerShellTool` 默认在当前目录执行命令。若本地 shell 已在别处配置，可传入工作目录或显式指定 PowerShell 可执行文件；否则自动探测 `pwsh` 并回退到 `powershell.exe`。三参数构造器还接受 `maxOutputChars` 上限（`null` 表示保留完整输出）。
 
 
 <Note>
@@ -567,6 +571,8 @@ ReActAgent agent =
 ```
 
 - **`HarnessAgent`** —— harness 模块自带 workspace 感知的 shell 与文件工具（`execute`、`read_file`、`write_file` 等），无需额外注册。
+
+`ReActAgent` 的 toolkit 如果涉及执行 PowerShell 脚本，请同时注册 `PowerShellTool`（`io.agentscope.core.tool.coding.PowerShellTool`）。
 
 ### Skill + ToolGroup：按需披露工具
 
