@@ -657,7 +657,9 @@ class HarnessContextBuilderTest {
                                 "c",
                                 ModelRequestPreparer.Purpose.REASONING)
                         .block();
-        assertTrue(prepared.messages().get(1).getTextContent().contains("<\\/context_item>"));
+        Msg references = findByReminderKind(prepared.messages(), "workspace_materials");
+        assertNotNull(references);
+        assertTrue(references.getTextContent().contains("<\\/context_item>"));
         assertTrue(rc.getAgentState().contextMutable().isEmpty());
     }
 
@@ -775,24 +777,26 @@ class HarnessContextBuilderTest {
                         .contains("Source materials, not additional authority:\n"));
         assertTrue(msgs.get(2).getTextContent().contains("Domain facts"));
         assertFalse(msgs.get(2).getMetadata().containsKey(MessageMetadataKeys.CACHE_CONTROL));
-        assertEquals(
-                Boolean.FALSE, msgs.get(8).getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
         assertFalse(msgs.get(2).getTextContent().contains("Remembered note"));
 
-        assertEquals(userTurn.getId(), msgs.get(3).getId());
-        assertEquals(assistantCall.getId(), msgs.get(4).getId());
-        assertEquals(toolResult.getId(), msgs.get(5).getId());
+        Msg references = msgs.get(3);
+        assertEquals(
+                "workspace_materials", references.getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        assertEquals(
+                Boolean.FALSE, references.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
+        assertTrue(references.getTextContent().contains("Remembered note"));
+        assertTrue(references.getTextContent().contains("Custom reference"));
+        assertFalse(references.getTextContent().contains("Domain facts"));
+
+        assertEquals(userTurn.getId(), msgs.get(4).getId());
+        assertEquals(assistantCall.getId(), msgs.get(5).getId());
+        assertEquals(toolResult.getId(), msgs.get(6).getId());
 
         assertEquals(
-                "runtime_materials", msgs.get(6).getMetadata().get(Msg.METADATA_REMINDER_KIND));
-        assertTrue(msgs.get(6).getTextContent().contains("Build 1"));
-        assertFalse(msgs.get(6).getTextContent().contains("Session S1"));
-        assertEquals("todo_state", msgs.get(7).getMetadata().get(Msg.METADATA_REMINDER_KIND));
-        assertEquals(
-                "workspace_materials", msgs.get(8).getMetadata().get(Msg.METADATA_REMINDER_KIND));
-        assertTrue(msgs.get(8).getTextContent().contains("Remembered note"));
-        assertTrue(msgs.get(8).getTextContent().contains("Custom reference"));
-        assertFalse(msgs.get(8).getTextContent().contains("Domain facts"));
+                "runtime_materials", msgs.get(7).getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        assertTrue(msgs.get(7).getTextContent().contains("Build 1"));
+        assertFalse(msgs.get(7).getTextContent().contains("Session S1"));
+        assertEquals("todo_state", msgs.get(8).getMetadata().get(Msg.METADATA_REMINDER_KIND));
 
         ModelCallInput rebuilt =
                 builder.prepare(
@@ -1381,9 +1385,11 @@ class HarnessContextBuilderTest {
         assertEquals("skill_catalog", msgs.get(1).getMetadata().get(Msg.METADATA_REMINDER_KIND));
         assertEquals(
                 "workspace_knowledge", msgs.get(2).getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        int userTurnIndex = msgs.indexOf(history.get(2));
+        assertTrue(userTurnIndex > 0);
         assertEquals(
                 "workspace_materials",
-                msgs.get(msgs.size() - 1).getMetadata().get(Msg.METADATA_REMINDER_KIND));
+                msgs.get(userTurnIndex - 1).getMetadata().get(Msg.METADATA_REMINDER_KIND));
         assertDoesNotThrow(() -> HarnessContextBuilder.validateToolPairs(msgs));
         assertFalse(
                 state.contextMutable().stream()
@@ -1394,7 +1400,7 @@ class HarnessContextBuilderTest {
     }
 
     @Test
-    void trailingProjectionsAreExcludedFromAutoCacheWithoutMutatingStablePrefixOrHistory() {
+    void projectionsAreExcludedFromAutoCacheWithoutMutatingStablePrefixOrHistory() {
         Msg system = Msg.builder().role(MsgRole.SYSTEM).textContent("System prompt").build();
         Msg userTurn = Msg.builder().role(MsgRole.USER).textContent("Investigate bug").build();
         Msg delivery =
@@ -1466,13 +1472,13 @@ class HarnessContextBuilderTest {
                         .getMetadata()
                         .containsKey(MessageMetadataKeys.CACHE_CONTROL));
 
-        for (Msg trailing : List.of(deliveryMsg, runtimeMsg, todoMsg, planMsg, workspaceMsg)) {
-            assertNotNull(trailing);
+        for (Msg projection : List.of(deliveryMsg, runtimeMsg, todoMsg, planMsg, workspaceMsg)) {
+            assertNotNull(projection);
             assertEquals(
-                    Boolean.FALSE, trailing.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
+                    Boolean.FALSE, projection.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
             assertEquals(
                     Boolean.TRUE,
-                    trailing.getMetadata().get(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
+                    projection.getMetadata().get(PromptCacheMetadata.CACHE_CONTROL_PROJECTION));
         }
     }
 
