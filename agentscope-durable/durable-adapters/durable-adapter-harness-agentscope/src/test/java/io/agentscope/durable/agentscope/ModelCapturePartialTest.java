@@ -34,7 +34,8 @@ class ModelCapturePartialTest {
                 List.of(),
                 List.of(),
                 GenerateOptions.builder().build(),
-                "hash");
+                "hash",
+                "fixture");
     }
 
     private static ChatResponse chunk(String id, String text) {
