@@ -380,6 +380,27 @@ toolkit.registerMcpClient(weather).block();
 </Tab>
 
 
+<Tab title="Streamable HTTP（2026-07-28）">
+
+```java
+import io.agentscope.core.tool.mcp.McpClientBuilder;
+import io.agentscope.core.tool.mcp.McpClientWrapper;
+
+McpClientWrapper weather =
+        McpClientBuilder.create("weather-modern")
+                .modernProtocol()
+                .streamableHttpTransport("https://api.weather.com/mcp")
+                .header("Authorization", "Bearer xxx")
+                .buildAsync()
+                .block();
+
+Toolkit toolkit = new Toolkit();
+toolkit.registerMcpClient(weather).block();
+```
+
+</Tab>
+
+
 <Tab title="SSE">
 
 ```java
@@ -401,6 +422,12 @@ toolkit.registerMcpClient(search).block();
 
 </Tabs>
 
+
+Builder 默认使用 legacy MCP 协议版本（2025-11-25 及更早版本），现有配置不受影响。只有 server 明确实现无状态的 2026-07-28 版本时才调用 `modernProtocol()`；AgentScope 不会自动探测，也不会在新旧协议之间自动回退。Modern 连接支持 STDIO 和 Streamable HTTP，不支持 SSE。`protocolVersions()` 仅用于 legacy，因为 modern client 会直接协商协议版本。新协议已经移除初始化握手，因此 `initializationTimeout()` 对 modern 连接没有作用。
+
+同一套 `Toolkit` 注册 API 同时支持新旧协议。对 modern wrapper 调用 `initialize()` 只会执行 AgentScope 的首次工具发现，不会发送已被删除的 MCP `initialize` 请求。静态请求头和查询参数在两种 HTTP client 中都可使用；modern 动态 HTTP 请求请使用 `modernHttpRequestCustomizer()`，不要使用 legacy 的 `httpRequestCustomizer()`。
+
+一个 wrapper 对应一个已配置的 client 身份。构建 modern wrapper 时会固定静态请求头和表单 elicitation handler，`modernHttpRequestCustomizer()` 仍会逐请求执行。不同用户需要不同凭据时，请分别创建 wrapper。调用 `close()` 后如需重新连接，请构建新的 modern wrapper。
 
 完整运行示例：`agentscope-examples/documentation/.../mcp/McpStdioExample.java`、`mcp/McpSseExample.java`、`mcp/McpStreamableHttpExample.java`。
 
