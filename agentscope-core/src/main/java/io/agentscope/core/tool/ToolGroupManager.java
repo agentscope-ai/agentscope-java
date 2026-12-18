@@ -33,6 +33,7 @@ class ToolGroupManager {
 
     private static final Logger logger = LoggerFactory.getLogger(ToolGroupManager.class);
 
+    private final Object groupLock = new Object();
     private final Map<String, ToolGroup> toolGroups = new ConcurrentHashMap<>(); // group -> tools
     private final Map<String, Set<String>> tools = new ConcurrentHashMap<>(); // tool -> groups
     private volatile List<String> activeGroups = new CopyOnWriteArrayList<>();
@@ -61,23 +62,25 @@ class ToolGroupManager {
      */
     public void createToolGroup(
             String groupName, String description, boolean active, ToolGroupScope scope) {
-        if (toolGroups.containsKey(groupName)) {
-            throw new IllegalArgumentException(
-                    String.format("Tool group '%s' already exists", groupName));
-        }
+        synchronized (groupLock) {
+            if (toolGroups.containsKey(groupName)) {
+                throw new IllegalArgumentException(
+                        String.format("Tool group '%s' already exists", groupName));
+            }
 
-        ToolGroup group =
-                ToolGroup.builder()
-                        .name(groupName)
-                        .description(description)
-                        .active(active)
-                        .scope(scope)
-                        .build();
+            ToolGroup group =
+                    ToolGroup.builder()
+                            .name(groupName)
+                            .description(description)
+                            .active(active)
+                            .scope(scope)
+                            .build();
 
-        toolGroups.put(groupName, group);
+            toolGroups.put(groupName, group);
 
-        if (active && !activeGroups.contains(groupName)) {
-            activeGroups.add(groupName);
+            if (active && !activeGroups.contains(groupName)) {
+                activeGroups.add(groupName);
+            }
         }
 
         logger.info("Created tool group '{}' (scope={}): {}", groupName, scope, description);
@@ -102,13 +105,15 @@ class ToolGroupManager {
      */
     public void registerToolGroup(ToolGroup group) {
         String groupName = group.getName();
-        if (toolGroups.containsKey(groupName)) {
-            throw new IllegalArgumentException(
-                    String.format("Tool group '%s' already exists", groupName));
-        }
-        toolGroups.put(groupName, group);
-        if (group.isActive() && !activeGroups.contains(groupName)) {
-            activeGroups.add(groupName);
+        synchronized (groupLock) {
+            if (toolGroups.containsKey(groupName)) {
+                throw new IllegalArgumentException(
+                        String.format("Tool group '%s' already exists", groupName));
+            }
+            toolGroups.put(groupName, group);
+            if (group.isActive() && !activeGroups.contains(groupName)) {
+                activeGroups.add(groupName);
+            }
         }
         logger.info(
                 "Registered tool group '{}' (scope={}): {}",
@@ -195,33 +200,37 @@ class ToolGroupManager {
      * @return Set of tool names that were in the removed groups
      */
     public Set<String> removeToolGroups(List<String> groupNames) {
-        Set<String> toolsToRemove = new HashSet<>();
+        synchronized (groupLock) {
+            Set<String> toolsToRemove = new HashSet<>();
 
-        for (String groupName : groupNames) {
-            ToolGroup group = toolGroups.remove(groupName);
-            if (group == null) {
-                logger.warn("Tool group '{}' does not exist, skipping removal", groupName);
-                continue;
-            }
-
-            // Collect tools from this group
-            Set<String> groupTools = group.getTools();
-
-            // Remove group mapping from tool index
-            for (String toolName : groupTools) {
-                if (removeGroupFromToolIndex(toolName, groupName)) {
-                    toolsToRemove.add(toolName);
+            for (String groupName : groupNames) {
+                ToolGroup group = toolGroups.remove(groupName);
+                if (group == null) {
+                    logger.warn("Tool group '{}' does not exist, skipping removal", groupName);
+                    continue;
                 }
+
+                // Collect tools from this group
+                Set<String> groupTools = group.getTools();
+
+                // Remove group mapping from tool index
+                for (String toolName : groupTools) {
+                    if (removeGroupFromToolIndex(toolName, groupName)) {
+                        toolsToRemove.add(toolName);
+                    }
+                }
+
+                // Remove from active groups
+                activeGroups.remove(groupName);
+
+                logger.info(
+                        "Removed tool group '{}' with {} tools",
+                        groupName,
+                        group.getTools().size());
             }
 
-            // Remove from active groups
-            activeGroups.remove(groupName);
-
-            logger.info(
-                    "Removed tool group '{}' with {} tools", groupName, group.getTools().size());
+            return toolsToRemove;
         }
-
-        return toolsToRemove;
     }
 
     /**
@@ -497,10 +506,107 @@ class ToolGroupManager {
      * @param toolName Tool name
      */
     public void addToolToGroup(String groupName, String toolName) {
+        addToolToGroupIfPresent(groupName, toolName);
+    }
+
+    boolean addToolToGroupIfPresent(String groupName, String toolName) {
+        synchronized (groupLock) {
+            return addToolToGroupLocked(groupName, toolName);
+        }
+    }
+
+    private boolean addToolToGroupLocked(String groupName, String toolName) {
         ToolGroup group = toolGroups.get(groupName);
-        if (group != null) {
-            group.addTool(toolName);
-            tools.computeIfAbsent(toolName, key -> ConcurrentHashMap.newKeySet()).add(groupName);
+        if (group == null) {
+            return false;
+        }
+        group.addTool(toolName);
+        tools.computeIfAbsent(toolName, key -> ConcurrentHashMap.newKeySet()).add(groupName);
+        return true;
+    }
+
+    /** Records only the group-membership delta owned by one registration transition. */
+    record GroupTransition(String addedGroup, String removedGroup, boolean hadGroupsBefore) {
+        static final GroupTransition NONE = new GroupTransition(null, null, false);
+    }
+
+    /**
+     * Transitions the registration-assigned group without transiently ungrouping the tool,
+     * returning the exact membership delta owned by this transition.
+     */
+    GroupTransition transitionRegistrationGroup(
+            String toolName,
+            String previousGroupName,
+            String newGroupName,
+            boolean preservePrevious) {
+        return transitionRegistrationGroup(
+                toolName, previousGroupName, newGroupName, preservePrevious, () -> {});
+    }
+
+    GroupTransition transitionRegistrationGroup(
+            String toolName,
+            String previousGroupName,
+            String newGroupName,
+            boolean preservePrevious,
+            Runnable beforeMutate) {
+        synchronized (groupLock) {
+            if (newGroupName != null && !toolGroups.containsKey(newGroupName)) {
+                throw new IllegalArgumentException(
+                        String.format("Tool group '%s' does not exist", newGroupName));
+            }
+            beforeMutate.run();
+            Set<String> previousGroups = getGroupsOfTool(toolName);
+            boolean hadGroupsBefore = !previousGroups.isEmpty();
+            String addedGroup = null;
+            if (newGroupName != null) {
+                boolean alreadyMember = previousGroups.contains(newGroupName);
+                addToolToGroupLocked(newGroupName, toolName);
+                if (!alreadyMember) {
+                    addedGroup = newGroupName;
+                }
+            }
+            String removedGroup = null;
+            if (!preservePrevious
+                    && previousGroupName != null
+                    && !previousGroupName.equals(newGroupName)
+                    && previousGroups.contains(previousGroupName)) {
+                removedGroup = previousGroupName;
+                removeToolFromGroupLocked(previousGroupName, toolName);
+            }
+            return new GroupTransition(addedGroup, removedGroup, hadGroupsBefore);
+        }
+    }
+
+    /**
+     * Reverts only the group delta owned by a failed registration transition. Returns {@code false}
+     * when the tool was grouped before the transition and no group survives once the transition's
+     * added group is discounted.
+     */
+    boolean rollbackRegistrationGroup(String toolName, GroupTransition transition) {
+        synchronized (groupLock) {
+            GroupTransition delta = transition != null ? transition : GroupTransition.NONE;
+            if (delta.removedGroup() != null) {
+                addToolToGroupLocked(delta.removedGroup(), toolName);
+            }
+            String added = delta.addedGroup();
+            boolean hasSurvivingGroup = false;
+            Set<String> currentGroups = tools.get(toolName);
+            if (currentGroups != null) {
+                for (String groupName : currentGroups) {
+                    if (!groupName.equals(added) && toolGroups.containsKey(groupName)) {
+                        hasSurvivingGroup = true;
+                        break;
+                    }
+                }
+            }
+            if (delta.hadGroupsBefore() && !hasSurvivingGroup) {
+                removeToolFromAllGroupsLocked(toolName);
+                return false;
+            }
+            if (added != null) {
+                removeToolFromGroupLocked(added, toolName);
+            }
+            return true;
         }
     }
 
@@ -511,6 +617,12 @@ class ToolGroupManager {
      * @param toolName Tool name
      */
     public void removeToolFromGroup(String groupName, String toolName) {
+        synchronized (groupLock) {
+            removeToolFromGroupLocked(groupName, toolName);
+        }
+    }
+
+    private void removeToolFromGroupLocked(String groupName, String toolName) {
         ToolGroup group = toolGroups.get(groupName);
         if (group != null) {
             group.removeTool(toolName);
@@ -520,13 +632,18 @@ class ToolGroupManager {
 
     /** Removes a deregistered tool from both group indexes. */
     public void removeToolFromAllGroups(String toolName) {
+        synchronized (groupLock) {
+            removeToolFromAllGroupsLocked(toolName);
+        }
+    }
+
+    private void removeToolFromAllGroupsLocked(String toolName) {
         Set<String> groupNames = tools.remove(toolName);
         if (groupNames == null) {
             return;
         }
         for (String groupName : groupNames) {
             ToolGroup group = toolGroups.get(groupName);
-            // A concurrent group removal may have already removed this entry.
             if (group != null) {
                 group.removeTool(toolName);
             }
@@ -611,18 +728,22 @@ class ToolGroupManager {
      * @param target The target manager to copy tool groups to
      */
     void copyTo(ToolGroupManager target) {
-        target.tools.clear();
-        target.toolGroups.clear();
-        for (Map.Entry<String, ToolGroup> entry : toolGroups.entrySet()) {
-            target.toolGroups.put(entry.getKey(), entry.getValue().copy());
-        }
+        synchronized (groupLock) {
+            target.tools.clear();
+            target.toolGroups.clear();
+            for (Map.Entry<String, ToolGroup> entry : toolGroups.entrySet()) {
+                target.toolGroups.put(entry.getKey(), entry.getValue().copy());
+            }
 
-        for (Map.Entry<String, Set<String>> entry : tools.entrySet()) {
-            target.tools.put(entry.getKey(), new HashSet<>(entry.getValue()));
-        }
+            for (Map.Entry<String, Set<String>> entry : tools.entrySet()) {
+                Set<String> copied = ConcurrentHashMap.newKeySet();
+                copied.addAll(entry.getValue());
+                target.tools.put(entry.getKey(), copied);
+            }
 
-        // Copy activeGroups list
-        target.activeGroups = new CopyOnWriteArrayList<>(this.activeGroups);
+            // Copy activeGroups list
+            target.activeGroups = new CopyOnWriteArrayList<>(this.activeGroups);
+        }
     }
 
     private boolean removeGroupFromToolIndex(String toolName, String groupName) {

@@ -511,4 +511,86 @@ class ToolRegistryTest {
     void testGetBlankNameTool() {
         assertNull(registry.getTool("  "));
     }
+
+    @Test
+    @DisplayName(
+            "replaceToolIfSame restores matching bindings and removes when group restore fails")
+    void testReplaceToolIfSameAndGroupFailureRemoval() {
+        AgentTool initial = createMockTool("swap", "v1");
+        AgentTool updated = createMockTool("swap", "v2");
+        RegisteredToolFunction initialReg = new RegisteredToolFunction(initial, null, "mcp");
+        RegisteredToolFunction updatedReg = new RegisteredToolFunction(updated, null, "mcp");
+        registry.registerTool("swap", updated, updatedReg);
+
+        assertThrows(
+                NullPointerException.class,
+                () -> registry.replaceToolIfSame("swap", updated, null, () -> true));
+        assertThrows(
+                NullPointerException.class,
+                () ->
+                        registry.replaceToolIfSame(
+                                "swap",
+                                updated,
+                                new RegisteredToolFunction(null, null, "mcp"),
+                                () -> true));
+
+        // Non-matching or absent bindings return false without running restoreGroups.
+        boolean[] callbackRan = {false};
+        assertFalse(
+                registry.replaceToolIfSame(
+                        "swap",
+                        initial,
+                        initialReg,
+                        () -> {
+                            callbackRan[0] = true;
+                            return true;
+                        }),
+                "mismatched expected instance must return false without invoking restoreGroups");
+        assertFalse(callbackRan[0]);
+
+        // Successful restore hides displaced binding and keeps restored binding/metadata aligned.
+        assertTrue(registry.replaceToolIfSame("swap", updated, initialReg, () -> true));
+        assertTrue(updatedReg.isRemoved());
+        assertFalse(registry.isCurrentRegistration("swap", updatedReg));
+        assertTrue(registry.isCurrentRegistration("swap", initialReg));
+        assertSame(initial, registry.getTool("swap"));
+        assertSame(initialReg, registry.getRegisteredTool("swap"));
+
+        // Restoring a fresh copy after displacement keeps the original incarnation permanently
+        // non-current (no ABA reuse).
+        RegisteredToolFunction restoredCopy = updatedReg.copy();
+        assertTrue(registry.replaceToolIfSame("swap", initial, restoredCopy, () -> true));
+        assertFalse(registry.isCurrentRegistration("swap", initialReg));
+        assertFalse(registry.isCurrentRegistration("swap", updatedReg));
+        assertTrue(registry.isCurrentRegistration("swap", restoredCopy));
+        assertTrue(registry.replaceToolIfSame("swap", updated, initialReg.copy(), () -> true));
+
+        // Current binding is hidden before restoreGroups runs so readers never see it mid-cleanup.
+        assertTrue(
+                registry.replaceToolIfSame(
+                        "swap",
+                        initial,
+                        updatedReg.copy(),
+                        () -> {
+                            assertNull(registry.getTool("swap"));
+                            assertNull(registry.getRegisteredTool("swap"));
+                            assertFalse(registry.getToolNames().contains("swap"));
+                            assertFalse(registry.getAllRegisteredTools().containsKey("swap"));
+                            return false;
+                        }));
+        assertNull(registry.getTool("swap"));
+        assertNull(registry.getRegisteredTool("swap"));
+
+        assertFalse(
+                registry.replaceToolIfSame(
+                        "swap",
+                        initial,
+                        updatedReg.copy(),
+                        () -> {
+                            callbackRan[0] = true;
+                            return true;
+                        }),
+                "absent key must return false without invoking restoreGroups");
+        assertFalse(callbackRan[0]);
+    }
 }
