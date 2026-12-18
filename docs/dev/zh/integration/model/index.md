@@ -11,6 +11,7 @@ en_link: /dev/en/integration/model/index
 - [GLM](/dev/zh/integration/model/glm)
 - [Kimi](/dev/zh/integration/model/kimi)
 - [MiniMax](/dev/zh/integration/model/minimax)
+- [Volcengine](/dev/zh/integration/model/volcengine)
 - [DashScope](/dev/zh/integration/model/dashscope)
 - [Gemini](/dev/zh/integration/model/gemini)
 - [Anthropic](/dev/zh/integration/model/anthropic)
