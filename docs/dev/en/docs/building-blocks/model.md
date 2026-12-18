@@ -403,6 +403,12 @@ model.stream(
 
 A `ChatResponse` carries a list of content blocks (`TextBlock`, `ThinkingBlock`, `ToolUseBlock`, `DataBlock`) and a `ChatUsage` recording token counts and timing.
 
+`ChatUsage` can also carry provider-specific details through its optional
+`metadata` map. Typed token counters remain authoritative for standard usage.
+When usage is combined, metadata keys are retained and the later value wins on a
+collision; values are not summed. The map is copied at construction, but nested
+objects are not deep-copied. Empty metadata is omitted from JSON.
+
 In practice you usually call models indirectly via `ReActAgent`. For lightweight direct invocation, see `agentscope-examples/documentation/.../model/ModelRegistryExample.java`.
 
 ### Generating structured output

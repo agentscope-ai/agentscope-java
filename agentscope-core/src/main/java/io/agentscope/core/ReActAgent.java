@@ -2384,6 +2384,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         int totalReasoning = 0;
         int totalToolUsePrompt = 0;
         double totalTime = 0;
+        Map<String, Object> usageMetadata = new HashMap<>();
         boolean hasUsage = false;
         for (Msg msg : agentState.getContext()) {
             if (isStructuredOutputRelated(msg) && msg.getRole() == MsgRole.ASSISTANT) {
@@ -2397,6 +2398,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     totalReasoning += usage.getReasoningTokens();
                     totalToolUsePrompt += usage.getToolUsePromptTokens();
                     totalTime += usage.getTime();
+                    usageMetadata.putAll(usage.getMetadata());
                 }
             }
         }
@@ -2409,6 +2411,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                         .reasoningTokens(totalReasoning)
                         .toolUsePromptTokens(totalToolUsePrompt)
                         .time(totalTime)
+                        .metadata(usageMetadata)
                         .build()
                 : null;
     }
