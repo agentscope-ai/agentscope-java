@@ -823,8 +823,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                             .textContent("")
                             .metadata(Map.of(Msg.METADATA_CONFIRM_RESULTS, confirmations))
                             .build());
-        if (!hasAppliedInput(log, frame.turn().turnId(), frame.turn().inputMessageId()))
-            input.add(AgentScopeMessages.input(frame.input(), frame.turn().inputMessageId()));
+        var inputMessageId = frame.turn().inputMessageId();
+        if (inputMessageId != null && !hasAppliedInput(log, frame.turn().turnId(), inputMessageId))
+            input.add(AgentScopeMessages.input(frame.input(), inputMessageId));
         log.consuming(consumed);
         String runId;
         try (var timing = PreparationTiming.start("run.prepare", turnId)) {
@@ -932,7 +933,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     ThreadRecovery.reconcileOne(log, normalized, reason);
                     nativeCalls.remove(dispatch.call().getId());
                 }
-                if (!nativeCalls.isEmpty()) parkNativeToolOutcomes(context, log, nativeCalls, false);
+                if (!nativeCalls.isEmpty())
+                    parkNativeToolOutcomes(context, log, nativeCalls, false);
                 return;
             }
             // A view fixed by the claim can recover without a separate native start commit.
