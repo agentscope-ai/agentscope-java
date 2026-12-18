@@ -55,8 +55,8 @@ public class SqliteDialect extends AbstractJdbcDialect {
                         + "  updated_at     INTEGER NOT NULL,"
                         + "  PRIMARY KEY (namespace_path, item_key)"
                         + ")",
-                // SQLite cannot express a secondary index inside CREATE TABLE; without it,
-                // the LIKE prefix search degrades to a full table scan.
+                // SQLite defines secondary indexes separately. The primary key also supports
+                // namespace lookups and binary key ranges with the default collation.
                 "CREATE INDEX IF NOT EXISTS "
                         + storeTableName()
                         + "_namespace_idx ON "
@@ -81,11 +81,21 @@ public class SqliteDialect extends AbstractJdbcDialect {
                 timestamp);
     }
 
+    /**
+     * Lists keys under a prefix without a connection. SQLite's {@code LIKE} folds ASCII case and
+     * no collation changes that, so the prefix is compared as bytes; the connection-aware overload
+     * uses the {@code BINARY} key range on UTF-8 databases when a safe upper bound exists.
+     */
     @Override
     public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
         return listKeysSql(namespacePath, keyPrefix == null ? "" : keyPrefix, null, limit, offset);
     }
 
+    /**
+     * Lists keys under a prefix on {@code connection}. Uses the {@code BINARY} key range on UTF-8
+     * databases when the prefix has a safe upper bound, and otherwise keeps the byte comparison
+     * fallback so literal prefix semantics are preserved.
+     */
     @Override
     public BoundSql storeListKeys(
             Connection connection, String namespacePath, String keyPrefix, int limit, int offset) {
@@ -114,7 +124,7 @@ public class SqliteDialect extends AbstractJdbcDialect {
                     limit,
                     offset);
         }
-        // SQLite 的 LIKE 会折叠 ASCII 大小写；回退时按字节比较。
+        // SQLite LIKE folds ASCII case; the fallback compares bytes instead.
         return new BoundSql(
                 select + " AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1" + page,
                 namespace,

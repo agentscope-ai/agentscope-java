@@ -56,21 +56,23 @@ public class PostgresJdbcStoreDialect implements JdbcStoreDialect {
     @Override
     public ListKeysQuery listKeysQuery(Connection connection, String namespace, String prefix)
             throws SQLException {
+        String keyPrefix = prefix == null ? "" : prefix;
         if (!postgresql) {
-            return JdbcStoreDialect.super.listKeysQuery(connection, namespace, prefix);
+            return JdbcStoreDialect.super.listKeysQuery(connection, namespace, keyPrefix);
         }
         String select = "SELECT item_key FROM %s WHERE namespace_path = ?";
         String page = " ORDER BY item_key LIMIT ? OFFSET ?";
-        if (prefix.isEmpty()) {
+        if (keyPrefix.isEmpty()) {
             return new ListKeysQuery(select + page, namespace);
         }
-        String upper = KeyPrefixes.upperBound(prefix);
-        // Unicode 范围需要服务端按 UTF-8 比较，客户端也必须能无损传入上界。
-        if (upper != null && (prefix.charAt(prefix.length() - 1) < 0x7f || isUtf8(connection))) {
+        String upper = KeyPrefixes.upperBound(keyPrefix);
+        // Unicode ranges need a UTF-8 server and a client that can send the upper bound losslessly.
+        if (upper != null
+                && (keyPrefix.charAt(keyPrefix.length() - 1) < 0x7f || isUtf8(connection))) {
             return new ListKeysQuery(
                     select + " AND " + PREFIX_KEY + " >= ? AND " + PREFIX_KEY + " < ?" + page,
                     namespace,
-                    prefix,
+                    keyPrefix,
                     upper);
         }
         return new ListKeysQuery(
@@ -82,7 +84,7 @@ public class PostgresJdbcStoreDialect implements JdbcStoreDialect {
                         + "'"
                         + page,
                 namespace,
-                listKeysPrefixParameter(prefix));
+                listKeysPrefixParameter(keyPrefix));
     }
 
     private static boolean isUtf8(Connection connection) throws SQLException {

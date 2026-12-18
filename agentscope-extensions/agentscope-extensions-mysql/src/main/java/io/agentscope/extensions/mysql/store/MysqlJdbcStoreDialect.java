@@ -27,7 +27,7 @@ public class MysqlJdbcStoreDialect implements JdbcStoreDialect {
 
     @Override
     public ListKeysQuery listKeysQuery(Connection connection, String namespace, String prefix) {
-        // 用 UTF-8 字节传参，避免连接字符集替换无法表示的字符。
+        // Pass UTF-8 bytes so the connection charset cannot replace unrepresentable characters.
         return new ListKeysQuery(
                 "SELECT "
                         + utf8Projection("item_key")

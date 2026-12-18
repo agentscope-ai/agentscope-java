@@ -104,7 +104,7 @@ BaseStore store = JdbcStore.builder(dataSource)
 ALTER TABLE agentscope_store ALTER COLUMN item_key TYPE VARCHAR(2048);
 ```
 
-**PostgreSQL 键前缀索引**：前缀末字符有 ASCII 后继，或有安全的 Unicode 上界且服务端、客户端均使用 UTF-8 时，`listKeys` 按字节序过滤。其他前缀回退到字面 `LIKE` 匹配。结果仍按键列原有规则排序。两套 JDBC 方言都使用以下表达式索引，包括键列为 `citext` 的表。若没有同样定义的索引，请在事务外执行，并替换成实际表名：
+**PostgreSQL 键前缀索引**：前缀末字符有 ASCII 后继，或有安全的 Unicode 上界且服务端、客户端均使用 UTF-8 时，`listKeys` 按字节序过滤。其他前缀回退到字面 `LIKE` 匹配。结果仍按键列原有规则排序。两套 JDBC 方言都使用以下表达式索引，包括键列为 `citext` 的表。若没有同样定义的索引，请在事务外创建。给其他表创建时，表名和索引名都要替换；同一 schema 内的索引名不能重复。
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS agentscope_store_jdbc_key_prefix_idx

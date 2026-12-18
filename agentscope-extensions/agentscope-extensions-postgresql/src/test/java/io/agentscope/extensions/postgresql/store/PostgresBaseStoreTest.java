@@ -413,11 +413,8 @@ class PostgresBaseStoreTest {
     }
 
     @Test
-    void listKeysDoesNotBindAnUnrepresentableUpperBoundOnLatin1() throws SQLException {
-        ResultSet serverEncoding = mock(ResultSet.class);
-        when(statement.executeQuery("SHOW server_encoding")).thenReturn(serverEncoding);
-        when(serverEncoding.next()).thenReturn(true);
-        when(serverEncoding.getString(1)).thenReturn("LATIN1");
+    void listKeysDoesNotBindAnUnrepresentableUpperBoundOnNonUtf8Connection() throws SQLException {
+        stubKeyListingEncoding(false);
         PostgresBaseStore store = PostgresBaseStore.builder(dataSource).build();
 
         store.listKeys(List.of("ns"), "%\u00FF", 2, 1);
@@ -426,6 +423,27 @@ class PostgresBaseStoreTest {
         verify(preparedStatement).setString(2, "!%\u00FF%");
         verify(preparedStatement).setInt(3, 2);
         verify(preparedStatement).setInt(4, 1);
+    }
+
+    @Test
+    void listKeysUsesRangeForUnicodePrefixOnUtf8Connection() throws SQLException {
+        stubKeyListingEncoding(true);
+        PostgresBaseStore store = PostgresBaseStore.builder(dataSource).build();
+
+        store.listKeys(List.of("ns"), "%\u00FF", 2, 1);
+
+        verify(connection).createStatement();
+        verify(preparedStatement).setString(2, "%\u00FF");
+        verify(preparedStatement).setString(3, "%\u0100");
+        verify(preparedStatement).setInt(4, 2);
+        verify(preparedStatement).setInt(5, 1);
+    }
+
+    private void stubKeyListingEncoding(boolean utf8) throws SQLException {
+        ResultSet encoding = mock(ResultSet.class);
+        when(statement.executeQuery(anyString())).thenReturn(encoding);
+        when(encoding.next()).thenReturn(true);
+        when(encoding.getBoolean(1)).thenReturn(utf8);
     }
 
     @Test

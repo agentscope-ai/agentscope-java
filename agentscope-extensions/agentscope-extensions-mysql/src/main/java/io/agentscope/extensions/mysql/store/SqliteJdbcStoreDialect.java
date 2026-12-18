@@ -25,33 +25,34 @@ import java.sql.Statement;
  * SQLite dialect for {@link JdbcStore}. Requires SQLite 3.24 or newer for {@code ON CONFLICT
  * ... DO UPDATE} (UPSERT) support.
  *
- * <p>Key listings use the composite key range on UTF-8 databases when the prefix has a safe upper
+ * <p>Key listings use the key range predicate on UTF-8 databases when the prefix has a safe upper
  * bound, and keep the byte comparison fallback otherwise.
  */
 public class SqliteJdbcStoreDialect implements JdbcStoreDialect {
 
     @Override
     public ListKeysQuery listKeysQuery(Connection connection, String namespace, String prefix) {
+        String keyPrefix = prefix == null ? "" : prefix;
         String select = "SELECT item_key FROM %s WHERE namespace_path = ?";
         String page = " ORDER BY item_key LIMIT ? OFFSET ?";
-        if (prefix.isEmpty()) {
+        if (keyPrefix.isEmpty()) {
             return new ListKeysQuery(select + page, namespace);
         }
-        String upper = KeyPrefixes.upperBound(prefix);
+        String upper = KeyPrefixes.upperBound(keyPrefix);
         if (upper != null && isUtf8(connection)) {
             return new ListKeysQuery(
                     select
                             + " AND item_key COLLATE BINARY >= ? AND item_key COLLATE BINARY < ?"
                             + page,
                     namespace,
-                    prefix,
+                    keyPrefix,
                     upper);
         }
-        // SQLite 的 LIKE 会折叠 ASCII 大小写；回退时按字节比较。
+        // SQLite LIKE folds ASCII case; the fallback compares bytes instead.
         return new ListKeysQuery(
                 select + " AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1" + page,
                 namespace,
-                prefix);
+                keyPrefix);
     }
 
     private static boolean isUtf8(Connection connection) {

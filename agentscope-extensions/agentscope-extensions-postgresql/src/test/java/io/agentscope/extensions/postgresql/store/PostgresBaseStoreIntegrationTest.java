@@ -51,6 +51,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.PGConnection;
 import org.postgresql.ds.PGSimpleDataSource;
+import org.postgresql.jdbc.PreferQueryMode;
 
 /** Requires a UTF-8 PostgreSQL 12+ test database and permission to create schemas. */
 @EnabledIfEnvironmentVariable(named = "AGENTSCOPE_TEST_POSTGRES_URL", matches = ".+")
@@ -435,6 +436,23 @@ class PostgresBaseStoreIntegrationTest {
         assertEquals(ordered, store.listKeys(NAMESPACE, null, 100, 0));
         assertEquals(ordered, store.listKeys(NAMESPACE, "", 100, 0));
         assertEquals(List.of(), store.listKeys(NAMESPACE, literal, 1, 100));
+    }
+
+    @Test
+    void listKeysFallsBackWhenTheClientCannotEncodeTheUpperBound() throws Exception {
+        var writer = storeBuilder(dataSource).initializeSchema(true).build();
+        writer.put(NAMESPACE, "/ÿ/file", Map.of());
+
+        var ds = new PGSimpleDataSource();
+        ds.setUrl(System.getenv("AGENTSCOPE_TEST_POSTGRES_URL"));
+        ds.setAllowEncodingChanges(true);
+        ds.setPreferQueryMode(PreferQueryMode.SIMPLE);
+        try (Connection connection = ds.getConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("SET client_encoding TO LATIN1");
+            var reader = storeBuilder(borrowedSource(connection)).build();
+            assertEquals(List.of("/ÿ/file"), reader.listKeys(NAMESPACE, "/ÿ", 10, 0));
+        }
     }
 
     @Test

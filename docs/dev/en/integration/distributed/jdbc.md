@@ -104,7 +104,7 @@ BaseStore store = JdbcStore.builder(dataSource)
 ALTER TABLE agentscope_store ALTER COLUMN item_key TYPE VARCHAR(2048);
 ```
 
-**PostgreSQL key listing index**: `listKeys` uses a bytewise range when the final character has an ASCII successor, or when a safe Unicode upper bound exists and both server and client encodings are UTF-8. Other prefixes use literal `LIKE` matching. Output follows the key column's sort order. Both JDBC dialects use the following expression index, including for `citext` keys. If you do not already have an index with this definition, add it outside a transaction and substitute your actual table name:
+**PostgreSQL key listing index**: `listKeys` uses a bytewise range when the final character has an ASCII successor, or when a safe Unicode upper bound exists and both server and client encodings are UTF-8. Other prefixes use literal `LIKE` matching. Output follows the key column's sort order. Both JDBC dialects use the following expression index, including for `citext` keys. If you do not already have an index with this definition, add it outside a transaction. For another table, replace both the table name and the index name; index names must be unique within the schema.
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS agentscope_store_jdbc_key_prefix_idx

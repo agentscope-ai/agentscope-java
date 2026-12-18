@@ -474,7 +474,8 @@ public class PostgresBaseStore implements BaseStore {
         List<String> result = new ArrayList<>();
         try (Connection c = dataSource.getConnection()) {
             // ASCII successors work in every server encoding. Other scalar successors are
-            // ordered and representable under C in UTF-8, but not necessarily in older encodings.
+            // ordered and representable under C only when both server and client encodings are
+            // UTF-8, not necessarily in older encodings.
             boolean range = upper != null && (upper.charAt(upper.length() - 1) < 0x80 || isUtf8(c));
             String sql = range ? listKeysByRangeSql : hasPrefix ? listKeysByLikeSql : listKeysSql;
             try (PreparedStatement ps = c.prepareStatement(sql)) {
@@ -604,8 +605,11 @@ public class PostgresBaseStore implements BaseStore {
 
     private static boolean isUtf8(Connection c) throws SQLException {
         try (Statement st = c.createStatement();
-                ResultSet rs = st.executeQuery("SHOW server_encoding")) {
-            return rs.next() && "UTF8".equals(rs.getString(1));
+                ResultSet rs =
+                        st.executeQuery(
+                                "SELECT current_setting('server_encoding') = 'UTF8'"
+                                        + " AND current_setting('client_encoding') = 'UTF8'")) {
+            return rs.next() && rs.getBoolean(1);
         }
     }
 

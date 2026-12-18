@@ -20,8 +20,7 @@ import java.sql.Connection;
 /**
  * H2 dialect for {@link JdbcStore}.
  *
- * <p>Uses the PostgreSQL-compatible {@code ON CONFLICT ... DO UPDATE} syntax, supported by H2
- * 2.x. Earlier H2 versions require the legacy {@code MERGE INTO} syntax and are not supported.
+ * <p>Uses {@code MERGE INTO} for upserts, supported by H2 2.x.
  */
 public class H2JdbcStoreDialect implements JdbcStoreDialect {
 
@@ -32,7 +31,7 @@ public class H2JdbcStoreDialect implements JdbcStoreDialect {
 
     @Override
     public ListKeysQuery listKeysQuery(Connection connection, String namespace, String prefix) {
-        // LIKE 可利用索引；INSTR 确保排序规则不会放宽字面前缀匹配。
+        // LIKE can use the index; INSTR keeps the collation from widening literal prefix matching.
         return new ListKeysQuery(
                 "SELECT item_key FROM %s WHERE namespace_path = ? AND item_key LIKE ? ESCAPE '"
                         + getLikeEscapeChar()

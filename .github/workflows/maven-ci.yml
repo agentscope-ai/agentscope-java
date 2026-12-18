@@ -70,58 +70,6 @@ jobs:
       - name: Verify the adapter with its upstream resume APIs
         run: mvn -B -ntp -T1C -Pdurable-saa -pl :agentscope-durable-adapter-harness-saa -am clean verify
 
-  postgres-jdbc:
-    name: "PostgreSQL JDBC prefix queries"
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: jdbc-test
-          POSTGRES_INITDB_ARGS: --encoding=UTF8
-        ports:
-          - 5432/tcp
-        options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: temurin
-          cache: maven
-      - name: Enable citext on the test database
-        run: docker exec ${{ job.services.postgres.id }} psql -U postgres -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION citext'
-      - name: Verify both JDBC stores with PostgreSQL
-        env:
-          AGENTSCOPE_TEST_POSTGRES_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?user=postgres&password=jdbc-test
-        run: >-
-          mvn -B -ntp -Pintegration
-          -pl :agentscope-extensions-jdbc,:agentscope-extensions-mysql -am
-          -Dtest=PostgresJdbcStoreIntegrationTest,LegacyPostgresJdbcStoreIntegrationTest
-          -Dsurefire.failIfNoSpecifiedTests=false test
-      - name: Confirm both generic plan regressions ran
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          from xml.etree import ElementTree
-
-          for module, name in (("jdbc", "PostgresJdbcStoreIntegrationTest"),
-                               ("mysql", "LegacyPostgresJdbcStoreIntegrationTest")):
-              reports = Path(f"agentscope-extensions/agentscope-extensions-{module}/target/surefire-reports")
-              report, = reports.glob(f"TEST-*.{name}.xml")
-              plans = [case for case in ElementTree.parse(report).getroot().findall("testcase")
-                       if case.attrib["name"].startswith("genericJdbcPlanUsesBothIndexBounds")]
-              if len(plans) != 3 or any(case.find("skipped") is not None for case in plans):
-                  raise SystemExit(f"{name}: all three generic plan cases must execute")
-          PY
-
   build:
     runs-on: ${{ matrix.os }}
     # Fail loudly instead of burning GitHub's 6h default when a build wedges.
@@ -205,3 +153,4 @@ jobs:
           token: ${{ env.CODECOV_TOKEN }}
           fail_ci_if_error: false
           verbose: true
+

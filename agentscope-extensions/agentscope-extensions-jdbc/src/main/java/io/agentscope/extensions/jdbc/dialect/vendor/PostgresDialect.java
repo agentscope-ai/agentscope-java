@@ -69,6 +69,12 @@ public class PostgresDialect extends AbstractJdbcDialect {
 
     private static final String PREFIX_KEY = "item_key::text COLLATE pg_catalog.\"C\"";
 
+    /**
+     * Lists keys under a prefix without a connection. Uses the key range when the prefix has an
+     * ASCII successor; otherwise falls back to {@code LIKE} because a non-ASCII upper bound may
+     * not exist or may not be representable in the server encoding. The connection-aware overload
+     * can use the range for Unicode prefixes when both server and client encodings are UTF-8.
+     */
     @Override
     public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
         String prefix = keyPrefix == null ? "" : keyPrefix;
@@ -77,13 +83,18 @@ public class PostgresDialect extends AbstractJdbcDialect {
                 namespacePath, prefix, hasAsciiSuccessor(prefix) ? upper : null, limit, offset);
     }
 
+    /**
+     * Lists keys under a prefix, probing the connection's server and client encodings before
+     * using the key range for Unicode prefixes. The range predicate compares text in {@code "C"}
+     * order, while pagination keeps the key column's original collation.
+     */
     @Override
     public BoundSql storeListKeys(
             Connection connection, String namespacePath, String keyPrefix, int limit, int offset)
             throws SQLException {
         String prefix = keyPrefix == null ? "" : keyPrefix;
         String upper = KeyPrefixes.upperBound(prefix);
-        // Unicode 范围需要服务端按 UTF-8 比较，客户端也必须能无损传入上界。
+        // Unicode ranges need a UTF-8 server and a client that can send the upper bound losslessly.
         if (upper != null && !hasAsciiSuccessor(prefix)) {
             try (var statement = connection.createStatement();
                     var row =
@@ -105,12 +116,12 @@ public class PostgresDialect extends AbstractJdbcDialect {
     private BoundSql listKeysSql(
             String namespace, String prefix, String upper, int limit, int offset) {
         String select = "SELECT item_key FROM " + storeTableName() + " WHERE namespace_path = ?";
-        // 前缀按字节匹配，分页仍按键列原来的排序规则。
         String page = " ORDER BY item_key LIMIT ? OFFSET ?";
         if (prefix.isEmpty()) {
             return new BoundSql(select + page, namespace, limit, offset);
         }
         if (upper != null) {
+            // The range compares keys bytewise; pagination keeps the key column's collation.
             return new BoundSql(
                     select + " AND " + PREFIX_KEY + " >= ? AND " + PREFIX_KEY + " < ?" + page,
                     namespace,
