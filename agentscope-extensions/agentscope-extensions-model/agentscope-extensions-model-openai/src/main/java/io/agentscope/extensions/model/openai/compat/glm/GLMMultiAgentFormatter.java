@@ -87,10 +87,23 @@ public class GLMMultiAgentFormatter extends OpenAIMultiAgentFormatter {
     }
 
     @Override
+    protected boolean usesOfficialChatOptions() {
+        return false;
+    }
+
+    @Override
     public void applyOptions(
             OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
         super.applyOptions(request, options, defaultOptions);
-        GLMFormatter.stripUnsupportedSamplingParams(request);
+        GLMFormatter.applyGLMOptions(
+                request,
+                getOptionOrDefault(options, defaultOptions, GenerateOptions::getIncludeThoughts));
+    }
+
+    @Override
+    protected void applyMaxTokens(
+            OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
+        GLMFormatter.applyGLMMaxTokens(request, resolveTokenLimitOptions(options, defaultOptions));
     }
 
     @Override

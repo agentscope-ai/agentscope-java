@@ -68,6 +68,11 @@ public class GLMFormatter extends OpenAIChatFormatter {
     }
 
     @Override
+    protected boolean usesOfficialChatOptions() {
+        return false;
+    }
+
+    @Override
     public void applyToolChoice(OpenAIRequest request, ToolChoice toolChoice) {
         applyGLMToolChoice(request, toolChoice);
     }

@@ -53,11 +53,14 @@ Model model = ModelRegistry.resolve(
 
 GLM-4.7 和 GLM-5 系列默认开启思考。GLM-5.2 还支持 `reasoning_effort`；如果需要流式工具调用参数，可以通过 `additionalBodyParam("tool_stream", true)` 开启。
 
+思考支持按 GLM 版本门控：GLM-4.5 之前的模型会移除 `thinking` 参数，GLM-5.3 和 GLM-5.4 始终开启思考并拒绝显式关闭，`reasoning_effort` 仅在 GLM-5.2 及以上版本发送。`includeThoughts` 会映射为 `thinking.type=enabled/disabled`，并保留调用方已有 `thinking` 对象中的其他字段。
+
 ## 兼容性说明
 
 GLM formatter 会把 OpenAI 风格请求适配为 GLM chat-completions API 支持的格式。它会确保至少存在一条 user 消息，移除 GLM 不支持的消息 `name` 字段，省略工具 schema 的 `strict` 字段，并移除 `frequency_penalty`、`presence_penalty`、`thinking_budget`、`stream_options` 等不支持的请求字段。
 
-GLM 只支持 `max_tokens`，因此当只设置了 `max_completion_tokens` 且没有设置 `max_tokens` 时，会自动映射到 `max_tokens`。`temperature` 和 `top_p` 会被钳制到 GLM 支持的取值范围。
+GLM 通过 `max_tokens` 发送输出长度限制。单次调用的限制优先于默认配置；若在同一配置层级同时设置两者，
+`maxTokens` 优先于 `maxCompletionTokens`。`temperature` 和 `top_p` 会被限制在 GLM 支持的取值范围内。
 
 GLM 只接受 `tool_choice=auto`。强制工具选择会降级为 `auto`；`ToolChoice.None` 会从请求中移除 tools，以保留“不调用工具”的语义。
 

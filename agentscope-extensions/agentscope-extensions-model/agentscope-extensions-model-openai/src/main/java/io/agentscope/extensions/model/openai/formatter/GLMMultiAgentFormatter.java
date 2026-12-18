@@ -66,6 +66,11 @@ public class GLMMultiAgentFormatter extends OpenAIMultiAgentFormatter {
     }
 
     @Override
+    protected boolean usesOfficialChatOptions() {
+        return false;
+    }
+
+    @Override
     public void applyToolChoice(OpenAIRequest request, ToolChoice toolChoice) {
         GLMFormatter.applyGLMToolChoice(request, toolChoice);
     }
