@@ -26,6 +26,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agui.adapter.AguiAdapterConfig;
+import io.agentscope.core.agui.adapter.AguiAgentAdapter;
+import io.agentscope.core.agui.event.AguiEvent;
+import io.agentscope.core.agui.model.AguiMessage;
+import io.agentscope.core.agui.model.RunAgentInput;
+import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventType;
 import io.agentscope.core.event.AgentStartEvent;
@@ -42,8 +48,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -648,5 +657,193 @@ class HarnessAgentSubagentStreamEventsTest {
         assertTrue(
                 parentEvents.stream().anyMatch(e -> e.getType() == AgentEventType.AGENT_END),
                 "parent AGENT_END should have null source");
+    }
+
+    // -----------------------------------------------------------------
+    // 2. Two concurrent spawns of the SAME agent must stay separable (#2512)
+    //
+    // Two agent_spawn calls for one agent key in a single parent turn run in
+    // parallel and forward their child events into the same parent emitter.
+    // The forwarded source tag therefore needs a per-invocation component:
+    // a shared "parentSession/agentId" path makes the two subagent.* streams
+    // indistinguishable for consumers that group by source.
+    // -----------------------------------------------------------------
+
+    private static ToolUseBlock spawnToolCall(String id, Map<String, Object> input) {
+        String contentJson = io.agentscope.core.util.JsonUtils.getJsonCodec().toJson(input);
+        return ToolUseBlock.builder()
+                .id(id)
+                .name("agent_spawn")
+                .input(input)
+                .content(contentJson)
+                .build();
+    }
+
+    /** Builds a parent model that spawns the same agent twice in one turn (scripted by call order). */
+    private Model concurrentSpawnModel(String childId, AtomicInteger modelCalls) {
+        Map<String, Object> spawnInput =
+                Map.of(
+                        "agent_id",
+                        childId,
+                        "task",
+                        "research X",
+                        "reusable",
+                        true,
+                        "timeout_seconds",
+                        60);
+        ChatResponse bothSpawns =
+                new ChatResponse(
+                        "p1",
+                        List.of(
+                                spawnToolCall("tc-a", spawnInput),
+                                spawnToolCall("tc-b", spawnInput)),
+                        null,
+                        Map.of(),
+                        "tool_use");
+        Model model = mock(Model.class);
+        when(model.getModelName()).thenReturn("stub");
+        when(model.stream(anyList(), any(), any()))
+                .thenAnswer(
+                        inv -> {
+                            int call = modelCalls.incrementAndGet();
+                            if (call == 1) {
+                                return Flux.just(bothSpawns);
+                            }
+                            if (call <= 3) {
+                                // The two child runs replay the same scripted child turn.
+                                return Flux.just(
+                                        new ChatResponse(
+                                                "c" + call,
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("researching...")
+                                                                .build()),
+                                                null,
+                                                Map.of(),
+                                                null),
+                                        stopChunk("c" + call, "research complete"));
+                            }
+                            return Flux.just(stopChunk("p2", "all done"));
+                        });
+        return model;
+    }
+
+    @Test
+    void streamEvents_concurrentSpawnsOfSameAgent_getDistinctSources() throws Exception {
+        String childId = "researcher";
+        writeSubagentSpec(childId, "Research specialist", "You are a researcher.");
+
+        parent =
+                HarnessAgent.builder()
+                        .name("parent")
+                        .model(concurrentSpawnModel(childId, new AtomicInteger()))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+
+        List<AgentEvent> events =
+                parent.streamEvents(
+                                List.of(Msg.builder().role(MsgRole.USER).textContent("go").build()),
+                                RuntimeContext.builder().sessionId("sess-conc-spawn").build())
+                        .collectList()
+                        .block();
+
+        assertNotNull(events);
+
+        Map<String, List<AgentEvent>> bySource =
+                events.stream()
+                        .filter(e -> e.getSource() != null)
+                        .collect(Collectors.groupingBy(AgentEvent::getSource));
+
+        Set<String> sources = bySource.keySet();
+        assertEquals(
+                2,
+                sources.size(),
+                "two concurrent spawns of the same agent must carry distinct sources; got: "
+                        + sources);
+        assertTrue(
+                sources.stream().allMatch(s -> s.startsWith("sess-conc-spawn/" + childId + "/")),
+                "sources keep the parent-session/agent prefix; got: " + sources);
+
+        for (List<AgentEvent> run : bySource.values()) {
+            assertTrue(
+                    run.stream().anyMatch(AgentStartEvent.class::isInstance),
+                    "each spawned run must emit its own AGENT_START");
+            assertTrue(
+                    run.stream().anyMatch(AgentEndEvent.class::isInstance),
+                    "each spawned run must emit its own AGENT_END");
+        }
+    }
+
+    @Test
+    void agui_concurrentSpawnsOfSameAgent_produceSeparableSubagentStreams() throws Exception {
+        String childId = "researcher";
+        writeSubagentSpec(childId, "Research specialist", "You are a researcher.");
+
+        parent =
+                HarnessAgent.builder()
+                        .name("parent")
+                        .model(concurrentSpawnModel(childId, new AtomicInteger()))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+
+        AguiAgentAdapter adapter = new AguiAgentAdapter(parent, AguiAdapterConfig.defaultConfig());
+        List<AguiEvent> aguiEvents =
+                adapter.run(
+                                RunAgentInput.builder()
+                                        .threadId("th-conc-spawn")
+                                        .runId("run-conc-spawn")
+                                        .messages(List.of(AguiMessage.userMessage("u1", "go")))
+                                        .build())
+                        .collectList()
+                        .block();
+
+        assertNotNull(aguiEvents);
+
+        List<AguiEvent.Custom> subagent =
+                aguiEvents.stream()
+                        .filter(AguiEvent.Custom.class::isInstance)
+                        .map(AguiEvent.Custom.class::cast)
+                        .filter(c -> c.name() != null && c.name().startsWith("subagent."))
+                        .collect(Collectors.toList());
+
+        assertFalse(
+                subagent.isEmpty(),
+                "expected subagent.* custom events; got: "
+                        + aguiEvents.stream()
+                                .map(e -> e.getType().name())
+                                .collect(Collectors.toList()));
+
+        Set<String> sources = new LinkedHashSet<>();
+        for (AguiEvent.Custom event : subagent) {
+            sources.add(String.valueOf(customValue(event).get("source")));
+        }
+        assertEquals(
+                2,
+                sources.size(),
+                "the two subagent.* streams must stay separable by source; got: " + sources);
+
+        for (String source : sources) {
+            List<AguiEvent.Custom> run =
+                    subagent.stream()
+                            .filter(c -> source.equals(customValue(c).get("source")))
+                            .collect(Collectors.toList());
+            assertTrue(
+                    run.stream().anyMatch(c -> "AGENT_START".equals(customValue(c).get("type"))),
+                    "each subagent stream needs its own AGENT_START; source=" + source);
+            assertTrue(
+                    run.stream().anyMatch(c -> "AGENT_END".equals(customValue(c).get("type"))),
+                    "each subagent stream needs its own AGENT_END; source=" + source);
+            assertTrue(
+                    run.stream()
+                            .anyMatch(c -> "TEXT_BLOCK_DELTA".equals(customValue(c).get("type"))),
+                    "each subagent stream carries its own text; source=" + source);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> customValue(AguiEvent.Custom event) {
+        return (Map<String, Object>) event.value();
     }
 }
