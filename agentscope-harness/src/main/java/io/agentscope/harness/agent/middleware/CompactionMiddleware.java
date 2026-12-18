@@ -448,7 +448,8 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                     workspaceManager, compactModel, flushPrompt)
                                             : null,
                                     tokenCounter,
-                                    toolResultTokenCounter);
+                                    toolResultTokenCounter,
+                                    conversationBudget);
                     // Copies may retain message IDs. Only an unchanged view can become durable;
                     // matching IDs alone must not persist hook-edited content or metadata.
                     boolean canCommit = sameSerializedHistory(canonical, conversation);

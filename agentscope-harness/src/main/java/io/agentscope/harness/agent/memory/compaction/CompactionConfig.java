@@ -185,6 +185,7 @@ public class CompactionConfig {
 
     private final int triggerMessages;
     private final int triggerTokens;
+    private final int minCompactTokens;
     private final int reserved;
     private final int keepMessages;
     private final int keepTokens;
@@ -201,6 +202,7 @@ public class CompactionConfig {
     private CompactionConfig(Builder b) {
         this.triggerMessages = b.triggerMessages;
         this.triggerTokens = b.triggerTokens;
+        this.minCompactTokens = b.minCompactTokens;
         this.reserved = b.reserved;
         this.keepMessages = b.keepMessages;
         this.keepTokens = b.keepTokens;
@@ -226,6 +228,11 @@ public class CompactionConfig {
      */
     public int getTriggerTokens() {
         return triggerTokens;
+    }
+
+    /** Minimum estimated tokens removable before summarization, or zero to disable the check. */
+    public int getMinCompactTokens() {
+        return minCompactTokens;
     }
 
     /**
@@ -315,6 +322,7 @@ public class CompactionConfig {
         Builder b = new Builder();
         b.triggerMessages = this.triggerMessages;
         b.triggerTokens = this.triggerTokens;
+        b.minCompactTokens = this.minCompactTokens;
         b.reserved = this.reserved;
         b.keepMessages = this.keepMessages;
         b.keepTokens = this.keepTokens;
@@ -368,6 +376,7 @@ public class CompactionConfig {
 
         private int triggerMessages = 50;
         private int triggerTokens = 0;
+        private int minCompactTokens = 0;
         private int reserved = 20_000;
         private int keepMessages = 20;
         private int keepTokens = -1;
@@ -400,6 +409,24 @@ public class CompactionConfig {
          */
         public Builder triggerTokens(int triggerTokens) {
             this.triggerTokens = triggerTokens;
+            return this;
+        }
+
+        /**
+         * Skip routine memory flush and summarization when removing the replaceable prefix
+         * would free fewer than this many estimated tokens, before adding the summary.
+         * Lightweight reductions still apply. Harness bypasses this check at the conversation
+         * budget and during provider overflow recovery.
+         *
+         * @param minCompactTokens nonnegative threshold, default 0 (disabled)
+         * @return this builder
+         * @throws IllegalArgumentException if the threshold is negative
+         */
+        public Builder minCompactTokens(int minCompactTokens) {
+            if (minCompactTokens < 0) {
+                throw new IllegalArgumentException("minCompactTokens must be nonnegative");
+            }
+            this.minCompactTokens = minCompactTokens;
             return this;
         }
 

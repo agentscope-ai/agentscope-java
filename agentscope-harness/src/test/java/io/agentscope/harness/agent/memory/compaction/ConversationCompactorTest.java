@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.memory.compaction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -38,6 +39,7 @@ import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -55,6 +57,101 @@ class ConversationCompactorTest {
      * summary candidate genuinely shrinks the conversation and passes the size gate.
      */
     private static final String PAD = " earlier conversation detail".repeat(40);
+
+    @Test
+    void minimumIsDisabledByDefaultAndCannotBeNegative() {
+        assertEquals(0, CompactionConfig.builder().build().getMinCompactTokens());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> CompactionConfig.builder().minCompactTokens(-1).build());
+    }
+
+    @Test
+    void minimumExcludesCarriedUserAndAllowsExactThreshold() {
+        Fixture fixture = new Fixture();
+        Msg latest = padded("latest");
+        List<Msg> input = new ArrayList<>();
+        input.add(assistant("prefix" + PAD));
+        input.add(latest);
+        input.add(assistant("more" + PAD));
+        input.add(assistant("tail"));
+        // A fixed cost per candidate must cancel out. The latest user stays in the tail
+        // even though it is also sent to the summary model.
+        var compactor =
+                new ConversationCompactor(
+                        fixture.model,
+                        fixture.flushManager,
+                        messages -> 100 + messages.size() * 10L,
+                        ignored -> 0);
+        var builder =
+                CompactionConfig.builder()
+                        .triggerMessages(3)
+                        .keepTokens(0)
+                        .keepMessages(1)
+                        .flushBeforeCompact(true);
+
+        var skipped =
+                compactor
+                        .compactIfNeeded(
+                                fixture.runtimeContext,
+                                input,
+                                builder.minCompactTokens(21).build(),
+                                "a",
+                                "s")
+                        .block();
+        assertTrue(skipped.isEmpty());
+        assertTrue(fixture.model.inputs.isEmpty());
+        assertTrue(fixture.flushInputs.isEmpty());
+
+        var compacted =
+                compactor
+                        .compactIfNeeded(
+                                fixture.runtimeContext,
+                                input,
+                                builder.minCompactTokens(20).build(),
+                                "a",
+                                "s")
+                        .block()
+                        .orElseThrow();
+        assertEquals(1, fixture.model.inputs.size());
+        assertEquals(1, fixture.flushInputs.size());
+        assertEquals(3, compacted.size());
+        assertEquals(latest, compacted.get(1));
+    }
+
+    @Test
+    void minimumAppliesAfterPruningAndKeepsThePreview() {
+        Fixture fixture = new Fixture();
+        List<Msg> history = new ArrayList<>();
+        history.add(toolResult("bash", "x".repeat(10_000)));
+        history.add(message("latest"));
+        Set<String> exclusions = new HashSet<>();
+        exclusions.add("other");
+        var config =
+                CompactionConfig.builder()
+                        .triggerMessages(2)
+                        .keepTokens(0)
+                        .keepMessages(1)
+                        .minCompactTokens(500)
+                        .prune(
+                                CompactionConfig.PruneConfig.builder()
+                                        .protectTokens(0)
+                                        .minimumTokens(1)
+                                        .maxOutputChars(10)
+                                        .build())
+                        .build()
+                        .withPruneExclusions(exclusions);
+        var result =
+                fixture.compactor
+                        .compactIfNeeded(fixture.runtimeContext, history, config, "a", "s")
+                        .block()
+                        .orElseThrow();
+        assertTrue(fixture.model.inputs.isEmpty());
+        assertTrue(fixture.flushInputs.isEmpty());
+        assertTrue(
+                TokenCounterUtil.calculateToken(result) < TokenCounterUtil.calculateToken(history));
+        assertEquals(history.get(1), result.get(1));
+    }
 
     @Test
     void optedOutSyntheticMessageIsNotSentToSummaryOrMemoryFlush() {
