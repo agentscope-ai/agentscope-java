@@ -3528,22 +3528,52 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                     context.buildFinalMessage();
                                                             RequestStopEvent rs =
                                                                     stopRequested.get();
-                                                            if (rs != null && finalMsg != null) {
+                                                            if (rs != null) {
                                                                 // Persist the reasoning message
-                                                                // before
-                                                                // returning so the next call can
-                                                                // resume
-                                                                // from pending tool calls.
-                                                                state.contextMutable()
-                                                                        .add(finalMsg);
+                                                                // before returning so the next
+                                                                // call can resume from pending
+                                                                // tool calls. A zero-content
+                                                                // round has no message to
+                                                                // persist, but the stop must
+                                                                // still reach the caller.
+                                                                Msg stopMsg =
+                                                                        finalMsg != null
+                                                                                ? finalMsg
+                                                                                : emptyAssistantMsg();
+                                                                if (finalMsg != null) {
+                                                                    state.contextMutable()
+                                                                            .add(finalMsg);
+                                                                }
                                                                 return reasoningApplied(iter, null)
                                                                         .thenReturn(
-                                                                                finalMsg
+                                                                                stopMsg
                                                                                         .withGenerateReason(
                                                                                                 rs
                                                                                                         .getGenerateReason()));
                                                             }
-                                                            return Mono.justOrEmpty(finalMsg);
+                                                            if (finalMsg == null) {
+                                                                // Zero-content completion: no
+                                                                // text, thinking or tool calls.
+                                                                // Route an empty message
+                                                                // through the post-reasoning
+                                                                // pipeline so the existing
+                                                                // empty-response reminder loop
+                                                                // (bounded by maxIters) runs
+                                                                // instead of the whole call
+                                                                // completing empty.
+                                                                log.warn(
+                                                                        "Model returned a"
+                                                                                + " zero-content"
+                                                                                + " completion"
+                                                                                + " (iter: {});"
+                                                                                + " routing through"
+                                                                                + " empty-response"
+                                                                                + " recovery",
+                                                                        iter);
+                                                                return Mono.just(
+                                                                        emptyAssistantMsg());
+                                                            }
+                                                            return Mono.just(finalMsg);
                                                         }));
                             })
                     .onErrorResume(
@@ -3586,7 +3616,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     .flatMap(
                             event -> {
                                 Msg eventMsg = event.getReasoningMessage();
-                                if (eventMsg != null) state.contextMutable().add(eventMsg);
+                                // A zero-content round carries an empty placeholder message;
+                                // persisting it would put an empty assistant turn into the
+                                // history sent back to the provider, so only the reminder
+                                // added below is recorded for that case.
+                                if (eventMsg != null && !eventMsg.getContent().isEmpty()) {
+                                    state.contextMutable().add(eventMsg);
+                                }
                                 Mono<Void> applied =
                                         Mono.defer(
                                                 () ->
@@ -5784,6 +5820,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * SubagentsMiddleware}'s task-delivery reminder): the corrective signal stays visible to
          * later turns. Accumulation is bounded by {@code maxIters} per call.
          */
+        /**
+         * Placeholder for a reasoning round whose completion carried no content blocks at all.
+         * It is never persisted (see {@code runPostReasoningPipeline}); it only carries the
+         * round into the empty-response recovery path.
+         */
+        private Msg emptyAssistantMsg() {
+            return AssistantMessage.builder().name(getName()).content(List.of()).build();
+        }
+
         private static Msg buildEmptyResponseReminder() {
             return Msg.builder()
                     .role(MsgRole.USER)

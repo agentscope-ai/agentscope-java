@@ -116,6 +116,45 @@ class ReActAgentEmptyResponseRetryTest {
     }
 
     @Test
+    @DisplayName("Zero-content completion loops back with a reminder instead of returning null")
+    void zeroContentCompletionRetriesWithReminder() {
+        when(mockModel.stream(anyList(), anyList(), any()))
+                .thenReturn(Flux.just(emptyResponse()))
+                .thenReturn(fluxOf(TestUtils.createAssistantMessage("assistant", "final answer")));
+
+        ReActAgent agent = buildAgent(10);
+        Msg result = agent.call(TestUtils.createUserMessage("user", "hello")).block(TEST_TIMEOUT);
+
+        assertNotNull(result, "Zero-content round must not complete the call empty");
+        assertTrue(result.hasContentBlocks(TextBlock.class));
+        verify(mockModel, times(2)).stream(anyList(), anyList(), any());
+
+        ArgumentCaptor<List<Msg>> msgsCaptor = ArgumentCaptor.forClass(List.class);
+        verify(mockModel, times(2)).stream(msgsCaptor.capture(), anyList(), any());
+        List<Msg> secondCallMsgs = msgsCaptor.getAllValues().get(1);
+        Msg lastMsg = secondCallMsgs.get(secondCallMsgs.size() - 1);
+        assertEquals(Boolean.TRUE, lastMsg.getMetadata().get(Msg.METADATA_SYNTHETIC));
+        assertEquals("empty_response", lastMsg.getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        assertTrue(
+                secondCallMsgs.stream().noneMatch(msg -> msg.getContent().isEmpty()),
+                "The empty placeholder must not be persisted into the history");
+    }
+
+    @Test
+    @DisplayName("A model that keeps returning zero-content completions stops at maxIters")
+    void zeroContentLoopIsBoundedByMaxIters() {
+        when(mockModel.stream(anyList(), any(), any()))
+                .thenAnswer(invocation -> Flux.just(emptyResponse()));
+
+        ReActAgent agent = buildAgent(1);
+        agent.call(TestUtils.createUserMessage("user", "hello")).block(TEST_TIMEOUT);
+
+        // One reasoning round at iter 0, then summarizing() at iter 1 — never an unbounded
+        // reminder loop
+        verify(mockModel, times(2)).stream(anyList(), any(), any());
+    }
+
+    @Test
     @DisplayName("Blank text counts as no visible content")
     void blankTextTriggersRetry() {
         when(mockModel.stream(anyList(), anyList(), any()))
@@ -168,6 +207,10 @@ class ReActAgentEmptyResponseRetryTest {
                 .checkRunning(false)
                 .maxIters(maxIters)
                 .build();
+    }
+
+    private ChatResponse emptyResponse() {
+        return ChatResponse.builder().id("test-id").content(List.of()).build();
     }
 
     private Flux<ChatResponse> fluxOf(Msg msg) {
