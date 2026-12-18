@@ -112,7 +112,7 @@ static Model demoModel(String name, Map<String, Object> args) {
 var model = demoModel("lookup", Map.of("sku", "A42"));
 
 class CatalogTools {
-    @Tool(name = "lookup", description = "Look up a product name by SKU")
+    @Tool(name = "lookup", description = "Look up a product name by SKU", readOnly = true)
     public String lookup(@ToolParam(name = "sku", description = "Product SKU") String sku) {
         return Map.of("A42", "Camera").getOrDefault(sku, "Unknown SKU");
     }
@@ -948,6 +948,8 @@ var resolver = new HandsToolResolver(Map.of(lookup, r -> catalogExecutor));
 ```
 
 </Accordion>
+
+`onHands` 会把原生工具的 `readOnly` 声明写入绑定。这样，Brain 在计划模式下可以放行 `lookup`，实际调用仍由 Hands 执行。仅提供 Schema 的工具默认不视为只读。常规权限检查仍然生效。
 
 `AgentScopeToolExecutor` 在启动时校验实现和已部署 Schema。Java 方法随 Worker 进程退出而停止。要在重启后查询已提交的操作，请把该操作接到可查询的作业服务或沙箱。
 
