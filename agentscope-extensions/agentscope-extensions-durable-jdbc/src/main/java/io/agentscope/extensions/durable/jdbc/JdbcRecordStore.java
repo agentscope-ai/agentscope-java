@@ -390,28 +390,37 @@ public final class JdbcRecordStore implements RecordStore {
 
     @Override
     public List<Part> readParts(String scope, String prefix, String after, int limit) {
+        return readParts(scope, KeyRange.after(prefix, after), limit);
+    }
+
+    @Override
+    public List<Part> readPartsBefore(String scope, String prefix, String before, int limit) {
+        return readParts(scope, KeyRange.before(prefix, before), limit);
+    }
+
+    private List<Part> readParts(String scope, KeyRange range, int limit) {
         checkKey(scope, 512, "record key");
         try (var connection = connect()) {
-            return readParts(new Scopes(connection, false, null), scope, prefix, after, limit);
+            return readParts(new Scopes(connection, false, null), scope, range, limit);
         } catch (SQLException error) {
             throw unavailable(error);
         }
     }
 
-    private List<Part> readParts(
-            Scopes scopes, String scope, String prefix, String after, int limit) {
+    private List<Part> readParts(Scopes scopes, String scope, KeyRange range, int limit) {
         checkLimit(limit);
-        String end = prefixEnd(prefix);
         try (var statement =
                 scopes.connection.prepareStatement(
                         "SELECT part_key,payload FROM durable_parts WHERE record_key=? AND "
-                                + keyRange(orderedKey("part_key"), end))) {
+                                + range.sql(orderedKey("part_key")))) {
             statement.setString(1, scope);
-            bindRange(statement, 2, prefix, end, after, limit);
+            range.bind(statement, 2, limit);
             try (var rows =
                     scopes.query(
                             statement,
-                            scopes.timing == null ? null : "part.scan." + partType(prefix))) {
+                            scopes.timing == null
+                                    ? null
+                                    : "part.scan." + partType(range.prefix()))) {
                 var page = new ArrayList<Part>();
                 while (rows.next())
                     page.add(new Part(rows.getString(1), DurableJson.parse(rows.getString(2))));
@@ -883,20 +892,30 @@ public final class JdbcRecordStore implements RecordStore {
         }
 
         public List<String> keys(String prefix, String after, int limit) {
+            return keys(KeyRange.after(prefix, after), limit);
+        }
+
+        @Override
+        public List<String> keysBefore(String prefix, String before, int limit) {
+            return keys(KeyRange.before(prefix, before), limit);
+        }
+
+        private List<String> keys(KeyRange range, int limit) {
             checkLimit(limit);
             flushParts();
             String key = orderedKey("part_key");
-            String end = prefixEnd(prefix);
             try (var s =
                     connection.prepareStatement(
                             "SELECT part_key FROM durable_parts WHERE record_key=? AND "
-                                    + keyRange(key, end))) {
+                                    + range.sql(key))) {
                 s.setString(1, scope);
-                bindRange(s, 2, prefix, end, after, limit);
+                range.bind(s, 2, limit);
                 try (var rs =
                         scopes.query(
                                 s,
-                                scopes.timing == null ? null : "part.keys." + partType(prefix))) {
+                                scopes.timing == null
+                                        ? null
+                                        : "part.keys." + partType(range.prefix()))) {
                     var keys = new ArrayList<String>();
                     while (rs.next()) keys.add(rs.getString(1));
                     return List.copyOf(keys);
@@ -909,7 +928,15 @@ public final class JdbcRecordStore implements RecordStore {
         @Override
         public List<Part> parts(String prefix, String after, int limit) {
             flushParts();
-            return JdbcRecordStore.this.readParts(scopes, scope, prefix, after, limit);
+            return JdbcRecordStore.this.readParts(
+                    scopes, scope, KeyRange.after(prefix, after), limit);
+        }
+
+        @Override
+        public List<Part> partsBefore(String prefix, String before, int limit) {
+            flushParts();
+            return JdbcRecordStore.this.readParts(
+                    scopes, scope, KeyRange.before(prefix, before), limit);
         }
 
         @Override
@@ -1265,16 +1292,24 @@ public final class JdbcRecordStore implements RecordStore {
 
     @Override
     public List<String> keys(String prefix, String after, int limit) {
+        return keys(KeyRange.after(prefix, after), limit);
+    }
+
+    @Override
+    public List<String> keysBefore(String prefix, String before, int limit) {
+        return keys(KeyRange.before(prefix, before), limit);
+    }
+
+    private List<String> keys(KeyRange range, int limit) {
         checkLimit(limit);
         String key = orderedKey("record_key");
-        String end = prefixEnd(prefix);
         try (Connection c = connect();
                 var s =
                         c.prepareStatement(
                                 "SELECT record_key FROM durable_records WHERE payload IS NOT NULL"
                                         + " AND "
-                                        + keyRange(key, end))) {
-            bindRange(s, 1, prefix, end, after, limit);
+                                        + range.sql(key))) {
+            range.bind(s, 1, limit);
             try (var rs = s.executeQuery()) {
                 List<String> result = new ArrayList<>();
                 while (rs.next()) result.add(rs.getString(1));
@@ -1289,23 +1324,36 @@ public final class JdbcRecordStore implements RecordStore {
         return dialect == Dialect.POSTGRESQL ? column + " COLLATE \"C\"" : column;
     }
 
-    private static String keyRange(String key, String end) {
-        String upper = end == null ? "" : " AND " + key + "<?";
-        return key + ">=? AND " + key + ">?" + upper + " ORDER BY " + key + " LIMIT ?";
-    }
+    private record KeyRange(String prefix, String end, String cursor, boolean descending) {
+        static KeyRange after(String prefix, String after) {
+            return new KeyRange(prefix, prefixEnd(prefix), after == null ? "" : after, false);
+        }
 
-    private static void bindRange(
-            PreparedStatement statement,
-            int index,
-            String prefix,
-            String end,
-            String after,
-            int limit)
-            throws SQLException {
-        statement.setString(index++, prefix);
-        statement.setString(index++, after == null ? "" : after);
-        if (end != null) statement.setString(index++, end);
-        statement.setInt(index, limit);
+        static KeyRange before(String prefix, String before) {
+            return new KeyRange(prefix, prefixEnd(prefix), before, true);
+        }
+
+        String sql(String key) {
+            // Keep both bounds in SQL: UTF-16 String ordering can disagree with UTF-8 key order.
+            String seek = cursor == null ? "" : " AND " + key + (descending ? "<?" : ">?");
+            String upper = end == null ? "" : " AND " + key + "<?";
+            String lower = prefix.isEmpty() ? ">?" : ">=?";
+            return key
+                    + lower
+                    + seek
+                    + upper
+                    + " ORDER BY "
+                    + key
+                    + (descending ? " DESC" : "")
+                    + " LIMIT ?";
+        }
+
+        void bind(PreparedStatement statement, int index, int limit) throws SQLException {
+            statement.setString(index++, prefix);
+            if (cursor != null) statement.setString(index++, cursor);
+            if (end != null) statement.setString(index++, end);
+            statement.setInt(index, limit);
+        }
     }
 
     /** Exclusive upper bound under UTF-8 byte order, including supplementary characters. */

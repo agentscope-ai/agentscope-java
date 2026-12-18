@@ -873,10 +873,29 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         .toList();
             }
 
-            public List<RecordStore.Part> parts(String part, String after, int limit) {
+            @Override
+            public List<String> keysBefore(String part, String before, int limit) {
                 return tx
-                        .parts(prefix + part, after == null ? null : prefix + after, limit)
+                        .keysBefore(prefix + part, before == null ? null : prefix + before, limit)
                         .stream()
+                        .map(value -> value.substring(prefix.length()))
+                        .toList();
+            }
+
+            public List<RecordStore.Part> parts(String part, String after, int limit) {
+                return unprefix(
+                        tx.parts(prefix + part, after == null ? null : prefix + after, limit));
+            }
+
+            @Override
+            public List<RecordStore.Part> partsBefore(String part, String before, int limit) {
+                return unprefix(
+                        tx.partsBefore(
+                                prefix + part, before == null ? null : prefix + before, limit));
+            }
+
+            private List<RecordStore.Part> unprefix(List<RecordStore.Part> parts) {
+                return parts.stream()
                         .map(
                                 value ->
                                         new RecordStore.Part(

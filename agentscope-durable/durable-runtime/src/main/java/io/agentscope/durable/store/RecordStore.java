@@ -83,6 +83,22 @@ public interface RecordStore extends AutoCloseable {
             return keys(prefix, after, limit).stream().map(key -> new Part(key, get(key))).toList();
         }
 
+        /**
+         * At most {@code limit} matching part keys in descending UTF-8 byte order. Start at the
+         * greatest matching key for a null cursor, or strictly below {@code before} otherwise.
+         * Custom stores without bounded reverse scans may leave this operation unsupported.
+         */
+        default List<String> keysBefore(String prefix, String before, int limit) {
+            throw new UnsupportedOperationException("This store does not support reverse scans");
+        }
+
+        /** Parts in the same order and with the same exclusive cursor as {@link #keysBefore}. */
+        default List<Part> partsBefore(String prefix, String before, int limit) {
+            return keysBefore(prefix, before, limit).stream()
+                    .map(key -> new Part(key, get(key)))
+                    .toList();
+        }
+
         /** Latest part within a prefix at or before the inclusive key. */
         default JsonNode floor(String prefix, String through) {
             String after = null;
@@ -123,6 +139,11 @@ public interface RecordStore extends AutoCloseable {
     /** One committed page of parts, without loading the scope root. */
     default List<Part> readParts(String scope, String prefix, String after, int limit) {
         return snapshot(scope, tx -> tx.parts(prefix, after, limit));
+    }
+
+    /** One committed page in descending part-key order, as in {@link Transaction#partsBefore}. */
+    default List<Part> readPartsBefore(String scope, String prefix, String before, int limit) {
+        return snapshot(scope, tx -> tx.partsBefore(prefix, before, limit));
     }
 
     default <T> T transact(String key, Function<Record, Update<T>> action) {
@@ -224,6 +245,15 @@ public interface RecordStore extends AutoCloseable {
 
     /** Stable key pagination; discovery never claims execution ownership. */
     List<String> keys(String prefix, String after, int limit);
+
+    /**
+     * At most {@code limit} matching scope keys in descending UTF-8 byte order. A null cursor
+     * starts at the greatest match; otherwise {@code before} is exclusive. Custom stores without
+     * bounded reverse scans may leave this operation unsupported.
+     */
+    default List<String> keysBefore(String prefix, String before, int limit) {
+        throw new UnsupportedOperationException("This store does not support reverse scans");
+    }
 
     @Override
     default void close() {}

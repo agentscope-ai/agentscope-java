@@ -22,6 +22,8 @@ The same Thread can accept more requests at any time. Only the Turn at the head 
 
 With a separate object store, the backend can upload an object before committing its reference. Readers discover content through committed references. A database transaction controls when the reference becomes visible. It cannot undo an external upload. Back up reachable objects along with the records. The reference backends reject incompatible legacy storage formats. Test reading and recovery on a copy before upgrading.
 
+The SQLite and PostgreSQL stores support bounded reverse scans. Use `RecordStore.keysBefore` for scope keys, or `Transaction.keysBefore` and `Transaction.partsBefore` within a scope. Pass `null` for the first page, then pass the last key of each page as the exclusive cursor. Keys with the given prefix are returned in descending UTF-8 byte order, not by modification time. Custom stores can keep forward scans only; reverse scans then throw `UnsupportedOperationException`.
+
 ## What a commit saves
 
 A refund tool has a bank reference and needs to wait for a receipt. Saving the reference alone would lose the wake condition. Updating a progress label alone would lose the next action. The phase handler submits the related changes together.
