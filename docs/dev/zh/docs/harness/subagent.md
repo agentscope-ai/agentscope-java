@@ -106,6 +106,8 @@ HarnessAgent.builder()
 
 框架自动构建的本地子 Agent 也继承父级 `disableWebTools()` 配置。默认工厂和按声明构建的工厂都会应用该设置，`general-purpose` 也不例外，因此委派任务不会重新启用父级关闭的 Web 工具。若任务需要联网，应在已授权的父级配置中解决限制，而不是通过子 Agent 绕过。
 
+本地 `general-purpose` 子 Agent，以及根据工作区或编程式声明构建的本地子 Agent，还会继承父级显式配置的 `webSearchProvider(...)`。它们的 `web_search` 调用会委托给同一个 provider，因此该实现必须支持父子 Agent 并发和并行工具调用。未显式配置 provider 时，本地子 Agent 保留 SPI 自动选择并继承 `webHttpClient(...)`；该客户端只用于 `web_fetch` 和自动选择的搜索。显式 provider 仍使用自己的 `HttpClient`。继承的 `disableWebTools()` 设置优先于继承的 provider。远程子 Agent 和自定义工厂自行配置搜索。
+
 ### 内置 `general-purpose`
 
 不需要写声明文件，总是可用。它的角色是"通用兜底"——能力和主 agent 一致（同样的模型、工具、技能），共享主工作区。适合"主 agent 想隔离上下文跑一个子任务但又懒得专门写 spec"。

@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent;
 
+import static io.agentscope.harness.agent.tool.ToolResultAssertions.assertText;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -45,6 +46,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ReasoningInput;
@@ -98,9 +100,15 @@ import io.agentscope.harness.agent.subagent.AgentSpecLoader;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.testing.HarnessQuiescence;
+import io.agentscope.harness.agent.tool.search.TavilyWebSearchProvider;
+import io.agentscope.harness.agent.tool.search.WebSearchProvider;
+import io.agentscope.harness.agent.tool.search.WebSearchProviderFactory;
+import io.agentscope.harness.agent.tool.search.WebSearchResult;
 import io.agentscope.harness.agent.workspace.WorkspaceConstants;
 import java.io.IOException;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -108,6 +116,7 @@ import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -402,12 +411,18 @@ class HarnessAgentTest {
     @Test
     void disableWebTools_omitsOptionalWebTools() throws Exception {
         Files.createDirectories(workspace);
+        AtomicInteger searchCalls = new AtomicInteger();
         HarnessAgent agent =
                 HarnessAgent.builder()
                         .name("t")
                         .model(stubModel("ok"))
                         .workspace(workspace)
                         .abstractFilesystem(new LocalFilesystem(workspace))
+                        .webSearchProvider(
+                                (query, limit) -> {
+                                    searchCalls.incrementAndGet();
+                                    return List.of();
+                                })
                         .disableWebTools()
                         .build();
 
@@ -417,6 +432,7 @@ class HarnessAgentTest {
                         .toList();
         assertFalse(toolNames.contains("web_search"));
         assertFalse(toolNames.contains("web_fetch"));
+        assertEquals(0, searchCalls.get());
     }
 
     @Test
@@ -442,6 +458,152 @@ class HarnessAgentTest {
                         .toList();
         assertTrue(toolNames.contains("web_search"));
         assertTrue(toolNames.contains("web_fetch"));
+    }
+
+    @Test
+    void webSearchProvider_injectsExplicitProvider() throws Exception {
+        Files.createDirectories(workspace);
+        AtomicInteger calls = new AtomicInteger();
+        WebSearchProvider provider =
+                (query, limit) -> {
+                    calls.incrementAndGet();
+                    return List.of(new WebSearchResult("explicit", "url", "custom snippet"));
+                };
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .webSearchProvider(provider)
+                        .build()) {
+            assertTrue(callWebSearch(agent).contains("custom snippet"));
+        }
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    void webSearchProvider_nullRestoresAutoSelection() throws Exception {
+        Files.createDirectories(workspace);
+        AtomicInteger explicitCalls = new AtomicInteger();
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .webHttpClient(autoSearchClient())
+                        .webSearchProvider(
+                                (query, limit) -> {
+                                    explicitCalls.incrementAndGet();
+                                    return List.of();
+                                })
+                        .webSearchProvider(null);
+        assertNull(builder.webSearchProvider);
+        String previous = System.getProperty(CLIENT_FACTORY_PROPERTY);
+        try {
+            System.setProperty(CLIENT_FACTORY_PROPERTY, "true");
+            try (HarnessAgent agent = builder.build()) {
+                assertTrue(callWebSearch(agent).contains("auto-selected"));
+            }
+        } finally {
+            restoreProperty(previous);
+        }
+        assertEquals(0, explicitCalls.get());
+    }
+
+    @Test
+    void webHttpClient_isUsedByAutoSelectedProvider() throws Exception {
+        Files.createDirectories(workspace);
+        HttpClient client = autoSearchClient();
+        String previous = System.getProperty(CLIENT_FACTORY_PROPERTY);
+        try {
+            System.setProperty(CLIENT_FACTORY_PROPERTY, "true");
+            try (HarnessAgent agent =
+                    HarnessAgent.builder()
+                            .name("t")
+                            .model(stubModel("ok"))
+                            .workspace(workspace)
+                            .abstractFilesystem(new LocalFilesystem(workspace))
+                            .webHttpClient(client)
+                            .build()) {
+                assertTrue(callWebSearch(agent).contains("auto-selected"));
+            }
+        } finally {
+            restoreProperty(previous);
+        }
+        verify(client).send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+    }
+
+    private static final String CLIENT_FACTORY_PROPERTY = "agentscope.test.websearch.client";
+
+    private static String callWebSearch(HarnessAgent agent) {
+        Map<String, Object> input = Map.of("query", "agentscope");
+        ToolResultBlock result =
+                agent.getDelegate()
+                        .getToolkit()
+                        .getTool("web_search")
+                        .callAsync(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(
+                                                ToolUseBlock.builder()
+                                                        .id("web-call")
+                                                        .name("web_search")
+                                                        .input(input)
+                                                        .build())
+                                        .input(input)
+                                        .build())
+                        .block();
+        return assertText(result, ToolResultState.SUCCESS);
+    }
+
+    private static HttpClient autoSearchClient() throws Exception {
+        HttpClient client = mock(HttpClient.class);
+        HttpResponse<String> response = mock(HttpResponse.class);
+        when(response.statusCode()).thenReturn(200);
+        when(response.body())
+                .thenReturn(
+                        "{\"results\":[{\"title\":\"auto\",\"url\":\"url\","
+                                + "\"content\":\"auto-selected\"}]}");
+        when(client.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(response);
+        return client;
+    }
+
+    private static void restoreProperty(String previous) {
+        if (previous == null) {
+            System.clearProperty(CLIENT_FACTORY_PROPERTY);
+        } else {
+            System.setProperty(CLIENT_FACTORY_PROPERTY, previous);
+        }
+    }
+
+    public static final class ClientCapturingFactory implements WebSearchProviderFactory {
+        public ClientCapturingFactory() {}
+
+        @Override
+        public String id() {
+            return "client-capturing";
+        }
+
+        @Override
+        public int priority() {
+            return 40;
+        }
+
+        @Override
+        public Optional<WebSearchProvider> resolve(
+                HttpClient client, java.util.function.Function<String, String> envLookup) {
+            if (!Boolean.getBoolean(CLIENT_FACTORY_PROPERTY)) {
+                return Optional.empty();
+            }
+            return Optional.of(
+                    TavilyWebSearchProvider.builder()
+                            .apiKey("test-key")
+                            .httpClient(client)
+                            .endpoint("http://search.test/search")
+                            .build());
+        }
     }
 
     @Test

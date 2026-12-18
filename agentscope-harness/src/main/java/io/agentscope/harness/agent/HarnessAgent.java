@@ -145,6 +145,7 @@ import io.agentscope.harness.agent.tool.SkillManageConfig;
 import io.agentscope.harness.agent.tool.SkillManageTool;
 import io.agentscope.harness.agent.tool.ThreadHistoryTool;
 import io.agentscope.harness.agent.tool.WebTools;
+import io.agentscope.harness.agent.tool.search.WebSearchProvider;
 import io.agentscope.harness.agent.tools.McpServerRegistrar;
 import io.agentscope.harness.agent.tools.McpServerRegistrationListener;
 import io.agentscope.harness.agent.tools.ToolFilter;
@@ -1602,6 +1603,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /** Optional caller-supplied client used by the built-in web tools; {@code null} = default. */
         HttpClient webHttpClient;
 
+        /** Optional explicit search provider; {@code null} = lazy SPI auto-selection. */
+        WebSearchProvider webSearchProvider;
+
         /**
          * Harness-owned long-term memory is opt-in: no memory tools, flush/consolidation, or
          * {@code MEMORY.md} injection unless the application enables it.
@@ -1781,6 +1785,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
          * subagent middlewares) that the source did not have. Native session history defaults
          * to the workspace backend; explicit legacy mode uses a JsonFileAgentStateStore under
          * {@code ~/.agentscope/state/<agentId>/}. Existing snapshots require explicit migration.
+         * Built-in web tools are rebuilt, so configure {@link #webSearchProvider(WebSearchProvider)}
+         * and {@link #webHttpClient(HttpClient)} again when custom search wiring is required.
          *
          * @param agent source {@link ReActAgent} to inherit observable configuration from
          * @return a new {@link Builder} pre-populated with the inheritable subset
@@ -2610,21 +2616,31 @@ public class HarnessAgent implements Agent, AutoCloseable {
             return this;
         }
 
-        /** Skips registration of the optional Tavily-backed {@code web_search} and {@code web_fetch} tools. */
+        /** Skips registration of the optional {@code web_search} and {@code web_fetch} tools. */
         public Builder disableWebTools() {
             this.disableWebTools = true;
             return this;
         }
 
         /**
-         * Supplies a custom {@link java.net.http.HttpClient} used by the built-in {@code web_fetch}
-         * and {@code web_search} tools (e.g. custom proxy, TLS or HTTP version settings). When
-         * unset, the tools use a default client with JDK version negotiation (HTTP/2 preferred,
-         * automatic HTTP/1.1 fallback); inject an HTTP/1.1-only client here if a target server
-         * fails under HTTP/2 negotiation (see issue #3101).
+         * Supplies a custom {@link java.net.http.HttpClient} used by {@code web_fetch} and
+         * auto-selected {@code web_search} providers (e.g. custom proxy, TLS or HTTP version
+         * settings). When unset, the tools use a default client with JDK version negotiation
+         * (HTTP/2 preferred, automatic HTTP/1.1 fallback); inject an HTTP/1.1-only client here if a
+         * target server fails under HTTP/2 negotiation (see issue #3101). An explicit {@link
+         * #webSearchProvider(WebSearchProvider)} owns its own client and does not use this one.
          */
         public Builder webHttpClient(HttpClient client) {
             this.webHttpClient = client;
+            return this;
+        }
+
+        /**
+         * Supplies an explicit web search provider, inherited by local subagents. A {@code null}
+         * value resets to lazy SPI auto-selection using dedicated search credentials.
+         */
+        public Builder webSearchProvider(WebSearchProvider provider) {
+            this.webSearchProvider = provider;
             return this;
         }
 
@@ -3396,9 +3412,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
             if (!disableWebTools) {
                 if (webHttpClient != null) {
                     agentToolkit.registerTool(new WebTools.WebFetchTool(webHttpClient));
-                    agentToolkit.registerTool(new WebTools.WebSearchTool(webHttpClient));
                 } else {
                     agentToolkit.registerTool(new WebTools.WebFetchTool());
+                }
+                if (webSearchProvider != null) {
+                    agentToolkit.registerTool(
+                            WebTools.WebSearchTool.withProvider(webSearchProvider));
+                } else if (webHttpClient != null) {
+                    agentToolkit.registerTool(new WebTools.WebSearchTool(webHttpClient));
+                } else {
                     agentToolkit.registerTool(new WebTools.WebSearchTool());
                 }
             }

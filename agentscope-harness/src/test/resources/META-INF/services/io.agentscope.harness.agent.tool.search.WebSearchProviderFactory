@@ -1,0 +1,5 @@
+invalid.FirstFactory
+io.agentscope.harness.agent.tool.WebToolsTest$ServiceLoadedFactory
+invalid.MiddleFactory
+io.agentscope.harness.agent.HarnessAgentTest$ClientCapturingFactory
+io.agentscope.harness.agent.tool.WebToolsTest$MissingFactory

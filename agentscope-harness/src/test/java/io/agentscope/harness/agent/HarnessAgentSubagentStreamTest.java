@@ -44,11 +44,13 @@ import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.subagent.SubagentExecution;
 import io.agentscope.harness.agent.testing.HarnessQuiescence;
+import io.agentscope.harness.agent.tool.search.WebSearchResult;
 import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
@@ -528,6 +530,82 @@ class HarnessAgentSubagentStreamTest {
         assertTrue(
                 reply.getTextContent().contains("parent done"),
                 "final reply text mismatch; got: " + reply.getTextContent());
+    }
+
+    @Test
+    void call_generalPurposeSubagent_inheritsAndExecutesWebSearchProvider() throws Exception {
+        assertSubagentExecutesInheritedProvider("general-purpose", false);
+    }
+
+    @Test
+    void call_declaredSubagent_inheritsAndExecutesWebSearchProvider() throws Exception {
+        assertSubagentExecutesInheritedProvider("search-researcher", true);
+    }
+
+    private void assertSubagentExecutesInheritedProvider(String childId, boolean declared)
+            throws Exception {
+        if (declared) {
+            Files.createDirectories(workspace.resolve("subagents"));
+            Files.writeString(
+                    workspace.resolve("subagents/" + childId + ".md"),
+                    """
+                    ---
+                    description: Search researcher
+                    ---
+                    Search the web when asked.
+                    """);
+        }
+        Model model = mock(Model.class);
+        when(model.getModelName()).thenReturn("stub");
+        when(model.stream(anyList(), any(), any()))
+                .thenReturn(
+                        Flux.just(
+                                toolCallChunk(
+                                        "p1",
+                                        "agent_spawn",
+                                        Map.of(
+                                                "agent_id",
+                                                childId,
+                                                "task",
+                                                "search",
+                                                "reusable",
+                                                true,
+                                                "timeout_seconds",
+                                                60))))
+                .thenReturn(
+                        Flux.just(
+                                toolCallChunk("c1", "web_search", Map.of("query", "child-query"))))
+                .thenReturn(Flux.just(stopChunk("c2", "child done")))
+                .thenReturn(Flux.just(stopChunk("p2", "parent done")));
+        AtomicInteger searchCalls = new AtomicInteger();
+        AtomicReference<String> seenQuery = new AtomicReference<>();
+        parent =
+                HarnessAgent.builder()
+                        .name("parent")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .webSearchProvider(
+                                (query, limit) -> {
+                                    searchCalls.incrementAndGet();
+                                    seenQuery.set(query);
+                                    return List.of(
+                                            new WebSearchResult("child", "url", "inherited"));
+                                })
+                        .build();
+
+        Msg reply =
+                parent.call(
+                                List.of(Msg.builder().role(MsgRole.USER).textContent("go").build()),
+                                RuntimeContext.builder()
+                                        .sessionId("sess-provider-" + childId)
+                                        .build())
+                        .block();
+
+        assertNotNull(reply);
+        assertTrue(reply.getTextContent().contains("parent done"));
+        assertEquals(1, searchCalls.get());
+        assertEquals("child-query", seenQuery.get());
     }
 
     // -----------------------------------------------------------------
