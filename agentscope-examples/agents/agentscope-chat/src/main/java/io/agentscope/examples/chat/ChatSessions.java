@@ -47,13 +47,14 @@ import java.util.function.Consumer;
 
 /** Local application wiring. Business operations use the same Runtime API as remote hosts. */
 public final class ChatSessions implements AutoCloseable {
-    private static final String USER = "local-user";
+    private final String namespace;
     private static final String AGENT = "session-chat";
     private final SessionBackend backend;
     private final DurableRuntime runtime;
     private final String modelName;
 
     public ChatSessions(Path workspace, Model model) {
+        namespace = "local-user";
         modelName = model.getModelName();
         backend = LocalBackend.open(workspace.toAbsolutePath().resolve("durable"));
         var adapter =
@@ -84,7 +85,11 @@ public final class ChatSessions implements AutoCloseable {
                                 // The offline fixture identifies the task from the public input
                                 // projection,
                                 // never by decoding native journal records or private message IDs.
-                                var snapshot = session(binding.context().getSessionId()).snapshot();
+                                var snapshot =
+                                        sessionFor(
+                                                        binding.context().getUserId(),
+                                                        binding.context().getSessionId())
+                                                .snapshot();
                                 for (var message : snapshot.projection().path("messages")) {
                                     if (binding.context()
                                                     .getTurnId()
@@ -131,6 +136,17 @@ public final class ChatSessions implements AutoCloseable {
         runtime.start();
     }
 
+    private ChatSessions(ChatSessions host, String user) {
+        namespace = "account-" + id(user);
+        runtime = host.runtime;
+        modelName = host.modelName;
+        backend = null;
+    }
+
+    ChatSessions forUser(String user) {
+        return new ChatSessions(this, user);
+    }
+
     public String modelName() {
         return modelName;
     }
@@ -142,11 +158,15 @@ public final class ChatSessions implements AutoCloseable {
     }
 
     public SessionView create(String sessionId) {
-        return runtime.createSession(new SessionKey(USER, id(sessionId)), AGENT).view();
+        return runtime.createSession(new SessionKey(namespace, id(sessionId)), AGENT).view();
     }
 
     DurableSession session(String sessionId) {
-        return runtime.getSession(new SessionKey(USER, id(sessionId)));
+        return sessionFor(namespace, sessionId);
+    }
+
+    private DurableSession sessionFor(String owner, String sessionId) {
+        return runtime.getSession(new SessionKey(owner, id(sessionId)));
     }
 
     DurableTurn turn(String sessionId, String turnId) {
@@ -157,7 +177,7 @@ public final class ChatSessions implements AutoCloseable {
         var ids = new ArrayList<String>();
         String cursor = null;
         do {
-            var page = runtime.listSessions(USER, cursor, 100);
+            var page = runtime.listSessions(namespace, cursor, 100);
             page.items().forEach(value -> ids.add(value.key().sessionId()));
             cursor = page.cursor();
         } while (cursor != null);
@@ -170,12 +190,17 @@ public final class ChatSessions implements AutoCloseable {
 
     public SessionEventSubscription observeToolOutput(
             String sessionId, String cursor, Consumer<EventDelta> previews) {
+        return observePreviews(sessionId, cursor, previews, EventDeltaType.TOOL_OUTPUT);
+    }
+
+    SessionEventSubscription observePreviews(
+            String sessionId,
+            String cursor,
+            Consumer<EventDelta> previews,
+            EventDeltaType... types) {
         return session(sessionId)
                 .subscribeEvents(
-                        EventStreamOptions.builder()
-                                .after(cursor)
-                                .deltas(EventDeltaType.TOOL_OUTPUT)
-                                .build(),
+                        EventStreamOptions.builder().after(cursor).deltas(types).build(),
                         event -> {
                             if (event instanceof EventDelta delta) previews.accept(delta);
                         });
@@ -261,6 +286,7 @@ public final class ChatSessions implements AutoCloseable {
 
     @Override
     public void close() {
+        if (backend == null) return;
         try {
             runtime.close();
         } finally {

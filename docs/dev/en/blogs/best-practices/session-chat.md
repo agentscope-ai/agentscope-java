@@ -30,6 +30,29 @@ CHAT_WORKSPACE=/absolute/path/to/chat-workspace CHAT_PORT=8088 \
 
 ## Try the workflows
 
+### Share a session across two devices
+
+Leave `CHAT_USERS` unset to keep the local single-user mode. For an isolated demo, set it to
+a comma-separated list of `name:password` pairs before starting the jar. Use disposable passwords
+without commas. Account names accept letters, digits, underscores and hyphens. The example binds
+to loopback. Use separate browser profiles on this computer to represent two devices.
+
+```bash
+CHAT_USERS="alice:$ALICE_DEMO_PASSWORD,bob:$BOB_DEMO_PASSWORD" \
+  java -jar agentscope-examples/agents/agentscope-chat/target/agentscope-chat.jar
+```
+
+1. Sign in as Alice in two profiles. Create a session in one and open its `?session=...` URL in the other.
+2. Send a message. Both clients receive live text on `message-delta`. Only committed events advance the cursor. The final snapshot replaces previews, including after a disconnect.
+3. Disconnect the second client, send another message and reconnect it. The second client catches up without starting a second task.
+4. Sign in as Bob in a third profile. Alice's session is absent. Even the same session id addresses a separate history.
+
+Spring Security authenticates the request. The server uses the account name to select a Durable
+namespace for every operation. The UI gets a CSRF header and token from `GET /api/identity` for
+writes. Keep the demo local. For multiple replicas use a shared Durable backend, shared identity
+and session management, and a shared live-event transport for previews. Resume committed events
+from each client's own cursor. A local SQLite workspace belongs to one application instance.
+
 ### Chat and history
 
 Creating a conversation explicitly creates a Session and its primary Thread. Send a preference, wait for completion, refresh or restart, then select the same Session and continue. The browser retains only selection and unacknowledged request IDs; messages, tasks and results come from public snapshots. Querying an absent Session returns 404 without creating it.
@@ -96,7 +119,7 @@ Read ChatSessions.java for Runtime/factory assembly, ChatController.java for thi
 
 ## Scope and verification
 
-This is a local, single-user example. Production applications can use the same Client and protocol with other Backends and independent Brain/Hands processes, adding business authorization and resource policies. Durable does not depend on Managed Agents. This example uses local tools; Durable Java examples demonstrate queued Workers.
+The default mode is local and single-user. Production applications can use the same Client and protocol with other Backends and independent Brain/Hands processes, adding business authorization and resource policies. Durable does not depend on Managed Agents. This example uses local tools; Durable Java examples demonstrate queued Workers.
 
 ```bash
 mvn -B -T1 -Dagentscope.frameworkOnly=true -pl agentscope-examples/agents/agentscope-chat -am test \
