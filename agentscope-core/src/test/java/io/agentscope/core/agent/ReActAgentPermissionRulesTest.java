@@ -160,6 +160,9 @@ class ReActAgentPermissionRulesTest {
             case ASK -> builder.addAskRule(TOOL, rule).build();
             case DENY -> builder.addDenyRule(TOOL, rule).build();
             case PASSTHROUGH -> builder.build();
+            case ASK_USER ->
+                    throw new IllegalArgumentException(
+                            "ASK_USER is a tool decision, not a rule behavior");
         };
     }
 
