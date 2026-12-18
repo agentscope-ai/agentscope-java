@@ -331,6 +331,8 @@ AgentScope 集成 [Model Context Protocol (MCP)](https://modelcontextprotocol.io
 
 MCP tool 在 toolkit 中以 `mcp__{server_name}__{tool_name}` 命名，避免冲突；标注了 `readOnlyHint` 的 tool 会被权限系统自动放行。
 
+对于 HTTP 端点，`McpClientBuilder.create("server").autoHttpTransport(url)` 在 URL 路径以 `/sse` 或 `/messages/` 结尾时选择 SSE，其他路径使用 Streamable HTTP；查询字符串和片段不影响选择。不符合这些约定的端点可显式使用 `sseTransport` 或 `streamableHttpTransport`。显式选择的传输方式优先于自动选择，不受调用顺序影响。
+
 ### 注册 MCP Tool
 
 通过 `McpClientBuilder` 构建 `McpClientWrapper`，再注册到 `Toolkit`：

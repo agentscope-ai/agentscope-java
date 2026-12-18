@@ -331,6 +331,8 @@ Three transports are supported:
 
 MCP tools are exposed in the toolkit under the namespace `mcp__{server_name}__{tool_name}` to avoid collisions; tools marked `readOnlyHint` are auto-allowed by the permission system.
 
+For HTTP endpoints, `McpClientBuilder.create("server").autoHttpTransport(url)` selects SSE when the URL path ends in `/sse` or `/messages/`; other paths use Streamable HTTP. Query strings and fragments do not change the selection. Use `sseTransport` or `streamableHttpTransport` when the endpoint does not follow these conventions. Explicit transport selections take precedence over automatic selection regardless of call order.
+
 ### Registering MCP tools
 
 Use `McpClientBuilder` to build an `McpClientWrapper`, then register it on the `Toolkit`:
