@@ -37,6 +37,8 @@ Provider-specific model implementations have been moved out of `agentscope-core`
 | Anthropic | `agentscope-extensions-model-anthropic` | `io.agentscope.extensions.model.anthropic` |
 | Ollama | `agentscope-extensions-model-ollama` | `io.agentscope.extensions.model.ollama` |
 
+The OpenAI extension bundles catalogs for `openai` (Chat Completions), `deepseek`, `glm`, `kimi`, `minimax`, `volcengine`, and `xai`. For the Responses API, use `openai-official` with the OpenAI Official extension. The Anthropic, DashScope, Gemini, and Ollama extensions each bundle their own catalog. A catalog entry describes a model and does not guarantee that its adapter is installed or that your account has access.
+
 ### Migration checklist
 
 1. Add the provider extension module dependency. For example, DashScope:
