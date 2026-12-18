@@ -404,6 +404,10 @@ toolkit.registerMcpClient(search).block();
 
 Runnable examples: `agentscope-examples/documentation/.../mcp/McpStdioExample.java`, `mcp/McpSseExample.java`, `mcp/McpStreamableHttpExample.java`.
 
+### MCP resource links
+
+When a successful MCP tool result includes a `resource_link`, AgentScope keeps its public descriptor as a JSON `TextBlock` in the original content position. The descriptor contains `type`, `name`, `uri`, and any supplied `title`, `description`, `mimeType` and `size`. A resource link is a reference, not embedded content: conversion does not fetch the URI, so applications must provide a separate resource-reading path if the agent needs its contents. Non-HTTP resource URIs are preserved as references too. Server `_meta` and annotations are not copied into this model-visible descriptor; result metadata remains opt-in as described below.
+
 ### Request-scoped HTTP authentication
 
 For credentials that vary by user or request, capture the credential at your application's request boundary and pass it in Reactor Context. The HTTP request customizer can then read it from its `McpTransportContext` argument even when execution moves to another thread. A Spring Security `Authentication` stored in a thread-local is not automatically available inside the customizer.
