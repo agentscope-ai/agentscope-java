@@ -612,7 +612,8 @@ public class LocalFilesystem implements AbstractFilesystem {
                         @Override
                         public FileVisitResult preVisitDirectory(
                                 Path dir, BasicFileAttributes attrs) {
-                            return scope.skips(dir, attrs.isSymbolicLink())
+                            return isHiddenSearchDirectory(dir, searchPath)
+                                            || scope.skips(dir, attrs.isSymbolicLink())
                                     ? FileVisitResult.SKIP_SUBTREE
                                     : FileVisitResult.CONTINUE;
                         }
@@ -1441,6 +1442,10 @@ public class LocalFilesystem implements AbstractFilesystem {
             cmd.add("--glob");
             cmd.add(includeGlob);
         }
+        // A positive include glob can override rg's default hidden-path filter. Exclude
+        // directories explicitly, while allowing an explicitly selected hidden search root.
+        cmd.add("--glob");
+        cmd.add("!**/.*/");
         // rg matches --glob against the working directory, not the search root, so both the
         // exclusions and the process directory are derived from the glob base.
         Path globBase = Files.isDirectory(basePath) ? basePath : basePath.getParent();
@@ -1593,6 +1598,12 @@ public class LocalFilesystem implements AbstractFilesystem {
         return json.substring(start, end).trim();
     }
 
+    private static boolean isHiddenSearchDirectory(Path dir, Path root) {
+        return !dir.equals(root)
+                && dir.getFileName() != null
+                && dir.getFileName().toString().startsWith(".");
+    }
+
     private List<GrepMatch> javaSearch(
             RuntimeContext rc, String pattern, Path basePath, String includeGlob) {
         Pattern compiledPattern = Pattern.compile(Pattern.quote(pattern));
@@ -1613,7 +1624,8 @@ public class LocalFilesystem implements AbstractFilesystem {
                         @Override
                         public FileVisitResult preVisitDirectory(
                                 Path dir, BasicFileAttributes attrs) {
-                            return scope.skips(dir, attrs.isSymbolicLink())
+                            return isHiddenSearchDirectory(dir, root)
+                                            || scope.skips(dir, attrs.isSymbolicLink())
                                     ? FileVisitResult.SKIP_SUBTREE
                                     : FileVisitResult.CONTINUE;
                         }
