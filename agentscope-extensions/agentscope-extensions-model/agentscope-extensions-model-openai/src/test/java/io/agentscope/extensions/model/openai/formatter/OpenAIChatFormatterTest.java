@@ -224,7 +224,8 @@ class OpenAIChatFormatterTest {
         formatter.applyOptions(request, options, defaultOptions);
 
         assertEquals(0.7, request.getTemperature());
-        assertEquals(1000, request.getMaxTokens());
+        assertEquals(1000, request.getMaxCompletionTokens());
+        assertNull(request.getMaxTokens());
         assertEquals(0.9, request.getTopP());
         assertEquals(0.5, request.getFrequencyPenalty());
         assertEquals(0.3, request.getPresencePenalty());
@@ -242,7 +243,8 @@ class OpenAIChatFormatterTest {
         formatter.applyOptions(request, null, defaultOptions);
 
         assertEquals(0.8, request.getTemperature());
-        assertEquals(500, request.getMaxTokens());
+        assertEquals(500, request.getMaxCompletionTokens());
+        assertNull(request.getMaxTokens());
     }
 
     @Test
@@ -345,7 +347,8 @@ class OpenAIChatFormatterTest {
         assertEquals("gpt-4", request.getModel());
         assertEquals(messages, request.getMessages());
         assertEquals(0.7, request.getTemperature());
-        assertEquals(1000, request.getMaxTokens());
+        assertEquals(1000, request.getMaxCompletionTokens());
+        assertNull(request.getMaxTokens());
         assertNotNull(request.getTools());
         assertEquals(1, request.getTools().size());
         assertNotNull(request.getToolChoice());
@@ -508,6 +511,81 @@ class OpenAIChatFormatterTest {
             formatter.applyOptions(request, null, defaultOptions);
 
             assertEquals("medium", request.getReasoningEffort());
+        }
+
+        @Test
+        @DisplayName("Should map explicit thinking disable to reasoning_effort none")
+        void testExplicitThinkingDisableMapsToNone() {
+            for (String model : new String[] {"o1", "o3-mini", "o4-mini", "gpt-5", "gpt-6-luna"}) {
+                OpenAIRequest request =
+                        OpenAIRequest.builder().model(model).messages(List.of()).build();
+
+                formatter.applyOptions(
+                        request,
+                        GenerateOptions.builder()
+                                .includeThoughts(false)
+                                .reasoningEffort("high")
+                                .build(),
+                        null);
+
+                assertEquals("none", request.getReasoningEffort(), model);
+            }
+        }
+
+        @Test
+        @DisplayName("Should not map thinking disable to reasoning_effort on non-reasoning models")
+        void testExplicitThinkingDisableGuardedByModelCapability() {
+            for (String model : new String[] {"gpt-4o", "gpt-4.1", "deepseek-v4-flash"}) {
+                OpenAIRequest request =
+                        OpenAIRequest.builder().model(model).messages(List.of()).build();
+
+                formatter.applyOptions(
+                        request, GenerateOptions.builder().includeThoughts(false).build(), null);
+
+                assertNull(request.getReasoningEffort(), model);
+            }
+        }
+
+        @Test
+        @DisplayName("Should keep explicit reasoningEffort when thinking is not disabled")
+        void testReasoningEffortWithThinkingEnabled() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("gpt-5").messages(List.of()).build();
+
+            formatter.applyOptions(
+                    request,
+                    GenerateOptions.builder().includeThoughts(true).reasoningEffort("high").build(),
+                    null);
+
+            assertEquals("high", request.getReasoningEffort());
+        }
+
+        @Test
+        @DisplayName("Should prefer maxCompletionTokens over maxTokens")
+        void testMaxCompletionTokensPreferred() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("gpt-4o").messages(List.of()).build();
+
+            formatter.applyOptions(
+                    request,
+                    GenerateOptions.builder().maxTokens(1000).maxCompletionTokens(2000).build(),
+                    null);
+
+            assertEquals(2000, request.getMaxCompletionTokens());
+            assertNull(request.getMaxTokens());
+        }
+
+        @Test
+        @DisplayName("Should map maxTokens to max_completion_tokens when alone")
+        void testMaxTokensMappedToMaxCompletionTokens() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("gpt-4o").messages(List.of()).build();
+
+            formatter.applyOptions(
+                    request, GenerateOptions.builder().maxTokens(1000).build(), null);
+
+            assertEquals(1000, request.getMaxCompletionTokens());
+            assertNull(request.getMaxTokens());
         }
 
         @Test

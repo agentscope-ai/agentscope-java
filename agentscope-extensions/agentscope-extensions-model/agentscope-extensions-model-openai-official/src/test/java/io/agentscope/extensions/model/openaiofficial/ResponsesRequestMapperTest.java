@@ -380,6 +380,117 @@ class ResponsesRequestMapperTest {
         }
 
         @Test
+        void includeListMapped() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam(
+                                    "include",
+                                    List.of(
+                                            "reasoning.encrypted_content",
+                                            "message.output_text.logprobs"))
+                            .build();
+            ResponseCreateParams params = mapWith(opts, null, null);
+            List<ResponseIncludable> includes = params.include().orElseThrow();
+            assertEquals(
+                    List.of(
+                            ResponseIncludable.REASONING_ENCRYPTED_CONTENT,
+                            ResponseIncludable.MESSAGE_OUTPUT_TEXT_LOGPROBS),
+                    includes);
+        }
+
+        @Test
+        void includeSingleStringMapped() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", "reasoning.encrypted_content")
+                            .build();
+            ResponseCreateParams params = mapWith(opts, null, null);
+            assertEquals(
+                    List.of(ResponseIncludable.REASONING_ENCRYPTED_CONTENT),
+                    params.include().orElseThrow());
+        }
+
+        @Test
+        void includeInvalidValueThrows() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", List.of("not_a_real_include"))
+                            .build();
+            assertThrows(OpenAIOfficialModelException.class, () -> mapWith(opts, null, null));
+        }
+
+        @Test
+        void includeInvalidTypeThrows() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", Map.of("key", "value"))
+                            .build();
+            assertThrows(OpenAIOfficialModelException.class, () -> mapWith(opts, null, null));
+        }
+
+        @Test
+        void includeListWithNonStringEntryThrows() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", List.of(42))
+                            .build();
+            assertThrows(OpenAIOfficialModelException.class, () -> mapWith(opts, null, null));
+        }
+
+        @Test
+        void autoIncludeReasoningEncryptedContentWhenStoreFalse() {
+            ResponseCreateParams params = mapWith(baseOptions(), null, null);
+            assertFalse(params.store().orElseThrow());
+            assertEquals(
+                    List.of(ResponseIncludable.REASONING_ENCRYPTED_CONTENT),
+                    params.include().orElseThrow());
+        }
+
+        @Test
+        void noAutoIncludeWhenStoreTrue() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("store", true)
+                            .build();
+            ResponseCreateParams params = mapWith(opts, null, null);
+            assertTrue(params.store().orElseThrow());
+            assertTrue(params.include().isEmpty());
+        }
+
+        @Test
+        void explicitIncludeTakesPrecedenceOverAutoInclude() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", List.of("message.output_text.logprobs"))
+                            .build();
+            ResponseCreateParams params = mapWith(opts, null, null);
+            assertEquals(
+                    List.of(ResponseIncludable.MESSAGE_OUTPUT_TEXT_LOGPROBS),
+                    params.include().orElseThrow());
+        }
+
+        @Test
+        void explicitIncludeMergesWithServerToolIncludes() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", "reasoning.encrypted_content")
+                            .build();
+            OpenAIServerTool serverTool =
+                    OpenAIServerTool.of(
+                            Tool.ofWebSearch(
+                                    WebSearchTool.builder()
+                                            .type(WebSearchTool.Type.WEB_SEARCH)
+                                            .build()));
+
+            ResponseCreateParams params = mapWithServerTools(opts, null, List.of(serverTool));
+
+            List<ResponseIncludable> includes = params.include().orElseThrow();
+            assertTrue(includes.contains(ResponseIncludable.REASONING_ENCRYPTED_CONTENT));
+            assertTrue(includes.contains(ResponseIncludable.WEB_SEARCH_CALL_RESULTS));
+            assertTrue(includes.contains(ResponseIncludable.WEB_SEARCH_CALL_ACTION_SOURCES));
+        }
+
+        @Test
         void previousResponseId() {
             GenerateOptions opts =
                     GenerateOptions.builder().modelName(MODEL).stream(false)

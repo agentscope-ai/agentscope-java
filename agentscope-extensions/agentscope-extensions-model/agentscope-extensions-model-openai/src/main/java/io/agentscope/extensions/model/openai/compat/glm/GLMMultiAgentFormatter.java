@@ -91,6 +91,19 @@ public class GLMMultiAgentFormatter extends OpenAIMultiAgentFormatter {
             OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
         super.applyOptions(request, options, defaultOptions);
         GLMFormatter.stripUnsupportedSamplingParams(request);
+        GLMFormatter.applyGLMThinkingPolicy(
+                request,
+                getOptionOrDefault(options, defaultOptions, GenerateOptions::getIncludeThoughts));
+    }
+
+    @Override
+    protected void applyMaxTokens(
+            OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
+        GLMFormatter.applyGLMMaxTokens(
+                request,
+                getOptionOrDefault(options, defaultOptions, GenerateOptions::getMaxTokens),
+                getOptionOrDefault(
+                        options, defaultOptions, GenerateOptions::getMaxCompletionTokens));
     }
 
     @Override

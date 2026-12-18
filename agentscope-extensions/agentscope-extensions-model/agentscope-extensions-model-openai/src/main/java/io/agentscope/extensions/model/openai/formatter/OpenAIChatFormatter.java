@@ -28,6 +28,7 @@ import io.agentscope.extensions.model.openai.dto.OpenAIToolFunction;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -104,7 +105,13 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
         // Apply reasoning effort
         String reasoningEffort =
                 getOptionOrDefault(options, defaultOptions, GenerateOptions::getReasoningEffort);
-        if (reasoningEffort != null) {
+        Boolean includeThoughts =
+                getOptionOrDefault(options, defaultOptions, GenerateOptions::getIncludeThoughts);
+        if (Boolean.FALSE.equals(includeThoughts)
+                && supportsReasoningEffortNone(request.getModel())) {
+            // Explicit thinking disable maps to reasoning_effort="none" on reasoning models.
+            request.setReasoningEffort("none");
+        } else if (reasoningEffort != null) {
             request.setReasoningEffort(reasoningEffort);
         }
         // Apply thinking budget
@@ -166,18 +173,41 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
 
     protected void applyMaxTokens(
             OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
-        Integer maxTokens =
-                getOptionOrDefault(options, defaultOptions, GenerateOptions::getMaxTokens);
-        if (maxTokens != null) {
-            request.setMaxTokens(maxTokens);
-        }
-
         Integer maxCompletionTokens =
                 getOptionOrDefault(
                         options, defaultOptions, GenerateOptions::getMaxCompletionTokens);
-        if (maxCompletionTokens != null) {
-            request.setMaxCompletionTokens(maxCompletionTokens);
+        Integer maxTokens =
+                getOptionOrDefault(options, defaultOptions, GenerateOptions::getMaxTokens);
+        Integer effective = maxCompletionTokens != null ? maxCompletionTokens : maxTokens;
+        if (effective != null) {
+            request.setMaxCompletionTokens(effective);
         }
+    }
+
+    /**
+     * Whether the model accepts {@code reasoning_effort} values, including {@code "none"} used
+     * to explicitly disable thinking.
+     *
+     * <p>Subclasses targeting other providers can override this when their model families
+     * differ.
+     *
+     * @param model the model name from the request (may be null)
+     * @return true when the model is a known OpenAI reasoning family
+     */
+    protected boolean supportsReasoningEffortNone(String model) {
+        if (model == null) {
+            return false;
+        }
+        String normalized = model.trim().toLowerCase(Locale.ROOT);
+        int slash = normalized.lastIndexOf('/');
+        if (slash >= 0) {
+            normalized = normalized.substring(slash + 1);
+        }
+        return normalized.startsWith("o1")
+                || normalized.startsWith("o3")
+                || normalized.startsWith("o4")
+                || normalized.startsWith("gpt-5")
+                || normalized.startsWith("gpt-6");
     }
 
     @Override

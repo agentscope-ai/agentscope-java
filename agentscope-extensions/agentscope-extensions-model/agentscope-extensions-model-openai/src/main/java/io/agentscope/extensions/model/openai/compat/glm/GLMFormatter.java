@@ -22,7 +22,12 @@ import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,9 +53,12 @@ import org.slf4j.LoggerFactory;
  * <p>Thinking mode: GLM-4.5 and later models accept a {@code thinking} object (e.g.
  * {@code {"type": "enabled"}}). GLM-4.7 and GLM-5 series enable thinking by default. It can be
  * controlled through {@code GenerateOptions.additionalBodyParam("thinking", Map.of("type",
- * "disabled"))}, which is passed through to the request body as-is. GLM-5.2 additionally supports
- * the standard {@code reasoning_effort} option ({@code GenerateOptions.reasoningEffort}, default
- * {@code max}) and streaming tool-call arguments via
+ * "disabled"))}, which is passed through to the request body as-is. Thinking support is version
+ * gated: models before GLM-4.5 do not support {@code thinking} (the parameter is stripped),
+ * GLM-5.3 and GLM-5.4 always think and reject explicit disabling, and other versions keep the
+ * caller-provided value. GLM-5.2 and later support the standard {@code reasoning_effort} option
+ * ({@code GenerateOptions.reasoningEffort}, default {@code max}); it is stripped on earlier or
+ * unrecognized versions. Streaming tool-call arguments can be enabled via
  * {@code GenerateOptions.additionalBodyParam("tool_stream", true)}.
  *
  * <p>Usage:
@@ -72,6 +80,15 @@ import org.slf4j.LoggerFactory;
 public class GLMFormatter extends OpenAIChatFormatter {
 
     private static final Logger log = LoggerFactory.getLogger(GLMFormatter.class);
+
+    private static final Pattern GLM_VERSION_PATTERN = Pattern.compile("^glm-(\\d+)(?:\\.(\\d+))?");
+
+    /** Version-dependent thinking capability of a GLM model. */
+    enum ThinkingSupport {
+        UNSUPPORTED,
+        OPTIONAL,
+        REQUIRED
+    }
 
     public GLMFormatter() {
         super();
@@ -107,6 +124,19 @@ public class GLMFormatter extends OpenAIChatFormatter {
             OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
         super.applyOptions(request, options, defaultOptions);
         stripUnsupportedSamplingParams(request);
+        applyGLMThinkingPolicy(
+                request,
+                getOptionOrDefault(options, defaultOptions, GenerateOptions::getIncludeThoughts));
+    }
+
+    @Override
+    protected void applyMaxTokens(
+            OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
+        applyGLMMaxTokens(
+                request,
+                getOptionOrDefault(options, defaultOptions, GenerateOptions::getMaxTokens),
+                getOptionOrDefault(
+                        options, defaultOptions, GenerateOptions::getMaxCompletionTokens));
     }
 
     @Override
@@ -170,6 +200,160 @@ public class GLMFormatter extends OpenAIChatFormatter {
         }
 
         request.setToolChoice("auto");
+    }
+
+    /**
+     * Parses the GLM family version from a model name, including names such as
+     * {@code glm-4-flash}.
+     *
+     * @param model the model name (may be null)
+     * @return {@code {major, minor}}, or null when the version cannot be recognized
+     */
+    private static int[] glmVersion(String model) {
+        if (model == null) {
+            return null;
+        }
+        Matcher matcher = GLM_VERSION_PATTERN.matcher(model.toLowerCase(Locale.ROOT));
+        if (!matcher.find()) {
+            return null;
+        }
+        int major = Integer.parseInt(matcher.group(1));
+        int minor = matcher.group(2) != null ? Integer.parseInt(matcher.group(2)) : 0;
+        return new int[] {major, minor};
+    }
+
+    /**
+     * Resolves the thinking capability of a GLM model. Unknown custom deployment aliases remain
+     * configurable.
+     *
+     * @param model the model name (may be null)
+     * @return the version-dependent thinking support
+     */
+    static ThinkingSupport thinkingSupport(String model) {
+        int[] version = glmVersion(model);
+        if (version == null) {
+            return ThinkingSupport.OPTIONAL;
+        }
+        if (version[0] == 5 && (version[1] == 3 || version[1] == 4)) {
+            return ThinkingSupport.REQUIRED;
+        }
+        if (version[0] < 4 || (version[0] == 4 && version[1] < 5)) {
+            return ThinkingSupport.UNSUPPORTED;
+        }
+        return ThinkingSupport.OPTIONAL;
+    }
+
+    /**
+     * Whether the configured model accepts the top-level {@code reasoning_effort} parameter.
+     *
+     * @param model the model name (may be null)
+     * @return true for GLM-5.2 and later
+     */
+    static boolean acceptsReasoningEffort(String model) {
+        int[] version = glmVersion(model);
+        return version != null && (version[0] > 5 || (version[0] == 5 && version[1] >= 2));
+    }
+
+    /**
+     * Applies GLM version-specific thinking and {@code reasoning_effort} gating.
+     *
+     * <p>Models before GLM-4.5 strip the {@code thinking} body parameter; GLM-5.3 and GLM-5.4
+     * always think and reject explicit disabling via {@code thinking.type=disabled} or
+     * {@code includeThoughts=false}. When {@code includeThoughts} is set, it is translated into
+     * {@code thinking.type=enabled/disabled} while preserving any other fields already present in
+     * the caller-provided {@code thinking} object. {@code reasoning_effort} is stripped on
+     * versions earlier than GLM-5.2 (and on unrecognized custom aliases).
+     *
+     * <p>This method is static to allow sharing with {@link GLMMultiAgentFormatter}.
+     *
+     * @param request the request to sanitize
+     * @param includeThoughts the effective tri-state thinking toggle, or null when unset
+     */
+    protected static void applyGLMThinkingPolicy(OpenAIRequest request, Boolean includeThoughts) {
+        String model = request.getModel();
+        ThinkingSupport support = thinkingSupport(model);
+
+        if (support == ThinkingSupport.UNSUPPORTED) {
+            Map<String, Object> extraParams = request.getExtraParams();
+            if (extraParams != null && extraParams.remove("thinking") != null) {
+                log.debug(
+                        "GLM model {} does not support thinking, removing the thinking body"
+                                + " parameter",
+                        model);
+            }
+        } else {
+            if (support == ThinkingSupport.REQUIRED
+                    && isThinkingDisabled(request, includeThoughts)) {
+                throw new IllegalArgumentException(
+                        "Model '"
+                                + model
+                                + "' always thinks and does not support disabling it. Do not"
+                                + " set includeThoughts=false or thinking.type=disabled; use"
+                                + " reasoning_effort to control the thinking depth instead.");
+            }
+            if (includeThoughts != null) {
+                applyIncludeThoughts(request, includeThoughts);
+            }
+        }
+
+        if (request.getReasoningEffort() != null && !acceptsReasoningEffort(model)) {
+            log.debug(
+                    "GLM model {} does not support reasoning_effort (GLM-5.2 and later),"
+                            + " removing it",
+                    model);
+            request.setReasoningEffort(null);
+        }
+    }
+
+    private static void applyIncludeThoughts(OpenAIRequest request, boolean includeThoughts) {
+        Map<String, Object> thinking = new LinkedHashMap<>();
+        thinking.put("type", includeThoughts ? "enabled" : "disabled");
+        Map<String, Object> extraParams = request.getExtraParams();
+        if (extraParams != null) {
+            Object existing = extraParams.get("thinking");
+            if (existing instanceof Map<?, ?> existingMap) {
+                // Explicit thinking fields override the synthesized type, matching the escape
+                // hatch behavior of additionalBodyParams.
+                for (Map.Entry<?, ?> entry : existingMap.entrySet()) {
+                    if (entry.getKey() != null) {
+                        thinking.put(entry.getKey().toString(), entry.getValue());
+                    }
+                }
+            }
+        }
+        request.addExtraParam("thinking", thinking);
+    }
+
+    private static boolean isThinkingDisabled(OpenAIRequest request, Boolean includeThoughts) {
+        if (Boolean.FALSE.equals(includeThoughts)) {
+            return true;
+        }
+        Map<String, Object> extraParams = request.getExtraParams();
+        if (extraParams == null) {
+            return false;
+        }
+        Object thinking = extraParams.get("thinking");
+        return thinking instanceof Map<?, ?> thinkingMap
+                && "disabled".equals(thinkingMap.get("type"));
+    }
+
+    /**
+     * Applies GLM token-limit mapping: GLM only supports {@code max_tokens}, and
+     * {@code maxTokens} takes precedence over {@code maxCompletionTokens}.
+     *
+     * <p>This method is static to allow sharing with {@link GLMMultiAgentFormatter}.
+     *
+     * @param request the request to update
+     * @param maxTokens the resolved {@code maxTokens} option, or null
+     * @param maxCompletionTokens the resolved {@code maxCompletionTokens} option, or null
+     */
+    protected static void applyGLMMaxTokens(
+            OpenAIRequest request, Integer maxTokens, Integer maxCompletionTokens) {
+        if (maxTokens != null) {
+            request.setMaxTokens(maxTokens);
+        } else if (maxCompletionTokens != null) {
+            request.setMaxTokens(maxCompletionTokens);
+        }
     }
 
     /**

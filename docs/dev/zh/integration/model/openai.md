@@ -52,6 +52,15 @@ AgentScope Core 自带 Reactor Netty 作为默认 HTTP 传输。OpenAI 通过它
 
 如果 schema 在根节点或嵌套节点声明了 `$id`，或使用了 `$dynamicRef`、`$recursiveRef` 或锚点，格式化器会原样发送该 schema，以保留引用目标。普通 `$ref` 形成循环时，重复出现的引用会替换为普通 object schema，该处的校验约束会放宽。实例值（`default`、`const`、`enum`、`example`、`examples`）与 `dependentRequired` 原样保留。继承 `OpenAIChatFormatter` 的格式化器（DeepSeek、Kimi、GLM、MiniMax）自动获得同样行为。
 
+## 思考与输出长度
+
+设置 `includeThoughts(false)` 会显式关闭思考。对于 OpenAI 推理模型（`o1`/`o3`/`o4`、`gpt-5`、`gpt-6` 系列），
+`OpenAIChatFormatter` 会发送 `reasoning_effort="none"`；其他模型不会发送该字段。各兼容 formatter 随后仍会执行
+自己的字段清理。
+
+输出长度统一通过 `max_completion_tokens` 发送；当 `maxTokens` 与 `maxCompletionTokens` 同时设置时，
+以 `maxCompletionTokens` 为准。兼容 formatter 可以覆盖该映射（GLM 会映射为 `max_tokens`，并让 `maxTokens` 优先）。
+
 ## 拒绝响应
 
 当 Chat Completions 响应包含 `message.refusal` 或流式 `delta.refusal` 时，拒绝文本会保留为助手文本，流式片段按顺序拼接。如果普通 `content` 和 `refusal` 同时出现，两者都会保留，同一响应或分片内先放 `content`。

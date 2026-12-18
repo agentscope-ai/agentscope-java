@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.Msg;
@@ -32,6 +33,7 @@ import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.dto.OpenAITool;
 import io.agentscope.extensions.model.openai.dto.OpenAIToolFunction;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -259,6 +261,49 @@ class GLMMultiAgentFormatterTest {
 
             assertEquals(1.0, request.getTemperature());
             assertEquals(4096, request.getMaxTokens());
+            assertNull(request.getMaxCompletionTokens());
+        }
+
+        @Test
+        @DisplayName("applyOptions should apply GLM thinking version gating")
+        void testSharedThinkingVersionGating() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("glm-5.3").messages(List.of()).build();
+            GenerateOptions options =
+                    GenerateOptions.builder()
+                            .additionalBodyParam("thinking", Map.of("type", "disabled"))
+                            .build();
+
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> formatter.applyOptions(request, options, null));
+
+            OpenAIRequest oldRequest =
+                    OpenAIRequest.builder().model("glm-4.4").messages(List.of()).build();
+            formatter.applyOptions(
+                    oldRequest,
+                    GenerateOptions.builder()
+                            .additionalBodyParam("thinking", Map.of("type", "enabled"))
+                            .reasoningEffort("high")
+                            .build(),
+                    null);
+
+            assertTrue(
+                    oldRequest.getExtraParams() == null || oldRequest.getExtraParams().isEmpty());
+            assertNull(oldRequest.getReasoningEffort());
+        }
+
+        @Test
+        @DisplayName("applyOptions should preserve max_tokens precedence")
+        void testSharedMaxTokensPrecedence() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("glm-5.2").messages(List.of()).build();
+            GenerateOptions options =
+                    GenerateOptions.builder().maxTokens(1024).maxCompletionTokens(4096).build();
+
+            formatter.applyOptions(request, options, null);
+
+            assertEquals(1024, request.getMaxTokens());
             assertNull(request.getMaxCompletionTokens());
         }
     }

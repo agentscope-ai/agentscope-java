@@ -284,7 +284,7 @@ class OpenAIChatModelTest {
         assertNotNull(request);
         String body = request.getBody().readUtf8();
         assertTrue(body.contains("\"temperature\":0.7"));
-        assertTrue(body.contains("\"max_tokens\":1000"));
+        assertTrue(body.contains("\"max_completion_tokens\":1000"));
         assertTrue(body.contains("\"parallel_tool_calls\":true"));
     }
 

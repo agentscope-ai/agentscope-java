@@ -52,6 +52,17 @@ Before tools are sent, `OpenAIChatFormatter` checks each tool's parameter schema
 
 Schemas that use `$dynamicRef`, `$recursiveRef`, anchors, or a root or nested `$id` are sent unchanged so their references remain valid. For ordinary circular `$ref` chains, the repeated reference becomes a plain object schema. This relaxes validation at that point. Instance values (`default`, `const`, `enum`, `example`, `examples`) and `dependentRequired` are kept verbatim. Formatters that extend `OpenAIChatFormatter` (DeepSeek, Kimi, GLM, MiniMax) inherit the same behavior.
 
+## Thinking and token limits
+
+Setting `includeThoughts(false)` explicitly disables thinking. On OpenAI reasoning models
+(`o1`/`o3`/`o4`, `gpt-5`, `gpt-6` families), `OpenAIChatFormatter` sends
+`reasoning_effort="none"`; on other models the field is omitted. Compat formatters still apply
+their own sanitization afterward.
+
+Output limits are sent as `max_completion_tokens`; when both `maxTokens` and
+`maxCompletionTokens` are set, `maxCompletionTokens` wins. Compat formatters can override this
+mapping (GLM maps the limit to `max_tokens` and lets `maxTokens` win).
+
 ## Refusal responses
 
 When a Chat Completions response includes `message.refusal` or streaming `delta.refusal`, the refusal text is preserved as assistant text. Streaming fragments are concatenated in order. If ordinary `content` and `refusal` appear together, both are kept, with `content` first within that response or chunk.

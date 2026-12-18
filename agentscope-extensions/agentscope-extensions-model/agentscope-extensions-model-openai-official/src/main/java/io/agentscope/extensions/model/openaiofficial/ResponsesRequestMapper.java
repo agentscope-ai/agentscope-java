@@ -28,6 +28,7 @@ import com.openai.models.responses.ResponseCreateParams;
 import com.openai.models.responses.ResponseFormatTextJsonSchemaConfig;
 import com.openai.models.responses.ResponseFunctionCallOutputItem;
 import com.openai.models.responses.ResponseFunctionToolCall;
+import com.openai.models.responses.ResponseIncludable;
 import com.openai.models.responses.ResponseInputContent;
 import com.openai.models.responses.ResponseInputFile;
 import com.openai.models.responses.ResponseInputImage;
@@ -72,10 +73,13 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -129,8 +133,12 @@ final class ResponsesRequestMapper {
 
         mapOptions(builder, effectiveOptions, strictJsonSchema);
 
+        Set<ResponseIncludable> includes = new LinkedHashSet<>();
+        boolean store = false;
+        boolean includeExplicit = false;
         if (additionalBodyParams != null && !additionalBodyParams.isEmpty()) {
-            mapAdditionalBodyParams(builder, additionalBodyParams);
+            store = mapAdditionalBodyParams(builder, additionalBodyParams, includes);
+            includeExplicit = additionalBodyParams.get("include") != null;
         }
 
         builder.inputOfResponse(
@@ -157,7 +165,15 @@ final class ResponsesRequestMapper {
         if (!mergedTools.isEmpty()) {
             builder.tools(mergedTools);
         }
-        ResponsesServerToolHelper.applyIncludes(builder, serverTools);
+        ResponsesServerToolHelper.collectIncludes(includes, serverTools);
+        if (!includeExplicit && !store) {
+            // Reasoning replay requires encrypted content when responses are not stored
+            // server-side. An explicit include list takes precedence over this default.
+            includes.add(ResponseIncludable.REASONING_ENCRYPTED_CONTENT);
+        }
+        if (!includes.isEmpty()) {
+            builder.include(List.copyOf(includes));
+        }
 
         if (effectiveOptions.getToolChoice() != null) {
             mapToolChoice(builder, effectiveOptions.getToolChoice());
@@ -320,16 +336,25 @@ final class ResponsesRequestMapper {
         }
     }
 
-    private static void mapAdditionalBodyParams(
-            ResponseCreateParams.Builder builder, Map<String, Object> params) {
+    private static boolean mapAdditionalBodyParams(
+            ResponseCreateParams.Builder builder,
+            Map<String, Object> params,
+            Set<ResponseIncludable> includes) {
 
-        String store = asString(params.get("store"));
-        if (store != null) {
-            if (!store.equalsIgnoreCase("true") && !store.equalsIgnoreCase("false")) {
+        boolean store = false;
+        String storeValue = asString(params.get("store"));
+        if (storeValue != null) {
+            if (!storeValue.equalsIgnoreCase("true") && !storeValue.equalsIgnoreCase("false")) {
                 throw new OpenAIOfficialModelException(
-                        "Invalid store value '" + store + "': expected a boolean.");
+                        "Invalid store value '" + storeValue + "': expected a boolean.");
             }
-            builder.store(Boolean.parseBoolean(store));
+            store = Boolean.parseBoolean(storeValue);
+            builder.store(store);
+        }
+
+        Object includeRaw = params.get("include");
+        if (includeRaw != null) {
+            addIncludes(includeRaw, includes);
         }
 
         String previousResponseId = asString(params.get("previous_response_id"));
@@ -372,6 +397,49 @@ final class ResponsesRequestMapper {
         String safetyIdentifier = asString(params.get("safety_identifier"));
         if (safetyIdentifier != null) {
             builder.safetyIdentifier(safetyIdentifier);
+        }
+
+        return store;
+    }
+
+    private static void addIncludes(Object raw, Set<ResponseIncludable> includes) {
+        if (raw instanceof String value) {
+            includes.add(parseIncludable(value));
+            return;
+        }
+        if (raw instanceof Collection<?> values) {
+            for (Object item : values) {
+                if (!(item instanceof String value)) {
+                    throw new OpenAIOfficialModelException(
+                            "Invalid include value: expected a list of strings, got "
+                                    + (item == null ? "null" : item.getClass().getSimpleName())
+                                    + ".");
+                }
+                includes.add(parseIncludable(value));
+            }
+            return;
+        }
+        throw new OpenAIOfficialModelException(
+                "Invalid include value: expected a list of strings, got "
+                        + raw.getClass().getSimpleName()
+                        + ".");
+    }
+
+    private static ResponseIncludable parseIncludable(String value) {
+        if (value.isBlank()) {
+            throw new OpenAIOfficialModelException(
+                    "Invalid include value: value must not be blank.");
+        }
+        try {
+            return ResponseIncludable.of(value).validate();
+        } catch (RuntimeException e) {
+            throw new OpenAIOfficialModelException(
+                    "Invalid include value '"
+                            + value
+                            + "': expected a supported Responses include"
+                            + " value.",
+                    e,
+                    null);
         }
     }
 

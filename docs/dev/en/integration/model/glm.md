@@ -53,6 +53,8 @@ Model model = ModelRegistry.resolve(
 
 GLM-4.7 and GLM-5 series enable thinking by default. GLM-5.2 also supports `reasoning_effort`, and streaming tool-call arguments can be enabled with `additionalBodyParam("tool_stream", true)`.
 
+Thinking support is version gated: models before GLM-4.5 drop the `thinking` parameter, GLM-5.3 and GLM-5.4 always think and reject explicit disabling, and `reasoning_effort` is only sent on GLM-5.2 and later. `includeThoughts` maps to `thinking.type=enabled/disabled`, preserving other fields of a caller-provided `thinking` object.
+
 ## Compatibility notes
 
 The GLM formatter adapts OpenAI-style requests to the GLM chat-completions API. It ensures at least one user message exists, removes unsupported message `name` fields, omits tool schema `strict`, and strips unsupported request fields such as `frequency_penalty`, `presence_penalty`, `thinking_budget`, and `stream_options`.
