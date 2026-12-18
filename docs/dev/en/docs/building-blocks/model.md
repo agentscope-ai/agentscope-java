@@ -612,6 +612,45 @@ ModelRegistry.registerFactory(
 // ReActAgent.builder().model("myprov:my-model-v1")...
 ```
 
+## Text to speech
+
+Add `agentscope-extensions-model-openai` for OpenAI or `agentscope-extensions-model-dashscope` for DashScope. Pass the complete text to `synthesize`. Each subscription starts a new request.
+
+```java
+import io.agentscope.core.model.tts.TTSModel;
+import io.agentscope.extensions.model.openai.OpenAITTSModel;
+
+TTSModel speech = new OpenAITTSModel(
+        System.getenv("OPENAI_API_KEY"), "gpt-4o-mini-tts", "alloy", true);
+var responses = speech.synthesize("Hello from AgentScope");
+```
+
+With `stream=true`, decode each non-null audio block's Base64 payload separately and play the bytes in order. The final response has `isLast() == true` and can contain usage without audio. With `stream=false`, the client buffers the entire recording and emits a single response. Usage is absent when the provider reports no counters.
+
+For Qwen or CosyVoice, construct `DashScopeTTSModel` or `DashScopeCosyVoiceTTSModel` with your regional base URL ending in `/api/v1`, API key, model name, voice and stream flag. Qwen returns 24 kHz PCM and CosyVoice returns MP3.
+
+These models accept a complete text input and report `supportsRealtime() == false`. The `connect()` and `push(text)` methods return an unsupported-operation error, and `close()` completes without opening a connection.
+
+### Speak a streaming reply
+
+Register the speech model above as middleware. The chat model still generates the text. Only enable this for replies you want to send to the speech provider.
+
+```java
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.middleware.TTSMiddleware;
+
+var agent = ReActAgent.builder()
+        .name("narrator")
+        .model(chatModel)
+        .middleware(new TTSMiddleware(speech))
+        .build();
+var events = agent.streamEvents(messages);
+```
+
+The middleware forwards text as it arrives and queues speech at sentence boundaries, long-text breaks and the end of each text block. Read each `DATA_BLOCK_START`, `DATA_BLOCK_DELTA` and `DATA_BLOCK_END` sequence by reply ID and audio block ID. The `textBlockId` metadata identifies the original text block. Decode each Base64 delta separately. The result and agent end wait for queued audio.
+
+A synthesis error ends any open audio block and emits a `TTSSynthesisFailedEvent` (`CUSTOM` with name `tts.failed`) containing identifiers only. Later sentences can still play. Agent errors propagate unchanged. For models with live sessions, use a dedicated instance per concurrent invocation. Each speech segment opens and closes a session, including on cancellation.
+
 ## Frontend integration
 
 ### What is ModelCard
