@@ -16,14 +16,18 @@
 package io.agentscope.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.ModelCallEndEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -31,11 +35,13 @@ import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.FinishedReason;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.tool.Toolkit;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
@@ -85,6 +91,66 @@ class ReActAgentSyncInterruptTest {
                                                 && e.getResult().getGenerateReason()
                                                         == GenerateReason.INTERRUPTED),
                 "the interrupted run must report INTERRUPTED");
+        assertEquals(
+                FinishedReason.INTERRUPTED,
+                modelCallEnd(events).getFinishedReason(),
+                "an interrupted model call must still close with an INTERRUPTED terminal event");
+    }
+
+    @Test
+    void interruptReportsInterruptedOnModelCallEndAndPartialMessageForBothEntryPoints() {
+        List<AgentEvent> events =
+                run(
+                        new MultiChunkModel(List.of("alpha", "beta", "gamma")),
+                        List.of(new InterruptOnFirstChunk()));
+        assertEquals(FinishedReason.INTERRUPTED, modelCallEnd(events).getFinishedReason());
+
+        ReActAgent agent =
+                buildAgent(
+                        new MultiChunkModel(List.of("alpha", "beta", "gamma")),
+                        List.of(new InterruptOnFirstChunk()));
+        Msg result = agent.call(List.of(userMsg("go"))).block(Duration.ofSeconds(10));
+
+        assertNotNull(result);
+        assertEquals(GenerateReason.INTERRUPTED, result.getGenerateReason());
+        Msg partial =
+                agent.getAgentState().getContext().stream()
+                        .filter(
+                                m ->
+                                        m.getRole() == MsgRole.ASSISTANT
+                                                && "alpha".equals(m.getTextContent()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals("interrupted", partial.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
+    }
+
+    @Test
+    void normalCompletionReportsNormalizedFinishedReason() {
+        ReActAgent agent = buildAgent(new MultiChunkModel(List.of("done"), "length"), List.of());
+
+        List<AgentEvent> events =
+                agent.streamEvents(userMsg("go")).collectList().block(Duration.ofSeconds(10));
+
+        assertEquals(FinishedReason.LENGTH, modelCallEnd(events).getFinishedReason());
+        AgentResultEvent resultEvent =
+                events.stream()
+                        .filter(AgentResultEvent.class::isInstance)
+                        .map(AgentResultEvent.class::cast)
+                        .reduce((first, second) -> second)
+                        .orElseThrow();
+        assertEquals(
+                "length",
+                resultEvent.getResult().getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
+    }
+
+    private static ModelCallEndEvent modelCallEnd(List<AgentEvent> events) {
+        List<ModelCallEndEvent> ends =
+                events.stream()
+                        .filter(ModelCallEndEvent.class::isInstance)
+                        .map(ModelCallEndEvent.class::cast)
+                        .toList();
+        assertEquals(1, ends.size(), "expected exactly one MODEL_CALL_END event");
+        return ends.get(0);
     }
 
     @Test
@@ -96,6 +162,28 @@ class ReActAgentSyncInterruptTest {
                 "only",
                 deltas(events),
                 "an interrupt after delivery must not change what was already delivered");
+        assertEquals(
+                FinishedReason.COMPLETED,
+                modelCallEnd(events).getFinishedReason(),
+                "an interrupt after the model call finished must not rewrite its finished reason");
+    }
+
+    @Test
+    void modelFailureDoesNotReportInterrupted() {
+        ReActAgent agent = buildAgent(new FailingModel(), List.of());
+        List<AgentEvent> events = new CopyOnWriteArrayList<>();
+
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        agent.streamEvents(userMsg("go"))
+                                .doOnNext(events::add)
+                                .collectList()
+                                .block(Duration.ofSeconds(10)));
+
+        assertTrue(
+                events.stream().noneMatch(ModelCallEndEvent.class::isInstance),
+                "a non-interrupt model failure must not emit a terminal model-call event");
     }
 
     private static List<AgentEvent> run(ChatModelBase model, List<MiddlewareBase> middlewares) {
@@ -133,9 +221,15 @@ class ReActAgentSyncInterruptTest {
     /** Streams one {@link ChatResponse} per element, the way a model streams deltas. */
     private static final class MultiChunkModel extends ChatModelBase {
         private final List<String> chunks;
+        private final String finishReason;
 
         MultiChunkModel(List<String> chunks) {
+            this(chunks, null);
+        }
+
+        MultiChunkModel(List<String> chunks, String finishReason) {
             this.chunks = chunks;
+            this.finishReason = finishReason;
         }
 
         @Override
@@ -146,16 +240,34 @@ class ReActAgentSyncInterruptTest {
         @Override
         protected Flux<ChatResponse> doStream(
                 List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
-            return Flux.fromIterable(chunks)
+            return Flux.range(0, chunks.size())
                     .map(
-                            chunk ->
+                            index ->
                                     ChatResponse.builder()
                                             .content(
                                                     List.<ContentBlock>of(
                                                             TextBlock.builder()
-                                                                    .text(chunk)
+                                                                    .text(chunks.get(index))
                                                                     .build()))
+                                            .finishReason(
+                                                    index == chunks.size() - 1
+                                                            ? finishReason
+                                                            : null)
                                             .build());
+        }
+    }
+
+    /** Fails the model stream with a non-interrupt error. */
+    private static final class FailingModel extends ChatModelBase {
+        @Override
+        public String getModelName() {
+            return "failing";
+        }
+
+        @Override
+        protected Flux<ChatResponse> doStream(
+                List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            return Flux.error(new IllegalStateException("boom"));
         }
     }
 

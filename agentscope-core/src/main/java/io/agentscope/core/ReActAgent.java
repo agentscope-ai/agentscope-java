@@ -3745,8 +3745,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         }));
                             })
                     .onErrorResume(
-                            InterruptedException.class,
+                            error -> ExceptionUtils.containsInterruptedException(error),
                             error -> {
+                                context.markInterrupted();
                                 Msg msg = context.buildFinalMessage();
                                 if (msg != null) {
                                     boolean discard =
@@ -4168,18 +4169,38 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                             }
                                                         }
                                                         return Flux.fromIterable(events);
-                                                    }));
+                                                    }))
+                            .doOnCancel(context::markInterrupted);
 
             Flux<AgentEvent> endEvents =
                     Flux.defer(
                             () -> {
                                 List<AgentEvent> events = new ArrayList<>();
                                 blockLifecycle.flushAll(events);
-                                events.add(new ModelCallEndEvent(replyId, context.getChatUsage()));
+                                events.add(
+                                        new ModelCallEndEvent(
+                                                replyId,
+                                                context.getChatUsage(),
+                                                context.getFinishedReason()));
                                 return Flux.fromIterable(events);
                             });
 
-            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents);
+            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents)
+                    .onErrorResume(
+                            error -> ExceptionUtils.containsInterruptedException(error),
+                            error -> closeInterruptedModelCall(context, endEvents, error));
+        }
+
+        /**
+         * Marks an interrupted model call on the shared context and still closes the model-call
+         * events before propagating the error, so {@code call()} and {@code streamEvents()}
+         * observe the same terminal state. A content filter already reported by the provider wins
+         * over interruption.
+         */
+        private Flux<AgentEvent> closeInterruptedModelCall(
+                ReasoningContext context, Flux<AgentEvent> endEvents, Throwable error) {
+            context.markInterrupted();
+            return endEvents.concatWith(Flux.error(error));
         }
 
         private void emitBlockEvents(
@@ -6056,18 +6077,26 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                             }
                                                         }
                                                         return Flux.fromIterable(events);
-                                                    }));
+                                                    }))
+                            .doOnCancel(context::markInterrupted);
 
             Flux<AgentEvent> endEvents =
                     Flux.defer(
                             () -> {
                                 List<AgentEvent> events = new ArrayList<>();
                                 blockLifecycle.flushAll(events);
-                                events.add(new ModelCallEndEvent(replyId, context.getChatUsage()));
+                                events.add(
+                                        new ModelCallEndEvent(
+                                                replyId,
+                                                context.getChatUsage(),
+                                                context.getFinishedReason()));
                                 return Flux.fromIterable(events);
                             });
 
-            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents);
+            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents)
+                    .onErrorResume(
+                            error -> ExceptionUtils.containsInterruptedException(error),
+                            error -> closeInterruptedModelCall(context, endEvents, error));
         }
 
         private List<Msg> prepareSummaryMessages() {
