@@ -3318,7 +3318,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
             if (messageBus != null && asyncToolTimeout != null) {
                 inner.middleware(
-                        new AsyncToolMiddleware(messageBus, asyncToolTimeout, asyncToolRegistry));
+                        new AsyncToolMiddleware(
+                                messageBus, asyncToolTimeout, asyncToolRegistry, contextEviction));
             }
             if (inboxMw != null) {
                 TaskRepository waitTaskRepo = null;
