@@ -18,7 +18,9 @@ package io.agentscope.spring.boot.chat.web;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -40,17 +42,23 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.URLSource;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.Model;
 import io.agentscope.spring.boot.chat.service.ChatCompletionsStreamingService;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 /**
@@ -88,6 +96,302 @@ class ChatCompletionsControllerHttpTest {
                         new ChatCompletionsStreamingService(new ChatCompletionsStreamingAdapter()),
                         new OpenAIToolConverter());
         return MockMvcBuilders.standaloneSetup(controller).build();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,true", "true,false"})
+    @SuppressWarnings("unchecked")
+    void shouldDeliverLeadingInstructionsToRealAgent(boolean streaming, boolean acceptSse)
+            throws Exception {
+        Model model = mock(Model.class);
+        when(model.getModelName()).thenReturn("test-model");
+        when(model.stream(anyList(), anyList(), any()))
+                .thenReturn(
+                        Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(TextBlock.builder().text("Hello.").build()))
+                                        .finishReason("stop")
+                                        .build()));
+        agent =
+                ReActAgent.builder()
+                        .name("http-test")
+                        .sysPrompt("Server prompt")
+                        .model(model)
+                        .build();
+        mockMvc = mockMvcWith(new ChatMessageConverter());
+
+        MvcResult pending =
+                mockMvc.perform(
+                                post(ENDPOINT)
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .accept(
+                                                acceptSse
+                                                        ? MediaType.TEXT_EVENT_STREAM
+                                                        : MediaType.APPLICATION_JSON)
+                                        .content(
+                                                """
+                                                {"model": "test-model", "stream": %s, "messages": [
+                                                  {"role": "system", "content": "Answer briefly"},
+                                                  {"role": "developer", "content": [
+                                                    {"type": "text", "text": "Use plain language"},
+                                                    {"type": "text", "text": "Define new terms"}
+                                                  ]},
+                                                  {"role": "DeVeLoPeR", "content": "Use an example"},
+                                                  {"role": "user", "content": "Hello"}
+                                                ]}
+                                                """
+                                                        .formatted(streaming)))
+                        .andExpect(status().isOk())
+                        .andExpect(request().asyncStarted())
+                        .andReturn();
+        var response = mockMvc.perform(asyncDispatch(pending)).andExpect(status().isOk());
+        if (streaming) {
+            String body = response.andReturn().getResponse().getContentAsString();
+            assertTrue(body.contains("Hello.") && body.contains("[DONE]"), body);
+        } else {
+            response.andExpect(jsonPath("$.choices[0].message.role").value("assistant"))
+                    .andExpect(jsonPath("$.choices[0].message.content").value("Hello."));
+        }
+
+        ArgumentCaptor<List<Msg>> captor = ArgumentCaptor.forClass(List.class);
+        verify(model).stream(captor.capture(), anyList(), any());
+        List<Msg> messages = captor.getValue();
+        assertEquals(
+                List.of(MsgRole.SYSTEM, MsgRole.USER),
+                messages.stream().map(Msg::getRole).toList());
+        assertEquals(
+                List.of(
+                        "Server prompt",
+                        "Answer briefly",
+                        "Use plain language",
+                        "Define new terms",
+                        "Use an example"),
+                messages.get(0).getContent().stream()
+                        .map(c -> assertInstanceOf(TextBlock.class, c).getText())
+                        .toList());
+        assertEquals("Hello", messages.get(1).getTextContent());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,system", "true,DeVeLoPeR"})
+    void shouldRejectInstructionsAfterConversationStarts(boolean streaming, String role)
+            throws Exception {
+        mockMvc.perform(
+                        post(ENDPOINT)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .accept(
+                                        streaming
+                                                ? MediaType.TEXT_EVENT_STREAM
+                                                : MediaType.APPLICATION_JSON)
+                                .content(
+                                        """
+                                        {"model": "test-model", "stream": %s, "messages": [
+                                          {"role": "user", "content": "Hello"},
+                                          {"role": "%s", "content": "Use an example"}
+                                        ]}
+                                        """
+                                                .formatted(streaming, role)))
+                .andExpect(status().isBadRequest())
+                .andExpect(
+                        status().reason(
+                                        "system and developer messages must precede conversation"
+                                                + " messages"));
+        verifyNoInteractions(agent);
+    }
+
+    @Test
+    void shouldRejectNonTextInstructionContentBeforeCallingAgent() throws Exception {
+        mockMvc.perform(
+                        post(ENDPOINT)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(
+                                        """
+                                        {"model": "test-model", "messages": [
+                                          {"role": "developer", "content": [
+                                            {"type": "image_url", "image_url": {
+                                              "url": "data:image/png;base64,iVBORw0KGgo="}}
+                                          ]},
+                                          {"role": "user", "content": "Hello"}
+                                        ]}
+                                        """))
+                .andExpect(status().isBadRequest())
+                .andExpect(
+                        status().reason(
+                                        "SYSTEM message may only contain text blocks, got"
+                                                + " ImageBlock"));
+        verifyNoInteractions(agent);
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "{\"role\":\"system\"}",
+                "{\"role\":\"developer\",\"content\":null}",
+                "{\"role\":\"developer\",\"content\":[]}"
+            })
+    void shouldRejectMissingInstructionContent(String instruction) throws Exception {
+        mockMvc.perform(
+                        post(ENDPOINT)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(
+                                        """
+                                        {"model":"test-model","messages":[%s,{"role":"user","content":"Hello"}]}
+                                        """
+                                                .formatted(instruction)))
+                .andExpect(status().isBadRequest())
+                .andExpect(status().reason("system and developer messages require content"));
+        verifyNoInteractions(agent);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false,false,absent",
+        "true,true,absent",
+        "true,false,absent",
+        "false,false,[]",
+        "true,true,[]",
+        "true,false,[]",
+        "false,false,null",
+        "false,false,'\" \"'"
+    })
+    void shouldRejectInstructionsWithoutConversationContent(
+            boolean streaming, boolean acceptSse, String content) throws Exception {
+        String conversation =
+                content.equals("absent") ? "" : ",{\"role\":\"user\",\"content\":" + content + "}";
+        mockMvc.perform(
+                        post(ENDPOINT)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .accept(
+                                        acceptSse
+                                                ? MediaType.TEXT_EVENT_STREAM
+                                                : MediaType.APPLICATION_JSON)
+                                .content(
+                                        """
+                                        {"model":"test-model","stream":%s,"messages":[{"role":"developer","content":"Say hello"}%s]}
+                                        """
+                                                .formatted(streaming, conversation)))
+                .andExpect(status().isBadRequest())
+                .andExpect(
+                        status().reason(
+                                        "At least one conversation message with content is"
+                                                + " required"))
+                .andExpect(request().asyncNotStarted());
+        verifyNoInteractions(agent);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false,false,tool",
+        "true,true,tool",
+        "true,false,tool",
+        "false,false,assistant",
+        "true,true,assistant",
+        "true,false,assistant",
+        "false,false,missingFunction",
+        "true,true,missingFunction",
+        "true,false,missingFunction"
+    })
+    void shouldRejectIncompleteToolMessagesEvenAfterValidText(
+            boolean streaming, boolean acceptSse, String role) throws Exception {
+        String incompleteMessage =
+                switch (role) {
+                    case "tool" -> "{\"role\":\"tool\",\"content\":[]}";
+                    case "missingFunction" -> "{\"role\":\"assistant\",\"tool_calls\":[{}]}";
+                    default -> "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{}}]}";
+                };
+        mockMvc.perform(
+                        post(ENDPOINT)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .accept(
+                                        acceptSse
+                                                ? MediaType.TEXT_EVENT_STREAM
+                                                : MediaType.APPLICATION_JSON)
+                                .content(
+                                        """
+                                        {"model":"test-model","stream":%s,"messages":[
+                                          {"role":"developer","content":"Say hello"},
+                                          {"role":"user","content":"Continue"},%s
+                                        ]}
+                                        """
+                                                .formatted(streaming, incompleteMessage)))
+                .andExpect(status().isBadRequest())
+                .andExpect(request().asyncNotStarted());
+        verifyNoInteractions(agent);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shouldForwardAnEmptyToolResultWithItsCallId(boolean includeToolCall) throws Exception {
+        String toolCall =
+                includeToolCall
+                        ? """
+                        {"role":"assistant","tool_calls":[
+                          {"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}
+                        ]},
+                        """
+                        : "";
+        when(agent.call(anyList()))
+                .thenReturn(
+                        Mono.just(
+                                Msg.builder().role(MsgRole.ASSISTANT).textContent("Done").build()));
+        MvcResult pending =
+                mockMvc.perform(
+                                post(ENDPOINT)
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .content(
+                                                """
+                                                {"model":"test-model","messages":[
+                                                  {"role":"developer","content":"Continue"},
+                                                  %s{"role":"tool","tool_call_id":"call-1","content":""}
+                                                ]}
+                                                """
+                                                        .formatted(toolCall)))
+                        .andExpect(request().asyncStarted())
+                        .andReturn();
+        mockMvc.perform(asyncDispatch(pending))
+                .andExpect(jsonPath("$.choices[0].message.content").value("Done"));
+        verify(agent)
+                .call(
+                        argThat(
+                                (List<Msg> messages) ->
+                                        messages.stream()
+                                                .map(Msg::getRole)
+                                                .toList()
+                                                .equals(
+                                                        includeToolCall
+                                                                ? List.of(
+                                                                        MsgRole.ASSISTANT,
+                                                                        MsgRole.TOOL)
+                                                                : List.of(MsgRole.TOOL))));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false,false,[]",
+        "true,true,[]",
+        "true,false,[]",
+        "false,false,[null]",
+        "true,true,[null]",
+        "true,false,[null]"
+    })
+    void shouldRejectEmptyMessagesBeforeResponding(
+            boolean streaming, boolean acceptSse, String messages) throws Exception {
+        mockMvc.perform(
+                        post(ENDPOINT)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .accept(
+                                        acceptSse
+                                                ? MediaType.TEXT_EVENT_STREAM
+                                                : MediaType.APPLICATION_JSON)
+                                .content(
+                                        """
+                                        {"model":"test-model","stream":%s,"messages":%s}
+                                        """
+                                                .formatted(streaming, messages)))
+                .andExpect(status().isBadRequest())
+                .andExpect(request().asyncNotStarted());
+        verifyNoInteractions(agent);
     }
 
     @Test
@@ -166,6 +470,7 @@ class ChatCompletionsControllerHttpTest {
                                         .content(
                                                 """
                                                 {"model": "test-model", "messages": [
+                                                  {"role": "developer", "content": "Describe the image"},
                                                   {"role": "user", "content": [
                                                     {"type": "image_url", "image_url": {
                                                       "url": "data:image/png;base64,iVBORw0KGgo="}}
