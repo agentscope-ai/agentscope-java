@@ -152,6 +152,34 @@ class HarnessContextBudgetTest {
     }
 
     @Test
+    void customEstimatorIncludesSeparatorsBetweenMessagesWhenTriggeringCompaction() {
+        ContextTokenEstimator estimator =
+                request -> {
+                    int characters =
+                            request.messages().stream()
+                                    .mapToInt(msg -> msg.getTextContent().length())
+                                    .sum();
+                    int separators = 4 * Math.max(0, request.messages().size() - 1);
+                    return new ContextTokenEstimator.Estimate(
+                            20 + characters + separators, "serialized-messages", true);
+                };
+        state.contextMutable().clear();
+        List<Msg> history =
+                List.of(
+                        message("a".repeat(300)),
+                        message("b".repeat(300)),
+                        message("c".repeat(300)),
+                        message("d".repeat(300)));
+
+        // A complete request costs 1232 tokens. Pricing single messages yields 1220.
+        ModelCallInput prepared = prepare(builder(1230, estimator, 0), input(history));
+
+        assertEquals(1, summaryCalls.get());
+        assertTrue(estimator.estimate(prepared).tokens() <= 1230);
+        assertTrue(prepared.messages().contains(history.get(3)));
+    }
+
+    @Test
     void customCheapMediaDoesNotTriggerDefaultMediaAccounting() {
         ContextTokenEstimator estimator =
                 request ->
@@ -253,9 +281,17 @@ class HarnessContextBudgetTest {
         AtomicInteger charges = new AtomicInteger();
         ContextTokenEstimator approximate = ContextTokenEstimator.approximate();
         ContextTokenEstimator estimator =
-                request -> {
-                    if (!request.tools().isEmpty()) charges.incrementAndGet();
-                    return approximate.estimate(request);
+                new ContextTokenEstimator() {
+                    @Override
+                    public ContextTokenEstimator.Estimate estimate(ModelCallInput request) {
+                        if (!request.tools().isEmpty()) charges.incrementAndGet();
+                        return approximate.estimate(request);
+                    }
+
+                    @Override
+                    public boolean supportsAdditiveMessageEstimates() {
+                        return true;
+                    }
                 };
         state.contextMutable().clear();
         List<Msg> history = new ArrayList<>();
@@ -289,6 +325,11 @@ class HarnessContextBudgetTest {
                         for (Msg message : request.messages())
                             if (!priced.add(message)) repeated.incrementAndGet();
                         return approximate.estimateMessages(request);
+                    }
+
+                    @Override
+                    public boolean supportsAdditiveMessageEstimates() {
+                        return true;
                     }
                 };
         state.contextMutable().clear();
