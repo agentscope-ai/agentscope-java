@@ -614,6 +614,35 @@ ModelRegistry.registerFactory(
 // ReActAgent.builder().model("myprov:my-model-v1")...
 ```
 
+## Classifier models
+
+Use `ClassifierModel` to ask named questions about a shared input without generating a chat reply. Supply an implementation from your application or an extension; core provides the contracts, not provider clients.
+
+```java
+import io.agentscope.core.classifier.ChoiceAnswer;
+import io.agentscope.core.classifier.ChoiceQuestion;
+import io.agentscope.core.classifier.ClassifierModel;
+import io.agentscope.core.classifier.ClassifierRequest;
+import java.util.Map;
+import reactor.core.publisher.Mono;
+
+class TicketRouting {
+    static Mono<String> topic(ClassifierModel classifier, String text) {
+        var topic = new ChoiceQuestion(
+                "Which queue should handle this ticket?",
+                Map.of("orders", "Shipping or returns", "support", "Technical help"));
+        var request = new ClassifierRequest(
+                new ClassifierRequest.Text(text), Map.of("topic", topic));
+        return classifier.classify(request)
+                .map(response -> response.answer("topic", ChoiceAnswer.class).choice());
+    }
+}
+```
+
+For structured input, use `ClassifierRequest.Json` instead of `Text`. The optional third argument to `ClassifierRequest` is a map of per-call options.
+
+When adapting a client such as Jev or OpenAI Decisions, translate each choice and its optional description into the client's question format. Use the question name if instructions are absent. Keep SDK types and provider limits in the extension. Return `new ClassifierResponse(request, answers)` with one compatible answer per name, regardless of provider order. Preserve reported confidence and probabilities; use `new ChoiceAnswer(choice)` when neither is available. An integration such as Bailian or OpenJudge can define its own `ClassifierQuestion` and `ClassifierAnswer` pair for other result types.
+
 ## Frontend integration
 
 ### What is ModelCard
