@@ -5011,7 +5011,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         ? PermissionBehavior.ASK
                                                         : decision.getBehavior()));
             }
-            return tb.checkPermissions(input, state.getPermissionContext())
+            return tb.checkPermissions(input, permissionEngine.getContext())
                     .map(
                             decision -> {
                                 if (decision == null) {
