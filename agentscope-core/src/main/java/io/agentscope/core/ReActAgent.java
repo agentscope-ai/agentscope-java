@@ -8141,6 +8141,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 List.copyOf(skillRepositories), skillCodeExecutionEnabled));
             }
 
+            registerToolsFromMiddlewares(agentToolkit);
+
             // skillRepositories with dynamic skills disabled renders no per-call skill prompt
             // at all: a resolver here would trim nothing while appearing active. Fail the
             // build explicitly — an authorization setting must never silently degrade. The
@@ -8185,6 +8187,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             for (Hook hook : hooks) {
                 List<Object> toolObjects = hook.tools();
                 if (toolObjects == null || toolObjects.isEmpty()) {
+                    continue;
+                }
+                for (Object toolObject : toolObjects) {
+                    if (toolObject != null) {
+                        agentToolkit.registerTool(toolObject);
+                    }
+                }
+            }
+        }
+
+        private void registerToolsFromMiddlewares(Toolkit agentToolkit) {
+            for (MiddlewareBase middleware : middlewares) {
+                List<Object> toolObjects = middleware.providedTools();
+                if (toolObjects == null) {
                     continue;
                 }
                 for (Object toolObject : toolObjects) {
