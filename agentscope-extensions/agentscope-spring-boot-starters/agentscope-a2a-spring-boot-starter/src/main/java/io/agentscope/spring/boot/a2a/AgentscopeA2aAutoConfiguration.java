@@ -107,6 +107,13 @@ public class AgentscopeA2aAutoConfiguration {
             Environment environment,
             List<AgentRegistry> agentRegistries,
             List<CustomTransportProperties> transportProperties) {
+        List<CustomTransportProperties> enabledTransports =
+                transportProperties.stream().filter(CustomTransportProperties::isEnabled).toList();
+        if (enabledTransports.isEmpty()) {
+            throw new IllegalStateException(
+                    "No A2A server transports are enabled. Enable at least one transport or set"
+                            + " agentscope.a2a.server.enabled=false.");
+        }
         AgentScopeA2aServer.Builder builder = AgentScopeA2aServer.builder(agentRunner);
         ConfigurableAgentCard configurableAgentCard =
                 buildConfigurableAgentCard(agentCardProperties);
@@ -114,13 +121,11 @@ public class AgentscopeA2aAutoConfiguration {
         builder.agentCard(configurableAgentCard);
         builder.deploymentProperties(deploymentProperties);
         builder.agentExecuteProperties(buildAgentExecuteProperties(commonProperties));
-        transportProperties.stream()
-                .filter(CustomTransportProperties::isEnabled)
-                .forEach(
-                        each -> {
-                            each.setDeploymentProperties(deploymentProperties);
-                            builder.withTransport(each.toTransportProperties());
-                        });
+        enabledTransports.forEach(
+                each -> {
+                    each.setDeploymentProperties(deploymentProperties);
+                    builder.withTransport(each.toTransportProperties());
+                });
         agentRegistries.forEach(builder::withAgentRegistry);
         return builder.build();
     }
@@ -134,13 +139,16 @@ public class AgentscopeA2aAutoConfiguration {
     /**
      * Autoconfiguration A2A JSON-RPC controller.
      *
-     * <p>TODO should judge whether user want to export JSON-RPC transport.
-     *
      * @param agentScopeA2aServer agentscope A2a server bean
      * @return A2aJsonRpcController bean
      */
     @Bean
     @ConditionalOnBean(AgentScopeA2aServer.class)
+    @ConditionalOnProperty(
+            prefix = Constants.A2A_JSON_RPC_SERVER_PREFIX,
+            name = "enabled",
+            havingValue = "true",
+            matchIfMissing = true)
     public A2aJsonRpcController a2aJsonRpcController(AgentScopeA2aServer agentScopeA2aServer) {
         return new A2aJsonRpcController(agentScopeA2aServer);
     }
