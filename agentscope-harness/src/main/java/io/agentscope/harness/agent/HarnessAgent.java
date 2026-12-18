@@ -2189,6 +2189,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /**
          * Disables the independent session-transcript middleware. Prefer leaving transcript on;
          * memory hooks can be disabled separately via {@link #disableMemoryHooks()}.
+         * Built-in local subagents inherit this setting.
          */
         public Builder disableTranscript() {
             this.disableTranscript = true;
@@ -2197,7 +2198,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         /**
          * Optional override for the session {@link TranscriptStore} (segmented append store). Its
-         * segments keep the key layout of the store, {@code {tenant}/{agentId}/{sessionId}}; see
+         * instance is shared with built-in local subagents. Its segments keep the key layout
+         * of the store, {@code {tenant}/{agentId}/{sessionId}}; see
          * {@link #transcriptTenant(String)}.
          */
         public Builder transcriptStore(TranscriptStore transcriptStore) {
@@ -2206,7 +2208,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
 
         /**
-         * Tenant segment used in transcript object keys (default {@code "default"}).
+         * Tenant segment used in transcript object keys (default {@code "default"}). Built-in
+         * local subagents inherit an explicitly configured tenant.
          *
          * <p>Applies to every {@link TranscriptStore} the builder is given, the object-store one
          * included. The object store the builder installs itself when there is none keys its
