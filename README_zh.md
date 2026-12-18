@@ -97,6 +97,8 @@ Msg response = agent.call(Msg.builder()
 System.out.println(response.getTextContent());
 ```
 
+通过 `response.getChatUsage()` 可查看 [Token 用量](./docs/zh/quickstart/key-concepts.md)，包括模型上报的推理和提示缓存读写明细。
+
 更多示例请参阅[文档](https://java.agentscope.io/zh/intro.html)。
 
 ## 贡献

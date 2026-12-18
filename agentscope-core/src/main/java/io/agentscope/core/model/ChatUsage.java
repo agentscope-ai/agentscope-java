@@ -15,17 +15,24 @@
  */
 package io.agentscope.core.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
 /**
  * Represents token usage information for chat completion responses.
  *
  * <p>This immutable data class tracks the number of tokens used during a chat completion,
  * including input tokens (prompt), output tokens (generated response), and execution time.
+ * Optional token details are subsets of these counts. A null detail is unreported, whereas
+ * zero is an explicit count. Details are excluded from the legacy 1.x JSON representation.
  */
 public class ChatUsage {
 
     private final int inputTokens;
     private final int outputTokens;
     private final double time;
+    private final Long reasoningTokens;
+    private final Long cachedInputTokens;
+    private final Long cacheWriteInputTokens;
 
     /**
      * Creates a new ChatUsage instance.
@@ -35,9 +42,55 @@ public class ChatUsage {
      * @param time the execution time in seconds
      */
     public ChatUsage(int inputTokens, int outputTokens, double time) {
+        this(inputTokens, outputTokens, time, null, null, null);
+    }
+
+    /**
+     * Creates usage with optional provider-reported token details.
+     * Negative details are treated as unreported.
+     *
+     * @param inputTokens total prompt tokens
+     * @param outputTokens total completion tokens
+     * @param time execution time in seconds
+     * @param reasoningTokens output tokens used for reasoning, or null
+     * @param cachedInputTokens input tokens read from the prompt cache, or null
+     * @param cacheWriteInputTokens input tokens written to the prompt cache, or null
+     */
+    public ChatUsage(
+            int inputTokens,
+            int outputTokens,
+            double time,
+            Long reasoningTokens,
+            Long cachedInputTokens,
+            Long cacheWriteInputTokens) {
         this.inputTokens = inputTokens;
         this.outputTokens = outputTokens;
         this.time = time;
+        this.reasoningTokens = nonNegative(reasoningTokens);
+        this.cachedInputTokens = nonNegative(cachedInputTokens);
+        this.cacheWriteInputTokens = nonNegative(cacheWriteInputTokens);
+    }
+
+    private static Long nonNegative(Long count) {
+        return count != null && count >= 0 ? count : null;
+    }
+
+    /** @return output tokens used for reasoning, or null if unreported */
+    @JsonIgnore
+    public Long getReasoningTokens() {
+        return reasoningTokens;
+    }
+
+    /** @return input tokens read from the prompt cache, or null if unreported */
+    @JsonIgnore
+    public Long getCachedInputTokens() {
+        return cachedInputTokens;
+    }
+
+    /** @return input tokens written to the prompt cache, or null if unreported */
+    @JsonIgnore
+    public Long getCacheWriteInputTokens() {
+        return cacheWriteInputTokens;
     }
 
     /**
@@ -92,6 +145,36 @@ public class ChatUsage {
         private int inputTokens;
         private int outputTokens;
         private double time;
+        private Long reasoningTokens;
+        private Long cachedInputTokens;
+        private Long cacheWriteInputTokens;
+
+        /**
+         * @param reasoningTokens output tokens used for reasoning, or null if unreported
+         * @return this builder instance
+         */
+        public Builder reasoningTokens(Long reasoningTokens) {
+            this.reasoningTokens = reasoningTokens;
+            return this;
+        }
+
+        /**
+         * @param cachedInputTokens input tokens read from the prompt cache, or null if unreported
+         * @return this builder instance
+         */
+        public Builder cachedInputTokens(Long cachedInputTokens) {
+            this.cachedInputTokens = cachedInputTokens;
+            return this;
+        }
+
+        /**
+         * @param cacheWriteInputTokens input tokens written to the prompt cache, or null if unreported
+         * @return this builder instance
+         */
+        public Builder cacheWriteInputTokens(Long cacheWriteInputTokens) {
+            this.cacheWriteInputTokens = cacheWriteInputTokens;
+            return this;
+        }
 
         /**
          * Sets the number of input tokens.
@@ -132,7 +215,13 @@ public class ChatUsage {
          * @return a new ChatUsage instance
          */
         public ChatUsage build() {
-            return new ChatUsage(inputTokens, outputTokens, time);
+            return new ChatUsage(
+                    inputTokens,
+                    outputTokens,
+                    time,
+                    reasoningTokens,
+                    cachedInputTokens,
+                    cacheWriteInputTokens);
         }
     }
 }
