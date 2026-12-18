@@ -16,6 +16,7 @@
 package io.agentscope.core.tool;
 
 import io.agentscope.core.message.ToolResultBlock;
+import java.util.List;
 import java.util.Map;
 import reactor.core.publisher.Mono;
 
@@ -202,6 +203,21 @@ public interface AgentTool {
      */
     default boolean isReturnDirect() {
         return false;
+    }
+
+    /**
+     * Returns the {@link ToolCallInterceptor}s attached to this tool instance.
+     *
+     * <p>Tool-instance interceptors compose with global {@link ToolkitConfig} interceptors and
+     * per-registration interceptors ({@link Toolkit.ToolRegistration#interceptors(List)}); the
+     * effective chain is ordered by {@link ToolCallInterceptor#order()} (higher runs outermost).
+     * For equal orders, global interceptors run outside registration interceptors, which run
+     * outside tool-instance interceptors.
+     *
+     * @return the tool-instance interceptors; empty by default
+     */
+    default List<ToolCallInterceptor> getInterceptors() {
+        return List.of();
     }
 
     /**

@@ -297,6 +297,7 @@ class ToolRegistry {
                                         registration.getTool(),
                                         registration.getExtendedModel(),
                                         registration.getMcpClientName(),
-                                        registration.getPresetParameters())));
+                                        registration.getPresetParameters(),
+                                        registration.getInterceptors())));
     }
 }

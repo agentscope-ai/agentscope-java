@@ -17,6 +17,7 @@ package io.agentscope.core.tool;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -30,6 +31,7 @@ class RegisteredToolFunction {
     private final AgentTool tool;
     private final ExtendedModel extendedModel; // null if no extensions
     private final String mcpClientName; // null for non-MCP tools
+    private final List<ToolCallInterceptor> interceptors;
     private volatile Map<String, Object>
             presetParameters; // preset parameters for context injection
 
@@ -69,10 +71,31 @@ class RegisteredToolFunction {
             ExtendedModel extendedModel,
             String mcpClientName,
             Map<String, Object> presetParameters) {
+        this(tool, extendedModel, mcpClientName, presetParameters, List.of());
+    }
+
+    /**
+     * Creates a new registered tool function with metadata and per-registration interceptors.
+     *
+     * @param tool The underlying agent tool
+     * @param extendedModel Extended model for schema extension (null if no extensions)
+     * @param mcpClientName MCP client name for MCP tools (null for non-MCP tools)
+     * @param presetParameters Preset parameters that will be automatically injected during tool
+     *     execution (null for no preset parameters)
+     * @param interceptors Interceptors registered for this tool registration (null or empty for
+     *     none)
+     */
+    public RegisteredToolFunction(
+            AgentTool tool,
+            ExtendedModel extendedModel,
+            String mcpClientName,
+            Map<String, Object> presetParameters,
+            List<ToolCallInterceptor> interceptors) {
         this.tool = tool;
         this.extendedModel = extendedModel;
         this.mcpClientName = mcpClientName;
         this.presetParameters = normalizePresetParameters(presetParameters);
+        this.interceptors = interceptors != null ? List.copyOf(interceptors) : List.of();
     }
 
     /**
@@ -100,6 +123,15 @@ class RegisteredToolFunction {
      */
     public String getMcpClientName() {
         return mcpClientName;
+    }
+
+    /**
+     * Gets the interceptors registered with this tool registration.
+     *
+     * @return Immutable list of interceptors (empty when none registered)
+     */
+    public List<ToolCallInterceptor> getInterceptors() {
+        return interceptors;
     }
 
     /**
