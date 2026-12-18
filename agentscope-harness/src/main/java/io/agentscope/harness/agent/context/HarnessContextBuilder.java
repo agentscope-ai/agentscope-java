@@ -423,7 +423,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     items,
                                     transforms,
                                     validation);
-                    rc.put(ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + callId, manifest);
+                    putManifest(rc, callId, manifest);
                     if (validationError != null) throw validationError;
                     // Agent calls serialize access to state. Recheck the snapshot after
                     // asynchronous work;
@@ -435,16 +435,12 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                 || !Objects.equals(
                                         state.getPlanModeContext().getCurrentPlanFile(),
                                         snapshot.planFile())) {
-                            rc.put(
-                                    ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + callId,
-                                    manifest.withValidation("state_conflict"));
+                            putManifest(rc, callId, manifest.withValidation("state_conflict"));
                             throw new ConcurrentModificationException(
                                     "Task or plan changed during context preparation");
                         }
                         if (!state.contextMutable().equals(original)) {
-                            rc.put(
-                                    ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + callId,
-                                    manifest.withValidation("history_conflict"));
+                            putManifest(rc, callId, manifest.withValidation("history_conflict"));
                             throw new ConcurrentModificationException(
                                     "History changed during context preparation");
                         }
@@ -841,5 +837,23 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         }
         if (!pending.isEmpty())
             throw new IllegalArgumentException("Unresolved tool calls in model input");
+    }
+
+    /**
+     * Stores the manifest plus its scalar view (token estimate, transforms, validation) so
+     * observers that cannot reach the manifest type — e.g. core-side tracing middleware — can
+     * still see the post-preparation context on the model-call start event (#4269).
+     */
+    private static void putManifest(RuntimeContext rc, String callId, ContextManifest manifest) {
+        rc.put(ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + callId, manifest);
+        rc.put(
+                ModelRequestPreparer.PREPARED_TOKENS_ATTRIBUTE_PREFIX + callId,
+                manifest.estimatedInputTokens());
+        rc.put(
+                ModelRequestPreparer.PREPARED_TRANSFORMS_ATTRIBUTE_PREFIX + callId,
+                String.join(",", manifest.transforms()));
+        rc.put(
+                ModelRequestPreparer.PREPARED_VALIDATION_ATTRIBUTE_PREFIX + callId,
+                manifest.validation());
     }
 }
