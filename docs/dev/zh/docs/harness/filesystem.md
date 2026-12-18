@@ -96,6 +96,47 @@ HarnessAgent agent = HarnessAgent.builder()
 
 这种模式**不提供 shell**——故意的：要 shell 请用模式 2（沙箱）或 3（本机）。
 
+#### Store 查询与 PostgreSQL 前缀索引
+
+`BaseStore.listKeys(namespace, prefix, limit, offset)` 列出一个命名空间内的匹配键。
+`getMany(namespace, keys)` 按请求顺序返回存在的条目。自定义 Store 可以沿用默认实现，
+其中默认的列键仍通过 `search` 读取文件值。
+
+原先会搜索子命名空间的内置 Store，现在只查询指定命名空间。覆盖过旧 `storeSearch`
+SQL 的自定义 JDBC 方言，如需定制精确命名空间查询，请改为覆盖 `storeSearchExact`；
+新方法接收的是命名空间原值，而非 `LIKE` 匹配模式。
+
+专用 JDBC 扩展（`agentscope-extensions-mysql`）应覆盖 `getSearchExactSql`，
+而非旧 `getSearchSql`；它同样接收命名空间原值。JDBC 批读沿用数据库单条读取的匹配规则，
+返回请求中的键拼写，并保留重复项。专用 `PostgresBaseStore` 也遵循该规则，包括存量键列使用
+大小写不敏感排序规则时。
+内置 SQL 方言在分页前按字面前缀匹配，保留键列的排序顺序。两个 MySQL JDBC 入口即使使用
+较窄的连接字符集，列键时也返回库中实际的拼写；其他操作沿用原有编码规则。
+
+MongoDB 的单条读取、批读、搜索、写入和删除统一使用 simple（二进制）排序规则比较地址。
+即使集合默认使用其他排序规则，大小写别名也不再匹配已有地址。
+存量非 simple 唯一索引仍可能拒绝别名插入；明确返回重复键错误时，原条目保持不变。
+即使旧版 CAS 改写过元数据中的地址拼写，读取仍以不可变地址为准。初始化需要 `listIndexes`；
+非 simple 集合还需要一个 simple 地址索引（`createIndex` 权限及额外空间和写入成本）。
+该辅助索引冲突时初始化失败；原命名空间/键索引沿用既有迁移策略。
+
+Redis 沿用 `[]` 与 `[""]` 共享地址的历史布局。列键每页只发一次有序集合范围请求，
+较大的偏移量仍需服务端遍历。若条目哈希被独立过期或淘汰，`getMany` 会跳过它。
+页面含有格式无效的索引成员时会明确报错；读取不会修复索引。
+
+专用 `PostgresBaseStore` 按前缀范围查询。存量表没有前缀索引时仍可打开，
+但数据库可能扫描更多记录。请使用实际的 schema 和表名，在事务外添加索引：
+
+```sql
+CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
+    ON agentscope_store (namespace_path, item_key COLLATE pg_catalog."C");
+```
+
+`initializeSchema(true)` 创建新存储表时会同时创建前缀索引。存量表的索引请通过显式迁移管理。
+PostgreSQL JDBC 方言（`PostgresDialect` 与 legacy 的 `PostgresJdbcStoreDialect`）的 JDBC 存储表
+使用相同的键范围条件和等价的表达式索引（`(namespace_path, (item_key::text) COLLATE pg_catalog."C")`），
+索引语句见 JDBC 集成文档。
+
 #### `BaseStore` 可用实现
 
 | 实现 | 说明 |

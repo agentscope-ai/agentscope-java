@@ -17,6 +17,7 @@ package io.agentscope.extensions.jdbc.dialect.vendor;
 
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -31,6 +32,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -50,6 +52,97 @@ public class PostgresDialect extends AbstractJdbcDialect {
     // ------------------------------------------------------------------
     //  StoreDialect
     // ------------------------------------------------------------------
+
+    @Override
+    public boolean storeRequiresPointReadsForBatch(DataSource dataSource) {
+        // A projected parameter can resolve to text; a point predicate can infer citext.
+        try (var conn = dataSource.getConnection();
+                var stmt = conn.createStatement();
+                var rows =
+                        stmt.executeQuery(
+                                "SELECT item_key FROM " + storeTableName() + " WHERE 1=0")) {
+            return "citext".equals(rows.getMetaData().getColumnTypeName(1));
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read key type for " + storeTableName(), e);
+        }
+    }
+
+    private static final String PREFIX_KEY = "item_key::text COLLATE pg_catalog.\"C\"";
+
+    /**
+     * Lists keys under a prefix without a connection. Uses the key range when the prefix has an
+     * ASCII successor; otherwise falls back to {@code LIKE} because a non-ASCII upper bound may
+     * not exist or may not be representable in the server encoding. The connection-aware overload
+     * can use the range for Unicode prefixes when both server and client encodings are UTF-8.
+     */
+    @Override
+    public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
+        String prefix = keyPrefix == null ? "" : keyPrefix;
+        String upper = KeyPrefixes.upperBound(prefix);
+        return listKeysSql(
+                namespacePath, prefix, hasAsciiSuccessor(prefix) ? upper : null, limit, offset);
+    }
+
+    /**
+     * Lists keys under a prefix, probing the connection's server and client encodings before
+     * using the key range for Unicode prefixes. The range predicate compares text in {@code "C"}
+     * order, while pagination keeps the key column's original collation.
+     */
+    @Override
+    public BoundSql storeListKeys(
+            Connection connection, String namespacePath, String keyPrefix, int limit, int offset)
+            throws SQLException {
+        String prefix = keyPrefix == null ? "" : keyPrefix;
+        String upper = KeyPrefixes.upperBound(prefix);
+        // Unicode ranges need a UTF-8 server and a client that can send the upper bound losslessly.
+        if (upper != null && !hasAsciiSuccessor(prefix)) {
+            try (var statement = connection.createStatement();
+                    var row =
+                            statement.executeQuery(
+                                    "SELECT current_setting('server_encoding') = 'UTF8'"
+                                            + " AND current_setting('client_encoding') = 'UTF8'")) {
+                if (!row.next() || !row.getBoolean(1)) {
+                    upper = null;
+                }
+            }
+        }
+        return listKeysSql(namespacePath, prefix, upper, limit, offset);
+    }
+
+    private static boolean hasAsciiSuccessor(String prefix) {
+        return !prefix.isEmpty() && prefix.charAt(prefix.length() - 1) < 0x7f;
+    }
+
+    private BoundSql listKeysSql(
+            String namespace, String prefix, String upper, int limit, int offset) {
+        String select = "SELECT item_key FROM " + storeTableName() + " WHERE namespace_path = ?";
+        String page = " ORDER BY item_key LIMIT ? OFFSET ?";
+        if (prefix.isEmpty()) {
+            return new BoundSql(select + page, namespace, limit, offset);
+        }
+        if (upper != null) {
+            // The range compares keys bytewise; pagination keeps the key column's collation.
+            return new BoundSql(
+                    select + " AND " + PREFIX_KEY + " >= ? AND " + PREFIX_KEY + " < ?" + page,
+                    namespace,
+                    prefix,
+                    upper,
+                    limit,
+                    offset);
+        }
+        return new BoundSql(
+                select
+                        + " AND "
+                        + PREFIX_KEY
+                        + " LIKE ? ESCAPE '"
+                        + storeLikeEscapeChar()
+                        + "'"
+                        + page,
+                namespace,
+                likePattern(prefix),
+                limit,
+                offset);
+    }
 
     @Override
     public List<String> storeCreateTableDdls() {

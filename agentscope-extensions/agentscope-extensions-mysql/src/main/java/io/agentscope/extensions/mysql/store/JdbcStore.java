@@ -18,7 +18,7 @@ package io.agentscope.extensions.mysql.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
-import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -27,6 +27,7 @@ import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -57,12 +58,9 @@ import org.slf4j.LoggerFactory;
  *
  * <h2>Namespace encoding</h2>
  *
- * <p>To preserve the prefix-search behaviour of {@link InMemoryStore},
- * the namespace components are joined with the ASCII unit-separator {@code 0x1F} and stored with a
- * trailing separator. Searching by namespace {@code [a, b]} translates into
- * {@code WHERE namespace_path LIKE 'ab%' ESCAPE '!'}, which matches both that exact
- * namespace and any deeper sub-namespace. Namespace segments that contain {@code 0x1F} are
- * rejected.
+ * <p>The namespace components are joined with the ASCII unit-separator {@code 0x1F} and stored
+ * with a trailing separator, so one namespace is one exact {@code namespace_path} value and a
+ * child namespace is a different key. Segments containing {@code 0x1F} are rejected.
  *
  * <h2>CAS</h2>
  *
@@ -85,12 +83,13 @@ public class JdbcStore implements BaseStore {
     /** Default table name used when the builder is not customised. */
     public static final String DEFAULT_TABLE_NAME = "agentscope_store";
 
-    private static final Pattern VALID_TABLE_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    static final Pattern VALID_TABLE_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
     private final DataSource dataSource;
     private final JdbcStoreDialect dialect;
     private final ObjectMapper objectMapper;
     private final String tableName;
+    private volatile Boolean pointReadsForBatch;
 
     // Pre-resolved SQL (table name substituted in once)
     private final String selectSql;
@@ -110,7 +109,7 @@ public class JdbcStore implements BaseStore {
         this.insertSql = String.format(dialect.getInsertSql(), tableName);
         this.casUpdateSql = String.format(dialect.getCasUpdateSql(), tableName);
         this.deleteSql = String.format(dialect.getDeleteSql(), tableName);
-        this.searchSql = String.format(dialect.getSearchSql(), tableName);
+        this.searchSql = String.format(dialect.getSearchExactSql(), tableName);
         if (b.initializeSchema) {
             initializeSchema();
         }
@@ -180,6 +179,11 @@ public class JdbcStore implements BaseStore {
     }
 
     @Override
+    public boolean supportsNativeKeyListing() {
+        return true;
+    }
+
+    @Override
     public boolean putIfVersion(
             List<String> namespace, String key, Map<String, Object> value, long expectedVersion) {
         validateKey(key);
@@ -229,11 +233,11 @@ public class JdbcStore implements BaseStore {
             return List.of();
         }
         int safeOffset = Math.max(offset, 0);
-        String pattern = likePrefixPattern(namespace);
+        String nsPath = namespacePath(namespace);
         List<StoreItem> result = new ArrayList<>();
         try (Connection c = dataSource.getConnection();
                 PreparedStatement ps = c.prepareStatement(searchSql)) {
-            ps.setString(1, pattern);
+            ps.setString(1, nsPath);
             ps.setInt(2, limit);
             ps.setInt(3, safeOffset);
             try (ResultSet rs = ps.executeQuery()) {
@@ -248,6 +252,88 @@ public class JdbcStore implements BaseStore {
             throw new IllegalStateException("JdbcStore search failed", e);
         }
         return result;
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String ns = namespacePath(namespace);
+        String literalPrefix = prefix == null ? "" : prefix;
+        List<String> result = new ArrayList<>();
+        try (Connection c = dataSource.getConnection()) {
+            var query = dialect.listKeysQuery(c, ns, literalPrefix);
+            try (PreparedStatement ps = c.prepareStatement(String.format(query.sql(), tableName))) {
+                int index = 1;
+                for (Object parameter : query.parameters()) {
+                    if (parameter instanceof byte[] bytes) {
+                        ps.setBytes(index++, bytes);
+                    } else {
+                        ps.setObject(index++, parameter);
+                    }
+                }
+                ps.setInt(index++, limit);
+                ps.setInt(index, Math.max(offset, 0));
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        result.add(dialect.listedKey(rs));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("JdbcStore listKeys failed", e);
+        }
+        return result;
+    }
+
+    @Override
+    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return List.of();
+        }
+        Boolean pointReads = pointReadsForBatch;
+        if (pointReads == null) {
+            pointReads = dialect.requiresPointReadsForBatch(dataSource, tableName);
+            pointReadsForBatch = pointReads;
+        }
+        if (pointReads) {
+            return BaseStore.super.getMany(
+                    namespace, keys.stream().filter(key -> key != null && !key.isEmpty()).toList());
+        }
+        List<StoreItem> result = new ArrayList<>(keys.size());
+        for (List<String> batch : KeyBatches.of(keys)) {
+            result.addAll(readChunk(namespace, batch));
+        }
+        return result;
+    }
+
+    private List<StoreItem> readChunk(List<String> namespace, List<String> keys) {
+        var query = dialect.batchSelect(tableName, namespacePath(namespace), keys);
+        Map<String, StoreItem> found = new HashMap<>();
+        try (Connection c = dataSource.getConnection();
+                PreparedStatement ps = c.prepareStatement(query.sql())) {
+            dialect.bindBatchParameters(ps, query.parameters());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String key = dialect.batchResultKey(rs, keys);
+                    found.put(
+                            key,
+                            new StoreItem(
+                                    key, deserialize(dialect.batchResultJson(rs)), rs.getLong(3)));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("JdbcStore getMany failed", e);
+        }
+        List<StoreItem> ordered = new ArrayList<>(found.size());
+        for (String key : keys) {
+            StoreItem item = found.get(key);
+            if (item != null) {
+                ordered.add(item);
+            }
+        }
+        return ordered;
     }
 
     @Override
@@ -304,19 +390,6 @@ public class JdbcStore implements BaseStore {
             }
             sb.append(segment).append(NS_SEPARATOR);
         }
-        return sb.toString();
-    }
-
-    private String likePrefixPattern(List<String> namespace) {
-        char esc = dialect.getLikeEscapeChar();
-        StringBuilder sb = new StringBuilder();
-        for (char ch : namespacePath(namespace).toCharArray()) {
-            if (ch == esc || ch == '%' || ch == '_') {
-                sb.append(esc);
-            }
-            sb.append(ch);
-        }
-        sb.append('%');
         return sb.toString();
     }
 

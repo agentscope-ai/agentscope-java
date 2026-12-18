@@ -97,6 +97,54 @@ HarnessAgent agent = HarnessAgent.builder()
 
 This mode **does not provide shell** — on purpose: for shell, use mode 2 (sandbox) or 3 (local).
 
+#### Store queries and PostgreSQL prefix index
+
+`BaseStore.listKeys(namespace, prefix, limit, offset)` lists keys in one namespace.
+`getMany(namespace, keys)` returns existing items in the requested order. Custom stores can
+keep the default methods; the default key listing still uses `search` and reads values.
+
+Built-in stores that previously searched descendant namespaces now search the requested
+namespace. Custom JDBC dialects that override the old `storeSearch` SQL should override
+`storeSearchExact` to customize the new exact-namespace query. The new hook takes a literal
+namespace, not a `LIKE` pattern.
+
+For the dedicated JDBC extension (`agentscope-extensions-mysql`), override
+`getSearchExactSql` instead of the legacy `getSearchSql`; it also takes a literal namespace.
+JDBC batch reads preserve the database's point-read matching rules and return the requested
+key spelling, including repeated keys. This also applies to the dedicated `PostgresBaseStore`
+when the existing key column uses a case-insensitive collation.
+The built-in SQL dialects match literal key prefixes before pagination, preserving the
+column's sort order. On MySQL both JDBC stores list the stored spelling even when the
+connection uses a narrower character set. Other operations retain their existing encoding rules.
+
+MongoDB uses simple (binary) collation for address comparisons in point reads, batch reads,
+searches, writes and deletes. Case aliases no longer match an existing address in a collection
+with a non-simple default collation. Existing non-simple unique indexes can still reject an
+alias insert. Reads use the immutable address even if an older CAS changed its spelling in
+the metadata. Initialization needs `listIndexes`; non-simple collections also need a simple
+address index (`createIndex`, extra storage and write cost). Conflicts on this auxiliary
+index fail initialization; migration of the original namespace/key index is unchanged.
+
+Redis retains its historical shared address for `[]` and `[""]`. Listing reads the sorted-set
+index in one range request per page. A deep offset still costs server-side traversal.
+If a hash is independently expired or evicted, `getMany` skips it. A page containing a
+malformed index member fails explicitly; reads do not repair the index.
+
+The dedicated `PostgresBaseStore` uses a prefix range query. An existing table can still
+open without the prefix index, but the database may scan more rows. Add the index using
+your actual schema and table name, outside a transaction:
+
+```sql
+CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
+    ON agentscope_store (namespace_path, item_key COLLATE pg_catalog."C");
+```
+
+`initializeSchema(true)` creates the prefix index when it creates a fresh store table.
+Manage indexes on existing tables through explicit migrations. The PostgreSQL JDBC dialects
+(`PostgresDialect` and the legacy `PostgresJdbcStoreDialect`) use the same key range with an
+equivalent expression index (`(namespace_path, (item_key::text) COLLATE pg_catalog."C")`); see the
+JDBC guide for the index statement.
+
 #### Available `BaseStore` implementations
 
 | Implementation | Description |

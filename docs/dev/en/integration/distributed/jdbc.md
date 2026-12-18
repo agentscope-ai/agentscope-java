@@ -104,6 +104,19 @@ BaseStore store = JdbcStore.builder(dataSource)
 ALTER TABLE agentscope_store ALTER COLUMN item_key TYPE VARCHAR(2048);
 ```
 
+**PostgreSQL key listing index**: `listKeys` uses a bytewise range when the final character has an ASCII successor, or when a safe Unicode upper bound exists and both server and client encodings are UTF-8. Other prefixes use literal `LIKE` matching. Output follows the key column's sort order. Both JDBC dialects use the following expression index, including for `citext` keys. If you do not already have an index with this definition, add it outside a transaction. For another table, replace both the table name and the index name; index names must be unique within the schema.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS agentscope_store_jdbc_key_prefix_idx
+    ON agentscope_store (namespace_path, (item_key::text) COLLATE pg_catalog."C");
+```
+
+**SQLite key listing**: UTF-8 databases use a binary range when the prefix has a safe upper bound.
+The default composite primary key supports this range. If your key column uses a different
+collation, such as `NOCASE`, a matching index on `(namespace_path, item_key COLLATE BINARY)`
+is needed to narrow the index scan by key. Other encodings or prefixes without a safe upper bound
+use the byte-comparison fallback.
+
 ### 3. JdbcSnapshotSpec
 
 Sandbox snapshots stored as BLOBs (LONGBLOB on MySQL, BYTEA on PostgreSQL).
