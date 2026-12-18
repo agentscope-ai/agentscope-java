@@ -30,6 +30,7 @@ import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
@@ -803,6 +804,261 @@ class ConversationCompactorTest {
                         .block();
 
         assertTrue(result.isEmpty());
+    }
+
+    /**
+     * Verifies that ThinkingBlock chunks are ignored and excluded from the summary body while
+     * accompanying summary text is accepted.
+     */
+    @Test
+    void compactIfNeeded_acceptsSummaryWithThinkingBlocksAndExcludesReasoningFromSummary() {
+        Model model =
+                streamedSummaryModel(
+                        ChatResponse.builder()
+                                .id("thinking-1")
+                                .content(
+                                        List.of(
+                                                ThinkingBlock.builder()
+                                                        .thinking("INTERNAL_THOUGHT_1")
+                                                        .build()))
+                                .build(),
+                        ChatResponse.builder()
+                                .id("mixed-2")
+                                .content(
+                                        List.of(
+                                                ThinkingBlock.builder()
+                                                        .thinking("INTERNAL_THOUGHT_2")
+                                                        .build(),
+                                                TextBlock.builder()
+                                                        .text("VALID_THINKING_SUMMARY")
+                                                        .build()))
+                                .build(),
+                        ChatResponse.builder()
+                                .id("finish-3")
+                                .content(List.of())
+                                .finishReason("stop")
+                                .build());
+        ConversationCompactor compactor =
+                new ConversationCompactor(model, new MemoryFlushManager(null, null));
+
+        List<Msg> compacted =
+                compactor
+                        .compactIfNeeded(
+                                mock(RuntimeContext.class),
+                                compactableMessages(),
+                                config(true),
+                                "agent",
+                                "s")
+                        .block()
+                        .orElseThrow();
+
+        String summaryText = text(compacted.get(0));
+        assertTrue(summaryText.contains("VALID_THINKING_SUMMARY"));
+        assertFalse(summaryText.contains("INTERNAL_THOUGHT_1"));
+        assertFalse(summaryText.contains("INTERNAL_THOUGHT_2"));
+        assertEquals(List.of("TAIL_1", "TAIL_2"), texts(compacted.subList(1, compacted.size())));
+    }
+
+    /**
+     * Verifies that reasoning-only output and null-text TextBlocks paired with ThinkingBlock are
+     * rejected as empty summaries rather than synthesizing "null".
+     */
+    @Test
+    void compactIfNeeded_rejectsReasoningOnlySummaryAndNullTextBlock() {
+        Model reasoningOnly =
+                streamedSummaryModel(
+                        ChatResponse.builder()
+                                .id("thinking-only")
+                                .content(
+                                        List.of(
+                                                ThinkingBlock.builder()
+                                                        .thinking("REASONING_ONLY")
+                                                        .build()))
+                                .finishReason("stop")
+                                .build());
+        Model thinkingWithNullText =
+                streamedSummaryModel(
+                        ChatResponse.builder()
+                                .id("thinking-null-text")
+                                .content(
+                                        List.of(
+                                                ThinkingBlock.builder()
+                                                        .thinking("REASONING_BEFORE_NULL")
+                                                        .build(),
+                                                TextBlock.builder().text(null).build()))
+                                .finishReason("stop")
+                                .build());
+
+        for (Model model : List.of(reasoningOnly, thinkingWithNullText)) {
+            ConversationCompactor compactor =
+                    new ConversationCompactor(model, new MemoryFlushManager(null, null));
+            Optional<List<Msg>> result =
+                    compactor
+                            .compactIfNeeded(
+                                    mock(RuntimeContext.class),
+                                    compactableMessages(),
+                                    config(true),
+                                    "agent",
+                                    "s")
+                            .block();
+            assertTrue(result.isEmpty());
+        }
+    }
+
+    /**
+     * Verifies that null-text TextBlocks do not inject literal "null" into an otherwise valid
+     * summary stream.
+     */
+    @Test
+    void compactIfNeeded_ignoresNullTextBlockAlongsideValidSummaryText() {
+        Model model =
+                streamedSummaryModel(
+                        ChatResponse.builder()
+                                .id("null-text")
+                                .content(List.of(TextBlock.builder().text(null).build()))
+                                .build(),
+                        ChatResponse.builder()
+                                .id("clean-text")
+                                .content(List.of(TextBlock.builder().text("CLEAN_SUMMARY").build()))
+                                .finishReason("stop")
+                                .build());
+        ConversationCompactor compactor =
+                new ConversationCompactor(model, new MemoryFlushManager(null, null));
+
+        List<Msg> compacted =
+                compactor
+                        .compactIfNeeded(
+                                mock(RuntimeContext.class),
+                                compactableMessages(),
+                                config(true),
+                                "agent",
+                                "s")
+                        .block()
+                        .orElseThrow();
+
+        String summaryText = text(compacted.get(0));
+        assertTrue(summaryText.contains("CLEAN_SUMMARY"));
+        assertFalse(summaryText.contains("null"));
+    }
+
+    /**
+     * Verifies that ThinkingBlock combined with either ToolUseBlock or ToolResultBlock is still
+     * rejected.
+     */
+    @Test
+    void compactIfNeeded_rejectsThinkingCombinedWithToolBlocks() {
+        Model withToolUse =
+                streamedSummaryModel(
+                        ChatResponse.builder()
+                                .id("thinking-tool-use")
+                                .content(
+                                        List.of(
+                                                ThinkingBlock.builder()
+                                                        .thinking("THINKING")
+                                                        .build(),
+                                                ToolUseBlock.builder()
+                                                        .id("call-1")
+                                                        .name("search")
+                                                        .input(Map.of())
+                                                        .build(),
+                                                TextBlock.builder().text("PARTIAL_TEXT").build()))
+                                .finishReason("tool_calls")
+                                .build());
+        Model withToolResult =
+                streamedSummaryModel(
+                        ChatResponse.builder()
+                                .id("thinking-tool-result")
+                                .content(
+                                        List.of(
+                                                ThinkingBlock.builder()
+                                                        .thinking("THINKING")
+                                                        .build(),
+                                                ToolResultBlock.builder()
+                                                        .id("call-1")
+                                                        .name("search")
+                                                        .output(
+                                                                TextBlock.builder()
+                                                                        .text("RESULT")
+                                                                        .build())
+                                                        .build(),
+                                                TextBlock.builder().text("PARTIAL_TEXT").build()))
+                                .finishReason("stop")
+                                .build());
+
+        for (Model model : List.of(withToolUse, withToolResult)) {
+            ConversationCompactor compactor =
+                    new ConversationCompactor(model, new MemoryFlushManager(null, null));
+            Optional<List<Msg>> result =
+                    compactor
+                            .compactIfNeeded(
+                                    mock(RuntimeContext.class),
+                                    compactableMessages(),
+                                    config(true),
+                                    "agent",
+                                    "s")
+                            .block();
+            assertTrue(result.isEmpty());
+        }
+    }
+
+    /**
+     * Verifies that output-limit truncation is detected even when {@code finishReason="incomplete"}
+     * and {@code openai.response.incomplete_reason="max_output_tokens"} arrive in separate chunks
+     * in either order.
+     */
+    @Test
+    void compactIfNeeded_rejectsOutputLimitWhenIncompleteMetadataArrivesInSeparateChunk() {
+        ChatResponse textChunk =
+                ChatResponse.builder()
+                        .id("text")
+                        .content(List.of(TextBlock.builder().text("PARTIAL_SUMMARY").build()))
+                        .build();
+        ChatResponse incompleteChunk =
+                ChatResponse.builder()
+                        .id("incomplete")
+                        .content(List.of())
+                        .finishReason("incomplete")
+                        .build();
+        ChatResponse metadataChunk =
+                ChatResponse.builder()
+                        .id("metadata")
+                        .content(List.of())
+                        .metadata(Map.of("openai.response.incomplete_reason", "max_output_tokens"))
+                        .build();
+
+        Model reasonThenMetadata = streamedSummaryModel(textChunk, incompleteChunk, metadataChunk);
+        Model metadataThenReason = streamedSummaryModel(textChunk, metadataChunk, incompleteChunk);
+
+        for (Model model : List.of(reasonThenMetadata, metadataThenReason)) {
+            ConversationCompactor compactor =
+                    new ConversationCompactor(model, new MemoryFlushManager(null, null));
+            Optional<List<Msg>> result =
+                    compactor
+                            .compactIfNeeded(
+                                    mock(RuntimeContext.class),
+                                    compactableMessages(),
+                                    config(true),
+                                    "agent",
+                                    "s")
+                            .block();
+            assertTrue(result.isEmpty());
+        }
+    }
+
+    /** Creates a summary model that emits the given streamed response chunks in order. */
+    private static Model streamedSummaryModel(ChatResponse... chunks) {
+        return new Model() {
+            @Override
+            public Flux<ChatResponse> stream(
+                    List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                return Flux.fromArray(chunks);
+            }
+
+            @Override
+            public String getModelName() {
+                return "streamed-summary";
+            }
+        };
     }
 
     /** Verifies that a complete smaller stop-reason summary replaces the conversation. */
