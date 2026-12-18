@@ -29,6 +29,7 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
+import io.agentscope.core.model.FinishedReason;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -662,5 +663,96 @@ class ReasoningContextTest {
 
         assertTrue(emitted.isEmpty());
         assertNull(context.buildFinalMessage());
+    }
+
+    @Test
+    @DisplayName("Should normalize the provider finish reason into the final message metadata")
+    void testNormalizedFinishReasonInFinalMessage() {
+        assertEquals(FinishedReason.COMPLETED, context.getFinishedReason());
+        assertNull(context.getFinishReason());
+
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(List.of(TextBlock.builder().text("cut off").build()))
+                        .finishReason("max_tokens")
+                        .build());
+        Msg msg = context.buildFinalMessage();
+
+        assertNotNull(msg);
+        assertEquals("max_tokens", context.getFinishReason());
+        assertEquals(FinishedReason.LENGTH, context.getFinishedReason());
+        assertEquals("length", msg.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
+        assertEquals(Boolean.TRUE, msg.getMetadata().get(MessageMetadataKeys.OUTPUT_LIMIT_REACHED));
+    }
+
+    @Test
+    @DisplayName("Should report content filters without marking the output as truncated")
+    void testContentFilterFinishReason() {
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(List.of(TextBlock.builder().text("partial").build()))
+                        .finishReason("content_filter")
+                        .build());
+        Msg msg = context.buildFinalMessage();
+
+        assertNotNull(msg);
+        assertEquals(FinishedReason.CONTENT_FILTER, context.getFinishedReason());
+        assertEquals("content_filter", msg.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
+        assertFalse(msg.getMetadata().containsKey(MessageMetadataKeys.OUTPUT_LIMIT_REACHED));
+    }
+
+    @Test
+    @DisplayName("Should record interruption unless the provider already reported a filter")
+    void testMarkInterruptedSemantics() {
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(List.of(TextBlock.builder().text("partial").build()))
+                        .finishReason("length")
+                        .build());
+        context.markInterrupted();
+        Msg msg = context.buildFinalMessage();
+
+        assertNotNull(msg);
+        assertEquals(FinishedReason.INTERRUPTED, context.getFinishedReason());
+        assertEquals("interrupted", msg.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
+        assertFalse(msg.getMetadata().containsKey(MessageMetadataKeys.OUTPUT_LIMIT_REACHED));
+
+        ReasoningContext filtered = new ReasoningContext("TestAgent");
+        filtered.processChunk(
+                ChatResponse.builder()
+                        .id("msg-2")
+                        .content(List.of(TextBlock.builder().text("filtered").build()))
+                        .finishReason("refusal")
+                        .build());
+        filtered.markInterrupted();
+        assertEquals(FinishedReason.CONTENT_FILTER, filtered.getFinishedReason());
+    }
+
+    @Test
+    @DisplayName("Should normalize against metadata that arrives after the finish reason chunk")
+    void testLateMetadataStillNormalizesFinishReason() {
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(List.of(TextBlock.builder().text("cut off").build()))
+                        .finishReason("incomplete")
+                        .build());
+        assertEquals(FinishedReason.COMPLETED, context.getFinishedReason());
+
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(List.of())
+                        .metadata(Map.of("openai.response.incomplete_reason", "max_output_tokens"))
+                        .build());
+        Msg msg = context.buildFinalMessage();
+
+        assertNotNull(msg);
+        assertEquals(FinishedReason.LENGTH, context.getFinishedReason());
+        assertEquals("length", msg.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
+        assertEquals(Boolean.TRUE, msg.getMetadata().get(MessageMetadataKeys.OUTPUT_LIMIT_REACHED));
     }
 }

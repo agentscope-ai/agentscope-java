@@ -321,7 +321,7 @@ sequenceDiagram
 
 **ModelCallStartEvent** — 模型 API 调用开始（带 `modelName`）。
 
-    **ModelCallEndEvent** — 模型 API 调用完成（带 `inputTokens` / `outputTokens`）。
+    **ModelCallEndEvent** — 包含 token 用量、服务商提供的原始 `finishReason`（若有），以及归一化后的 `finishedReason`（`COMPLETED`、`LENGTH`、`CONTENT_FILTER` 或 `INTERRUPTED`）。事件订阅仍有效时，主动打断 Agent 可以结束正在等待输出的模型流；取消订阅本身不会向该订阅者发送结束事件。
 
 </Accordion>
 
