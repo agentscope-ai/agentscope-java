@@ -34,8 +34,14 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.Model;
 import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.InMemoryAgentStateStore;
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.gateway.SubagentGatewayBridge;
+import io.agentscope.harness.agent.memory.MemoryBackgroundTasks;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
@@ -43,6 +49,9 @@ import io.agentscope.harness.agent.subagent.task.BackgroundTask;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.TaskRunSpec;
 import io.agentscope.harness.agent.subagent.task.TaskStatus;
+import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -60,6 +69,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 class AgentSpawnToolLifecycleTest {
@@ -197,6 +208,88 @@ class AgentSpawnToolLifecycleTest {
             assertTrue(state.getToolContext().getSpawnRegistry().isEmpty());
         } finally {
             completion.complete(reply("cleanup"));
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void cancellingOneShotStopsModelAndDrainsPendingMemory(@TempDir Path root) throws Exception {
+        var subscribed = new CountDownLatch(1);
+        var stopped = new CountDownLatch(1);
+        var model = mock(Model.class);
+        when(model.getModelName()).thenReturn("worker");
+        when(model.stream(anyList(), any(), any()))
+                .thenReturn(
+                        Flux.<ChatResponse>never()
+                                .doOnSubscribe(s -> subscribed.countDown())
+                                .doOnCancel(stopped::countDown));
+        var child =
+                HarnessAgent.builder()
+                        .name("worker")
+                        .workspace(root)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .journalEnabled(false)
+                        .model(model)
+                        .build();
+        var context = context("owner", "parent");
+        var workspace = new WorkspaceManager(root, new LocalFilesystem(root), null);
+        var repository = WorkspaceTaskRepository.forTests(workspace, "parent");
+        var settled = new CompletableFuture<TaskStatus>();
+        repository.setCompletionCallback(
+                (TaskRepository.TaskSettledCallback)
+                        (rc, id, agent, session, status, result, error, wake) ->
+                                settled.complete(status));
+        String ledger = "memory/2026-01-01.md";
+        workspace.writeMemoryFileUtf8(context, ledger, "old\n");
+        try (var tool = new AgentSpawnTool(manager(rc -> child, false), repository, 0)) {
+            var state = context.getAgentState();
+            String spawn =
+                    textOf(
+                            tool.agentSpawn(context, state, "worker", "task", false, null, 0, null)
+                                    .block(BLOCK_TIMEOUT));
+            String id = valueAfter(spawn, "task_id: ");
+            var task = repository.getTask(context, "parent", id);
+            assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+
+            // 阻塞完成监听器，让执行模型的工作线程先释放一次性租约。
+            var listenerStarted = new CountDownLatch(1);
+            var releaseListener = new CompletableFuture<Void>();
+            task.whenComplete(
+                    (result, error) -> {
+                        listenerStarted.countDown();
+                        releaseListener.orTimeout(10, TimeUnit.SECONDS).join();
+                    });
+            var allowWrite = new CompletableFuture<Void>();
+            MemoryBackgroundTasks.begin();
+            var write =
+                    allowWrite
+                            .thenRunAsync(
+                                    () ->
+                                            workspace.appendMemoryFileUtf8(
+                                                    context, ledger, "pending\n"))
+                            .whenComplete((ignored, error) -> MemoryBackgroundTasks.end());
+            var cancel =
+                    CompletableFuture.supplyAsync(
+                            () -> repository.cancelTask(context, "parent", id));
+            try {
+                assertTrue(listenerStarted.await(5, TimeUnit.SECONDS));
+                assertTrue(
+                        stopped.await(5, TimeUnit.SECONDS), "listener delayed model cancellation");
+                // 模型停止后才允许写入。任务结算时就重新打开工作区，不能先等待写入完成。
+                allowWrite.completeOnTimeout(null, 250, TimeUnit.MILLISECONDS);
+                assertEquals(TaskStatus.CANCELLED, settled.get(5, TimeUnit.SECONDS));
+                assertEquals(TaskStatus.CANCELLED, task.getTaskStatus());
+                try (var reopened = new WorkspaceManager(root, new LocalFilesystem(root), null)) {
+                    assertEquals("old\npending\n", reopened.readMemoryFileUtf8(context, ledger));
+                }
+            } finally {
+                releaseListener.complete(null);
+                allowWrite.complete(null);
+                write.get(5, TimeUnit.SECONDS);
+            }
+            assertTrue(cancel.get(5, TimeUnit.SECONDS));
+        } finally {
+            repository.shutdown();
         }
     }
 
