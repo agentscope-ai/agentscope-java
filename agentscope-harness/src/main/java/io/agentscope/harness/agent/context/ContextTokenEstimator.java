@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.context;
 
+import io.agentscope.core.formatter.ResponseFormat;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
@@ -22,10 +23,20 @@ import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ModelCallInput;
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.util.JsonUtils;
 import java.util.List;
 
-/** Replace with an adapter-specific tokenizer when available. Estimates are not provider usage. */
+/**
+ * Replace with an adapter-specific tokenizer when available. Estimates are not provider usage.
+ *
+ * <p>Text is counted per Unicode category: ASCII at {@code 2.5} characters per token, BMP
+ * non-ASCII (CJK and other multi-byte scripts) at one token per character, and supplementary code
+ * points (emoji and rare scripts) at two tokens each. The result is never lower than the uniform
+ * {@code length / 2.5} baseline it replaces. A structured-output response format that travels with
+ * the request — including one supplied by the model's default options — is priced as part of the
+ * input surface.
+ */
 @FunctionalInterface
 public interface ContextTokenEstimator {
     Estimate estimate(ModelCallInput input);
@@ -56,8 +67,12 @@ public interface ContextTokenEstimator {
         return new ContextTokenEstimator() {
             @Override
             public Estimate estimate(ModelCallInput input) {
-                return new Estimate(
-                        messages(input) + tools(input), "mixed-text-2.5chars-media-2048-v1", false);
+                long count = messages(input) + tools(input);
+                ResponseFormat responseFormat = effectiveResponseFormat(input);
+                if (responseFormat != null) {
+                    count += 16 + text(JsonUtils.getJsonCodec().toJson(responseFormat));
+                }
+                return new Estimate(count, "mixed-ascii2.5-cjk1-supp2-media-2048-v1", false);
             }
 
             @Override
@@ -65,6 +80,15 @@ public interface ContextTokenEstimator {
                 return messages(input);
             }
         };
+    }
+
+    /** Reads the response format the provider will actually send after applying model defaults. */
+    private static ResponseFormat effectiveResponseFormat(ModelCallInput input) {
+        GenerateOptions options =
+                input.model() == null
+                        ? input.options()
+                        : input.model().resolveOptions(input.options());
+        return options == null ? null : options.getResponseFormat();
     }
 
     private static ModelCallInput messagesOnly(ModelCallInput input, List<Msg> messages) {
@@ -89,7 +113,28 @@ public interface ContextTokenEstimator {
     }
 
     private static long text(String value) {
-        return value == null ? 0 : (long) Math.ceil(value.length() / 2.5);
+        if (value == null || value.isEmpty()) return 0;
+        long ascii = 0;
+        long bmpNonAscii = 0;
+        long supplementary = 0;
+        int i = 0;
+        int length = value.length();
+        while (i < length) {
+            char c = value.charAt(i);
+            if (c < 0x80) {
+                ascii++;
+                i++;
+            } else if (Character.isHighSurrogate(c)
+                    && i + 1 < length
+                    && Character.isLowSurrogate(value.charAt(i + 1))) {
+                supplementary++;
+                i += 2;
+            } else {
+                bmpNonAscii++;
+                i++;
+            }
+        }
+        return (long) Math.ceil(ascii / 2.5) + bmpNonAscii + supplementary * 2;
     }
 
     private static long block(ContentBlock block) {

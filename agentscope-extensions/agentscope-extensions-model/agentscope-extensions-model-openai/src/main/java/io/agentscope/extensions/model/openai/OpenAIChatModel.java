@@ -338,6 +338,11 @@ public class OpenAIChatModel extends ChatModelBase {
     }
 
     @Override
+    public GenerateOptions getDefaultOptions() {
+        return configuredOptions;
+    }
+
+    @Override
     protected String getProviderName() {
         return OpenAIReasoningReplayPolicy.PROVIDER_OPENAI;
     }
