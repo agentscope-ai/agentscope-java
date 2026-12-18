@@ -37,6 +37,33 @@ The core fields on `Msg` (via getters):
 | `getTimestamp()` | `String` | Creation time (`yyyy-MM-dd HH:mm:ss.SSS`) |
 | `getUsage()` | `ChatUsage` | Token usage (assistant messages only) |
 | `getGenerateReason()` | `GenerateReason` | Termination reason: `MODEL_STOP` / `TOOL_SUSPENDED` / `REASONING_STOP_REQUESTED` / `ACTING_STOP_REQUESTED` / `ALL_TOOLS_DENIED` / `INTERRUPTED` / `MAX_ITERATIONS` |
+| `getFinishedReason()` | `ReplyFinishedReason` | How the logical reply ended, or `null` if unrecorded |
+| `getError()` | `ErrorInfo` | Sanitized details, available only for an `ERROR` reply |
+
+### Detect a truncated reply
+
+The final `ReActAgent` message and its `AgentEndEvent` share a reply reason.
+The values are `COMPLETED`, `LENGTH`, `INTERRUPTED`, `EXCEED_MAX_ITERS`, and `ERROR`.
+For example, a final answer cut short by the model output limit can still have
+`GenerateReason.MODEL_STOP` while reporting `ReplyFinishedReason.LENGTH`.
+If the model truncates the summary after the iteration limit, the reply also reports
+`LENGTH` while `getGenerateReason()` remains `MAX_ITERATIONS`.
+
+An invocation can end while the agent waits for permission or an external tool.
+The reply remains open and `getFinishedReason()` returns `null`. Ordinary messages,
+legacy payloads, and unmapped stops such as `ALL_TOOLS_DENIED` can also return `null`.
+Use `getGenerateReason()` to decide how to resume. Continue handling reactive stream errors.
+
+```java
+import io.agentscope.core.message.ReplyFinishedReason;
+
+agent.call("Summarize the report").subscribe(reply -> {
+    if (reply.getFinishedReason() == ReplyFinishedReason.LENGTH) {
+        System.out.println("Partial answer");
+    }
+    System.out.println(reply.getTextContent());
+}, error -> System.err.println("Request failed"));
+```
 
 ### Content blocks
 
@@ -214,11 +241,13 @@ Events are grouped below; unless noted otherwise, every event also carries `getR
     | `getName()` | `String` | Agent name |
     | `getRole()` | `String` | Agent role (default `"assistant"`) |
 
-    **AgentEndEvent** — agent finishes a reply.
+    **AgentEndEvent** — an agent invocation ends.
 
     | Method | Type | Description |
     |--------|------|-------------|
     | `getReplyId()` | `String` | Reply message ID |
+    | `getFinishedReason()` | `ReplyFinishedReason` | How the logical reply ended, or `null` if unrecorded |
+    | `getError()` | `ErrorInfo` | Sanitized details, available only for an `ERROR` reply |
 
     **ExceedMaxItersEvent** — agent hit the max reasoning-acting iteration limit.
 

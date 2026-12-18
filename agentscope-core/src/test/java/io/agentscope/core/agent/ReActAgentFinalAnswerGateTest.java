@@ -52,6 +52,7 @@ import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ReplyFinishedReason;
 import io.agentscope.core.message.SystemMessage;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
@@ -671,6 +672,7 @@ class ReActAgentFinalAnswerGateTest {
 
         Msg suspended = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
         assertEquals(GenerateReason.TOOL_SUSPENDED, suspended.getGenerateReason());
+        assertNull(suspended.getFinishedReason());
         assertEquals(
                 2, agent.getAgentState().getFinalAnswerRetry().size(), "pending while suspended");
 
@@ -775,6 +777,7 @@ class ReActAgentFinalAnswerGateTest {
 
         assertNotNull(result);
         assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+        assertEquals(ReplyFinishedReason.EXCEED_MAX_ITERS, result.getFinishedReason());
         assertTrue(result.getTextContent().contains("summary model down"), result.getTextContent());
         assertNull(
                 agent.getAgentState().getFinalAnswerRetry(),
@@ -1084,7 +1087,10 @@ class ReActAgentFinalAnswerGateTest {
                                 () -> Flux.just(toolUseResponse("t2", "search")),
                                 () -> Flux.just(textResponse("summary draft"))));
         GateRecorder gate =
-                new GateRecorder(input -> FinalAnswerDecision.accept(assistantText("fallback")));
+                new GateRecorder(
+                        input ->
+                                FinalAnswerDecision.accept(
+                                        assistantText("fallback").asReplyResult()));
         ReActAgent agent =
                 baseBuilder(model)
                         .toolkit(toolkitWith(new LocalTool("search", false)))
@@ -1097,6 +1103,7 @@ class ReActAgentFinalAnswerGateTest {
         assertEquals(List.of(FinishReason.MAX_ITERATIONS), gate.finishReasons());
         assertEquals("fallback", result.getTextContent());
         assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+        assertEquals(ReplyFinishedReason.EXCEED_MAX_ITERS, result.getFinishedReason());
         assertTrue(
                 agent.getAgentState().getContext().stream()
                         .noneMatch(m -> "summary draft".equals(m.getTextContent())),
@@ -1128,6 +1135,7 @@ class ReActAgentFinalAnswerGateTest {
         assertEquals(List.of(FinishReason.RETURN_DIRECT), gate.finishReasons());
         assertEquals("tool-output", result.getTextContent());
         assertEquals(GenerateReason.TOOL_RETURN_DIRECT, result.getGenerateReason());
+        assertEquals(ReplyFinishedReason.COMPLETED, result.getFinishedReason());
     }
 
     @Test
@@ -2608,6 +2616,7 @@ class ReActAgentFinalAnswerGateTest {
         Msg result = agent.call(List.of(new UserMessage("hi")), ctx).block(TIMEOUT);
 
         assertEquals(GenerateReason.INTERRUPTED, result.getGenerateReason());
+        assertEquals(ReplyFinishedReason.INTERRUPTED, result.getFinishedReason());
         assertNull(
                 agent.getAgentState(ctx).getFinalAnswerRetry(),
                 "the turn is over: a later call must not pick up its feedback");
