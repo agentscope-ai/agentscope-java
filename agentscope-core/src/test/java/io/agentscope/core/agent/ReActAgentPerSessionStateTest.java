@@ -25,6 +25,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
@@ -40,6 +41,7 @@ import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.permission.PermissionRule;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
+import io.agentscope.core.state.ConflictPolicy;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.state.JsonFileAgentStateStore;
 import io.agentscope.core.state.LegacyStateLoader;
@@ -59,6 +61,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -68,6 +72,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -110,6 +115,19 @@ class ReActAgentPerSessionStateTest {
 
     private static int slotVersionCount(ReActAgent agent) throws Exception {
         return slotVersionsMap(agent).size();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int stateCacheSize(ReActAgent agent) throws Exception {
+        Field field = ReActAgent.class.getDeclaredField("stateCache");
+        field.setAccessible(true);
+        return ((Map<String, AgentState>) field.get(agent)).size();
+    }
+
+    private static int permissionEngineCacheSize(ReActAgent agent) throws Exception {
+        Field field = ReActAgent.class.getDeclaredField("permissionEngineCache");
+        field.setAccessible(true);
+        return ((Map<?, ?>) field.get(agent)).size();
     }
 
     private static Long slotVersionOf(ReActAgent agent, String slot) throws Exception {
@@ -234,6 +252,239 @@ class ReActAgentPerSessionStateTest {
 
         assertNotSame(target, agent.getAgentState("u1", "sessA"));
         assertSame(other, agent.getAgentState("u1", "sessB"));
+    }
+
+    @Test
+    @DisplayName("evictStateCacheAfterCall drops a slot's cached state once its call ends")
+    void evictStateCacheAfterCallDropsSlotWhenCallEnds() throws Exception {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .stateStore(store)
+                        .evictStateCacheAfterCall(true)
+                        .build();
+
+        RuntimeContext ctxA = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+        RuntimeContext ctxB = RuntimeContext.builder().userId("u1").sessionId("sessB").build();
+        agent.call(List.of(userMsg("first")), ctxA).block(Duration.ofSeconds(5));
+        agent.call(List.of(userMsg("second")), ctxB).block(Duration.ofSeconds(5));
+
+        assertEquals(0, stateCacheSize(agent), "no served session may stay cached between calls");
+        assertEquals(0, slotVersionCount(agent), "versions are dropped with their state");
+        assertEquals(0, permissionEngineCacheSize(agent), "permission engines go with their slot");
+        List<String> history = allText(agent.getAgentState("u1", "sessA"));
+        assertTrue(history.contains("first"), "the evicted slot re-reads its turn from the store");
+        assertFalse(history.contains("second"), "another session's turn must not leak in");
+    }
+
+    @Test
+    @DisplayName("by default the state cached by a call stays between calls")
+    void stateCacheStaysBetweenCallsByDefault() throws Exception {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        ReActAgent agent = agent(store);
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+
+        assertEquals(1, stateCacheSize(agent));
+        assertEquals(1, slotVersionCount(agent));
+    }
+
+    @Test
+    @DisplayName(
+            "evictStateCacheAfterCall keeps the caches when neither a store nor a journal is set")
+    void evictStateCacheAfterCallKeepsCacheWithoutStore() throws Exception {
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+        AgentState cached = agent.getAgentState(ctx);
+        agent.call(List.of(userMsg("again")), ctx).block(Duration.ofSeconds(5));
+
+        assertSame(cached, agent.getAgentState(ctx), "the next call reuses the cached state");
+        assertEquals(1, permissionEngineCacheSize(agent), "the cached engine is kept as well");
+        assertTrue(allText(cached).contains("again"), "the kept state still accumulates turns");
+    }
+
+    @Test
+    @DisplayName(
+            "evictStateCacheAfterCall with a Thread journal and a store drops the per-call"
+                    + " permission engine and the store version")
+    void evictStateCacheAfterCallWithThreadJournalDropsPermissionEngine() throws Exception {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .stateStore(store)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+
+        assertEquals(0, permissionEngineCacheSize(agent), "the per-call engine goes with its slot");
+        assertEquals(
+                0,
+                slotVersionCount(agent),
+                "the version tracked for the store goes with its slot, although the journalled"
+                        + " state never enters stateCache");
+        List<String> history = allText(agent.getAgentState("u1", "sessA"));
+        assertTrue(history.contains("hello"), "the journalled turn is still readable");
+    }
+
+    @Test
+    @DisplayName(
+            "evictStateCacheAfterCall with only a Thread journal drops the per-call permission"
+                    + " engine")
+    void evictStateCacheAfterCallWithJournalOnlyDropsPermissionEngine() throws Exception {
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+
+        assertEquals(0, permissionEngineCacheSize(agent), "the per-call engine goes with its slot");
+        List<String> history = allText(agent.getAgentState("u1", "sessA"));
+        assertTrue(history.contains("hello"), "the journalled turn is still readable");
+    }
+
+    @Test
+    @DisplayName("evictStateCacheAfterCall drops the slot before completion reaches the caller")
+    void evictStateCacheAfterCallDropsSlotBeforeCompletionReachesCaller() {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .stateStore(store)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+        AtomicInteger enginesAtCompletion = new AtomicInteger(-1);
+        AtomicInteger versionsAtCompletion = new AtomicInteger(-1);
+
+        agent.call(List.of(userMsg("hello")), ctx)
+                .doOnSuccess(
+                        ignored -> {
+                            try {
+                                enginesAtCompletion.set(permissionEngineCacheSize(agent));
+                                versionsAtCompletion.set(slotVersionCount(agent));
+                            } catch (Exception e) {
+                                throw new AssertionError(e);
+                            }
+                        })
+                .block(Duration.ofSeconds(5));
+
+        assertEquals(
+                0,
+                enginesAtCompletion.get(),
+                "a caller observing completion must not see the slot's permission engine");
+        assertEquals(
+                0,
+                versionsAtCompletion.get(),
+                "a caller observing completion must not see the slot's store version");
+    }
+
+    @ParameterizedTest(name = "Thread journal: {0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("evictStateCacheAfterCall keeps an APPEND_MERGE baseline and its version")
+    void evictStateCacheAfterCallKeepsAppendMergeBaseline(boolean journal) throws Exception {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        ReActAgent.Builder builder =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new ConcurrentWriterModel(store))
+                        .stateStore(store)
+                        .conflictPolicy(ConflictPolicy.APPEND_MERGE)
+                        .evictStateCacheAfterCall(true);
+        if (journal) builder.threadJournalStore(new InMemoryThreadJournalStore());
+        ReActAgent agent = builder.build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+
+        assertEquals(1, agent.getStateConflictCount(), "the save must hit the concurrent write");
+        List<String> merged =
+                allText(store.get("u1", "sessA", "agent_state", AgentState.class).orElseThrow());
+        assertTrue(merged.contains("hello"), "the call's turn is kept");
+        assertTrue(merged.contains("concurrent"), "the concurrent turn is kept");
+        assertEquals(1, stateCacheSize(agent), "the APPEND_MERGE baseline stays cached");
+        assertEquals(1, slotVersionCount(agent), "with the version of its merge");
+        assertEquals(0, permissionEngineCacheSize(agent), "the per-call engine goes with its slot");
+    }
+
+    @Test
+    @DisplayName(
+            "evictStateCacheAfterCall with a Thread journal and an unversioned store drops the"
+                    + " store version")
+    void evictStateCacheAfterCallWithJournalAndUnversionedStoreDropsVersion(@TempDir Path tempDir)
+            throws Exception {
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .stateStore(new JsonFileAgentStateStore(tempDir))
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+
+        assertEquals(0, slotVersionCount(agent), "the unversioned entry goes with its slot too");
+        assertEquals(0, permissionEngineCacheSize(agent), "the per-call engine goes with its slot");
+    }
+
+    @Test
+    @DisplayName(
+            "evictStateCacheAfterCall keeps the store version a detached working copy is saved"
+                    + " against")
+    void evictStateCacheAfterCallKeepsVersionOfDetachedWorkingCopy() throws Exception {
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .sysPrompt("hi")
+                        .model(new NoopModel())
+                        .stateStore(new InMemoryAgentStateStore())
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .evictStateCacheAfterCall(true)
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("u1").sessionId("sessA").build();
+        agent.getAgentState(ctx);
+
+        agent.call(List.of(userMsg("hello")), ctx).block(Duration.ofSeconds(5));
+
+        assertEquals(
+                1,
+                slotVersionCount(agent),
+                "saveAgentState mirrors the working copy conditionally on this version");
+        assertEquals(0, permissionEngineCacheSize(agent), "the per-call engine goes with its slot");
+
+        agent.clearStateCache(ctx);
+
+        assertEquals(0, slotVersionCount(agent), "the version goes with the working copy");
     }
 
     @Test
@@ -648,6 +899,46 @@ class ReActAgentPerSessionStateTest {
                                                                         .build()))
                                                 .build())
                                 .delaySubscription(Duration.ofMillis(200));
+                    });
+        }
+    }
+
+    /** Writes to the session's store entry while the model runs, as another writer would. */
+    private static final class ConcurrentWriterModel extends ChatModelBase {
+        private final AgentStateStore store;
+        private final AtomicBoolean written = new AtomicBoolean();
+
+        private ConcurrentWriterModel(AgentStateStore store) {
+            this.store = store;
+        }
+
+        @Override
+        public String getModelName() {
+            return "concurrent-writer";
+        }
+
+        @Override
+        protected Flux<ChatResponse> doStream(
+                List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+            return Flux.defer(
+                    () -> {
+                        if (written.compareAndSet(false, true)) {
+                            AgentState other =
+                                    AgentState.builder().userId("u1").sessionId("sessA").build();
+                            other.contextMutable().add(userMsg("concurrent"));
+                            store.saveIfVersion(
+                                    "u1",
+                                    "sessA",
+                                    "agent_state",
+                                    other,
+                                    AgentStateStore.UNVERSIONED);
+                        }
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.<ContentBlock>of(
+                                                        TextBlock.builder().text("ok").build()))
+                                        .build());
                     });
         }
     }
