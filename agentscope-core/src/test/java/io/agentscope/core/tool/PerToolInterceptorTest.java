@@ -21,10 +21,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.test.MockModel;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.ToolProgressEvent;
+import io.agentscope.core.event.ToolResultTextDeltaEvent;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.core.util.JsonUtils;
 import io.modelcontextprotocol.spec.McpSchema;
@@ -38,10 +44,14 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import reactor.core.publisher.Mono;
 
 /**
@@ -98,10 +108,13 @@ class PerToolInterceptorTest {
 
     /** Reflective tool emitting three progress chunks and returning a final result. */
     static final class StreamingTools {
+        private volatile String emitterCallId;
+
         @Tool(name = "stream_task", description = "Emits streaming progress chunks")
         public ToolResultBlock run(
                 @ToolParam(name = "input", description = "Input data") String input,
                 ToolEmitter emitter) {
+            emitterCallId = emitter.getToolCallId();
             emitter.emit(ToolResultBlock.text("secret-a"));
             emitter.emit(ToolResultBlock.text("keep-b"));
             emitter.emit(ToolResultBlock.text("drop-c"));
@@ -134,7 +147,7 @@ class PerToolInterceptorTest {
         }
     }
 
-    /** Wraps the emitter: redacts "secret", drops chunks starting with "drop", tags the call id. */
+    /** Wraps the emitter: redacts "secret" and drops chunks starting with "drop". */
     static final class RedactingEmitterInterceptor implements ToolCallInterceptor {
         private final int order;
         final AtomicReference<ToolInvocation> seenInvocation = new AtomicReference<>();
@@ -157,21 +170,14 @@ class PerToolInterceptorTest {
         @Override
         public ToolEmitter wrapEmitter(ToolInvocation invocation, ToolEmitter emitter) {
             seenInvocation.set(invocation);
-            return new ToolEmitter() {
-                @Override
-                public void emit(ToolResultBlock chunk) {
-                    String text = ((TextBlock) chunk.getOutput().get(0)).getText();
-                    if (text.startsWith("drop")) {
-                        return;
-                    }
-                    emitter.emit(ToolResultBlock.text(text.replace("secret", "***")));
-                }
-
-                @Override
-                public String getToolCallId() {
-                    return emitter.getToolCallId();
-                }
-            };
+            return interceptChunks(
+                    emitter,
+                    chunk -> {
+                        String text = textOf(chunk);
+                        if (!text.startsWith("drop")) {
+                            emitter.emit(ToolResultBlock.text(text.replace("secret", "***")));
+                        }
+                    });
         }
     }
 
@@ -198,19 +204,41 @@ class PerToolInterceptorTest {
 
         @Override
         public ToolEmitter wrapEmitter(ToolInvocation invocation, ToolEmitter emitter) {
-            return new ToolEmitter() {
-                @Override
-                public void emit(ToolResultBlock chunk) {
-                    String text = ((TextBlock) chunk.getOutput().get(0)).getText();
-                    emitter.emit(ToolResultBlock.text(text + marker));
-                }
-
-                @Override
-                public String getToolCallId() {
-                    return emitter.getToolCallId();
-                }
-            };
+            return interceptChunks(
+                    emitter, chunk -> emitter.emit(ToolResultBlock.text(textOf(chunk) + marker)));
         }
+    }
+
+    private static ToolEmitter interceptChunks(
+            ToolEmitter downstream, Consumer<ToolResultBlock> onChunk) {
+        return new ToolEmitter() {
+            @Override
+            public void emit(ToolResultBlock chunk) {
+                onChunk.accept(chunk);
+            }
+
+            @Override
+            public String getToolCallId() {
+                return downstream.getToolCallId();
+            }
+        };
+    }
+
+    private static ToolCallInterceptor emitterInterceptor(
+            BiFunction<ToolInvocation, ToolEmitter, ToolEmitter> wrap) {
+        return new ToolCallInterceptor() {
+            @Override
+            public Mono<ToolResultBlock> intercept(
+                    ToolInvocation invocation,
+                    Function<ToolInvocation, Mono<ToolResultBlock>> next) {
+                return next.apply(invocation);
+            }
+
+            @Override
+            public ToolEmitter wrapEmitter(ToolInvocation invocation, ToolEmitter emitter) {
+                return wrap.apply(invocation, emitter);
+            }
+        };
     }
 
     private static ToolUseBlock call(String id, String name, Map<String, Object> input) {
@@ -224,6 +252,18 @@ class PerToolInterceptorTest {
 
     private static String textOf(ToolResultBlock result) {
         return ((TextBlock) result.getOutput().get(0)).getText();
+    }
+
+    private static ToolUseBlock streamCall(String id) {
+        return call(id, "stream_task", Map.of("input", "x"));
+    }
+
+    private static ToolResultBlock callTool(Toolkit toolkit, ToolUseBlock call) {
+        return toolkit.callTool(ToolCallParam.builder().toolUseBlock(call).build()).block(TIMEOUT);
+    }
+
+    private static ToolResultBlock callTool(Toolkit toolkit, String id, String name) {
+        return callTool(toolkit, call(id, name, Map.of()));
     }
 
     @Test
@@ -244,20 +284,8 @@ class PerToolInterceptorTest {
         toolkit.registerAgentTool(intercepted);
         toolkit.registerAgentTool(plain);
 
-        String alphaResult =
-                textOf(
-                        toolkit.callTool(
-                                        ToolCallParam.builder()
-                                                .toolUseBlock(call("c1", "alpha", Map.of()))
-                                                .build())
-                                .block(TIMEOUT));
-        String betaResult =
-                textOf(
-                        toolkit.callTool(
-                                        ToolCallParam.builder()
-                                                .toolUseBlock(call("c2", "beta", Map.of()))
-                                                .build())
-                                .block(TIMEOUT));
+        String alphaResult = textOf(callTool(toolkit, "c1", "alpha"));
+        String betaResult = textOf(callTool(toolkit, "c2", "beta"));
 
         assertEquals("alpha-result", alphaResult);
         assertEquals("beta-result", betaResult);
@@ -272,20 +300,17 @@ class PerToolInterceptorTest {
         ToolCallInterceptor second = new OrderInterceptor("second", new ArrayList<>(), 1);
         ToolCallInterceptor replacement = new OrderInterceptor("replacement", new ArrayList<>(), 1);
 
-        TextTool appended = new TextTool("appended", "ok", List.of(first, second));
+        ToolBase.Builder builder =
+                ToolBase.builder()
+                        .name("alpha")
+                        .description("Test tool")
+                        .inputSchema(Map.of("type", "object", "properties", Map.of()))
+                        .interceptor(first)
+                        .interceptor(second);
+        TextTool appended = new TextTool(builder, "ok");
         assertEquals(List.of(first, second), appended.getInterceptors());
-
-        TextTool built =
-                new TextTool(
-                        ToolBase.builder()
-                                .name("replaced")
-                                .description("Test tool replaced")
-                                .inputSchema(Map.of("type", "object", "properties", Map.of()))
-                                .interceptor(first)
-                                .interceptor(second)
-                                .interceptors(List.of(replacement)),
-                        "ok");
-        assertEquals(List.of(replacement), built.getInterceptors());
+        TextTool replaced = new TextTool(builder.interceptors(List.of(replacement)), "ok");
+        assertEquals(List.of(replacement), replaced.getInterceptors());
     }
 
     @Test
@@ -303,22 +328,8 @@ class PerToolInterceptorTest {
                 .apply();
         toolkit.registerAgentTool(other);
 
-        assertEquals(
-                "registered-result",
-                textOf(
-                        toolkit.callTool(
-                                        ToolCallParam.builder()
-                                                .toolUseBlock(call("c1", "registered", Map.of()))
-                                                .build())
-                                .block(TIMEOUT)));
-        assertEquals(
-                "other-result",
-                textOf(
-                        toolkit.callTool(
-                                        ToolCallParam.builder()
-                                                .toolUseBlock(call("c2", "other", Map.of()))
-                                                .build())
-                                .block(TIMEOUT)));
+        assertEquals("registered-result", textOf(callTool(toolkit, "c1", "registered")));
+        assertEquals("other-result", textOf(callTool(toolkit, "c2", "other")));
 
         assertEquals(List.of("registered-guard"), trace);
     }
@@ -333,11 +344,7 @@ class PerToolInterceptorTest {
                 .interceptor(new OrderInterceptor("reflective-guard", trace, 1))
                 .apply();
 
-        toolkit.callTool(
-                        ToolCallParam.builder()
-                                .toolUseBlock(call("c1", "stream_task", Map.of("input", "x")))
-                                .build())
-                .block(TIMEOUT);
+        callTool(toolkit, streamCall("c1"));
 
         assertEquals(List.of("reflective-guard"), trace);
     }
@@ -367,9 +374,7 @@ class PerToolInterceptorTest {
                 .interceptor(new OrderInterceptor("reg-high", trace, 5))
                 .apply();
 
-        toolkit.callTool(
-                        ToolCallParam.builder().toolUseBlock(call("c1", "alpha", Map.of())).build())
-                .block(TIMEOUT);
+        callTool(toolkit, "c1", "alpha");
 
         assertEquals(
                 List.of(
@@ -384,11 +389,17 @@ class PerToolInterceptorTest {
     }
 
     @Test
-    @DisplayName("Per-tool interceptors rewrite input and transform the result")
+    @DisplayName("Input rewrites reach the emitter wrapper and tool; the result can be transformed")
     void perToolInterceptorRewritesInputAndTransformsResult() {
         AtomicReference<Map<String, Object>> seen = new AtomicReference<>();
+        AtomicReference<Map<String, Object>> seenByWrapper = new AtomicReference<>();
         ToolCallInterceptor rewrite =
                 new ToolCallInterceptor() {
+                    @Override
+                    public int order() {
+                        return 10;
+                    }
+
                     @Override
                     public Mono<ToolResultBlock> intercept(
                             ToolInvocation invocation,
@@ -400,57 +411,65 @@ class PerToolInterceptorTest {
                                 .map(result -> ToolResultBlock.text("guarded:" + textOf(result)));
                     }
                 };
-        TextTool tool = new TextTool("alpha", "raw", List.of(rewrite));
+        ToolCallInterceptor capture =
+                emitterInterceptor(
+                        (invocation, emitter) -> {
+                            seenByWrapper.set(invocation.input());
+                            return emitter;
+                        });
+        TextTool tool = new TextTool("alpha", "raw", List.of(rewrite, capture));
         Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
         toolkit.registerAgentTool(tool);
 
         ToolResultBlock result =
-                toolkit.callTool(
-                                ToolCallParam.builder()
-                                        .toolUseBlock(
-                                                call(
-                                                        "c1",
-                                                        "alpha",
-                                                        Map.of("file_path", "relative.txt")))
-                                        .build())
-                        .block(TIMEOUT);
+                callTool(toolkit, call("c1", "alpha", Map.of("file_path", "relative.txt")));
 
         assertEquals("relative.txt", seen.get().get("file_path"));
+        assertEquals("resolved.txt", seenByWrapper.get().get("file_path"));
         assertEquals("resolved.txt", tool.inputs.get(0).get("file_path"));
         assertEquals("guarded:raw", textOf(result));
     }
 
     @Test
-    @DisplayName("Emitter wrapper can redact and drop progress chunks while keeping the call id")
-    void emitterWrapperTransformsAndDropsProgressChunks() {
+    @DisplayName("Agent stream exposes only forwarded progress, with the original call id")
+    void agentStreamExposesOnlyForwardedProgress() {
         RedactingEmitterInterceptor redactor = new RedactingEmitterInterceptor(1);
         Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
-        toolkit.registration().tool(new StreamingTools()).interceptor(redactor).apply();
+        StreamingTools tools = new StreamingTools();
+        toolkit.registration().tool(tools).interceptor(redactor).apply();
+        ChatResponse toolCall = ChatResponse.builder().content(List.of(streamCall("c1"))).build();
+        ChatResponse done =
+                ChatResponse.builder()
+                        .content(List.of(TextBlock.builder().text("done").build()))
+                        .build();
+        AtomicInteger turns = new AtomicInteger();
+        MockModel model =
+                new MockModel(messages -> List.of(turns.getAndIncrement() == 0 ? toolCall : done));
 
-        List<String> progress = new CopyOnWriteArrayList<>();
-        List<String> progressCallIds = new CopyOnWriteArrayList<>();
-        ToolExecutionCallback callback =
-                new ToolExecutionCallback() {
-                    @Override
-                    public void onProgress(ToolUseBlock call, ToolResultBlock chunk) {
-                        progress.add(textOf(chunk));
-                        progressCallIds.add(call.getId());
-                    }
-                };
-
-        List<ToolResultBlock> results =
-                toolkit.callToolsWithCallback(
-                                List.of(call("c1", "stream_task", Map.of("input", "x"))),
-                                null,
-                                null,
-                                null,
-                                null,
-                                callback)
-                        .block(TIMEOUT);
-
-        assertEquals("final:x", textOf(results.get(0)));
-        assertEquals(List.of("***-a", "keep-b"), progress);
-        assertEquals(List.of("c1", "c1"), progressCallIds);
+        List<AgentEvent> events;
+        try (ReActAgent agent =
+                ReActAgent.builder().name("test").model(model).toolkit(toolkit).build()) {
+            events = agent.streamEvents("run").collectList().block(TIMEOUT);
+        }
+        List<ToolProgressEvent> progress =
+                events.stream()
+                        .filter(ToolProgressEvent.class::isInstance)
+                        .map(ToolProgressEvent.class::cast)
+                        .toList();
+        assertEquals(
+                List.of("***-a", "keep-b"),
+                progress.stream().map(ToolProgressEvent::getText).toList());
+        assertEquals(
+                List.of("c1", "c1"),
+                progress.stream().map(ToolProgressEvent::getToolCallId).toList());
+        assertEquals("c1", tools.emitterCallId);
+        assertEquals(
+                List.of("final:x"),
+                events.stream()
+                        .filter(ToolResultTextDeltaEvent.class::isInstance)
+                        .map(ToolResultTextDeltaEvent.class::cast)
+                        .map(ToolResultTextDeltaEvent::getDelta)
+                        .toList());
         assertEquals("stream_task", redactor.seenInvocation.get().toolName());
         assertEquals(
                 "x",
@@ -471,57 +490,12 @@ class PerToolInterceptorTest {
         List<String> progress = new CopyOnWriteArrayList<>();
         toolkit.setChunkCallback((toolUse, chunk) -> progress.add(textOf(chunk)));
 
-        toolkit.callTool(
-                        ToolCallParam.builder()
-                                .toolUseBlock(call("c1", "stream_task", Map.of("input", "x")))
-                                .build())
-                .block(TIMEOUT);
+        callTool(toolkit, streamCall("c1"));
 
         assertEquals(
                 List.of("secret-a-outer-inner", "keep-b-outer-inner", "drop-c-outer-inner"),
                 progress,
                 "The higher-order wrapper must run first on each emitted chunk");
-    }
-
-    @Test
-    @DisplayName("Emitter wrapper preserves the tool call id")
-    void emitterWrapperPreservesToolCallId() {
-        AtomicReference<String> observedCallId = new AtomicReference<>();
-        ToolCallInterceptor captureId =
-                new ToolCallInterceptor() {
-                    @Override
-                    public Mono<ToolResultBlock> intercept(
-                            ToolInvocation invocation,
-                            Function<ToolInvocation, Mono<ToolResultBlock>> next) {
-                        return next.apply(invocation);
-                    }
-
-                    @Override
-                    public ToolEmitter wrapEmitter(ToolInvocation invocation, ToolEmitter emitter) {
-                        return new ToolEmitter() {
-                            @Override
-                            public void emit(ToolResultBlock chunk) {
-                                observedCallId.set(getToolCallId());
-                                emitter.emit(chunk);
-                            }
-
-                            @Override
-                            public String getToolCallId() {
-                                return emitter.getToolCallId();
-                            }
-                        };
-                    }
-                };
-        Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
-        toolkit.registration().tool(new StreamingTools()).interceptor(captureId).apply();
-
-        toolkit.callTool(
-                        ToolCallParam.builder()
-                                .toolUseBlock(call("call-42", "stream_task", Map.of("input", "x")))
-                                .build())
-                .block(TIMEOUT);
-
-        assertEquals("call-42", observedCallId.get());
     }
 
     @Test
@@ -544,7 +518,7 @@ class PerToolInterceptorTest {
 
         toolkit.callTool(
                         ToolCallParam.builder()
-                                .toolUseBlock(call("c1", "stream_task", Map.of("input", "x")))
+                                .toolUseBlock(streamCall("c1"))
                                 .emitter(callerEmitter)
                                 .build())
                 .block(TIMEOUT);
@@ -552,81 +526,29 @@ class PerToolInterceptorTest {
         assertEquals(List.of("***-a", "keep-b"), callerChunks);
     }
 
-    @Test
-    @DisplayName("Null ToolEmitter from wrapEmitter fails the call with an error result")
-    void nullWrappedEmitterFailsTheCall() {
-        TextTool tool =
-                new TextTool(
-                        "alpha",
-                        "ok",
-                        List.of(
-                                new ToolCallInterceptor() {
-                                    @Override
-                                    public Mono<ToolResultBlock> intercept(
-                                            ToolInvocation invocation,
-                                            Function<ToolInvocation, Mono<ToolResultBlock>> next) {
-                                        return next.apply(invocation);
-                                    }
-
-                                    @Override
-                                    public ToolEmitter wrapEmitter(
-                                            ToolInvocation invocation, ToolEmitter emitter) {
-                                        return null;
-                                    }
-                                }));
+    @ParameterizedTest(name = "wrapEmitter failure maps to an error containing {1}")
+    @CsvSource({"false, null ToolEmitter", "true, wrap boom"})
+    void wrapEmitterFailureMapsToErrorResult(boolean throwsException, String errorText) {
+        ToolCallInterceptor broken =
+                emitterInterceptor(
+                        (invocation, emitter) -> {
+                            if (throwsException) {
+                                throw new IllegalStateException("wrap boom");
+                            }
+                            return null;
+                        });
+        TextTool tool = new TextTool("alpha", "ok", List.of(broken));
         Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
         toolkit.registerAgentTool(tool);
 
-        ToolResultBlock result =
-                toolkit.callTool(
-                                ToolCallParam.builder()
-                                        .toolUseBlock(call("c1", "alpha", Map.of()))
-                                        .build())
-                        .block(TIMEOUT);
+        ToolResultBlock result = callTool(toolkit, "c1", "alpha");
 
         assertEquals(0, tool.calls.get(), "Tool must not execute when wrapping fails");
         assertNotNull(result);
         assertEquals(ToolResultState.ERROR, result.getState());
         assertEquals("c1", result.getId());
         assertEquals("alpha", result.getName());
-        assertTrue(textOf(result).contains("null ToolEmitter"), textOf(result));
-    }
-
-    @Test
-    @DisplayName("wrapEmitter failure maps to an error result")
-    void wrapEmitterFailureMapsToErrorResult() {
-        TextTool tool =
-                new TextTool(
-                        "alpha",
-                        "ok",
-                        List.of(
-                                new ToolCallInterceptor() {
-                                    @Override
-                                    public Mono<ToolResultBlock> intercept(
-                                            ToolInvocation invocation,
-                                            Function<ToolInvocation, Mono<ToolResultBlock>> next) {
-                                        return next.apply(invocation);
-                                    }
-
-                                    @Override
-                                    public ToolEmitter wrapEmitter(
-                                            ToolInvocation invocation, ToolEmitter emitter) {
-                                        throw new IllegalStateException("wrap boom");
-                                    }
-                                }));
-        Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
-        toolkit.registerAgentTool(tool);
-
-        ToolResultBlock result =
-                toolkit.callTool(
-                                ToolCallParam.builder()
-                                        .toolUseBlock(call("c1", "alpha", Map.of()))
-                                        .build())
-                        .block(TIMEOUT);
-
-        assertEquals(ToolResultState.ERROR, result.getState());
-        assertEquals(0, tool.calls.get());
-        assertTrue(textOf(result).contains("wrap boom"), textOf(result));
+        assertTrue(textOf(result).contains(errorText), textOf(result));
     }
 
     @Test
@@ -643,11 +565,7 @@ class PerToolInterceptorTest {
         List<String> progress = new CopyOnWriteArrayList<>();
         toolkit.setChunkCallback((toolUse, chunk) -> progress.add(textOf(chunk)));
 
-        toolkit.callTool(
-                        ToolCallParam.builder()
-                                .toolUseBlock(call("c1", "stream_task", Map.of("input", "x")))
-                                .build())
-                .block(TIMEOUT);
+        callTool(toolkit, streamCall("c1"));
 
         assertEquals(List.of("secret-a-global", "keep-b-global", "drop-c-global"), progress);
     }
@@ -727,8 +645,7 @@ class PerToolInterceptorTest {
                 .apply();
 
         Toolkit copy = toolkit.copy();
-        copy.callTool(ToolCallParam.builder().toolUseBlock(call("c1", "alpha", Map.of())).build())
-                .block(TIMEOUT);
+        callTool(copy, "c1", "alpha");
 
         assertEquals(List.of("registration", "tool"), trace);
     }
@@ -760,12 +677,7 @@ class PerToolInterceptorTest {
         Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
         toolkit.registration().mcpClient(wrapper).interceptor(guard).apply();
 
-        ToolResultBlock result =
-                toolkit.callTool(
-                                ToolCallParam.builder()
-                                        .toolUseBlock(call("c1", "mcp_echo", Map.of()))
-                                        .build())
-                        .block(TIMEOUT);
+        ToolResultBlock result = callTool(toolkit, "c1", "mcp_echo");
 
         assertEquals("guarded", textOf(result));
         assertEquals(List.of("mcp_echo"), trace);
@@ -795,70 +707,11 @@ class PerToolInterceptorTest {
         Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
         toolkit.registerAgentTool(tool);
 
-        ToolResultBlock result =
-                toolkit.callTool(
-                                ToolCallParam.builder()
-                                        .toolUseBlock(call("c1", "alpha", Map.of()))
-                                        .build())
-                        .block(TIMEOUT);
+        ToolResultBlock result = callTool(toolkit, "c1", "alpha");
 
         assertEquals("denied", textOf(result));
         assertEquals(0, tool.calls.get());
         assertEquals(0, wrapCalls.get(), "wrapEmitter must only run when the tool executes");
-    }
-
-    @Test
-    @DisplayName("wrapEmitter sees the input rewritten by earlier interceptors")
-    void wrapEmitterSeesRewrittenInput() {
-        AtomicReference<Map<String, Object>> seenByWrapper = new AtomicReference<>();
-        ToolCallInterceptor rewrite =
-                new ToolCallInterceptor() {
-                    @Override
-                    public int order() {
-                        return 10;
-                    }
-
-                    @Override
-                    public Mono<ToolResultBlock> intercept(
-                            ToolInvocation invocation,
-                            Function<ToolInvocation, Mono<ToolResultBlock>> next) {
-                        Map<String, Object> rewritten = new HashMap<>(invocation.input());
-                        rewritten.put("file_path", "resolved.txt");
-                        return next.apply(invocation.withInput(rewritten));
-                    }
-                };
-        ToolCallInterceptor capture =
-                new ToolCallInterceptor() {
-                    @Override
-                    public int order() {
-                        return 1;
-                    }
-
-                    @Override
-                    public Mono<ToolResultBlock> intercept(
-                            ToolInvocation invocation,
-                            Function<ToolInvocation, Mono<ToolResultBlock>> next) {
-                        return next.apply(invocation);
-                    }
-
-                    @Override
-                    public ToolEmitter wrapEmitter(ToolInvocation invocation, ToolEmitter emitter) {
-                        seenByWrapper.set(invocation.input());
-                        return emitter;
-                    }
-                };
-        TextTool tool = new TextTool("alpha", "ok", List.of(rewrite, capture));
-        Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
-        toolkit.registerAgentTool(tool);
-
-        toolkit.callTool(
-                        ToolCallParam.builder()
-                                .toolUseBlock(
-                                        call("c1", "alpha", Map.of("file_path", "relative.txt")))
-                                .build())
-                .block(TIMEOUT);
-
-        assertEquals("resolved.txt", seenByWrapper.get().get("file_path"));
     }
 
     @Test
@@ -870,12 +723,7 @@ class PerToolInterceptorTest {
         Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
         toolkit.registerAgentTool(externalTool);
 
-        ToolResultBlock result =
-                toolkit.callTool(
-                                ToolCallParam.builder()
-                                        .toolUseBlock(call("c-ext", "external_api", Map.of()))
-                                        .build())
-                        .block(TIMEOUT);
+        ToolResultBlock result = callTool(toolkit, "c-ext", "external_api");
 
         assertTrue(result.isSuspended(), "External tool must surface as suspended");
         assertTrue(trace.isEmpty(), "Per-tool interceptors must not run for external tools");

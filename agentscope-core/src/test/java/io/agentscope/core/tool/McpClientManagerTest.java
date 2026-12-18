@@ -71,7 +71,7 @@ class McpClientManagerTest {
                 new McpClientManager(
                         toolRegistry,
                         groupManager,
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             // no-op callback for testing
                         });
 
@@ -171,7 +171,7 @@ class McpClientManagerTest {
                 new McpClientManager(
                         toolRegistry,
                         groupManager,
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             callbackCalled[0] = true;
                             // Verify that presetParams is passed correctly
                             assertNotNull(presetParams);
@@ -231,7 +231,7 @@ class McpClientManagerTest {
                 new McpClientManager(
                         toolRegistry,
                         groupManager,
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             callbackCalled[0] = true;
                             // Verify that presetParams is passed correctly
                             assertNotNull(presetParams);
@@ -293,7 +293,7 @@ class McpClientManagerTest {
                 new McpClientManager(
                         toolRegistry,
                         groupManager,
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             callbackCalled[0] = true;
                         });
 
@@ -335,7 +335,7 @@ class McpClientManagerTest {
                 new McpClientManager(
                         toolRegistry,
                         groupManager,
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             callbackCalled[0] = true;
                         });
 
@@ -376,7 +376,7 @@ class McpClientManagerTest {
                 new McpClientManager(
                         toolRegistry,
                         groupManager,
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             registeredTool[0] = tool;
                             registeredGroupName[0] = groupName;
                             registeredClientName[0] = mcpClientName;
@@ -473,7 +473,8 @@ class McpClientManagerTest {
         return new McpClientManager(
                 toolRegistry,
                 groupManager,
-                (tool, groupName, mcpClientName, presetParams) -> registeredTool[0] = tool);
+                (tool, groupName, mcpClientName, presetParams, interceptors) ->
+                        registeredTool[0] = tool);
     }
 
     private McpClientWrapper newMetaMockWrapper() {
@@ -652,7 +653,7 @@ class McpClientManagerTest {
                 new McpClientManager(
                         mock(ToolRegistry.class),
                         mock(ToolGroupManager.class),
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             if ("readonly_tool".equals(tool.getName())) {
                                 registered[0] = tool;
                             } else {
@@ -1020,11 +1021,12 @@ class McpClientManagerTest {
                 new McpClientManager(
                         registry,
                         groups,
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             registry.registerTool(
                                     tool.getName(),
                                     tool,
-                                    new RegisteredToolFunction(tool, null, mcpClientName));
+                                    new RegisteredToolFunction(
+                                            tool, null, mcpClientName, presetParams, interceptors));
                             if (groupName != null) {
                                 groups.addToolToGroup(groupName, tool.getName());
                             }
@@ -1086,11 +1088,12 @@ class McpClientManagerTest {
                 new McpClientManager(
                         registry,
                         new ToolGroupManager(),
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             registry.registerTool(
                                     tool.getName(),
                                     tool,
-                                    new RegisteredToolFunction(tool, null, mcpClientName));
+                                    new RegisteredToolFunction(
+                                            tool, null, mcpClientName, presetParams, interceptors));
                             // Removal after the first write must prevent the second registration.
                             holder.get().removeMcpClient("mid-client").block();
                         });
@@ -1124,7 +1127,7 @@ class McpClientManagerTest {
                 new McpClientManager(
                         registry,
                         new ToolGroupManager(),
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             // The removal lands between the liveness check and this write:
                             // the name-sweep inside removeMcpClient cannot see a tool that is
                             // not registered yet — so the attempt's own stale-error rollback
@@ -1133,7 +1136,8 @@ class McpClientManagerTest {
                             registry.registerTool(
                                     tool.getName(),
                                     tool,
-                                    new RegisteredToolFunction(tool, null, mcpClientName));
+                                    new RegisteredToolFunction(
+                                            tool, null, mcpClientName, presetParams, interceptors));
                         });
         holder.set(lateWriteManager);
 
@@ -1165,11 +1169,12 @@ class McpClientManagerTest {
                 new McpClientManager(
                         registry,
                         new ToolGroupManager(),
-                        (tool, groupName, mcpClientName, presetParams) -> {
+                        (tool, groupName, mcpClientName, presetParams, interceptors) -> {
                             registry.registerTool(
                                     tool.getName(),
                                     tool,
-                                    new RegisteredToolFunction(tool, null, mcpClientName));
+                                    new RegisteredToolFunction(
+                                            tool, null, mcpClientName, presetParams, interceptors));
                             // Completion after removal must not restore the old claim.
                             holder.get().removeMcpClient("stale-client").block();
                         });
@@ -1220,6 +1225,29 @@ class McpClientManagerTest {
         verify(wrapper, times(1)).close();
     }
 
+    @Test
+    void testRegisterMcpClient_ForwardsInterceptorsForEachTool() {
+        McpClientWrapper wrapper = mock(McpClientWrapper.class);
+        when(wrapper.getName()).thenReturn("policy-client");
+        when(wrapper.initialize()).thenReturn(Mono.empty());
+        List<McpSchema.Tool> tools = List.of(remoteToolMock("alpha"), remoteToolMock("beta"));
+        when(wrapper.listTools()).thenReturn(Mono.just(tools));
+        ToolCallInterceptor guard = (invocation, next) -> next.apply(invocation);
+        Map<String, List<ToolCallInterceptor>> delivered = new HashMap<>();
+        McpClientManager manager =
+                new McpClientManager(
+                        new ToolRegistry(),
+                        new ToolGroupManager(),
+                        (tool, group, client, presets, interceptors) ->
+                                delivered.put(tool.getName(), interceptors));
+
+        manager.registerMcpClient(
+                        wrapper, null, null, null, null, "mcp_", null, null, List.of(guard))
+                .block();
+
+        assertEquals(Map.of("mcp_alpha", List.of(guard), "mcp_beta", List.of(guard)), delivered);
+    }
+
     private static McpSchema.Tool remoteToolMock(String name) {
         McpSchema.Tool tool = mock(McpSchema.Tool.class);
         when(tool.name()).thenReturn(name);
@@ -1235,11 +1263,16 @@ class McpClientManagerTest {
                 new McpClientManager(
                         registry,
                         new ToolGroupManager(),
-                        (tool, groupName, clientName, presetParams) ->
+                        (tool, groupName, clientName, presetParams, interceptors) ->
                                 registry.registerTool(
                                         tool.getName(),
                                         tool,
-                                        new RegisteredToolFunction(tool, null, clientName)));
+                                        new RegisteredToolFunction(
+                                                tool,
+                                                null,
+                                                clientName,
+                                                presetParams,
+                                                interceptors)));
         McpClientWrapper wrapper = mock(McpClientWrapper.class);
         when(wrapper.getName()).thenReturn("refresh-client");
         when(wrapper.initialize()).thenReturn(Mono.empty());
@@ -1263,11 +1296,16 @@ class McpClientManagerTest {
                 new McpClientManager(
                         registry,
                         new ToolGroupManager(),
-                        (tool, groupName, clientName, presetParams) ->
+                        (tool, groupName, clientName, presetParams, interceptors) ->
                                 registry.registerTool(
                                         tool.getName(),
                                         tool,
-                                        new RegisteredToolFunction(tool, null, clientName)));
+                                        new RegisteredToolFunction(
+                                                tool,
+                                                null,
+                                                clientName,
+                                                presetParams,
+                                                interceptors)));
         McpClientWrapper wrapper = mock(McpClientWrapper.class);
         when(wrapper.getName()).thenReturn("refresh-client");
         when(wrapper.initialize()).thenReturn(Mono.empty());
@@ -1306,12 +1344,17 @@ class McpClientManagerTest {
                 new McpClientManager(
                         registry,
                         groups,
-                        (tool, groupName, clientName, presetParams) -> {
+                        (tool, groupName, clientName, presetParams, interceptors) -> {
                             if (writeBeforeCancel) {
                                 registry.registerTool(
                                         tool.getName(),
                                         tool,
-                                        new RegisteredToolFunction(tool, null, clientName));
+                                        new RegisteredToolFunction(
+                                                tool,
+                                                null,
+                                                clientName,
+                                                presetParams,
+                                                interceptors));
                                 groups.addToolToGroup(groupName, tool.getName());
                             }
                             callbackEntered.countDown();
@@ -1320,7 +1363,12 @@ class McpClientManagerTest {
                                 registry.registerTool(
                                         tool.getName(),
                                         tool,
-                                        new RegisteredToolFunction(tool, null, clientName));
+                                        new RegisteredToolFunction(
+                                                tool,
+                                                null,
+                                                clientName,
+                                                presetParams,
+                                                interceptors));
                                 groups.addToolToGroup(groupName, tool.getName());
                             }
                         });
@@ -1365,11 +1413,12 @@ class McpClientManagerTest {
                 new McpClientManager(
                         registry,
                         groups,
-                        (tool, groupName, clientName, presetParams) -> {
+                        (tool, groupName, clientName, presetParams, interceptors) -> {
                             registry.registerTool(
                                     tool.getName(),
                                     tool,
-                                    new RegisteredToolFunction(tool, null, clientName));
+                                    new RegisteredToolFunction(
+                                            tool, null, clientName, presetParams, interceptors));
                             groups.addToolToGroup(groupName, tool.getName());
                             throw failure;
                         });
@@ -1436,11 +1485,12 @@ class McpClientManagerTest {
                 new McpClientManager(
                         registry,
                         groups,
-                        (tool, groupName, clientName, presetParams) -> {
+                        (tool, groupName, clientName, presetParams, interceptors) -> {
                             registry.registerTool(
                                     tool.getName(),
                                     tool,
-                                    new RegisteredToolFunction(tool, null, clientName));
+                                    new RegisteredToolFunction(
+                                            tool, null, clientName, presetParams, interceptors));
                             groups.addToolToGroup(groupName, tool.getName());
                         });
         AgentTool local = new SchemaOnlyTool("local", "Local", Map.of());

@@ -438,24 +438,15 @@ class ToolExecutor {
 
         InvocationRecorder recorder = InvocationRecorder.from(runtimeContext);
 
-        // Without interceptors, retain the dispatch path with an optional final check.
+        // Without interceptors, reuse the original execution param.
         if (effectiveInterceptors.isEmpty()) {
             return applyResultErrorMapping(
-                    dispatchRecord(
-                                    recorder,
-                                    executionParam,
-                                    toolCall,
-                                    mergedInput,
-                                    tool.isReturnDirect())
-                            .then(Mono.defer(() -> invokeTool(tool, executionParam))),
+                    dispatchAndInvoke(tool, recorder, executionParam, mergedInput, null),
                     toolCall,
                     param.isPropagateErrors());
         }
 
-        // The interceptor chain wraps dispatch logging + real execution: the dispatch record
-        // captures the post-interception arguments, and interceptor denials produce no
-        // allowed/dispatch
-        // records. Agent identity travels as agentId/agentName only, null on agentless calls.
+        // Dispatch only after the chain allows execution, using post-interception arguments.
         Function<ToolInvocation, Mono<ToolResultBlock>> terminal =
                 iv ->
                         Mono.defer(
@@ -463,25 +454,12 @@ class ToolExecutor {
                                     ToolEmitter toolEmitter =
                                             applyEmitterChain(
                                                     effectiveInterceptors, iv, baseEmitter);
-                                    return dispatchRecord(
-                                                    recorder,
-                                                    executionParam,
-                                                    toolCall,
-                                                    iv.input(),
-                                                    tool.isReturnDirect())
-                                            .then(
-                                                    Mono.defer(
-                                                            () ->
-                                                                    invokeTool(
-                                                                            tool,
-                                                                            ToolCallParam.builder(
-                                                                                            executionParam)
-                                                                                    .input(
-                                                                                            iv
-                                                                                                    .input())
-                                                                                    .emitter(
-                                                                                            toolEmitter)
-                                                                                    .build())));
+                                    return dispatchAndInvoke(
+                                            tool,
+                                            recorder,
+                                            executionParam,
+                                            iv.input(),
+                                            toolEmitter);
                                 });
         return applyResultErrorMapping(
                         Mono.defer(
@@ -565,11 +543,34 @@ class ToolExecutor {
         return emitter;
     }
 
-    private Mono<ToolResultBlock> invokeTool(AgentTool tool, ToolCallParam param) {
-        if (config.getBeforeToolCall() != null) {
-            config.getBeforeToolCall().accept(param);
-        }
-        return tool.callAsync(param);
+    /** Persists dispatch before invoking the tool. A null wrapper reuses the original param. */
+    private Mono<ToolResultBlock> dispatchAndInvoke(
+            AgentTool tool,
+            InvocationRecorder recorder,
+            ToolCallParam executionParam,
+            Map<String, Object> arguments,
+            ToolEmitter wrappedEmitter) {
+        return dispatchRecord(
+                        recorder,
+                        executionParam,
+                        executionParam.getToolUseBlock(),
+                        arguments,
+                        tool.isReturnDirect())
+                .then(
+                        Mono.defer(
+                                () -> {
+                                    ToolCallParam invocationParam =
+                                            wrappedEmitter == null
+                                                    ? executionParam
+                                                    : ToolCallParam.builder(executionParam)
+                                                            .input(arguments)
+                                                            .emitter(wrappedEmitter)
+                                                            .build();
+                                    if (config.getBeforeToolCall() != null) {
+                                        config.getBeforeToolCall().accept(invocationParam);
+                                    }
+                                    return tool.callAsync(invocationParam);
+                                }));
     }
 
     /**

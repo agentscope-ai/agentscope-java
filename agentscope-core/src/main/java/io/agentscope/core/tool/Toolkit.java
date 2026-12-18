@@ -107,37 +107,14 @@ public class Toolkit {
                 new McpClientManager(
                         toolRegistry,
                         groupManager,
-                        new McpClientManager.ToolRegistrationCallback() {
-                            @Override
-                            public void registerAgentToolWithMcpClient(
-                                    AgentTool tool,
-                                    String groupName,
-                                    String mcpClientName,
-                                    Map<String, Object> presetParameters) {
-                                registerAgentToolWithMcpClient(
-                                        tool,
-                                        groupName,
-                                        mcpClientName,
-                                        presetParameters,
-                                        List.of());
-                            }
-
-                            @Override
-                            public void registerAgentToolWithMcpClient(
-                                    AgentTool tool,
-                                    String groupName,
-                                    String mcpClientName,
-                                    Map<String, Object> presetParameters,
-                                    List<ToolCallInterceptor> interceptors) {
+                        (tool, groupName, mcpClientName, presetParameters, interceptors) ->
                                 registerAgentTool(
                                         tool,
                                         groupName,
                                         null,
                                         mcpClientName,
                                         presetParameters,
-                                        interceptors);
-                            }
-                        });
+                                        interceptors));
 
         // Create executor based on configuration
         if (config != null && config.hasCustomExecutor()) {

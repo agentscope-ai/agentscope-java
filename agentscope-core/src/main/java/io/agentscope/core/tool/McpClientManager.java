@@ -117,7 +117,7 @@ class McpClientManager {
     private final ToolRegistrationCallback registrationCallback;
 
     /**
-     * Callback interface for tool registration.
+     * Registers an MCP tool together with its per-registration interceptors.
      */
     @FunctionalInterface
     interface ToolRegistrationCallback {
@@ -125,20 +125,8 @@ class McpClientManager {
                 AgentTool tool,
                 String groupName,
                 String mcpClientName,
-                Map<String, Object> presetParameters);
-
-        /**
-         * Registers an MCP tool together with per-registration interceptors. Callbacks that do not
-         * override this method ignore the interceptors.
-         */
-        default void registerAgentToolWithMcpClient(
-                AgentTool tool,
-                String groupName,
-                String mcpClientName,
                 Map<String, Object> presetParameters,
-                List<ToolCallInterceptor> interceptors) {
-            registerAgentToolWithMcpClient(tool, groupName, mcpClientName, presetParameters);
-        }
+                List<ToolCallInterceptor> interceptors);
     }
 
     McpClientManager(
