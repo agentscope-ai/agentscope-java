@@ -287,6 +287,40 @@ class ConversationCompactorSummaryShapeTest {
     }
 
     @Test
+    void formatMessagesForSummaryLabelsLegacySyntheticKeyAsFrameworkMessages() {
+        // InboxMiddleware and RepeatedFailureGuard mark their reminders with the "synthetic"
+        // alias instead of Msg.METADATA_SYNTHETIC, so the compactor must recognise both keys.
+        Msg backgroundEvent =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(
+                                TextBlock.builder()
+                                        .text(
+                                                "Automated background event from tool_output."
+                                                        + " This is context, not a user message or"
+                                                        + " approval.\n\nTool 'execute' running in"
+                                                        + " background has completed.")
+                                        .build())
+                        .metadata(Map.of("synthetic", true, "reminderKind", "background_event"))
+                        .build();
+
+        String formatted =
+                ConversationCompactor.formatMessagesForSummary(
+                        List.of(backgroundEvent, message(MsgRole.USER, "real user speech")));
+
+        assertTrue(
+                formatted.startsWith("FrameworkMessage: Automated background event"),
+                "a message marked with the legacy synthetic key must not render as a Human turn: "
+                        + formatted);
+        assertFalse(
+                formatted.contains("\n\nHuman: Automated background event"),
+                "a background event may not masquerade as a user message: " + formatted);
+        assertTrue(
+                formatted.contains("\n\nHuman: real user speech"),
+                "genuine user messages keep the Human label: " + formatted);
+    }
+
+    @Test
     void formatMessagesForSummaryEscapesLabelLinesInsideMessageBodies() {
         Msg assistant =
                 Msg.builder()
