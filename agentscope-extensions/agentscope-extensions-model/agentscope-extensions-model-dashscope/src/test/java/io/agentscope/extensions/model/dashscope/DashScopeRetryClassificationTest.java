@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.model.ExecutionConfig;
+import io.agentscope.core.model.ModelException;
 import io.agentscope.core.model.transport.HttpTransportException;
 import java.net.SocketException;
 import org.junit.jupiter.api.DisplayName;
@@ -26,11 +27,10 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * Confirms the retry classification for the exception shapes this module actually produces.
- * The dashscope model reports transport failures as {@link HttpTransportException} (it has no
- * {@code ModelHttpException} implementation), so its classification is driven by the
- * {@code HttpTransportException} branch of {@code ExecutionConfig.isRetryableError} and is
- * unaffected by the null-status {@code ModelHttpException} fix — these tests pin that down.
+ * Confirms the retry classification for the exception shapes this module actually produces:
+ * transport failures as {@link HttpTransportException}, and HTTP/API failures as {@code
+ * DashScopeHttpException} (a {@code ModelHttpException}), including when the chat model wraps
+ * the latter in a {@code ModelException} on the non-streaming path.
  *
  * @see io.agentscope.core.model.ExecutionConfig#RETRYABLE_ERRORS
  */
@@ -58,6 +58,57 @@ class DashScopeRetryClassificationTest {
         assertTrue(
                 ExecutionConfig.RETRYABLE_ERRORS.test(
                         new HttpTransportException("Service Unavailable", 503, null)));
+    }
+
+    @Test
+    @DisplayName("Should retry DashScope HTTP 429 and 5xx failures")
+    void shouldRetryDashScopeHttpRateLimitAndServerErrors() {
+        assertTrue(
+                ExecutionConfig.RETRYABLE_ERRORS.test(
+                        new DashScopeHttpClient.DashScopeHttpException(
+                                "DashScope API request failed with status 429", 429, null)));
+        assertTrue(
+                ExecutionConfig.RETRYABLE_ERRORS.test(
+                        new DashScopeHttpClient.DashScopeHttpException(
+                                "DashScope API request failed with status 503", 503, null)));
+        // Non-streaming path: DashScopeChatModel wraps the failure in ModelException, and
+        // classification must still see the retryable cause.
+        assertTrue(
+                ExecutionConfig.RETRYABLE_ERRORS.test(
+                        new ModelException(
+                                "DashScope API call failed",
+                                new DashScopeHttpClient.DashScopeHttpException(
+                                        "DashScope API request failed with status 429",
+                                        429,
+                                        null))));
+    }
+
+    @Test
+    @DisplayName("Should derive retryable status from API error codes in 200 bodies")
+    void shouldRetryThrottlingApiErrorCodes() {
+        DashScopeHttpClient.DashScopeHttpException throttled =
+                new DashScopeHttpClient.DashScopeHttpException(
+                        "DashScope API error: Requests throttling triggered",
+                        "Throttling.RateQuota",
+                        null);
+        org.junit.jupiter.api.Assertions.assertEquals(429, throttled.getStatusCode());
+        assertTrue(ExecutionConfig.RETRYABLE_ERRORS.test(throttled));
+    }
+
+    @Test
+    @DisplayName("Should not retry DashScope client or content-inspection errors")
+    void shouldNotRetryDashScopeClientOrContentErrors() {
+        assertFalse(
+                ExecutionConfig.RETRYABLE_ERRORS.test(
+                        new DashScopeHttpClient.DashScopeHttpException(
+                                "DashScope API request failed with status 401", 401, null)));
+        DashScopeHttpClient.DashScopeHttpException blocked =
+                new DashScopeHttpClient.DashScopeHttpException(
+                        "DashScope API error: Input data may contain inappropriate content",
+                        "DataInspectionFailed",
+                        null);
+        org.junit.jupiter.api.Assertions.assertEquals(400, blocked.getStatusCode());
+        assertFalse(ExecutionConfig.RETRYABLE_ERRORS.test(blocked));
     }
 
     @Test

@@ -954,7 +954,9 @@ class DashScopeHttpClientTest {
                         "API error", "InvalidAPIKey", "{\"error\":\"invalid key\"}");
 
         assertEquals("API error", exception.getMessage());
-        assertNull(exception.getStatusCode());
+        // API error codes delivered in a 200 body derive an HTTP status for retry
+        // classification (InvalidAPIKey -> 401, not retryable).
+        assertEquals(401, exception.getStatusCode());
         assertEquals("InvalidAPIKey", exception.getErrorCode());
         assertEquals("{\"error\":\"invalid key\"}", exception.getResponseBody());
     }
