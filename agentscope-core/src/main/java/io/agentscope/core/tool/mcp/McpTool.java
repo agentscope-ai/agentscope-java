@@ -353,6 +353,17 @@ public class McpTool extends ToolBase {
     }
 
     /**
+     * Gets the original tool name on the MCP server. May differ from the model-facing {@link
+     * #getName()} when the remote name required sanitizing, namespacing, or a collision suffix;
+     * invocations always use this remote name.
+     *
+     * @return the remote MCP tool name
+     */
+    public String getRemoteToolName() {
+        return remoteToolName;
+    }
+
+    /**
      * Returns whether both tools use the same wrapper instance and remote tool name.
      *
      * @param other the incoming MCP tool

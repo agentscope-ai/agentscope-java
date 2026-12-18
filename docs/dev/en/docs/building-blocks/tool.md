@@ -331,6 +331,8 @@ Three transports are supported:
 
 MCP tools are exposed in the toolkit under the namespace `mcp__{server_name}__{tool_name}` to avoid collisions; tools marked `readOnlyHint` are auto-allowed by the permission system.
 
+Model endpoints such as OpenAI-compatible APIs only accept tool names matching `[a-zA-Z0-9_-]+` with a maximum length of 64 characters. If a tool's model-facing name (the configured prefix plus the remote name) contains unsupported characters — for example the dots MCP servers use for namespacing, `sheet.insert_dimension` — or exceeds 64 characters, registration replaces each unsupported character with `_` and, if the name still exceeds 64 characters, truncates it with a deterministic 8-character hash of the unsanitized name so the model-facing alias fits within 64 characters, while calls still use the original remote name. An alias that collides with another tool in the same batch (including aliases already generated) or an existing binding from a different source gets a deterministic `_2`, `_3`, … suffix (trimmed to stay within 64 characters), and re-registering a client keeps its previously assigned bounded aliases. `enableTools`/`disableTools` filters, `presetParameters`, and `propagateMeta` overrides keep matching the original remote names.
+
 ### Registering MCP tools
 
 Use `McpClientBuilder` to build an `McpClientWrapper`, then register it on the `Toolkit`:
