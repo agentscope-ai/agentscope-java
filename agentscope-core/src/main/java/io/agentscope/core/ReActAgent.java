@@ -182,6 +182,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -2802,29 +2803,46 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     : Mono.empty());
         }
 
-        /**
-         * Passes every streamed element through until this execution is interrupted.
-         *
-         * <p>{@link #checkInterrupted()} is only a read of the interruption flag wrapped in a
-         * {@code Mono}, so testing it per chunk through {@code concatMap} made every streamed chunk
-         * cross an asynchronous boundary to reach the same field access. {@code handle} performs
-         * that read in place: the element continues, or the stream ends with the same error the
-         * {@code Mono} raised. Ordering and backpressure are unchanged because {@code handle}
-         * processes elements one at a time, and the interruption still lands between two chunks
-         * rather than after the whole response.
-         *
-         * @param upstream the streamed elements
-         * @param <T> element type
-         * @return the same elements, or an {@link InterruptedException} once the flag is set
-         */
+        /** Stops the model even if it is waiting for its first or next chunk. */
         private <T> Flux<T> untilInterrupted(Flux<T> upstream) {
-            return upstream.handle(
-                    (item, sink) -> {
-                        if (interruption.isInterrupted()) {
-                            sink.error(new InterruptedException("Agent execution interrupted"));
-                            return;
-                        }
-                        sink.next(item);
+            return Flux.defer(
+                    () -> {
+                        AtomicBoolean providerCompleted = new AtomicBoolean();
+                        Flux<T> chunks =
+                                upstream.<T>handle(
+                                                (chunk, sink) -> {
+                                                    if (interruption.isInterrupted()) {
+                                                        sink.error(
+                                                                new InterruptedException(
+                                                                        "Agent execution"
+                                                                                + " interrupted"));
+                                                    } else {
+                                                        sink.next(chunk);
+                                                    }
+                                                })
+                                        .doOnComplete(() -> providerCompleted.set(true));
+                        // Wake idle streams without running their callbacks on the interrupt
+                        // caller (in particular, the single shutdown monitor).
+                        Mono<Void> signal = interruption.whenInterrupted();
+                        Mono<Void> wakeup =
+                                signal.publishOn(ModelSchedulers.responses())
+                                        .onErrorResume(
+                                                RejectedExecutionException.class,
+                                                ignored ->
+                                                        signal.publishOn(
+                                                                ModelSchedulers.requests()))
+                                        // A companion error does not cancel the source. If both
+                                        // pools are full, stop the provider on this thread.
+                                        .onErrorComplete(RejectedExecutionException.class);
+                        return checkInterrupted()
+                                .thenMany(chunks.takeUntilOther(wakeup))
+                                .concatWith(
+                                        Mono.defer(
+                                                () ->
+                                                        providerCompleted.get()
+                                                                ? Mono.empty()
+                                                                : checkInterrupted()
+                                                                        .then(Mono.empty())));
                     });
         }
 
@@ -4172,16 +4190,25 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     }))
                             .doOnCancel(context::markInterrupted);
 
+            return withModelCallEvents(context, blockLifecycle, modelEvents);
+        }
+
+        private Flux<AgentEvent> withModelCallEvents(
+                ReasoningContext context,
+                ModelCallBlockLifecycle blockLifecycle,
+                Flux<AgentEvent> modelEvents) {
+            String replyId = blockLifecycle.replyId;
             Flux<AgentEvent> endEvents =
                     Flux.defer(
                             () -> {
                                 List<AgentEvent> events = new ArrayList<>();
                                 blockLifecycle.flushAll(events);
                                 events.add(
-                                        new ModelCallEndEvent(
+                                        ModelCallEndEvent.forCall(
                                                 replyId,
                                                 context.getChatUsage(),
-                                                context.getFinishedReason()));
+                                                context.getFinishedReason(),
+                                                context.getFinishReason()));
                                 return Flux.fromIterable(events);
                             });
 
@@ -6080,23 +6107,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     }))
                             .doOnCancel(context::markInterrupted);
 
-            Flux<AgentEvent> endEvents =
-                    Flux.defer(
-                            () -> {
-                                List<AgentEvent> events = new ArrayList<>();
-                                blockLifecycle.flushAll(events);
-                                events.add(
-                                        new ModelCallEndEvent(
-                                                replyId,
-                                                context.getChatUsage(),
-                                                context.getFinishedReason()));
-                                return Flux.fromIterable(events);
-                            });
-
-            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents)
-                    .onErrorResume(
-                            error -> ExceptionUtils.containsInterruptedException(error),
-                            error -> closeInterruptedModelCall(context, endEvents, error));
+            return withModelCallEvents(context, blockLifecycle, modelEvents);
         }
 
         private List<Msg> prepareSummaryMessages() {

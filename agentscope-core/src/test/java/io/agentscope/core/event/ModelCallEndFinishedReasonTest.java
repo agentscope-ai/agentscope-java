@@ -57,15 +57,18 @@ class ModelCallEndFinishedReasonTest {
     @Test
     void serializesFinishedReasonWithWireValueAndDeserializesItBack() throws Exception {
         ModelCallEndEvent event =
-                new ModelCallEndEvent(
-                        "id-1", "2026-01-01T00:00:00Z", "reply-1", null, FinishedReason.LENGTH);
+                ModelCallEndEvent.forCall(
+                        "reply-1", null, FinishedReason.INTERRUPTED, "MAX_TOKENS");
 
         String json = mapper.writeValueAsString(event);
-        assertTrue(json.contains("\"finishedReason\":\"length\""), json);
+        assertTrue(json.contains("\"finishedReason\":\"interrupted\""), json);
+        assertTrue(json.contains("\"finishReason\":\"MAX_TOKENS\""), json);
 
         AgentEvent restored = mapper.readValue(json, AgentEvent.class);
         assertTrue(restored instanceof ModelCallEndEvent);
-        assertEquals(FinishedReason.LENGTH, ((ModelCallEndEvent) restored).getFinishedReason());
+        assertEquals(
+                FinishedReason.INTERRUPTED, ((ModelCallEndEvent) restored).getFinishedReason());
+        assertEquals("MAX_TOKENS", ((ModelCallEndEvent) restored).getFinishReason());
     }
 
     @Test
@@ -80,6 +83,7 @@ class ModelCallEndFinishedReasonTest {
         ModelCallEndEvent event = (ModelCallEndEvent) restored;
         assertEquals("reply-2", event.getReplyId());
         assertNull(event.getFinishedReason());
+        assertNull(event.getFinishReason());
     }
 
     @Test

@@ -33,6 +33,7 @@ public class ModelCallEndEvent extends AgentEvent {
     private final String replyId;
     private final ChatUsage usage;
     private final FinishedReason finishedReason;
+    private final String finishReason;
 
     @JsonCreator
     public ModelCallEndEvent(
@@ -40,28 +41,45 @@ public class ModelCallEndEvent extends AgentEvent {
             @JsonProperty("createdAt") String createdAt,
             @JsonProperty("replyId") String replyId,
             @JsonProperty("usage") ChatUsage usage,
-            @JsonProperty("finishedReason") FinishedReason finishedReason) {
+            @JsonProperty("finishedReason") FinishedReason finishedReason,
+            @JsonProperty("finishReason") String finishReason) {
         super(id, createdAt);
         this.replyId = replyId;
         this.usage = usage;
         this.finishedReason = finishedReason;
+        this.finishReason = finishReason;
     }
 
     /** Backward-compatible constructor for callers that do not report a finished reason. */
     public ModelCallEndEvent(String id, String createdAt, String replyId, ChatUsage usage) {
-        this(id, createdAt, replyId, usage, null);
+        this(id, createdAt, replyId, usage, null, null);
+    }
+
+    public ModelCallEndEvent(
+            String id, String createdAt, String replyId, ChatUsage usage, FinishedReason reason) {
+        this(id, createdAt, replyId, usage, reason, null);
     }
 
     public ModelCallEndEvent(String replyId, ChatUsage usage) {
-        this.replyId = replyId;
-        this.usage = usage;
-        this.finishedReason = null;
+        this(replyId, usage, null);
     }
 
     public ModelCallEndEvent(String replyId, ChatUsage usage, FinishedReason finishedReason) {
+        this(replyId, usage, finishedReason, null);
+    }
+
+    private ModelCallEndEvent(
+            String replyId, ChatUsage usage, FinishedReason finishedReason, String finishReason) {
         this.replyId = replyId;
         this.usage = usage;
         this.finishedReason = finishedReason;
+        this.finishReason = finishReason;
+    }
+
+    /** Creates an event with a generated event identity and both forms of the finish reason. */
+    public static ModelCallEndEvent forCall(
+            String replyId, ChatUsage usage, FinishedReason finishedReason, String finishReason) {
+        return new ModelCallEndEvent(replyId, usage, finishedReason, finishReason);
     }
 
     @Override
@@ -86,5 +104,11 @@ public class ModelCallEndEvent extends AgentEvent {
     @JsonProperty("finishedReason")
     public FinishedReason getFinishedReason() {
         return finishedReason;
+    }
+
+    /** Returns the original provider reason, or {@code null} when the provider did not report one. */
+    @JsonProperty("finishReason")
+    public String getFinishReason() {
+        return finishReason;
     }
 }

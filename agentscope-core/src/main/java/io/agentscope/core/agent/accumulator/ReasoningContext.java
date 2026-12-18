@@ -185,7 +185,8 @@ public class ReasoningContext {
         }
 
         // Add all tool calls, placing server tool results right after their calls
-        boolean outputLimitReached = isTruncated();
+        FinishedReason reason = getFinishedReason();
+        boolean outputLimitReached = reason == FinishedReason.LENGTH;
         List<ToolUseBlock> toolCalls = toolCallsAcc.buildAllToolCalls(outputLimitReached);
         blocks.addAll(serverToolResults.placeAfterToolCalls(toolCalls));
 
@@ -196,7 +197,7 @@ public class ReasoningContext {
 
         // Build metadata: start with propagated response metadata, then add ChatUsage
         Map<String, Object> metadata = new HashMap<>(responseMetadata);
-        metadata.put(MessageMetadataKeys.FINISHED_REASON, getFinishedReason().getValue());
+        metadata.put(MessageMetadataKeys.FINISHED_REASON, reason.getValue());
         if (outputLimitReached) {
             metadata.put(MessageMetadataKeys.OUTPUT_LIMIT_REACHED, true);
         }
@@ -222,10 +223,6 @@ public class ReasoningContext {
                 .metadata(metadata)
                 .usage(chatUsage)
                 .build();
-    }
-
-    private boolean isTruncated() {
-        return getFinishedReason() == FinishedReason.LENGTH;
     }
 
     /**

@@ -321,7 +321,7 @@ Events are grouped below; unless noted otherwise, every event also carries `getR
 
 **ModelCallStartEvent** — model API call starts (carries `modelName`).
 
-    **ModelCallEndEvent** — model API call completes (carries `inputTokens` / `outputTokens`, and `finishedReason`: the normalized `FinishedReason` — `COMPLETED` / `LENGTH` / `CONTENT_FILTER` / `INTERRUPTED`).
+    **ModelCallEndEvent** — carries token usage, the provider's original `finishReason` when available, and the normalized `finishedReason` (`COMPLETED`, `LENGTH`, `CONTENT_FILTER`, or `INTERRUPTED`). An explicit agent interrupt can close an idle model stream while the event subscription stays active. Cancelling the subscription itself does not deliver a final event to that subscriber.
 
 </Accordion>
 
