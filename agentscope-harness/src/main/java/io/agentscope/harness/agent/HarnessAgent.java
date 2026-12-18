@@ -3341,10 +3341,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
 
             // ---- Toolkit (memory / filesystem / shell tools) ----
+            CompactionConfig.TruncateArgsConfig activeTruncateArgs =
+                    !disableCompaction && compactionConfig != null
+                            ? compactionConfig.getTruncateArgsConfig()
+                            : null;
             if (!effectiveDisableMemoryTools) {
                 agentToolkit.registerTool(new MemorySearchTool(wsManager));
                 agentToolkit.registerTool(new MemoryGetTool(wsManager));
-                agentToolkit.registerTool(new MemorySaveTool(wsManager));
+                agentToolkit.registerTool(new MemorySaveTool(wsManager, activeTruncateArgs));
             }
             // Thread tools expose the native journal, not long-term memory; they stay available
             // unless explicitly opted out.
@@ -3374,10 +3378,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 pathNormalizer =
                         WorkspacePathNormalizer.of(resolvedWorkspace.toAbsolutePath().toString());
             }
-            CompactionConfig.TruncateArgsConfig activeTruncateArgs =
-                    !disableCompaction && compactionConfig != null
-                            ? compactionConfig.getTruncateArgsConfig()
-                            : null;
             if (!disableFilesystemTools) {
                 agentToolkit.registerTool(
                         new FilesystemTool(
@@ -3495,7 +3495,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 draftsWritableRepo,
                                 smConfig,
                                 usageStore,
-                                auditLog);
+                                auditLog,
+                                activeTruncateArgs);
                 pendingSkillAuditLog = auditLog;
                 agentToolkit.registerAgentTool(skillManageTool);
                 agentToolkit.registerAgentTool(new ProposeSkillTool(skillManageTool));
