@@ -25,6 +25,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agui.adapter.strategy.AguiEventEnricher;
 import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.core.agui.event.AguiEvents;
+import io.agentscope.core.agui.middleware.InputMessageDeduplicationMiddleware;
 import io.agentscope.core.agui.runtime.AguiRuntimeContextResolver;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
@@ -190,6 +191,7 @@ public class AgentConfiguration {
 
         return ReActAgent.builder()
                 .name("AgentScope_Workbench")
+                .middleware(new InputMessageDeduplicationMiddleware())
                 .sysPrompt(WORKBENCH_SYS_PROMPT)
                 .model(
                         DashScopeChatModel.builder()
@@ -280,6 +282,7 @@ public class AgentConfiguration {
         // Create the agent
         return ReActAgent.builder()
                 .name("AG-UI Assistant")
+                .middleware(new InputMessageDeduplicationMiddleware())
                 .sysPrompt(
                         "You are a helpful AI assistant exposed via the AG-UI protocol. When an"
                             + " operation needs explicit human confirmation, or the user asks for"
@@ -330,6 +333,7 @@ public class AgentConfiguration {
 
         return ReActAgent.builder()
                 .name("Chat Assistant")
+                .middleware(new InputMessageDeduplicationMiddleware())
                 .sysPrompt(
                         "You are a friendly conversational assistant. "
                                 + "Engage in natural conversation and help users "
@@ -358,6 +362,7 @@ public class AgentConfiguration {
 
         return ReActAgent.builder()
                 .name("Calculator Agent")
+                .middleware(new InputMessageDeduplicationMiddleware())
                 .sysPrompt(
                         "You are a mathematical assistant specialized in calculations. "
                                 + "Use the calculate tool to perform mathematical operations. "
