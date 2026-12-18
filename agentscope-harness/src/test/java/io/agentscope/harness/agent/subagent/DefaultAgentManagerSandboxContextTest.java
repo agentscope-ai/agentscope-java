@@ -36,8 +36,8 @@ import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.example.support.InMemorySandboxFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
-import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.SandboxFilesystemSpec;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
 import io.agentscope.harness.agent.sandbox.Sandbox;
@@ -166,7 +166,7 @@ class DefaultAgentManagerSandboxContextTest {
         assertNotNull(projection);
         assertEquals(
                 childWorkspace.toAbsolutePath().normalize().toString(), projection.getSourceRoot());
-        assertInstanceOf(SandboxBackedFilesystem.class, effective.get(AbstractFilesystem.class));
+        assertInstanceOf(RoutedSandboxFilesystem.class, effective.get(AbstractFilesystem.class));
     }
 
     private static MiddlewareBase captureContext(AtomicReference<RuntimeContext> seen) {

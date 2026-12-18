@@ -82,7 +82,7 @@ import io.agentscope.harness.agent.example.support.InMemorySandboxFilesystemSpec
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
-import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.memory.MemoryConfig;
@@ -506,7 +506,6 @@ class HarnessAgentTest {
         agent.call(userText("hi"), RuntimeContext.builder().sessionId("s1").build()).block();
 
         String combined = capturedPrompt(model);
-        assertTrue(combined.contains("Sandbox root: /workspace"), () -> combined);
         assertTrue(combined.contains("call deliver_artifact"), () -> combined);
     }
 
@@ -1402,6 +1401,7 @@ class HarnessAgentTest {
     void executionHandleCancelsTheHarnessAndReleasesItsSandboxBinding() throws Exception {
         Files.createDirectories(workspace);
         InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec();
+        spec.lazyInitialization(false);
         AtomicReference<RuntimeContext> active = new AtomicReference<>();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         CountDownLatch entered = new CountDownLatch(1);
@@ -1466,7 +1466,7 @@ class HarnessAgentTest {
                 assertThrows(
                         SandboxException.SandboxConfigurationException.class,
                         () ->
-                                ((SandboxBackedFilesystem)
+                                ((AbstractSandboxFilesystem)
                                                 active.get().get(AbstractFilesystem.class))
                                         .execute(active.get(), "echo stale", 1));
                 assertTrue(failed.await(5, TimeUnit.SECONDS));
@@ -1520,7 +1520,7 @@ class HarnessAgentTest {
         RuntimeContext effective = seen.get();
         assertNotNull(effective);
         assertNotNull(effective.get(SandboxContext.class));
-        assertEquals(1, client.getCreateCount());
+        assertEquals(0, client.getCreateCount(), "a metadata-only call must not acquire a sandbox");
     }
 
     @Test

@@ -53,6 +53,7 @@ import io.agentscope.extensions.sandbox.kubernetes.client.model.ExecutionResult;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.middleware.SandboxLifecycleMiddleware;
+import io.agentscope.harness.agent.sandbox.LazySandboxBinding;
 import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
@@ -360,13 +361,17 @@ class KubernetesSandboxRetentionRecoveryTest {
                         })) {
             RuntimeContext first = context(config);
             middleware.acquireForCall(first);
+            first.get(LazySandboxBinding.class).get();
             middleware.releaseForCall(first);
             String saved = store.load(key(first)).orElseThrow();
             KubernetesSandboxState retained = storedState(client, store, first);
 
             RuntimeContext failed = context(config);
+            middleware.acquireForCall(failed);
             RuntimeException failure =
-                    assertThrows(RuntimeException.class, () -> middleware.acquireForCall(failed));
+                    assertThrows(
+                            RuntimeException.class,
+                            () -> failed.get(LazySandboxBinding.class).get());
             var resumeFailure =
                     assertInstanceOf(
                             SandboxException.SandboxRuntimeException.class, failure.getCause());
@@ -375,6 +380,7 @@ class KubernetesSandboxRetentionRecoveryTest {
 
             RuntimeContext retry = context(config);
             middleware.acquireForCall(retry);
+            retry.get(LazySandboxBinding.class).get();
             middleware.releaseForCall(retry);
 
             assertEquals(retained.getClaimName(), storedState(client, store, retry).getClaimName());
