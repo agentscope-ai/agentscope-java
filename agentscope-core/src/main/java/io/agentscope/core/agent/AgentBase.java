@@ -437,6 +437,11 @@ public abstract class AgentBase implements Agent {
                 });
     }
 
+    /** Register accepted inputs for shutdown; agents may defer capture until actually applied. */
+    protected void bindShutdownInputs(Object scope, String requestId, List<Msg> inputs) {
+        GracefulShutdownManager.getInstance().bindRequestInputs(requestId, inputs);
+    }
+
     /**
      * Runs before completion/error is delivered, including subscriber cancellation. On
      * cancellation ({@code status} {@code "cancelled"}) the same-key call gate stays held until the
@@ -457,7 +462,8 @@ public abstract class AgentBase implements Agent {
         // Bind this call's resolved per-session state to the tracked shutdown request so graceful
         // shutdown interrupts / saves the exact (userId, sessionId) session rather than the agent's
         // no-arg "most-recently-active" accessors.
-        GracefulShutdownManager.getInstance().bindRequestState(requestId, stateForCall(scope));
+        GracefulShutdownManager shutdown = GracefulShutdownManager.getInstance();
+        shutdown.bindRequestState(requestId, stateForCall(scope));
         List<Msg> acceptedInputs = inputsForCall(scope, msgs);
         RuntimeContext activeRuntime = runtimeForCall(scope);
         AgentExecutionHost host =
@@ -471,7 +477,15 @@ public abstract class AgentBase implements Agent {
                                 () ->
                                         (resumedResult == null
                                                         ? notifyPreCall(acceptedInputs, scope)
-                                                                .flatMap(doCallFn)
+                                                                .flatMap(
+                                                                        finalInputs -> {
+                                                                            bindShutdownInputs(
+                                                                                    scope,
+                                                                                    requestId,
+                                                                                    acceptedInputs);
+                                                                            return doCallFn.apply(
+                                                                                    finalInputs);
+                                                                        })
                                                                 .flatMap(this::notifyPostCall)
                                                         : Mono.just(resumedResult))
                                                 .flatMap(

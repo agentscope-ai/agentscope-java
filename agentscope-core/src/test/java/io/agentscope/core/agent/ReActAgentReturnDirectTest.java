@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
@@ -32,6 +33,7 @@ import io.agentscope.core.event.TextBlockStartEvent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.HookEvent;
 import io.agentscope.core.hook.PostActingEvent;
+import io.agentscope.core.hook.PostCallEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.JournalEvent;
 import io.agentscope.core.message.DataBlock;
@@ -50,21 +52,31 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.shutdown.GracefulShutdownConfig;
+import io.agentscope.core.shutdown.GracefulShutdownManager;
+import io.agentscope.core.shutdown.PartialReasoningPolicy;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.JsonFileAgentStateStore;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
@@ -827,6 +839,97 @@ class ReActAgentReturnDirectTest {
                         .findFirst()
                         .orElseThrow();
         assertTrue(steps.get(1).seq() < applied.seq());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "false, true"})
+    void exactReturnDirectCallbackRetryKeepsSingleToolResult(
+            boolean stream, boolean different, @TempDir Path directory) throws Exception {
+        var shutdown = GracefulShutdownManager.getInstance();
+        shutdown.resetForTesting();
+        shutdown.setConfig(
+                new GracefulShutdownConfig(Duration.ofMillis(100), PartialReasoningPolicy.SAVE));
+        var reached = new CompletableFuture<Void>();
+        var saved = new CompletableFuture<String>();
+        var hook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        if (event instanceof PostCallEvent post
+                                && post.getFinalMessage().getGenerateReason()
+                                        == GenerateReason.TOOL_RETURN_DIRECT) {
+                            reached.complete(null);
+                            return Mono.never();
+                        }
+                        return Mono.just(event);
+                    }
+                };
+        var rc = RuntimeContext.builder().sessionId("callback-session").build();
+        var callback = List.of(externalResultMsg(successResult("tc1", "ext", "ext-result")));
+        var toolkit = toolkitWith(new TestTool("ext", true, null).suspended());
+        try (var initial =
+                ReActAgent.builder()
+                        .name("asst")
+                        .hook(hook)
+                        .toolkit(toolkit)
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () ->
+                                                        Flux.just(
+                                                                toolUseResponse(
+                                                                        "tc1", "ext", Map.of())))))
+                        .build()) {
+            assertEquals(
+                    GenerateReason.TOOL_SUSPENDED,
+                    initial.call(List.of(), rc).block(Duration.ofSeconds(6)).getGenerateReason());
+            shutdown.bindStateSaver(initial, state -> saved.complete(state.toJson()));
+            var task = initial.call(callback, rc).subscribe(ignored -> {}, ignored -> {});
+            AgentState snapshot;
+            try {
+                reached.get(6, TimeUnit.SECONDS);
+                assertTrue(shutdown.performGracefulShutdown());
+                snapshot = AgentState.fromJsonString(saved.get(6, TimeUnit.SECONDS));
+                assertEquals(1, countToolResults(snapshot, "tc1"));
+            } finally {
+                task.dispose();
+            }
+            shutdown.resetForTesting();
+            var store = new JsonFileAgentStateStore(directory);
+            store.save(null, "callback-session", "agent_state", snapshot);
+            try (var next =
+                    ReActAgent.builder()
+                            .name("asst")
+                            .stateStore(store)
+                            .model(new ScriptedModel(List.of(() -> Flux.just(textResponse("OK")))))
+                            .build()) {
+                if (different) {
+                    var conflicting =
+                            callback.get(0)
+                                    .withContent(List.of(successResult("tc1", "ext", "different")));
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> next.call(List.of(conflicting), rc).block(Duration.ofSeconds(6)));
+                } else {
+                    assertNotNull(
+                            stream
+                                    ? next.streamEvents(callback, rc)
+                                            .collectList()
+                                            .block(Duration.ofSeconds(6))
+                                    : next.call(callback, rc).block(Duration.ofSeconds(6)));
+                }
+                assertEquals(1, countToolResults(next.getAgentState(rc), "tc1"));
+            }
+        } finally {
+            shutdown.resetForTesting();
+        }
+    }
+
+    private static long countToolResults(AgentState state, String id) {
+        return state.getContext().stream()
+                .flatMap(msg -> msg.getContentBlocks(ToolResultBlock.class).stream())
+                .filter(result -> id.equals(result.getId()))
+                .count();
     }
 
     @Test
