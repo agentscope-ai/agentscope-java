@@ -27,6 +27,7 @@ import com.xxl.job.core.handler.IJobHandler;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
@@ -261,6 +262,21 @@ class XxlJobAgentSchedulerTest {
 
         // Should return the same instance
         assertSame(task1, task2);
+    }
+
+    @Test
+    void runsWithEmptySystemPrompt() {
+        RuntimeAgentConfig config =
+                RuntimeAgentConfig.builder()
+                        .name("EmptyPrompt")
+                        .modelConfig(new FixedResponseModelConfig())
+                        .sysPrompt("")
+                        .build();
+
+        ScheduleAgentTask task = scheduler.schedule(config);
+        Msg reply = (Msg) task.run(new UserMessage("Hello")).block();
+
+        assertEquals("ok", reply.getTextContent());
     }
 
     @Test
