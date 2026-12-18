@@ -16,7 +16,7 @@ The same Thread can accept more requests at any time. Only the Turn at the head 
 
 | Backend | Storage layout | Requirements for takeover |
 | --- | --- | --- |
-| `LocalBackend.open(directory)` | SQLite records in `durable.db` and typically large objects in `objects/`. On Windows new objects go into SQLite | Preserve the entire directory for single-host restarts |
+| `LocalBackend.open(directory)` | SQLite stores records in `durable.db`. Windows writes new objects to SQLite. Other platforms write them under `objects/`. All platforms can read both layouts. | Preserve the entire directory for single-host restarts |
 | `PostgresBackend` | PostgreSQL stores records and, by default, object content. An external `ObjectStore` is optional | Use the same database, schema, and configured object store |
 | Custom backend | `RecordStore` provides transactions and a due-work index. `ObjectStore` holds referenced content | All replicas must resolve existing references and enforce the same concurrency and commit rules |
 
