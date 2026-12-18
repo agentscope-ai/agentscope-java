@@ -31,6 +31,7 @@ import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.agent.SubagentEventBus;
 import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.agent.accumulator.ReasoningContext;
+import io.agentscope.core.agent.accumulator.ToolCallsAccumulator;
 import io.agentscope.core.agent.config.FailoverListener;
 import io.agentscope.core.agent.config.ModelConfig;
 import io.agentscope.core.agent.config.ReactConfig;
@@ -4208,9 +4209,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     tb.getThinking()));
                 }
             } else if (withToolEvents && block instanceof ToolUseBlock tub) {
-                String toolId = resolveToolCallId(tub, context);
-                ToolUseBlock accumulated = context.getAccumulatedToolCall(toolId);
-                String toolName = accumulated != null ? accumulated.getName() : tub.getName();
+                ToolCallsAccumulator.ToolCallIdentity identity =
+                        context.getToolCallIdentity(tub.getId());
+                String toolId =
+                        (tub.getId() != null && !tub.getId().isEmpty())
+                                ? tub.getId()
+                                : (identity != null ? identity.id() : null);
+                String toolName = identity != null ? identity.name() : tub.getName();
                 blockLifecycle.startToolCall(toolId, toolName, events);
                 if (tub.getContent() != null && !tub.getContent().isEmpty()) {
                     events.add(
@@ -4358,14 +4363,6 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 flushThinking(events);
                 flushAllToolCalls(events);
             }
-        }
-
-        private String resolveToolCallId(ToolUseBlock tub, ReasoningContext context) {
-            if (tub.getId() != null && !tub.getId().isEmpty()) {
-                return tub.getId();
-            }
-            ToolUseBlock accumulated = context.getAccumulatedToolCall(null);
-            return accumulated != null ? accumulated.getId() : null;
         }
 
         /**

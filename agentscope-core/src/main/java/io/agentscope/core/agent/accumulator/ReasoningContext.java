@@ -310,6 +310,17 @@ public class ReasoningContext {
     }
 
     /**
+     * Get the resolved ID and accumulated name of a tool call without rebuilding its arguments.
+     *
+     * @hidden
+     * @param id The tool call ID to look up
+     * @return The tool call identity, or null if not found
+     */
+    public ToolCallsAccumulator.ToolCallIdentity getToolCallIdentity(String id) {
+        return toolCallsAcc.getToolCallIdentity(id);
+    }
+
+    /**
      * Get all accumulated tool calls.
      *
      * @return List of all accumulated ToolUseBlocks
