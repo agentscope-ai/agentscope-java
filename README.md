@@ -97,6 +97,8 @@ Msg response = agent.call(Msg.builder()
 System.out.println(response.getTextContent());
 ```
 
+Use `response.getChatUsage()` to inspect [token usage](./docs/en/quickstart/key-concepts.md), including reasoning and prompt cache counts when available.
+
 For more examples, see the [documentation](https://java.agentscope.io/).
 
 ## Contributing
