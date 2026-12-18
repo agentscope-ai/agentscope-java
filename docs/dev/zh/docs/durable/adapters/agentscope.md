@@ -96,7 +96,21 @@ var adapter = AgentScopeAdapter.forReAct(
         List.of());
 ```
 
-`support` 和 `v1` 标识这份 Agent 定义。已有 Thread 绑定的定义需要保持兼容。若要切换 Agent 类型或改变状态格式，请为新 Thread 注册新版本，并保留原版本处理已有任务。
+## 按 Turn 选择结构化输出
+
+适配器可以为每个 Turn 选择一个经过平台校验的 JSON Schema。选择结果会先写入当前 Turn 的 Durable 原生日志，模型调用和故障恢复都会复用同一份 Schema。选择器返回 `Optional.empty()` 表示本轮使用普通输出。
+
+```java
+var adapter = AgentScopeAdapter.forHarness(
+        binding -> HarnessAgent.builder().name("support").workspace(data.resolve("workspace")).model(model),
+        List.of())
+    .withStructuredOutput((thread, turnId) ->
+        Optional.ofNullable(schemaRegistry.schemaFor(thread, turnId)));
+```
+
+结构化 Turn 成功后，`TurnView.output` 和 `Turn.status().output()` 保留原消息内容，并增加 `structuredOutput` 和 `schemaDigest`。Schema 缺失、结果没有结构化标记或结果不符合 Schema 时，Turn 以失败状态收敛。
+
+`withStructuredOutput` 同时适用于 `forHarness` 和 `forReAct`。恢复执行时不会重新创建 Agent 或再次调用 Schema 解析器来决定本轮契约。
 
 ## 重新连接原 Turn
 

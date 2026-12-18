@@ -31,10 +31,19 @@ public final class DurableEventSchemas {
     public static final String MODEL = "durable/finalization_model";
     public static final String QUEUED_MODEL = "durable/queued_model";
     public static final String MODEL_ACCEPTED = "durable/model_accepted";
+    public static final String OUTPUT_SCHEMA = "durable/output_schema";
     public static final String TOOL_POLICY = "durable/tool_policy";
     public static final String TOOL_NORMALIZED = "durable/tool_normalized";
 
     public static void register(JournalEventCodecRegistry registry) {
+        registry.register(
+                OUTPUT_SCHEMA,
+                new JournalEventCodecRegistry.Codec(
+                        data -> {
+                            if (!data.isEmpty() && !(data.get("schema") instanceof Map<?, ?>))
+                                throw new IllegalArgumentException("Invalid turn output schema");
+                        },
+                        (state, data) -> {}));
         registry.register(
                 TOOL_POLICY,
                 new JournalEventCodecRegistry.Codec(
