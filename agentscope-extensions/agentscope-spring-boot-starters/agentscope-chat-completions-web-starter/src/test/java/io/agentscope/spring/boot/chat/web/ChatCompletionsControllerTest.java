@@ -15,6 +15,10 @@
  */
 package io.agentscope.spring.boot.chat.web;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -31,10 +35,15 @@ import io.agentscope.core.chat.completions.converter.OpenAIToolConverter;
 import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
 import io.agentscope.core.chat.completions.model.ChatCompletionsResponse;
 import io.agentscope.core.chat.completions.model.ChatMessage;
+import io.agentscope.core.chat.completions.model.ModelListResponse;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ModelRegistry;
+import io.agentscope.spring.boot.chat.config.ChatCompletionsProperties;
 import io.agentscope.spring.boot.chat.service.ChatCompletionsStreamingService;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -85,6 +94,133 @@ class ChatCompletionsControllerTest {
                         responseBuilder,
                         streamingService,
                         toolConverter);
+    }
+
+    @Nested
+    @DisplayName("List Models Tests")
+    class ListModelsTests {
+
+        private ChatCompletionsController controllerWith(ChatCompletionsProperties properties) {
+            return new ChatCompletionsController(
+                    agentProvider,
+                    messageConverter,
+                    responseBuilder,
+                    streamingService,
+                    toolConverter,
+                    properties);
+        }
+
+        @Test
+        @DisplayName("Should use explicit models in order and drop blanks and duplicates")
+        void shouldUseExplicitModelsInOrderAndDropBlanksAndDuplicates() {
+            ChatCompletionsProperties properties = new ChatCompletionsProperties();
+            properties.setModels(
+                    Arrays.asList(" model-a ", "model-b", "", "   ", null, "model-a", "model-b"));
+
+            ModelListResponse response = controllerWith(properties).listModels();
+
+            assertEquals(
+                    List.of("model-a", "model-b"),
+                    response.getData().stream().map(info -> info.getId()).toList());
+            verify(agentProvider, never()).getObject();
+        }
+
+        @Test
+        @DisplayName("Should not create an agent for an explicit empty model list")
+        void shouldNotCreateAgentForExplicitEmptyModelList() {
+            ChatCompletionsProperties properties = new ChatCompletionsProperties();
+            properties.setModels(List.of());
+
+            ModelListResponse response = controllerWith(properties).listModels();
+
+            assertTrue(response.getData().isEmpty());
+            verify(agentProvider, never()).getObject();
+        }
+
+        @Test
+        @DisplayName("Should fall back to the model name of an agent configured directly")
+        void shouldFallbackToDirectlyConfiguredModelName() {
+            Model model = mock(Model.class);
+            when(model.getModelName()).thenReturn("direct-model");
+            try (ReActAgent agent = ReActAgent.builder().name("test").model(model).build()) {
+                when(agentProvider.getObject()).thenReturn(agent);
+
+                ModelListResponse response = controller.listModels();
+
+                assertEquals("direct-model", response.getData().get(0).getId());
+                verify(agentProvider).getObject();
+            }
+        }
+
+        @Test
+        @DisplayName("Should resolve the model name for an agent configured with a model identity")
+        void shouldFallbackToModelIdentityResolvedModelName() {
+            Model model = mock(Model.class);
+            when(model.getModelName()).thenReturn("resolved-model");
+            ModelRegistry.register("chat-completions-test-model", model);
+            try (ReActAgent agent =
+                    ReActAgent.builder()
+                            .name("test")
+                            .model("chat-completions-test-model")
+                            .build()) {
+                assertNull(agent.getModel());
+                when(agentProvider.getObject()).thenReturn(agent);
+
+                ModelListResponse response = controller.listModels();
+
+                assertEquals("resolved-model", response.getData().get(0).getId());
+            } finally {
+                ModelRegistry.unregister("chat-completions-test-model");
+            }
+        }
+
+        @Test
+        @DisplayName(
+                "Should propagate model resolution failures instead of returning an empty list")
+        void shouldPropagateModelResolutionFailures() {
+            IllegalStateException failure = new IllegalStateException("registry failure");
+            when(mockAgent.getModel(null)).thenThrow(failure);
+
+            IllegalStateException thrown =
+                    assertThrows(IllegalStateException.class, () -> controller.listModels());
+
+            assertTrue(thrown == failure);
+        }
+
+        @Test
+        @DisplayName("Should propagate an unresolvable model identity failure")
+        void shouldPropagateUnresolvableModelIdentityFailure() {
+            try (ReActAgent agent =
+                    ReActAgent.builder()
+                            .name("test")
+                            .model("missing-chat-completions-model-identity")
+                            .build()) {
+                when(agentProvider.getObject()).thenReturn(agent);
+
+                assertThrows(IllegalArgumentException.class, () -> controller.listModels());
+            }
+        }
+
+        @Test
+        @DisplayName("Should fail when the agent provider returns null")
+        void shouldFailWhenAgentProviderReturnsNull() {
+            when(agentProvider.getObject()).thenReturn(null);
+
+            IllegalStateException thrown =
+                    assertThrows(IllegalStateException.class, () -> controller.listModels());
+
+            assertTrue(thrown.getMessage().contains("agentProvider returned null"));
+        }
+
+        @Test
+        @DisplayName("Should fail when the resolved model has no name")
+        void shouldFailWhenResolvedModelHasNoName() {
+            Model model = mock(Model.class);
+            when(model.getModelName()).thenReturn("  ");
+            when(mockAgent.getModel(null)).thenReturn(model);
+
+            assertThrows(IllegalStateException.class, () -> controller.listModels());
+        }
     }
 
     @Nested
