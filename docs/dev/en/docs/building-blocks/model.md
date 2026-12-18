@@ -614,6 +614,43 @@ ModelRegistry.registerFactory(
 // ReActAgent.builder().model("myprov:my-model-v1")...
 ```
 
+## Speech catalogs and custom voices
+
+Use `listTtsModels()` and `listAsrModels()` on a provider credential to discover packaged model cards without sending a request. TTS cards expose available voices, a voice selection schema, realtime support and cloning capability. `OpenAICredential` selects MiniMax cards for `api.minimax.io` and `api.minimaxi.com`. A catalog entry describes the provider and does not guarantee access for your account.
+
+```java
+import io.agentscope.extensions.model.gemini.GeminiTTSModel;
+import io.agentscope.extensions.model.openai.MiniMaxTTSModel;
+
+var gemini = new GeminiTTSModel(client, "gemini-3.8-flash-tts", "Kore", "cheerful");
+var mini = new MiniMaxTTSModel(apiKey, "speech-2.8-hd", "English_Graceful_Lady", true);
+var wav = gemini.synthesize("Hello");
+var mp3 = mini.synthesize("Hello");
+```
+
+`GeminiTTSModel` takes a caller-owned Google client and emits one WAV recording. Pass null for style on Gemini 2.5. `MiniMaxTTSModel` accepts a preset or enrolled voice ID and produces MP3 chunks. Decode each chunk separately.
+
+Enroll only speakers who have authorized use of their recordings. Call `createVoice(bytes, null, options)` for OpenAI, MiniMax and Qwen, or `createVoice(null, publicUrl, options)` for CosyVoice. `VoiceCloningClient.Options` holds the name or prefix, recording extension and consent ID. OpenAI requires a previously approved consent ID. The recording goes to the provider on subscription. Pass the returned ID as the voice for the same provider and target model. Enrollment errors propagate as `VoiceCloningError`.
+
+## Text to speech
+
+Add `agentscope-extensions-model-openai` for OpenAI or `agentscope-extensions-model-dashscope` for DashScope. Pass the complete text to `synthesize`. Each subscription starts a new request.
+
+```java
+import io.agentscope.core.model.tts.TTSModel;
+import io.agentscope.extensions.model.openai.OpenAITTSModel;
+
+TTSModel speech = new OpenAITTSModel(
+        System.getenv("OPENAI_API_KEY"), "gpt-4o-mini-tts", "alloy", true);
+var responses = speech.synthesize("Hello from AgentScope");
+```
+
+With `stream=true`, decode each non-null audio block's Base64 payload separately and play the bytes in order. The final response has `isLast() == true` and can contain usage without audio. With `stream=false`, the client buffers the entire recording and emits a single response. Usage is absent when the provider reports no counters.
+
+For Qwen or CosyVoice, construct `DashScopeTTSModel` or `DashScopeCosyVoiceTTSModel` with your regional base URL ending in `/api/v1`, API key, model name, voice and stream flag. Qwen returns 24 kHz PCM and CosyVoice returns MP3.
+
+These models accept a complete text input and report `supportsRealtime() == false`. The `connect()` and `push(text)` methods return an unsupported-operation error, and `close()` completes without opening a connection.
+
 ## Frontend integration
 
 ### What is ModelCard

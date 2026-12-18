@@ -1,0 +1,21 @@
+# Adapted for Java from agentscope-ai/agentscope@64e1ac65 (Apache-2.0).
+name: qwen3-tts-flash
+label: Qwen3-TTS-Flash
+status: active
+# Release date source: https://help.aliyun.com/zh/model-studio/newly-released-models
+release_date: 2025-11-27
+
+input_types:
+  - text/plain
+
+output_types:
+  - audio/pcm;rate=24000
+
+voices:
+  # Source: https://help.aliyun.com/zh/model-studio/qwen-tts-voice-list
+  - Cherry
+  - Serena
+  - Ethan
+  - Chelsie
+
+parameter_overrides: {}

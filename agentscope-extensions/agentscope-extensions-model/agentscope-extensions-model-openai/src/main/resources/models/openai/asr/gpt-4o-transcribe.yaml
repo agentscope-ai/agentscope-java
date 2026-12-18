@@ -1,0 +1,10 @@
+# Adapted for Java from agentscope-ai/agentscope@64e1ac65 (Apache-2.0).
+name: gpt-4o-transcribe
+label: GPT-4o Transcribe
+input_types:
+  - audio/flac
+  - audio/mpeg
+  - audio/mp4
+  - audio/ogg
+  - audio/wav
+  - audio/webm

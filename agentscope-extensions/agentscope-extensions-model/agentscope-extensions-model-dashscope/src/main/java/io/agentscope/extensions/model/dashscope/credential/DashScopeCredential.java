@@ -106,4 +106,9 @@ public final class DashScopeCredential extends CredentialBase {
             return new DashScopeCredential(id, apiKey, baseUrl);
         }
     }
+
+    @Override
+    protected String speechProviderId() {
+        return "dashscope";
+    }
 }
