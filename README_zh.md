@@ -116,7 +116,7 @@ AgentScope Java 2.0 是面向企业级、分布式、生产环境的智能体框
 </dependency>
 ```
 
-其他可选：`agentscope-extensions-model-openai`、`agentscope-extensions-model-anthropic`、`agentscope-extensions-model-gemini`、`agentscope-extensions-model-ollama`。详见[模型文档](https://java.agentscope.io/dev/zh/docs/building-blocks/model.html)。
+其他可选：[`agentscope-extensions-model-openai`](docs/dev/zh/integration/model/openai.md)、`agentscope-extensions-model-anthropic`、`agentscope-extensions-model-gemini`、`agentscope-extensions-model-ollama`。详见[模型文档](https://java.agentscope.io/dev/zh/docs/building-blocks/model.html)。
 
 文本和图片的类型化分类可使用 [OpenAI Decisions](docs/dev/zh/integration/judge/openai-decisions.md)，需要包含该扩展的 `2.1.0-SNAPSHOT` 构建。
 

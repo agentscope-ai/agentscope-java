@@ -268,10 +268,10 @@ public class OpenAIMessageConverter {
                         continue;
                     }
                     String mimeType = MediaUtils.resolveMimeType(source);
-                    if (mimeType.startsWith("image/")) {
+                    if (OpenAIConverterUtils.hasMimeTypePrefix(mimeType, "image/")) {
                         contentParts.add(
                                 OpenAIContentPart.imageUrl(convertImageSourceToUrl(source)));
-                    } else if (mimeType.startsWith("video/")) {
+                    } else if (OpenAIConverterUtils.hasMimeTypePrefix(mimeType, "video/")) {
                         contentParts.add(
                                 OpenAIContentPart.videoUrl(convertVideoSourceToUrl(source)));
                     } else if (mimeType.startsWith("audio/")) {

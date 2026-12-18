@@ -279,10 +279,10 @@ public class OpenAIConversationMerger {
                         textBuffer.append("[Data - null source]\n");
                     } else {
                         String mimeType = MediaUtils.resolveMimeType(source);
-                        if (mimeType.startsWith("image/")) {
+                        if (OpenAIConverterUtils.hasMimeTypePrefix(mimeType, "image/")) {
                             allParts.add(
                                     OpenAIContentPart.imageUrl(convertImageSourceToUrl(source)));
-                        } else if (mimeType.startsWith("video/")) {
+                        } else if (OpenAIConverterUtils.hasMimeTypePrefix(mimeType, "video/")) {
                             allParts.add(
                                     OpenAIContentPart.videoUrl(convertVideoSourceToUrl(source)));
                         } else if (mimeType.startsWith("audio/")) {

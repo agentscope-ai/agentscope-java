@@ -112,4 +112,9 @@ public final class OpenAIConverterUtils {
             throw new IllegalArgumentException("Unknown source type: " + source.getClass());
         }
     }
+
+    /** Match a MIME prefix without changing the original media type or its parameters. */
+    static boolean hasMimeTypePrefix(String mimeType, String prefix) {
+        return mimeType.regionMatches(true, 0, prefix, 0, prefix.length());
+    }
 }
