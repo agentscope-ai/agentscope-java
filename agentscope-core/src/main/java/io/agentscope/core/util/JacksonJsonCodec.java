@@ -24,6 +24,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.fasterxml.jackson.module.paramnames.ParameterNamesModule;
 import java.lang.reflect.Type;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -89,6 +90,13 @@ public class JacksonJsonCodec implements JsonCodec {
                         .build();
         ObjectMapper mapper = new ObjectMapper(factory);
         mapper.registerModule(new JavaTimeModule());
+        // Immutable value objects (private final fields, a single all-args constructor, no
+        // @JsonCreator) are a common shape for user-defined tool parameter types. Without
+        // constructor parameter names Jackson cannot instantiate them at all, even though
+        // schema generation advertises their properties, so every tool call fails (#4813).
+        // ParameterNamesModule reads the names from the -parameters metadata (or
+        // @JsonProperty) and treats the single constructor as the creator.
+        mapper.registerModule(new ParameterNamesModule());
         mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         return mapper;
     }
