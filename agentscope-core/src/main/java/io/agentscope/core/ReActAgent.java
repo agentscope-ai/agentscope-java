@@ -106,6 +106,7 @@ import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.middleware.ActivePointsResolver;
 import io.agentscope.core.middleware.AgentInput;
+import io.agentscope.core.middleware.CheckPermissionInput;
 import io.agentscope.core.middleware.FinishReason;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.MiddlewareChain;
@@ -127,6 +128,7 @@ import io.agentscope.core.observation.ActionObservations;
 import io.agentscope.core.observation.ActionObserver;
 import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionDecision;
 import io.agentscope.core.permission.PermissionEngine;
 import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.permission.PermissionRule;
@@ -167,11 +169,13 @@ import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonSchemaUtils;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.core.util.MessageUtils;
+import java.lang.reflect.Array;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -4624,21 +4628,35 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 String replyId,
                 AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder,
                 List<Map.Entry<ToolUseBlock, ToolResultBlock>> ungranted) {
-            List<ToolUseBlock> granted = plan.calls();
-            return evaluatePermissions(plan)
+            GrantPartition validated = partitionByPrePermissionChecks(plan);
+            List<ToolUseBlock> granted = validated.granted();
+            List<Map.Entry<ToolUseBlock, ToolResultBlock>> preResolved =
+                    validated.ungranted().isEmpty()
+                            ? ungranted
+                            : combineResolvedResults(ungranted, validated.ungranted(), List.of());
+            if (granted.isEmpty()) {
+                resultHolder.set(preResolved);
+                return ungrantedEvents(preResolved, replyId);
+            }
+            AgentExecutionHost.ToolPlan effectivePlan =
+                    validated.ungranted().isEmpty()
+                            ? plan
+                            : new AgentExecutionHost.ToolPlan(
+                                    granted, plan.confirm(), plan.denied());
+            return evaluatePermissions(effectivePlan)
                     .flatMapMany(
                             gate -> {
                                 List<ToolUseBlock> pending = gate.pendingAsk();
-                                Set<String> autoDenied = gate.autoDeniedIds();
+                                Map<String, String> autoDenied = gate.autoDeniedReasons();
 
                                 // Mark ToolUseBlock.state in context for every gated tool. ALLOWED
                                 // calls run immediately; ASKING calls cause the agent to pause and
                                 // return; DENIED calls get DENIED ToolResultBlocks written below.
-                                // Ungranted calls were already resolved above and need no state
-                                // update (same rationale as DENIED).
+                                // Ungranted and schema-invalid calls were already resolved above
+                                // and need no state update (same rationale as DENIED).
                                 Map<String, ToolCallState> stateUpdates = new HashMap<>();
                                 for (ToolUseBlock tc : granted) {
-                                    if (autoDenied.contains(tc.getId())) {
+                                    if (autoDenied.containsKey(tc.getId())) {
                                         // DENIED tools don't need a state change — they'll get a
                                         // DENIED ToolResultBlock and won't reappear in pending.
                                         continue;
@@ -4659,7 +4677,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
                                 if (pending.isEmpty()) {
                                     return runToolBatch(
-                                            granted, autoDenied, replyId, resultHolder, ungranted);
+                                            granted,
+                                            autoDenied,
+                                            replyId,
+                                            resultHolder,
+                                            preResolved);
                                 }
 
                                 // Permission HITL: surface the pending tool calls, persist any
@@ -4672,10 +4694,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     // resume.
                                     writeAutoDeniedResults(granted, autoDenied);
                                 }
-                                if (!ungranted.isEmpty()) {
-                                    // Same in-place stance as auto-denied results: ungranted
-                                    // calls are resolved now so resume does not see them pending.
-                                    writeUngrantedResults(ungranted);
+                                if (!preResolved.isEmpty()) {
+                                    // Same in-place stance as auto-denied results: ungranted and
+                                    // schema-invalid calls are resolved now so resume does not see
+                                    // them pending.
+                                    writeUngrantedResults(preResolved);
                                 }
                                 // resultHolder may be inspected by the caller after stream
                                 // completion;
@@ -4684,19 +4707,24 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 persistPendingRequestReplyId(
                                         Msg.METADATA_CONFIRM_REQUEST_REPLY_ID, replyId);
                                 Flux<AgentEvent> autoDeniedEvents =
-                                        ungrantedEvents(ungranted, replyId)
+                                        ungrantedEvents(preResolved, replyId)
                                                 .concatWith(
                                                         Flux.fromIterable(granted)
                                                                 .filter(
                                                                         tc ->
-                                                                                autoDenied.contains(
-                                                                                        tc.getId()))
+                                                                                autoDenied
+                                                                                        .containsKey(
+                                                                                                tc
+                                                                                                        .getId()))
                                                                 .concatMapIterable(
                                                                         tc ->
                                                                                 deniedToolResultEvents(
                                                                                         tc,
                                                                                         replyId,
-                                                                                        PERMISSION_DENIED_BY_RULES)));
+                                                                                        autoDenied
+                                                                                                .get(
+                                                                                                        tc
+                                                                                                                .getId()))));
                                 return autoDeniedEvents.concatWith(
                                         Flux.just(
                                                 new RequireUserConfirmEvent(replyId, pending),
@@ -4707,17 +4735,19 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         /**
-         * Synthesise DENIED ToolResultBlocks for tools that were rejected by deny rules and append
-         * them to context so the conversation reflects the rejection (and resume doesn't see them
-         * as pending).
+         * Synthesise DENIED ToolResultBlocks for tools that were rejected by deny rules or
+         * permission middleware and append them to context so the conversation reflects the
+         * rejection (and resume doesn't see them as pending).
          */
-        private void writeAutoDeniedResults(List<ToolUseBlock> toolCalls, Set<String> deniedIds) {
+        private void writeAutoDeniedResults(
+                List<ToolUseBlock> toolCalls, Map<String, String> deniedReasons) {
             for (ToolUseBlock tc : toolCalls) {
-                if (!deniedIds.contains(tc.getId())) {
+                String reason = deniedReasons.get(tc.getId());
+                if (reason == null) {
                     continue;
                 }
                 ToolResultBlock denied =
-                        ToolResultBlock.text(PERMISSION_DENIED_BY_RULES)
+                        ToolResultBlock.text(reason)
                                 .withIdAndName(tc.getId(), tc.getName())
                                 .withState(ToolResultState.DENIED);
                 Msg deniedMsg = ToolResultMessageBuilder.buildToolResultMsg(denied, tc, getName());
@@ -4758,14 +4788,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         /**
          * Execute the given tool calls, synthesising DENIED results for any tool whose id is in
-         * {@code deniedIds} (skipping toolkit invocation for those) and running the rest through
-         * {@link #executeToolCalls(List)}. The combined results — including the {@code ungranted}
-         * entries resolved before the permission pipeline — are written to {@code resultHolder}
-         * and emitted as a stream of fine-grained {@link AgentEvent}s.
+         * {@code deniedReasons} (skipping toolkit invocation for those) and running the rest
+         * through {@link #executeToolCalls(List)}. The combined results — including the {@code
+         * ungranted} entries resolved before the permission pipeline — are written to {@code
+         * resultHolder} and emitted as a stream of fine-grained {@link AgentEvent}s.
          */
         private Flux<AgentEvent> runToolBatch(
                 List<ToolUseBlock> toolCalls,
-                Set<String> deniedIds,
+                Map<String, String> deniedReasons,
                 String replyId,
                 AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder,
                 List<Map.Entry<ToolUseBlock, ToolResultBlock>> ungranted) {
@@ -4773,9 +4803,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             List<Map.Entry<ToolUseBlock, ToolResultBlock>> deniedEntries = new ArrayList<>();
             List<ToolUseBlock> approved = new ArrayList<>();
             for (ToolUseBlock tc : toolCalls) {
-                if (deniedIds.contains(tc.getId())) {
+                String reason = deniedReasons.get(tc.getId());
+                if (reason != null) {
                     ToolResultBlock denied =
-                            ToolResultBlock.text(PERMISSION_DENIED_BY_RULES)
+                            ToolResultBlock.text(reason)
                                     .withIdAndName(tc.getId(), tc.getName())
                                     .withState(ToolResultState.DENIED);
                     deniedEntries.add(Map.entry(tc, denied));
@@ -4795,7 +4826,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             boolean withholdCandidateContent =
                     finalAnswerGateEngine.active()
                             && ungranted.isEmpty()
-                            && deniedIds.isEmpty()
+                            && deniedReasons.isEmpty()
                             && approved.stream().allMatch(this::isReturnDirectDeclaration);
 
             Flux<AgentEvent> deniedEvents =
@@ -4805,6 +4836,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             .concatMap(
                                                     entry -> {
                                                         ToolUseBlock use = entry.getKey();
+                                                        String reason =
+                                                                deniedReasons.get(use.getId());
                                                         ToolCallParam deniedParam =
                                                                 ToolCallParam.builder()
                                                                         .toolUseBlock(use)
@@ -4824,7 +4857,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                                 deniedToolResultEvents(
                                                                                         use,
                                                                                         replyId,
-                                                                                        PERMISSION_DENIED_BY_RULES)));
+                                                                                        reason)));
                                                     }));
 
             resultHolder.set(combineResolvedResults(ungranted, deniedEntries, List.of()));
@@ -4922,13 +4955,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         /**
-         * Outcome of running every {@link ToolBase} call through the {@link PermissionEngine}.
+         * Outcome of running every tool call through the permission pipeline (including any
+         * {@link MiddlewareBase.ExtensionPoint#ON_CHECK_PERMISSION} middleware).
          *
          * @param pendingAsk tool calls that require user confirmation before execution.
-         * @param autoDeniedIds ids of tool calls whose decision was {@code DENY}; the agent loop
-         *     synthesises denied results for them without invoking the tool.
+         * @param autoDeniedReasons map of denied tool call ids to their denial messages; the agent
+         *     loop synthesises denied results for them without invoking the tool.
          */
-        private record PermissionGate(List<ToolUseBlock> pendingAsk, Set<String> autoDeniedIds) {}
+        private record PermissionGate(
+                List<ToolUseBlock> pendingAsk, Map<String, String> autoDeniedReasons) {}
 
         /**
          * Run every tool call through the permission gate.
@@ -4940,12 +4975,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          *
          * <p>Otherwise we engage the full {@link PermissionEngine} pipeline so deny/ask/allow rules
          * and EXPLORE/ACCEPT_EDITS/BYPASS/DONT_ASK modes are honoured before execution. Legacy
-         * {@link AgentTool}s that do not extend {@link ToolBase} always pass through approved.
+         * {@link AgentTool}s that do not extend {@link ToolBase} default to ALLOW in the built-in
+         * core check while still being interceptable by {@link
+         * MiddlewareBase.ExtensionPoint#ON_CHECK_PERMISSION} middleware.
          */
         private Mono<PermissionGate> evaluatePermissions(AgentExecutionHost.ToolPlan plan) {
             var toolCalls = plan.calls();
             if (toolCalls == null || toolCalls.isEmpty()) {
-                return Mono.just(new PermissionGate(List.of(), Set.of()));
+                return Mono.just(new PermissionGate(List.of(), Map.of()));
             }
             // Ask the engine whenever the context it was actually built from is non-trivial, not
             // the persisted one: with the builder's rules authoritative the engine may carry rules
@@ -4957,7 +4994,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             use -> {
                                 if (plan.denied().contains(use.getId()))
                                     return Mono.just(
-                                            new PermissionVerdict(use, PermissionBehavior.DENY));
+                                            new PermissionVerdict(
+                                                    use,
+                                                    PermissionBehavior.DENY,
+                                                    PERMISSION_DENIED_BY_RULES));
                                 return evaluateOne(use, useEngine)
                                         .map(
                                                 verdict ->
@@ -4976,10 +5016,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     .map(
                             verdicts -> {
                                 List<ToolUseBlock> pending = new ArrayList<>();
-                                Set<String> denied = new HashSet<>();
+                                Map<String, String> denied = new LinkedHashMap<>();
                                 for (PermissionVerdict v : verdicts) {
                                     switch (v.behavior()) {
-                                        case DENY -> denied.add(v.use().getId());
+                                        case DENY ->
+                                                denied.put(
+                                                        v.use().getId(),
+                                                        v.denyReason() != null
+                                                                        && !v.denyReason().isBlank()
+                                                                ? v.denyReason()
+                                                                : PERMISSION_DENIED_BY_RULES);
                                         case ASK -> pending.add(v.use());
                                         case ALLOW, PASSTHROUGH -> {
                                             // auto-approved; falls through to execution
@@ -4991,45 +5037,169 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         private Mono<PermissionVerdict> evaluateOne(ToolUseBlock use, boolean useEngine) {
-            // Tools already promoted to ALLOWED by user confirmation skip the engine entirely.
+            // Tools already promoted to ALLOWED by user confirmation bypass both permission
+            // middleware and the built-in engine so HITL resumptions do not re-trigger
+            // confirmation loops.
             if (use.getState() == ToolCallState.ALLOWED) {
                 return Mono.just(new PermissionVerdict(use, PermissionBehavior.ALLOW));
             }
-            AgentTool tool = activeToolkit.getTool(use.getName(), toolRequestConfig);
-            if (!(tool instanceof ToolBase tb)) {
-                return Mono.just(new PermissionVerdict(use, PermissionBehavior.ALLOW));
+            AgentTool tool =
+                    soTool != null && STRUCTURED_OUTPUT_TOOL_NAME.equals(use.getName())
+                            ? soTool
+                            : activeToolkit.getTool(use.getName(), toolRequestConfig);
+            List<MiddlewareBase> checkMiddlewares =
+                    middlewaresAt(MiddlewareBase.ExtensionPoint.ON_CHECK_PERMISSION);
+            if (checkMiddlewares.isEmpty()) {
+                Map<String, Object> input = use.getInput() == null ? Map.of() : use.getInput();
+                return evaluateCorePermission(use, tool, input, useEngine)
+                        .map(decision -> toPermissionVerdict(use, decision, useEngine));
             }
-            Map<String, Object> input = use.getInput() == null ? Map.of() : use.getInput();
+
+            // Pass isolated deep copies into the middleware chain so mutations during permission
+            // evaluation cannot silently corrupt the eventual tool invocation.
+            Map<String, Object> isolatedInput = deepCopyMap(use.getInput());
+            ToolUseBlock isolatedCall = deepCopyToolUseBlock(use);
+            CheckPermissionInput checkInput =
+                    new CheckPermissionInput(isolatedCall, tool, isolatedInput);
+
+            Function<CheckPermissionInput, Mono<PermissionDecision>> core =
+                    ci ->
+                            evaluateCorePermission(
+                                    ci.toolCall(), ci.tool(), ci.toolInput(), useEngine);
+
+            return MiddlewareChain.buildMono(
+                            checkMiddlewares,
+                            ReActAgent.this,
+                            rc,
+                            MiddlewareBase::onCheckPermission,
+                            core)
+                    .apply(checkInput)
+                    .switchIfEmpty(
+                            Mono.error(
+                                    new IllegalStateException(
+                                            "onCheckPermission middleware completed empty without"
+                                                    + " returning a PermissionDecision")))
+                    .map(decision -> toPermissionVerdict(use, decision, useEngine));
+        }
+
+        private Mono<PermissionDecision> evaluateCorePermission(
+                ToolUseBlock use, AgentTool tool, Map<String, Object> input, boolean useEngine) {
+            if (!(tool instanceof ToolBase tb)) {
+                return Mono.just(
+                        PermissionDecision.allow(
+                                "Non-ToolBase tool '" + use.getName() + "' allowed by default"));
+            }
             if (useEngine) {
-                return permissionEngine
-                        .checkPermission(tb, input)
-                        .map(
-                                decision ->
-                                        new PermissionVerdict(
-                                                use,
-                                                decision == null
-                                                        ? PermissionBehavior.ASK
-                                                        : decision.getBehavior()));
+                return permissionEngine.checkPermission(tb, input);
             }
             return tb.checkPermissions(input, state.getPermissionContext())
                     .map(
-                            decision -> {
-                                if (decision == null) {
-                                    return new PermissionVerdict(use, PermissionBehavior.ALLOW);
-                                }
-                                // In the legacy lightweight path only an explicit ASK from the tool
-                                // gates execution; PASSTHROUGH and ALLOW both run, DENY is
-                                // honoured.
-                                return switch (decision.getBehavior()) {
-                                    case ASK -> new PermissionVerdict(use, PermissionBehavior.ASK);
-                                    case DENY ->
-                                            new PermissionVerdict(use, PermissionBehavior.DENY);
-                                    default -> new PermissionVerdict(use, PermissionBehavior.ALLOW);
-                                };
-                            });
+                            decision ->
+                                    // In the legacy lightweight path only explicit ASK or DENY
+                                    // from the tool gates execution; PASSTHROUGH and ALLOW both
+                                    // proceed.
+                                    switch (decision.getBehavior()) {
+                                        case ASK, DENY, ALLOW -> decision;
+                                        case PASSTHROUGH ->
+                                                PermissionDecision.allow(decision.getMessage());
+                                    })
+                    .defaultIfEmpty(
+                            PermissionDecision.allow("Permission granted for " + tb.getName()));
         }
 
-        private record PermissionVerdict(ToolUseBlock use, PermissionBehavior behavior) {}
+        private PermissionVerdict toPermissionVerdict(
+                ToolUseBlock use, PermissionDecision decision, boolean useEngine) {
+            return switch (decision.getBehavior()) {
+                case DENY ->
+                        new PermissionVerdict(use, PermissionBehavior.DENY, decision.getMessage());
+                case ASK -> new PermissionVerdict(use, PermissionBehavior.ASK);
+                case ALLOW -> new PermissionVerdict(use, PermissionBehavior.ALLOW);
+                case PASSTHROUGH -> {
+                    // evaluateCorePermission already normalizes ToolBase PASSTHROUGH on the
+                    // lightweight path, so PASSTHROUGH here originates from middleware and must
+                    // never fail open to ALLOW.
+                    if (useEngine
+                            && permissionEngine.getContext().getMode() == PermissionMode.DONT_ASK) {
+                        yield new PermissionVerdict(
+                                use,
+                                PermissionBehavior.DENY,
+                                "Permission denied for "
+                                        + use.getName()
+                                        + " (dont_ask mode - user not available)");
+                    }
+                    yield new PermissionVerdict(use, PermissionBehavior.ASK);
+                }
+            };
+        }
+
+        private static ToolUseBlock deepCopyToolUseBlock(ToolUseBlock use) {
+            return new ToolUseBlock(
+                    use.getId(),
+                    use.getName(),
+                    deepCopyMap(use.getInput()),
+                    use.getContent(),
+                    deepCopyMap(use.getMetadata()),
+                    use.getState());
+        }
+
+        private static Map<String, Object> deepCopyMap(Map<String, Object> source) {
+            if (source == null || source.isEmpty()) {
+                return new LinkedHashMap<>();
+            }
+            Map<String, Object> copy = new LinkedHashMap<>(source.size());
+            for (Map.Entry<String, Object> entry : source.entrySet()) {
+                copy.put(entry.getKey(), deepCopyValue(entry.getValue()));
+            }
+            return copy;
+        }
+
+        private static Object deepCopyValue(Object value) {
+            if (value instanceof JsonNode node) {
+                return node.deepCopy();
+            }
+            if (value instanceof Map<?, ?> map) {
+                Map<Object, Object> copy = new LinkedHashMap<>(map.size());
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    copy.put(deepCopyValue(entry.getKey()), deepCopyValue(entry.getValue()));
+                }
+                return copy;
+            }
+            if (value instanceof List<?> list) {
+                List<Object> copy = new ArrayList<>(list.size());
+                for (Object item : list) {
+                    copy.add(deepCopyValue(item));
+                }
+                return copy;
+            }
+            if (value instanceof Set<?> set) {
+                Set<Object> copy = new LinkedHashSet<>(set.size());
+                for (Object item : set) {
+                    copy.add(deepCopyValue(item));
+                }
+                return copy;
+            }
+            if (value != null && value.getClass().isArray()) {
+                int len = Array.getLength(value);
+                Class<?> componentType = value.getClass().getComponentType();
+                Object copy = Array.newInstance(componentType, len);
+                if (componentType.isPrimitive()) {
+                    System.arraycopy(value, 0, copy, 0, len);
+                } else {
+                    for (int i = 0; i < len; i++) {
+                        Array.set(copy, i, deepCopyValue(Array.get(value, i)));
+                    }
+                }
+                return copy;
+            }
+            return value;
+        }
+
+        private record PermissionVerdict(
+                ToolUseBlock use, PermissionBehavior behavior, String denyReason) {
+            private PermissionVerdict(ToolUseBlock use, PermissionBehavior behavior) {
+                this(use, behavior, null);
+            }
+        }
 
         /**
          * Grant check for the acting phase, ordered before the permission pipeline so an
@@ -5066,6 +5236,121 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     rc.getSessionId(),
                     getAgentId());
             return "Tool not found: " + use.getName();
+        }
+
+        /**
+         * Split a prepared tool batch by tool availability (existence and group activation) and
+         * JSON Schema validation before permission evaluation.
+         *
+         * <p>Mirrors {@code ToolExecutor.executeCore}'s pre-execution checks (and {@code
+         * executeStructuredToolUnobserved} for {@link #soTool}) so unknown tools, inactive tool
+         * groups, and schema-invalid arguments fail fast with their existing error contracts
+         * without invoking {@link MiddlewareBase.ExtensionPoint#ON_CHECK_PERMISSION}, {@link
+         * PermissionEngine}, or human confirmation. Unknown tools produce the exact same {@link
+         * ToolErrorKind#NOT_FOUND} result as {@link #partitionByGrant} so ungranted and missing
+         * tools remain indistinguishable.
+         */
+        private GrantPartition partitionByPrePermissionChecks(AgentExecutionHost.ToolPlan plan) {
+            List<ToolUseBlock> valid = new ArrayList<>(plan.calls().size());
+            List<Map.Entry<ToolUseBlock, ToolResultBlock>> invalid = new ArrayList<>();
+            for (ToolUseBlock tc : plan.calls()) {
+                if (plan.denied().contains(tc.getId())) {
+                    valid.add(tc);
+                    continue;
+                }
+                ToolResultBlock preError = prePermissionErrorFor(tc);
+                if (preError != null) {
+                    invalid.add(Map.entry(tc, preError));
+                } else {
+                    valid.add(tc);
+                }
+            }
+            return new GrantPartition(valid, invalid);
+        }
+
+        private ToolResultBlock prePermissionErrorFor(ToolUseBlock tc) {
+            if (soTool != null && STRUCTURED_OUTPUT_TOOL_NAME.equals(tc.getName())) {
+                String validationError = validateToolUseAgainstSchema(tc, soTool.getParameters());
+                if (validationError == null) {
+                    return null;
+                }
+                return ToolResultBlock.error(
+                                tc.getId(),
+                                "Parameter validation failed for tool '"
+                                        + STRUCTURED_OUTPUT_TOOL_NAME
+                                        + "': "
+                                        + validationError)
+                        .withIdAndName(tc.getId(), tc.getName())
+                        .withMetadata(
+                                ToolErrorMetadata.of(
+                                        ToolErrorKind.INVALID_ARGUMENT,
+                                        STRUCTURED_OUTPUT_TOOL_NAME));
+            }
+
+            AgentTool tool = activeToolkit.getTool(tc.getName(), toolRequestConfig);
+            if (tool == null) {
+                // Byte-identical to partitionByGrant / ToolExecutor.toolNotFound so unknown and
+                // ungranted tools stay indistinguishable and never reach ON_CHECK_PERMISSION.
+                return ToolResultBlock.error("Tool not found: " + tc.getName())
+                        .withIdAndName(tc.getId(), tc.getName())
+                        .withMetadata(ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, tc.getName()));
+            }
+            boolean fromRequestConfig = toolRequestConfig.externalTools().containsKey(tc.getName());
+            if (!fromRequestConfig && !isToolActiveForCurrentState(tc.getName())) {
+                String errorMsg =
+                        String.format(
+                                "Unauthorized tool call: '%s' is not available", tc.getName());
+                return ToolResultBlock.error(errorMsg)
+                        .withIdAndName(tc.getId(), tc.getName())
+                        .withMetadata(
+                                ToolErrorMetadata.of(
+                                        ToolErrorKind.PERMISSION_DENIED, tc.getName()));
+            }
+            String validationError = validateToolUseAgainstSchema(tc, tool.getParameters());
+            if (validationError == null) {
+                return null;
+            }
+            String errorMsg =
+                    String.format(
+                            "Parameter validation failed for tool '%s': %s\n"
+                                    + "Please correct the parameters and try again.",
+                            tc.getName(), validationError);
+            return ToolResultBlock.error(errorMsg)
+                    .withIdAndName(tc.getId(), tc.getName())
+                    .withMetadata(
+                            ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, tc.getName()));
+        }
+
+        private static String validateToolUseAgainstSchema(
+                ToolUseBlock tc, Map<String, Object> schema) {
+            String resolvedArgsJson = JsonUtils.resolveToolCallArgsJson(tc);
+            String validationError = ToolValidator.validateInput(resolvedArgsJson, schema);
+            if (validationError != null) {
+                return validationError;
+            }
+            // Permission middleware and tool execution consume tc.getInput(). Validate it too
+            // when raw content differed so stale or mismatched content cannot bypass validation.
+            String inputJson =
+                    JsonUtils.toJsonFallbackEmptyObject(
+                            tc.getInput() == null ? Map.of() : tc.getInput());
+            if (inputJson.equals(resolvedArgsJson)) {
+                return null;
+            }
+            return ToolValidator.validateInput(inputJson, schema);
+        }
+
+        private boolean isToolActiveForCurrentState(String toolName) {
+            Set<String> groups = activeToolkit.getToolGroupsOf(toolName);
+            if (groups == null || groups.isEmpty()) {
+                return true;
+            }
+            List<String> activeGroups = state.getToolContext().getActivatedGroups();
+            for (String group : groups) {
+                if (activeGroups.contains(group)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /** Pre-permission grant partition of one acting batch. */
