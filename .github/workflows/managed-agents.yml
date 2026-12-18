@@ -42,7 +42,20 @@ jobs:
       - run: npm install -g pnpm@11.22.0
       - run: make install
       - run: make clients control-plane
-      - run: mvn -B -ntp -T1C -f ../../pom.xml -pl :personal-agent-local -am package -DskipTests -Dmaven.javadoc.skip=true
+      - name: Package personal-agent-local
+        run: |
+          # Maven Central can rate-limit cold builds with HTTP 429; retry the
+          # resolve/build before failing the job.
+          for attempt in 1 2 3; do
+            if mvn -B -ntp -T1C -f ../../pom.xml -pl :personal-agent-local -am package -DskipTests -Dmaven.javadoc.skip=true; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Maven package failed (attempt ${attempt}/3); retrying in $((attempt * 30))s..."
+              sleep $((attempt * 30))
+            fi
+          done
+          exit 1
       - run: pnpm --dir ../personal-agent run test:local
       - run: python3 build-support/check-renaming.py
       - run: python3 -m unittest discover -s build-support
