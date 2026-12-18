@@ -60,6 +60,8 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -547,6 +549,40 @@ class OpenAIResponsesChatModelTest {
 
     @Nested
     class Streaming {
+
+        @Test
+        void cleanHttpEofAfterTextDeltaFailsWithoutReplayingTheRequest() throws Exception {
+            try (MockWebServer server = new MockWebServer()) {
+                server.start();
+                String data =
+                        """
+                        event: response.output_text.delta
+                        data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"part","logprobs":[]}
+
+                        """;
+                server.enqueue(
+                        new MockResponse()
+                                .setHeader("Content-Type", "text/event-stream")
+                                .setBody(data));
+                OpenAIResponsesChatModel model =
+                        OpenAIResponsesChatModel.builder()
+                                .apiKey(API_KEY)
+                                .baseUrl(server.url("/v1").toString())
+                                .modelName(MODEL_NAME)
+                                .stream(true)
+                                .build();
+
+                var ex =
+                        assertThrows(
+                                OpenAIOfficialModelException.class,
+                                () ->
+                                        model.stream(simpleMessages(), null, null)
+                                                .collectList()
+                                                .block(Duration.ofSeconds(10)));
+                assertTrue(ex.getMessage().contains("terminal event"), ex::getMessage);
+                assertEquals(1, server.getRequestCount());
+            }
+        }
 
         @Test
         void streamingEndToEnd() {
