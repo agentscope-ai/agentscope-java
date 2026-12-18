@@ -441,6 +441,23 @@ PermissionContextState headless =
 
 完整可运行示例：`agentscope-examples/documentation/.../hitl/PermissionHITLExample.java`。
 
+## 执行时解析权限
+
+可信宿主可以通过 `ReActAgent.withInvocationPermissionResolver`，基于 Agent 恢复出的状态计算本次执行的权限。
+请提供明确的执行 ID，并使用返回的上下文调用 Agent。
+
+```java
+RuntimeContext invocation = RuntimeContext.builder()
+    .userId(userId).sessionId(sessionId).runId(runId).build();
+PermissionRule denyWrite = new PermissionRule("write_file", null, PermissionBehavior.DENY, "host");
+RuntimeContext secured = agent.withInvocationPermissionResolver(
+    invocation, permissions -> permissions.withAddedRules(List.of(denyWrite)));
+agent.call(List.of(userMessage), secured);
+```
+
+解析函数在状态恢复之后、权限引擎创建之前执行。启用 Journal 时，它在写入租约内运行，可以直接使用恢复出的权限，省去一次单独的状态读取。
+解析函数应简短且不阻塞。解析结果会随 Agent 状态保存，解析函数只对指定 Agent、线程和本次执行生效。
+
 ## 常见配方
 
 下面的示例展示了如何为常见部署场景配置 `permissionContext`。每个配方把一种 mode 与一组规则结合，匹配特定的使用场景。
