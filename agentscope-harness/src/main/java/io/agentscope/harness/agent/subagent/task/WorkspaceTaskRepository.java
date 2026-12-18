@@ -761,6 +761,9 @@ public class WorkspaceTaskRepository implements TaskRepository {
                 Thread.currentThread().interrupt();
             }
         }
+        localTasks.clear();
+        localTaskSessionIds.clear();
+        localTaskContexts.clear();
     }
 
     /**
@@ -773,7 +776,9 @@ public class WorkspaceTaskRepository implements TaskRepository {
     void heartbeat() {
         localTasks.forEach(
                 (key, task) -> {
-                    if (!task.isCompleted()) {
+                    if (task.isCompleted()) {
+                        evictCompletedTask(key, task);
+                    } else {
                         String sid = localTaskSessionIds.get(key);
                         if (sid == null) {
                             return;
@@ -792,6 +797,40 @@ public class WorkspaceTaskRepository implements TaskRepository {
                         }
                     }
                 });
+    }
+
+    /**
+     * Drops a completed task from the in-memory overlay maps so result text and the captured
+     * {@link RuntimeContext} do not accumulate for the lifetime of the repository. The workspace
+     * record is the authoritative state and {@link #getTask} falls back to it, so nothing is
+     * lost — but only evict once that record is terminal: an adopted future reports completion
+     * before its {@code whenComplete} callback persists the terminal status, and evicting in
+     * that window would leave readers with a non-terminal record and no live handle. Entries
+     * whose record is not terminal yet are retried on the next heartbeat. Removal is
+     * conditional on the exact task instance so a newer task reusing the same key keeps its
+     * overlay entries.
+     */
+    private void evictCompletedTask(LocalTaskKey key, BackgroundTask task) {
+        String sid = localTaskSessionIds.get(key);
+        RuntimeContext rc = localTaskContexts.get(key);
+        if (sid == null || rc == null) {
+            return;
+        }
+        boolean persistedTerminal =
+                workspaceManager
+                        .readTaskRecord(rc, parentAgentId, sid, task.getTaskId())
+                        .map(
+                                record ->
+                                        record.getStatus() != null
+                                                && record.getStatus().isTerminal())
+                        .orElse(false);
+        if (!persistedTerminal) {
+            return;
+        }
+        if (localTasks.remove(key, task)) {
+            localTaskSessionIds.remove(key, sid);
+            localTaskContexts.remove(key, rc);
+        }
     }
 
     /** Package-private entry point for unit tests that need to invoke the default sweep path. */
