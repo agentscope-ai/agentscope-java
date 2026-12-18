@@ -1653,6 +1653,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 .thenMany(events);
     }
 
+    private static void completeInvocation(FluxSink<AgentEvent> sink, String replyId, Msg result) {
+        if (result == null) {
+            sink.next(new AgentEndEvent(replyId));
+        } else {
+            sink.next(new AgentResultEvent(result));
+            sink.next(
+                    AgentEndEvent.forReply(replyId, result.getFinishedReason(), result.getError()));
+        }
+        sink.complete();
+    }
+
     private Flux<AgentEvent> buildIdentifiedAgentStream(
             List<Msg> msgs, RuntimeContext context, Function<List<Msg>, Mono<Msg>> doCallFn) {
         String replyId = UUID.randomUUID().toString().replace("-", "");
@@ -1699,18 +1710,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                                     (AgentEventEmitter)
                                                                                             sink
                                                                                                     ::next))
-                                                    .doFinally(
-                                                            signal -> {
-                                                                sink.next(
-                                                                        new AgentEndEvent(replyId));
-                                                                sink.complete();
-                                                            })
                                                     .contextWrite(subscriberCtx)
+                                                    .singleOptional()
                                                     .subscribe(
-                                                            finalMsg ->
-                                                                    sink.next(
-                                                                            new AgentResultEvent(
-                                                                                    finalMsg)),
+                                                            result ->
+                                                                    completeInvocation(
+                                                                            sink,
+                                                                            replyId,
+                                                                            result.orElse(null)),
                                                             sink::error);
                                     sink.onCancel(lifecycleDisposable);
                                 },
@@ -2284,6 +2291,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 new HashMap<>(result.getMetadata() != null ? result.getMetadata() : Map.of());
         metadata.put(MessageMetadataKeys.STRUCTURED_OUTPUT, parsed);
         return Msg.builderForRole(result.getRole())
+                .finishedReason(result.getFinishedReason())
+                .error(result.getError())
                 .id(result.getId())
                 .name(result.getName())
                 .content(result.getContent())
@@ -2548,6 +2557,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             metadata.put(MessageMetadataKeys.STRUCTURED_OUTPUT, responseData);
             metadata.remove("response");
             return Msg.builderForRole(responseMsg.getRole())
+                    .finishedReason(responseMsg.getFinishedReason())
+                    .error(responseMsg.getError())
                     .id(responseMsg.getId())
                     .name(responseMsg.getName())
                     .content(responseMsg.getContent())
@@ -2579,6 +2590,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         return Msg.builderForRole(msg.getRole())
+                .finishedReason(msg.getFinishedReason())
+                .error(msg.getError())
                 .id(msg.getId())
                 .name(msg.getName())
                 .content(newContent)
@@ -6112,7 +6125,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             .build())
                             .metadata(Map.of(MessageMetadataKeys.SUMMARY_FAILED, true))
                             .generateReason(GenerateReason.MAX_ITERATIONS)
-                            .build();
+                            .build()
+                            .asReplyResult();
             state.contextMutable().add(errorMsg);
             return Mono.just(errorMsg);
         }
@@ -6489,7 +6503,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     .name(getName())
                                     .content(TextBlock.builder().text(recoveryText).build())
                                     .generateReason(GenerateReason.INTERRUPTED)
-                                    .build();
+                                    .build()
+                                    .asReplyResult();
                     scope.state.contextMutable().add(recoveryMsg);
                     return saveStateToSession(scope)
                             .thenReturn(recoveryMsg)

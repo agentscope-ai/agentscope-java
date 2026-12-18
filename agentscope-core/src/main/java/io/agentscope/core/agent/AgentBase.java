@@ -26,6 +26,7 @@ import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ReplyFinishedReason;
 import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.shutdown.GracefulShutdownManager;
 import io.agentscope.core.state.AgentState;
@@ -1009,8 +1010,21 @@ public abstract class AgentBase implements Agent {
         for (Hook hook : getSortedHooks()) {
             result = result.flatMap(hook::onEvent);
         }
-        // After hooks, broadcast to subscribers
         return result.map(PostCallEvent::getFinalMessage)
+                .map(
+                        msg -> {
+                            // A legacy hook can rebuild a truncated answer with only its metadata.
+                            // Restore LENGTH only if the replacement independently confirms it.
+                            if (finalMsg.getFinishedReason() == ReplyFinishedReason.LENGTH
+                                    && msg.getFinishedReason() == null
+                                    && msg.getRole() == MsgRole.ASSISTANT) {
+                                Msg projected = msg.asReplyResult();
+                                if (projected.getFinishedReason() == ReplyFinishedReason.LENGTH) {
+                                    return projected;
+                                }
+                            }
+                            return msg;
+                        })
                 .flatMap(msg -> broadcastToSubscribers(msg).thenReturn(msg));
     }
 
