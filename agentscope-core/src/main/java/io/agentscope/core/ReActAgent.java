@@ -187,6 +187,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.slf4j.Logger;
@@ -919,18 +920,30 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             key,
                                             initialActiveToolGroups));
         }
-        final AgentState resolvedState = loaded;
+        InvocationPermissionResolver override = context.get(InvocationPermissionResolver.class);
+        boolean applyInvocationPermissions =
+                override != null
+                        && override.agent() == this
+                        && override.thread().equals(key)
+                        && override.runId().equals(context.getRunId());
         boolean applyInitialPermissionContext =
-                initialPermissionContext != null && permissionContextAppliedSlots.add(slot);
-        PermissionContextState effectivePermissionContext =
+                initialPermissionContext != null && !permissionContextAppliedSlots.contains(slot);
+        PermissionContextState basePermissionContext =
                 applyInitialPermissionContext
                         ? initialPermissionContext
-                        : resolvedState.getPermissionContext();
-        if (applyInitialPermissionContext) {
-            resolvedState.setPermissionContext(effectivePermissionContext);
+                        : loaded.getPermissionContext();
+        PermissionContextState effectivePermissionContext =
+                applyInvocationPermissions
+                        ? Objects.requireNonNull(
+                                override.resolver().apply(basePermissionContext),
+                                "Invocation permission resolver returned null")
+                        : basePermissionContext;
+        if (applyInitialPermissionContext || applyInvocationPermissions) {
+            loaded.setPermissionContext(effectivePermissionContext);
         }
+        if (applyInitialPermissionContext) permissionContextAppliedSlots.add(slot);
         PermissionEngine loadedEngine;
-        if (stateStore != null || activeRecorder != null) {
+        if (stateStore != null || activeRecorder != null || applyInvocationPermissions) {
             loadedEngine = new PermissionEngine(effectivePermissionContext);
             permissionEngineCache.put(slot, loadedEngine);
         } else {
@@ -6734,6 +6747,46 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         if (!journalEnabled())
             throw new IllegalStateException("Native session history is disabled");
         return ThreadStateAccess.read(threadJournal(ctx), () -> initialState(ctx));
+    }
+
+    private record InvocationPermissionResolver(
+            ReActAgent agent,
+            ThreadKey thread,
+            String runId,
+            UnaryOperator<PermissionContextState> resolver) {}
+
+    /**
+     * Returns a context that resolves this agent's permissions during the identified invocation.
+     * The resolver receives the effective permission context after state recovery and any initial
+     * builder policy, before the permission engine is constructed. The result is saved with the
+     * invocation's state. A copied context does not transfer the resolver to another agent, thread,
+     * or run.
+     *
+     * <p>For journaled agents the resolver runs under the writer lease. Use a short, non-blocking
+     * function that returns a non-null policy. An exception aborts the invocation before reasoning
+     * or tool execution.
+     *
+     * @param context invocation context with an explicit run ID
+     * @param resolver trusted application code that replaces or augments the effective policy
+     * @return a derived invocation context
+     * @throws IllegalArgumentException if the context has no run ID
+     */
+    public RuntimeContext withInvocationPermissionResolver(
+            RuntimeContext context, UnaryOperator<PermissionContextState> resolver) {
+        RuntimeContext scoped = stateContext(Objects.requireNonNull(context, "context"));
+        String runId = scoped.getRunId();
+        if (runId == null || runId.isBlank()) {
+            throw new IllegalArgumentException(
+                    "An invocation permission resolver requires a run ID");
+        }
+        scoped.put(
+                InvocationPermissionResolver.class,
+                new InvocationPermissionResolver(
+                        this,
+                        threadKey(scoped),
+                        runId,
+                        Objects.requireNonNull(resolver, "resolver")));
+        return scoped;
     }
 
     /**

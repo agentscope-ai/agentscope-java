@@ -442,6 +442,26 @@ PermissionContextState headless =
 
 Full runnable example: `agentscope-examples/documentation/.../hitl/PermissionHITLExample.java`.
 
+## Resolving permissions during an invocation
+
+A trusted host can derive a run's permissions from the agent's recovered state with
+`ReActAgent.withInvocationPermissionResolver`. Use an explicit run ID and invoke the
+agent with the returned context.
+
+```java
+RuntimeContext invocation = RuntimeContext.builder()
+    .userId(userId).sessionId(sessionId).runId(runId).build();
+PermissionRule denyWrite = new PermissionRule("write_file", null, PermissionBehavior.DENY, "host");
+RuntimeContext secured = agent.withInvocationPermissionResolver(
+    invocation, permissions -> permissions.withAddedRules(List.of(denyWrite)));
+agent.call(List.of(userMessage), secured);
+```
+
+The resolver runs after state recovery and before the permission engine is created. With a
+journal, it runs under the writer lease, so policy resolution can use the recovered permissions
+without a separate state read. Keep the function short and non-blocking. The resolved policy is
+saved with the agent state, and the resolver applies only to the specified agent, thread, and run.
+
 ## Common recipes
 
 The examples below show how to configure `permissionContext` for typical deployment scenarios. Each recipe combines a mode with a rule set tuned for one use case.
