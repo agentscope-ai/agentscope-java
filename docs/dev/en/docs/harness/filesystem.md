@@ -492,6 +492,15 @@ All file tools call through the `AbstractFilesystem` interface, passing the curr
 
 Within one JVM, `edit_file` calls sharing the same sandbox object and path run one at a time, including during transfer fallback. Different paths can proceed in parallel. Each edit matches the latest content. Native Python edits also take an advisory file lock across processes. If the lock is unavailable, the edit fails without uploading. Transfer fallback and shell commands do not share that cross-process lock.
 
+#### Multimodal reading (images and PDFs)
+
+`read_file` returns typed media blocks when the configured model accepts the media type, and keeps the existing text pagination (`offset`, `limit`, `char_offset`, `max_chars`) unchanged for text files:
+
+- **Images**: `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.tiff`, `.tif`, and `.ico` are recognized. Accepted image files return a `DataBlock` with a `Base64Source`; unsupported image types return an error listing the accepted image types. The default model input types are `image/png`, `image/jpeg`, `image/gif`, and `image/webp`.
+- **PDFs**: `.pdf` files accept a `pages` parameter (`"1-5"`, `"3"`, `"10-20"`). PDFs over 10 pages require `pages`, and at most 20 pages can be read per call. When the model accepts `application/pdf`, the selected pages are returned as a `DocumentBlock`; otherwise their text is extracted per page (`--- Page N/total ---`).
+- **Model input types**: declare the media types the model accepts with `HarnessAgent.builder().modelInputTypes(List.of("image/png", "application/pdf"))`. Values are MIME types or glob patterns such as `image/*`. When unset, the conservative image default above applies and PDFs fall back to text extraction; an empty list disables image and native PDF reads. Automatically constructed subagents inherit this setting, and the `read_file` description advertises only the enabled capabilities.
+- **PDF dependency**: PDF handling uses Apache PDFBox (`org.apache.pdfbox:pdfbox`), declared as an optional dependency of `agentscope-harness` so consumers that do not read PDFs do not inherit it. Add it explicitly to the application classpath to enable PDF reads; without it, PDF calls return a clear error.
+
 ### Shell execution (execute)
 
 | Mode | Shell available? | Where it runs |

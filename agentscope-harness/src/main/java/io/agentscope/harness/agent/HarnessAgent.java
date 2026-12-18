@@ -1596,6 +1596,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         ArtifactDeliveryTarget artifactDeliveryTarget;
         boolean disableFilesystemTools = false;
         int readFileMaxChars = FilesystemTool.DEFAULT_MAX_READ_CHARS;
+        List<String> modelInputTypes;
         boolean disableShellTool = false;
         boolean disableWebTools = false;
 
@@ -1751,7 +1752,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
          *   <li>Workspace &amp; filesystem: {@link #workspace(Path)}, {@link #filesystem(SandboxFilesystemSpec)},
          *       {@link #filesystem(LocalFilesystemSpec)}, {@link #filesystem(RemoteFilesystemSpec)},
          *       {@link #abstractFilesystem(AbstractFilesystem)},
-         *       {@link #environmentMemory(String)}, {@link #readFileMaxChars(int)}</li>
+         *       {@link #environmentMemory(String)}, {@link #readFileMaxChars(int)},
+         *       {@link #modelInputTypes(List)}</li>
          *   <li>Subagents: {@link #subagent(SubagentDeclaration)}, {@link #subagents(List)},
          *       {@link #subagentFactory(String, Function)},
          *       {@link #subagentFactory(SubagentDeclaration, SubagentFactory)},
@@ -2598,6 +2600,24 @@ public class HarnessAgent implements Agent, AutoCloseable {
             return this;
         }
 
+        /**
+         * Declares the media types the configured model accepts as input, gating image and PDF
+         * handling in {@code read_file} and the capabilities advertised in its description.
+         *
+         * <p>Values are MIME types or glob patterns such as {@code image/*}; for example {@code
+         * List.of("image/png", "application/pdf")}. When unset, the conservative image set
+         * ({@link FilesystemTool#DEFAULT_MODEL_INPUT_TYPES}) is used and PDFs fall back to text
+         * extraction. An empty list disables image and native PDF reads. Automatically
+         * constructed subagents inherit this setting.
+         *
+         * @param modelInputTypes accepted input media types, or {@code null} for defaults
+         * @return this builder
+         */
+        public Builder modelInputTypes(List<String> modelInputTypes) {
+            this.modelInputTypes = modelInputTypes == null ? null : List.copyOf(modelInputTypes);
+            return this;
+        }
+
         /** Skips registration of {@link FilesystemTool}. */
         public Builder disableFilesystemTools() {
             this.disableFilesystemTools = true;
@@ -3381,7 +3401,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
             if (!disableFilesystemTools) {
                 agentToolkit.registerTool(
                         new FilesystemTool(
-                                filesystem, pathNormalizer, readFileMaxChars, activeTruncateArgs));
+                                filesystem,
+                                pathNormalizer,
+                                readFileMaxChars,
+                                activeTruncateArgs,
+                                modelInputTypes));
             }
             if (artifactDeliveryEnabled) {
                 agentToolkit.registerTool(

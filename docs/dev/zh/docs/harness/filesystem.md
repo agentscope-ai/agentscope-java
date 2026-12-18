@@ -491,6 +491,15 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 
 同一 JVM 内，共用同一个沙箱对象的 `edit_file` 调用按路径串行编辑，包括传输回退。不同路径可并行。每次编辑都匹配最新内容。原生 Python 编辑还使用跨进程文件锁，加锁失败时直接报错，停止写入。传输回退和 Shell 命令不参与跨进程加锁。
 
+#### 多模态读取（图片与 PDF）
+
+当配置的模型接受对应媒体类型时，`read_file` 会返回带类型的媒体 block；文本文件的分页参数（`offset`、`limit`、`char_offset`、`max_chars`）保持不变：
+
+- **图片**：识别 `.png`、`.jpg`、`.jpeg`、`.gif`、`.webp`、`.bmp`、`.tiff`、`.tif`、`.ico`。模型接受的图片会返回带 `Base64Source` 的 `DataBlock`；不支持的图片类型返回错误并列出可接受的图片类型。默认模型输入类型为 `image/png`、`image/jpeg`、`image/gif`、`image/webp`。
+- **PDF**：`.pdf` 文件支持 `pages` 参数（`"1-5"`、`"3"`、`"10-20"`）。超过 10 页的 PDF 必须提供 `pages`，单次最多读取 20 页。模型接受 `application/pdf` 时，按所选页范围返回 `DocumentBlock`；否则按页提取文本（`--- Page N/total ---`）。
+- **模型输入类型**：通过 `HarnessAgent.builder().modelInputTypes(List.of("image/png", "application/pdf"))` 声明模型接受的媒体类型。取值为 MIME 类型或 `image/*` 这类 glob 模式。未设置时使用上面的保守图片默认值，PDF 退回文本提取；传空列表会禁用图片与原生 PDF 读取。自动创建的子代理继承该设置，`read_file` 的描述也只展示已开启的能力。
+- **PDF 依赖**：PDF 处理使用 Apache PDFBox（`org.apache.pdfbox:pdfbox`），在 `agentscope-harness` 中声明为可选依赖，避免不读取 PDF 的使用方引入额外类路径。需要在应用类路径中显式添加该依赖以启用 PDF 读取；缺少时 PDF 调用会返回明确错误。
+
 ### Shell 执行（execute）
 
 | 模式 | Shell 可用？ | 执行位置 |

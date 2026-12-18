@@ -2795,6 +2795,42 @@ class HarnessAgentTest {
                 () -> HarnessAgent.builder().readFileMaxChars(maximum));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"parent", "general-purpose", "read-worker"})
+    void configuredModelInputTypesReachParentAndBuiltInSubagents(String agentName)
+            throws Exception {
+        Files.createDirectories(workspace);
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .modelInputTypes(List.of("image/png", "application/pdf"))
+                        .subagent(
+                                SubagentDeclaration.builder()
+                                        .name("read-worker")
+                                        .description("Reads files")
+                                        .workspaceMode(WorkspaceMode.SHARED)
+                                        .inlineAgentsBody("Read the requested file.")
+                                        .build());
+        try (HarnessAgent agent =
+                "parent".equals(agentName)
+                        ? builder.build()
+                        : (HarnessAgent)
+                                builder.buildSubagentEntries(workspace).stream()
+                                        .filter(entry -> agentName.equals(entry.name()))
+                                        .findFirst()
+                                        .orElseThrow()
+                                        .factory()
+                                        .create(RuntimeContext.empty())) {
+            AgentTool readFile = agent.getToolkit().getTool("read_file");
+            String description = readFile.getDescription();
+            assertTrue(description.contains("read images (image/png)"), description);
+            assertFalse(description.contains("image/jpeg"), description);
+            assertTrue(description.contains("presented to you as a document"), description);
+        }
+    }
+
     @Test
     void generalPurpose_mirrorDisableFilesystemTools() throws Exception {
         Files.createDirectories(workspace);

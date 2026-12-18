@@ -16,13 +16,19 @@
 package io.agentscope.harness.agent.tool;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.DataBlock;
+import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.ToolErrorKind;
 import io.agentscope.core.message.ToolErrorMetadata;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.tool.Tool;
+import io.agentscope.core.tool.ToolDescriptionProvider;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
+import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepMatch;
@@ -32,13 +38,17 @@ import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
+import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * File system tools backed by a {@link AbstractFilesystem}, exposing read/write/edit/grep/glob
  * operations as agent-callable tools.
  */
-public class FilesystemTool {
+public class FilesystemTool implements ToolDescriptionProvider {
 
     static final int DEFAULT_GREP_LIMIT = 100;
     static final int DEFAULT_GLOB_LIMIT = 200;
@@ -50,10 +60,42 @@ public class FilesystemTool {
     /** Default application limit for a read page in Unicode code points. */
     public static final int DEFAULT_MAX_READ_CHARS = 32_000;
 
+    /**
+     * Conservative default media types accepted by mainstream multimodal models. Used when the
+     * caller does not declare model input types; PDFs are not included, so PDFs fall back to text
+     * extraction by default.
+     */
+    public static final List<String> DEFAULT_MODEL_INPUT_TYPES =
+            List.of("image/png", "image/jpeg", "image/gif", "image/webp");
+
+    static final String PDF_MEDIA_TYPE = "application/pdf";
+
+    static final String READ_FILE_BASE_DESCRIPTION =
+            "Read a file's content. Files that are not text, PDF, or an enabled image type come"
+                    + " back base64-encoded. Paginate large files with offset (0-indexed start"
+                    + " line) and limit (max lines). Output is also bounded by max_chars (Unicode"
+                    + " code points). Continue with char_offset, keeping path, offset and limit"
+                    + " unchanged, instead of reading everything at once; before editing, read the"
+                    + " target region with enough surrounding context so your edit matches the"
+                    + " current content.";
+
+    private static final Map<String, String> IMAGE_MEDIA_TYPES =
+            Map.ofEntries(
+                    Map.entry(".png", "image/png"),
+                    Map.entry(".jpg", "image/jpeg"),
+                    Map.entry(".jpeg", "image/jpeg"),
+                    Map.entry(".gif", "image/gif"),
+                    Map.entry(".webp", "image/webp"),
+                    Map.entry(".bmp", "image/bmp"),
+                    Map.entry(".tiff", "image/tiff"),
+                    Map.entry(".tif", "image/tiff"),
+                    Map.entry(".ico", "image/x-icon"));
+
     private final AbstractFilesystem abstractFilesystem;
     private final WorkspacePathNormalizer pathNormalizer;
     private final int readFileMaxChars;
     private final CompactionConfig.TruncateArgsConfig truncateArgsConfig;
+    private final List<String> modelInputTypes;
 
     public FilesystemTool(AbstractFilesystem abstractFilesystem) {
         this(abstractFilesystem, null);
@@ -92,6 +134,28 @@ public class FilesystemTool {
             WorkspacePathNormalizer pathNormalizer,
             int readFileMaxChars,
             CompactionConfig.TruncateArgsConfig truncateArgsConfig) {
+        this(abstractFilesystem, pathNormalizer, readFileMaxChars, truncateArgsConfig, null);
+    }
+
+    /**
+     * Creates file tools with an application-defined read page limit, optional argument truncation
+     * config, and declared model input media types.
+     *
+     * @param readFileMaxChars maximum Unicode code points per page, at least {@link
+     *     #DEFAULT_READ_CHARS}
+     * @param truncateArgsConfig active argument truncation configuration, or {@code null}
+     * @param modelInputTypes media types the configured model accepts as input (for example
+     *     {@code image/png}, {@code image/*}, or {@code application/pdf}); {@code null} uses
+     *     {@link #DEFAULT_MODEL_INPUT_TYPES}, while an empty list disables image and native PDF
+     *     reading
+     * @throws IllegalArgumentException if the limit is smaller than the default page size
+     */
+    public FilesystemTool(
+            AbstractFilesystem abstractFilesystem,
+            WorkspacePathNormalizer pathNormalizer,
+            int readFileMaxChars,
+            CompactionConfig.TruncateArgsConfig truncateArgsConfig,
+            List<String> modelInputTypes) {
         if (readFileMaxChars < DEFAULT_READ_CHARS) {
             throw new IllegalArgumentException(
                     "readFileMaxChars must be at least " + DEFAULT_READ_CHARS);
@@ -100,6 +164,257 @@ public class FilesystemTool {
         this.pathNormalizer = pathNormalizer;
         this.readFileMaxChars = readFileMaxChars;
         this.truncateArgsConfig = truncateArgsConfig;
+        this.modelInputTypes =
+                modelInputTypes == null ? DEFAULT_MODEL_INPUT_TYPES : List.copyOf(modelInputTypes);
+    }
+
+    /** Returns the declared model input media types used to gate image and PDF reads. */
+    public List<String> getModelInputTypes() {
+        return modelInputTypes;
+    }
+
+    @Override
+    public String getToolDescription(String toolName, String defaultDescription) {
+        return "read_file".equals(toolName) ? readFileDescription() : defaultDescription;
+    }
+
+    /**
+     * Builds the model-facing {@code read_file} description, advertising only the image types
+     * enabled by the declared model input types and the available PDF presentation mode.
+     *
+     * @return the gated tool description
+     */
+    public String readFileDescription() {
+        StringBuilder description = new StringBuilder(READ_FILE_BASE_DESCRIPTION);
+        List<String> imageTypes = supportedImageInputTypes();
+        if (!imageTypes.isEmpty()) {
+            description
+                    .append("\n- This tool allows you to read images (")
+                    .append(String.join(", ", imageTypes))
+                    .append(
+                            "). When reading an image file the contents are presented visually as"
+                                    + " you're a multimodal LLM.");
+        }
+        if (!pdfBoxAvailable()) {
+            description.append(
+                    "\n- PDF files cannot be read because the optional"
+                            + " org.apache.pdfbox:pdfbox dependency is not on the classpath.");
+            return description.toString();
+        }
+        boolean nativePdf = matchesInputType(PDF_MEDIA_TYPE, modelInputTypes);
+        description
+                .append("\n- This tool can read PDF files (.pdf). ")
+                .append(
+                        nativePdf
+                                ? "When reading a PDF file the pages are presented to you as a"
+                                        + " document."
+                                : "Text is extracted per page.")
+                .append(" For large PDFs (more than ")
+                .append(PdfSupport.MAX_PAGES_WITHOUT_RANGE)
+                .append(
+                        " pages), you MUST provide the pages parameter to read specific pages (max"
+                                + " ")
+                .append(PdfSupport.MAX_PAGES_PER_READ)
+                .append(" pages per request).");
+        return description.toString();
+    }
+
+    private static boolean pdfBoxAvailable() {
+        try {
+            Class.forName("org.apache.pdfbox.Loader", false, FilesystemTool.class.getClassLoader());
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private List<String> supportedImageInputTypes() {
+        return modelInputTypes.stream()
+                .filter(type -> type != null && type.toLowerCase(Locale.ROOT).startsWith("image/"))
+                .toList();
+    }
+
+    static boolean matchesInputType(String mediaType, List<String> patterns) {
+        if (mediaType == null || patterns == null || patterns.isEmpty()) {
+            return false;
+        }
+        String normalized = mediaType.toLowerCase(Locale.ROOT);
+        for (String pattern : patterns) {
+            if (pattern == null || pattern.isBlank()) {
+                continue;
+            }
+            if (globMatches(normalized, pattern.trim().toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean globMatches(String value, String pattern) {
+        StringBuilder regex = new StringBuilder();
+        for (int i = 0; i < pattern.length(); i++) {
+            char c = pattern.charAt(i);
+            if (c == '*') {
+                regex.append(".*");
+            } else if (c == '?') {
+                regex.append('.');
+            } else {
+                regex.append(Pattern.quote(String.valueOf(c)));
+            }
+        }
+        return value.matches(regex.toString());
+    }
+
+    private static String fileName(String path) {
+        int slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+        return slash >= 0 ? path.substring(slash + 1) : path;
+    }
+
+    private static String extension(String fileName) {
+        int dot = fileName.lastIndexOf('.');
+        return dot > 0 ? fileName.substring(dot).toLowerCase(Locale.ROOT) : "";
+    }
+
+    private record BinaryRead(byte[] bytes, String error) {}
+
+    private BinaryRead readBinary(RuntimeContext runtimeContext, String normalizedPath) {
+        List<FileDownloadResponse> responses =
+                abstractFilesystem.downloadFiles(runtimeContext, List.of(normalizedPath));
+        if (responses == null || responses.isEmpty()) {
+            return new BinaryRead(null, "File '" + normalizedPath + "' not found");
+        }
+        FileDownloadResponse response = responses.get(0);
+        if (response == null) {
+            return new BinaryRead(null, "File '" + normalizedPath + "' not found");
+        }
+        if (!response.isSuccess()) {
+            return new BinaryRead(null, normalizeDownloadError(response.error(), normalizedPath));
+        }
+        return new BinaryRead(response.content() != null ? response.content() : new byte[0], null);
+    }
+
+    private static String normalizeDownloadError(String error, String normalizedPath) {
+        if (error == null) {
+            return "File '" + normalizedPath + "' not found";
+        }
+        String lower = error.toLowerCase(Locale.ROOT);
+        if (lower.contains("file_not_found")
+                || lower.contains("no such file")
+                || lower.contains("is_directory")
+                || lower.contains("not found")) {
+            return "File '" + normalizedPath + "' not found";
+        }
+        if (lower.contains("permission_denied") || lower.contains("permission denied")) {
+            return "Permission denied: " + normalizedPath;
+        }
+        return error;
+    }
+
+    private ToolResultBlock readImageFile(
+            RuntimeContext runtimeContext,
+            String normalizedPath,
+            String fileName,
+            String mediaType) {
+        BinaryRead read = readBinary(runtimeContext, normalizedPath);
+        if (read.error() != null) {
+            return filesystemError(read.error(), normalizedPath);
+        }
+        if (!matchesInputType(mediaType, modelInputTypes)) {
+            List<String> imageTypes = supportedImageInputTypes();
+            String message =
+                    imageTypes.isEmpty()
+                            ? "Unsupported image type "
+                                    + mediaType
+                                    + ": image reading is disabled for this model."
+                            : "Unsupported image type "
+                                    + mediaType
+                                    + ", only "
+                                    + String.join(", ", imageTypes)
+                                    + " are supported.";
+            return ToolResultBlock.error(message)
+                    .withMetadata(
+                            ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, normalizedPath));
+        }
+        DataBlock block =
+                DataBlock.builder()
+                        .source(
+                                Base64Source.builder()
+                                        .mediaType(mediaType)
+                                        .data(Base64.getEncoder().encodeToString(read.bytes()))
+                                        .build())
+                        .name(fileName)
+                        .build();
+        return ToolResultBlock.of(block).withState(ToolResultState.SUCCESS);
+    }
+
+    private ToolResultBlock readPdfFile(
+            RuntimeContext runtimeContext,
+            String normalizedPath,
+            String fileName,
+            String pages,
+            int start,
+            int size) {
+        BinaryRead read = readBinary(runtimeContext, normalizedPath);
+        if (read.error() != null) {
+            return filesystemError(read.error(), normalizedPath);
+        }
+        boolean nativePdf = matchesInputType(PDF_MEDIA_TYPE, modelInputTypes);
+        PdfSupport.PdfReadResult result;
+        try {
+            result = PdfSupport.readPdf(read.bytes(), normalizedPath, pages, nativePdf);
+        } catch (LinkageError e) {
+            return ToolResultBlock.error(
+                            "PDF support requires the org.apache.pdfbox:pdfbox dependency on the"
+                                    + " classpath.")
+                    .withMetadata(ToolErrorMetadata.of(ToolErrorKind.IO_ERROR, normalizedPath));
+        }
+        if (result.error() != null) {
+            return result.error();
+        }
+        if (result.text() != null) {
+            return paginateText(result.text(), start, size, normalizedPath, true);
+        }
+        byte[] documentBytes = result.documentBytes();
+        DocumentBlock block =
+                DocumentBlock.builder()
+                        .source(
+                                Base64Source.builder()
+                                        .mediaType(PDF_MEDIA_TYPE)
+                                        .data(Base64.getEncoder().encodeToString(documentBytes))
+                                        .build())
+                        .name(fileName)
+                        .mimeType(PDF_MEDIA_TYPE)
+                        .sizeBytes((long) documentBytes.length)
+                        .build();
+        return ToolResultBlock.of(block).withState(ToolResultState.SUCCESS);
+    }
+
+    private ToolResultBlock paginateText(
+            String content, int start, int size, String normalizedPath, boolean pdf) {
+        int total = content.codePointCount(0, content.length());
+        if (start > total) {
+            return ToolResultBlock.error(
+                            "char_offset exceeds the selected content length: " + total)
+                    .withMetadata(
+                            ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, normalizedPath));
+        }
+        int end = start + Math.min(size, total - start);
+        String page =
+                content.substring(
+                        content.offsetByCodePoints(0, start), content.offsetByCodePoints(0, end));
+        if (end < total) {
+            page +=
+                    pdf
+                            ? "\n[Output truncated. Continue with char_offset="
+                                    + end
+                                    + " and the same path and pages. Offsets count Unicode code"
+                                    + " points within the selected page text.]"
+                            : "\n[Output truncated. Continue with char_offset="
+                                    + end
+                                    + " and the same path, offset and limit. Offsets count"
+                                    + " Unicode code points within the selected line range.]";
+        }
+        return ToolResultBlock.success(page);
     }
 
     static final int MAX_LISTING_ENTRIES = 200;
@@ -191,6 +506,7 @@ public class FilesystemTool {
                 || lower.startsWith("path does not exist:")
                 || lower.startsWith("source does not exist:")
                 || lower.equals("file_not_found")
+                || lower.endsWith(": file_not_found")
                 || lower.equals("no such file")
                 || lower.equals("no such file or directory")
                 || lower.startsWith("file not found:")) {
@@ -225,13 +541,7 @@ public class FilesystemTool {
             readOnly = true,
             evictable = false,
             prunable = false,
-            description =
-                    "Read a file's content. Binary files come back base64-encoded. Paginate large"
-                        + " files with offset (0-indexed start line) and limit (max lines). Output"
-                        + " is also bounded by max_chars (Unicode code points). Continue with"
-                        + " char_offset, keeping path, offset and limit unchanged, instead of"
-                        + " reading everything at once; before editing, read the target region with"
-                        + " enough surrounding context so your edit matches the current content.")
+            description = READ_FILE_BASE_DESCRIPTION)
     public ToolResultBlock readFile(
             RuntimeContext runtimeContext,
             @ToolParam(name = "path", description = "File path to read") String path,
@@ -258,7 +568,48 @@ public class FilesystemTool {
                                     "Maximum Unicode code points per page. Default: 16000; clamped"
                                         + " to the application-configured maximum (default: 32000)",
                             required = false)
-                    Integer maxChars) {
+                    Integer maxChars,
+            @ToolParam(
+                            name = "pages",
+                            description =
+                                    "Page range for PDF files (e.g. \"1-5\", \"3\", \"10-20\")."
+                                            + " Required when the PDF has more than 10 pages; at"
+                                            + " most 20 pages per request. Only applies to PDF"
+                                            + " files.",
+                            required = false)
+                    String pages) {
+        if (pages == null) {
+            // Keep the pre-pages entry point overridable for existing subclasses.
+            return readFile(runtimeContext, path, offset, limit, charOffset, maxChars);
+        }
+        return readFileInternal(runtimeContext, path, offset, limit, charOffset, maxChars, pages);
+    }
+
+    /** Read a text or media file using the default character page size. */
+    public ToolResultBlock readFile(
+            RuntimeContext runtimeContext, String path, Integer offset, Integer limit) {
+        return readFile(runtimeContext, path, offset, limit, null, null, null);
+    }
+
+    /** Read a text or media file with explicit character paging and no PDF page range. */
+    public ToolResultBlock readFile(
+            RuntimeContext runtimeContext,
+            String path,
+            Integer offset,
+            Integer limit,
+            Integer charOffset,
+            Integer maxChars) {
+        return readFileInternal(runtimeContext, path, offset, limit, charOffset, maxChars, null);
+    }
+
+    private ToolResultBlock readFileInternal(
+            RuntimeContext runtimeContext,
+            String path,
+            Integer offset,
+            Integer limit,
+            Integer charOffset,
+            Integer maxChars,
+            String pages) {
         int start = charOffset != null ? charOffset : 0;
         int size = maxChars != null ? Math.min(maxChars, readFileMaxChars) : DEFAULT_READ_CHARS;
         String normalizedPath = norm(path, runtimeContext);
@@ -266,7 +617,25 @@ public class FilesystemTool {
             return ToolResultBlock.error(
                             "char_offset must be non-negative and max_chars must be greater than 0")
                     .withMetadata(
-                            ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, normalizedPath));
+                            ToolErrorMetadata.of(
+                                    ToolErrorKind.INVALID_ARGUMENT,
+                                    normalizedPath == null ? "" : normalizedPath));
+        }
+        if (normalizedPath == null || normalizedPath.isBlank()) {
+            return ToolResultBlock.error("Path must not be null or blank")
+                    .withMetadata(
+                            ToolErrorMetadata.of(
+                                    ToolErrorKind.INVALID_ARGUMENT,
+                                    normalizedPath == null ? "" : normalizedPath));
+        }
+        String fileName = fileName(normalizedPath);
+        String extension = extension(fileName);
+        if (".pdf".equals(extension)) {
+            return readPdfFile(runtimeContext, normalizedPath, fileName, pages, start, size);
+        }
+        String imageMediaType = IMAGE_MEDIA_TYPES.get(extension);
+        if (imageMediaType != null) {
+            return readImageFile(runtimeContext, normalizedPath, fileName, imageMediaType);
         }
         int off = offset != null ? offset : 0;
         int lim = limit != null ? limit : 0;
@@ -275,31 +644,7 @@ public class FilesystemTool {
             return filesystemError(r.error(), normalizedPath);
         }
         String content = r.fileData() != null ? r.fileData().content() : "";
-        int total = content.codePointCount(0, content.length());
-        if (start > total) {
-            return ToolResultBlock.error(
-                            "char_offset exceeds the selected content length: " + total)
-                    .withMetadata(
-                            ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, normalizedPath));
-        }
-        int end = start + Math.min(size, total - start);
-        String page =
-                content.substring(
-                        content.offsetByCodePoints(0, start), content.offsetByCodePoints(0, end));
-        if (end < total) {
-            page +=
-                    "\n[Output truncated. Continue with char_offset="
-                            + end
-                            + " and the same path, offset and limit. Offsets count Unicode code"
-                            + " points within the selected line range.]";
-        }
-        return ToolResultBlock.success(page);
-    }
-
-    /** Read using the default character page size. */
-    public ToolResultBlock readFile(
-            RuntimeContext runtimeContext, String path, Integer offset, Integer limit) {
-        return readFile(runtimeContext, path, offset, limit, null, null);
+        return paginateText(content, start, size, normalizedPath, false);
     }
 
     @Tool(
