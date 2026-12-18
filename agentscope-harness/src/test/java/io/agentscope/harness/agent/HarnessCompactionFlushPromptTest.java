@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -81,6 +82,7 @@ class HarnessCompactionFlushPromptTest {
                         .name("flush-prompt-test")
                         .model(reasoning)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .memory(memory)
                         .compaction(compaction)
                         .disableSubagents()
@@ -133,6 +135,7 @@ class HarnessCompactionFlushPromptTest {
                         .name("per-call-flush-prompt-test")
                         .model(defaultModel)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .memory(
                                 MemoryConfig.builder()
                                         .flushPrompt(prompt)
