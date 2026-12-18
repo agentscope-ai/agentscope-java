@@ -774,6 +774,28 @@ System.out.println(engine.state().steps().get(1).getSubmission());
 
 要从已保存的进度继续，调用 `new SopEngine(sop, restoredState)` 并传入保存的 `SopRunState`。请保持步骤和顺序不变，并单独恢复各个智能体的会话。引擎会跳过已完成的步骤。整个流程都要沿用原用户、会话和线程，中断后也一样。如果旧版快照没有记录所属身份，请只从原会话对应的存储中加载。
 
+### 保存和加载 SOP 进度
+
+使用 `SopStateStore` 手动保存进度。下面的命令行示例在步骤事件流结束后运行。请保留流程运行 ID（`state.id()`），以便下次启动时加载进度。每个智能体的会话需要单独恢复。
+
+```java
+import io.agentscope.core.sop.SopStateStore;
+import io.agentscope.core.state.ConflictPolicy;
+import io.agentscope.core.state.JsonFileAgentStateStore;
+import java.nio.file.Path;
+
+var runs = new SopStateStore(
+        new JsonFileAgentStateStore(Path.of("runs")), ConflictPolicy.OVERWRITE);
+var state = engine.state();
+runs.save(state, 0, ctx).block();
+var saved = runs.load(state.id(), ctx).block();
+var restored = new SopEngine(sop, saved.value());
+```
+
+`save` 在调用时立即复制快照，在订阅时写入存储。请等待写入成功后再推进流程。`load` 需要沿用原用户、会话和线程。找不到记录时会抛出 `NoSuchElementException`。
+
+只有一个写入方时可使用 `OVERWRITE`。存储支持版本检查时，可选择 `FAIL` 防止旧进度覆盖新进度。首次保存传入 `0`，后续传入上一次保存返回的版本号，重新加载后使用 `saved.version()`。版本冲突会抛出 `ConcurrentSessionModificationException`。SOP 快照不支持 `APPEND_MERGE`。
+
 ## 更多能力
 
 以下能力均通过 builder 配置，详情参见各自的文档页面：

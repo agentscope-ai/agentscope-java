@@ -769,7 +769,7 @@ class SopAgentResumeTest {
                 List.of(new SopStep("Read", "Look up the record", SopAgent.from(reader))));
     }
 
-    private static ReActAgent storedReader(
+    static ReActAgent storedReader(
             Path root, Toolkit toolkit, MockModel model, MiddlewareBase... middleware) {
         return ReActAgent.builder()
                 .name("reader")

@@ -775,6 +775,28 @@ To save progress, read `engine.state()` when you receive `SOP_STEP_ENDED` and se
 
 To restore saved progress, pass the stored `SopRunState` to `new SopEngine(sop, restoredState)`. Keep the same steps in the same order and restore each agent's conversation separately. The engine skips completed steps. Use the original user, session and thread for the entire run, including after an interruption. Load older snapshots without an owner only from storage scoped to the original session.
 
+### Save and load SOP progress
+
+Use `SopStateStore` for manual checkpoints. This command-line example runs after the step stream has ended. Keep the SOP run ID (`state.id()`) to load the checkpoint on a later launch. Restore each agent's conversation separately.
+
+```java
+import io.agentscope.core.sop.SopStateStore;
+import io.agentscope.core.state.ConflictPolicy;
+import io.agentscope.core.state.JsonFileAgentStateStore;
+import java.nio.file.Path;
+
+var runs = new SopStateStore(
+        new JsonFileAgentStateStore(Path.of("runs")), ConflictPolicy.OVERWRITE);
+var state = engine.state();
+runs.save(state, 0, ctx).block();
+var saved = runs.load(state.id(), ctx).block();
+var restored = new SopEngine(sop, saved.value());
+```
+
+`save` captures a copy immediately and writes it on subscription. Wait for the write to succeed before advancing. `load` requires the same user, session and thread. A missing run raises `NoSuchElementException`.
+
+Use `OVERWRITE` for a single writer. With a versioned backend, select `FAIL` to reject stale writes. Pass `0` on the first save, then use the version returned by the last save or `saved.version()` after loading. A conflict raises `ConcurrentSessionModificationException`. SOP snapshots do not support `APPEND_MERGE`.
+
 ## More capabilities
 
 The following features are configured via the builder. See their respective documentation for details:
