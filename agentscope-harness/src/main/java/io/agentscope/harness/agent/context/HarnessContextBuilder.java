@@ -18,7 +18,9 @@ package io.agentscope.harness.agent.context;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.internal.PromptCacheMetadata;
+import io.agentscope.core.journal.RecordedModels;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -29,11 +31,14 @@ import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.middleware.ModelRequestPreparer;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.middleware.TaskContextProjection;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
+import io.agentscope.harness.agent.middleware.HarnessRuntimeMiddleware;
 import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
+import io.agentscope.harness.agent.tool.FilesystemTool;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -51,11 +56,12 @@ import java.util.Set;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 /** Single final request compiler. Instance is stateless and safe to share between sessions. */
-public final class HarnessContextBuilder implements ModelRequestPreparer {
+public final class HarnessContextBuilder implements ModelRequestPreparer, HarnessRuntimeMiddleware {
     /** Source id of the context item that carries the rendered skill catalog. */
     public static final String SKILL_CATALOG_SOURCE_ID = "harness:skills";
 
@@ -94,6 +100,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private final ContextSources sources;
     private final ContextSelectionPolicy selectionPolicy;
     private final LearnedContextWindows learnedWindows;
+    private final FilesystemTool filesystemTool;
 
     public HarnessContextBuilder(
             ContextPolicy policy,
@@ -123,12 +130,24 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             ContextSources sources,
             ContextSelectionPolicy selectionPolicy,
             LearnedContextWindows learnedWindows) {
+        this(policy, compaction, eviction, sources, selectionPolicy, learnedWindows, null);
+    }
+
+    public HarnessContextBuilder(
+            ContextPolicy policy,
+            CompactionMiddleware compaction,
+            ToolResultEvictionMiddleware eviction,
+            ContextSources sources,
+            ContextSelectionPolicy selectionPolicy,
+            LearnedContextWindows learnedWindows,
+            FilesystemTool filesystemTool) {
         this.policy = Objects.requireNonNull(policy);
         this.compaction = compaction;
         this.eviction = eviction;
         this.sources = Objects.requireNonNull(sources);
         this.selectionPolicy = Objects.requireNonNull(selectionPolicy);
         this.learnedWindows = learnedWindows;
+        this.filesystemTool = filesystemTool;
     }
 
     public ContextSources sources() {
@@ -152,6 +171,31 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     @Override
+    public Set<ExtensionPoint> activePoints() {
+        return Set.of(ExtensionPoint.ON_REASONING);
+    }
+
+    @Override
+    public int order() {
+        // Reset even when user reasoning middleware does not reach the model terminal.
+        return Integer.MAX_VALUE;
+    }
+
+    @Override
+    public Flux<AgentEvent> onReasoning(
+            Agent agent,
+            RuntimeContext context,
+            ReasoningInput input,
+            Function<ReasoningInput, Flux<AgentEvent>> next) {
+        return Flux.defer(
+                () -> {
+                    if (filesystemTool != null && context != null)
+                        filesystemTool.clearReadFileRoute(context);
+                    return next.apply(input);
+                });
+    }
+
+    @Override
     public Mono<ModelCallInput> prepare(
             Agent agent,
             RuntimeContext context,
@@ -165,7 +209,19 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                             String key = ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + callId;
                             rc.put(key, null);
                             return Mono.defer(() -> compile(agent, rc, input, callId, purpose))
-                                    .doOnSuccess(ignored -> observe((ContextManifest) rc.get(key)))
+                                    .doOnSuccess(
+                                            prepared -> {
+                                                if (prepared != null
+                                                        && purpose == Purpose.REASONING
+                                                        && filesystemTool != null) {
+                                                    filesystemTool.recordReadFileRoute(
+                                                            rc,
+                                                            RecordedModels.requestTarget(
+                                                                    prepared.model()),
+                                                            prepared.options());
+                                                }
+                                                observe((ContextManifest) rc.get(key));
+                                            })
                                     .doOnError(
                                             error -> {
                                                 ContextManifest previous =
@@ -269,7 +325,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         // instruction, so it needs the same reductions as a reasoning request; without them
         // the final budget check below can only fail on exactly the sessions that ran long.
         boolean reducible = purpose == Purpose.REASONING || purpose == Purpose.SUMMARY;
-        ModelCallInput current = withMaterials(input, selected, history);
+        ModelCallInput current = withMaterials(describeReadFile(rc, input), selected, history);
         if (reducible && eviction != null) {
             var candidate =
                     eviction.prepareCandidate(
@@ -786,6 +842,41 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static ModelCallInput copy(ModelCallInput input, List<Msg> messages) {
         return new ModelCallInput(
                 messages, List.copyOf(input.tools()), input.options(), input.model());
+    }
+
+    private ModelCallInput describeReadFile(RuntimeContext rc, ModelCallInput input) {
+        var requestConfig = rc.getToolRequestConfig();
+        if (filesystemTool == null
+                || input.tools().isEmpty()
+                || (requestConfig != null
+                        && requestConfig.externalTools().containsKey("read_file"))) {
+            return input;
+        }
+        String configured = filesystemTool.catalogReadFileDescription();
+        String effective =
+                filesystemTool.readFileDescription(
+                        rc, RecordedModels.requestTarget(input.model()), input.options());
+        if (configured.equals(effective)) {
+            return input;
+        }
+        List<ToolSchema> tools =
+                input.tools().stream()
+                        .map(
+                                tool ->
+                                        "read_file".equals(tool.getName())
+                                                        && configured.equals(tool.getDescription())
+                                                ? ToolSchema.builder()
+                                                        .name(tool.getName())
+                                                        .description(effective)
+                                                        .parameters(tool.getParameters())
+                                                        .outputSchema(tool.getOutputSchema())
+                                                        .strict(tool.getStrict())
+                                                        .deferLoading(tool.getDeferLoading())
+                                                        .toolSearch(tool.isToolSearch())
+                                                        .build()
+                                                : tool)
+                        .toList();
+        return new ModelCallInput(input.messages(), tools, input.options(), input.model());
     }
 
     private static boolean synthetic(Msg msg) {

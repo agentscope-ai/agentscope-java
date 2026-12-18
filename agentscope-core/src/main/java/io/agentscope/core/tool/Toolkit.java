@@ -738,6 +738,13 @@ public class Toolkit {
                 !toolAnnotation.description().isEmpty()
                         ? toolAnnotation.description()
                         : "Tool: " + toolName;
+        if (toolObject instanceof ToolDescriptionProvider descriptionProvider) {
+            String customDescription =
+                    descriptionProvider.getToolDescription(toolName, description);
+            if (customDescription != null && !customDescription.isBlank()) {
+                description = customDescription;
+            }
+        }
 
         // Parse custom converter from annotation
         ToolResultConverter customConverter = parseConverterFromAnnotation(toolAnnotation);

@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -45,8 +46,10 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ExecutionConfig;
@@ -67,6 +70,8 @@ import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.tool.ToolkitConfig;
+import io.agentscope.core.tool.search.ToolSearchMiddleware;
+import io.agentscope.core.tool.search.ToolSearchResult;
 import io.agentscope.harness.agent.artifact.ArtifactDeliveryResult;
 import io.agentscope.harness.agent.context.ContextBlock;
 import io.agentscope.harness.agent.context.ContextItem;
@@ -2793,6 +2798,409 @@ class HarnessAgentTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> HarnessAgent.builder().readFileMaxChars(maximum));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parent", "general-purpose", "read-worker"})
+    void configuredModelInputTypesReachParentAndBuiltInSubagents(String agentName)
+            throws Exception {
+        Files.createDirectories(workspace);
+        Model model = stubModel("ok");
+        when(model.supportsToolResultMedia("image/png")).thenReturn(true);
+        when(model.supportsToolResultMedia("image/jpeg")).thenReturn(true);
+        when(model.supportsToolResultMedia("application/pdf")).thenReturn(true);
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .model(model)
+                        .modelResolver(name -> model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .modelInputTypes(List.of("image/png", "application/pdf"))
+                        .subagent(
+                                SubagentDeclaration.builder()
+                                        .name("read-worker")
+                                        .description("Reads files")
+                                        .model("alias-for-parent")
+                                        .workspaceMode(WorkspaceMode.SHARED)
+                                        .inlineAgentsBody("Read the requested file.")
+                                        .build());
+        try (HarnessAgent agent =
+                "parent".equals(agentName)
+                        ? builder.build()
+                        : (HarnessAgent)
+                                builder.buildSubagentEntries(workspace).stream()
+                                        .filter(entry -> agentName.equals(entry.name()))
+                                        .findFirst()
+                                        .orElseThrow()
+                                        .factory()
+                                        .create(RuntimeContext.empty())) {
+            String description = requestReadFileSchema(agent, model, agentName);
+            assertTrue(description.contains("read images (image/png)"), description);
+            assertFalse(description.contains("image/jpeg"), description);
+            assertTrue(description.contains("presented to you as a document"), description);
+        }
+    }
+
+    @Test
+    void unknownModelRejectsImagesEvenWhenDeclared() throws Exception {
+        Files.createDirectories(workspace);
+        Files.write(workspace.resolve("test.png"), new byte[] {1});
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .modelInputTypes(List.of("image/png", "application/pdf"))
+                        .build()) {
+            String description = agent.getToolkit().getTool("read_file").getDescription();
+            assertFalse(description.contains("read images ("), description);
+            assertTrue(description.contains("Text is extracted per page"), description);
+            ToolResultBlock result = readTestImage(agent);
+            assertEquals(ToolResultState.ERROR, result.getState());
+            assertTrue(
+                    ((TextBlock) result.getOutput().get(0))
+                            .getText()
+                            .contains("cannot deliver images in tool results"));
+        }
+    }
+
+    @Test
+    void declaredSubagentDoesNotInheritInputTypesForDifferentModel() throws Exception {
+        Files.createDirectories(workspace);
+        Model parentModel = stubModel("parent");
+        Model childModel = stubModel("child");
+        when(childModel.supportsToolResultMedia("application/pdf")).thenReturn(true);
+        when(childModel.supportsToolResultMedia("image/png")).thenReturn(true);
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .model(parentModel)
+                        .modelResolver(name -> childModel)
+                        .workspace(workspace)
+                        .modelInputTypes(List.of("application/pdf"))
+                        .subagent(
+                                SubagentDeclaration.builder()
+                                        .name("media-worker")
+                                        .description("Reads files")
+                                        .model("different-model")
+                                        .workspaceMode(WorkspaceMode.SHARED)
+                                        .inlineAgentsBody("Read the requested file.")
+                                        .build());
+        try (HarnessAgent child =
+                (HarnessAgent)
+                        builder.buildSubagentEntries(workspace).stream()
+                                .filter(entry -> "media-worker".equals(entry.name()))
+                                .findFirst()
+                                .orElseThrow()
+                                .factory()
+                                .create(RuntimeContext.empty())) {
+            assertSame(childModel, child.getModel());
+            String description = requestReadFileSchema(child, childModel, "different-model");
+            assertTrue(description.contains("Text is extracted per page"), description);
+            assertTrue(description.contains("read images (image/png)"), description);
+        }
+    }
+
+    @Test
+    void readFileUsesThePinnedModelForSchemaAndExecution() throws Exception {
+        Files.createDirectories(workspace);
+        Files.write(workspace.resolve("test.png"), new byte[] {1});
+        Model configured = stubModel("configured");
+        when(configured.supportsToolResultMedia("image/png")).thenReturn(true);
+        Model selected = stubModel("selected");
+        RuntimeContext context =
+                RuntimeContext.builder().userId("test-user").sessionId("pinned-model").build();
+        context.put(Model.class, selected);
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .model(configured)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .modelInputTypes(List.of("image/png"))
+                        .build()) {
+            String description = agent.getToolkit().getTool("read_file").getDescription();
+            assertFalse(description.contains("read images ("), description);
+            assertEquals(ToolResultState.ERROR, readTestImage(agent, context).getState());
+            assertNotNull(agent.call("Read a file", context).block(Duration.ofSeconds(5)));
+            verify(selected).stream(
+                    anyList(),
+                    argThat(
+                            schemas ->
+                                    schemas.stream()
+                                            .anyMatch(
+                                                    schema ->
+                                                            "read_file".equals(schema.getName())
+                                                                    && !schema.getDescription()
+                                                                            .contains(
+                                                                                    "read images"
+                                                                                        + " ("))),
+                    any());
+        }
+    }
+
+    @Test
+    void readFileDoesNotReturnNativeMediaThatTheFallbackCannotDeliver() throws Exception {
+        Files.createDirectories(workspace);
+        Files.write(workspace.resolve("test.png"), new byte[] {1});
+        Model primary = stubModel("primary");
+        when(primary.supportsToolResultMedia("image/png")).thenReturn(true);
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .model(primary)
+                        .fallbackModel(stubModel("fallback"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .modelInputTypes(List.of("image/png"))
+                        .build()) {
+            String description = agent.getToolkit().getTool("read_file").getDescription();
+            assertFalse(description.contains("read images ("), description);
+            assertEquals(ToolResultState.ERROR, readTestImage(agent).getState());
+        }
+    }
+
+    @Test
+    void fallbackReadFileKeepsMediaCompatibleWithTheNextPrimaryRequest() throws Exception {
+        Files.createDirectories(workspace);
+        Files.write(workspace.resolve("test.png"), new byte[] {1});
+        Model primary = stubModel("primary");
+        Model fallback = stubModel("fallback");
+        when(fallback.supportsToolResultMedia("image/png")).thenReturn(true);
+        ToolUseBlock read =
+                ToolUseBlock.builder()
+                        .id("fallback-image")
+                        .name("read_file")
+                        .input(Map.of("path", "test.png"))
+                        .build();
+        var successes = new AtomicReference<List<Msg>>();
+        var calls = new AtomicInteger();
+        when(primary.stream(anyList(), anyList(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            if (calls.getAndIncrement() == 0) {
+                                return Flux.error(new IllegalStateException("primary unavailable"));
+                            }
+                            successes.set(invocation.getArgument(0));
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("done")
+                                                                    .build()))
+                                            .build());
+                        });
+        var manifest = new AtomicReference<String>();
+        when(fallback.stream(anyList(), anyList(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            manifest.set(readFileSchema(invocation.getArgument(1)));
+                            return Flux.just(ChatResponse.builder().content(List.of(read)).build());
+                        });
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .model(primary)
+                        .fallbackModel(fallback)
+                        .workspace(workspace)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .modelInputTypes(List.of("image/png"))
+                        .build()) {
+            assertEquals(
+                    "done",
+                    agent.call("Read the image").block(Duration.ofSeconds(5)).getTextContent());
+        }
+        ToolResultBlock result =
+                successes.get().stream()
+                        .flatMap(msg -> msg.getContentBlocks(ToolResultBlock.class).stream())
+                        .filter(block -> read.getId().equals(block.getId()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertFalse(manifest.get().contains("read images ("));
+    }
+
+    @Test
+    void middlewareSelectedModelControlsReadFileSchemaAndResultInAgentLoop() throws Exception {
+        Files.createDirectories(workspace);
+        Files.write(workspace.resolve("test.png"), new byte[] {1});
+        Model primary = stubModel("primary");
+        when(primary.supportsToolResultMedia("image/png")).thenReturn(true);
+        Model selected = stubModel("selected");
+        ToolUseBlock read =
+                ToolUseBlock.builder()
+                        .id("requested-image")
+                        .name("read_file")
+                        .input(Map.of("path", "test.png"))
+                        .build();
+        List<ModelCallInput> requests = new CopyOnWriteArrayList<>();
+        when(selected.stream(anyList(), anyList(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            boolean first = requests.isEmpty();
+                            requests.add(
+                                    new ModelCallInput(
+                                            invocation.getArgument(0),
+                                            invocation.getArgument(1),
+                                            invocation.getArgument(2),
+                                            selected));
+                            return Flux.just(
+                                    first
+                                            ? ChatResponse.builder().content(List.of(read)).build()
+                                            : ChatResponse.builder()
+                                                    .content(
+                                                            List.of(
+                                                                    TextBlock.builder()
+                                                                            .text("done")
+                                                                            .build()))
+                                                    .build());
+                        });
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .model(primary)
+                        .middleware(selectModel(selected))
+                        .workspace(workspace)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .modelInputTypes(List.of("image/png"))
+                        .build()) {
+            RuntimeContext ctx = RuntimeContext.builder().sessionId("middleware-model").build();
+            assertEquals(
+                    "done",
+                    agent.call("Read the image", ctx)
+                            .block(Duration.ofSeconds(5))
+                            .getTextContent());
+        }
+        assertEquals(2, requests.size());
+        ToolResultBlock result =
+                requests.get(1).messages().stream()
+                        .flatMap(msg -> msg.getContentBlocks(ToolResultBlock.class).stream())
+                        .filter(block -> read.getId().equals(block.getId()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(ToolResultState.ERROR, result.getState());
+        String description = readFileSchema(requests.get(0).tools());
+        assertFalse(description.contains("read images ("), description);
+    }
+
+    @Test
+    void toolSearchCatalogDoesNotAdvertiseUnprovenReadFileMedia() throws Exception {
+        Files.createDirectories(workspace);
+        Model primary = stubModel("primary");
+        when(primary.supportsToolResultMedia("image/png")).thenReturn(true);
+        when(primary.supportsToolResultMedia("application/pdf")).thenReturn(true);
+        Model selected = stubModel("selected");
+        ToolUseBlock search =
+                ToolUseBlock.builder()
+                        .id("find-read")
+                        .name("tool_search")
+                        .input(Map.of("query", "read_file"))
+                        .build();
+        when(selected.stream(anyList(), anyList(), any()))
+                .thenReturn(
+                        Flux.just(ChatResponse.builder().content(List.of(search)).build()),
+                        Flux.just(
+                                ChatResponse.builder()
+                                        .content(List.of(TextBlock.builder().text("done").build()))
+                                        .build()));
+        Toolkit toolkit = new Toolkit();
+        AtomicReference<String> catalogDescription = new AtomicReference<>();
+        ToolSearchMiddleware toolSearch =
+                new ToolSearchMiddleware(
+                        toolkit,
+                        request -> {
+                            catalogDescription.set(readFileSchema(request.candidates()));
+                            return Mono.just(
+                                    new ToolSearchResult(List.of("read_file"), null, Map.of()));
+                        },
+                        Set.of(),
+                        false);
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .model(primary)
+                        .toolkit(toolkit)
+                        .middleware(toolSearch)
+                        .middleware(selectModel(selected))
+                        .workspace(workspace)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .modelInputTypes(List.of("image/png", "application/pdf"))
+                        .build()) {
+            RuntimeContext ctx = RuntimeContext.builder().sessionId("media-catalog").build();
+            assertEquals(
+                    "done",
+                    agent.call("Find the read tool", ctx)
+                            .block(Duration.ofSeconds(5))
+                            .getTextContent());
+        }
+        String description = catalogDescription.get();
+        assertNotNull(description);
+        assertFalse(description.contains("read images ("), description);
+        assertFalse(description.contains("presented to you as a document"), description);
+    }
+
+    private static MiddlewareBase selectModel(Model model) {
+        return new MiddlewareBase() {
+            @Override
+            public Set<ExtensionPoint> activePoints() {
+                return Set.of(ExtensionPoint.ON_MODEL_CALL);
+            }
+
+            @Override
+            public Flux<AgentEvent> onModelCall(
+                    Agent agent,
+                    RuntimeContext ctx,
+                    ModelCallInput input,
+                    Function<ModelCallInput, Flux<AgentEvent>> next) {
+                return next.apply(
+                        new ModelCallInput(
+                                input.messages(), input.tools(), input.options(), model));
+            }
+        };
+    }
+
+    private static String readFileSchema(List<ToolSchema> schemas) {
+        return schemas.stream()
+                .filter(schema -> "read_file".equals(schema.getName()))
+                .findFirst()
+                .orElseThrow()
+                .getDescription();
+    }
+
+    private static String requestReadFileSchema(HarnessAgent agent, Model model, String sessionId) {
+        AtomicReference<String> description = new AtomicReference<>();
+        when(model.stream(anyList(), anyList(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            description.set(readFileSchema(invocation.getArgument(1)));
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("done")
+                                                                    .build()))
+                                            .build());
+                        });
+        RuntimeContext context = RuntimeContext.builder().sessionId(sessionId).build();
+        assertEquals(
+                "done",
+                agent.call("Read a file", context).block(Duration.ofSeconds(5)).getTextContent());
+        return description.get();
+    }
+
+    private static ToolResultBlock readTestImage(HarnessAgent agent) {
+        return readTestImage(agent, RuntimeContext.empty());
+    }
+
+    private static ToolResultBlock readTestImage(HarnessAgent agent, RuntimeContext context) {
+        ToolUseBlock use =
+                ToolUseBlock.builder()
+                        .id("read-image")
+                        .name("read_file")
+                        .input(Map.of("path", "test.png"))
+                        .build();
+        return agent.getToolkit()
+                .callTools(List.of(use), null, null, context)
+                .block(Duration.ofSeconds(5))
+                .get(0);
     }
 
     @Test

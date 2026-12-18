@@ -63,6 +63,11 @@ public abstract class AnthropicBaseFormatter
         this.messageConverter = new AnthropicMessageConverter(this::convertToolResultToString);
     }
 
+    /** Whether this formatter preserves the given MIME type in client tool results. */
+    public boolean supportsToolResultMedia(String mimeType) {
+        return false;
+    }
+
     /**
      * Apply generation options to Anthropic request parameters.
      *

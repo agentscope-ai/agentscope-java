@@ -113,6 +113,13 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
     }
 
     @Override
+    public boolean supportsToolResultMedia(String mimeType) {
+        return formatter != null
+                ? formatter.supportsToolResultMedia(mimeType)
+                : ResponsesRequestMapper.supportsToolResultMedia(mimeType);
+    }
+
+    @Override
     protected Flux<ChatResponse> doStream(
             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
         return ModelUtils.applyTimeoutAndRetry(

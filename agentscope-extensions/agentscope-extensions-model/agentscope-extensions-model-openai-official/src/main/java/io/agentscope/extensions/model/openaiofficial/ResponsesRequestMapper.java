@@ -724,6 +724,14 @@ final class ResponsesRequestMapper {
         items.add(ResponseInputItem.ofFunctionCallOutput(fcoBuilder.build()));
     }
 
+    static boolean supportsToolResultMedia(String mimeType) {
+        // The current tool-result mapping sends documents as text references, not input files.
+        return switch (mimeType) {
+            case "image/png", "image/jpeg", "image/gif", "image/webp" -> true;
+            default -> false;
+        };
+    }
+
     /**
      * Maps tool result output blocks to a list of {@link ResponseFunctionCallOutputItem},
      * preserving the original block order for mixed text/image content.
