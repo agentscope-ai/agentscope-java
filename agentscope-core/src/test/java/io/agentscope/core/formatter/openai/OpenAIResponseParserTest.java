@@ -34,7 +34,9 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.exception.OpenAIException;
+import io.agentscope.core.util.JsonUtils;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -63,6 +65,48 @@ class OpenAIResponseParserTest {
     }
 
     @Test
+    void parseCompletionPreservesDetailsWithoutInferringCacheWrites() {
+        String json =
+                """
+                {"object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ok"}}],
+                 "usage":{"prompt_tokens":20,"completion_tokens":10,
+                          "prompt_tokens_details":{"cached_tokens":8},
+                          "completion_tokens_details":{"reasoning_tokens":3}}}
+                """;
+        OpenAIResponse response = JsonUtils.getJsonCodec().fromJson(json, OpenAIResponse.class);
+
+        ChatResponse result = parser.parseResponse(response, startTime);
+
+        assertEquals("ok", ((TextBlock) result.getContent().get(0)).getText());
+        ChatUsage usage = result.getUsage();
+        assertEquals(30, usage.getTotalTokens());
+        assertEquals(3L, usage.getReasoningTokens());
+        assertEquals(8L, usage.getCachedInputTokens());
+        assertNull(usage.getCacheWriteInputTokens());
+    }
+
+    @Test
+    void parseUsageOnlyChunkPreservesExplicitCacheWritesAndZero() {
+        String json =
+                """
+                {"object":"chat.completion.chunk","choices":[],
+                 "usage":{"prompt_tokens":20,"completion_tokens":10,
+                          "prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":6},
+                          "completion_tokens_details":{"reasoning_tokens":-1}}}
+                """;
+        OpenAIResponse response = JsonUtils.getJsonCodec().fromJson(json, OpenAIResponse.class);
+
+        ChatResponse result = parser.parseResponse(response, startTime);
+
+        assertTrue(result.getContent().isEmpty());
+        ChatUsage usage = result.getUsage();
+        assertEquals(30, usage.getTotalTokens());
+        assertNull(usage.getReasoningTokens());
+        assertEquals(0L, usage.getCachedInputTokens());
+        assertEquals(6L, usage.getCacheWriteInputTokens());
+    }
+
+    @Test
     @DisplayName("Should parse response with reasoning content")
     void testParseResponseWithReasoningContent() {
         OpenAIResponse response = new OpenAIResponse();
@@ -88,6 +132,9 @@ class OpenAIResponseParserTest {
         ChatResponse result = parser.parseResponse(response, startTime);
 
         assertNotNull(result);
+        assertNull(result.getUsage().getCachedInputTokens());
+        assertNull(result.getUsage().getCacheWriteInputTokens());
+        assertNull(result.getUsage().getReasoningTokens());
         List<ContentBlock> content = result.getContent();
         assertEquals(2, content.size());
 

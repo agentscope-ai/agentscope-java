@@ -56,6 +56,9 @@ public class ReasoningContext {
     private int inputTokens = 0;
     private int outputTokens = 0;
     private double time = 0;
+    private Long reasoningTokens;
+    private Long cachedInputTokens;
+    private Long cacheWriteInputTokens;
 
     public ReasoningContext(String agentName) {
         this.agentName = agentName;
@@ -84,6 +87,16 @@ public class ReasoningContext {
             inputTokens = usage.getInputTokens();
             outputTokens = usage.getOutputTokens();
             time = usage.getTime();
+            // Chunks carry cumulative snapshots and may omit individual details.
+            if (usage.getReasoningTokens() != null) {
+                reasoningTokens = usage.getReasoningTokens();
+            }
+            if (usage.getCachedInputTokens() != null) {
+                cachedInputTokens = usage.getCachedInputTokens();
+            }
+            if (usage.getCacheWriteInputTokens() != null) {
+                cacheWriteInputTokens = usage.getCacheWriteInputTokens();
+            }
         }
 
         List<Msg> streamingMsgs = new ArrayList<>();
@@ -166,13 +179,8 @@ public class ReasoningContext {
 
         // Build metadata with accumulated ChatUsage
         Map<String, Object> metadata = new HashMap<>();
-        if (inputTokens > 0 || outputTokens > 0 || time > 0) {
-            ChatUsage chatUsage =
-                    ChatUsage.builder()
-                            .inputTokens(inputTokens)
-                            .outputTokens(outputTokens)
-                            .time(time)
-                            .build();
+        ChatUsage chatUsage = getChatUsage();
+        if (chatUsage != null) {
             metadata.put(MessageMetadataKeys.CHAT_USAGE, chatUsage);
         }
 
@@ -278,11 +286,19 @@ public class ReasoningContext {
      * @return ChatUsage with accumulated tokens, or null if no usage data
      */
     public ChatUsage getChatUsage() {
-        if (inputTokens > 0 || outputTokens > 0 || time > 0) {
+        if (inputTokens > 0
+                || outputTokens > 0
+                || time > 0
+                || reasoningTokens != null
+                || cachedInputTokens != null
+                || cacheWriteInputTokens != null) {
             return ChatUsage.builder()
                     .inputTokens(inputTokens)
                     .outputTokens(outputTokens)
                     .time(time)
+                    .reasoningTokens(reasoningTokens)
+                    .cachedInputTokens(cachedInputTokens)
+                    .cacheWriteInputTokens(cacheWriteInputTokens)
                     .build();
         }
         return null;

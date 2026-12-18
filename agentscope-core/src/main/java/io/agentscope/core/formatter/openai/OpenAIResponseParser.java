@@ -51,26 +51,33 @@ public class OpenAIResponseParser {
     /** Placeholder name for tool call argument fragments in streaming responses. */
     protected static final String FRAGMENT_PLACEHOLDER = "__fragment__";
 
-    /**
-     * Safely get prompt token count from usage, returning 0 if null or invalid.
-     *
-     * @param usage the OpenAI usage object (may be null)
-     * @return the prompt token count or 0
-     */
-    private long getSafePromptTokens(OpenAIUsage usage) {
-        return usage != null && usage.getPromptTokens() != null ? usage.getPromptTokens() : 0;
+    private ChatUsage parseUsage(OpenAIUsage usage, Instant startTime) {
+        if (usage == null) {
+            return null;
+        }
+
+        ChatUsage.Builder builder =
+                ChatUsage.builder()
+                        .inputTokens(usage.getPromptTokens() != null ? usage.getPromptTokens() : 0)
+                        .outputTokens(
+                                usage.getCompletionTokens() != null
+                                        ? usage.getCompletionTokens()
+                                        : 0)
+                        .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0);
+        OpenAIUsage.PromptTokensDetails prompt = usage.getPromptTokensDetails();
+        if (prompt != null) {
+            builder.cachedInputTokens(toLong(prompt.getCachedTokens()))
+                    .cacheWriteInputTokens(toLong(prompt.getCacheWriteTokens()));
+        }
+        OpenAIUsage.CompletionTokensDetails completion = usage.getCompletionTokensDetails();
+        if (completion != null) {
+            builder.reasoningTokens(toLong(completion.getReasoningTokens()));
+        }
+        return builder.build();
     }
 
-    /**
-     * Safely get completion token count from usage, returning 0 if null or invalid.
-     *
-     * @param usage the OpenAI usage object (may be null)
-     * @return the completion token count or 0
-     */
-    private long getSafeCompletionTokens(OpenAIUsage usage) {
-        return usage != null && usage.getCompletionTokens() != null
-                ? usage.getCompletionTokens()
-                : 0;
+    private static Long toLong(Integer count) {
+        return count == null ? null : count.longValue();
     }
 
     public OpenAIResponseParser() {}
@@ -103,18 +110,7 @@ public class OpenAIResponseParser {
         String finishReason = null;
 
         try {
-            // Parse usage information
-            if (response.getUsage() != null) {
-                OpenAIUsage openAIUsage = response.getUsage();
-                usage =
-                        ChatUsage.builder()
-                                .inputTokens((int) getSafePromptTokens(openAIUsage))
-                                .outputTokens((int) getSafeCompletionTokens(openAIUsage))
-                                .time(
-                                        Duration.between(startTime, Instant.now()).toMillis()
-                                                / 1000.0)
-                                .build();
-            }
+            usage = parseUsage(response.getUsage(), startTime);
 
             // Parse response content
             OpenAIChoice choice = response.getFirstChoice();
@@ -330,24 +326,7 @@ public class OpenAIResponseParser {
         String finishReason = null;
 
         try {
-            // Parse usage information (usually only in the last chunk)
-            if (response.getUsage() != null) {
-                OpenAIUsage openAIUsage = response.getUsage();
-                usage =
-                        ChatUsage.builder()
-                                .inputTokens(
-                                        openAIUsage.getPromptTokens() != null
-                                                ? openAIUsage.getPromptTokens()
-                                                : 0)
-                                .outputTokens(
-                                        openAIUsage.getCompletionTokens() != null
-                                                ? openAIUsage.getCompletionTokens()
-                                                : 0)
-                                .time(
-                                        Duration.between(startTime, Instant.now()).toMillis()
-                                                / 1000.0)
-                                .build();
-            }
+            usage = parseUsage(response.getUsage(), startTime);
 
             // Parse chunk content
             OpenAIChoice choice = response.getFirstChoice();
