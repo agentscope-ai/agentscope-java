@@ -26,6 +26,7 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.FinishReasons;
+import io.agentscope.core.model.FinishedReason;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -54,6 +55,7 @@ public class ReasoningContext {
     private final ServerToolResultAccumulator serverToolResults = new ServerToolResultAccumulator();
 
     private String finishReason;
+    private boolean interrupted;
 
     // ChatUsage
     private int inputTokens = 0;
@@ -194,6 +196,7 @@ public class ReasoningContext {
 
         // Build metadata: start with propagated response metadata, then add ChatUsage
         Map<String, Object> metadata = new HashMap<>(responseMetadata);
+        metadata.put(MessageMetadataKeys.FINISHED_REASON, getFinishedReason().getValue());
         if (outputLimitReached) {
             metadata.put(MessageMetadataKeys.OUTPUT_LIMIT_REACHED, true);
         }
@@ -222,7 +225,45 @@ public class ReasoningContext {
     }
 
     private boolean isTruncated() {
-        return FinishReasons.indicatesOutputLimit(finishReason, responseMetadata);
+        return getFinishedReason() == FinishedReason.LENGTH;
+    }
+
+    /**
+     * Records that the model stream was cancelled or interrupted before the response completed.
+     * A content filter already reported by the provider still wins over interruption, matching
+     * the upstream stream-wrapper semantics.
+     *
+     * @hidden
+     */
+    public void markInterrupted() {
+        interrupted = true;
+    }
+
+    /**
+     * Get the raw finish reason reported by the provider on the last chunk that carried one.
+     *
+     * @hidden
+     * @return the raw provider finish reason, or {@code null} when none was reported
+     */
+    public String getFinishReason() {
+        return finishReason;
+    }
+
+    /**
+     * Get the normalized termination reason, derived from the raw provider finish reason and the
+     * accumulated response metadata. An interruption replaces the normalized reason unless the
+     * provider already reported a content filter.
+     *
+     * @hidden
+     * @return the normalized finished reason; {@link FinishedReason#COMPLETED} when the provider
+     *     reported none
+     */
+    public FinishedReason getFinishedReason() {
+        FinishedReason normalized = FinishReasons.normalize(finishReason, responseMetadata);
+        if (interrupted && normalized != FinishedReason.CONTENT_FILTER) {
+            return FinishedReason.INTERRUPTED;
+        }
+        return normalized;
     }
 
     /**
