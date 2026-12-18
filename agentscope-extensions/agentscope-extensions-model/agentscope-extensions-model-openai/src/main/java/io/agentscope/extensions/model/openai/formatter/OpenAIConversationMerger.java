@@ -285,7 +285,7 @@ public class OpenAIConversationMerger {
                         } else if (mimeType.startsWith("video/")) {
                             allParts.add(
                                     OpenAIContentPart.videoUrl(convertVideoSourceToUrl(source)));
-                        } else if (mimeType.startsWith("audio/")) {
+                        } else if (OpenAIConverterUtils.isAudioMediaType(mimeType)) {
                             if (source instanceof Base64Source b64) {
                                 String format = detectAudioFormat(b64.getMediaType());
                                 allParts.add(OpenAIContentPart.inputAudio(b64.getData(), format));

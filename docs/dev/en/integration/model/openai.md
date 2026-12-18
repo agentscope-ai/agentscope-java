@@ -40,6 +40,8 @@ OpenAIChatModel model = OpenAIChatModel.builder()
     .build();
 ```
 
+For Base64 audio, the OpenAI formatter ignores case when reading the media type. Both `Audio/WAV` and `audio/wav` produce `input_audio.format` set to `wav`.
+
 Streaming completes after a `[DONE]` frame or when the HTTP body ends after every requested choice has a terminal finish reason. An earlier EOF is reported as a failed model call so a durable run can apply its recovery policy.
 
 AgentScope Core includes Reactor Netty as its default HTTP transport. OpenAI uses it for non-blocking stream reads. The transport probes quiet HTTP/2 connections after 10 seconds of inactivity and applies first-chunk and inter-chunk timeouts. Each streaming line can contain up to 4 MiB of UTF-8 data. It sends each POST once by default. The model defaults to one attempt and only retries HTTP 429 when a higher attempt limit is set. Durable can apply its recovery policy and budget to connection failures, timeouts, and 5xx responses.
