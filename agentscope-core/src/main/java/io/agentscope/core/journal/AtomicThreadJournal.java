@@ -34,9 +34,12 @@ import java.util.Objects;
 
 /** Immutable commit chain made visible by one fenced CAS of its head. No listing-based recovery. */
 public final class AtomicThreadJournal implements ThreadJournal {
+    private record CommitBoundary(String commitId, String parent, String hash) {}
+
     private final AtomicJournalStorage storage;
     private final String prefix;
     private final Clock clock;
+    private volatile CommitBoundary lastCommitted;
 
     public record Commit(
             String batchId,
@@ -55,6 +58,23 @@ public final class AtomicThreadJournal implements ThreadJournal {
         this.storage = Objects.requireNonNull(storage);
         this.prefix = prefix;
         this.clock = clock;
+    }
+
+    RecoveryIndex recoveryIndex() {
+        return new RecoveryIndex(
+                storage,
+                path("recovery-v1.json"),
+                id -> readCommit(id, null),
+                this::boundaryHashFor);
+    }
+
+    String boundaryHashFor(String commitId) {
+        var cached = lastCommitted;
+        if (cached != null && commitId.equals(cached.commitId())) {
+            return RecoveryIndex.boundaryHash(cached.parent(), cached.hash());
+        }
+        var commit = readCommit(commitId, null);
+        return RecoveryIndex.boundaryHash(commit.parent(), commit.hash());
     }
 
     private String path(String suffix) {
@@ -204,6 +224,9 @@ public final class AtomicThreadJournal implements ThreadJournal {
                         if (!c.hash().equals(hash) || c.firstSeq() != expectedSeq + 1)
                             throw new JournalException("Batch ID reused with different content");
                         owned(h, writer);
+                        if (cursor.equals(h.commitId())) {
+                            lastCommitted = new CommitBoundary(cursor, c.parent(), c.hash());
+                        }
                         return h;
                     }
                     if (c.lastSeq() < expectedSeq + 1) break;
@@ -246,13 +269,16 @@ public final class AtomicThreadJournal implements ThreadJournal {
             owned(h, writer);
             var next = new Head(FORMAT_VERSION, seq, h.epoch(), h.owner(), h.leaseUntil(), id);
             try {
-                if (storage.compareAndSet(path("head.json"), value.version(), bytes(next)))
+                if (storage.compareAndSet(path("head.json"), value.version(), bytes(next))) {
+                    lastCommitted = new CommitBoundary(id, h.commitId(), hash);
                     return next;
+                }
             } catch (RuntimeException error) {
                 try {
                     var observed = head();
                     if (id.equals(observed.commitId()) && observed.seq() == seq) {
                         owned(observed, writer);
+                        lastCommitted = new CommitBoundary(id, h.commitId(), hash);
                         return observed;
                     }
                 } catch (RuntimeException inspection) {

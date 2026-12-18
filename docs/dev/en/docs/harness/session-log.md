@@ -114,6 +114,16 @@ The authoritative `head.json` carries the native journal format version, current
 
 For state snapshots without execution history, use `.journalEnabled(false).stateStore(snapshotStore)`. Snapshot mode does not provide complete historical events. With journaling enabled, checkpoints are the native recovery authority. For Durable-managed execution, factories return Agent builders and the adapter installs the invocation Journal so it and the Backend commit state and facts together.
 
+### How much history does a state read load?
+
+When you start a call or read state, the native `AtomicThreadJournal` can reuse a recovery index from a previously completed run, even after reopening the same storage. It verifies the index against the committed chain and loads the original checkpoint plus subsequent events. The checkpoint still contains the current context, so a large context can still be expensive to read.
+
+Short threads below 64 committed events incur zero index reads or writes. Once a thread reaches at least 64 events, each cleanly completed run creates or refreshes the index before releasing its writer lease, and invocation startup heals any missing or lagging index from a prior clean run. The index stores identifiers for duplicate detection and a checkpoint location, with a 4 MiB limit. Read-only inspection never writes it. A missing or invalid index, a continuation that needs older facts, or a tail exceeding the commit (`64` commits), event count, or payload (`32 MiB`) replay bounds triggers full replay instead of failing multi-chunk streaming turns on raw event count. Index persistence is best-effort, so an index write failure never invalidates a committed run.
+
+The index uses a fixed JSON encoding, so application settings such as `NON_EMPTY` cannot drop empty identifier sets. Older or incomplete indexes trigger full replay. The next eligible invocation can rebuild them.
+
+Keep the complete journal and its index in trusted storage. Committed objects must be immutable, and each batch ID must identify a single batch within that journal. The reader checks the boundary batch ID, its parent ID and the digest of all its events. It verifies the segments and blobs it reads, but does not recheck earlier ancestors behind the parent ID. When replacing a journal, discard its index or use a fresh namespace. Full observer scans and transcript exports still have access to the entire history. Custom journal implementations and Durable hosts retain their own recovery rules.
+
 ## Explicit recovery and tool reconciliation
 
 Direct-call recovery uses the saved native phase, input and tool results. A new invocation after completion reuses context but starts fresh execution counters; continuation retains accumulated progress and provenance. This does not restore arbitrary Java stacks or automatically execute after restart.

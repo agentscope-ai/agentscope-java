@@ -111,6 +111,7 @@ public final class InvocationRecorder {
     private final Set<String> inputMessages = new HashSet<>();
     private final Disposable heartbeat;
     private final JournalProjection initial;
+    private final RecoveryIndex.Tracker recoveryTracker;
     private final JournalExporter exporter;
     private static final Logger LOGGER = LoggerFactory.getLogger(InvocationRecorder.class);
 
@@ -134,9 +135,12 @@ public final class InvocationRecorder {
         try {
             var history = new InvocationHistory(turnId);
             long recoveryAfter = log.recoveryPosition();
-            initial =
-                    JournalProjection.read(
+            var opened =
+                    RecoveryIndex.open(
                             log,
+                            runId,
+                            turnId,
+                            recordedMessages,
                             event -> {
                                 if (runId.equals(event.executionRunId()))
                                     throw new JournalException(
@@ -155,6 +159,8 @@ public final class InvocationRecorder {
                                 for (var message : ThreadHistory.messages(log, event))
                                     recordedMessages.add(message.getId());
                             });
+            initial = opened.projection();
+            recoveryTracker = opened.tracker();
             durableSeq = initial.asOfSeq();
             if (!initial.uncertainToolCalls().isEmpty())
                 throw new JournalException(
@@ -628,6 +634,7 @@ public final class InvocationRecorder {
                     if (!pending.isEmpty()) scheduleFlush();
                 }
             }
+            if (recoveryTracker != null) recoveryTracker.onCommit(head, batch);
         } catch (RuntimeException error) {
             failed(error);
             throw new JournalException("Failed to commit session prefix", error);
@@ -1027,12 +1034,33 @@ public final class InvocationRecorder {
                                     }
                                     return flush();
                                 }))
-                .then(Mono.<Void>fromRunnable(this::close).subscribeOn(JournalSchedulers.commits()))
+                .then(
+                        Mono.<Void>fromRunnable(this::publishAndClose)
+                                .subscribeOn(JournalSchedulers.commits()))
                 .onErrorResume(
                         error ->
                                 Mono.<Void>fromRunnable(this::close)
                                         .subscribeOn(JournalSchedulers.commits())
                                         .then(Mono.error(error)));
+    }
+
+    private void publishAndClose() {
+        writerLock.lock();
+        try {
+            boolean canPublish;
+            synchronized (this) {
+                canPublish = !closed && failure == null && pending.isEmpty();
+            }
+            if (canPublish && recoveryTracker != null) {
+                recoveryTracker.publishIfEligible();
+            }
+        } finally {
+            try {
+                close();
+            } finally {
+                writerLock.unlock();
+            }
+        }
     }
 
     public void close() {
