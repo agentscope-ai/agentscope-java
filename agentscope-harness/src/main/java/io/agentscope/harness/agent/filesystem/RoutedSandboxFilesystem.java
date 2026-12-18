@@ -80,6 +80,11 @@ public final class RoutedSandboxFilesystem implements AbstractSandboxFilesystem 
     }
 
     @Override
+    public List<String> storageNamespace(RuntimeContext runtimeContext) {
+        return composite.storageNamespace(runtimeContext);
+    }
+
+    @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
         return composite.ls(runtimeContext, path);
     }

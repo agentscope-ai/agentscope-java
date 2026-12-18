@@ -61,6 +61,11 @@ public final class BakedContextFilesystem implements AbstractFilesystem {
     }
 
     @Override
+    public List<String> storageNamespace(RuntimeContext runtimeContext) {
+        return delegate.storageNamespace(bakedRc);
+    }
+
+    @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
         return delegate.ls(bakedRc, path);
     }

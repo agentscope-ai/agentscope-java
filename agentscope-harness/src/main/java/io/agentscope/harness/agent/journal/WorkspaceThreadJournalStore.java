@@ -128,6 +128,13 @@ public final class WorkspaceThreadJournalStore implements ThreadJournalStore {
     }
 
     @Override
+    public Object cacheScope(RuntimeContext context) {
+        RuntimeContext rc = context == null ? RuntimeContext.empty() : context;
+        List<String> namespace = filesystem.storageNamespace(rc);
+        return namespace == null ? null : List.copyOf(namespace);
+    }
+
+    @Override
     public ThreadJournal open(ThreadKey key, RuntimeContext context) {
         return new AtomicThreadJournal(
                 filesystem.journalStorage(context == null ? RuntimeContext.empty() : context),

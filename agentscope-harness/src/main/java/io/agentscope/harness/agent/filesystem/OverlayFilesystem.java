@@ -70,6 +70,11 @@ public class OverlayFilesystem implements AbstractFilesystem {
         return upper.journalStorage(rc);
     }
 
+    @Override
+    public List<String> storageNamespace(RuntimeContext rc) {
+        return upper.storageNamespace(rc);
+    }
+
     private final AbstractFilesystem upper;
     private final AbstractFilesystem lower;
 

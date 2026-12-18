@@ -32,4 +32,13 @@ public interface ThreadJournalStore {
         throw new UnsupportedOperationException(
                 "This session log store does not support discovery");
     }
+
+    /**
+     * Optional identity of the storage partition resolved for {@code context}, used to scope read
+     * caches. Returns {@code null} when the store cannot identify a stable partition (for example
+     * when namespace routing is opaque); callers must then avoid caching across contexts.
+     */
+    default Object cacheScope(RuntimeContext context) {
+        return null;
+    }
 }
