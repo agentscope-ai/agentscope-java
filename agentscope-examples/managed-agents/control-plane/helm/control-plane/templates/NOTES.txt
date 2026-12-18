@@ -48,8 +48,8 @@ certs) for richer admission checks.
 {{- if .Values.experimental.enabled }}
 
 EXPERIMENTAL FEATURES ENABLED:
-- SandboxClaim (NOT YET IMPLEMENTED - claims will remain in Pending phase)
+- SandboxClaim provisioning (Pending -> Bound -> Released)
 
-NOTE: SandboxClaim provisioning requires the agent-sandbox project which is
-not yet integrated. Do not rely on SandboxClaim for production workloads.
+NOTE: SandboxClaim provisioning requires the upstream agent-sandbox.sigs.k8s.io
+CRDs to be installed in the cluster. Do not rely on SandboxClaim for production workloads.
 {{- end }}
