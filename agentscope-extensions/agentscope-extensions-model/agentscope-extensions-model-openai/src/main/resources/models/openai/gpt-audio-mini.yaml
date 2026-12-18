@@ -1,0 +1,33 @@
+name: gpt-audio-mini
+label: GPT Audio Mini
+status: deprecated
+# Release date source: https://developers.openai.com/api/docs/changelog
+release_date: 2025-10-06
+deprecated_at: "2027-01-20T00:00:00"
+
+input_types:
+  - text/plain
+  - audio/wav
+  - audio/mp3
+
+output_types:
+  - text/plain
+  - audio/wav
+
+context_size: 128000
+output_size: 16384
+
+parameter_overrides:
+  max_tokens:
+    maximum: 16384
+  thinking_enable:
+    hidden: true
+  # Source: https://platform.openai.com/docs/guides/text-to-speech
+  voice:
+    enum:
+      - alloy
+      - echo
+      - nova
+      - shimmer
+      - sage
+      - verse
