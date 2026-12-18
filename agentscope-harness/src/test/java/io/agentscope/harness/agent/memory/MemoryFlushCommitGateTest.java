@@ -106,6 +106,8 @@ class MemoryFlushCommitGateTest {
                         Flux.just(chunk("- partial", "length"), chunk(" tail", "stop"))),
                 Arguments.of("max_tokens", Flux.just(chunk("- partial", "MAX_TOKENS"))),
                 Arguments.of(
+                        "Responses failure with text", Flux.just(chunk("- partial", "failed"))),
+                Arguments.of(
                         "incomplete without metadata", Flux.just(chunk("- partial", "incomplete"))),
                 Arguments.of(
                         "incomplete without metadata then stop",

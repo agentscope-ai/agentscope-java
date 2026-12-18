@@ -215,6 +215,11 @@ public class OverlayFilesystem implements AbstractFilesystem {
     }
 
     @Override
+    public ReadResult readStateFile(RuntimeContext runtimeContext, String filePath) {
+        return upper.readStateFile(runtimeContext, filePath);
+    }
+
+    @Override
     public ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit) {
         if (upper.exists(runtimeContext, filePath)) {
             return upper.read(runtimeContext, filePath, offset, limit);

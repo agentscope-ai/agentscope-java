@@ -66,6 +66,11 @@ public final class BakedContextFilesystem implements AbstractFilesystem {
     }
 
     @Override
+    public ReadResult readStateFile(RuntimeContext runtimeContext, String filePath) {
+        return delegate.readStateFile(bakedRc, filePath);
+    }
+
+    @Override
     public ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit) {
         return delegate.read(bakedRc, filePath, offset, limit);
     }

@@ -18,16 +18,120 @@ package io.agentscope.harness.agent.workspace;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class WorkspaceManagerPathSafetyTest {
+
+    @Test
+    void callerWithBlankConfigDoesNotInheritRootContent(@TempDir Path root) throws Exception {
+        Path workspace = Files.createDirectory(root.resolve("workspace"));
+        Path caller = Files.createDirectory(root.resolve("caller"));
+        Files.writeString(workspace.resolve("AGENTS.md"), "rule from root");
+        Files.writeString(caller.resolve("AGENTS.md"), "");
+        try (WorkspaceManager manager =
+                new WorkspaceManager(workspace, new LocalFilesystem(caller))) {
+            assertFalse(manager.readAgentsMd(RuntimeContext.empty()).contains("rule from root"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisabledOnOs(OS.WINDOWS)
+    void globReadsLinkMetadataInAnAllowedExternalRoot(boolean useNamespace, @TempDir Path root)
+            throws Exception {
+        Path workspace = Files.createDirectory(root.resolve("workspace"));
+        Path project = Files.createDirectory(root.resolve("project"));
+        Files.createDirectories(workspace.resolve("users/own"));
+        Files.writeString(project.resolve("target.md"), "original text");
+        Files.createSymbolicLink(project.resolve("alias.md"), Path.of("target.md"));
+        String literalName = "note\\..\\literal.md";
+        Files.createSymbolicLink(project.resolve(literalName), Path.of("target.md"));
+        LocalFilesystem filesystem =
+                new LocalFilesystem(
+                        workspace,
+                        LocalFsMode.ROOTED,
+                        PathPolicy.of(project),
+                        10,
+                        useNamespace ? rc -> List.of("users", rc.getUserId()) : null);
+        filesystem.namespaceBoundary(useNamespace);
+
+        RuntimeContext rc = RuntimeContext.builder().userId("own").build();
+        var files = filesystem.glob(rc, "*.md", project.toString()).matches();
+        assertEquals(3, files.size());
+        assertEquals(
+                "original text".length(),
+                files.stream()
+                        .filter(file -> file.path().endsWith("alias.md"))
+                        .findFirst()
+                        .orElseThrow()
+                        .size());
+        assertTrue(files.stream().anyMatch(file -> file.path().endsWith("/literal.md")));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void globDoesNotReadMetadataThroughALinkToAnotherNamespace(@TempDir Path root)
+            throws Exception {
+        Path own = Files.createDirectories(root.resolve("users/own"));
+        Path other = Files.createDirectories(root.resolve("users/other"));
+        Files.writeString(own.resolve("public.md"), "own content");
+        Files.writeString(other.resolve("private.md"), "other user's content");
+        Files.createSymbolicLink(own.resolve("alias.md"), Path.of("../other/private.md"));
+        RuntimeContext rc = RuntimeContext.builder().userId("own").build();
+        LocalFilesystem filesystem =
+                new LocalFilesystem(
+                        root,
+                        LocalFsMode.ROOTED,
+                        PathPolicy.empty(),
+                        10,
+                        ctx -> List.of("users", ctx.getUserId()));
+        filesystem.namespaceBoundary(true);
+
+        assertThrows(SecurityException.class, () -> filesystem.read(rc, "alias.md", 0, 0));
+        var files = filesystem.glob(rc, "*.md", "/").matches();
+        assertEquals(1, files.size());
+        assertEquals("public.md", Path.of(files.get(0).path()).getFileName().toString());
+    }
+
+    @Test
+    void aMemoryReadDoesNotChangeLayersAfterFindingAnEmptyUpperFile(@TempDir Path root)
+            throws Exception {
+        Path upperDir = Files.createDirectories(root.resolve("upper/memory"));
+        Path lowerDir = Files.createDirectories(root.resolve("lower/memory"));
+        Path upperFile = Files.createFile(upperDir.resolve("today.md"));
+        Files.writeString(lowerDir.resolve("today.md"), "older copy");
+        LocalFilesystem upper =
+                new LocalFilesystem(upperDir.getParent()) {
+                    @Override
+                    public ReadResult read(RuntimeContext rc, String path, int offset, int limit) {
+                        ReadResult result = super.read(rc, path, offset, limit);
+                        if ("memory/today.md".equals(path)) {
+                            assertTrue(upperFile.toFile().delete());
+                        }
+                        return result;
+                    }
+                };
+        OverlayFilesystem filesystem =
+                new OverlayFilesystem(upper, new LocalFilesystem(lowerDir.getParent()));
+        try (WorkspaceManager manager = new WorkspaceManager(root, filesystem)) {
+            assertEquals("", manager.readMemoryFileUtf8(RuntimeContext.empty(), "memory/today.md"));
+        }
+    }
 
     @Test
     void workspaceWritesRejectRelativeTraversal(@TempDir Path root) throws Exception {

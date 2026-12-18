@@ -20,9 +20,9 @@ Three companion mechanisms:
 
 **Long-term memory is opt-in.** Without `.enableLongTermMemory()` (or an explicit `.memory(MemoryConfig)`), Harness registers no `memory_*` tools, runs no flush or consolidation, and does not inject `MEMORY.md`. The native Thread journal (`thread_search` / `thread_history` / `thread_list`) is independent of this switch and stays available while journaling is enabled.
 
-## The three LLM calls at a glance
+## The three LLM operations at a glance
 
-The memory pipeline runs **three independent LLM calls**, each with its own prompt and triggering rules. This is the easiest place to get confused when customizing:
+The memory pipeline has **three independent LLM operations**, each with its own prompt and triggering rules. This is the easiest place to get confused when customizing:
 
 | # | Operation | Writes to | Default prompt | Customize via |
 |---|------|----------|---------------|----------|
@@ -30,7 +30,7 @@ The memory pipeline runs **three independent LLM calls**, each with its own prom
 | 2 | **Consolidation** — merges daily ledgers into `MEMORY.md` | `MEMORY.md` (full rewrite) | `MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT` | `MemoryConfig.builder().consolidationPrompt(...)` |
 | 3 | **Compaction summary** — distills the conversation prefix into one summary message | Injected into the current context | `CompactionConfig.DEFAULT_SUMMARY_PROMPT` | `CompactionConfig.builder().summaryPrompt(...)` |
 
-The first two are "long-term memory settling" and live on `MemoryConfig`; the third is "in-context compression" and lives on `CompactionConfig`. All three LLM calls share the agent's primary model by default, but `MemoryConfig` and `CompactionConfig` each support a `.model(...)` override so you can use a lighter model for these auxiliary operations.
+The first two are "long-term memory settling" and live on `MemoryConfig`; the third is "in-context compression" and lives on `CompactionConfig`. All three operations share the agent's primary model by default, but `MemoryConfig` and `CompactionConfig` each support a `.model(...)` override so you can use a lighter model for these auxiliary operations.
 
 ## How the two layers work
 
@@ -69,7 +69,7 @@ context-overflow recovery, with either `call()` or `streamEvents()`. Leaving it 
 
 Per-call long-term memory flush runs in the background; pre-compaction flush belongs to the compaction step. Native Thread journal commits at execution boundaries: it is not a background copy, and failure to commit required facts stops further execution.
 
-Flush appends extracted text only after the complete extraction stream finishes normally. Explicit output-limit termination such as `length`, output containing tool blocks even when mixed with text, empty output, `NO_REPLY`, model errors and cancellation do not append partial text to the daily ledger. A missing finish reason remains accepted for older providers that do not report it. If useful facts were not saved, retrieve them from the conversation history and save the confirmed facts explicitly rather than treat a partial extraction as durable memory.
+Flush appends extracted text only after the complete extraction stream finishes normally. Output-limit termination such as `length`, explicit provider failures, refusals or filters, tool blocks, empty output, `NO_REPLY`, model errors and cancellation do not append partial text to the daily ledger. A missing finish reason remains accepted for older providers that do not report it. If useful facts were not saved, retrieve them from the conversation history and save the confirmed facts explicitly rather than treat a partial extraction as durable memory.
 
 Replayed to Flush as deduplication context, `MEMORY.md` keeps only its leading 32,000 characters and today's ledger only its trailing 32,000 characters; the cut is marked in the prompt and logged at WARN. `MEMORY.md` is meant to be size-bounded by consolidation, but entries appended directly by `memory_save` are not. Without that cap, once the files outgrow the model's input window, flush and consolidation keep failing together and `MEMORY.md` can never shrink again.
 
@@ -121,7 +121,7 @@ CompactionConfig.builder()
 
 ## Customizing the memory pipeline: `MemoryConfig`
 
-`MemoryConfig` is the single place to configure flush / consolidation prompts, throttling, retention, and the per-call flush trigger. Every field has a default; not calling `.memory(...)` reproduces the historical behaviour bit-for-bit.
+`MemoryConfig` configures flush / consolidation prompts, throttling, retention, bounded consolidation recovery, and the per-call flush trigger. Every field has a default. Long-term memory remains opt-in; once enabled, consolidation recovery is enabled by default.
 
 Per-call flush and background consolidation have independent throttle windows. In both cases, the first eligible `call()` runs the work immediately; a minimum gap limits only subsequent runs and is not an initial delay.
 
@@ -175,7 +175,8 @@ Now flush only happens when compaction does (same cost as raw compaction).
 .memory(MemoryConfig.builder()
     .consolidationPrompt("""
         You are merging daily memory ledgers into MEMORY.md.
-        Keep within %d tokens (~%d chars). Output the complete file in markdown.
+        Keep within %d estimated tokens (%d UTF-16 code units).
+        Output the complete file in markdown.
         ... your custom rules ...
         """)
     .build())
@@ -189,7 +190,7 @@ Now flush only happens when compaction does (same cost as raw compaction).
 .memory(MemoryConfig.builder()
     .consolidationMinGap(Duration.ofHours(2))   // first call may run; later runs at least 2h apart
     .dailyFileRetentionDays(30)                 // archive daily logs after 30 days
-    .consolidationMaxTokens(8_000)              // raise MEMORY.md cap to 8K tokens
+    .consolidationMaxTokens(8_000)              // MEMORY.md body budget: 32,000 UTF-16 code units
     .build())
 ```
 
@@ -211,6 +212,31 @@ HarnessAgent.builder()
 
 `model(String)` resolves via `ModelRegistry.resolve()`; you can also pass a `Model` instance. When not set, falls back to the agent's primary model.
 
+### Example 7: tune bounded consolidation recovery
+
+Recovery defaults to `maxOutputTokens = 8192` and a total timeout of 10 minutes for the entire recovery generation chain, not for each call. It allows at most **three additional model calls**, including any call that only compresses old memory into a draft. This call count is fixed. Each recovery request sets the framework's `maxAttempts = 1`; the normal consolidation request keeps the configured model's defaults. Provider-internal retries and custom request-body overrides remain provider-specific.
+
+Set an output limit that leaves room for the prompt in your model's context window. If the local context check rejects a recovery merge, consolidation tries a smaller ledger batch before sending a model request. For OpenAI Chat Completions, recovery sends its limit in one field: a field configured in `additionalBodyParams` takes precedence over a typed option, followed by the model default. The `o1`, `o3`, `o4`, and GPT-5 families default to `max_completion_tokens`; other names use `max_tokens`. Set `GenerateOptions.maxCompletionTokens` for a custom alias that requires it.
+
+```java
+.memory(MemoryConfig.builder()
+    .consolidationRecovery(MemoryConfig.ConsolidationRecovery.bounded(
+        12_288, Duration.ofMinutes(5)))
+    .build())
+```
+
+The model output limit is separate from the final `MEMORY.md` character budget. Increasing `maxOutputTokens` does not raise that body budget.
+
+### Example 8: disable consolidation recovery
+
+```java
+.memory(MemoryConfig.builder()
+    .consolidationRecovery(MemoryConfig.ConsolidationRecovery.disabled())
+    .build())
+```
+
+This disables only the extra recovery calls. Normal consolidation, output validation, and exact ledger continuation remain enabled.
+
 ### `MemoryConfig` field reference
 
 | Field | Default | Purpose |
@@ -218,10 +244,13 @@ HarnessAgent.builder()
 | `model` | `null` (uses the agent's primary model) | Dedicated model for flush / consolidation; accepts a `Model` instance or a `"provider:model"` string |
 | `flushPrompt` | `null` (uses `DEFAULT_FLUSH_PROMPT`) | SYSTEM prompt for path 1 |
 | `consolidationPrompt` | `null` (uses `DEFAULT_CONSOLIDATION_PROMPT`) | Template for path 2 (must contain two `%d`) |
-| `consolidationMaxTokens` | `4_000` | Token cap for `MEMORY.md` |
+| `consolidationMaxTokens` | `4_000` | Estimated token target; the complete `MEMORY.md` body is limited to this value × 4 UTF-16 code units, not an exact token count |
+| `consolidationRecovery` | `ConsolidationRecovery.defaults()` | Bounded recovery policy: enabled, `maxOutputTokens = 8192`, total timeout `10 min` |
 | `consolidationMinGap` | `30 min` | Gap between background maintenance runs; the first eligible call runs immediately |
 | `dailyFileRetentionDays` | `90` | Days before a daily log moves to `memory/archive/` |
 | `flushTrigger` | `FlushTrigger.always()` | `ALWAYS` / `NEVER` / `THROTTLED(Duration)` |
+
+`MemoryConfig.consolidationRecovery()` returns the nested `MemoryConfig.ConsolidationRecovery` configuration value. Its factories are `defaults()`, `disabled()`, and `bounded(int maxOutputTokens, Duration timeout)`; its accessors are `enabled()`, `maxOutputTokens()`, and `timeout()`. Set it with `MemoryConfig.Builder.consolidationRecovery(MemoryConfig.ConsolidationRecovery)`.
 
 ## Large tool-result offloading
 
@@ -303,11 +332,21 @@ When memory is enabled, a throttled background job also runs. The first eligible
 
 Entering maintenance does not necessarily call the model: consolidation skips the LLM request when there are no new daily ledger entries since the last successful consolidation. `FlushTrigger.never()` does not disable this maintenance path.
 
-Consolidation still requires a complete, non-empty, text-only result within the configured memory-body budget before replacing `MEMORY.md`. It advances the watermark marking processed ledger entries only after confirming the write by reading the file back. If confirmation fails, the body may already have been written, but the watermark stays unchanged so the next maintenance pass retries those entries. Do not interpret a write attempt alone as a completed consolidation.
+Consolidation keeps Markdown storage and normally requests a complete `MEMORY.md` rewrite. The final body must be complete, non-empty, text-only, and within `consolidationMaxTokens * 4` UTF-16 code units (16,000 by default), including its Markdown headings. This is a character-budget approximation, not an exact token count, including for Chinese. During recovery, the consolidation buffer holds at most `max(consolidationMaxTokens * 4, maxOutputTokens * 4)` UTF-16 code units. On overflow, both standalone and Durable calls stop buffering text but still wait for the provider to finish within the recovery deadline. An oversized response is never saved as a cropped body.
 
-The consolidation input is bounded too. The current `MEMORY.md` keeps only its leading 60,000 characters (never below its body target, so a memory within target is not cut). New ledger entries are merged oldest first, at most 60,000 characters per run; a single entry larger than that is merged head-truncated. When the cap cuts the batch, the watermark stays where it was and the state records how far each ledger has been read, so the next maintenance runs resume there and merge the remaining entries — including anything appended in the meantime, to whichever ledger — before the watermark advances. No entry is skipped: it is only deferred to a later run.
+Only an explicit output-limit termination or a complete body exceeding that budget triggers automatic recovery. Recovery can shrink the ledger batch and, when needed, first compress the bounded old-memory input into a temporary draft before requesting another complete rewrite. The draft is input for this invocation only: it cannot be saved alone or advance progress. Errors, cancellation, tool blocks, empty output, explicit provider failures, refusals or filters, and `incomplete` for reasons other than an output limit neither trigger recovery nor produce a write. If recovery fails or exhausts its limits before commit, the saved body and progress remain unchanged.
 
-All thresholds are tunable via `.memory(MemoryConfig.builder()...)`, though most projects don't need to touch them.
+The old-memory input keeps only its leading `max(60_000, consolidationMaxTokens * 4)` UTF-16 code units, so an in-budget body is not cut. Pending ledgers are selected oldest first under a budget of 60,000 UTF-16 code units, including ledger headings and separators. Recovery halves this budget and takes a smaller prefix of the original batch without relisting the ledgers or rereading the selected entries. Later appends wait for the next run. When no smaller nonempty prefix fits, the first recovery may retry the same range with its separate output limit. A compressed memory draft also changes the input. Identical ranges are not retried again with the same recovery settings and memory.
+
+A single oversized ledger entry continues across runs using offsets in the original text, measured in UTF-16 code units rather than a trimmed or rendered slice. After a confirmed commit, reading resumes at the first unconsumed character without skipping the tail. While a backlog remains, the timestamp watermark stays fixed and per-ledger offsets record progress. After any complete merge, offsets are kept for the ledgers still present. The start millisecond remains eligible, so even an append in that tick resumes at the observed end rather than replaying or skipping text.
+
+Immediately before writing, consolidation compares both the `MEMORY.md` body and consolidation state with their snapshots from the start of the invocation. If either changed or cancellation arrives before the write starts, it abandons the candidate. Once the write starts, consolidation tries to finish the read-back and state update even if the caller cancels. An unconfirmed write may have changed the body but leaves progress unchanged, so a write attempt alone is not completed consolidation. Body and state writes are **not a transaction**: cooperating writers sharing a memory scope must serialize their writes. Transactional support for multiple writers requires a separate design.
+
+<Warning>
+
+`memory/.consolidation_state` keeps its physical format: a timestamp on the first line, followed by optional `path<TAB>offset` lines. Consolidation uses the state file beside the ledgers, including on a remote filesystem. The old standalone store watermark has no memory-space identity and is ignored. Without a scoped file, consolidation replays the available ledgers. New readers accept old state, but an old reader given a new offset inside an entry skips the rest of that entry. Upgrade all readers and writers sharing a memory scope together; do not mix old and new versions. If older runs already skipped entries or tails, reset consolidation progress (watermark and offsets) and replay the affected ledgers. Upgrading alone cannot recover those skipped tails.
+
+</Warning>
 
 ## Enabling and turning off
 

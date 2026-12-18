@@ -27,6 +27,7 @@ public final class WorkspaceConstants {
     public static final String TOOLS_JSON = "tools.json";
 
     public static final String MEMORY_DIR = "memory";
+    public static final String CONSOLIDATION_STATE_FILE = ".consolidation_state";
     public static final String SKILLS_DIR = "skills";
     public static final String KNOWLEDGE_DIR = "knowledge";
     public static final String KNOWLEDGE_MD = "KNOWLEDGE.md";

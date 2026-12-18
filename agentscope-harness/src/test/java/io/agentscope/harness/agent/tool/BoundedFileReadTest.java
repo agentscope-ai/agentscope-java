@@ -163,6 +163,20 @@ class BoundedFileReadTest {
     }
 
     @Test
+    void toolStillShowsANoticeForBlankText() throws Exception {
+        Files.writeString(workspace.resolve("blank.txt"), " \t");
+        assertEquals(
+                "System reminder: File exists but has empty contents",
+                text(tool().readFile(RuntimeContext.empty(), "blank.txt", null, null)));
+    }
+
+    @Test
+    void blankPageOfANonemptyFileKeepsItsWhitespace() throws Exception {
+        Files.writeString(workspace.resolve("page.txt"), "first\n \t\nlast");
+        assertEquals(" \t", text(tool().readFile(RuntimeContext.empty(), "page.txt", 1, 1)));
+    }
+
+    @Test
     void invalidPaginationDoesNotAccessFilesystem() {
         AbstractFilesystem filesystem = mock(AbstractFilesystem.class);
         FilesystemTool tool = new FilesystemTool(filesystem);
