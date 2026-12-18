@@ -16,12 +16,15 @@
 package io.agentscope.spring.boot.chat.web;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.AgentBase;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.chat.completions.builder.ChatCompletionsResponseBuilder;
 import io.agentscope.core.chat.completions.converter.ChatMessageConverter;
 import io.agentscope.core.chat.completions.converter.OpenAIToolConverter;
 import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
 import io.agentscope.core.chat.completions.model.ChatCompletionsResponse;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.spring.boot.chat.service.ChatCompletionsStreamingService;
 import jakarta.validation.Valid;
 import java.util.List;
@@ -40,6 +43,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.util.context.Context;
 
 /**
  * HTTP controller exposing a Chat Completions API compatible with OpenAI's standard.
@@ -110,6 +114,20 @@ public class ChatCompletionsController {
         this.toolConverter = toolConverter;
     }
 
+    /** Keep the enclosing call identity and server-configured options when present. */
+    private static Context withSampling(Context reactor, GenerateOptions sampling) {
+        if (sampling == null) return reactor;
+        RuntimeContext current = reactor.getOrDefault(AgentBase.RUNTIME_CONTEXT_KEY, null);
+        GenerateOptions defaults = current == null ? null : current.get(GenerateOptions.class);
+        RuntimeContext scoped =
+                RuntimeContext.builder(current)
+                        .put(
+                                GenerateOptions.class,
+                                GenerateOptions.mergeOptions(sampling, defaults))
+                        .build();
+        return reactor.put(AgentBase.RUNTIME_CONTEXT_KEY, scoped);
+    }
+
     /**
      * Non-streaming chat completion endpoint.
      *
@@ -174,7 +192,9 @@ public class ChatCompletionsController {
             }
 
             long startTime = System.currentTimeMillis();
+            GenerateOptions sampling = request.samplingOptions();
             return agent.call(messages)
+                    .contextWrite(context -> withSampling(context, sampling))
                     .map(
                             reply -> {
                                 long duration = System.currentTimeMillis() - startTime;
@@ -269,8 +289,10 @@ public class ChatCompletionsController {
             }
 
             String model = request.getModel();
+            GenerateOptions sampling = request.samplingOptions();
             return streamingService
                     .streamAsSse(agent, messages, requestId, model)
+                    .contextWrite(context -> withSampling(context, sampling))
                     .onErrorResume(
                             error -> {
                                 log.error(

@@ -17,6 +17,7 @@ package io.agentscope.spring.boot.chat.web;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
@@ -40,8 +41,15 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.URLSource;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.spring.boot.chat.service.ChatCompletionsStreamingService;
+import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -51,7 +59,9 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
 /**
  * HTTP-level tests for {@link ChatCompletionsController}.
@@ -205,6 +215,131 @@ class ChatCompletionsControllerHttpTest {
                 "{\"type\": \"image_url\", \"image_url\": {\"url\": \"/etc/hosts\"}}",
                 "must be an http(s) URL or a base64 data URL",
                 false);
+    }
+
+    @Test
+    void scopesSamplingOptionsToOverlappingJsonAndSseRequests() throws Exception {
+        Map<String, GenerateOptions> observed = new ConcurrentHashMap<>();
+        Sinks.One<Void> bothRequests = Sinks.one();
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return "test-model";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        String tag =
+                                messages.stream()
+                                        .filter(m -> m.getRole() == MsgRole.USER)
+                                        .reduce((first, last) -> last)
+                                        .orElseThrow()
+                                        .getTextContent();
+                        observed.put(tag, options);
+                        if (observed.size() == 2) bothRequests.tryEmitEmpty();
+                        return bothRequests
+                                .asMono()
+                                .timeout(Duration.ofSeconds(15))
+                                .thenReturn(
+                                        new ChatResponse(
+                                                "reply",
+                                                List.of(TextBlock.builder().text("OK").build()),
+                                                null,
+                                                Map.of(),
+                                                "stop"))
+                                .flux();
+                    }
+                };
+        GenerateOptions defaults =
+                GenerateOptions.builder().temperature(0.6).topP(0.7).maxTokens(80).build();
+        // Real agents share a recording model, just as prototype beans can share a provider client.
+        @SuppressWarnings("unchecked")
+        ObjectProvider<ReActAgent> provider = mock(ObjectProvider.class);
+        var builder = ReActAgent.builder().name("test").model(model).generateOptions(defaults);
+        try (var jsonAgent = builder.build();
+                var sseAgent = builder.build();
+                var nextAgent = builder.build()) {
+            when(provider.getObject()).thenReturn(jsonAgent, sseAgent, nextAgent);
+            mockMvc =
+                    MockMvcBuilders.standaloneSetup(
+                                    new ChatCompletionsController(
+                                            provider,
+                                            new ChatMessageConverter(),
+                                            new ChatCompletionsResponseBuilder(),
+                                            new ChatCompletionsStreamingService(
+                                                    new ChatCompletionsStreamingAdapter()),
+                                            new OpenAIToolConverter()))
+                            .build();
+
+            var json =
+                    startRequest(
+                            "json",
+                            false,
+                            """
+                            "temperature":0, "max_tokens":13, "stop":"END", "seed":0,
+                            "frequency_penalty":0.4, "presence_penalty":-0.2, "new_client_field":true,
+                            """);
+            var sse =
+                    startRequest(
+                            "sse",
+                            true,
+                            """
+                            "top_p":0.3, "max_completion_tokens":21, "stop":["A","B"],
+                            """);
+            mockMvc.perform(asyncDispatch(json))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.choices[0].message.content").value("OK"));
+            sse.getAsyncResult(20000);
+            String events =
+                    mockMvc.perform(asyncDispatch(sse))
+                            .andExpect(status().isOk())
+                            .andReturn()
+                            .getResponse()
+                            .getContentAsString();
+            assertTrue(events.contains("OK"));
+            assertTrue(events.contains("[DONE]"));
+
+            GenerateOptions j = observed.get("json");
+            assertEquals(0.0, j.getTemperature());
+            assertEquals(0.7, j.getTopP());
+            assertEquals(13, j.getMaxTokens());
+            assertEquals(0L, j.getSeed());
+            assertEquals(0.4, j.getFrequencyPenalty());
+            assertEquals(-0.2, j.getPresencePenalty());
+            assertEquals(List.of("END"), j.getAdditionalBodyParams().get("stop"));
+            GenerateOptions e = observed.get("sse");
+            assertEquals(0.6, e.getTemperature());
+            assertEquals(0.3, e.getTopP());
+            assertNull(e.getMaxTokens());
+            assertEquals(21, e.getMaxCompletionTokens());
+            assertNull(e.getSeed());
+            assertEquals(List.of("A", "B"), e.getAdditionalBodyParams().get("stop"));
+
+            mockMvc.perform(asyncDispatch(startRequest("defaults", false, "")))
+                    .andExpect(status().isOk());
+            assertEquals(0.6, observed.get("defaults").getTemperature());
+            assertEquals(0.7, observed.get("defaults").getTopP());
+            assertEquals(80, observed.get("defaults").getMaxTokens());
+            assertNull(observed.get("defaults").getSeed());
+        }
+    }
+
+    private MvcResult startRequest(String tag, boolean stream, String fields) throws Exception {
+        String body =
+                """
+                {"model":"test-model", "stream":%s, %s "messages":[{"role":"user","content":"%s"}]}
+                """
+                        .formatted(stream, fields, tag);
+        return mockMvc.perform(
+                        post(ENDPOINT)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .accept(
+                                        stream
+                                                ? MediaType.TEXT_EVENT_STREAM
+                                                : MediaType.APPLICATION_JSON)
+                                .content(body))
+                .andExpect(request().asyncStarted())
+                .andReturn();
     }
 
     private void assertRejected(String contentPart, String expectedMessage, boolean stream)
