@@ -8,6 +8,8 @@ en_link: /dev/en/docs/harness/filesystem
 
 `HarnessAgent` 把 agent 对**工作区**的访问从"一定是本机磁盘"抽象成统一接口。所有文件工具（`read_file` / `write_file` / `edit_file` / `grep_files` / `glob_files` / `list_files`）和可选的 `execute`（shell）都从这个抽象走。
 
+在本机和沙箱文件系统中，`grep_files` 和 `glob_files` 递归搜索时会跳过名字以点开头的子目录。要搜索 `.github` 这类隐藏目录，请把它指定为搜索路径。原有的工作区访问限制仍然适用。
+
 这样做让你能在三种部署模式之间切换，而**不改 agent 代码**：
 
 - 本机 + shell —— 单进程、本地、信任环境；
