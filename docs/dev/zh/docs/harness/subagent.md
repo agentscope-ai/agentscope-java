@@ -104,6 +104,8 @@ HarnessAgent.builder()
 也适用于从失败会话中重新加载的工具调用。等待人工审批的工具仍须提供审批结果；空输入恢复执行、
 调用方补交工具结果的行为保持原有语义。远端 agent 和自定义工厂需自行配置恢复策略。
 
+框架自动构建的本地声明子 agent 还会继承父级显式配置的 `Hook` 实例，使用同一实例且优先级顺序不变。因此 hook 也会收到子 agent 的事件：实现需支持重入，并按 agent 或 session 身份隔离可变状态。hook 通过 `Hook.tools()` 贡献的工具始终会按 agent 生效的 `ToolsConfig` 过滤——根 agent、`general-purpose` 和声明子 agent 都是如此。对声明子 agent 而言，该生效配置同时包含声明的 `tools:` 白名单，因此 hook 无法重新启用父级禁用或声明排除的工具。
+
 框架自动构建的本地子 Agent 也继承父级 `disableWebTools()` 配置。默认工厂和按声明构建的工厂都会应用该设置，`general-purpose` 也不例外，因此委派任务不会重新启用父级关闭的 Web 工具。若任务需要联网，应在已授权的父级配置中解决限制，而不是通过子 Agent 绕过。
 
 ### 内置 `general-purpose`

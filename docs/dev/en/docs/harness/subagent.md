@@ -106,6 +106,14 @@ results, including calls loaded from a failed session. Pending permission confir
 require confirmation; empty-input resume and caller-supplied tool results retain their existing
 behavior. Remote agents and custom factories configure recovery themselves.
 
+Automatically built local declared subagents also inherit the parent's explicitly configured
+`Hook` instances, using the same instances and priority ordering. Hooks therefore receive child
+events: implement them reentrantly and scope mutable state by agent or session identity. Tools
+contributed by a hook (`Hook.tools()`) are always filtered against the agent's effective
+`ToolsConfig` — for the root agent, `general-purpose`, and declared children alike. For declared
+children that effective config also encodes the declaration's `tools:` allowlist, so a hook cannot
+re-enable a tool the parent denied or the declaration excluded.
+
 Automatically built local children also inherit the parent's `disableWebTools()` setting. Both the default factory and the declaration-aware factory apply it, including for `general-purpose`, so delegating a task does not restore web tools disabled on the parent. If the task needs web access, resolve that restriction in the authorized parent configuration instead of using a child as a workaround.
 
 ### Built-in `general-purpose`
