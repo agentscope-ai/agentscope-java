@@ -17,6 +17,7 @@ package io.agentscope.core.message;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import io.agentscope.core.exception.ErrorInfo;
 import io.agentscope.core.model.ChatUsage;
 import java.util.List;
 import java.util.Map;
@@ -75,8 +76,10 @@ public final class SystemMessage extends Msg {
             @JsonProperty("content") List<ContentBlock> content,
             @JsonProperty("metadata") Map<String, Object> metadata,
             @JsonProperty("timestamp") String timestamp,
-            @JsonProperty("usage") ChatUsage usage) {
-        super(id, name, MsgRole.SYSTEM, content, metadata, timestamp, usage);
+            @JsonProperty("usage") ChatUsage usage,
+            @JsonProperty("finished_reason") ReplyFinishedReason finishedReason,
+            @JsonProperty("error") ErrorInfo error) {
+        super(id, name, MsgRole.SYSTEM, content, metadata, timestamp, usage, finishedReason, error);
     }
 
     /**
@@ -159,6 +162,18 @@ public final class SystemMessage extends Msg {
         }
 
         @Override
+        public Builder finishedReason(ReplyFinishedReason reason) {
+            super.finishedReason(reason);
+            return this;
+        }
+
+        @Override
+        public Builder error(ErrorInfo error) {
+            super.error(error);
+            return this;
+        }
+
+        @Override
         public Builder generateReason(GenerateReason reason) {
             super.generateReason(reason);
             return this;
@@ -166,7 +181,8 @@ public final class SystemMessage extends Msg {
 
         @Override
         public SystemMessage build() {
-            return new SystemMessage(id, name, content, metadata, timestamp, usage);
+            return new SystemMessage(
+                    id, name, content, metadata, timestamp, usage, finishedReason, error);
         }
     }
 }
