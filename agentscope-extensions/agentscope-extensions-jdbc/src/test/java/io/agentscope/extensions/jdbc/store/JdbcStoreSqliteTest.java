@@ -16,9 +16,15 @@
 package io.agentscope.extensions.jdbc.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
+import io.agentscope.extensions.jdbc.dialect.vendor.SqliteDialect;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -72,6 +78,55 @@ class JdbcStoreSqliteTest {
         assertEquals(List.of(), store.listKeys(namespace, prefix, 1, 2));
         assertEquals(4, store.listKeys(namespace, "", 10, 0).size());
         assertEquals(4, store.listKeys(namespace, null, 10, 0).size());
+    }
+
+    @Test
+    void listKeysUsesBothKeyBoundsInTheQueryPlan() throws Exception {
+        List<String> ns = List.of("ws");
+        store.put(ns, "/other/a", Map.of());
+        store.put(ns, "/notes/a", Map.of());
+        try (Connection c = dataSource.getConnection()) {
+            var bound = new SqliteDialect().storeListKeys(c, "ws\u001f", "/absent/", 1, 0);
+            assertTrue(bound.sql().contains("COLLATE BINARY >= ?"), bound.sql());
+            try (PreparedStatement ps = c.prepareStatement("EXPLAIN QUERY PLAN " + bound.sql())) {
+                for (int i = 0; i < bound.params().size(); i++) {
+                    ps.setObject(i + 1, bound.params().get(i));
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    StringBuilder plan = new StringBuilder();
+                    while (rs.next()) {
+                        plan.append(rs.getString(4)).append('\n');
+                    }
+                    String detail = plan.toString();
+                    assertTrue(
+                            detail.contains("namespace_path=?")
+                                    && detail.contains("item_key>?")
+                                    && detail.contains("item_key<?"),
+                            detail);
+                }
+            }
+        }
+    }
+
+    @Test
+    void listKeysUsesByteFallbackOnNonUtf8Database() throws Exception {
+        Path db = tempDir.resolve("utf16.db");
+        var utf16 = new SQLiteDataSource();
+        utf16.setUrl("jdbc:sqlite:" + db.toAbsolutePath());
+        try (Connection c = utf16.getConnection();
+                Statement st = c.createStatement()) {
+            st.execute("PRAGMA encoding = 'UTF-16le'");
+        }
+        var utf16Store =
+                JdbcStore.builder(utf16).dialect(AbstractJdbcDialect.from(utf16).build()).build();
+        List<String> ns = List.of("ws");
+        utf16Store.put(ns, "/notes/a", Map.of());
+        utf16Store.put(ns, "/notes/b", Map.of());
+        utf16Store.put(ns, "/other/c", Map.of());
+
+        assertEquals(List.of("/notes/a", "/notes/b"), utf16Store.listKeys(ns, "/notes/", 10, 0));
+        assertEquals(List.of("/notes/a"), utf16Store.listKeys(ns, "/notes/", 1, 0));
+        assertEquals(3, utf16Store.listKeys(ns, "", 10, 0).size());
     }
 
     @Test

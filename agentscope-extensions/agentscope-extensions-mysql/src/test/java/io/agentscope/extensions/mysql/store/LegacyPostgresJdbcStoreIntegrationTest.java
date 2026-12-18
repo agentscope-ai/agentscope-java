@@ -17,17 +17,31 @@ package io.agentscope.extensions.mysql.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import javax.sql.DataSource;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.postgresql.PGConnection;
 import org.postgresql.ds.PGSimpleDataSource;
 import org.postgresql.jdbc.PreferQueryMode;
 
@@ -104,6 +118,187 @@ class LegacyPostgresJdbcStoreIntegrationTest {
                             Arrays.asList("a%0", "Beta", null, "missing", "A%0", "a%0", "Beta")));
         } finally {
             execute(ds, "DROP SCHEMA " + schema + " CASCADE");
+        }
+    }
+
+    @Test
+    void genericJdbcPlanUsesBothIndexBounds() throws Exception {
+        var ds = new PGSimpleDataSource();
+        ds.setUrl(System.getenv("AGENTSCOPE_TEST_POSTGRES_URL"));
+        String schema = "jdbc_test_" + UUID.randomUUID().toString().replace("-", "");
+        execute(ds, "CREATE SCHEMA " + schema);
+        ds.setCurrentSchema(schema + ",public");
+        try {
+            open(ds, true);
+            execute(
+                    ds,
+                    "CREATE INDEX "
+                            + TABLE
+                            + "_key_prefix_idx ON "
+                            + TABLE
+                            + " (namespace_path, (item_key::text) COLLATE pg_catalog.\"C\")");
+            execute(
+                    ds,
+                    "INSERT INTO "
+                            + TABLE
+                            + " SELECT 'ws' || chr(31), '/other/' || n, repeat('x', 256), 1, 0"
+                            + " FROM generate_series(1, 20000) n");
+            var store = open(ds, false);
+            store.put(NAMESPACE, "/notes/a", Map.of());
+            execute(ds, "ANALYZE " + TABLE);
+
+            try (Connection connection = ds.getConnection();
+                    Statement statement = connection.createStatement()) {
+                statement.execute("SET plan_cache_mode = force_generic_plan");
+                connection.unwrap(PGConnection.class).setPrepareThreshold(1);
+                // Borrow the same physical connection so its JDBC prepared statement can be
+                // inspected.
+                Connection borrowed = mock(Connection.class);
+                when(borrowed.prepareStatement(anyString()))
+                        .thenAnswer(
+                                call ->
+                                        connection.prepareStatement(
+                                                call.getArgument(0, String.class)));
+                DataSource reuse = mock(DataSource.class);
+                when(reuse.getConnection()).thenReturn(borrowed);
+                var preparedStore =
+                        JdbcStore.builder(reuse)
+                                .tableName(TABLE)
+                                .dialect(new PostgresJdbcStoreDialect())
+                                .build();
+
+                assertEquals(
+                        List.of("/notes/a"), preparedStore.listKeys(NAMESPACE, "/notes/", 1, 0));
+                assertEquals(List.of(), preparedStore.listKeys(NAMESPACE, "/absent/", 1, 0));
+                JsonNode plan = explainGenericListKeysPlan(statement);
+                assertTrue(
+                        plan.findValuesAsText("Index Name").contains(TABLE + "_key_prefix_idx"),
+                        plan::toPrettyString);
+                assertTrue(
+                        plan.findValuesAsText("Index Cond").stream()
+                                .map(cond -> cond.replaceAll("[()]|::text", ""))
+                                .anyMatch(
+                                        cond ->
+                                                cond.contains("namespace_path = $1")
+                                                        && cond.contains("item_key >= $2")
+                                                        && cond.contains("item_key < $3")),
+                        plan::toPrettyString);
+            }
+        } finally {
+            execute(ds, "DROP SCHEMA " + schema + " CASCADE");
+        }
+    }
+
+    @Test
+    void listKeysPreservesColumnOrderAndFallsBackWithoutSafeUpperBound() throws SQLException {
+        var ds = new PGSimpleDataSource();
+        ds.setUrl(System.getenv("AGENTSCOPE_TEST_POSTGRES_URL"));
+        String schema = "jdbc_test_" + UUID.randomUUID().toString().replace("-", "");
+        execute(ds, "CREATE SCHEMA " + schema);
+        ds.setCurrentSchema(schema + ",public");
+        try {
+            open(ds, true);
+            String collation = nonBytewiseCollation(ds);
+            assumeTrue(
+                    collation != null, "fixture has no deterministic collation sorting a before Z");
+            execute(
+                    ds,
+                    "ALTER TABLE "
+                            + TABLE
+                            + " ALTER COLUMN item_key TYPE VARCHAR(255) COLLATE "
+                            + collation);
+            var store = open(ds, false);
+            String literal = "/%_!\\";
+            String max = "\uDBFF\uDFFF";
+            String emoji = "\uD83D\uDE00";
+            for (String key :
+                    List.of(
+                            literal,
+                            literal + "a",
+                            literal + "\u00E4",
+                            literal + emoji,
+                            "/notes/Z",
+                            "/notes/a",
+                            emoji,
+                            emoji + max + "tail",
+                            max)) {
+                store.put(NAMESPACE, key, Map.of());
+            }
+            store.put(List.of("ws", "child"), literal + "child", Map.of());
+
+            List<String> ordered = new ArrayList<>();
+            try (Connection c = ds.getConnection();
+                    Statement st = c.createStatement();
+                    ResultSet rs =
+                            st.executeQuery(
+                                    "SELECT item_key FROM "
+                                            + TABLE
+                                            + " WHERE namespace_path = 'ws' || chr(31)"
+                                            + " ORDER BY item_key")) {
+                while (rs.next()) {
+                    ordered.add(rs.getString(1));
+                }
+            }
+            for (String prefix : List.of(literal, "/notes/", emoji, max, "/absent/")) {
+                List<String> expected =
+                        ordered.stream().filter(key -> key.startsWith(prefix)).toList();
+                assertEquals(expected, store.listKeys(NAMESPACE, prefix, 100, 0), prefix);
+                if (!expected.isEmpty()) {
+                    assertEquals(
+                            expected.subList(0, 1),
+                            store.listKeys(NAMESPACE, prefix, 1, -1),
+                            prefix);
+                }
+            }
+        } finally {
+            execute(ds, "DROP SCHEMA " + schema + " CASCADE");
+        }
+    }
+
+    private static String nonBytewiseCollation(PGSimpleDataSource ds) throws SQLException {
+        try (Connection c = ds.getConnection();
+                Statement st = c.createStatement();
+                Statement compare = c.createStatement();
+                ResultSet candidates =
+                        st.executeQuery(
+                                """
+                                SELECT format('pg_catalog.%I', collname)
+                                FROM pg_catalog.pg_collation
+                                WHERE collnamespace = 'pg_catalog'::regnamespace
+                                  AND collisdeterministic
+                                  AND collencoding IN (-1, pg_char_to_encoding('UTF8'))
+                                ORDER BY CASE collname WHEN 'default' THEN 0
+                                                       WHEN 'und-x-icu' THEN 1 ELSE 2 END, collname
+                                """)) {
+            while (candidates.next()) {
+                String collation = candidates.getString(1);
+                try (ResultSet result =
+                        compare.executeQuery("SELECT 'a' COLLATE " + collation + " < 'Z'")) {
+                    if (result.next() && result.getBoolean(1)) {
+                        return collation;
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    private static JsonNode explainGenericListKeysPlan(Statement statement) throws Exception {
+        String explain;
+        try (ResultSet rs =
+                statement.executeQuery(
+                        """
+                        SELECT name, cardinality(parameter_types) FROM pg_prepared_statements
+                        WHERE NOT from_sql
+                        AND statement LIKE 'SELECT item_key FROM %'
+                        """)) {
+            assertTrue(rs.next(), "listKeys did not create a server-side JDBC prepared statement");
+            String args = String.join(", ", Collections.nCopies(rs.getInt(2), "NULL"));
+            explain = "EXPLAIN (FORMAT JSON) EXECUTE \"" + rs.getString(1) + "\"(" + args + ")";
+        }
+        try (ResultSet rs = statement.executeQuery(explain)) {
+            assertTrue(rs.next());
+            return new ObjectMapper().readTree(rs.getString(1));
         }
     }
 

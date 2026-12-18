@@ -104,6 +104,16 @@ BaseStore store = JdbcStore.builder(dataSource)
 ALTER TABLE agentscope_store ALTER COLUMN item_key TYPE VARCHAR(2048);
 ```
 
+**PostgreSQL 键前缀索引**：`listKeys` 在前缀存在 ASCII 上界时使用字节序范围条件，否则回退到 `LIKE`；`ORDER BY item_key` 仍沿用列自身的排序规则。JDBC 建表 DDL 不会自动创建匹配的表达式索引，请为表手动添加一次（线上表请在事务外执行，并将 `agentscope_store` 替换为实际表名）。该表达式与查询条件一致，也适用于 `item_key` 使用 `citext` 的表。`PostgresDialect` 与 legacy 的 `PostgresJdbcStoreDialect` 都适用：
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS agentscope_store_key_prefix_idx
+    ON agentscope_store (namespace_path, (item_key::text) COLLATE pg_catalog."C");
+```
+
+**SQLite 键前缀查询**：在 UTF-8 数据库上，前缀存在安全上界时，`listKeys` 使用主键范围
+`item_key COLLATE BINARY >= ? AND item_key COLLATE BINARY < ?`；其他数据库编码仍保留字节比较回退。
+
 ### 3. JdbcSnapshotSpec
 
 沙箱快照以 BLOB 存储到数据库表（MySQL 为 LONGBLOB，PostgreSQL 为 BYTEA）。

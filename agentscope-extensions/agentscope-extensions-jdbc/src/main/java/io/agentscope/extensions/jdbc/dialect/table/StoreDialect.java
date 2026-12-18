@@ -16,6 +16,7 @@
 package io.agentscope.extensions.jdbc.dialect.table;
 
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
+import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -158,6 +159,16 @@ public interface StoreDialect {
                 likePattern(keyPrefix),
                 limit,
                 offset);
+    }
+
+    /**
+     * Lists keys using {@code connection} when the predicate depends on database state such as
+     * SQLite's database encoding. Dialects that need the connection override this; the default
+     * delegates to {@link #storeListKeys(String, String, int, int)}.
+     */
+    default BoundSql storeListKeys(
+            Connection connection, String namespacePath, String keyPrefix, int limit, int offset) {
+        return storeListKeys(namespacePath, keyPrefix, limit, offset);
     }
 
     /** Reads the key projection of the listing query. */

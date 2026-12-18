@@ -25,7 +25,7 @@ import java.util.List;
 public class MysqlJdbcStoreDialect implements JdbcStoreDialect {
 
     @Override
-    public String getListKeysSql() {
+    public String getListKeysSql(String prefix) {
         return "SELECT "
                 + utf8Projection("item_key")
                 + " FROM %s WHERE namespace_path = "

@@ -140,7 +140,10 @@ CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
 ```
 
 `initializeSchema(true)` creates the prefix index when it creates a fresh store table.
-Manage indexes on existing tables through explicit migrations.
+Manage indexes on existing tables through explicit migrations. The PostgreSQL JDBC dialects
+(`PostgresDialect` and the legacy `PostgresJdbcStoreDialect`) use the same key range with an
+equivalent expression index (`(namespace_path, (item_key::text) COLLATE pg_catalog."C")`); see the
+JDBC guide for the index statement.
 
 #### Available `BaseStore` implementations
 

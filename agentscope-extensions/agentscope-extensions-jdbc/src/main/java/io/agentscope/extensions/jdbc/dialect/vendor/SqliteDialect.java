@@ -17,9 +17,13 @@ package io.agentscope.extensions.jdbc.dialect.vendor;
 
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
 import java.io.InputStream;
+import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
 import java.util.Locale;
 
@@ -79,10 +83,48 @@ public class SqliteDialect extends AbstractJdbcDialect {
 
     /**
      * SQLite's {@code LIKE} folds ASCII case and no collation changes that, so the prefix is
-     * compared as bytes, including embedded NULs, before pagination.
+     * compared as bytes, including embedded NULs, before pagination. Without a connection the
+     * database encoding is unknown, so this keeps the byte comparison; the connection-aware
+     * overload uses the key range on UTF-8 databases.
      */
     @Override
     public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
+        return listKeysSql(namespacePath, keyPrefix, limit, offset, false);
+    }
+
+    @Override
+    public BoundSql storeListKeys(
+            Connection connection, String namespacePath, String keyPrefix, int limit, int offset) {
+        return listKeysSql(namespacePath, keyPrefix, limit, offset, isUtf8(connection));
+    }
+
+    private BoundSql listKeysSql(
+            String namespacePath, String keyPrefix, int limit, int offset, boolean utf8) {
+        String prefix = keyPrefix == null ? "" : keyPrefix;
+        if (prefix.isEmpty()) {
+            return new BoundSql(
+                    "SELECT item_key FROM "
+                            + storeTableName()
+                            + " WHERE namespace_path = ? ORDER BY item_key LIMIT ? OFFSET ?",
+                    namespacePath,
+                    limit,
+                    offset);
+        }
+        String upper = utf8 ? KeyPrefixes.upperBound(prefix) : null;
+        if (upper != null) {
+            return new BoundSql(
+                    "SELECT item_key FROM "
+                            + storeTableName()
+                            + " WHERE namespace_path = ?"
+                            + " AND item_key COLLATE BINARY >= ?"
+                            + " AND item_key COLLATE BINARY < ?"
+                            + " ORDER BY item_key LIMIT ? OFFSET ?",
+                    namespacePath,
+                    prefix,
+                    upper,
+                    limit,
+                    offset);
+        }
         return new BoundSql(
                 "SELECT item_key FROM "
                         + storeTableName()
@@ -90,9 +132,18 @@ public class SqliteDialect extends AbstractJdbcDialect {
                         + " AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1"
                         + " ORDER BY item_key LIMIT ? OFFSET ?",
                 namespacePath,
-                keyPrefix,
+                prefix,
                 limit,
                 offset);
+    }
+
+    private static boolean isUtf8(Connection connection) {
+        try (Statement statement = connection.createStatement();
+                ResultSet row = statement.executeQuery("PRAGMA encoding")) {
+            return row.next() && "UTF-8".equals(row.getString(1));
+        } catch (SQLException e) {
+            return false;
+        }
     }
 
     // ------------------------------------------------------------------

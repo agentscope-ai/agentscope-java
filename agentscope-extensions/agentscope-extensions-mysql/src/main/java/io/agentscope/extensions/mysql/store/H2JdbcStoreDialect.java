@@ -32,7 +32,7 @@ public class H2JdbcStoreDialect implements JdbcStoreDialect {
     }
 
     @Override
-    public String getListKeysSql() {
+    public String getListKeysSql(String prefix) {
         // LIKE supplies the index range; INSTR enforces the literal prefix on collated keys.
         return "SELECT item_key FROM %s WHERE namespace_path = ? AND item_key LIKE ? ESCAPE '"
                 + getLikeEscapeChar()

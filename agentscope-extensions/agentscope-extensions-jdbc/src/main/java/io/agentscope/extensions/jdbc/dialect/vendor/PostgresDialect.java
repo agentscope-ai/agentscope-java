@@ -17,6 +17,7 @@ package io.agentscope.extensions.jdbc.dialect.vendor;
 
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -66,8 +67,44 @@ public class PostgresDialect extends AbstractJdbcDialect {
         }
     }
 
+    /**
+     * Lists keys under a literal prefix inside one namespace.
+     *
+     * <p>Uses the bytewise range {@code [prefix, upperBound)} when the prefix has an ASCII
+     * successor, which every server encoding can represent. PostgreSQL keeps both key bounds in
+     * the index condition for that predicate even when it reuses a generic prepared plan when the
+     * table has the matching expression index
+     * {@code (namespace_path, (item_key::text) COLLATE pg_catalog."C")}; a prefix with no such
+     * bound falls back to the escaped {@code LIKE} predicate. {@code ORDER BY item_key} keeps the
+     * column's own sort order.
+     */
     @Override
     public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
+        String prefix = keyPrefix == null ? "" : keyPrefix;
+        if (prefix.isEmpty()) {
+            return new BoundSql(
+                    "SELECT item_key FROM "
+                            + storeTableName()
+                            + " WHERE namespace_path = ? ORDER BY item_key LIMIT ? OFFSET ?",
+                    namespacePath,
+                    limit,
+                    offset);
+        }
+        String upper = prefixUpperBound(prefix);
+        if (upper != null) {
+            return new BoundSql(
+                    "SELECT item_key FROM "
+                            + storeTableName()
+                            + " WHERE namespace_path = ?"
+                            + " AND item_key::text COLLATE pg_catalog.\"C\" >= ?"
+                            + " AND item_key::text COLLATE pg_catalog.\"C\" < ?"
+                            + " ORDER BY item_key LIMIT ? OFFSET ?",
+                    namespacePath,
+                    prefix,
+                    upper,
+                    limit,
+                    offset);
+        }
         return new BoundSql(
                 "SELECT item_key FROM "
                         + storeTableName()
@@ -77,9 +114,18 @@ public class PostgresDialect extends AbstractJdbcDialect {
                         + "'"
                         + " ORDER BY item_key LIMIT ? OFFSET ?",
                 namespacePath,
-                likePattern(keyPrefix),
+                likePattern(prefix),
                 limit,
                 offset);
+    }
+
+    /**
+     * Exclusive upper bound for the bytewise prefix range, or {@code null} when the bound would
+     * end in a non-ASCII character that not every server encoding can represent.
+     */
+    private static String prefixUpperBound(String prefix) {
+        String upper = KeyPrefixes.upperBound(prefix);
+        return upper != null && upper.charAt(upper.length() - 1) < 0x80 ? upper : null;
     }
 
     @Override

@@ -133,6 +133,9 @@ CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
 ```
 
 `initializeSchema(true)` 创建新存储表时会同时创建前缀索引。存量表的索引请通过显式迁移管理。
+PostgreSQL JDBC 方言（`PostgresDialect` 与 legacy 的 `PostgresJdbcStoreDialect`）的 JDBC 存储表
+使用相同的键范围条件和等价的表达式索引（`(namespace_path, (item_key::text) COLLATE pg_catalog."C")`），
+索引语句见 JDBC 集成文档。
 
 #### `BaseStore` 可用实现
 
