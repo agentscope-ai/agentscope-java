@@ -27,6 +27,7 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.FinishReasons;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -336,5 +337,29 @@ public class ReasoningContext {
                     .build();
         }
         return null;
+    }
+
+    /**
+     * Get the finish reason of the last received chunk, or null when no chunk carried one.
+     *
+     * <p>Provider error details for failed or filtered calls typically arrive in this field and
+     * in {@link #getResponseMetadata()} — exposing both lets middleware and event consumers
+     * distinguish failure shapes instead of checking for empty content (#2641).
+     *
+     * @return the finish reason, or null when unknown
+     */
+    public String getFinishReason() {
+        return finishReason;
+    }
+
+    /**
+     * Get the provider-specific response metadata accumulated across chunks.
+     *
+     * <p>Provider error codes and detail structures (e.g. content-filter results) arrive here.
+     *
+     * @return an unmodifiable view of the accumulated provider metadata; empty when none
+     */
+    public Map<String, Object> getResponseMetadata() {
+        return Collections.unmodifiableMap(new HashMap<>(responseMetadata));
     }
 }
