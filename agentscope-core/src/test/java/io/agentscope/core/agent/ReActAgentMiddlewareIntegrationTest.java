@@ -24,12 +24,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.HintBlockEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
 import io.agentscope.core.event.ModelCallStartEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.event.ToolCallStartEvent;
+import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
@@ -489,14 +491,39 @@ class ReActAgentMiddlewareIntegrationTest {
                         .anyMatch(message -> "raw".equals(message.getTextContent())));
     }
 
+    @Test
+    void onAgentShortCircuitDoesNotClaimAReplyStarted() {
+        var cached = new AgentResultEvent(new AssistantMessage("cached"));
+        var middleware =
+                new MiddlewareBase() {
+                    @Override
+                    public Flux<AgentEvent> onAgent(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            AgentInput input,
+                            Function<AgentInput, Flux<AgentEvent>> next) {
+                        return Flux.just(cached);
+                    }
+                };
+        var context = RuntimeContext.builder().sessionId("cached").build();
+        try (var agent = buildAgent(new FixedTextModel("unused"), List.of(middleware))) {
+            assertEquals(
+                    List.of(cached),
+                    agent.streamEvents(List.of(), context)
+                            .collectList()
+                            .block(Duration.ofSeconds(5)));
+            assertNull(context.getAgentState());
+        }
+    }
+
     /**
      * Verifies that the serializeOnKey gate is properly released when a middleware
-     * throws an {@link Error} (not {@code Exception}) during event stream processing.
+     * throws during event stream processing.
      *
      * <p>Without the fix, the first call's lifecycle Mono subscription survives the
      * external Flux cancellation, holding the per-session serialization gate open
-     * indefinitely. The second same-session call then blocks forever, receiving only
-     * {@code AgentStartEvent} with no further events.
+     * indefinitely. The second same-session call then stays queued without an
+     * {@code AgentStartEvent}.
      *
      * <p>With the fix ({@code sink.onCancel(disposable)}), the internal lifecycle
      * subscription is disposed when the external Flux is cancelled, so the gate is
