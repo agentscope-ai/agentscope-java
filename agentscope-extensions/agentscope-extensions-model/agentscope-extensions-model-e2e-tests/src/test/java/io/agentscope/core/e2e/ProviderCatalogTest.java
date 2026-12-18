@@ -23,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.dataformat.yaml.YAMLMapper;
 import java.io.IOException;
+import java.net.JarURLConnection;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
@@ -49,12 +51,23 @@ class ProviderCatalogTest {
         "xai,11"
     })
     void loadsEveryBundledCard(String provider, int expected) throws Exception {
-        var root = getClass().getResource("/models/" + provider + "/");
+        String directory = "/models/" + provider + "/";
+        var root = getClass().getResource(directory);
         assertNotNull(root, provider);
+        if (root.openConnection() instanceof JarURLConnection jar) {
+            try (var fs = FileSystems.newFileSystem(Path.of(jar.getJarFileURL().toURI()))) {
+                checkCards(fs.getPath(directory), expected);
+            }
+        } else {
+            checkCards(Path.of(root.toURI()), expected);
+        }
+    }
+
+    private static void checkCards(Path directory, int expected) throws IOException {
         var names = new HashSet<String>();
-        try (var files = Files.list(Path.of(root.toURI()))) {
+        try (var files = Files.list(directory)) {
             for (Path file : files.filter(p -> p.toString().endsWith(".yaml")).toList()) {
-                JsonNode card = YAML.readTree(file.toFile());
+                JsonNode card = YAML.readTree(Files.readAllBytes(file));
                 String name = card.path("name").asText("");
                 assertFalse(name.isBlank(), file.toString());
                 assertTrue(names.add(name), name);
@@ -70,7 +83,7 @@ class ProviderCatalogTest {
                 assertTrue(card.path("output_size").asInt() > 0, name);
             }
         }
-        assertEquals(expected, names.size(), provider);
+        assertEquals(expected, names.size(), directory.toString());
     }
 
     private static final YAMLMapper YAML = new YAMLMapper();
