@@ -67,6 +67,8 @@ The `io.agentscope.core.rag.reader` package contains readers for common formats;
 
 The resulting `Document` objects already carry metadata; pair with `TextChunker` and `SplitStrategy` for chunking.
 
+For local images, pass a path with `ReaderInput.fromString(path)` or `ReaderInput.fromPath(path)` rather than loading image bytes as text with `fromFile`. `ImageReader` resolves plain relative paths against the working directory and produces an absolute, escaped `file:` URI, so spaces, `#`, `%`, and non-ASCII filename characters remain part of the path. It creates a reference without opening the image; the eventual consumer must support local-file URIs and have access to the file. Supplied HTTP(S) URLs and `file://` references are left unchanged. Document IDs continue to use the original input string, not the resolved URI.
+
 ## Built-in embedding providers
 
 | Class | Service | Mode |
