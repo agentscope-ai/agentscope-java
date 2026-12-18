@@ -153,6 +153,7 @@ import io.agentscope.core.state.ConflictPolicy;
 import io.agentscope.core.state.ToolContextState;
 import io.agentscope.core.state.VersionedState;
 import io.agentscope.core.tool.AgentTool;
+import io.agentscope.core.tool.DelegatedPermission;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.ToolExecutionCallback;
@@ -172,6 +173,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -2909,6 +2911,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return resumeAgent();
             }
 
+            if (prepareDelegatedResume(msgs, pendingIds)) {
+                return resumeAgent();
+            }
+
             // Pending-tool-call recovery: auto-patch orphaned pending tool calls with synthetic
             // error results so the agent can continue instead of crashing. This must happen after
             // the permission HITL flow so ASKING tool calls are handled by confirmation first.
@@ -3540,6 +3546,59 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         private Mono<Msg> coreAgent() {
             AgentExecutionPosition position = rc.get(AgentExecutionPosition.class);
             return executeIteration(position == null ? 0 : position.reasoningIteration());
+        }
+
+        // Invocation-local decisions, consumed once by the next tool dispatch.
+        private Map<String, DelegatedPermission.Resume> delegatedResumes = Map.of();
+
+        private boolean prepareDelegatedResume(List<Msg> msgs, Set<String> pendingIds) {
+            Msg assistant = MessageUtils.lastAssistantMessage(state.contextMutable());
+            if (assistant == null
+                    || !(assistant.getMetadata().get(DelegatedPermission.METADATA_KEY)
+                            instanceof Map<?, ?> requests)) return false;
+            Map<String, DelegatedPermission> pending = new HashMap<>();
+            Map<String, String> owners = new HashMap<>();
+            for (String id : pendingIds) {
+                Object value = requests.get(id);
+                if (value == null) continue;
+                DelegatedPermission request =
+                        value instanceof DelegatedPermission d
+                                ? d
+                                : JsonUtils.getJsonCodec()
+                                        .convertValue(value, DelegatedPermission.class);
+                pending.put(id, request);
+                for (ToolUseBlock call : request.calls()) {
+                    if (owners.put(call.getId(), id) != null)
+                        throw new IllegalStateException(
+                                "Ambiguous delegated tool call ID: " + call.getId());
+                }
+            }
+            if (pending.isEmpty()) return false;
+            List<ConfirmResult> results = extractConfirmResults(msgs);
+            if (results.isEmpty())
+                throw new IllegalStateException(
+                        "Delegated tool requires confirmation via " + Msg.METADATA_CONFIRM_RESULTS);
+            Map<String, List<ConfirmResult>> grouped = new HashMap<>();
+            Set<String> seen = new HashSet<>();
+            for (ConfirmResult result : results) {
+                String id =
+                        result == null || result.getToolCall() == null
+                                ? null
+                                : result.getToolCall().getId();
+                if (!owners.containsKey(id) || !seen.add(id))
+                    throw new IllegalStateException(
+                            "Invalid delegated ConfirmResult for tool call ID: " + id);
+                grouped.computeIfAbsent(owners.get(id), ignored -> new ArrayList<>()).add(result);
+            }
+            clearPendingRequestReplyId(DelegatedPermission.METADATA_KEY);
+            delegatedResumes = new HashMap<>();
+            pending.forEach(
+                    (id, request) ->
+                            delegatedResumes.put(
+                                    id,
+                                    new DelegatedPermission.Resume(
+                                            request, grouped.getOrDefault(id, List.of()))));
+            return true;
         }
 
         /**
@@ -5174,7 +5233,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         private List<ToolUseBlock> getSuspendedToolCalls(
                 List<Map.Entry<ToolUseBlock, ToolResultBlock>> results) {
             return results.stream()
-                    .filter(entry -> entry.getValue().isSuspended())
+                    .filter(
+                            entry ->
+                                    entry.getValue().isSuspended()
+                                            && !(entry.getValue()
+                                                            .getMetadata()
+                                                            .get(DelegatedPermission.METADATA_KEY)
+                                                    instanceof DelegatedPermission))
                     .map(Map.Entry::getKey)
                     .toList();
         }
@@ -5302,9 +5367,36 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * ToolResultBlock (empty output, {@link ToolResultState#SUSPENDED}).
          *
          * @param pendingPairs List of (ToolUseBlock, pending ToolResultBlock) pairs
-         * @return Msg with GenerateReason.TOOL_SUSPENDED
+         * @return Msg with PERMISSION_ASKING for delegated decisions or TOOL_SUSPENDED for external execution
          */
         private Msg buildSuspendedMsg(List<Map.Entry<ToolUseBlock, ToolResultBlock>> pendingPairs) {
+            // The child already emitted its confirmation event. Keep the outer call pending
+            // and return only the calls the user can actually approve.
+            Map<String, DelegatedPermission> requests = new LinkedHashMap<>();
+            for (var pair : pendingPairs) {
+                if (pair.getValue().getMetadata().get(DelegatedPermission.METADATA_KEY)
+                        instanceof DelegatedPermission request) {
+                    requests.put(pair.getKey().getId(), request);
+                }
+            }
+            if (!requests.isEmpty()) {
+                Msg assistant = MessageUtils.lastAssistantMessage(state.contextMutable());
+                Map<String, Object> metadata = new HashMap<>(assistant.getMetadata());
+                metadata.put(DelegatedPermission.METADATA_KEY, requests);
+                MessageUtils.replaceLastMessageByRole(
+                        state.contextMutable(),
+                        MsgRole.ASSISTANT,
+                        assistant.withMetadata(metadata));
+                return AssistantMessage.builder()
+                        .name(getName())
+                        .content(
+                                requests.values().stream()
+                                        .flatMap(request -> request.calls().stream())
+                                        .map(ContentBlock.class::cast)
+                                        .toList())
+                        .generateReason(GenerateReason.PERMISSION_ASKING)
+                        .build();
+            }
             List<ContentBlock> content = new ArrayList<>();
             for (Map.Entry<ToolUseBlock, ToolResultBlock> pair : pendingPairs) {
                 content.add(pair.getKey());
@@ -5440,6 +5532,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         private Mono<List<ToolResultBlock>> dispatchToolCalls(
                 List<ToolUseBlock> toolCalls, ToolResultCallback callback) {
+            RuntimeContext toolContext = buildMergedRuntimeContext(rc);
+            if (!delegatedResumes.isEmpty()) {
+                toolContext =
+                        RuntimeContext.builder(toolContext)
+                                .put(ToolCallParam.CALL_CONTEXT_KEY, true)
+                                .put(
+                                        DelegatedPermission.Batch.class,
+                                        new DelegatedPermission.Batch(delegatedResumes))
+                                .build();
+                delegatedResumes = Map.of();
+            }
             boolean hasStructured =
                     soTool != null
                             && toolCalls.stream()
@@ -5449,7 +5552,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                         toolCalls,
                         toolExecutionConfig,
                         ReActAgent.this,
-                        buildMergedRuntimeContext(rc),
+                        toolContext,
                         toolRequestConfig,
                         callback);
             }
@@ -5466,7 +5569,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             regular,
                                             toolExecutionConfig,
                                             ReActAgent.this,
-                                            buildMergedRuntimeContext(rc),
+                                            toolContext,
                                             toolRequestConfig,
                                             callback)
                                     .map(

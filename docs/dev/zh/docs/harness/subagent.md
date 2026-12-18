@@ -124,6 +124,8 @@ HarnessAgent.builder()
 - `timeout_seconds > 0`（默认 30，最大 600）—— **同步**调用，主 agent 在这一步 block 等待结果，结果作为工具结果返回。默认超时后会 **promote** 成后台任务（`status: timeout_promoted` + `task_id`），子 agent 继续跑。
 - `timeout_seconds = 0` —— **后台**调用，立即返回一个 `task_id`，子 agent 在后台跑。
 
+同步调用的本地子智能体请求工具权限时，父智能体会以 `PERMISSION_ASKING` 暂停。请从 `RequireUserConfirmEvent` 或 `call()` 返回的消息中获取子智能体的工具调用，将对应的 `ConfirmResult` 列表写入 `Msg.METADATA_CONFIRM_RESULTS`，发回同一个父会话。原子智能体处理允许或拒绝的决定后，父智能体才会收到委派结果。
+
 `agent_spawn` 和 `agent_send` 都支持按任务设置可选布尔参数 `wake_on_completion`。
 
 - 省略参数时沿用宿主的行为。没有该字段的旧任务记录也一样。
