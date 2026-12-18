@@ -371,6 +371,52 @@ class AnthropicChatModelAuthenticationTest {
         assertEquals(2, server.getRequestCount());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void retryableProviderErrorsKeepProviderDiagnostics(boolean streaming) {
+        server.enqueue(retryableProviderError("req_first", "rate_limit_error"));
+        server.enqueue(retryableProviderError("req_last", "rate_limit_error"));
+        var model = gatewayModel(streaming).apiKey("test-api-key").build();
+        var options =
+                GenerateOptions.builder()
+                        .executionConfig(
+                                ExecutionConfig.builder()
+                                        .maxAttempts(2)
+                                        .initialBackoff(Duration.ofMillis(1))
+                                        .build())
+                        .build();
+
+        var error =
+                assertThrows(
+                        RuntimeException.class,
+                        () -> model.stream(HELLO, null, options).blockLast(Duration.ofSeconds(5)));
+
+        assertTrue(Exceptions.isRetryExhausted(error), error::toString);
+        assertTrue(error.getMessage().contains("[request_id=req_last]"), error::toString);
+        assertTrue(error.getMessage().contains("[error_code=rate_limit_error]"), error::toString);
+        assertEquals(2, server.getRequestCount());
+    }
+
+    private static MockResponse retryableProviderError(String requestId, String errorCode) {
+        var body = new ObjectMapper().createObjectNode().put("type", "error");
+        var error =
+                body.putObject("error")
+                        .put("type", "rate_limit_error")
+                        .put("message", "Rate limit exceeded");
+        if (errorCode != null) {
+            error.putObject("details").put("error_code", errorCode);
+        }
+        var response =
+                new MockResponse()
+                        .setResponseCode(429)
+                        .setHeader("Content-Type", "application/json")
+                        .setBody(body.toString());
+        if (requestId != null) {
+            response.setHeader("request-id", requestId);
+        }
+        return response;
+    }
+
     private static MockResponse providerError(String requestId, String errorCode) {
         var body = new ObjectMapper().createObjectNode().put("type", "error");
         var error =

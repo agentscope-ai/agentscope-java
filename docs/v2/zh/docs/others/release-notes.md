@@ -14,6 +14,10 @@ en_link: /v2/en/docs/others/release-notes
 
 文件系统支持的 `WorkspaceMessageBus` 队列将以 `{id}.payload` 和 `{id}.ready` 发布条目，不再只使用单个 `{id}.json` 文件（[#3281](https://github.com/agentscope-ai/agentscope-java/pull/3281)）。旧版消费实例只扫描 `.json`，看不到新版条目。使用共享后端时，应先升级全部队列消费实例，再让新版生产实例发布消息；也可以在滚动升级期间暂停队列流量。
 
+### 兼容性
+
+- `ModelUtils.applyTimeoutAndRetry` 在 `ExecutionConfig.retryOn` 未显式设置时，默认改用 `RETRYABLE_ERRORS`：认证/请求侧错误（401/403/400/422）不再重试（此前是所有错误都重试），429 / 5xx / 超时 / 网络错误仍会重试。依赖旧"全重试"行为的调用方请显式设置 `retryOn`。
+
 ---
 
 ## 2.0.4
