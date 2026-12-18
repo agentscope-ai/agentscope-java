@@ -32,11 +32,13 @@ import io.agentscope.core.message.ToolErrorKind;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.Model;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
+import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -45,11 +47,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
+import org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory;
+import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -169,7 +174,7 @@ class FilesystemToolMultimodalTest {
         assertEquals(ToolResultState.ERROR, result.getState());
         String text = textOf(result);
         assertTrue(text.contains("Unsupported image type image/bmp"), text);
-        assertTrue(text.contains("image/png, image/jpeg, image/gif, image/webp"), text);
+        assertTrue(text.contains("image/gif, image/jpeg, image/png, image/webp"), text);
         assertErrorKind(result, ToolErrorKind.INVALID_ARGUMENT, image.toString());
     }
 
@@ -434,6 +439,44 @@ class FilesystemToolMultimodalTest {
     }
 
     @Test
+    void nativePdfPageSelectionPreservesInheritedImageResources() throws Exception {
+        Path pdf = workspace.resolve("inherited.pdf");
+        int red = 0xff3333;
+        try (PDDocument source = new PDDocument()) {
+            source.addPage(new PDPage());
+            PDPage page = new PDPage();
+            source.addPage(page);
+            BufferedImage pixel = new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB);
+            pixel.setRGB(0, 0, red);
+            try (PDPageContentStream content = new PDPageContentStream(source, page)) {
+                content.drawImage(LosslessFactory.createFromImage(source, pixel), 72, 72, 24, 24);
+            }
+            source.getPages().getCOSObject().setItem(COSName.RESOURCES, page.getResources());
+            page.getCOSObject().removeItem(COSName.RESOURCES);
+            source.save(pdf.toFile());
+        }
+        try (PDDocument source = Loader.loadPDF(pdf.toFile())) {
+            assertEquals(red, renderedPixel(source, 1));
+        }
+
+        ToolResultBlock result =
+                tool(List.of("application/pdf"))
+                        .readFile(RT, pdf.toString(), null, null, null, null, "2");
+
+        DocumentBlock selected = assertInstanceOf(DocumentBlock.class, result.getOutput().get(0));
+        Base64Source source = assertInstanceOf(Base64Source.class, selected.getSource());
+        try (PDDocument trimmed = Loader.loadPDF(Base64.getDecoder().decode(source.getData()))) {
+            assertEquals(1, trimmed.getNumberOfPages());
+            assertEquals(red, renderedPixel(trimmed, 0));
+        }
+    }
+
+    private static int renderedPixel(PDDocument document, int page) throws IOException {
+        BufferedImage rendered = new PDFRenderer(document).renderImage(page);
+        return rendered.getRGB(80, rendered.getHeight() - 80) & 0xffffff;
+    }
+
+    @Test
     void nativePdfWithoutPagesReturnsWholeDocument() throws Exception {
         Path pdf =
                 writePdf(
@@ -468,11 +511,27 @@ class FilesystemToolMultimodalTest {
     // ── Input-type gating and description ────────────────────────
 
     @Test
+    void modelInputTypesGetterReturnsDeclarationWithoutTransportFiltering() {
+        FilesystemTool tool =
+                new FilesystemTool(
+                        filesystem,
+                        null,
+                        FilesystemTool.DEFAULT_MAX_READ_CHARS,
+                        null,
+                        List.of("image/*", "application/pdf"),
+                        mock(Model.class),
+                        null);
+        assertEquals(List.of("image/*", "application/pdf"), tool.getModelInputTypes());
+        assertFalse(tool.readFileDescription().contains("read images ("));
+        assertEquals(FilesystemTool.DEFAULT_MODEL_INPUT_TYPES, tool(null).getModelInputTypes());
+    }
+
+    @Test
     void readFileDescriptionGatesImagesAndPdfPresentation() {
         String defaultDescription = tool(null).readFileDescription();
         assertTrue(
                 defaultDescription.contains(
-                        "read images (image/png, image/jpeg, image/gif, image/webp)"),
+                        "read images (image/gif, image/jpeg, image/png, image/webp)"),
                 defaultDescription);
         assertTrue(defaultDescription.contains("Text is extracted per page"), defaultDescription);
         assertFalse(
@@ -485,7 +544,8 @@ class FilesystemToolMultimodalTest {
                 nativePdfDescription);
 
         String globDescription = tool(List.of("image/*")).readFileDescription();
-        assertTrue(globDescription.contains("read images (image/*)"), globDescription);
+        assertTrue(globDescription.contains("read images (image/bmp,"), globDescription);
+        assertTrue(globDescription.contains("image/tiff"), globDescription);
 
         String noMediaDescription = tool(List.of()).readFileDescription();
         assertFalse(noMediaDescription.contains("read images ("), noMediaDescription);

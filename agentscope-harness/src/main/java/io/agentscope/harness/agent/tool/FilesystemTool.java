@@ -23,6 +23,8 @@ import io.agentscope.core.message.ToolErrorKind;
 import io.agentscope.core.message.ToolErrorMetadata;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.Model;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolDescriptionProvider;
 import io.agentscope.core.tool.ToolParam;
@@ -42,6 +44,8 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /**
@@ -71,8 +75,9 @@ public class FilesystemTool implements ToolDescriptionProvider {
     static final String PDF_MEDIA_TYPE = "application/pdf";
 
     static final String READ_FILE_BASE_DESCRIPTION =
-            "Read a file's content. Files that are not text, PDF, or an enabled image type come"
-                    + " back base64-encoded. Paginate large files with offset (0-indexed start"
+            "Read a file's content. Unrecognized binary file types come back base64-encoded."
+                    + " Images that cannot be delivered to the model return an error."
+                    + " Paginate large files with offset (0-indexed start"
                     + " line) and limit (max lines). Output is also bounded by max_chars (Unicode"
                     + " code points). Continue with char_offset, keeping path, offset and limit"
                     + " unchanged, instead of reading everything at once; before editing, read the"
@@ -96,6 +101,10 @@ public class FilesystemTool implements ToolDescriptionProvider {
     private final int readFileMaxChars;
     private final CompactionConfig.TruncateArgsConfig truncateArgsConfig;
     private final List<String> modelInputTypes;
+    private final Model configuredModel;
+    private final Model fallbackModel;
+
+    private record MediaRoute(FilesystemTool owner, Predicate<String> supported) {}
 
     public FilesystemTool(AbstractFilesystem abstractFilesystem) {
         this(abstractFilesystem, null);
@@ -139,7 +148,8 @@ public class FilesystemTool implements ToolDescriptionProvider {
 
     /**
      * Creates file tools with an application-defined read page limit, optional argument truncation
-     * config, and declared model input media types.
+     * config, and declared media types. Standalone callers are responsible for ensuring their
+     * consumer can receive the declared media as tool results.
      *
      * @param readFileMaxChars maximum Unicode code points per page, at least {@link
      *     #DEFAULT_READ_CHARS}
@@ -156,6 +166,32 @@ public class FilesystemTool implements ToolDescriptionProvider {
             int readFileMaxChars,
             CompactionConfig.TruncateArgsConfig truncateArgsConfig,
             List<String> modelInputTypes) {
+        this(
+                abstractFilesystem,
+                pathNormalizer,
+                readFileMaxChars,
+                truncateArgsConfig,
+                modelInputTypes,
+                null,
+                null);
+    }
+
+    /**
+     * Creates file tools that also check whether the runtime can deliver the selected media.
+     *
+     * @param modelInputTypes accepted input MIME types or globs, or {@code null} for defaults
+     * @param configuredModel model that owns the MIME declaration, or {@code null} for standalone
+     *     use without a model transport
+     * @param fallbackModel optional failover model that may receive the same result
+     */
+    public FilesystemTool(
+            AbstractFilesystem abstractFilesystem,
+            WorkspacePathNormalizer pathNormalizer,
+            int readFileMaxChars,
+            CompactionConfig.TruncateArgsConfig truncateArgsConfig,
+            List<String> modelInputTypes,
+            Model configuredModel,
+            Model fallbackModel) {
         if (readFileMaxChars < DEFAULT_READ_CHARS) {
             throw new IllegalArgumentException(
                     "readFileMaxChars must be at least " + DEFAULT_READ_CHARS);
@@ -166,27 +202,57 @@ public class FilesystemTool implements ToolDescriptionProvider {
         this.truncateArgsConfig = truncateArgsConfig;
         this.modelInputTypes =
                 modelInputTypes == null ? DEFAULT_MODEL_INPUT_TYPES : List.copyOf(modelInputTypes);
+        this.configuredModel = configuredModel;
+        this.fallbackModel = fallbackModel;
     }
 
-    /** Returns the declared model input media types used to gate image and PDF reads. */
+    /** Returns the configured MIME declaration (or its defaults), not transport capabilities. */
     public List<String> getModelInputTypes() {
         return modelInputTypes;
     }
 
     @Override
     public String getToolDescription(String toolName, String defaultDescription) {
-        return "read_file".equals(toolName) ? readFileDescription() : defaultDescription;
+        return "read_file".equals(toolName) ? catalogReadFileDescription() : defaultDescription;
     }
 
     /**
-     * Builds the model-facing {@code read_file} description, advertising only the image types
-     * enabled by the declared model input types and the available PDF presentation mode.
-     *
-     * @return the gated tool description
+     * Returns the static catalog description. For Harness, a search snapshot can precede model
+     * routing, so it must not promise native media.
      */
+    public String catalogReadFileDescription() {
+        return configuredModel == null
+                ? readFileDescription()
+                : describeReadFile(type -> false, "Text is extracted per page by default.");
+    }
+
+    /** Returns the read description for the configured model or standalone declaration. */
     public String readFileDescription() {
+        return describeReadFile(mediaSupport(null), "Text is extracted per page.");
+    }
+
+    /** Returns the description for the model and options at final request preparation. */
+    public String readFileDescription(
+            RuntimeContext context, Model target, GenerateOptions options) {
+        return describeReadFile(
+                requestMediaSupport(context, target, options), "Text is extracted per page.");
+    }
+
+    /** Records the final route for tools requested by this reasoning step. */
+    public void recordReadFileRoute(RuntimeContext context, Model target, GenerateOptions options) {
+        context.put(
+                MediaRoute.class,
+                new MediaRoute(this, requestMediaSupport(context, target, options)));
+    }
+
+    /** Clears any preceding route before starting a new reasoning step. */
+    public void clearReadFileRoute(RuntimeContext context) {
+        context.put(MediaRoute.class, new MediaRoute(this, type -> false));
+    }
+
+    private String describeReadFile(Predicate<String> mediaSupport, String pdfFallbackDescription) {
         StringBuilder description = new StringBuilder(READ_FILE_BASE_DESCRIPTION);
-        List<String> imageTypes = supportedImageInputTypes();
+        List<String> imageTypes = supportedImageInputTypes(mediaSupport);
         if (!imageTypes.isEmpty()) {
             description
                     .append("\n- This tool allows you to read images (")
@@ -201,14 +267,14 @@ public class FilesystemTool implements ToolDescriptionProvider {
                             + " org.apache.pdfbox:pdfbox dependency is not on the classpath.");
             return description.toString();
         }
-        boolean nativePdf = matchesInputType(PDF_MEDIA_TYPE, modelInputTypes);
+        boolean nativePdf = mediaSupport.test(PDF_MEDIA_TYPE);
         description
                 .append("\n- This tool can read PDF files (.pdf). ")
                 .append(
                         nativePdf
                                 ? "When reading a PDF file the pages are presented to you as a"
                                         + " document."
-                                : "Text is extracted per page.")
+                                : pdfFallbackDescription)
                 .append(" For large PDFs (more than ")
                 .append(PdfSupport.MAX_PAGES_WITHOUT_RANGE)
                 .append(
@@ -228,10 +294,55 @@ public class FilesystemTool implements ToolDescriptionProvider {
         }
     }
 
-    private List<String> supportedImageInputTypes() {
-        return modelInputTypes.stream()
-                .filter(type -> type != null && type.toLowerCase(Locale.ROOT).startsWith("image/"))
+    private List<String> supportedImageInputTypes(Predicate<String> mediaSupport) {
+        return IMAGE_MEDIA_TYPES.values().stream()
+                .distinct()
+                .filter(mediaSupport)
+                .sorted()
                 .toList();
+    }
+
+    private Predicate<String> mediaSupport(RuntimeContext context) {
+        if (configuredModel == null) {
+            return type -> matchesInputType(type, modelInputTypes);
+        }
+        MediaRoute route = context != null ? context.get(MediaRoute.class) : null;
+        if (route != null && route.owner() == this) {
+            return route.supported();
+        }
+        if (context != null && context.getRunId() != null) {
+            // A resumed or synthetic tool call need not have a prepared model request.
+            return type -> false;
+        }
+        return requestMediaSupport(context, primaryModel(context), null);
+    }
+
+    private Model primaryModel(RuntimeContext context) {
+        Model selected = context != null ? context.get(Model.class) : null;
+        return selected != null ? selected : configuredModel;
+    }
+
+    private Predicate<String> requestMediaSupport(
+            RuntimeContext context, Model target, GenerateOptions options) {
+        String modelName = options != null ? options.getModelName() : null;
+        // A fallback can request the tool, but the next reasoning step tries the primary again.
+        Model alternate = fallbackModel == target ? primaryModel(context) : fallbackModel;
+        return type ->
+                canDeliver(type, target, modelName)
+                        && (alternate == null
+                                || alternate == target
+                                || canDeliver(type, alternate, modelName));
+    }
+
+    private boolean canDeliver(String mediaType, Model model, String wireModelName) {
+        if (model == null
+                || (wireModelName != null
+                        && !Objects.equals(wireModelName, model.getModelName()))) {
+            return false;
+        }
+        List<String> inputTypes =
+                model == configuredModel ? modelInputTypes : DEFAULT_MODEL_INPUT_TYPES;
+        return matchesInputType(mediaType, inputTypes) && model.supportsToolResultMedia(mediaType);
     }
 
     static boolean matchesInputType(String mediaType, List<String> patterns) {
@@ -319,13 +430,15 @@ public class FilesystemTool implements ToolDescriptionProvider {
         if (read.error() != null) {
             return filesystemError(read.error(), normalizedPath);
         }
-        if (!matchesInputType(mediaType, modelInputTypes)) {
-            List<String> imageTypes = supportedImageInputTypes();
+        Predicate<String> support = mediaSupport(runtimeContext);
+        if (!support.test(mediaType)) {
+            List<String> imageTypes = supportedImageInputTypes(support);
             String message =
                     imageTypes.isEmpty()
                             ? "Unsupported image type "
                                     + mediaType
-                                    + ": image reading is disabled for this model."
+                                    + ": image reading is disabled for this model or its formatter"
+                                    + " cannot deliver images in tool results."
                             : "Unsupported image type "
                                     + mediaType
                                     + ", only "
@@ -358,7 +471,7 @@ public class FilesystemTool implements ToolDescriptionProvider {
         if (read.error() != null) {
             return filesystemError(read.error(), normalizedPath);
         }
-        boolean nativePdf = matchesInputType(PDF_MEDIA_TYPE, modelInputTypes);
+        boolean nativePdf = mediaSupport(runtimeContext).test(PDF_MEDIA_TYPE);
         PdfSupport.PdfReadResult result;
         try {
             result = PdfSupport.readPdf(read.bytes(), normalizedPath, pages, nativePdf);

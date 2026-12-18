@@ -610,7 +610,9 @@ final class HarnessAgentBuilderSupport {
             }
 
             sub.readFileMaxChars(capturedReadFileMaxChars);
-            sub.modelInputTypes(capturedModelInputTypes);
+            if (effectiveModel == capturedModel) {
+                sub.modelInputTypes(capturedModelInputTypes);
+            }
             if (capturedDisableFilesystemTools) sub.disableFilesystemTools();
             if (capturedDisableShellTool) sub.disableShellTool();
             if (capturedDisableWebTools) sub.disableWebTools();

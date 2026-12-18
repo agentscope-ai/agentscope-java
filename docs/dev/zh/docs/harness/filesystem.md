@@ -493,11 +493,13 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 
 #### 多模态读取（图片与 PDF）
 
-当配置的模型接受对应媒体类型时，`read_file` 会返回带类型的媒体 block；文本文件的分页参数（`offset`、`limit`、`char_offset`、`max_chars`）保持不变：
+`read_file` 仅在所选模型的 MIME 输入声明和请求格式化器都允许时，在工具结果中返回原生媒体。文本文件的分页参数（`offset`、`limit`、`char_offset`、`max_chars`）保持不变。
 
-- **图片**：识别 `.png`、`.jpg`、`.jpeg`、`.gif`、`.webp`、`.bmp`、`.tiff`、`.tif`、`.ico`。模型接受的图片会返回带 `Base64Source` 的 `DataBlock`；不支持的图片类型返回错误并列出可接受的图片类型。默认模型输入类型为 `image/png`、`image/jpeg`、`image/gif`、`image/webp`。
-- **PDF**：`.pdf` 文件支持 `pages` 参数（`"1-5"`、`"3"`、`"10-20"`）。超过 10 页的 PDF 必须提供 `pages`，单次最多读取 20 页。模型接受 `application/pdf` 时，按所选页范围返回 `DocumentBlock`；否则按页提取文本（`--- Page N/total ---`）。
-- **模型输入类型**：通过 `HarnessAgent.builder().modelInputTypes(List.of("image/png", "application/pdf"))` 声明模型接受的媒体类型。取值为 MIME 类型或 `image/*` 这类 glob 模式。未设置时使用上面的保守图片默认值，PDF 退回文本提取；传空列表会禁用图片与原生 PDF 读取。自动创建的子代理继承该设置，`read_file` 的描述也只展示已开启的能力。
+- **图片**：识别 `.png`、`.jpg`、`.jpeg`、`.gif`、`.webp`、`.bmp`、`.tiff`、`.tif`、`.ico`。可传递的图片会返回带 `Base64Source` 的 `DataBlock`；已识别但无法传递的图片会返回错误。Anthropic 和 OpenAI Responses 的内置格式化器支持在工具结果中发送原生图片。
+- **PDF**：`.pdf` 文件支持 `pages` 参数（`"1-5"`、`"3"`、`"10-20"`）。超过 10 页的 PDF 必须提供 `pages`，单次最多读取 20 页。声明了 `application/pdf`，且格式化器支持在工具结果中传递 PDF（例如 Anthropic 的格式化器）时，按所选页范围返回 `DocumentBlock`。OpenAI Responses、OpenAI Chat 和 Gemini 即使声明了 PDF 输入，也只接收按页提取的文本（`--- Page N/total ---`）。
+- **模型输入类型**：通过 `HarnessAgent.builder().modelInputTypes(List.of("image/png", "application/pdf"))` 声明 MIME 类型或 `image/*` 这类 glob 模式。默认只声明 PNG、JPEG、GIF 和 WebP；传空列表会禁用原生媒体。自动创建的子代理仅在使用同一个模型实例时继承声明。使用不同模型实例（包括中间件选用的模型）时，采用默认声明和该模型自身的格式化器能力。请求改用其他模型名称，或无法确认模型路由或格式化器能力时，禁用原生媒体。请求中的工具描述反映所选路由；工具搜索目录不承诺原生传递。
+- **独立使用**：不传入模型而直接构造 `FilesystemTool` 时，只应声明调用方能够处理的媒体类型。
+- **故障转移与历史**：新的 `read_file` 调用仅在配置的备用模型也能传递原生媒体时才返回原生媒体。与主模型不同的备用模型使用默认 MIME 声明。切换模型不会重读文件，也不会将已存储的工具结果转换为提取文本；这些历史结果由接收方的格式化器决定如何呈现。
 - **PDF 依赖**：PDF 处理使用 Apache PDFBox（`org.apache.pdfbox:pdfbox`），在 `agentscope-harness` 中声明为可选依赖，避免不读取 PDF 的使用方引入额外类路径。需要在应用类路径中显式添加该依赖以启用 PDF 读取；缺少时 PDF 调用会返回明确错误。
 
 ### Shell 执行（execute）

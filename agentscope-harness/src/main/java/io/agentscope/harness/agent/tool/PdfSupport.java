@@ -24,6 +24,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.text.PDFTextStripper;
 
 /**
@@ -70,7 +71,7 @@ final class PdfSupport {
      * @param normalizedPath path used in error metadata
      * @param pages optional page range ({@code "3"} or {@code "1-5"}), required for PDFs over 10
      *     pages
-     * @param nativePdf whether the model accepts {@code application/pdf} natively
+     * @param nativePdf whether the runtime can deliver a native PDF tool result
      * @return extracted text, selected document bytes, or an error result
      */
     static PdfReadResult readPdf(
@@ -195,7 +196,10 @@ final class PdfSupport {
         }
         try (PDDocument trimmed = new PDDocument()) {
             for (int page = first; page <= last; page++) {
-                trimmed.importPage(document.getPage(page - 1));
+                PDPage sourcePage = document.getPage(page - 1);
+                PDPage importedPage = trimmed.importPage(sourcePage);
+                // The selected page can no longer inherit resources from its original page tree.
+                importedPage.setResources(sourcePage.getResources());
             }
             ByteArrayOutputStream output = new ByteArrayOutputStream();
             trimmed.save(output);
