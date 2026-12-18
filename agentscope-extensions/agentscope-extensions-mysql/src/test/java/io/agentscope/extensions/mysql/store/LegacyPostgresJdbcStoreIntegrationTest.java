@@ -121,15 +121,25 @@ class LegacyPostgresJdbcStoreIntegrationTest {
         }
     }
 
-    @Test
-    void genericJdbcPlanUsesBothIndexBounds() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"/absent/, false", "/笔记, false", "/Note/笔记, true"})
+    void genericJdbcPlanUsesBothIndexBounds(String prefix, boolean citext) throws Exception {
         var ds = new PGSimpleDataSource();
         ds.setUrl(System.getenv("AGENTSCOPE_TEST_POSTGRES_URL"));
+        ds.setPreferQueryMode(PreferQueryMode.EXTENDED);
         String schema = "jdbc_test_" + UUID.randomUUID().toString().replace("-", "");
         execute(ds, "CREATE SCHEMA " + schema);
         ds.setCurrentSchema(schema + ",public");
         try {
             open(ds, true);
+            if (citext) {
+                try (var c = ds.getConnection();
+                        var st = c.createStatement();
+                        var row = st.executeQuery("SELECT to_regtype('citext') IS NOT NULL")) {
+                    assumeTrue(row.next() && row.getBoolean(1), "fixture has no citext extension");
+                }
+                execute(ds, "ALTER TABLE " + TABLE + " ALTER COLUMN item_key TYPE citext");
+            }
             execute(
                     ds,
                     "CREATE INDEX "
@@ -144,7 +154,16 @@ class LegacyPostgresJdbcStoreIntegrationTest {
                             + " SELECT 'ws' || chr(31), '/other/' || n, repeat('x', 256), 1, 0"
                             + " FROM generate_series(1, 20000) n");
             var store = open(ds, false);
-            store.put(NAMESPACE, "/notes/a", Map.of());
+            List<String> expected = List.of();
+            if (prefix.endsWith("记")) {
+                String match = prefix + "/file";
+                store.put(NAMESPACE, match, Map.of());
+                store.put(NAMESPACE, prefix.substring(0, prefix.length() - 1) + "讱", Map.of());
+                if (citext) {
+                    store.put(NAMESPACE, "/note/笔记/other", Map.of());
+                }
+                expected = List.of(match);
+            }
             execute(ds, "ANALYZE " + TABLE);
 
             try (Connection connection = ds.getConnection();
@@ -154,6 +173,7 @@ class LegacyPostgresJdbcStoreIntegrationTest {
                 // Borrow the same physical connection so its JDBC prepared statement can be
                 // inspected.
                 Connection borrowed = mock(Connection.class);
+                when(borrowed.createStatement()).thenAnswer(call -> connection.createStatement());
                 when(borrowed.prepareStatement(anyString()))
                         .thenAnswer(
                                 call ->
@@ -167,9 +187,7 @@ class LegacyPostgresJdbcStoreIntegrationTest {
                                 .dialect(new PostgresJdbcStoreDialect())
                                 .build();
 
-                assertEquals(
-                        List.of("/notes/a"), preparedStore.listKeys(NAMESPACE, "/notes/", 1, 0));
-                assertEquals(List.of(), preparedStore.listKeys(NAMESPACE, "/absent/", 1, 0));
+                assertEquals(expected, preparedStore.listKeys(NAMESPACE, prefix, 2, 0));
                 JsonNode plan = explainGenericListKeysPlan(statement);
                 assertTrue(
                         plan.findValuesAsText("Index Name").contains(TABLE + "_key_prefix_idx"),
@@ -183,6 +201,42 @@ class LegacyPostgresJdbcStoreIntegrationTest {
                                                         && cond.contains("item_key >= $2")
                                                         && cond.contains("item_key < $3")),
                         plan::toPrettyString);
+            }
+        } finally {
+            execute(ds, "DROP SCHEMA " + schema + " CASCADE");
+        }
+    }
+
+    @Test
+    void listKeysFallsBackWhenTheClientCannotEncodeTheUpperBound() throws Exception {
+        var ds = new PGSimpleDataSource();
+        ds.setUrl(System.getenv("AGENTSCOPE_TEST_POSTGRES_URL"));
+        ds.setAllowEncodingChanges(true);
+        ds.setPreferQueryMode(PreferQueryMode.SIMPLE);
+        String schema = "jdbc_test_" + UUID.randomUUID().toString().replace("-", "");
+        execute(ds, "CREATE SCHEMA " + schema);
+        ds.setCurrentSchema(schema);
+        try {
+            open(ds, true).put(NAMESPACE, "/ÿ/file", Map.of());
+            try (Connection connection = ds.getConnection();
+                    Statement statement = connection.createStatement()) {
+                statement.execute("SET client_encoding TO LATIN1");
+                Connection borrowed = mock(Connection.class);
+                when(borrowed.createStatement()).thenAnswer(call -> connection.createStatement());
+                when(borrowed.prepareStatement(anyString()))
+                        .thenAnswer(
+                                call ->
+                                        connection.prepareStatement(
+                                                call.getArgument(0, String.class)));
+                DataSource source = mock(DataSource.class);
+                when(source.getConnection()).thenReturn(borrowed);
+                var reader =
+                        JdbcStore.builder(source)
+                                .tableName(TABLE)
+                                .dialect(new PostgresJdbcStoreDialect())
+                                .build();
+
+                assertEquals(List.of("/ÿ/file"), reader.listKeys(NAMESPACE, "/ÿ", 10, 0));
             }
         } finally {
             execute(ds, "DROP SCHEMA " + schema + " CASCADE");

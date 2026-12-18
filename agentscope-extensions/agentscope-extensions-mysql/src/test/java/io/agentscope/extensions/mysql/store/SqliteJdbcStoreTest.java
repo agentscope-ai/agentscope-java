@@ -17,16 +17,22 @@ package io.agentscope.extensions.mysql.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.sqlite.SQLiteDataSource;
@@ -103,35 +109,49 @@ class SqliteJdbcStoreTest {
     }
 
     @Test
-    void listKeysUsesBothKeyBoundsInTheQueryPlan() throws Exception {
+    void listKeysUsesOneEncodingDecisionAndBothKeyBounds() throws Exception {
         var store = openStore();
         var namespace = List.of("ws");
         store.put(namespace, "/other/a", Map.of());
-        store.put(namespace, "/notes/a", Map.of());
+        store.put(namespace, "/😀", Map.of());
+        store.put(namespace, "/😀/a", Map.of());
+        store.put(namespace, "/😁", Map.of());
         try (Connection c = dataSource().getConnection()) {
-            String sql =
-                    String.format(
-                            new SqliteJdbcStoreDialect().getListKeysSql(c, "/absent/"),
-                            "agentscope_store");
-            assertTrue(sql.contains("COLLATE BINARY >= ?"), sql);
-            try (PreparedStatement ps = c.prepareStatement("EXPLAIN QUERY PLAN " + sql)) {
-                ps.setString(1, "ws\u001f");
-                ps.setString(2, "/absent/");
-                ps.setString(3, "/absent0");
-                ps.setInt(4, 1);
-                ps.setInt(5, 0);
-                try (ResultSet rs = ps.executeQuery()) {
-                    StringBuilder plan = new StringBuilder();
-                    while (rs.next()) {
-                        plan.append(rs.getString(4)).append('\n');
-                    }
-                    String detail = plan.toString();
-                    assertTrue(
-                            detail.contains("namespace_path=?")
-                                    && detail.contains("item_key>?")
-                                    && detail.contains("item_key<?"),
-                            detail);
-                }
+            var statements = new ArrayList<String>();
+            var probes = new AtomicInteger();
+            Connection borrowed = mock(Connection.class);
+            when(borrowed.createStatement())
+                    .thenAnswer(
+                            call -> {
+                                if (probes.incrementAndGet() > 1) {
+                                    throw new SQLException("Unexpected second encoding probe");
+                                }
+                                return c.createStatement();
+                            });
+            when(borrowed.prepareStatement(anyString()))
+                    .thenAnswer(
+                            call -> {
+                                String sql = call.getArgument(0);
+                                statements.add(sql);
+                                return c.prepareStatement(sql);
+                            });
+            DataSource source = mock(DataSource.class);
+            when(source.getConnection()).thenReturn(borrowed);
+            var reader = JdbcStore.builder(source).dialect(new SqliteJdbcStoreDialect()).build();
+
+            assertEquals(List.of("/😀", "/😀/a"), reader.listKeys(namespace, "/😀", 3, 0));
+            assertEquals(1, probes.get());
+            assertEquals(1, statements.size());
+            try (PreparedStatement ps =
+                            c.prepareStatement("EXPLAIN QUERY PLAN " + statements.get(0));
+                    ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                String detail = rs.getString(4);
+                assertTrue(
+                        detail.contains("namespace_path=?")
+                                && detail.contains("item_key>?")
+                                && detail.contains("item_key<?"),
+                        detail);
             }
         }
     }
@@ -144,16 +164,21 @@ class SqliteJdbcStoreTest {
         try (Connection c = ds.getConnection();
                 Statement st = c.createStatement()) {
             st.execute("PRAGMA encoding = 'UTF-16le'");
+            st.execute(
+                    new SqliteJdbcStoreDialect().getCreateTableSql().formatted("agentscope_store"));
+        }
+        try (Connection c = ds.getConnection();
+                Statement st = c.createStatement();
+                ResultSet rs = st.executeQuery("PRAGMA encoding")) {
+            assertTrue(rs.next());
+            assertEquals("UTF-16le", rs.getString(1));
         }
         var store = JdbcStore.builder(ds).initializeSchema(true).build();
         var namespace = List.of("ws");
-        store.put(namespace, "/notes/a", Map.of());
-        store.put(namespace, "/notes/b", Map.of());
-        store.put(namespace, "/other/c", Map.of());
+        store.put(namespace, "/ÿ/a", Map.of());
+        store.put(namespace, "/Ā/b", Map.of());
 
-        assertEquals(List.of("/notes/a", "/notes/b"), store.listKeys(namespace, "/notes/", 10, 0));
-        assertEquals(List.of("/notes/a"), store.listKeys(namespace, "/notes/", 1, 0));
-        assertEquals(3, store.listKeys(namespace, "", 10, 0).size());
+        assertEquals(List.of("/ÿ/a"), store.listKeys(namespace, "/ÿ", 10, 0));
     }
 
     @Test

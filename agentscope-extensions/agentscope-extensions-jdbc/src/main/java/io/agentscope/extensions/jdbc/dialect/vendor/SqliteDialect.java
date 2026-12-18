@@ -81,57 +81,43 @@ public class SqliteDialect extends AbstractJdbcDialect {
                 timestamp);
     }
 
-    /**
-     * SQLite's {@code LIKE} folds ASCII case and no collation changes that, so the prefix is
-     * compared as bytes, including embedded NULs, before pagination. Without a connection the
-     * database encoding is unknown, so this keeps the byte comparison; the connection-aware
-     * overload uses the key range on UTF-8 databases.
-     */
     @Override
     public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
-        return listKeysSql(namespacePath, keyPrefix, limit, offset, false);
+        return listKeysSql(namespacePath, keyPrefix == null ? "" : keyPrefix, null, limit, offset);
     }
 
     @Override
     public BoundSql storeListKeys(
             Connection connection, String namespacePath, String keyPrefix, int limit, int offset) {
-        return listKeysSql(namespacePath, keyPrefix, limit, offset, isUtf8(connection));
+        String prefix = keyPrefix == null ? "" : keyPrefix;
+        String upper = KeyPrefixes.upperBound(prefix);
+        return upper != null && isUtf8(connection)
+                ? listKeysSql(namespacePath, prefix, upper, limit, offset)
+                : storeListKeys(namespacePath, keyPrefix, limit, offset);
     }
 
     private BoundSql listKeysSql(
-            String namespacePath, String keyPrefix, int limit, int offset, boolean utf8) {
-        String prefix = keyPrefix == null ? "" : keyPrefix;
+            String namespace, String prefix, String upper, int limit, int offset) {
+        String select = "SELECT item_key FROM " + storeTableName() + " WHERE namespace_path = ?";
+        String page = " ORDER BY item_key LIMIT ? OFFSET ?";
         if (prefix.isEmpty()) {
-            return new BoundSql(
-                    "SELECT item_key FROM "
-                            + storeTableName()
-                            + " WHERE namespace_path = ? ORDER BY item_key LIMIT ? OFFSET ?",
-                    namespacePath,
-                    limit,
-                    offset);
+            return new BoundSql(select + page, namespace, limit, offset);
         }
-        String upper = utf8 ? KeyPrefixes.upperBound(prefix) : null;
         if (upper != null) {
             return new BoundSql(
-                    "SELECT item_key FROM "
-                            + storeTableName()
-                            + " WHERE namespace_path = ?"
-                            + " AND item_key COLLATE BINARY >= ?"
-                            + " AND item_key COLLATE BINARY < ?"
-                            + " ORDER BY item_key LIMIT ? OFFSET ?",
-                    namespacePath,
+                    select
+                            + " AND item_key COLLATE BINARY >= ? AND item_key COLLATE BINARY < ?"
+                            + page,
+                    namespace,
                     prefix,
                     upper,
                     limit,
                     offset);
         }
+        // SQLite 的 LIKE 会折叠 ASCII 大小写；回退时按字节比较。
         return new BoundSql(
-                "SELECT item_key FROM "
-                        + storeTableName()
-                        + " WHERE namespace_path = ?"
-                        + " AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1"
-                        + " ORDER BY item_key LIMIT ? OFFSET ?",
-                namespacePath,
+                select + " AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1" + page,
+                namespace,
                 prefix,
                 limit,
                 offset);

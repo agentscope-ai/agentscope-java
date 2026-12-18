@@ -147,41 +147,26 @@ public interface JdbcStoreDialect {
                 + " ORDER BY item_key LIMIT ? OFFSET ?";
     }
 
-    /**
-     * Returns the SQL to list item keys under a namespace and key prefix, without reading values.
-     *
-     * <p>Bind parameters in order:
-     * {@code (namespace_path, encoded_prefix, limit, offset)}. Use {@link #listKeysPrefixParameter}
-     * to encode the prefix for the chosen predicate, or override {@link #bindListKeysAddress}
-     * if it takes additional arguments. Projection: one key, read by {@link #listedKey}.
-     *
-     * <p>A directory listing only needs the keys under one prefix. Reading {@code value_json} for
-     * every row in the namespace is what made listing grow with the whole workspace instead of with
-     * the directory. Use of the composite key for a range depends on the database and collation.
-     */
-    default String getListKeysSql(String prefix) {
-        return "SELECT item_key FROM %s"
-                + " WHERE namespace_path = ?"
-                + " AND item_key LIKE ? ESCAPE '"
-                + getLikeEscapeChar()
-                + "'"
-                + " ORDER BY item_key LIMIT ? OFFSET ?";
+    /** SQL template and address parameters; the store binds limit and offset last. */
+    record ListKeysQuery(String sql, List<Object> parameters) {
+        public ListKeysQuery(String sql, Object... parameters) {
+            this(sql, List.of(parameters));
+        }
     }
 
-    /**
-     * Returns the listing SQL for a literal prefix on {@code connection}. Dialects whose
-     * predicate depends on database state such as SQLite's encoding override this; the default
-     * delegates to {@link #getListKeysSql(String)}.
-     */
-    default String getListKeysSql(Connection connection, String prefix) {
-        return getListKeysSql(prefix);
+    /** Builds a keys-only page query on the connection that will execute it. */
+    default ListKeysQuery listKeysQuery(Connection connection, String namespace, String prefix)
+            throws SQLException {
+        return new ListKeysQuery(
+                "SELECT item_key FROM %s WHERE namespace_path = ?"
+                        + " AND item_key LIKE ? ESCAPE '"
+                        + getLikeEscapeChar()
+                        + "' ORDER BY item_key LIMIT ? OFFSET ?",
+                namespace,
+                listKeysPrefixParameter(prefix));
     }
 
-    /**
-     * The escape character paired with {@link #getListKeysSql(String)}'s {@code ESCAPE} clause.
-     * Callers must use this when building the {@code LIKE} pattern to escape literal {@code %},
-     * {@code _}, and the escape character itself.
-     */
+    /** Escape character used by the dialect's LIKE pattern and SQL predicate. */
     default char getLikeEscapeChar() {
         return '!';
     }
@@ -191,28 +176,7 @@ public interface JdbcStoreDialect {
         return row.getString(1);
     }
 
-    /**
-     * Binds the address for the SQL chosen by {@link #getListKeysSql(String)} for the same prefix
-     * and returns the parameter index at which to bind the limit.
-     */
-    default int bindListKeysAddress(PreparedStatement ps, String namespace, String prefix)
-            throws SQLException {
-        ps.setString(1, namespace);
-        ps.setString(2, listKeysPrefixParameter(prefix));
-        return 3;
-    }
-
-    /**
-     * Binds the address for the SQL chosen by {@link #getListKeysSql(Connection, String)} for the
-     * same connection and prefix, and returns the parameter index at which to bind the limit.
-     */
-    default int bindListKeysAddress(
-            PreparedStatement ps, Connection connection, String namespace, String prefix)
-            throws SQLException {
-        return bindListKeysAddress(ps, namespace, prefix);
-    }
-
-    /** Encodes a literal prefix as the bound argument to {@link #getListKeysSql(String)}. */
+    /** Escapes LIKE metacharacters before appending the prefix wildcard. */
     default String listKeysPrefixParameter(String prefix) {
         char escape = getLikeEscapeChar();
         StringBuilder pattern = new StringBuilder(prefix.length() + 1);

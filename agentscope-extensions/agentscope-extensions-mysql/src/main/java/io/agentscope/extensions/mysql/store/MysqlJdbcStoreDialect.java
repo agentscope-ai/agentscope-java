@@ -16,6 +16,7 @@
 package io.agentscope.extensions.mysql.store;
 
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -25,26 +26,20 @@ import java.util.List;
 public class MysqlJdbcStoreDialect implements JdbcStoreDialect {
 
     @Override
-    public String getListKeysSql(String prefix) {
-        return "SELECT "
-                + utf8Projection("item_key")
-                + " FROM %s WHERE namespace_path = "
-                + utf8Text("?")
-                + " AND item_key LIKE "
-                + utf8Text("?")
-                + " COLLATE utf8mb4_bin ESCAPE '"
-                + getLikeEscapeChar()
-                + "'"
-                + " ORDER BY item_key LIMIT ? OFFSET ?";
-    }
-
-    @Override
-    public int bindListKeysAddress(PreparedStatement ps, String namespace, String prefix)
-            throws SQLException {
-        // setString can replace unrepresentable characters before the server sees the pattern.
-        bindUtf8(ps, 1, namespace);
-        bindUtf8(ps, 2, listKeysPrefixParameter(prefix));
-        return 3;
+    public ListKeysQuery listKeysQuery(Connection connection, String namespace, String prefix) {
+        // 用 UTF-8 字节传参，避免连接字符集替换无法表示的字符。
+        return new ListKeysQuery(
+                "SELECT "
+                        + utf8Projection("item_key")
+                        + " FROM %s WHERE namespace_path = "
+                        + utf8Text("?")
+                        + " AND item_key LIKE "
+                        + utf8Text("?")
+                        + " COLLATE utf8mb4_bin ESCAPE '"
+                        + getLikeEscapeChar()
+                        + "' ORDER BY item_key LIMIT ? OFFSET ?",
+                namespace.getBytes(StandardCharsets.UTF_8),
+                listKeysPrefixParameter(prefix).getBytes(StandardCharsets.UTF_8));
     }
 
     @Override

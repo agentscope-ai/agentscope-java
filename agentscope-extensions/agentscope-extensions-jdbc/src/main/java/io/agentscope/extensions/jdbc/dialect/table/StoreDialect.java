@@ -167,7 +167,8 @@ public interface StoreDialect {
      * delegates to {@link #storeListKeys(String, String, int, int)}.
      */
     default BoundSql storeListKeys(
-            Connection connection, String namespacePath, String keyPrefix, int limit, int offset) {
+            Connection connection, String namespacePath, String keyPrefix, int limit, int offset)
+            throws SQLException {
         return storeListKeys(namespacePath, keyPrefix, limit, offset);
     }
 

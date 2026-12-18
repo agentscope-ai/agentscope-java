@@ -67,65 +67,70 @@ public class PostgresDialect extends AbstractJdbcDialect {
         }
     }
 
-    /**
-     * Lists keys under a literal prefix inside one namespace.
-     *
-     * <p>Uses the bytewise range {@code [prefix, upperBound)} when the prefix has an ASCII
-     * successor, which every server encoding can represent. PostgreSQL keeps both key bounds in
-     * the index condition for that predicate even when it reuses a generic prepared plan when the
-     * table has the matching expression index
-     * {@code (namespace_path, (item_key::text) COLLATE pg_catalog."C")}; a prefix with no such
-     * bound falls back to the escaped {@code LIKE} predicate. {@code ORDER BY item_key} keeps the
-     * column's own sort order.
-     */
+    private static final String PREFIX_KEY = "item_key::text COLLATE pg_catalog.\"C\"";
+
     @Override
     public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
         String prefix = keyPrefix == null ? "" : keyPrefix;
-        if (prefix.isEmpty()) {
-            return new BoundSql(
-                    "SELECT item_key FROM "
-                            + storeTableName()
-                            + " WHERE namespace_path = ? ORDER BY item_key LIMIT ? OFFSET ?",
-                    namespacePath,
-                    limit,
-                    offset);
+        String upper = KeyPrefixes.upperBound(prefix);
+        return listKeysSql(
+                namespacePath, prefix, hasAsciiSuccessor(prefix) ? upper : null, limit, offset);
+    }
+
+    @Override
+    public BoundSql storeListKeys(
+            Connection connection, String namespacePath, String keyPrefix, int limit, int offset)
+            throws SQLException {
+        String prefix = keyPrefix == null ? "" : keyPrefix;
+        String upper = KeyPrefixes.upperBound(prefix);
+        // Unicode 范围需要服务端按 UTF-8 比较，客户端也必须能无损传入上界。
+        if (upper != null && !hasAsciiSuccessor(prefix)) {
+            try (var statement = connection.createStatement();
+                    var row =
+                            statement.executeQuery(
+                                    "SELECT current_setting('server_encoding') = 'UTF8'"
+                                            + " AND current_setting('client_encoding') = 'UTF8'")) {
+                if (!row.next() || !row.getBoolean(1)) {
+                    upper = null;
+                }
+            }
         }
-        String upper = prefixUpperBound(prefix);
+        return listKeysSql(namespacePath, prefix, upper, limit, offset);
+    }
+
+    private static boolean hasAsciiSuccessor(String prefix) {
+        return !prefix.isEmpty() && prefix.charAt(prefix.length() - 1) < 0x7f;
+    }
+
+    private BoundSql listKeysSql(
+            String namespace, String prefix, String upper, int limit, int offset) {
+        String select = "SELECT item_key FROM " + storeTableName() + " WHERE namespace_path = ?";
+        // 前缀按字节匹配，分页仍按键列原来的排序规则。
+        String page = " ORDER BY item_key LIMIT ? OFFSET ?";
+        if (prefix.isEmpty()) {
+            return new BoundSql(select + page, namespace, limit, offset);
+        }
         if (upper != null) {
             return new BoundSql(
-                    "SELECT item_key FROM "
-                            + storeTableName()
-                            + " WHERE namespace_path = ?"
-                            + " AND item_key::text COLLATE pg_catalog.\"C\" >= ?"
-                            + " AND item_key::text COLLATE pg_catalog.\"C\" < ?"
-                            + " ORDER BY item_key LIMIT ? OFFSET ?",
-                    namespacePath,
+                    select + " AND " + PREFIX_KEY + " >= ? AND " + PREFIX_KEY + " < ?" + page,
+                    namespace,
                     prefix,
                     upper,
                     limit,
                     offset);
         }
         return new BoundSql(
-                "SELECT item_key FROM "
-                        + storeTableName()
-                        + " WHERE namespace_path = ? AND item_key::text COLLATE pg_catalog.\"C\""
+                select
+                        + " AND "
+                        + PREFIX_KEY
                         + " LIKE ? ESCAPE '"
                         + storeLikeEscapeChar()
                         + "'"
-                        + " ORDER BY item_key LIMIT ? OFFSET ?",
-                namespacePath,
+                        + page,
+                namespace,
                 likePattern(prefix),
                 limit,
                 offset);
-    }
-
-    /**
-     * Exclusive upper bound for the bytewise prefix range, or {@code null} when the bound would
-     * end in a non-ASCII character that not every server encoding can represent.
-     */
-    private static String prefixUpperBound(String prefix) {
-        String upper = KeyPrefixes.upperBound(prefix);
-        return upper != null && upper.charAt(upper.length() - 1) < 0x80 ? upper : null;
     }
 
     @Override

@@ -17,6 +17,9 @@ package io.agentscope.extensions.jdbc.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.dialect.vendor.SqliteDialect;
@@ -28,6 +31,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -84,26 +88,36 @@ class JdbcStoreSqliteTest {
     void listKeysUsesBothKeyBoundsInTheQueryPlan() throws Exception {
         List<String> ns = List.of("ws");
         store.put(ns, "/other/a", Map.of());
-        store.put(ns, "/notes/a", Map.of());
+        store.put(ns, "/😀", Map.of());
+        store.put(ns, "/😀/a", Map.of());
+        store.put(ns, "/😁", Map.of());
         try (Connection c = dataSource.getConnection()) {
-            var bound = new SqliteDialect().storeListKeys(c, "ws\u001f", "/absent/", 1, 0);
-            assertTrue(bound.sql().contains("COLLATE BINARY >= ?"), bound.sql());
-            try (PreparedStatement ps = c.prepareStatement("EXPLAIN QUERY PLAN " + bound.sql())) {
-                for (int i = 0; i < bound.params().size(); i++) {
-                    ps.setObject(i + 1, bound.params().get(i));
-                }
-                try (ResultSet rs = ps.executeQuery()) {
-                    StringBuilder plan = new StringBuilder();
-                    while (rs.next()) {
-                        plan.append(rs.getString(4)).append('\n');
-                    }
-                    String detail = plan.toString();
-                    assertTrue(
-                            detail.contains("namespace_path=?")
-                                    && detail.contains("item_key>?")
-                                    && detail.contains("item_key<?"),
-                            detail);
-                }
+            var statements = new ArrayList<String>();
+            Connection borrowed = mock(Connection.class);
+            when(borrowed.createStatement()).thenAnswer(call -> c.createStatement());
+            when(borrowed.prepareStatement(anyString()))
+                    .thenAnswer(
+                            call -> {
+                                String sql = call.getArgument(0);
+                                statements.add(sql);
+                                return c.prepareStatement(sql);
+                            });
+            DataSource source = mock(DataSource.class);
+            when(source.getConnection()).thenReturn(borrowed);
+            var reader = JdbcStore.builder(source).dialect(new SqliteDialect()).build();
+
+            assertEquals(List.of("/😀", "/😀/a"), reader.listKeys(ns, "/😀", 3, 0));
+            assertEquals(1, statements.size());
+            try (PreparedStatement ps =
+                            c.prepareStatement("EXPLAIN QUERY PLAN " + statements.get(0));
+                    ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                String detail = rs.getString(4);
+                assertTrue(
+                        detail.contains("namespace_path=?")
+                                && detail.contains("item_key>?")
+                                && detail.contains("item_key<?"),
+                        detail);
             }
         }
     }
@@ -116,17 +130,21 @@ class JdbcStoreSqliteTest {
         try (Connection c = utf16.getConnection();
                 Statement st = c.createStatement()) {
             st.execute("PRAGMA encoding = 'UTF-16le'");
+            st.execute(new SqliteDialect().storeCreateTableDdls().get(0));
+        }
+        try (Connection c = utf16.getConnection();
+                Statement st = c.createStatement();
+                ResultSet rs = st.executeQuery("PRAGMA encoding")) {
+            assertTrue(rs.next());
+            assertEquals("UTF-16le", rs.getString(1));
         }
         var utf16Store =
                 JdbcStore.builder(utf16).dialect(AbstractJdbcDialect.from(utf16).build()).build();
         List<String> ns = List.of("ws");
-        utf16Store.put(ns, "/notes/a", Map.of());
-        utf16Store.put(ns, "/notes/b", Map.of());
-        utf16Store.put(ns, "/other/c", Map.of());
+        utf16Store.put(ns, "/ÿ/a", Map.of());
+        utf16Store.put(ns, "/Ā/b", Map.of());
 
-        assertEquals(List.of("/notes/a", "/notes/b"), utf16Store.listKeys(ns, "/notes/", 10, 0));
-        assertEquals(List.of("/notes/a"), utf16Store.listKeys(ns, "/notes/", 1, 0));
-        assertEquals(3, utf16Store.listKeys(ns, "", 10, 0).size());
+        assertEquals(List.of("/ÿ/a"), utf16Store.listKeys(ns, "/ÿ", 10, 0));
     }
 
     @Test

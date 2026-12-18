@@ -259,15 +259,22 @@ public class JdbcStore implements BaseStore {
         if (limit <= 0) {
             return List.of();
         }
+        String ns = namespacePath(namespace);
         String literalPrefix = prefix == null ? "" : prefix;
         List<String> result = new ArrayList<>();
         try (Connection c = dataSource.getConnection()) {
-            String sql = String.format(dialect.getListKeysSql(c, literalPrefix), tableName);
-            try (PreparedStatement ps = c.prepareStatement(sql)) {
-                int page =
-                        dialect.bindListKeysAddress(ps, c, namespacePath(namespace), literalPrefix);
-                ps.setInt(page, limit);
-                ps.setInt(page + 1, Math.max(offset, 0));
+            var query = dialect.listKeysQuery(c, ns, literalPrefix);
+            try (PreparedStatement ps = c.prepareStatement(String.format(query.sql(), tableName))) {
+                int index = 1;
+                for (Object parameter : query.parameters()) {
+                    if (parameter instanceof byte[] bytes) {
+                        ps.setBytes(index++, bytes);
+                    } else {
+                        ps.setObject(index++, parameter);
+                    }
+                }
+                ps.setInt(index++, limit);
+                ps.setInt(index, Math.max(offset, 0));
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
                         result.add(dialect.listedKey(rs));

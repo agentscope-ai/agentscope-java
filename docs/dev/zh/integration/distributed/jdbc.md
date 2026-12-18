@@ -104,15 +104,16 @@ BaseStore store = JdbcStore.builder(dataSource)
 ALTER TABLE agentscope_store ALTER COLUMN item_key TYPE VARCHAR(2048);
 ```
 
-**PostgreSQL 键前缀索引**：`listKeys` 在前缀存在 ASCII 上界时使用字节序范围条件，否则回退到 `LIKE`；`ORDER BY item_key` 仍沿用列自身的排序规则。JDBC 建表 DDL 不会自动创建匹配的表达式索引，请为表手动添加一次（线上表请在事务外执行，并将 `agentscope_store` 替换为实际表名）。该表达式与查询条件一致，也适用于 `item_key` 使用 `citext` 的表。`PostgresDialect` 与 legacy 的 `PostgresJdbcStoreDialect` 都适用：
+**PostgreSQL 键前缀索引**：前缀末字符有 ASCII 后继，或有安全的 Unicode 上界且服务端、客户端均使用 UTF-8 时，`listKeys` 按字节序过滤。其他前缀回退到字面 `LIKE` 匹配。结果仍按键列原有规则排序。两套 JDBC 方言都使用以下表达式索引，包括键列为 `citext` 的表。若没有同样定义的索引，请在事务外执行，并替换成实际表名：
 
 ```sql
-CREATE INDEX CONCURRENTLY IF NOT EXISTS agentscope_store_key_prefix_idx
+CREATE INDEX CONCURRENTLY IF NOT EXISTS agentscope_store_jdbc_key_prefix_idx
     ON agentscope_store (namespace_path, (item_key::text) COLLATE pg_catalog."C");
 ```
 
-**SQLite 键前缀查询**：在 UTF-8 数据库上，前缀存在安全上界时，`listKeys` 使用主键范围
-`item_key COLLATE BINARY >= ? AND item_key COLLATE BINARY < ?`；其他数据库编码仍保留字节比较回退。
+**SQLite 键前缀查询**：UTF-8 数据库在前缀有安全上界时按二进制范围查询，默认复合主键支持该范围。
+如果键列采用 `NOCASE` 等其他排序规则，需要匹配的 `(namespace_path, item_key COLLATE BINARY)`
+索引才能按键缩小扫描范围。其他编码或没有安全上界的前缀仍使用字节比较。
 
 ### 3. JdbcSnapshotSpec
 

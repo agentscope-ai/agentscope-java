@@ -16,20 +16,14 @@
 package io.agentscope.extensions.mysql.store;
 
 import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
-import java.sql.PreparedStatement;
+import java.sql.Connection;
 import java.sql.SQLException;
 import javax.sql.DataSource;
 
-/**
- * PostgreSQL dialect for {@link JdbcStore}.
- *
- * <p>Key listings use a bytewise range predicate when the prefix has an ASCII successor, keeping
- * both key bounds in the index condition even when PostgreSQL reuses a generic prepared plan when
- * the table has the matching expression index
- * {@code (namespace_path, (item_key::text) COLLATE pg_catalog."C")}. Prefixes without such a
- * bound fall back to the escaped {@code LIKE} predicate.
- */
+/** PostgreSQL dialect for {@link JdbcStore}. */
 public class PostgresJdbcStoreDialect implements JdbcStoreDialect {
+
+    private static final String PREFIX_KEY = "item_key::text COLLATE pg_catalog.\"C\"";
 
     private final boolean postgresql;
 
@@ -60,56 +54,45 @@ public class PostgresJdbcStoreDialect implements JdbcStoreDialect {
     }
 
     @Override
-    public String getListKeysSql(String prefix) {
-        if (!postgresql) {
-            return JdbcStoreDialect.super.getListKeysSql(prefix);
-        }
-        String literalPrefix = prefix == null ? "" : prefix;
-        if (literalPrefix.isEmpty()) {
-            return "SELECT item_key FROM %s WHERE namespace_path = ?"
-                    + " ORDER BY item_key LIMIT ? OFFSET ?";
-        }
-        if (prefixUpperBound(literalPrefix) != null) {
-            return "SELECT item_key FROM %s WHERE namespace_path = ?"
-                    + " AND item_key::text COLLATE pg_catalog.\"C\" >= ?"
-                    + " AND item_key::text COLLATE pg_catalog.\"C\" < ?"
-                    + " ORDER BY item_key LIMIT ? OFFSET ?";
-        }
-        return "SELECT item_key FROM %s WHERE namespace_path = ?"
-                + " AND item_key::text COLLATE pg_catalog.\"C\" LIKE ? ESCAPE '"
-                + getLikeEscapeChar()
-                + "'"
-                + " ORDER BY item_key LIMIT ? OFFSET ?";
-    }
-
-    @Override
-    public int bindListKeysAddress(PreparedStatement ps, String namespace, String prefix)
+    public ListKeysQuery listKeysQuery(Connection connection, String namespace, String prefix)
             throws SQLException {
         if (!postgresql) {
-            return JdbcStoreDialect.super.bindListKeysAddress(ps, namespace, prefix);
+            return JdbcStoreDialect.super.listKeysQuery(connection, namespace, prefix);
         }
-        ps.setString(1, namespace);
-        String literalPrefix = prefix == null ? "" : prefix;
-        if (literalPrefix.isEmpty()) {
-            return 2;
+        String select = "SELECT item_key FROM %s WHERE namespace_path = ?";
+        String page = " ORDER BY item_key LIMIT ? OFFSET ?";
+        if (prefix.isEmpty()) {
+            return new ListKeysQuery(select + page, namespace);
         }
-        String upper = prefixUpperBound(literalPrefix);
-        if (upper != null) {
-            ps.setString(2, literalPrefix);
-            ps.setString(3, upper);
-            return 4;
+        String upper = KeyPrefixes.upperBound(prefix);
+        // Unicode 范围需要服务端按 UTF-8 比较，客户端也必须能无损传入上界。
+        if (upper != null && (prefix.charAt(prefix.length() - 1) < 0x7f || isUtf8(connection))) {
+            return new ListKeysQuery(
+                    select + " AND " + PREFIX_KEY + " >= ? AND " + PREFIX_KEY + " < ?" + page,
+                    namespace,
+                    prefix,
+                    upper);
         }
-        ps.setString(2, listKeysPrefixParameter(literalPrefix));
-        return 3;
+        return new ListKeysQuery(
+                select
+                        + " AND "
+                        + PREFIX_KEY
+                        + " LIKE ? ESCAPE '"
+                        + getLikeEscapeChar()
+                        + "'"
+                        + page,
+                namespace,
+                listKeysPrefixParameter(prefix));
     }
 
-    /**
-     * Exclusive upper bound for the bytewise prefix range, or {@code null} when the bound would
-     * end in a non-ASCII character that not every server encoding can represent.
-     */
-    private static String prefixUpperBound(String prefix) {
-        String upper = KeyPrefixes.upperBound(prefix);
-        return upper != null && upper.charAt(upper.length() - 1) < 0x80 ? upper : null;
+    private static boolean isUtf8(Connection connection) throws SQLException {
+        try (var statement = connection.createStatement();
+                var row =
+                        statement.executeQuery(
+                                "SELECT current_setting('server_encoding') = 'UTF8'"
+                                        + " AND current_setting('client_encoding') = 'UTF8'")) {
+            return row.next() && row.getBoolean(1);
+        }
     }
 
     @Override
