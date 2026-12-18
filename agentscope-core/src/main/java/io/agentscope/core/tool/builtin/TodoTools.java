@@ -29,11 +29,15 @@ import io.agentscope.core.tool.ToolParam;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Built-in task-list tool that lets the agent maintain a structured todo list for the current
@@ -130,16 +134,21 @@ public class TodoTools {
 
         TaskContextState ctx = state.getTasksContext();
         TaskContextState snapshot = ctx.snapshot();
-        // Preserve ids/created_at for tasks whose content matches an existing one (best-effort),
-        // so stable identifiers survive across full-list rewrites.
-        Map<String, Task> byContent = new LinkedHashMap<>();
+        // Preserve ids/created_at/metadata for tasks whose content matches an existing one
+        // (FIFO per subject so duplicate subjects never collide on the same ID).
+        Map<String, Deque<Task>> byContent = new LinkedHashMap<>();
         for (Task existing : snapshot.getTasks()) {
-            byContent.putIfAbsent(existing.getSubject(), existing);
+            byContent
+                    .computeIfAbsent(existing.getSubject(), k -> new ArrayDeque<>())
+                    .addLast(existing);
         }
 
         List<Task> rebuilt = new ArrayList<>(items.size());
+        Set<String> survivingIds = new LinkedHashSet<>();
+        Set<String> completedIds = new LinkedHashSet<>();
         for (NormalizedTodo item : items) {
-            Task prior = byContent.get(item.content());
+            Deque<Task> queue = byContent.get(item.content());
+            Task prior = queue == null ? null : queue.pollFirst();
             Map<String, Object> metadata = new LinkedHashMap<>();
             if (prior != null && prior.getMetadata() != null) {
                 metadata.putAll(prior.getMetadata());
@@ -150,13 +159,80 @@ public class TodoTools {
             Task.Builder b =
                     Task.builder()
                             .subject(item.content())
-                            .description(item.content())
+                            .description(
+                                    prior != null && prior.getDescription() != null
+                                            ? prior.getDescription()
+                                            : item.content())
                             .state(item.state())
                             .metadata(metadata.isEmpty() ? null : metadata);
             if (prior != null) {
-                b.id(prior.getId()).createdAt(prior.getCreatedAt());
+                b.id(prior.getId())
+                        .createdAt(prior.getCreatedAt())
+                        .owner(prior.getOwner())
+                        .blocks(prior.getBlocks())
+                        .blockedBy(prior.getBlockedBy());
             }
-            rebuilt.add(b.build());
+            Task task = b.build();
+            survivingIds.add(task.getId());
+            if (task.getState() == Task.State.COMPLETED) {
+                completedIds.add(task.getId());
+            }
+            rebuilt.add(task);
+        }
+
+        // Prune dependency references to removed tasks, auto-unblock tasks whose blockers
+        // completed, and restore blockedBy when a completed blocker is reopened.
+        Map<String, List<String>> activeBlockersByTarget = new LinkedHashMap<>();
+        for (Task t : rebuilt) {
+            if (t.getState() == Task.State.COMPLETED || t.getBlocks().isEmpty()) {
+                continue;
+            }
+            for (String blockedId : t.getBlocks()) {
+                if (survivingIds.contains(blockedId)) {
+                    activeBlockersByTarget
+                            .computeIfAbsent(blockedId, k -> new ArrayList<>())
+                            .add(t.getId());
+                }
+            }
+        }
+
+        for (int i = 0; i < rebuilt.size(); i++) {
+            Task t = rebuilt.get(i);
+            List<String> activeBlockers = activeBlockersByTarget.getOrDefault(t.getId(), List.of());
+            if (t.getBlocks().isEmpty() && t.getBlockedBy().isEmpty() && activeBlockers.isEmpty()) {
+                continue;
+            }
+            List<String> filteredBlocks =
+                    t.getBlocks().stream().filter(survivingIds::contains).toList();
+            List<String> filteredBlockedBy = new ArrayList<>();
+            for (String id : t.getBlockedBy()) {
+                if (survivingIds.contains(id)
+                        && !completedIds.contains(id)
+                        && !filteredBlockedBy.contains(id)) {
+                    filteredBlockedBy.add(id);
+                }
+            }
+            for (String blockerId : activeBlockers) {
+                if (!filteredBlockedBy.contains(blockerId)) {
+                    filteredBlockedBy.add(blockerId);
+                }
+            }
+            if (!filteredBlocks.equals(t.getBlocks())
+                    || !filteredBlockedBy.equals(t.getBlockedBy())) {
+                rebuilt.set(
+                        i,
+                        Task.builder()
+                                .id(t.getId())
+                                .createdAt(t.getCreatedAt())
+                                .subject(t.getSubject())
+                                .description(t.getDescription())
+                                .state(t.getState())
+                                .owner(t.getOwner())
+                                .metadata(t.getMetadata().isEmpty() ? null : t.getMetadata())
+                                .blocks(filteredBlocks)
+                                .blockedBy(filteredBlockedBy)
+                                .build());
+            }
         }
 
         ctx.replaceTasks(rebuilt, snapshot.getRevision());
