@@ -22,8 +22,11 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.model.GenerateOptions;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Internal prompt-caching metadata protocol shared between Harness and model extensions. */
 public final class PromptCacheMetadata {
@@ -50,7 +53,53 @@ public final class PromptCacheMetadata {
                                         msg ->
                                                 msg != null
                                                         && msg.getRole() != MsgRole.SYSTEM
-                                                        && Boolean.TRUE.equals(directive(msg))));
+                                                        && (Boolean.TRUE.equals(directive(msg))
+                                                                || !resolveBreakpointBlocks(msg)
+                                                                        .isEmpty())));
+    }
+
+    /**
+     * Resolves valid block-level cache breakpoint indices from {@link
+     * MessageMetadataKeys#CACHE_BREAKPOINT_BLOCKS}.
+     */
+    public static Set<Integer> resolveBreakpointBlocks(Msg msg) {
+        if (msg == null || msg.getMetadata() == null) {
+            return Set.of();
+        }
+        Object raw = msg.getMetadata().get(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS);
+        int size = msg.getContent() == null ? 0 : msg.getContent().size();
+        if (raw instanceof Number num) {
+            int index = num.intValue();
+            return index >= 0 && index < size && num.doubleValue() == index
+                    ? Set.of(index)
+                    : Set.of();
+        }
+        if (raw instanceof Collection<?> values && !values.isEmpty()) {
+            Set<Integer> indices = new LinkedHashSet<>();
+            for (Object value : values) {
+                if (value instanceof Number num) {
+                    int index = num.intValue();
+                    if (index >= 0 && index < size && num.doubleValue() == index) {
+                        indices.add(index);
+                    }
+                }
+            }
+            return indices.isEmpty() ? Set.of() : indices;
+        }
+        return Set.of();
+    }
+
+    /** Returns true if any message in the list declares block-level cache breakpoints. */
+    public static boolean hasAnyBlockBreakpoints(List<Msg> messages) {
+        if (messages == null) {
+            return false;
+        }
+        for (Msg msg : messages) {
+            if (!resolveBreakpointBlocks(msg).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static Boolean projectionDirective(Msg msg, boolean preserveBoundaries) {

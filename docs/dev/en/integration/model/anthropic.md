@@ -141,6 +141,53 @@ construction to fail with an `IllegalArgumentException`.
 Configure authentication through the builder rather than `GenerateOptions.additionalHeaders`,
 because the SDK owns these authentication headers.
 
+## Explicit prompt caching
+
+`AnthropicChatModel` supports explicit prompt caching for Claude models and Anthropic-compatible endpoints such as Alibaba Cloud Bailian Qwen4 (`/apps/anthropic`):
+
+```java
+import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.PromptCacheConfig;
+import io.agentscope.core.model.PromptCacheTtl;
+import io.agentscope.extensions.model.anthropic.AnthropicChatModel;
+import java.util.List;
+import java.util.Map;
+
+AnthropicChatModel model =
+        AnthropicChatModel.builder()
+                .apiKey(System.getenv("DASHSCOPE_API_KEY"))
+                .baseUrl("https://<WorkspaceId>.cn-beijing.maas.aliyuncs.com/apps/anthropic")
+                .modelName("qwen4-max")
+                .stream(true)
+                .defaultOptions(
+                        GenerateOptions.builder()
+                                .promptCache(PromptCacheConfig.autoCache(PromptCacheTtl.ONE_HOUR))
+                                .build())
+                .build();
+
+Msg systemMsg =
+        Msg.builder()
+                .role(MsgRole.SYSTEM)
+                .content(
+                        List.of(
+                                TextBlock.builder().text(stableInstructions).build(),
+                                TextBlock.builder().text(perRequestNote).build()))
+                .metadata(Map.of(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0)))
+                .build();
+```
+
+Protocol details:
+- **Auto-cache**: `PromptCacheConfig.autoCache(...)` sets top-level `cache_control: {"type": "ephemeral", ...}` with an optional `"5m"` / `"1h"` `ttl` (omitted when using the default `5m`). Providing `additionalBodyParams("cache_control", ...)` overrides the generated top-level `cache_control`.
+- **Provider-managed automatic caching**: The service places the request-level automatic breakpoint even when the final message has `CACHE_CONTROL = false`. The opt-out applies to the SDK’s legacy automatic strategy.
+- **Manual breakpoints**: `MessageMetadataKeys.CACHE_CONTROL` (`true`) and `MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS` add block-level `cache_control` across system prompts, user/assistant messages, client tool-result batches, and `AnthropicMultiAgentFormatter` conversations.
+- **Per-request TTL isolation**: `PromptCacheTtl` configured in `GenerateOptions.promptCache` is resolved per request without mutating shared formatter state, overriding model-level `.cacheTtl(...)` safely across concurrent calls.
+- **Usage breakdown**: non-streaming and streaming (`message_start` / `message_delta`) parsers map `cache_read_input_tokens`, `cache_creation_input_tokens`, and `cache_creation.{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}` into `ChatUsage` without double-counting `prompt_tokens_details.cached_tokens`.
+- **Legacy compatibility**: `GenerateOptions.cacheControl(true)` continues to tag system, tools, and the trailing message automatically (unless opted out with `MessageMetadataKeys.CACHE_CONTROL = false`), and cannot be combined with `GenerateOptions.promptCache(...)`. See [Model](/dev/en/docs/building-blocks/model) for cross-protocol limits.
+
 ## Spring Boot
 
 Spring Boot applications can use the Anthropic starter:

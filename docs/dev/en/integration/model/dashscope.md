@@ -47,6 +47,12 @@ DashScopeChatModel model = DashScopeChatModel.builder()
     .build();
 ```
 
+## Prompt caching
+
+`DashScopeChatModel` targets the native DashScope API (`/api/v1/services/aigc/...`) and continues to support legacy ephemeral `cache_control` content-part marking via `GenerateOptions.cacheControl(true)` and `MessageMetadataKeys.CACHE_CONTROL`.
+
+Alibaba Cloud Bailian's Qwen4 explicit caching features (`prompt_cache_options`, automatic end-of-input caching, and `1h` TTL) are only documented for the three compatible endpoints, not the DashScope native protocol. Passing a non-empty `GenerateOptions.promptCache(...)` to `DashScopeChatModel` fails fast with an `IllegalArgumentException`; use [OpenAI](/dev/en/integration/model/openai), [OpenAI Official](/dev/en/integration/model/openai-official), or [Anthropic](/dev/en/integration/model/anthropic) for Qwen4 explicit prefix caching.
+
 ## Spring Boot
 
 Spring Boot applications can use the DashScope starter:

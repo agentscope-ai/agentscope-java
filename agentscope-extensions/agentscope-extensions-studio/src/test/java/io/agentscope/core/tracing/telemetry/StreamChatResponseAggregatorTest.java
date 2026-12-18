@@ -95,6 +95,8 @@ class StreamChatResponseAggregatorTest {
                                             .outputTokens(i * 20)
                                             .cachedTokens(i * 10)
                                             .cacheCreationTokens(i * 3)
+                                            .cacheCreation5mTokens(i * 2)
+                                            .cacheCreation1hTokens(i * 4)
                                             .reasoningTokens(i * 5)
                                             .toolUsePromptTokens(i * 7)
                                             .time(i * 0.5)
@@ -105,6 +107,8 @@ class StreamChatResponseAggregatorTest {
         ChatResponse response = agg.getResponse();
         assertEquals(30, response.getUsage().getCachedTokens());
         assertEquals(9, response.getUsage().getCacheCreationTokens());
+        assertEquals(6, response.getUsage().getCacheCreation5mTokens());
+        assertEquals(12, response.getUsage().getCacheCreation1hTokens());
         assertEquals(15, response.getUsage().getReasoningTokens());
         assertEquals(21, response.getUsage().getToolUsePromptTokens());
     }

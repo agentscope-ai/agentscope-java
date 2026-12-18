@@ -30,6 +30,7 @@ import java.time.Instant;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -51,6 +52,7 @@ public abstract class OpenAIBaseFormatter
     private static final Logger log = LoggerFactory.getLogger(OpenAIBaseFormatter.class);
 
     private static final Map<String, String> EPHEMERAL_CACHE_CONTROL = Map.of("type", "ephemeral");
+    static final Map<String, String> EXPLICIT_CACHE_BREAKPOINT = Map.of("mode", "explicit");
     private static final int MAX_CACHE_MARKERS = 4;
 
     protected final OpenAIMessageConverter messageConverter;
@@ -180,8 +182,81 @@ public abstract class OpenAIBaseFormatter
 
     static void setCacheControlOnContent(OpenAIMessage message) {
         OpenAIContentPart lastPart = getOrCreateLastContentPart(message);
-        if (lastPart != null && lastPart.getCacheControl() == null) {
+        if (lastPart != null
+                && lastPart.getCacheControl() == null
+                && lastPart.getPromptCacheBreakpoint() == null) {
             lastPart.setCacheControl(EPHEMERAL_CACHE_CONTROL);
+        }
+    }
+
+    static void setPromptCacheBreakpointOnContent(OpenAIMessage message) {
+        OpenAIContentPart lastPart = getOrCreateLastContentPart(message);
+        if (lastPart == null) {
+            throw new IllegalStateException(
+                    "Cannot place prompt_cache_breakpoint on a message without a content part");
+        }
+        lastPart.setCacheControl(null);
+        lastPart.setPromptCacheBreakpoint(EXPLICIT_CACHE_BREAKPOINT);
+    }
+
+    static Set<Integer> resolveBreakpointBlocks(Msg msg) {
+        return PromptCacheMetadata.resolveBreakpointBlocks(msg);
+    }
+
+    static boolean hasAnyBlockBreakpoints(List<Msg> msgs) {
+        return PromptCacheMetadata.hasAnyBlockBreakpoints(msgs);
+    }
+
+    static void validateCacheOptions(GenerateOptions options) {
+        if (options != null
+                && Boolean.TRUE.equals(options.getCacheControl())
+                && options.getPromptCache() != null
+                && !options.getPromptCache().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "GenerateOptions.cacheControl(true) cannot be combined with"
+                            + " GenerateOptions.promptCache(...)");
+        }
+    }
+
+    static boolean shouldUsePromptCacheBreakpoint(List<Msg> msgs, GenerateOptions options) {
+        if (options != null && Boolean.TRUE.equals(options.getCacheControl())) {
+            return false;
+        }
+        if (options != null) {
+            if (options.getPromptCache() != null && !options.getPromptCache().isEmpty()) {
+                return true;
+            }
+            if (options.getAdditionalBodyParams() != null
+                    && options.getAdditionalBodyParams().containsKey("prompt_cache_options")) {
+                return true;
+            }
+        }
+        return hasAnyBlockBreakpoints(msgs);
+    }
+
+    static void normalizeCacheMarkers(
+            List<OpenAIMessage> messages, boolean usePromptCacheBreakpoint) {
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        for (OpenAIMessage message : messages) {
+            if (message == null || !(message.getContent() instanceof List<?> parts)) {
+                continue;
+            }
+            for (Object partObj : parts) {
+                if (!(partObj instanceof OpenAIContentPart part)) {
+                    continue;
+                }
+                if (usePromptCacheBreakpoint) {
+                    if (part.getCacheControl() != null || part.getPromptCacheBreakpoint() != null) {
+                        part.setCacheControl(null);
+                        part.setPromptCacheBreakpoint(EXPLICIT_CACHE_BREAKPOINT);
+                    }
+                } else if (part.getPromptCacheBreakpoint() != null) {
+                    part.setPromptCacheBreakpoint(null);
+                    part.setCacheControl(EPHEMERAL_CACHE_CONTROL);
+                }
+            }
         }
     }
 
@@ -292,7 +367,8 @@ public abstract class OpenAIBaseFormatter
             if (content instanceof List<?> parts) {
                 for (Object part : parts) {
                     if (part instanceof OpenAIContentPart contentPart
-                            && contentPart.getCacheControl() != null) {
+                            && (contentPart.getCacheControl() != null
+                                    || contentPart.getPromptCacheBreakpoint() != null)) {
                         count++;
                     }
                 }

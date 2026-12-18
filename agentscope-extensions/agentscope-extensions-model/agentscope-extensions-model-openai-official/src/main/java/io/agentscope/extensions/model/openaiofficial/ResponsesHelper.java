@@ -15,6 +15,8 @@
  */
 package io.agentscope.extensions.model.openaiofficial;
 
+import com.openai.core.JsonField;
+import com.openai.core.JsonValue;
 import com.openai.models.responses.Response;
 import com.openai.models.responses.ResponseError;
 import com.openai.models.responses.ResponseOutputItem;
@@ -83,7 +85,40 @@ final class ResponsesHelper {
             metadata.put(OpenAIOfficialConstants.MD_RESPONSE_CITATIONS, citations);
         }
 
+        Optional<Response.PromptCacheOptions> promptCacheOptions =
+                response._promptCacheOptions().asKnown();
+        if (promptCacheOptions.isPresent()) {
+            Response.PromptCacheOptions opts = promptCacheOptions.get();
+            Map<String, String> cacheOptsMap = new LinkedHashMap<>();
+            String mode =
+                    readJsonFieldString(opts._mode(), Response.PromptCacheOptions.Mode::asString);
+            if (mode != null && !mode.isBlank()) {
+                cacheOptsMap.put("mode", mode);
+            }
+            String ttl =
+                    readJsonFieldString(opts._ttl(), Response.PromptCacheOptions.Ttl::asString);
+            if (ttl != null && !ttl.isBlank()) {
+                cacheOptsMap.put("ttl", ttl);
+            }
+            if (!cacheOptsMap.isEmpty()) {
+                metadata.put(
+                        OpenAIOfficialConstants.MD_RESPONSE_PROMPT_CACHE_OPTIONS, cacheOptsMap);
+            }
+        }
+
         return metadata;
+    }
+
+    private static <T> String readJsonFieldString(
+            JsonField<T> field, java.util.function.Function<T, String> extractor) {
+        if (field == null || field.isMissing() || field.isNull()) {
+            return null;
+        }
+        try {
+            return field.asKnown().map(extractor).orElseGet(() -> field.asString().orElse(null));
+        } catch (RuntimeException ignored) {
+            return field.asString().orElse(null);
+        }
     }
 
     private static List<Map<String, Object>> extractCitations(Response response) {
@@ -169,6 +204,20 @@ final class ResponsesHelper {
                         .inputTokensDetails()
                         .flatMap(details -> details.cacheWriteTokens())
                         .orElse(0L);
+        long cacheCreation5m = 0L;
+        long cacheCreation1h = 0L;
+        Optional<ResponseUsage.InputTokensDetails.CacheWriteTokensDetails> writeDetailsOpt =
+                respUsage
+                        .inputTokensDetails()
+                        .flatMap(details -> details._cacheWriteTokensDetails().asKnown());
+        if (writeDetailsOpt.isPresent()) {
+            Map<String, JsonValue> allProperties = writeDetailsOpt.get()._allProperties();
+            cacheCreation5m = orZeroNumber(allProperties.get("ttl_5m_tokens"));
+            cacheCreation1h = orZeroNumber(allProperties.get("ttl_1h_tokens"));
+        }
+        if (cacheCreationTokens == 0L && (cacheCreation5m > 0L || cacheCreation1h > 0L)) {
+            cacheCreationTokens = cacheCreation5m + cacheCreation1h;
+        }
         long reasoningTokens =
                 respUsage
                         .outputTokensDetails()
@@ -182,8 +231,21 @@ final class ResponsesHelper {
                 .outputTokens((int) outputTokens)
                 .cachedTokens((int) cachedTokens)
                 .cacheCreationTokens((int) cacheCreationTokens)
+                .cacheCreation5mTokens((int) cacheCreation5m)
+                .cacheCreation1hTokens((int) cacheCreation1h)
                 .reasoningTokens((int) reasoningTokens)
                 .time(time)
                 .build();
+    }
+
+    private static long orZeroNumber(JsonValue value) {
+        if (value == null || value.isMissing() || value.isNull()) {
+            return 0L;
+        }
+        Optional<?> numOpt = value.asNumber();
+        if (numOpt != null && numOpt.isPresent() && numOpt.get() instanceof Number num) {
+            return num.longValue();
+        }
+        return 0L;
     }
 }
