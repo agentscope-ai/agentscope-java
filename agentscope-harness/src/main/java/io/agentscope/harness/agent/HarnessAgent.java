@@ -39,6 +39,7 @@ import io.agentscope.core.journal.ThreadRecovery;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.middleware.ActivePointsResolver;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.TaskReminderMiddleware;
 import io.agentscope.core.model.ExecutionConfig;
@@ -112,6 +113,7 @@ import io.agentscope.harness.agent.middleware.TeamsMiddleware;
 import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
 import io.agentscope.harness.agent.middleware.WorkspaceContextMiddleware;
 import io.agentscope.harness.agent.observation.StateStoreActionObserver;
+import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.sandbox.SandboxExecutionGuard;
 import io.agentscope.harness.agent.sandbox.SandboxManager;
@@ -220,6 +222,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     private final SandboxContext defaultSandboxContext;
     private final CompactionMiddleware compactionHook;
     private final SandboxLifecycleMiddleware sandboxLifecycleMw;
+    private final boolean sandboxLifecycleFromUser;
 
     /** Per-user grant resolver; {@code null} = no trimming at the harness layer. */
     private final CapabilityResolver capabilityResolver;
@@ -257,6 +260,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             SandboxContext defaultSandboxContext,
             CompactionMiddleware compactionHook,
             SandboxLifecycleMiddleware sandboxLifecycleMw,
+            boolean sandboxLifecycleFromUser,
             CapabilityResolver capabilityResolver,
             List<AgentSkillRepository> skillRepositories,
             PlanModeManager planModeManager,
@@ -277,6 +281,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         this.defaultSandboxContext = defaultSandboxContext;
         this.compactionHook = compactionHook;
         this.sandboxLifecycleMw = sandboxLifecycleMw;
+        this.sandboxLifecycleFromUser = sandboxLifecycleFromUser;
         this.capabilityResolver = capabilityResolver;
         this.skillRepositories =
                 skillRepositories != null ? List.copyOf(skillRepositories) : List.of();
@@ -1218,19 +1223,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
     private Mono<Msg> wrappedCall(
             RuntimeContext effective, Function<RuntimeContext, Mono<Msg>> inner) {
         return Mono.using(
-                        () -> {
-                            RuntimeContext eff = prepareCapabilitySurface(effective);
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.acquireForCall(eff);
-                            }
-                            return eff;
-                        },
-                        inner,
-                        eff -> {
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.releaseForCall(eff);
-                            }
-                        })
+                        () -> beginSandboxCall(effective),
+                        call -> inner.apply(call.context()),
+                        this::endSandboxCall)
                 .contextWrite(InboxMiddleware::retainSubagentTaskHints);
     }
 
@@ -1242,39 +1237,94 @@ public class HarnessAgent implements Agent, AutoCloseable {
     private Flux<Event> wrappedStream(
             RuntimeContext effective, Function<RuntimeContext, Flux<Event>> inner) {
         return Flux.using(
-                        () -> {
-                            RuntimeContext eff = prepareCapabilitySurface(effective);
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.acquireForCall(eff);
-                            }
-                            return eff;
-                        },
-                        eff -> inner.apply(eff),
-                        eff -> {
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.releaseForCall(eff);
-                            }
-                        })
+                        () -> beginSandboxCall(effective),
+                        call -> inner.apply(call.context()),
+                        this::endSandboxCall)
                 .contextWrite(InboxMiddleware::retainSubagentTaskHints);
     }
 
     private Flux<AgentEvent> wrappedStreamEvents(
             RuntimeContext effective, Function<RuntimeContext, Flux<AgentEvent>> inner) {
         return Flux.using(
-                        () -> {
-                            RuntimeContext eff = prepareCapabilitySurface(effective);
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.acquireForCall(eff);
-                            }
-                            return eff;
-                        },
-                        eff -> inner.apply(eff),
-                        eff -> {
-                            if (sandboxLifecycleMw != null) {
-                                sandboxLifecycleMw.releaseForCall(eff);
-                            }
-                        })
+                        () -> beginSandboxCall(effective),
+                        call -> inner.apply(call.context()),
+                        this::endSandboxCall)
                 .contextWrite(InboxMiddleware::retainSubagentTaskHints);
+    }
+
+    /** Per-call sandbox ownership: only a binding acquired here is released here. */
+    private record SandboxCall(
+            RuntimeContext context,
+            boolean ownsSandbox,
+            SandboxAcquireResult acquiredBinding,
+            SandboxAcquireResult priorBinding) {}
+
+    private SandboxCall beginSandboxCall(RuntimeContext effective) {
+        RuntimeContext prepared = prepareCapabilitySurface(effective);
+        if (sandboxLifecycleMw == null) {
+            return new SandboxCall(prepared, false, null, null);
+        }
+        // A per-subscription copy keeps concurrent subscriptions on a shared context from
+        // interleaving their sandbox bindings.
+        RuntimeContext eff = RuntimeContext.builder(prepared).build();
+        if (!sandboxLifecycleFromUser) {
+            sandboxLifecycleMw.acquireForCall(eff);
+            return new SandboxCall(eff, true, null, null);
+        }
+        // A caller may already have bound a live sandbox around this call; acquiring again would
+        // overwrite that binding and leak the previous lease. A released binding left on a
+        // reused context does not count — this call needs its own acquisition.
+        SandboxAcquireResult existing = eff.get(SandboxAcquireResult.class);
+        boolean ownsSandbox = existing == null || existing.isReleased();
+        if (ownsSandbox) {
+            sandboxLifecycleMw.acquireForCall(eff);
+        }
+        SandboxAcquireResult acquired = ownsSandbox ? eff.get(SandboxAcquireResult.class) : null;
+        return new SandboxCall(eff, ownsSandbox, acquired, existing);
+    }
+
+    private void endSandboxCall(SandboxCall call) {
+        if (!call.ownsSandbox() || sandboxLifecycleMw == null) {
+            return;
+        }
+        RuntimeContext ctx = call.context();
+        if (!sandboxLifecycleFromUser) {
+            sandboxLifecycleMw.releaseForCall(ctx);
+            return;
+        }
+        SandboxAcquireResult owned = call.acquiredBinding();
+        SandboxAcquireResult current = ctx.get(SandboxAcquireResult.class);
+        if (owned != null && owned != call.priorBinding()) {
+            if (current == owned) {
+                sandboxLifecycleMw.releaseForCall(ctx);
+                return;
+            }
+            // A user hook rebound the context during the call: release our exact acquired
+            // binding, then restore whatever is currently bound.
+            ctx.put(SandboxAcquireResult.class, owned);
+            try {
+                sandboxLifecycleMw.releaseForCall(ctx);
+            } finally {
+                SandboxAcquireResult after = ctx.get(SandboxAcquireResult.class);
+                if (after == owned || after == null) {
+                    ctx.put(SandboxAcquireResult.class, current);
+                }
+            }
+            return;
+        }
+        // No fresh binding owned by this call is exposed (middleware tracks its lease elsewhere,
+        // or a foreign/stale binding is present). Hide whatever is bound while invoking release
+        // so it can neither be released nor block the hook, then restore it.
+        if (current != null) {
+            ctx.put(SandboxAcquireResult.class, null);
+        }
+        try {
+            sandboxLifecycleMw.releaseForCall(ctx);
+        } finally {
+            if (current != null && ctx.get(SandboxAcquireResult.class) == null) {
+                ctx.put(SandboxAcquireResult.class, current);
+            }
+        }
     }
 
     /**
@@ -2020,6 +2070,22 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 }
             }
             return this;
+        }
+
+        private List<SandboxLifecycleMiddleware> userSandboxLifecycleMiddlewares() {
+            List<SandboxLifecycleMiddleware> matches = new ArrayList<>();
+            for (MiddlewareBase middleware : middlewares) {
+                if (middleware instanceof SandboxLifecycleMiddleware) {
+                    if (ActivePointsResolver.resolve(middleware).isEmpty()) {
+                        matches.add((SandboxLifecycleMiddleware) middleware);
+                    } else {
+                        log.warn(
+                                "User SandboxLifecycleMiddleware declares active middleware points;"
+                                        + " leaving its sandbox lifecycle to its own hooks");
+                    }
+                }
+            }
+            return matches;
         }
 
         private static List<MiddlewareBase> filterCopyableMiddlewares(
@@ -3032,6 +3098,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
             // ---- Sandbox integration ----
             SandboxLifecycleMiddleware sandboxLifecycleMw = null;
+            boolean addSandboxLifecycleMw = false;
             SandboxContext defaultSandboxContext = null;
             SandboxBackedFilesystem capturedSandboxFs = null;
             if (sandboxFilesystemSpec != null) {
@@ -3092,8 +3159,29 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 executionGuard);
                 sandboxLifecycleMw =
                         new SandboxLifecycleMiddleware(sandboxManager, capturedSandboxFs);
+                addSandboxLifecycleMw = true;
             } else if (!filesystemRoutes.isEmpty()) {
                 filesystem = withFilesystemRoutes(filesystem, filesystemRoutes);
+            }
+            List<SandboxLifecycleMiddleware> userLifecycleMws = userSandboxLifecycleMiddlewares();
+            boolean sandboxLifecycleFromUser = false;
+            if (sandboxLifecycleMw == null) {
+                // A middleware registered through builder.middleware() is already in the inner
+                // chain but has no active points; wrapped calls must still drive its acquire and
+                // release hooks, like the lifecycle middleware built from a filesystem spec.
+                if (!userLifecycleMws.isEmpty()) {
+                    sandboxLifecycleMw = userLifecycleMws.get(0);
+                    sandboxLifecycleFromUser = true;
+                }
+                if (userLifecycleMws.size() > 1) {
+                    log.warn(
+                            "Multiple user-registered SandboxLifecycleMiddleware instances found;"
+                                    + " only the first one drives wrapped-call sandbox lifecycle");
+                }
+            } else if (!userLifecycleMws.isEmpty()) {
+                log.warn(
+                        "SandboxLifecycleMiddleware registered via middleware() is shadowed by the"
+                                + " sandbox filesystem spec; its lifecycle hooks will not run");
             }
             WorkspaceManager wsManager =
                     new WorkspaceManager(resolvedWorkspace, filesystem, workspaceIndex, nsFactory);
@@ -3154,7 +3242,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
             // ---- Middlewares ----
             inner.middleware(new ContextConventionsMiddleware());
-            if (sandboxLifecycleMw != null) {
+            if (addSandboxLifecycleMw) {
                 inner.middleware(sandboxLifecycleMw);
             }
             if (agentTracingLogEnabled) {
@@ -3574,10 +3662,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 // that MarketplaceStager materialises from database-backed repositories. The
                 // projection-aware variant also narrows the projected cache subtree to this
                 // call's granted skills — residue staged under earlier, wider grants stays on
-                // disk but no longer enters the sandbox.
-                if (sandboxLifecycleMw != null && stager != null) {
+                // disk but no longer enters the sandbox. Only the harness-owned middleware is
+                // wired: a user-supplied instance may carry its own callback or be shared.
+                if (addSandboxLifecycleMw && stager != null) {
                     sandboxLifecycleMw.setProjectionAwareBeforeStart(
                             skillMiddleware::prestageForProjection);
+                } else if (sandboxLifecycleMw != null && stager != null) {
+                    log.warn(
+                            "Pre-start skill staging is unavailable for the user-supplied"
+                                    + " SandboxLifecycleMiddleware; .skills-cache is staged only"
+                                    + " when the system prompt is built");
                 }
             } else if (disableDynamicSkills) {
                 // No composed repositories exist, but preserve the explicit core opt-out.
@@ -3625,6 +3719,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     defaultSandboxContext,
                     compactionHook,
                     sandboxLifecycleMw,
+                    sandboxLifecycleFromUser,
                     capabilityResolver,
                     orderedSkillRepos,
                     planModeManager,
