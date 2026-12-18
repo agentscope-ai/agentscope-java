@@ -109,6 +109,26 @@ public class SchemaOnlyTool extends ToolBase {
             Map<String, Object> parameters,
             Boolean strict,
             Boolean deferLoading) {
+        this(name, description, parameters, strict, deferLoading, null);
+    }
+
+    /**
+     * Creates an external tool with an optional schema for result metadata.
+     *
+     * @param name tool name
+     * @param description tool description
+     * @param parameters JSON Schema for input parameters
+     * @param strict provider strictness preference, or null
+     * @param deferLoading deferred loading preference, or null
+     * @param metadataSchema JSON Schema for externally returned metadata, or null
+     */
+    public SchemaOnlyTool(
+            String name,
+            String description,
+            Map<String, Object> parameters,
+            Boolean strict,
+            Boolean deferLoading,
+            Map<String, Object> metadataSchema) {
         super(
                 ToolBase.builder()
                         .name(Objects.requireNonNull(name, "name cannot be null"))
@@ -119,6 +139,7 @@ public class SchemaOnlyTool extends ToolBase {
                                         ? Collections.unmodifiableMap(
                                                 new LinkedHashMap<>(parameters))
                                         : Collections.emptyMap())
+                        .metadataSchema(metadataSchema)
                         .externalTool(true)
                         .readOnly(false)
                         .concurrencySafe(true));
