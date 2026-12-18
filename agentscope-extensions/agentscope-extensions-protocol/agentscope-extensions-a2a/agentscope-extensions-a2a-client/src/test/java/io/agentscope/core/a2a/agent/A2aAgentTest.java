@@ -1115,6 +1115,13 @@ public class A2aAgentTest {
             callA.dispose();
             callB.dispose();
         }
+        // Closing the interrupted session must not send a second cancellation for task-a.
+        verify(a2aClient, timeout(5000).times(2)).close();
+        ArgumentCaptor<CancelTaskParams> all = ArgumentCaptor.forClass(CancelTaskParams.class);
+        verify(a2aClient, times(2)).cancelTask(all.capture(), eq(null));
+        assertEquals(
+                List.of("task-a", "task-b"),
+                all.getAllValues().stream().map(CancelTaskParams::id).toList());
     }
 
     @Test

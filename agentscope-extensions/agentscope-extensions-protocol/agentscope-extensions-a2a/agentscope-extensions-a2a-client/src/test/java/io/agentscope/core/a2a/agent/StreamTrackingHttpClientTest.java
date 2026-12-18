@@ -93,6 +93,26 @@ class StreamTrackingHttpClientTest {
     }
 
     @Test
+    void cancelsStreamEvenIfCleanupRunsBeforePostReturns() throws Exception {
+        A2AHttpClient delegate = mock(A2AHttpClient.class);
+        A2AHttpClient.PostBuilder post = mock(A2AHttpClient.PostBuilder.class);
+        when(delegate.createPost()).thenReturn(post);
+        StreamTrackingHttpClient client = new StreamTrackingHttpClient(delegate);
+        CompletableFuture<Void> stream = new CompletableFuture<>();
+        when(post.postAsyncSSE(any(), any(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            // A 0.3 task can ask for input before the HTTP client publishes the
+                            // future.
+                            client.cancelStreams();
+                            return stream;
+                        });
+
+        client.createPost().postAsyncSSE(event -> {}, error -> {}, () -> {});
+        assertTrue(stream.isCancelled());
+    }
+
+    @Test
     @DisplayName("Should pass the requests to the delegate and forget ended streams")
     void testDelegatesRequests() throws Exception {
         A2AHttpClient delegate = mock(A2AHttpClient.class);
