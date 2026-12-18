@@ -1565,7 +1565,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     @Override
     protected Mono<Msg> callInternal(
             List<Msg> msgs, RuntimeContext context, Function<List<Msg>, Mono<Msg>> doCallFn) {
-        return buildAgentStream(msgs, context, doCallFn)
+        return forwardLegacyPermissionEvents(buildAgentStream(msgs, context, doCallFn))
                 .filter(e -> e instanceof AgentResultEvent)
                 .cast(AgentResultEvent.class)
                 .map(AgentResultEvent::getResult)

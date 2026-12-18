@@ -36,13 +36,14 @@ class EventTest {
     @Test
     void testEventTypeValues() {
         // Verify all expected event types exist
-        assertEquals(6, EventType.values().length);
+        assertEquals(7, EventType.values().length);
         assertNotNull(EventType.valueOf("REASONING"));
         assertNotNull(EventType.valueOf("TOOL_RESULT"));
         assertNotNull(EventType.valueOf("HINT"));
         assertNotNull(EventType.valueOf("AGENT_RESULT"));
         assertNotNull(EventType.valueOf("SUMMARY"));
         assertNotNull(EventType.valueOf("ALL"));
+        assertNotNull(EventType.valueOf("REQUIRE_USER_CONFIRM"));
     }
 
     @Test
