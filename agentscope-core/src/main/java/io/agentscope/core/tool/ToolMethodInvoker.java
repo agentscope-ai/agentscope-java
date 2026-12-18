@@ -308,12 +308,15 @@ class ToolMethodInvoker {
         }
 
         Object value = input.get(paramName);
+        Class<?> rawType = parameter.getType();
 
         if (value == null) {
-            return null;
+            // Reflection cannot pass null for a primitive parameter, so an omitted (or
+            // explicitly null) optional primitive must arrive as that type's default. Required
+            // parameters never reach this branch: schema validation rejects the missing field.
+            return defaultValueForPrimitive(rawType);
         }
 
-        Class<?> rawType = parameter.getType();
         Type paramType = parameter.getParameterizedType();
 
         // Direct assignment only if:
@@ -331,6 +334,43 @@ class ToolMethodInvoker {
             // Fallback to string-based conversion for primitives
             return convertFromString(value.toString(), rawType);
         }
+    }
+
+    /**
+     * Default value for a primitive-typed parameter whose argument was not supplied.
+     *
+     * <p>Returns {@code null} for reference types so callers keep the previous behaviour of
+     * passing {@code null} through to the method.
+     *
+     * @param type the declared parameter type
+     * @return the primitive default, or {@code null} for non-primitive types
+     */
+    private static Object defaultValueForPrimitive(Class<?> type) {
+        if (!type.isPrimitive() || type == void.class) {
+            return null;
+        }
+        if (type == boolean.class) {
+            return false;
+        }
+        if (type == char.class) {
+            return '\0';
+        }
+        if (type == byte.class) {
+            return (byte) 0;
+        }
+        if (type == short.class) {
+            return (short) 0;
+        }
+        if (type == int.class) {
+            return 0;
+        }
+        if (type == long.class) {
+            return 0L;
+        }
+        if (type == float.class) {
+            return 0f;
+        }
+        return 0d;
     }
 
     /**
