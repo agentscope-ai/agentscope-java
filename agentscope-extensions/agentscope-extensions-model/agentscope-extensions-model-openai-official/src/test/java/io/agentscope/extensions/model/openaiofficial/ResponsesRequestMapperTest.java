@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.openai.core.JsonValue;
 import com.openai.core.ObjectMappers;
 import com.openai.models.responses.EasyInputMessage;
@@ -69,10 +70,12 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -359,24 +362,20 @@ class ResponsesRequestMapperTest {
     @Nested
     class AdditionalBodyParams {
 
-        @Test
-        void store() {
-            GenerateOptions opts =
-                    GenerateOptions.builder().modelName(MODEL).stream(false)
-                            .additionalBodyParam("store", true)
-                            .build();
-            ResponseCreateParams params = mapWith(opts, null, null);
-            assertTrue(params.store().orElseThrow());
+        static Stream<Object> enabledStoreValues() {
+            return Stream.of(true, "true");
         }
 
-        @Test
-        void storeAcceptsStringValue() {
+        @ParameterizedTest
+        @MethodSource("enabledStoreValues")
+        void storeTrueOmitsEncryptedContentDefault(Object store) {
             GenerateOptions opts =
                     GenerateOptions.builder().modelName(MODEL).stream(false)
-                            .additionalBodyParam("store", "true")
+                            .additionalBodyParam("store", store)
                             .build();
             ResponseCreateParams params = mapWith(opts, null, null);
             assertTrue(params.store().orElseThrow());
+            assertTrue(params.include().isEmpty());
         }
 
         @Test
@@ -410,29 +409,16 @@ class ResponsesRequestMapperTest {
                     params.include().orElseThrow());
         }
 
-        @Test
-        void includeInvalidValueThrows() {
-            GenerateOptions opts =
-                    GenerateOptions.builder().modelName(MODEL).stream(false)
-                            .additionalBodyParam("include", List.of("not_a_real_include"))
-                            .build();
-            assertThrows(OpenAIOfficialModelException.class, () -> mapWith(opts, null, null));
+        static Stream<Object> invalidIncludes() {
+            return Stream.of(List.of("not_a_real_include"), Map.of("key", "value"), List.of(42));
         }
 
-        @Test
-        void includeInvalidTypeThrows() {
+        @ParameterizedTest
+        @MethodSource("invalidIncludes")
+        void invalidIncludeThrows(Object include) {
             GenerateOptions opts =
                     GenerateOptions.builder().modelName(MODEL).stream(false)
-                            .additionalBodyParam("include", Map.of("key", "value"))
-                            .build();
-            assertThrows(OpenAIOfficialModelException.class, () -> mapWith(opts, null, null));
-        }
-
-        @Test
-        void includeListWithNonStringEntryThrows() {
-            GenerateOptions opts =
-                    GenerateOptions.builder().modelName(MODEL).stream(false)
-                            .additionalBodyParam("include", List.of(42))
+                            .additionalBodyParam("include", include)
                             .build();
             assertThrows(OpenAIOfficialModelException.class, () -> mapWith(opts, null, null));
         }
@@ -447,17 +433,6 @@ class ResponsesRequestMapperTest {
         }
 
         @Test
-        void noAutoIncludeWhenStoreTrue() {
-            GenerateOptions opts =
-                    GenerateOptions.builder().modelName(MODEL).stream(false)
-                            .additionalBodyParam("store", true)
-                            .build();
-            ResponseCreateParams params = mapWith(opts, null, null);
-            assertTrue(params.store().orElseThrow());
-            assertTrue(params.include().isEmpty());
-        }
-
-        @Test
         void explicitIncludeTakesPrecedenceOverAutoInclude() {
             GenerateOptions opts =
                     GenerateOptions.builder().modelName(MODEL).stream(false)
@@ -467,6 +442,18 @@ class ResponsesRequestMapperTest {
             assertEquals(
                     List.of(ResponseIncludable.MESSAGE_OUTPUT_TEXT_LOGPROBS),
                     params.include().orElseThrow());
+        }
+
+        @Test
+        void explicitEmptyIncludeIsPreservedOnTheWire() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", List.of())
+                            .build();
+            ResponseCreateParams params = mapWith(opts, null, null);
+
+            JsonNode body = ObjectMappers.jsonMapper().valueToTree(params._body());
+            assertEquals(ObjectMappers.jsonMapper().createArrayNode(), body.path("include"));
         }
 
         @Test
@@ -484,10 +471,15 @@ class ResponsesRequestMapperTest {
 
             ResponseCreateParams params = mapWithServerTools(opts, null, List.of(serverTool));
 
-            List<ResponseIncludable> includes = params.include().orElseThrow();
-            assertTrue(includes.contains(ResponseIncludable.REASONING_ENCRYPTED_CONTENT));
-            assertTrue(includes.contains(ResponseIncludable.WEB_SEARCH_CALL_RESULTS));
-            assertTrue(includes.contains(ResponseIncludable.WEB_SEARCH_CALL_ACTION_SOURCES));
+            JsonNode body = ObjectMappers.jsonMapper().valueToTree(params._body());
+            assertEquals(
+                    ObjectMappers.jsonMapper()
+                            .valueToTree(
+                                    List.of(
+                                            "reasoning.encrypted_content",
+                                            "web_search_call.results",
+                                            "web_search_call.action.sources")),
+                    body.path("include"));
         }
 
         @Test

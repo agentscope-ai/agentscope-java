@@ -54,12 +54,14 @@ AgentScope Core 自带 Reactor Netty 作为默认 HTTP 传输。OpenAI 通过它
 
 ## 思考与输出长度
 
-设置 `includeThoughts(false)` 会显式关闭思考。对于 OpenAI 推理模型（`o1`/`o3`/`o4`、`gpt-5`、`gpt-6` 系列），
-`OpenAIChatFormatter` 会发送 `reasoning_effort="none"`；其他模型不会发送该字段。各兼容 formatter 随后仍会执行
-自己的字段清理。
+在 OpenAI 官方 Chat Completions 端点，`includeThoughts(false)` 只会对已验证的模型 ID（如 `gpt-5.1` 和
+`gpt-5.1-2025-11-13`）发送 `reasoning_effort="none"`。不会推定 `gpt-5`、o 系列或未知模型 ID 支持该值。
+对于其他模型或端点，格式化器会保留显式设置的 `reasoningEffort`，不会自动添加该字段。各供应商专用格式化器仍会应用各自的规则。
 
-输出长度统一通过 `max_completion_tokens` 发送；当 `maxTokens` 与 `maxCompletionTokens` 同时设置时，
-以 `maxCompletionTokens` 为准。兼容 formatter 可以覆盖该映射（GLM 会映射为 `max_tokens`，并让 `maxTokens` 优先）。
+官方端点使用 `max_completion_tokens`。通用兼容端点（包括自定义 base URL）仍将 `maxTokens` 发送为
+`max_tokens`，仅在显式设置 `maxCompletionTokens` 时才发送 `max_completion_tokens`。单次调用的长度限制优先于默认配置，
+与使用哪个选项无关。若在同一配置层级同时设置两者，官方端点优先使用 `maxCompletionTokens`；GLM 发送 `max_tokens`
+并优先使用 `maxTokens`。
 
 ## 拒绝响应
 

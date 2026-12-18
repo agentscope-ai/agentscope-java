@@ -375,27 +375,11 @@ public class GeminiChatModel extends ChatModelBase {
             log.warn("Gemini 4 models ignore top_k; the parameter will not be sent.");
         }
 
-        return GenerateOptions.builder()
-                .apiKey(options.getApiKey())
-                .baseUrl(options.getBaseUrl())
-                .endpointPath(options.getEndpointPath())
-                .modelName(options.getModelName())
-                .stream(options.getStream())
+        return options.toBuilder()
+                .temperature(null)
+                .topP(null)
+                .topK(null)
                 .maxTokens(maxTokens)
-                .maxCompletionTokens(options.getMaxCompletionTokens())
-                .frequencyPenalty(options.getFrequencyPenalty())
-                .presencePenalty(options.getPresencePenalty())
-                .reasoningEffort(options.getReasoningEffort())
-                .includeThoughts(options.getIncludeThoughts())
-                .executionConfig(options.getExecutionConfig())
-                .toolChoice(options.getToolChoice())
-                .seed(options.getSeed())
-                .cacheControl(options.getCacheControl())
-                .parallelToolCalls(options.getParallelToolCalls())
-                .responseFormat(options.getResponseFormat())
-                .additionalHeaders(options.getAdditionalHeaders())
-                .additionalBodyParams(options.getAdditionalBodyParams())
-                .additionalQueryParams(options.getAdditionalQueryParams())
                 .build();
     }
 

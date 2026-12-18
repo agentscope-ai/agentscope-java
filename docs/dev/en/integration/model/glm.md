@@ -59,7 +59,9 @@ Thinking support is version gated: models before GLM-4.5 drop the `thinking` par
 
 The GLM formatter adapts OpenAI-style requests to the GLM chat-completions API. It ensures at least one user message exists, removes unsupported message `name` fields, omits tool schema `strict`, and strips unsupported request fields such as `frequency_penalty`, `presence_penalty`, `thinking_budget`, and `stream_options`.
 
-GLM only supports `max_tokens`, so `max_completion_tokens` is mapped to `max_tokens` when `max_tokens` is not already set. `temperature` and `top_p` are clamped to the GLM-supported ranges.
+GLM sends the output limit as `max_tokens`. A per-call limit overrides the configured default;
+if both options are set at the same level, `maxTokens` wins over `maxCompletionTokens`.
+`temperature` and `top_p` are clamped to the GLM-supported ranges.
 
 GLM only accepts `tool_choice=auto`. Forced choices are degraded to `auto`; `ToolChoice.None` removes tools from the request to preserve the no-tool-call contract.
 

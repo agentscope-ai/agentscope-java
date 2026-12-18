@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.ThinkingConfig;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.extensions.model.gemini.formatter.GeminiChatFormatter;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -278,6 +279,49 @@ class GeminiThinkingConfigTest {
             assertEquals(
                     "HIGH",
                     config.thinkingConfig().orElseThrow().thinkingLevel().orElseThrow().toString());
+        }
+
+        @Test
+        void testCustomFormatterReceivesSanitizedOptionsAndKeepsItsConfig() {
+            GeminiChatFormatter formatter =
+                    new GeminiChatFormatter() {
+                        @Override
+                        public void applyOptions(
+                                GenerateContentConfig.Builder builder,
+                                GenerateOptions options,
+                                GenerateOptions defaults) {
+                            assertNull(defaults);
+                            assertNull(options.getTemperature());
+                            assertNull(options.getTopP());
+                            assertNull(options.getTopK());
+                            assertEquals(65536, options.getMaxTokens());
+                            assertEquals("format-me", options.getAdditionalBodyParams().get("tag"));
+                            assertEquals(7L, options.getSeed());
+                            super.applyOptions(builder, options, defaults);
+                            builder.responseMimeType("application/json");
+                        }
+                    };
+            GeminiChatModel model =
+                    GeminiChatModel.builder()
+                            .apiKey("test-key")
+                            .modelName("gemini-4-argon")
+                            .formatter(formatter)
+                            .defaultOptions(
+                                    GenerateOptions.builder()
+                                            .temperature(0.5)
+                                            .topP(0.8)
+                                            .topK(20)
+                                            .seed(9L)
+                                            .additionalBodyParam("tag", "format-me")
+                                            .build())
+                            .build();
+            GenerateContentConfig config =
+                    model.buildGenerateContentConfig(
+                            null, GenerateOptions.builder().seed(7L).maxTokens(70_000).build());
+
+            assertEquals("application/json", config.responseMimeType().orElseThrow());
+            assertEquals(7, config.seed().orElseThrow());
+            assertEquals(65536, config.maxOutputTokens().orElseThrow());
         }
 
         @Test

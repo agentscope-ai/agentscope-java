@@ -124,7 +124,7 @@ public class OpenAIClient {
      * @param endpointPath the endpoint path to append (e.g., "/v1/chat/completions")
      * @return the complete API URL
      */
-    private String buildApiUrl(String baseUrl, String endpointPath) {
+    private static String buildApiUrl(String baseUrl, String endpointPath) {
         try {
             URI baseUri = URI.create(baseUrl);
             String basePath = baseUri.getPath();
@@ -173,7 +173,7 @@ public class OpenAIClient {
      * @param path2 the second path segment (may be null or empty)
      * @return the joined path
      */
-    private String joinPaths(String path1, String path2) {
+    private static String joinPaths(String path1, String path2) {
         if (path2 == null || path2.isEmpty()) {
             return path1 != null ? path1 : "";
         }
@@ -196,7 +196,7 @@ public class OpenAIClient {
      * @param endpointPath the endpoint path
      * @return the complete URL
      */
-    private String buildApiUrlFallback(String baseUrl, String endpointPath) {
+    private static String buildApiUrlFallback(String baseUrl, String endpointPath) {
         // Remove /v{number} from base URL if present, and /v1 from endpoint
         String normalizedBase = VERSION_PATTERN.matcher(baseUrl).replaceFirst("");
         String normalizedEndpoint =
@@ -216,11 +216,31 @@ public class OpenAIClient {
      * @param baseUrl the base URL from options
      * @return the effective base URL
      */
-    private String getEffectiveBaseUrl(String baseUrl) {
+    private static String getEffectiveBaseUrl(String baseUrl) {
         if (baseUrl != null && !baseUrl.isEmpty()) {
             return normalizeBaseUrl(baseUrl);
         }
         return DEFAULT_BASE_URL_WITH_VERSION;
+    }
+
+    /** Checks whether these options resolve to the official OpenAI Chat Completions endpoint. */
+    public static boolean isOfficialChatCompletionsEndpoint(String baseUrl, String endpointPath) {
+        try {
+            URI endpoint =
+                    URI.create(
+                            buildApiUrl(
+                                    getEffectiveBaseUrl(baseUrl),
+                                    endpointPath != null
+                                            ? endpointPath
+                                            : CHAT_COMPLETIONS_ENDPOINT));
+            return "https".equalsIgnoreCase(endpoint.getScheme())
+                    && "api.openai.com".equalsIgnoreCase(endpoint.getHost())
+                    && (endpoint.getPort() == -1 || endpoint.getPort() == 443)
+                    && endpoint.getUserInfo() == null
+                    && CHAT_COMPLETIONS_ENDPOINT.equals(endpoint.getRawPath());
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     /**

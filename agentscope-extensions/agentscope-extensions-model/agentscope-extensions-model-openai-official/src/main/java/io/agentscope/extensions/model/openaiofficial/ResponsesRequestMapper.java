@@ -122,24 +122,17 @@ final class ResponsesRequestMapper {
         validateRejectedFields(effectiveOptions);
 
         Map<String, Object> additionalBodyParams = effectiveOptions.getAdditionalBodyParams();
-        if (additionalBodyParams != null && !additionalBodyParams.isEmpty()) {
-            validateWhitelist(additionalBodyParams);
-        }
+        validateWhitelist(additionalBodyParams);
+        boolean store = resolveStore(additionalBodyParams.get("store"));
 
         ResponseCreateParams.Builder builder =
                 ResponseCreateParams.builder()
-                        .store(false)
+                        .store(store)
                         .model(ResponsesModel.ofString(effectiveOptions.getModelName()));
 
         mapOptions(builder, effectiveOptions, strictJsonSchema);
-
-        Set<ResponseIncludable> includes = new LinkedHashSet<>();
-        boolean store = false;
-        boolean includeExplicit = false;
-        if (additionalBodyParams != null && !additionalBodyParams.isEmpty()) {
-            store = mapAdditionalBodyParams(builder, additionalBodyParams, includes);
-            includeExplicit = additionalBodyParams.get("include") != null;
-        }
+        mapAdditionalBodyParams(builder, additionalBodyParams);
+        mapIncludes(builder, additionalBodyParams.get("include"), store, serverTools);
 
         builder.inputOfResponse(
                 applyToolSearchStrictDefaults(historyMapper.apply(messages), strictTools));
@@ -165,16 +158,6 @@ final class ResponsesRequestMapper {
         if (!mergedTools.isEmpty()) {
             builder.tools(mergedTools);
         }
-        ResponsesServerToolHelper.collectIncludes(includes, serverTools);
-        if (!includeExplicit && !store) {
-            // Reasoning replay requires encrypted content when responses are not stored
-            // server-side. An explicit include list takes precedence over this default.
-            includes.add(ResponseIncludable.REASONING_ENCRYPTED_CONTENT);
-        }
-        if (!includes.isEmpty()) {
-            builder.include(List.copyOf(includes));
-        }
-
         if (effectiveOptions.getToolChoice() != null) {
             mapToolChoice(builder, effectiveOptions.getToolChoice());
         }
@@ -336,27 +319,20 @@ final class ResponsesRequestMapper {
         }
     }
 
-    private static boolean mapAdditionalBodyParams(
-            ResponseCreateParams.Builder builder,
-            Map<String, Object> params,
-            Set<ResponseIncludable> includes) {
-
-        boolean store = false;
-        String storeValue = asString(params.get("store"));
-        if (storeValue != null) {
-            if (!storeValue.equalsIgnoreCase("true") && !storeValue.equalsIgnoreCase("false")) {
-                throw new OpenAIOfficialModelException(
-                        "Invalid store value '" + storeValue + "': expected a boolean.");
-            }
-            store = Boolean.parseBoolean(storeValue);
-            builder.store(store);
+    private static boolean resolveStore(Object raw) {
+        String value = asString(raw);
+        if (value == null) {
+            return false;
         }
-
-        Object includeRaw = params.get("include");
-        if (includeRaw != null) {
-            addIncludes(includeRaw, includes);
+        if (!value.equalsIgnoreCase("true") && !value.equalsIgnoreCase("false")) {
+            throw new OpenAIOfficialModelException(
+                    "Invalid store value '" + value + "': expected a boolean.");
         }
+        return Boolean.parseBoolean(value);
+    }
 
+    private static void mapAdditionalBodyParams(
+            ResponseCreateParams.Builder builder, Map<String, Object> params) {
         String previousResponseId = asString(params.get("previous_response_id"));
         if (previousResponseId != null) {
             builder.previousResponseId(previousResponseId);
@@ -398,8 +374,25 @@ final class ResponsesRequestMapper {
         if (safetyIdentifier != null) {
             builder.safetyIdentifier(safetyIdentifier);
         }
+    }
 
-        return store;
+    private static void mapIncludes(
+            ResponseCreateParams.Builder builder,
+            Object explicitInclude,
+            boolean store,
+            List<OpenAIServerTool> serverTools) {
+        Set<ResponseIncludable> includes = new LinkedHashSet<>();
+        if (explicitInclude != null) {
+            addIncludes(explicitInclude, includes);
+        }
+        ResponsesServerToolHelper.collectIncludes(includes, serverTools);
+        if (explicitInclude == null && !store) {
+            // Reasoning replay needs encrypted content when responses are not stored server-side.
+            includes.add(ResponseIncludable.REASONING_ENCRYPTED_CONTENT);
+        }
+        if (explicitInclude != null || !includes.isEmpty()) {
+            builder.include(List.copyOf(includes));
+        }
     }
 
     private static void addIncludes(Object raw, Set<ResponseIncludable> includes) {

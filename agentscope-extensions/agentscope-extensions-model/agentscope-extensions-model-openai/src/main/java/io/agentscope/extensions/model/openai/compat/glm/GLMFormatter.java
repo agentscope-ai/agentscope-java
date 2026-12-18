@@ -120,23 +120,40 @@ public class GLMFormatter extends OpenAIChatFormatter {
     }
 
     @Override
+    protected boolean usesOfficialChatOptions() {
+        return false;
+    }
+
+    @Override
     public void applyOptions(
             OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
         super.applyOptions(request, options, defaultOptions);
-        stripUnsupportedSamplingParams(request);
-        applyGLMThinkingPolicy(
+        applyGLMOptions(
                 request,
                 getOptionOrDefault(options, defaultOptions, GenerateOptions::getIncludeThoughts));
+    }
+
+    static void applyGLMOptions(OpenAIRequest request, Boolean includeThoughts) {
+        stripUnsupportedSamplingParams(request);
+        applyGLMThinkingPolicy(request, includeThoughts);
     }
 
     @Override
     protected void applyMaxTokens(
             OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
-        applyGLMMaxTokens(
-                request,
-                getOptionOrDefault(options, defaultOptions, GenerateOptions::getMaxTokens),
-                getOptionOrDefault(
-                        options, defaultOptions, GenerateOptions::getMaxCompletionTokens));
+        applyGLMMaxTokens(request, resolveTokenLimitOptions(options, defaultOptions));
+    }
+
+    static void applyGLMMaxTokens(OpenAIRequest request, GenerateOptions limits) {
+        if (limits != null) {
+            Integer limit = limits.getMaxTokens();
+            if (limit == null) {
+                limit = limits.getMaxCompletionTokens();
+            }
+            if (limit != null) {
+                request.setMaxTokens(limit);
+            }
+        }
     }
 
     @Override
@@ -335,25 +352,6 @@ public class GLMFormatter extends OpenAIChatFormatter {
         Object thinking = extraParams.get("thinking");
         return thinking instanceof Map<?, ?> thinkingMap
                 && "disabled".equals(thinkingMap.get("type"));
-    }
-
-    /**
-     * Applies GLM token-limit mapping: GLM only supports {@code max_tokens}, and
-     * {@code maxTokens} takes precedence over {@code maxCompletionTokens}.
-     *
-     * <p>This method is static to allow sharing with {@link GLMMultiAgentFormatter}.
-     *
-     * @param request the request to update
-     * @param maxTokens the resolved {@code maxTokens} option, or null
-     * @param maxCompletionTokens the resolved {@code maxCompletionTokens} option, or null
-     */
-    protected static void applyGLMMaxTokens(
-            OpenAIRequest request, Integer maxTokens, Integer maxCompletionTokens) {
-        if (maxTokens != null) {
-            request.setMaxTokens(maxTokens);
-        } else if (maxCompletionTokens != null) {
-            request.setMaxTokens(maxCompletionTokens);
-        }
     }
 
     /**

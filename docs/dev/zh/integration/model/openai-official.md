@@ -113,6 +113,8 @@ GenerateOptions options = GenerateOptions.builder()
 
 Responses 专有参数通过 `GenerateOptions.additionalBodyParams` 白名单键透传：`reasoning.summary`、`reasoning.context`、`reasoning.mode`、`service_tier`、`prompt_cache_key`、`prompt_cache_options`、`max_tool_calls`、`safety_identifier`、`store`、`include`、`previous_response_id`。
 
-`store` 控制服务端响应存储，默认为 `false`。当 `store` 为 `false` 且未显式设置 `include` 时，`ResponsesRequestMapper` 会自动请求 `reasoning.encrypted_content`，以便后续轮次回放推理内容。显式传入 `include`（字符串或字符串列表，会按 Responses API 校验）会覆盖该默认行为，并与服务端工具所需的 include 值合并。如需使用 OpenAI 服务端会话续链，先存储第一轮响应，从响应 metadata 的 `openai.response.id` 读取 ID，并在后续请求中传入 `previous_response_id`。使用 `previous_response_id` 时应只发送本轮新增 input，不要重复完整会话历史。
+`store` 控制服务端响应存储，默认为 `false`。当 `store` 为 `false` 且未显式设置 `include` 时，格式化器会自动请求 `reasoning.encrypted_content`，以便后续轮次回放推理内容。显式传入 `include`（字符串或字符串列表，列表可以为空）会替换该默认值，服务端工具所需的 include 项仍会合并进去。
+
+如需使用 OpenAI 服务端续接会话，先存储第一轮响应，从响应元数据的 `openai.response.id` 读取 ID，并在后续请求中将该 ID 传给 `previous_response_id`。此时只发送本轮新增输入，不要重复发送完整会话历史。
 
 原生结构化输出默认开启（`supportsNativeStructuredOutput()` 返回 `true`）。SDK 重试已禁用（`maxRetries=0`），重试由 AgentScope 管理。
