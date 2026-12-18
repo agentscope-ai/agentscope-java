@@ -281,10 +281,13 @@ import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 
 builder.compaction(CompactionConfig.builder()
         .triggerMessages(30)
+        .minCompactTokens(1000)
         .keepTokens(0)       // 使用消息条数决定保留范围
         .keepMessages(10)
         .build());
 ```
+
+可用 `minCompactTokens` 避免为很短的历史前缀调用摘要模型，默认值 `0` 表示关闭此检查。轻量裁剪后，标准压缩器用对话的估算 token 数减去保留部分的估算值。例如对话占 2,700 个 token，保留部分占 2,100 个，可移出的 600 个低于示例中的 1,000。此时保留裁剪结果，跳过压缩前的记忆提取和摘要生成。估算不含新摘要的成本。对话达到预算或服务端报告超限时，Harness 会跳过这项门槛检查。
 
 如需让一条合成消息不进入内置压缩摘要和压缩前记忆提取的模型输入，请在消息元数据中将 `Msg.METADATA_SYNTHETIC` 和 `ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY` 都设为布尔值 `true`。常规压缩和超窗恢复都遵守此标记。消息仍在工作历史中时，可继续用于正常推理；此标记不会删除旧摘要里已复述的文字。
 

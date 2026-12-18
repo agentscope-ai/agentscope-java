@@ -98,6 +98,7 @@ public class ConversationCompactor {
     private final MemoryFlushManager flushManager;
     private final ToLongFunction<List<Msg>> tokenCounter;
     private final ToLongFunction<Msg> toolResultTokenCounter;
+    private final long conversationBudget;
 
     public ConversationCompactor(Model model, MemoryFlushManager flushManager) {
         this(
@@ -121,8 +122,28 @@ public class ConversationCompactor {
             MemoryFlushManager flushManager,
             ToLongFunction<List<Msg>> tokenCounter,
             ToLongFunction<Msg> toolResultTokenCounter) {
+        this(model, flushManager, tokenCounter, toolResultTokenCounter, Long.MAX_VALUE);
+    }
+
+    /**
+     * Creates a compactor with the hard budget for this request's conversation.
+     *
+     * @param model summary model
+     * @param flushManager optional pre-compaction memory flush
+     * @param tokenCounter cost of a candidate conversation
+     * @param toolResultTokenCounter cost of one tool result for pruning
+     * @param conversationBudget token limit after fixed request costs, at which the minimum
+     *     prefix check must yield to budget enforcement
+     */
+    public ConversationCompactor(
+            Model model,
+            MemoryFlushManager flushManager,
+            ToLongFunction<List<Msg>> tokenCounter,
+            ToLongFunction<Msg> toolResultTokenCounter,
+            long conversationBudget) {
         this.model = model;
         this.flushManager = flushManager;
+        this.conversationBudget = conversationBudget;
         this.tokenCounter = tokenCounter;
         this.toolResultTokenCounter = toolResultTokenCounter;
     }
@@ -313,6 +334,13 @@ public class ConversationCompactor {
         List<Msg> summaryInput = partition.summaryInput();
         List<Msg> replacedPrefix = partition.replacedPrefix();
         List<Msg> tail = partition.tail();
+        // Price the actual retained tail: the summary input can also contain the latest
+        // user message, and the request counter need not be additive.
+        if (config.getMinCompactTokens() > 0
+                && totalTokens < conversationBudget
+                && totalTokens - tokenCounter.applyAsLong(tail) < config.getMinCompactTokens()) {
+            return Mono.just(lightweightResult(messages, conversationMessages));
+        }
         Msg carriedLatestUser = partition.carriedLatestUser();
         boolean hasUnseenTail = partition.hasUnseenTail();
         List<Msg> flushInput =

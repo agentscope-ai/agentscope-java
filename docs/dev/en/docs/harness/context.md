@@ -255,6 +255,7 @@ import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 
 agentBuilder.compaction(CompactionConfig.builder()
         .triggerMessages(30)
+        .minCompactTokens(1000)
         .keepTokens(0) // Use message count for the tail instead of a token allowance.
         .keepMessages(10)
         .truncateArgs(CompactionConfig.TruncateArgsConfig.builder()
@@ -262,6 +263,8 @@ agentBuilder.compaction(CompactionConfig.builder()
                 .build())
         .build());
 ```
+
+Use `minCompactTokens` (default `0`, disabled) to avoid summarizing a small prefix. After lightweight reductions, the standard compactor subtracts the estimated cost of the retained tail from that of the conversation. For example, if the conversation costs 2,700 tokens and the tail costs 2,100, a minimum of 1,000 skips both memory flush and summarization. The reductions still apply. This estimate excludes the cost of the new summary. Harness bypasses the minimum when the conversation reaches its budget or the provider reports an overflow.
 
 The standard summary records session intent, user preferences and corrections, every genuine user message, decisions, artifacts, commands and errors, pending tasks, and the current work with an optional next step; still-active constraints — including security-relevant rules — are kept in the user's wording, and earlier compaction summaries and framework-injected messages are never treated as user speech. The working conversation becomes the summary plus recent messages, and the summary message notes that preserved post-cutoff messages are newer than the summary itself (while clarifying when a carried-forward latest user message was already included in the summary); exact tail boundaries can expand to keep tool exchanges intact. Summarization and truncation are lossy. Keep critical requirements in explicit state, store important artifacts, and retrieve original evidence when needed.
 
