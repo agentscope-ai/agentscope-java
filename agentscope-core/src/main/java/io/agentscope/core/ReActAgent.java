@@ -4429,12 +4429,21 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     new AtomicReference<>(List.of());
 
             AtomicReference<RequestStopEvent> actingStopRequested = new AtomicReference<>();
+            // actingStream publishes the events it emits itself (so they survive middleware
+            // ending the stream early); this set lets the boundary forward only the events
+            // added by onActing middlewares, keeping every event published exactly once.
+            Set<AgentEvent> actingPublished = ConcurrentHashMap.newKeySet();
             return hookDispatcher
                     .firePreActing(executableToolCalls, toolkit)
                     .flatMap(
                             toolCalls -> {
                                 Function<ActingInput, Flux<AgentEvent>> actingCore =
-                                        ai -> actingStream(ai.toolCalls(), replyId, resultHolder);
+                                        ai ->
+                                                actingStream(
+                                                        ai.toolCalls(),
+                                                        replyId,
+                                                        resultHolder,
+                                                        actingPublished);
                                 Flux<AgentEvent> stream =
                                         MiddlewareChain.build(
                                                         middlewaresAt(
@@ -4447,6 +4456,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 .apply(new ActingInput(toolCalls));
                                 return stream.doOnNext(
                                                 ev -> {
+                                                    if (!actingPublished.remove(ev)) {
+                                                        publishEvent(ev);
+                                                    }
                                                     if (ev instanceof RequestStopEvent rs) {
                                                         actingStopRequested.compareAndSet(null, rs);
                                                     }
@@ -4577,7 +4589,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         Flux<AgentEvent> actingStream(
                 List<ToolUseBlock> toolCalls,
                 String replyId,
-                AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder) {
+                AtomicReference<List<Map.Entry<ToolUseBlock, ToolResultBlock>>> resultHolder,
+                Set<AgentEvent> published) {
 
             // Grant gate ordered before the permission pipeline: an ungranted backend call
             // must not reach human confirmation — to the model it does not exist. Such calls
@@ -4591,7 +4604,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 // pipeline (no confirmation can be requested for non-existent tools).
                 resultHolder.set(ungranted);
                 return ungrantedEvents(ungranted, replyId)
-                        .doOnNext(finalAnswerGateEngine::publishEvent);
+                        .doOnNext(
+                                event -> {
+                                    published.add(event);
+                                    finalAnswerGateEngine.publishEvent(event);
+                                });
             }
 
             var host = rc.get(AgentExecutionHost.class);
@@ -4607,11 +4624,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     // Commit both the ASKING state/reply identity and the native
                                     // interaction request before subscribers can see the prompt.
                                     // Do not record it again when forwarding after the save.
+                                    published.add(event);
                                     recordEvent(event);
                                     return saveStateToSession(this)
                                             .thenReturn(event)
                                             .doOnNext(this::emitEvent);
                                 }
+                                published.add(event);
                                 // Through the gate's guard like the reasoning events: it lets
                                 // everything but the structured-output tool's lifecycle pass.
                                 finalAnswerGateEngine.publishEvent(event);
@@ -6208,7 +6227,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     core)
                             .apply(new ActingInput(deniedToolCalls));
 
-            return stream.doOnNext(
+            return stream.doOnNext(this::publishEvent)
+                    .doOnNext(
                             ev -> {
                                 if (ev instanceof RequestStopEvent rs) {
                                     stopRef.compareAndSet(null, rs);
