@@ -377,6 +377,12 @@ Toolkit toolkit = new Toolkit();
 toolkit.registerMcpClient(weather).block();
 ```
 
+**无状态模式**。如果服务端明确允许跳过 MCP 握手直接发送 `tools/list` 和 `tools/call`，可在构建客户端前加上 `.stateless(true)`。每次操作使用临时传输连接，跳过 `initialize` 和 `notifications/initialized`。需要协议协商或用户交互（elicitation）的服务端请保留默认的有状态模式。无状态模式仅支持 Streamable HTTP。
+
+使用同一个 `McpTransportContext` 实例的并发工具发现请求可以共享一次查询。单个订阅者取消不会影响其他订阅者。不同凭证请使用独立的上下文，工具集不同时还应分别创建 `Toolkit`。如果配置了 HTTP 自定义回调但未提供身份上下文，客户端会分别查询。查询完成后，客户端不缓存工具列表。
+
+无状态工具发现的所有分页共用 `timeout` 设置的时限。游标重复时，查询会报错并停止。传输清理单独计时，最长为 2 秒，且不超过 `timeout`。清理失败时，客户端记录警告并保留原始结果或异常。最后一个等待者取消后，客户端会释放本次查询的传输资源。注册失败或取消后可复用客户端。从 `Toolkit` 显式移除客户端会将其关闭，影响所有共享该客户端的调用者。
+
 </Tab>
 
 

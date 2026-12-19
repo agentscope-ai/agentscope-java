@@ -100,6 +100,16 @@ public abstract class McpClientWrapper implements AutoCloseable {
     }
 
     /**
+     * Returns whether each operation owns its transport. Stateless clients have no shared
+     * connection to close when a toolkit rolls back a failed or cancelled registration.
+     *
+     * @return true for a stateless client
+     */
+    public boolean isStateless() {
+        return false;
+    }
+
+    /**
      * Checks if this client has been initialized.
      *
      * @return true if initialized, false otherwise
@@ -150,8 +160,8 @@ public abstract class McpClientWrapper implements AutoCloseable {
     }
 
     /**
-     * Initializes the MCP client connection and caches available tools.
-     * This method must be called before any tool operations.
+     * Initializes a stateful connection and its tool cache before tool operations.
+     * Stateless clients accept operations directly and perform no network I/O here.
      *
      * @return a Mono that completes when initialization is finished
      */

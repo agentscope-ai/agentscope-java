@@ -37,6 +37,8 @@ import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -48,6 +50,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import reactor.core.publisher.Mono;
 
@@ -58,7 +61,7 @@ import reactor.core.publisher.Mono;
  * <ul>
  * <li>StdIO - for local process communication</li>
  * <li>SSE - for HTTP Server-Sent Events (stateful)</li>
- * <li>StreamableHTTP - for HTTP streaming (stateless)</li>
+ * <li>Streamable HTTP - stateful by default, optionally stateless</li>
  * </ul>
  *
  * <p>Example usage:
@@ -99,6 +102,7 @@ public class McpClientBuilder {
 
     private final String name;
     private TransportConfig transportConfig;
+    private boolean stateless;
     private Duration requestTimeout = DEFAULT_REQUEST_TIMEOUT;
     private Duration initializationTimeout = DEFAULT_INIT_TIMEOUT;
     private Function<ElicitFormRequest, Mono<ElicitResult>> asyncElicitationHandler;
@@ -186,13 +190,30 @@ public class McpClientBuilder {
     }
 
     /**
-     * Configures HTTP StreamableHTTP transport for stateless connections.
+     * Configures Streamable HTTP. Use {@link #stateless(boolean)} for direct tool requests.
      *
      * @param url the server URL
      * @return this builder
      */
     public McpClientBuilder streamableHttpTransport(String url) {
         this.transportConfig = new StreamableHttpTransportConfig(url);
+        return this;
+    }
+
+    /**
+     * Enables direct tools/list and tools/call requests to a Streamable HTTP endpoint
+     * that explicitly accepts requests without the MCP initialization handshake.
+     * Each operation owns a temporary transport. The default is stateful.
+     *
+     * <p>Concurrent discoveries may share a request when they use the same transport
+     * context instance. Use a distinct context for each set of credentials. HTTP customizers
+     * without an explicit context disable sharing. Elicitation requires a stateful client.
+     *
+     * @param stateless whether to skip session initialization
+     * @return this builder
+     */
+    public McpClientBuilder stateless(boolean stateless) {
+        this.stateless = stateless;
         return this;
     }
 
@@ -550,6 +571,9 @@ public class McpClientBuilder {
      * @return Mono emitting the async client wrapper
      */
     public Mono<McpClientWrapper> buildAsync() {
+        if (stateless) {
+            return Mono.fromCallable(this::buildStateless);
+        }
         if (transportConfig == null) {
             return Mono.error(new IllegalStateException("Transport must be configured"));
         }
@@ -591,6 +615,24 @@ public class McpClientBuilder {
                 });
     }
 
+    private McpClientWrapper buildStateless() {
+        if (!(transportConfig instanceof StreamableHttpTransportConfig http)) {
+            throw new IllegalStateException("Stateless mode requires Streamable HTTP");
+        }
+        if (asyncElicitationHandler != null || syncElicitationHandler != null) {
+            throw new IllegalStateException("Stateless mode does not support elicitation");
+        }
+        var wrapper =
+                new StatelessMcpClientWrapper(
+                        name,
+                        http.transportFactory(protocolVersions, requestTimeout),
+                        requestTimeout,
+                        resultCustomizers,
+                        http.httpClientCustomizer != null || http.httpRequestCustomizer != null);
+        wrapper.setPropagateMeta(propagateMeta);
+        return wrapper;
+    }
+
     /**
      * Builds a synchronous MCP client wrapper (blocking operations).
      *
@@ -600,6 +642,9 @@ public class McpClientBuilder {
      * @return synchronous client wrapper
      */
     public McpClientWrapper buildSync() {
+        if (stateless) {
+            return buildStateless();
+        }
         if (transportConfig == null) {
             throw new IllegalStateException("Transport must be configured");
         }
@@ -904,6 +949,62 @@ public class McpClientBuilder {
     private static class StreamableHttpTransportConfig extends HttpTransportConfig {
         private HttpClientStreamableHttpTransport.Builder clientTransportBuilder = null;
         private Consumer<HttpClient.Builder> httpClientCustomizer = null;
+
+        // Freeze builder options before starting concurrent per-operation transports.
+        Supplier<McpClientTransport> transportFactory(List<String> versions, Duration timeout) {
+            String endpoint = extractEndpoint();
+            var customizeClient = httpClientCustomizer;
+            var customizeRequest =
+                    composeRequestCustomizer(Map.copyOf(headers), httpRequestCustomizer);
+            return () -> {
+                var builder = HttpClientStreamableHttpTransport.builder(url).endpoint(endpoint);
+                if (customizeClient != null) {
+                    builder.customizeClient(customizeClient);
+                }
+                if (customizeRequest != null) {
+                    builder.addHttpRequestCustomizer(customizeRequest);
+                }
+                builder.customizeClient(
+                        client ->
+                                builder.addAsyncHttpRequestCustomizer(
+                                        (request, method, uri, body, ctx) ->
+                                                "DELETE".equals(method)
+                                                        ? deleteSession(client, request, timeout)
+                                                        : Mono.just(request)));
+                if (versions != null) {
+                    builder.supportedProtocolVersions(versions);
+                }
+                return builder.build();
+            };
+        }
+
+        // SDK 2.2 releases SSE connections on DELETE completion or error, but not on
+        // cancellation. Bound the entire exchange (including the body) inside the SDK's
+        // close sequence. Only a server that issued a session ID needs this extra client.
+        private static Mono<HttpRequest.Builder> deleteSession(
+                HttpClient.Builder client, HttpRequest.Builder request, Duration timeout) {
+            // Reserve the remaining half for the SDK to dispose its open streams.
+            Duration deadline = StatelessMcpClientWrapper.cleanupTimeout(timeout).dividedBy(2);
+            // Complete without a builder so the SDK does not dispatch the DELETE a second time.
+            return Mono.<HttpRequest.Builder>create(
+                            sink -> {
+                                var exchange =
+                                        client.build()
+                                                .sendAsync(
+                                                        request.build(),
+                                                        HttpResponse.BodyHandlers.discarding());
+                                sink.onCancel(() -> exchange.cancel(true));
+                                exchange.whenComplete(
+                                        (response, error) -> {
+                                            if (error == null) {
+                                                sink.success();
+                                            } else {
+                                                sink.error(error);
+                                            }
+                                        });
+                            })
+                    .timeout(deadline);
+        }
 
         public StreamableHttpTransportConfig(String url) {
             super(url);

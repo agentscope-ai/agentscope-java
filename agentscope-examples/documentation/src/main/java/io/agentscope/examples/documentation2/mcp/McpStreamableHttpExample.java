@@ -40,6 +40,8 @@ import java.util.Map;
  * <pre>
  *   export MCP_HTTP_URL=http://localhost:3000/mcp
  *   export MCP_HTTP_API_KEY=optional_api_key
+ *   # Enable only if the server accepts tool requests without an MCP handshake.
+ *   export MCP_HTTP_STATELESS=false
  * </pre>
  *
  * <p><b>Run:</b>
@@ -81,6 +83,7 @@ public class McpStreamableHttpExample {
         McpClientBuilder builder =
                 McpClientBuilder.create("http-server")
                         .streamableHttpTransport(httpUrl)
+                        .stateless(Boolean.parseBoolean(System.getenv("MCP_HTTP_STATELESS")))
                         .httpRequestCustomizer(
                                 (request, method, uri, body, context) -> {
                                     String key = (String) context.get("apiKey");
