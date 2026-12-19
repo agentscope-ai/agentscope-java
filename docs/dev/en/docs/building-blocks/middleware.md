@@ -352,6 +352,8 @@ Input record types per hook (under `io.agentscope.core.middleware`):
 
 To replace fields flowing into the next layer, construct a new input record, then call `next.apply(...)`.
 
+When `onModelCall` rewrites or filters `TextBlockDeltaEvent` values, `ReActAgent` builds the response text from the returned stream. This applies to both regular reasoning and the summary generated at `maxIters`. A post-summary hook or final-answer gate can still replace the summary before delivery.
+
 Runnable examples: `agentscope-examples/documentation/.../middleware/CustomizedMiddlewareExample.java`, `middleware/ModelCallMiddlewareExample.java`, `middleware/SystemPromptMiddlewareExample.java`.
 
 ### State-ready notification
