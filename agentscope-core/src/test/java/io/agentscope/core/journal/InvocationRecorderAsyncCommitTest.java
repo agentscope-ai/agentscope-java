@@ -24,7 +24,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -287,6 +289,31 @@ class InvocationRecorderAsyncCommitTest {
             assertEquals(1, log.head().seq());
         } finally {
             release.countDown();
+            recorder.close();
+        }
+    }
+
+    @Test
+    void tokenPreviewsStayOutOfTheDurableJournal() {
+        var log = log();
+        doReturn(true).when(log).observe(any(), any());
+        var recorder = new InvocationRecorder(log, "turn", "run", null);
+        try {
+            recorder.append("step/start", Map.of("stepId", "first", "iteration", 0));
+            recorder.observation("presentation/text", Map.of("text", "hi"));
+            recorder.observation("model/chunk", Map.of("chunk", Map.of("id", "m")));
+            recorder.flush().block(Duration.ofSeconds(5));
+
+            assertEquals(
+                    List.of("step/start"),
+                    log.readAfter(0, 10).stream().map(JournalEvent::type).toList());
+            verify(log)
+                    .observe(
+                            any(),
+                            argThat(
+                                    (ThreadJournal.Observation observation) ->
+                                            "presentation/text".equals(observation.type())));
+        } finally {
             recorder.close();
         }
     }

@@ -154,6 +154,16 @@ public interface SessionBackend extends AutoCloseable {
 
     ThreadView closeThread(ThreadKey thread);
 
+    /**
+     * Runs cleanup once when this Thread closes, after the close transaction succeeds. The
+     * durable runtime sees no host sink types; the executing host registers what it must drop,
+     * such as its export coordinator, so a finished Thread leaves no runtime objects reachable.
+     */
+    default void onThreadClosed(ThreadKey thread, Runnable cleanup) {}
+
+    /** Runs cleanup once when this Session closes, after the close transaction succeeds. */
+    default void onSessionClosed(SessionKey session, Runnable cleanup) {}
+
     SessionView session(SessionKey key);
 
     DurableTypes.SessionPage listSessions(String namespace, String cursor, int limit);
@@ -451,6 +461,18 @@ public interface SessionBackend extends AutoCloseable {
 
     /** Native journal entries after an exclusive position; reading requires current ownership. */
     List<JsonNode> journal(Lease lease, long after, int limit);
+
+    /**
+     * Reads committed native journal entries without requiring current Turn ownership. This is a
+     * read-only history view for asynchronous export and transcript consumers; writers still
+     * require a fenced {@link Lease}. The caller supplies the captured {@code branch} so a
+     * restore/fork cannot silently mix histories.
+     */
+    default List<JsonNode> committedJournal(
+            ThreadKey thread, String branch, long after, int limit) {
+        throw new DurableException(
+                DurableException.Code.INCOMPATIBLE, "Committed journal history is not supported");
+    }
 
     /**
      * Reads the immutable range captured by a successful claim. In-process callers must use the

@@ -74,6 +74,19 @@ final class AgentScopeToolEvents {
     }
 
     List<EventInput> accept(JournalEvent event, AgentScopeMessageEvents messages) {
+        switch (event.type()) {
+            case "tool/requested",
+                    "tool/dispatch",
+                    "presentation/tool_result",
+                    "interaction/requested",
+                    "interaction/resolved",
+                    "action/end",
+                    "tool/result",
+                    "recovery/applied" -> {}
+            default -> {
+                return List.of();
+            }
+        }
         var data = event.data();
         var result = new ArrayList<EventInput>();
         switch (event.type()) {
@@ -160,10 +173,17 @@ final class AgentScopeToolEvents {
                     // it.
                     boolean reconciled = Boolean.TRUE.equals(data.get("reconciled"));
                     String key = key(event, block.getId());
-                    String status =
-                            data.get("settlement") instanceof String settlement
-                                    ? settlement
-                                    : status(block);
+                    String status;
+                    if (!block.hasUnknownOutcome()
+                            && data.get("settlement") instanceof String settlement
+                            && !"INTERRUPTED".equals(settlement)) {
+                        // CANCELLED/FAILED settlement overrides a merely interrupted block.
+                        // A block with an UNKNOWN outcome means the tool may have run: the
+                        // settlement label must not hide that behind CANCELLED.
+                        status = settlement;
+                    } else {
+                        status = status(block);
+                    }
                     if (reconciled && block.getState() == ToolResultState.INTERRUPTED)
                         status = "CANCELLED";
                     boolean showResult =

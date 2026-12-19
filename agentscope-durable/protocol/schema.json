@@ -34,6 +34,7 @@
         "SUCCEEDED",
         "FAILED",
         "CANCELLED",
+        "INTERRUPTED",
         "CONVERTED"
       ]
     },
@@ -1153,6 +1154,7 @@
                 "turn.succeeded",
                 "turn.failed",
                 "turn.cancelled",
+                "turn.interrupted",
                 "turn.cancel_requested",
                 "turn.pause_requested",
                 "turn.paused"
@@ -1198,6 +1200,12 @@
                       "type": "null"
                     }
                   ]
+                },
+                "interactions": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/interaction"
+                  }
                 }
               }
             }
@@ -1695,6 +1703,28 @@
                       "type": "null"
                     }
                   ]
+                },
+                "messageId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "partial": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "text",
+                    "interrupted"
+                  ],
+                  "properties": {
+                    "text": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "interrupted": {
+                      "const": true
+                    }
+                  }
                 }
               }
             },
@@ -2277,6 +2307,7 @@
                 "turn.succeeded",
                 "turn.failed",
                 "turn.cancelled",
+                "turn.interrupted",
                 "turn.cancel_requested",
                 "turn.pause_requested",
                 "turn.paused"
@@ -2322,6 +2353,12 @@
                       "type": "null"
                     }
                   ]
+                },
+                "interactions": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/interaction"
+                  }
                 }
               }
             }
@@ -2847,6 +2884,28 @@
                       "type": "null"
                     }
                   ]
+                },
+                "messageId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "partial": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "text",
+                    "interrupted"
+                  ],
+                  "properties": {
+                    "text": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "interrupted": {
+                      "const": true
+                    }
+                  }
                 }
               }
             },
@@ -4206,7 +4265,8 @@
             "PAUSED",
             "SUCCEEDED",
             "FAILED",
-            "CANCELLED"
+            "CANCELLED",
+            "INTERRUPTED"
           ]
         },
         "waiting": {
@@ -5629,6 +5689,9 @@
           "$ref": "#/$defs/backend_journalRequest"
         },
         {
+          "$ref": "#/$defs/backend_committedJournalRequest"
+        },
+        {
           "$ref": "#/$defs/backend_putObjectRequest"
         },
         {
@@ -6650,6 +6713,71 @@
       }
     },
     "backend_journalResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "type": "array",
+          "maxItems": 1000,
+          "items": {}
+        }
+      }
+    },
+    "backend_committedJournalRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "committedJournal"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "thread",
+            "branch",
+            "after",
+            "limit"
+          ],
+          "properties": {
+            "thread": {
+              "$ref": "#/$defs/thread"
+            },
+            "branch": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "after": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            }
+          }
+        }
+      }
+    },
+    "backend_committedJournalResponse": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -12577,7 +12705,8 @@
             "FAILED",
             "CANCELLED",
             "DENIED",
-            "UNKNOWN"
+            "UNKNOWN",
+            "INTERRUPTED"
           ]
         },
         "name": {
