@@ -402,6 +402,8 @@ toolkit.registerMcpClient(search).block();
 </Tabs>
 
 
+使用 SSE 或 Streamable HTTP 时，直接将已编码的端点 URL 传给构建器。例如，在 `https://example.com/mcp/a%2Fb?label=x%26y` 中，`a%2Fb` 保持为一个路径段，`label` 的值为 `x&y`。通过 `queryParam` 或 `queryParams` 设置的参数会覆盖 URL 中的同名参数。
+
 完整运行示例：`agentscope-examples/documentation/.../mcp/McpStdioExample.java`、`mcp/McpSseExample.java`、`mcp/McpStreamableHttpExample.java`。
 
 ### 按请求传递 HTTP 认证
