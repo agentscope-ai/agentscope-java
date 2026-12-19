@@ -657,6 +657,45 @@ class HarnessAgentTest {
     }
 
     @Test
+    void systemPromptIsSharedAcrossSessionsWhileHistoryStaysIsolated() {
+        RecordingModel model = new RecordingModel();
+        RuntimeContext first =
+                RuntimeContext.builder().userId("u").sessionId("thread-alpha").build();
+        RuntimeContext second =
+                RuntimeContext.builder().userId("u").sessionId("thread-beta").build();
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("shared-prefix")
+                        .model(model)
+                        .workspace(workspace)
+                        .journalEnabled(false)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .disableMemoryHooks()
+                        .disableSubagents()
+                        .disableCompaction()
+                        .build()) {
+            agent.call(userText("first private question"), first).block(Duration.ofSeconds(20));
+            agent.call(userText("second private question"), second).block(Duration.ofSeconds(20));
+            agent.call(userText("continue"), first).block(Duration.ofSeconds(20));
+        }
+
+        assertEquals(3, model.inputs().size());
+        Msg system = model.inputs().get(0).get(0);
+        assertEquals(MsgRole.SYSTEM, system.getRole());
+        assertTrue(system.getTextContent().contains("Today's date"));
+        assertEquals(system.getTextContent(), model.inputs().get(1).get(0).getTextContent());
+        for (List<Msg> request : model.inputs()) {
+            String text = joinAllText(request);
+            assertFalse(text.contains(first.getSessionId()));
+            assertFalse(text.contains(second.getSessionId()));
+        }
+        assertFalse(joinAllText(model.inputs().get(1)).contains("first private question"));
+        String resumed = joinAllText(model.inputs().get(2));
+        assertTrue(resumed.contains("first private question"));
+        assertFalse(resumed.contains("second private question"));
+    }
+
+    @Test
     void skillCatalogPrecedesGrowingHistoryAndChangingRuntimeState() throws IOException {
         writeWorkspaceSkill("Catalog entry");
         RecordingModel model = new RecordingModel();
