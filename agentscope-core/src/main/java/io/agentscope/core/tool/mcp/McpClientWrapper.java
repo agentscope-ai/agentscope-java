@@ -60,6 +60,15 @@ public abstract class McpClientWrapper implements AutoCloseable {
      */
     protected volatile boolean propagateMeta = true;
 
+    /**
+     * Request metadata bound to this connection, sent with every tool call of this MCP server.
+     *
+     * <p>Defaults to empty. It is merged with the per-request {@link McpMeta} found in the runtime
+     * context; per-request entries win on key conflicts. Like the request entries, it is only sent
+     * when metadata propagation is enabled.
+     */
+    protected volatile McpMeta clientMeta = new McpMeta(null);
+
     /** Ordered result-metadata customizers fixed when this wrapper is constructed. */
     protected final List<McpToolResultCustomizer> resultCustomizers;
 
@@ -134,6 +143,29 @@ public abstract class McpClientWrapper implements AutoCloseable {
      */
     public void setPropagateMeta(boolean propagateMeta) {
         this.propagateMeta = propagateMeta;
+    }
+
+    /**
+     * Returns the request metadata bound to this MCP connection.
+     *
+     * @return the client-bound metadata, never {@code null} (may be empty)
+     */
+    public McpMeta getClientMeta() {
+        return clientMeta;
+    }
+
+    /**
+     * Binds request metadata to this MCP connection.
+     *
+     * <p>The entries are sent with every tool call of this connection, merged with the
+     * per-request {@link McpMeta} from the runtime context. When both define the same key, the
+     * per-request value wins. Nothing is sent while {@link #isPropagateMeta()} is {@code false}.
+     * This is a live setting and applies to tools registered earlier as well.
+     *
+     * @param clientMeta the metadata to bind; {@code null} clears it
+     */
+    public void setClientMeta(McpMeta clientMeta) {
+        this.clientMeta = clientMeta != null ? clientMeta : new McpMeta(null);
     }
 
     /**
