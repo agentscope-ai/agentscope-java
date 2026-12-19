@@ -42,7 +42,7 @@
     </modules>
 
     <properties>
-        <spring-cloud.version>2025.1.2</spring-cloud.version>
+        <spring-cloud.version>2026.0.0</spring-cloud.version>
         <hikaricp.version>7.1.0</hikaricp.version>
         <rocketmq-client-java.version>5.2.2</rocketmq-client-java.version>
         <maven.deploy.skip>true</maven.deploy.skip>
