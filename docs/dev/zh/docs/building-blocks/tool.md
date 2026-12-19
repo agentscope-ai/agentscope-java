@@ -122,6 +122,7 @@ toolkit.registerTool(new SimpleTools());
 | `prunable` | `boolean` | 对话裁剪是否可以修剪该工具的较旧结果（默认 `true`） |
 | `stateInjected` | `boolean` | 是否在调用时注入 `AgentState` 作为额外参数（默认 `false`） |
 | `dangerousFiles` / `dangerousDirectories` | `String[]` | 追加自定义危险路径列表 |
+| `filePathParams` | `String[]` | 编辑前需要检查的文件路径参数名，默认为空数组。详见[文件编辑与工作目录](/dev/zh/docs/building-blocks/permission-system#文件编辑与工作目录)。 |
 | `converter` | `Class<? extends ToolResultConverter>` | 自定义返回值到 `ToolResultBlock` 的转换器 |
 
 ### 自定义 Tool（继承 `ToolBase`）
