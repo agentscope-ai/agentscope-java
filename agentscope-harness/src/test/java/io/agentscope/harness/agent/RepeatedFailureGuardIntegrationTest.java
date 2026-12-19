@@ -27,6 +27,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentErrorEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventEmitter;
 import io.agentscope.core.event.AgentResultEvent;
@@ -445,7 +446,20 @@ class RepeatedFailureGuardIntegrationTest {
                 if (cancelQueued) {
                     assertEquals(1, admitted.size(), "cancelled B never initializes a window");
                     assertEquals(4, model.inputs().size());
-                    assertEquals(1, queuedEvents.size(), "cancelled B never produces tool results");
+                    assertTrue(
+                            queuedEvents.get(0) instanceof AgentStartEvent,
+                            "cancelled B still starts before the same-thread gate");
+                    assertEquals(
+                            0,
+                            queuedEvents.stream()
+                                    .filter(ToolResultEndEvent.class::isInstance)
+                                    .count(),
+                            "cancelled B never produces tool results");
+                    assertTrue(
+                            queuedEvents.stream()
+                                    .skip(1)
+                                    .allMatch(AgentErrorEvent.class::isInstance),
+                            "cancel may only add the typed failure terminal after start");
                     assertGuardEmpty(guard, admitted.get(0));
                 } else {
                     assertTrue(queuedWaiting.await(10, TimeUnit.SECONDS));

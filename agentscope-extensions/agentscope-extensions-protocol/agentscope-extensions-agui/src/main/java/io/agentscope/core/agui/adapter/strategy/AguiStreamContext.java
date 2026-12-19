@@ -62,6 +62,7 @@ public class AguiStreamContext {
     private final TokenUsageAccumulator tokenUsageAccumulator = new TokenUsageAccumulator();
     private final Predicate<String> isExternalTool;
     private final Map<String, String> startedToolCallNames = new LinkedHashMap<>();
+    private boolean runErrorEmitted;
 
     public AguiStreamContext(String threadId, String runId, AguiAdapterConfig config) {
         this(threadId, runId, config, null, null);
@@ -115,6 +116,19 @@ public class AguiStreamContext {
 
     public void beginEvent() {
         pendingEvents.clear();
+    }
+
+    /**
+     * Marks that a {@code RUN_ERROR} has already been emitted for this run so throwable-based
+     * fallback mapping can skip a duplicate.
+     */
+    public void markRunErrorEmitted() {
+        runErrorEmitted = true;
+    }
+
+    /** Whether a {@code RUN_ERROR} has already been emitted for this run. */
+    public boolean hasRunErrorEmitted() {
+        return runErrorEmitted;
     }
 
     public List<AguiEvent> drainEvents() {
