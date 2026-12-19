@@ -377,6 +377,12 @@ Toolkit toolkit = new Toolkit();
 toolkit.registerMcpClient(weather).block();
 ```
 
+**Stateless mode**. If the server explicitly accepts `tools/list` and `tools/call` without an MCP handshake, add `.stateless(true)` before building the client. Each operation uses a temporary transport and skips `initialize` and `notifications/initialized`. Keep the default stateful mode for servers that require negotiation or elicitation. Stateless mode supports Streamable HTTP only.
+
+Concurrent discoveries share an in-flight request when they use the same `McpTransportContext` instance. Cancelling one subscriber leaves the request running for the others. Use a separate context for each set of credentials and a separate `Toolkit` for each distinct tool catalog. With an HTTP customizer and no explicit identity, discoveries run independently. The client retains no discovery results after completion.
+
+The configured `timeout` covers all pages of one stateless discovery. A repeated cursor ends the discovery with an error. Transport cleanup has a separate time limit of up to two seconds, capped by `timeout`. The client logs cleanup failures and preserves the original result or error. Cancelling the last waiter releases the transport. If registration fails or is cancelled, you can reuse the client. Explicitly removing it from a `Toolkit` closes it for all callers.
+
 </Tab>
 
 
