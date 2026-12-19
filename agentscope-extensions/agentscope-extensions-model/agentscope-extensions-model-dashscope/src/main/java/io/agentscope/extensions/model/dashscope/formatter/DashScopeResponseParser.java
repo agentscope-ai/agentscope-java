@@ -100,16 +100,15 @@ public class DashScopeResponseParser {
             if (u != null) {
                 DashScopeUsage.OutputTokensDetails outputTokensDetails = u.getOutputTokensDetails();
                 DashScopeUsage.PromptTokensDetails promptTokensDetails = u.getPromptTokensDetails();
+                Integer cachedTokens =
+                        promptTokensDetails == null ? null : promptTokensDetails.getCachedTokens();
                 usage =
                         ChatUsage.builder()
                                 .inputTokens(u.getInputTokens() != null ? u.getInputTokens() : 0)
                                 .outputTokens(u.getOutputTokens() != null ? u.getOutputTokens() : 0)
                                 .cachedTokens(
-                                        promptTokensDetails != null
-                                                        && promptTokensDetails.getCachedTokens()
-                                                                != null
-                                                ? promptTokensDetails.getCachedTokens()
-                                                : 0)
+                                        cachedTokens == null ? 0 : cachedTokens,
+                                        cachedTokens != null)
                                 .cacheCreationTokens(
                                         promptTokensDetails != null
                                                         && promptTokensDetails

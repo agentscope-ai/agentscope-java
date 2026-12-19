@@ -2380,6 +2380,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         int totalInput = 0;
         int totalOutput = 0;
         int totalCached = 0;
+        boolean cachedTokensReported = true;
         int totalCacheCreation = 0;
         int totalReasoning = 0;
         int totalToolUsePrompt = 0;
@@ -2388,6 +2389,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         for (Msg msg : agentState.getContext()) {
             if (isStructuredOutputRelated(msg) && msg.getRole() == MsgRole.ASSISTANT) {
                 ChatUsage usage = msg.getChatUsage();
+                cachedTokensReported &= usage != null && usage.hasCachedTokens();
                 if (usage != null) {
                     hasUsage = true;
                     totalInput += usage.getInputTokens();
@@ -2404,7 +2406,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 ? ChatUsage.builder()
                         .inputTokens(totalInput)
                         .outputTokens(totalOutput)
-                        .cachedTokens(totalCached)
+                        .cachedTokens(totalCached, cachedTokensReported)
                         .cacheCreationTokens(totalCacheCreation)
                         .reasoningTokens(totalReasoning)
                         .toolUsePromptTokens(totalToolUsePrompt)

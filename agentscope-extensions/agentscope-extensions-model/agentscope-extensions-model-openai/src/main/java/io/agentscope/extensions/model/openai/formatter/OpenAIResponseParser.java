@@ -77,23 +77,21 @@ public class OpenAIResponseParser {
     }
 
     /**
-     * Safely get cached prompt token count from usage, returning 0 if not reported.
+     * Get the cached prompt token count from usage, if reported.
      *
      * <p>Cached tokens are a subset of the prompt tokens that were served from the prompt cache
      * ({@code prompt_tokens_details.cached_tokens}).
      *
      * @param usage the OpenAI usage object (may be null)
-     * @return the cached prompt token count or 0
+     * @return the cached prompt token count or null
      */
-    private long getSafeCachedTokens(OpenAIUsage usage) {
+    private Integer getReportedCachedTokens(OpenAIUsage usage) {
         if (usage != null && usage.getPromptCacheHitTokens() != null) {
             return usage.getPromptCacheHitTokens();
         }
-        if (usage == null || usage.getPromptTokensDetails() == null) {
-            return 0;
-        }
-        Integer cachedTokens = usage.getPromptTokensDetails().getCachedTokens();
-        return cachedTokens != null ? cachedTokens : 0;
+        return usage == null || usage.getPromptTokensDetails() == null
+                ? null
+                : usage.getPromptTokensDetails().getCachedTokens();
     }
 
     /**
@@ -142,10 +140,11 @@ public class OpenAIResponseParser {
             return null;
         }
 
+        Integer cachedTokens = getReportedCachedTokens(usage);
         return ChatUsage.builder()
                 .inputTokens((int) getSafePromptTokens(usage))
                 .outputTokens((int) getSafeCompletionTokens(usage))
-                .cachedTokens((int) getSafeCachedTokens(usage))
+                .cachedTokens(cachedTokens == null ? 0 : cachedTokens, cachedTokens != null)
                 .cacheCreationTokens((int) getSafeCacheCreationTokens(usage))
                 .reasoningTokens((int) getSafeReasoningTokens(usage))
                 .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0)
