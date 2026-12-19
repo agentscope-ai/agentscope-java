@@ -15,8 +15,10 @@
  */
 package io.agentscope.harness.agent.filesystem;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +29,7 @@ import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -158,5 +161,191 @@ class RemoteFilesystemSpecTest {
         assertNotNull(
                 store.get(List.of("agents", "agent-a", "users", "user-1", "root"), "/MEMORY.md"),
                 "shared routes must keep their per-user store namespaces");
+    }
+
+    // ------------------------------------------------- configurable default backend (#2689)
+
+    @Test
+    void defaultsToUnrestrictedSoAbsoluteHostPathsStillResolve(@TempDir Path outside)
+            throws Exception {
+        Path secret = outside.resolve("notes.md");
+        Files.writeString(secret, "outside content");
+
+        AbstractFilesystem fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .toFilesystem(workspace, "agent-a", rc -> List.of("u"));
+
+        ReadResult read = fs.read(RT, secret.toString(), 0, 0);
+        assertTrue(read.isSuccess(), () -> "default mode must stay unrestricted: " + read.error());
+    }
+
+    @Test
+    void rootedModeRejectsAbsolutePathsOutsideTheAllowList(@TempDir Path outside) throws Exception {
+        Files.writeString(outside.resolve("notes.md"), "outside content");
+
+        AbstractFilesystem fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .mode(LocalFsMode.ROOTED)
+                        .toFilesystem(workspace, "agent-a", rc -> List.of("u"));
+
+        assertThrows(
+                SecurityException.class,
+                () -> fs.read(RT, outside.resolve("notes.md").toString(), 0, 0));
+    }
+
+    @Test
+    void rootedModeAllowsWorkspaceAndExtraRoots(@TempDir Path allowed, @TempDir Path denied)
+            throws Exception {
+        Files.writeString(allowed.resolve("allowed.md"), "allowed content");
+        Files.writeString(denied.resolve("denied.md"), "denied content");
+
+        AbstractFilesystem fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .mode(LocalFsMode.ROOTED)
+                        .addRoot(allowed)
+                        .toFilesystem(workspace, "agent-a", rc -> List.of("u"));
+
+        ReadResult read = fs.read(RT, allowed.resolve("allowed.md").toString(), 0, 0);
+        assertTrue(read.isSuccess(), () -> "extra root must be readable: " + read.error());
+        assertTrue(read.fileData().content().contains("allowed content"));
+
+        assertTrue(fs.write(RT, "scratch.md", "from agent").isSuccess());
+        assertTrue(Files.isRegularFile(workspace.resolve("u/scratch.md")));
+
+        assertThrows(
+                SecurityException.class,
+                () -> fs.read(RT, denied.resolve("denied.md").toString(), 0, 0));
+    }
+
+    @Test
+    void additionalRootsReplacesPreviouslyAddedRoots(@TempDir Path first, @TempDir Path second)
+            throws Exception {
+        Files.writeString(first.resolve("a.md"), "first");
+        Files.writeString(second.resolve("b.md"), "second");
+
+        RemoteFilesystemSpec spec =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .mode(LocalFsMode.ROOTED)
+                        .addRoot(first)
+                        .additionalRoots(List.of(second));
+        assertEquals(List.of(second), spec.getAdditionalRoots());
+
+        AbstractFilesystem fs = spec.toFilesystem(workspace, "agent-a", rc -> List.of("u"));
+        assertTrue(fs.read(RT, second.resolve("b.md").toString(), 0, 0).isSuccess());
+        assertThrows(
+                SecurityException.class, () -> fs.read(RT, first.resolve("a.md").toString(), 0, 0));
+    }
+
+    @Test
+    void rootedModeKeepsUsersOutOfEachOthersWorkspaceNamespace() throws Exception {
+        Path otherUserFile = workspace.resolve("user-2/private.md");
+        Files.createDirectories(otherUserFile.getParent());
+        Files.writeString(otherUserFile, "user-2 content");
+
+        AbstractFilesystem fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .mode(LocalFsMode.ROOTED)
+                        .toFilesystem(
+                                workspace,
+                                "agent-a",
+                                rc -> List.of(rc != null ? rc.getUserId() : "anon"));
+
+        RuntimeContext user1 = RuntimeContext.builder().userId("user-1").build();
+        assertThrows(SecurityException.class, () -> fs.read(user1, otherUserFile.toString(), 0, 0));
+    }
+
+    @Test
+    void projectActsAsReadOnlyLowerLayerForRelativePaths(@TempDir Path project) throws Exception {
+        Path source = project.resolve("some-repo/Foo.java");
+        Files.createDirectories(source.getParent());
+        Files.writeString(source, "class Foo {}");
+
+        AbstractFilesystem fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .mode(LocalFsMode.ROOTED)
+                        .project(project)
+                        .toFilesystem(workspace, "agent-a", rc -> List.of("u"));
+
+        // Without a lower layer this relative path silently failed to resolve.
+        ReadResult read = fs.read(RT, "some-repo/Foo.java", 0, 0);
+        assertTrue(read.isSuccess(), () -> "project file must be readable: " + read.error());
+        assertTrue(read.fileData().content().contains("class Foo {}"));
+
+        // The project root is on the ROOTED allow-list too.
+        assertTrue(fs.read(RT, source.toString(), 0, 0).isSuccess());
+
+        // Writes stay in the workspace: copy-on-write, the project is never modified.
+        assertTrue(fs.write(RT, "some-repo/Foo.java", "class Foo { int x; }").isSuccess());
+        assertEquals("class Foo {}", Files.readString(source));
+        assertTrue(fs.read(RT, "some-repo/Foo.java", 0, 0).fileData().content().contains("int x;"));
+    }
+
+    @Test
+    void projectDoesNotExposeAWorkspaceNestedInsideIt(@TempDir Path project) throws Exception {
+        Path nestedWorkspace = project.resolve("workspace");
+        Files.createDirectories(nestedWorkspace.resolve("user-2"));
+        Files.writeString(nestedWorkspace.resolve("user-2/private.md"), "user-2 content");
+        Files.writeString(project.resolve("README.md"), "project readme");
+
+        AbstractFilesystem fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .project(project)
+                        .toFilesystem(
+                                nestedWorkspace,
+                                "agent-a",
+                                rc -> List.of(rc != null ? rc.getUserId() : "anon"));
+
+        RuntimeContext user1 = RuntimeContext.builder().userId("user-1").build();
+        assertTrue(fs.read(user1, "README.md", 0, 0).isSuccess());
+        assertFalse(
+                fs.read(user1, "workspace/user-2/private.md", 0, 0).isSuccess(),
+                "a workspace nested in the project must stay hidden from the lower layer");
+    }
+
+    @Test
+    void sharedRoutesAreUnaffectedByModeAndProject(@TempDir Path project) throws Exception {
+        Files.createDirectories(project.resolve("memory"));
+        Files.writeString(project.resolve("memory/leak.md"), "project memory");
+
+        AbstractFilesystem fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .mode(LocalFsMode.ROOTED)
+                        .project(project)
+                        .toFilesystem(workspace, "agent-a", rc -> List.of("u"));
+
+        // memory/ is a store route, so the project copy must not shadow it.
+        assertFalse(fs.read(RT, "memory/leak.md", 0, 0).isSuccess());
+    }
+
+    @Test
+    void explicitModeOverridesTheSharedLocalWorkspaceDefault(@TempDir Path outside)
+            throws Exception {
+        Files.writeString(outside.resolve("notes.md"), "outside content");
+
+        AbstractFilesystem sandboxed =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .sharedLocalWorkspace(true)
+                        .toFilesystem(workspace, "agent-a", rc -> List.of());
+        assertThrows(SecurityException.class, () -> sandboxed.read(RT, "../secrets.txt", 0, 0));
+
+        AbstractFilesystem unrestricted =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .sharedLocalWorkspace(true)
+                        .mode(LocalFsMode.UNRESTRICTED)
+                        .toFilesystem(workspace, "agent-a", rc -> List.of());
+        assertTrue(unrestricted.read(RT, outside.resolve("notes.md").toString(), 0, 0).isSuccess());
+    }
+
+    @Test
+    void modeIsNullUntilSetAndRemembersWhatWasConfigured() {
+        RemoteFilesystemSpec spec = new RemoteFilesystemSpec(new InMemoryStore());
+        assertNull(spec.getMode());
+        assertNull(spec.getProject());
+        assertEquals(List.of(), spec.getAdditionalRoots());
+
+        spec.mode(LocalFsMode.ROOTED).project(workspace).addRoot(null);
+        assertEquals(LocalFsMode.ROOTED, spec.getMode());
+        assertEquals(workspace, spec.getProject());
+        assertEquals(List.of(), spec.getAdditionalRoots(), "null roots are ignored");
     }
 }

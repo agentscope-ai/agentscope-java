@@ -24,9 +24,13 @@ import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
+import io.agentscope.harness.agent.workspace.PathPolicy;
 import io.agentscope.harness.agent.workspace.WorkspaceIndex;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -81,6 +85,22 @@ public class RemoteFilesystemSpec {
     private IsolationScope isolationScope = IsolationScope.USER;
     private WorkspaceIndex workspaceIndex = null;
     private boolean sharedLocalWorkspace = false;
+
+    /**
+     * Path-resolution policy for the default backend. {@code null} keeps the historical
+     * behaviour: {@link LocalFsMode#SANDBOXED} when {@link #sharedLocalWorkspace(boolean)} is on,
+     * {@link LocalFsMode#UNRESTRICTED} otherwise (#2689).
+     */
+    private LocalFsMode mode = null;
+
+    /** Extra host directories allowed by absolute path under {@link LocalFsMode#ROOTED}. */
+    private final List<Path> additionalRoots = new ArrayList<>();
+
+    /**
+     * Read-only lower layer for the default backend. {@code null} (the default) leaves the
+     * default backend single-layered, as before (#2689).
+     */
+    private Path project = null;
 
     /**
      * Creates a remote filesystem spec that defers store resolution to
@@ -221,6 +241,98 @@ public class RemoteFilesystemSpec {
     }
 
     /**
+     * Sets the path-resolution policy for the default backend — the layer that serves every
+     * path not routed to a shared prefix. Mirrors {@link LocalFilesystemSpec#mode(LocalFsMode)}
+     * so path confinement no longer has to be traded away for a shared store (#2689).
+     *
+     * <p>In {@link LocalFsMode#ROOTED} an absolute path is accepted only when it falls under the
+     * workspace, the {@link #project(Path)} root, or an {@link #addRoot(Path)} root; anything
+     * else is rejected with a {@link SecurityException} instead of being read from the host
+     * filesystem. {@link LocalFsMode#SANDBOXED} anchors every path to the workspace root, and
+     * {@link LocalFsMode#UNRESTRICTED} passes absolute paths through unchanged.
+     *
+     * <p>Shared prefix routes ({@code memory/}, {@code skills/}, ...) are unaffected: they
+     * resolve through the store, not the host filesystem.
+     *
+     * <p>Defaults to {@code null}, which keeps the historical behaviour: {@code SANDBOXED} when
+     * {@link #sharedLocalWorkspace(boolean)} is enabled, {@code UNRESTRICTED} otherwise.
+     *
+     * @param mode path-resolution policy, or {@code null} to restore the default
+     * @return this spec
+     */
+    public RemoteFilesystemSpec mode(LocalFsMode mode) {
+        this.mode = mode;
+        return this;
+    }
+
+    /** Returns the configured mode, or {@code null} when the per-default behaviour applies. */
+    public LocalFsMode getMode() {
+        return mode;
+    }
+
+    /**
+     * Adds an extra host directory the agent may address by absolute path under
+     * {@link LocalFsMode#ROOTED}. {@code null} is ignored. Has no effect in the other modes,
+     * which do not consult the path policy. Mirrors {@link LocalFilesystemSpec#addRoot(Path)}.
+     *
+     * @param root extra root to allow
+     * @return this spec
+     */
+    public RemoteFilesystemSpec addRoot(Path root) {
+        if (root != null) {
+            additionalRoots.add(root);
+        }
+        return this;
+    }
+
+    /**
+     * Replaces the extra host directories. See {@link #addRoot(Path)}.
+     *
+     * @param roots extra roots ({@code null} clears)
+     * @return this spec
+     */
+    public RemoteFilesystemSpec additionalRoots(Collection<Path> roots) {
+        additionalRoots.clear();
+        if (roots != null) {
+            for (Path root : roots) {
+                addRoot(root);
+            }
+        }
+        return this;
+    }
+
+    /** Snapshot of the configured extra roots. */
+    public List<Path> getAdditionalRoots() {
+        return List.copyOf(additionalRoots);
+    }
+
+    /**
+     * Sets a read-only lower layer for the default backend, so workspace-relative paths the
+     * model produces (e.g. {@code some-repo/Foo.java}) resolve against this directory when the
+     * workspace has no such file. Mirrors {@link LocalFilesystemSpec#project(Path)} (#2689).
+     *
+     * <p>Writes always land in the workspace layer; reads check the workspace first and fall
+     * back to the project, giving copy-on-write semantics. A workspace nested inside the
+     * project is hidden from the lower layer so the namespaced workspace is not reachable
+     * twice. The project root also joins the {@link LocalFsMode#ROOTED} allow-list.
+     *
+     * <p>Unlike {@link LocalFilesystemSpec}, this spec has no project default: leaving it unset
+     * keeps the single-layer default backend this spec has always produced.
+     *
+     * @param project project root, or {@code null} for no lower layer
+     * @return this spec
+     */
+    public RemoteFilesystemSpec project(Path project) {
+        this.project = project;
+        return this;
+    }
+
+    /** Returns the configured project root, or {@code null} when no lower layer is used. */
+    public Path getProject() {
+        return project;
+    }
+
+    /**
      * Builds the composite filesystem described by this spec.
      *
      * <ul>
@@ -252,12 +364,7 @@ public class RemoteFilesystemSpec {
                             + " or configure a DistributedStore on the HarnessAgent builder.");
         }
         String effectiveAgentId = agentId == null || agentId.isBlank() ? "HarnessAgent" : agentId;
-        // sharedLocalWorkspace: same construction as the workspace-template layer below — shared
-        // root, no namespace prefix, traversal blocked (#3245).
-        AbstractFilesystem local =
-                sharedLocalWorkspace
-                        ? new LocalFilesystem(workspace, true, 10, null)
-                        : new LocalFilesystem(workspace, false, 10, localNamespaceFactory);
+        AbstractFilesystem local = defaultBackend(workspace, localNamespaceFactory);
 
         // Read-only workspace-root template view for the exact-file overlays below. The lower
         // technically exposes the entire workspace, but CompositeFilesystem does not recurse into
@@ -296,6 +403,71 @@ public class RemoteFilesystemSpec {
             routes.put(extra, overlayRoute(workspace.resolve(segment), segment, effectiveAgentId));
         }
         return new CompositeFilesystem(local, routes, sessions);
+    }
+
+    /**
+     * Builds the default backend: the layer serving every path not matched by a shared route.
+     *
+     * <p>{@link #mode(LocalFsMode)} selects the path-resolution policy; when it is unset the
+     * historical behaviour applies — {@link LocalFsMode#SANDBOXED} with
+     * {@link #sharedLocalWorkspace(boolean)} (shared root, no namespace prefix, traversal
+     * blocked, #3245), {@link LocalFsMode#UNRESTRICTED} otherwise. {@link #project(Path)} adds a
+     * read-only lower layer for workspace-relative paths that the workspace does not hold
+     * (#2689).
+     */
+    private AbstractFilesystem defaultBackend(
+            Path workspace, NamespaceFactory localNamespaceFactory) {
+        NamespaceFactory effectiveNamespaceFactory =
+                sharedLocalWorkspace ? null : localNamespaceFactory;
+        LocalFsMode effectiveMode =
+                mode != null
+                        ? mode
+                        : (sharedLocalWorkspace ? LocalFsMode.SANDBOXED : LocalFsMode.UNRESTRICTED);
+
+        List<Path> policyRoots = new ArrayList<>();
+        policyRoots.add(workspace);
+        if (project != null) {
+            policyRoots.add(project);
+        }
+        policyRoots.addAll(additionalRoots);
+        PathPolicy pathPolicy = PathPolicy.of(policyRoots);
+
+        LocalFilesystem upper =
+                new LocalFilesystem(
+                        workspace, effectiveMode, pathPolicy, 10, effectiveNamespaceFactory);
+        if (effectiveMode == LocalFsMode.ROOTED && effectiveNamespaceFactory != null) {
+            // The namespace prefix only scopes relative keys, so without the boundary an
+            // absolute path under the shared workspace root would reach another user's
+            // namespace directory (#3261).
+            upper = upper.namespaceBoundary(true);
+        }
+        if (project == null) {
+            return upper;
+        }
+
+        LocalFilesystem lower = new LocalFilesystem(project, true, 10, null);
+        Path projectRoot = project.toAbsolutePath().normalize();
+        Path projectReal = realOrSelf(project);
+        Path workspaceReal = realOrSelf(workspace);
+        // A workspace nested in the project must stay invisible to the lower layer, which has no
+        // namespace prefix and would otherwise expose every user's workspace directory.
+        if (!workspaceReal.equals(projectReal) && workspaceReal.startsWith(projectReal)) {
+            // Registered in the project's own spelling, because that is what the walk uses.
+            Path hiddenRoot = projectRoot.resolve(projectReal.relativize(workspaceReal));
+            lower = lower.excludeSubtree(hiddenRoot);
+            upper = upper.refuseTraversal(hiddenRoot);
+        }
+        return OverlayFilesystem.of(upper, lower);
+    }
+
+    /** Real path of an existing directory, or its absolute form when it cannot be resolved. */
+    private static Path realOrSelf(Path path) {
+        Path absolute = path.toAbsolutePath().normalize();
+        try {
+            return absolute.toRealPath();
+        } catch (IOException e) {
+            return absolute;
+        }
     }
 
     /**
