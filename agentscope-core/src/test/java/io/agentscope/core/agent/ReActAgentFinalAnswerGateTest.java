@@ -97,8 +97,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
@@ -3005,6 +3008,102 @@ class ReActAgentFinalAnswerGateTest {
                 "not json",
                 gate.inputs.get(0).candidate().getTextContent(),
                 "the gate sees the raw native candidate before the wrap fails");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void summaryUsesModelCallTextRewritesWithAndWithoutGate(boolean gated) {
+        AtomicInteger calls = new AtomicInteger();
+        GeneratorModel model =
+                new GeneratorModel(
+                        messages ->
+                                switch (calls.getAndIncrement()) {
+                                    case 0 -> Flux.just(toolUseResponse("t1", "search"));
+                                    case 1 -> Flux.just(textResponse("8 "), textResponse("bikes"));
+                                    default -> Flux.just(textResponse("ok"));
+                                });
+        MiddlewareBase rewrite =
+                transformModelEvents(
+                        events ->
+                                events.map(
+                                        event -> {
+                                            if (event instanceof TextBlockDeltaEvent delta
+                                                    && "bikes".equals(delta.getDelta())) {
+                                                return new TextBlockDeltaEvent(
+                                                        delta.getReplyId(),
+                                                        delta.getBlockId(),
+                                                        "bicycles");
+                                            }
+                                            return event;
+                                        }));
+        GateRecorder gate = new GateRecorder(input -> FinalAnswerDecision.accept());
+        ReActAgent.Builder builder =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new LocalTool("search", false)))
+                        .maxIters(1)
+                        .middleware(rewrite);
+        if (gated) builder.middleware(gate);
+
+        try (ReActAgent agent = builder.build()) {
+            List<AgentEvent> events =
+                    agent.streamEvents(List.of(new UserMessage("count")))
+                            .collectList()
+                            .block(TIMEOUT);
+            assertNotNull(events);
+            assertTrue(events.stream().anyMatch(ExceedMaxItersEvent.class::isInstance));
+            if (gated) assertEquals(List.of("8 bicycles"), gate.candidates());
+            assertEquals("8 bicycles", String.join("", textDeltas(events)));
+            Msg summary =
+                    events.stream()
+                            .filter(AgentResultEvent.class::isInstance)
+                            .map(e -> ((AgentResultEvent) e).getResult())
+                            .findFirst()
+                            .orElseThrow();
+            assertEquals("8 bicycles", summary.getTextContent());
+            assertEquals(GenerateReason.MAX_ITERATIONS, summary.getGenerateReason());
+
+            agent.call(List.of(new UserMessage("next"))).block(TIMEOUT);
+            assertEquals(List.of("count", "8 bicycles", "next"), texts(model.rounds.get(2)));
+        }
+    }
+
+    @Test
+    void summaryKeepsThinkingWithoutRestoringFilteredText() {
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("t1", "search")),
+                                () -> Flux.just(thinkingTextResponse("thinking", "filtered"))));
+        MiddlewareBase dropText =
+                transformModelEvents(
+                        events -> events.filter(event -> !(event instanceof TextBlockDeltaEvent)));
+
+        try (ReActAgent agent =
+                baseBuilder(model)
+                        .toolkit(toolkitWith(new LocalTool("search", false)))
+                        .maxIters(1)
+                        .middleware(dropText)
+                        .build()) {
+            Msg summary = agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+            assertNotNull(summary);
+            assertEquals(GenerateReason.MAX_ITERATIONS, summary.getGenerateReason());
+            assertTrue(summary.getContentBlocks(TextBlock.class).isEmpty());
+            assertEquals(
+                    "thinking", summary.getContentBlocks(ThinkingBlock.class).get(0).getThinking());
+        }
+    }
+
+    private static MiddlewareBase transformModelEvents(UnaryOperator<Flux<AgentEvent>> transform) {
+        return new MiddlewareBase() {
+            @Override
+            public Flux<AgentEvent> onModelCall(
+                    Agent agent,
+                    RuntimeContext ctx,
+                    ModelCallInput input,
+                    Function<ModelCallInput, Flux<AgentEvent>> next) {
+                return transform.apply(next.apply(input));
+            }
+        };
     }
 
     @Test

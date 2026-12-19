@@ -352,6 +352,8 @@ public class FullObservabilityMiddleware implements MiddlewareBase {
 
 需要替换流入下一层的字段时，构造一个新的 input record 后再调用 `next.apply(...)`。
 
+如果 `onModelCall` 改写或过滤了 `TextBlockDeltaEvent`，`ReActAgent` 会用返回流中的文本构建响应。普通推理和达到 `maxIters` 后生成的摘要都遵循这一规则。交付前，`PostSummary` 钩子或最终答案门禁仍可替换摘要内容。
+
 完整可运行示例：`agentscope-examples/documentation/.../middleware/CustomizedMiddlewareExample.java`、`middleware/ModelCallMiddlewareExample.java`、`middleware/SystemPromptMiddlewareExample.java`。
 
 ### 状态就绪通知
