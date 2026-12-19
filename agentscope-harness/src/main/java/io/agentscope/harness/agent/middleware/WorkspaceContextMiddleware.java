@@ -359,9 +359,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                 rc,
                 List.of(
                         ContextItem.instruction(
-                                "project_rules",
-                                shellWorkspace ? "harness:project-rules" : "workspace:AGENTS.md",
-                                agentsContent),
+                                "project_rules", "workspace:AGENTS.md", agentsContent),
                         ContextItem.instruction(
                                 "working_principles",
                                 "harness:workspace-guidance",
@@ -375,10 +373,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                                 HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
                                 false,
                                 buildTurnDateSection()),
-                        new ContextItem(
-                                "memory",
-                                shellWorkspace ? "harness:memory" : "workspace:MEMORY.md",
-                                memoryContent),
+                        new ContextItem("memory", "workspace:MEMORY.md", memoryContent),
                         new ContextItem(
                                 "knowledge",
                                 HarnessContextBuilder.KNOWLEDGE_SOURCE_ID,

@@ -59,8 +59,13 @@ class WorkspaceContextMiddlewareShellProfilePromptTest {
         RuntimeContext rc = RuntimeContext.empty();
         String prompt = WorkspacePromptTestSupport.render(middleware, rc, "BASE");
 
+        // The memory item keeps the shared workspace:MEMORY.md source label; the shell guidance
+        // must not direct the agent to metadata paths.
+        String guidancePrompt = prompt.replace("source=\"workspace:MEMORY.md\"", "");
         for (String metadataPath : List.of("MEMORY.md", "memory/", "skills/", "plans/")) {
-            assertFalse(prompt.contains(metadataPath), metadataPath + " in prompt: " + prompt);
+            assertFalse(
+                    guidancePrompt.contains(metadataPath),
+                    metadataPath + " in prompt: " + guidancePrompt);
         }
         assertFalse(prompt.contains("Shell commands use the primary backend"));
         assertTrue(prompt.contains("knowledge/KNOWLEDGE.md"), prompt);
