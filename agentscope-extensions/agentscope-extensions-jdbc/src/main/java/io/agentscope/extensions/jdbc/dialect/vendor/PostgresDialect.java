@@ -247,7 +247,7 @@ public class PostgresDialect extends AbstractJdbcDialect {
                         try (ResultSet rs = ps.executeQuery()) {
                             if (rs.next() && rs.getBoolean(1)) {
                                 LOG.debug("[postgres-lock] Acquired: {}", lockKey);
-                                return new PostgresLease(conn, lockKey);
+                                return PostgresLease.acquire(conn, lockKey);
                             }
                         }
                     }
@@ -304,6 +304,11 @@ public class PostgresDialect extends AbstractJdbcDialect {
         private final Connection conn;
         private final long lockKey;
 
+        // Keep the optional Harness lease implementation out of dialect class verification.
+        static SandboxLease acquire(Connection conn, long lockKey) {
+            return new PostgresLease(conn, lockKey);
+        }
+
         PostgresLease(Connection conn, long lockKey) {
             this.conn = conn;
             this.lockKey = lockKey;
@@ -334,5 +339,198 @@ public class PostgresDialect extends AbstractJdbcDialect {
     @Override
     public boolean supports(DatabaseMetaData metaData) throws SQLException {
         return metaData.getDatabaseProductName().toLowerCase(Locale.ROOT).contains("postgresql");
+    }
+
+    @Override
+    public String durableName() {
+        return "postgresql";
+    }
+
+    @Override
+    public String durableInsertSql() {
+        return "INSERT INTO durable_records(record_key,payload) VALUES (?,NULL) ON"
+                + " CONFLICT(record_key) DO NOTHING";
+    }
+
+    @Override
+    public String durablePartSql() {
+        return "INSERT INTO durable_parts(record_key,part_key,payload) VALUES (?,?,?) ON"
+                + " CONFLICT(record_key,part_key) DO UPDATE SET payload=excluded.payload";
+    }
+
+    @Override
+    public String durableWorkSql() {
+        return "INSERT INTO durable_work(queue,record_key,work_id,ready_at,payload) VALUES"
+                + " (?,?,?,?,?) ON CONFLICT(queue,record_key,work_id) DO UPDATE SET"
+                + " ready_at=excluded.ready_at,payload=excluded.payload WHERE"
+                + " durable_work.ready_at<>excluded.ready_at OR"
+                + " durable_work.payload<>excluded.payload";
+    }
+
+    private static final String POSTGRES_TIME =
+            "CAST(EXTRACT(EPOCH FROM clock_timestamp())*1000 AS BIGINT)";
+    private static final String POSTGRES_FLUSH =
+            """
+            WITH roots AS (
+                    SELECT * FROM unnest(?::text[],?::text[]) AS r(record_key,payload)),
+                parts AS (
+                    SELECT * FROM unnest(?::text[],?::text[],?::text[])
+                    AS p(record_key,part_key,payload)),
+                work AS (
+                    SELECT * FROM unnest(?::text[],?::text[],?::text[],?::bigint[],?::text[])
+                    AS w(record_key,queue,work_id,ready_at,payload)),
+                put_parts AS (
+                    INSERT INTO durable_parts(record_key,part_key,payload)
+                    SELECT p.record_key,p.part_key,p.payload FROM parts p WHERE p.payload IS NOT NULL
+                    ON CONFLICT(record_key,part_key) DO UPDATE SET payload=excluded.payload),
+                delete_parts AS (
+                    DELETE FROM durable_parts d USING parts p
+                    WHERE d.record_key=p.record_key AND d.part_key=p.part_key AND p.payload IS NULL),
+                put_work AS (
+                    INSERT INTO durable_work(queue,record_key,work_id,ready_at,payload)
+                    SELECT w.queue,w.record_key,w.work_id,w.ready_at,w.payload FROM work w
+                    WHERE w.ready_at>=0
+                    ON CONFLICT(queue,record_key,work_id) DO UPDATE
+                    SET ready_at=excluded.ready_at,payload=excluded.payload
+                    WHERE durable_work.ready_at<>excluded.ready_at
+                        OR durable_work.payload<>excluded.payload),
+                delete_work AS (
+                    DELETE FROM durable_work d USING work w
+                    WHERE d.record_key=w.record_key AND d.queue=w.queue AND d.work_id=w.work_id
+                        AND w.ready_at<0)
+            UPDATE durable_records d SET payload=r.payload FROM roots r
+            WHERE d.record_key=r.record_key AND d.payload IS DISTINCT FROM r.payload
+            """;
+
+    private static final String POSTGRES_CREATE_SCOPES =
+            """
+            WITH seeds AS (
+                SELECT * FROM unnest(?::text[],?::text[]) AS s(record_key,payload)),
+                created AS (
+                    INSERT INTO durable_records(record_key,payload)
+                    SELECT record_key,payload FROM seeds ORDER BY record_key
+                    ON CONFLICT(record_key) DO UPDATE SET payload=excluded.payload
+                    WHERE durable_records.payload IS NULL RETURNING record_key),
+                parts AS (
+                    SELECT * FROM unnest(?::text[],?::text[],?::text[])
+                    AS p(record_key,part_key,payload)),
+                work AS (
+                    SELECT * FROM unnest(?::text[],?::text[],?::text[],?::bigint[],?::text[])
+                    AS w(record_key,queue,work_id,ready_at,payload)),
+                put_parts AS (
+                    INSERT INTO durable_parts(record_key,part_key,payload)
+                    SELECT p.record_key,p.part_key,p.payload FROM parts p JOIN created USING(record_key)
+                    ON CONFLICT(record_key,part_key) DO UPDATE SET payload=excluded.payload),
+                put_work AS (
+                    INSERT INTO durable_work(queue,record_key,work_id,ready_at,payload)
+                    SELECT w.queue,w.record_key,w.work_id,w.ready_at,w.payload
+                    FROM work w JOIN created USING(record_key)
+                    ON CONFLICT(queue,record_key,work_id) DO UPDATE
+                    SET ready_at=excluded.ready_at,payload=excluded.payload)
+            SELECT record_key FROM created
+            """;
+
+    @Override
+    public String durableClock() {
+        return POSTGRES_TIME;
+    }
+
+    @Override
+    public boolean durablePush() {
+        return true;
+    }
+
+    @Override
+    public boolean durableLockFirst() {
+        return true;
+    }
+
+    @Override
+    public boolean durableLockReturnsClock() {
+        return true;
+    }
+
+    @Override
+    public String durableOrderedKey(String column) {
+        return column + " COLLATE \"C\"";
+    }
+
+    @Override
+    public String durableLockSql() {
+        return "WITH locked AS (SELECT payload FROM durable_records WHERE record_key=? FOR UPDATE)"
+                + " SELECT payload, "
+                + POSTGRES_TIME
+                + " FROM locked";
+    }
+
+    @Override
+    public java.util.Map<String, java.util.List<String>> durableTableDdls() {
+        var tables = super.durableTableDdls();
+        tables.put(
+                "durable_records",
+                java.util.List.of(
+                        tables.get("durable_records").get(0),
+                        "CREATE INDEX IF NOT EXISTS durable_records_key_order ON"
+                                + " durable_records(record_key COLLATE \"C\") WHERE payload IS NOT"
+                                + " NULL"));
+        tables.put(
+                "durable_parts",
+                java.util.List.of(
+                        tables.get("durable_parts").get(0),
+                        "CREATE INDEX IF NOT EXISTS durable_parts_key_order ON"
+                                + " durable_parts(record_key,part_key COLLATE \"C\")"));
+        return tables;
+    }
+
+    @Override
+    public void prepareDurableTransaction(Connection c, boolean writable) throws SQLException {
+        if (!writable) {
+            c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            c.setReadOnly(true);
+        }
+    }
+
+    @Override
+    public void beginDurableWrite(Connection connection, long idleMillis) throws SQLException {
+        // Use the shorter of the database limit and the leases served by this host.
+        try (var statement =
+                connection.prepareStatement(
+                        "SELECT set_config('idle_in_transaction_session_timeout', ? ,true) WHERE"
+                            + " current_setting('idle_in_transaction_session_timeout')::interval ="
+                            + " interval '0' OR"
+                            + " current_setting('idle_in_transaction_session_timeout')::interval >"
+                            + " ?::interval")) {
+            String timeout = idleMillis + "ms";
+            statement.setString(1, timeout);
+            statement.setString(2, timeout);
+            statement.execute();
+        }
+    }
+
+    private static final DurableBatch BATCH =
+            new DurableBatch(
+                    POSTGRES_FLUSH,
+                    POSTGRES_CREATE_SCOPES,
+                    "SELECT record_key,payload FROM durable_records WHERE"
+                            + " record_key=ANY(?::text[])",
+                    "SELECT w.record_key,w.work_id,w.ready_at,w.payload,r.payload,"
+                            + POSTGRES_TIME
+                            + " FROM durable_work w JOIN durable_records r"
+                            + " USING(record_key) WHERE w.queue=? AND w.ready_at<=(SELECT "
+                            + POSTGRES_TIME
+                            + ") ORDER BY w.ready_at,w.record_key,w.work_id LIMIT ? FOR"
+                            + " UPDATE OF r SKIP LOCKED",
+                    "SELECT p.record_key,p.part_key,p.payload FROM unnest(?::text[],?::text[])"
+                            + " AS requested(record_key,part_key) JOIN durable_parts p"
+                            + " USING(record_key,part_key)",
+                    "WITH locked AS MATERIALIZED (SELECT record_key,payload FROM"
+                            + " durable_records WHERE record_key=ANY(?::text[]) ORDER"
+                            + " BY record_key FOR UPDATE) SELECT record_key,payload,"
+                            + POSTGRES_TIME
+                            + " FROM locked");
+
+    @Override
+    public DurableBatch durableBatch() {
+        return BATCH;
     }
 }

@@ -38,11 +38,8 @@ import javax.sql.DataSource;
  * carry exactly the declared columns and no
  * component constructor touches the schema afterwards.
  *
- * <p>Table groups: {@link #enableBaseTables(boolean)} (default on) and {@link
- * #enableSkillTables(boolean)} (default off) scope which groups the DDL execution and
- * validation cover; they are orthogonal to {@code autoCreateTable}. At least one group must
- * stay enabled — {@link #build()} fails fast when both are off, since a dialect assembled
- * with no tables would only fail at first use.
+ * <p>Base tables default to on. Skill and Durable tables default to off. Enable at least one
+ * group. The same groups are validated regardless of {@link #autoCreateTable(boolean)}.
  *
  * <p>Detection uses JDK {@link ServiceLoader} to discover all {@link AbstractJdbcDialect}
  * implementations on the classpath. Candidates are sorted by
@@ -69,6 +66,7 @@ public class AbstractJdbcDialectBuilder {
     private boolean autoCreateTable = true;
     private boolean enableBaseTables = true;
     private boolean enableSkillTables;
+    private boolean enableDurableTables;
 
     AbstractJdbcDialectBuilder(DataSource dataSource) {
         this.dataSource = dataSource;
@@ -148,13 +146,19 @@ public class AbstractJdbcDialectBuilder {
         return this;
     }
 
+    /** Opt in to the three fixed-name Durable tables, independently of Harness tables. */
+    public AbstractJdbcDialectBuilder enableDurableTables(boolean enabled) {
+        enableDurableTables = enabled;
+        return this;
+    }
+
     /** Detects the dialect, assembles table names and groups, then creates and validates. */
     public AbstractJdbcDialect build() {
-        if (!enableBaseTables && !enableSkillTables) {
+        if (!enableBaseTables && !enableSkillTables && !enableDurableTables) {
             throw new IllegalStateException(
                     "No table groups enabled: enableBaseTables(false) combined with"
-                            + " enableSkillTables(false) leaves build() nothing to create or"
-                            + " validate. Enable at least one group.");
+                        + " enableSkillTables(false) and enableDurableTables(false) leaves nothing"
+                        + " to create or validate. Enable at least one group.");
         }
         AbstractJdbcDialect dialect = detectDialect();
         dialect.tablePrefix(this.tablePrefix);
@@ -175,6 +179,7 @@ public class AbstractJdbcDialectBuilder {
         }
         dialect.baseTablesEnabled(this.enableBaseTables);
         dialect.skillTablesEnabled(this.enableSkillTables);
+        dialect.durableTablesEnabled(enableDurableTables);
         dialect.bindDataSource(this.dataSource);
         initializeAndValidateSchema(dialect);
         return dialect;
@@ -228,6 +233,8 @@ public class AbstractJdbcDialectBuilder {
     private void initializeAndValidateSchema(AbstractJdbcDialect dialect) {
         Map<String, List<String>> ddlsByTable = dialect.createTableDdls();
         try (Connection conn = dataSource.getConnection()) {
+            if (enableDurableTables && autoCreateTable && !conn.getAutoCommit())
+                conn.setAutoCommit(true);
             createTablesIfNeeded(conn, ddlsByTable);
             for (Map.Entry<String, List<String>> table : ddlsByTable.entrySet()) {
                 TableSchemaValidator.validate(conn, table.getKey(), table.getValue());
