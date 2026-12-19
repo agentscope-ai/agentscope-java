@@ -27,6 +27,36 @@ Pick one with `filesystem(...)` on `HarnessAgent.Builder` (no call = mode 3 by d
 
 > `filesystem(...)` is mutually exclusive with `abstractFilesystem(...)`; the latter is an escape hatch for fully self-managed filesystems and rarely needed.
 
+## Two agent-facing filesystem profiles
+
+`HarnessAgent` derives one of two profiles from the configured backend (`AgentFilesystemProfile.AUTO`; override with `agentFilesystemProfile(...)`):
+
+| Profile | Agent-facing `workspaceFs` | Internal `platformFs` | Metadata in agent path space? |
+|---------|----------------------------|-----------------------|-------------------------------|
+| Shell workspace (modes 2 and 3) | Primary sandbox or local filesystem (with overlay semantics in mode 3) | Filesystem with any internal routes attached | Internal routes are not mounted |
+| Virtual routed (mode 1) | The routed `CompositeFilesystem` | Same as `workspaceFs` | Yes, as virtual paths |
+
+- **Shell workspace.** Internal routes serve framework-managed state such as memory and Plan Mode plans, accessed through tools such as `memory_get` and `plan_read`. File tools and shell do not follow those routes. Physical files remain visible according to the backend's path policy, including projected templates such as `AGENTS.md` and `skills/`. Project rules can also be injected as context.
+- **Knowledge files.** `knowledge/` contains workspace references. In the shell workspace profile, put them in the actual workspace (or project layer of a local overlay), or use sandbox projection or a mount. The prompt points the agent to `knowledge/KNOWLEDGE.md` and `knowledge/` for on-demand reads. Prompt preparation neither reads the overview nor scans the directory in this profile.
+- **Sandbox paths.** File tools pass the given path to the sandbox without stripping its workspace prefix. `.` refers to the sandbox working directory, while `/` refers to the container root.
+
+- **Local overlay paths.** Shell starts in the project directory. File tools keep their workspace namespace, project fallback and `LocalFsMode` rules, so the same relative path can resolve to different files in a file tool and in shell. With the default copy-on-write overlay, editing a relative project file writes a workspace copy; shell still sees the original project file.
+- **Virtual routed.** With no shell backend there is no split-brain risk. The routed `CompositeFilesystem` is the one filesystem the agent sees, so metadata paths are ordinary virtual paths. `.` addresses the workspace root; `/` remains the backend's explicit virtual/container root.
+
+`list_files` returns entry names relative to the directory being listed. For local `grep_files` and `glob_files`, matches inside the workspace are reported relative to the workspace or caller namespace even if the search root was absolute. Matches outside the workspace retain absolute paths when the local path policy allows access.
+
+### Optional routes in the shell workspace profile
+
+`filesystemRoute(...)` is optional. The shell workspace profile accepts these framework routes:
+
+- `MEMORY.md` and `memory/` for long-term memory. The root file needs a separate route if you want to route it together with the ledger directory.
+- `plans/` for Plan Mode (or the configured `planFileDirectory(...)` when Plan Mode is enabled), `agents/` for agent runtime records, and `.agentscope/bus/` for the workspace message bus and async tool registry.
+- `AGENTS.md`, `tools.json`, `skills/`, and `subagents/` for framework-loaded project rules, tool configuration, skill repositories, and subagent declarations.
+
+Directory entries also allow narrower routes beneath them. A known directory root can be spelled with or without a trailing slash; use a trailing slash for a narrower directory route. The allowlist does not guarantee the relevant feature is enabled or the backend supports the operations it needs. In the shell workspace profile the agent is directed to memory and plan tools regardless of routing; the profile does not change the physical visibility of unrouted files.
+
+Other paths, such as `knowledge/`, source files, and `large_tool_results/`, are rejected as routes at build time. To keep shell execution, make them available in the actual workspace, for example via a mount or projection. Choose `VIRTUAL_ROUTED` for agent-visible virtual routes when you do not need the shell tool.
+
 ---
 
 ### Mode 1: shared store (`RemoteFilesystemSpec`)
@@ -358,7 +388,7 @@ Enable `projectWritable(true)` and the framework routes writes by path:
 
 | Path type | Written to | Examples |
 |-----------|-----------|----------|
-| Workspace metadata | workspace | `MEMORY.md`, `memory/`, `agents/`, `skills/`, `knowledge/`, `plans/`, `subagents/`, `rules/`, `tools.json` |
+| Workspace-scoped paths | workspace | `MEMORY.md`, `memory/`, `agents/`, `skills/`, `knowledge/`, `plans/`, `subagents/`, `rules/`, `tools.json` |
 | Everything else | project directory | `src/main/java/App.java`, `pom.xml`, `README.md`, `docker-compose.yml` |
 
 ```java

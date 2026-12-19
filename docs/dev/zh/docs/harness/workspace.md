@@ -178,13 +178,13 @@ env:
 | AGENTS.md | System / `project_rules` | 不直接淘汰，计入最终预算 |
 | 工作原则、环境信息 | System / `working_principles`、`environment` | 计入最终预算 |
 | MEMORY.md | USER 参考消息 / `HARNESS_CONTEXT`，kind=memory | 准备时可截断，最终预算不足时可省略 |
-| knowledge 入口及路径索引 | USER 参考消息 / `HARNESS_CONTEXT`，kind=knowledge | 可因最终预算省略 |
+| knowledge 入口及路径索引（虚拟路由 profile） | USER 参考消息 / `HARNESS_CONTEXT`，kind=knowledge | 可因最终预算省略 |
 | additionalContextFile | USER 参考消息 / `HARNESS_CONTEXT`，kind=additional | 必需材料，不能任意淘汰 |
 
 `maxContextTokens` 默认 8000，用于工作区材料准备，不代表最终模型输入上限。
 最终预算还包括 System、历史、状态和工具 Schema；仍超限则拒绝请求。
 MEMORY.md 在记忆工具和 Hooks 都关闭时不加载。
-知识目录只加载入口和索引，其余文件由模型按需读取。
+虚拟路由 profile 加载知识入口和索引；Shell workspace profile 的知识文件（包括入口）均按需读取。
 
 AGENTS.md 不需要 XML 标签。同一次 call 内文件变化不自动刷新；
 下一次 call 重新加载。消息示例、动态业务来源及预算设置见
@@ -192,7 +192,7 @@ AGENTS.md 不需要 XML 标签。同一次 call 内文件变化不自动刷新�
 
 ### 两层读架构（filesystem-first + 本地兜底）
 
-对所有"被注入到 prompt 的关键文件"（`AGENTS.md` / `MEMORY.md` / `knowledge/KNOWLEDGE.md` / `additionalContextFile`），`WorkspaceManager.readWithOverride()` 都走**两层读**：
+`WorkspaceManager.readWithOverride()` 加载提示词所需文件时（如 `AGENTS.md`、`additionalContextFile`，或虚拟路由 profile 的 `knowledge/KNOWLEDGE.md`），走**两层读**：
 
 ```
 1. 问当前配置的 AbstractFilesystem：有没有这个 relative path？
@@ -466,7 +466,7 @@ agents/<agentId>/
 
 ```
 knowledge/
-├── KNOWLEDGE.md         ← 入口/概览，作为参考材料加载
+├── KNOWLEDGE.md         ← 入口/概览
 ├── api-reference.md
 ├── domain-terms.md
 └── ...
@@ -474,10 +474,9 @@ knowledge/
 
 加载时：
 
-- `KNOWLEDGE.md` 全文与 `knowledge/` 下其它文件（任意深度）按字典序排列后的路径清单会一起渲染成仅供本轮请求使用的 `HARNESS_CONTEXT` 参考 User 消息（`source="workspace:knowledge"`），通常位于技能目录之后、对话历史之前；细节文件由 agent 用 `read_file` / `grep_files` / `glob_files` 按需读取。
-- 工作区知识仍属于持久历史之外的可选参考材料，输入预算紧张时按策略参与淘汰。
+- **虚拟路由**：`KNOWLEDGE.md` 和 `knowledge/` 下排序后的路径清单会作为本轮请求的可选 `HARNESS_CONTEXT` 参考消息（`source="workspace:knowledge"`）。细节文件由 agent 用 `read_file`、`grep_files` 或 `glob_files` 按需读取。
+- **Shell workspace**：提示词指向 `knowledge/KNOWLEDGE.md` 和 `knowledge/`，默认不注入概览内容和目录清单。agent 需要时从实际工作区读取相关文件。
 
-这种"目录里全是细节，prompt 里只放索引"的模式，避免把整个知识库塞进 token 预算。
 
 ## 写入工作区的安全规则
 

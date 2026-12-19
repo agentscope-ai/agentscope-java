@@ -71,6 +71,7 @@ import io.agentscope.harness.agent.coordination.LocalPeriodicGate;
 import io.agentscope.harness.agent.coordination.PeriodicGate;
 import io.agentscope.harness.agent.coordination.StoreBackedPeriodicGate;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.AgentFilesystemProfile;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
@@ -158,10 +159,12 @@ import java.net.http.HttpClient;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -215,6 +218,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     private final ReActAgent delegate;
     private final String namespaceAgentId;
     private final WorkspaceManager workspaceManager;
+    private final AbstractFilesystem workspaceFilesystem;
     private final BiFunction<String, String, WorkspaceManager> workspaceFactory;
     private final WorkspaceIndex ownedWorkspaceIndex;
     private final SandboxContext defaultSandboxContext;
@@ -252,6 +256,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             ReActAgent delegate,
             String namespaceAgentId,
             WorkspaceManager workspaceManager,
+            AbstractFilesystem workspaceFilesystem,
             BiFunction<String, String, WorkspaceManager> workspaceFactory,
             WorkspaceIndex ownedWorkspaceIndex,
             SandboxContext defaultSandboxContext,
@@ -272,6 +277,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         this.namespaceAgentId = namespaceAgentId;
         this.ownedMcpToolkit = ownedMcpToolkit;
         this.workspaceManager = workspaceManager;
+        this.workspaceFilesystem = workspaceFilesystem;
         this.workspaceFactory = workspaceFactory;
         this.ownedWorkspaceIndex = ownedWorkspaceIndex;
         this.defaultSandboxContext = defaultSandboxContext;
@@ -314,6 +320,20 @@ public class HarnessAgent implements Agent, AutoCloseable {
     /** Returns the workspace manager bound to this agent, or {@code null} if not configured. */
     public WorkspaceManager getWorkspaceManager() {
         return workspaceManager;
+    }
+
+    /**
+     * Filesystem exposed to file tools, artifact delivery and shell. In the shell workspace profile
+     * this is the primary real filesystem, while {@link #getWorkspaceManager()} keeps the internal
+     * metadata-routed platform filesystem.
+     */
+    AbstractFilesystem workspaceFilesystem() {
+        return workspaceFilesystem;
+    }
+
+    /** Path normalizer used by the agent-facing file tools. */
+    WorkspacePathNormalizer pathNormalizer() {
+        return pathNormalizer;
     }
 
     /**
@@ -1642,6 +1662,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
         RemoteFilesystemSpec remoteFilesystemSpec;
         LocalFilesystemSpec localFilesystemSpec;
         final Map<String, AbstractFilesystem> filesystemRoutes = new LinkedHashMap<>();
+        private static final Set<String> SHELL_ROUTE_FILES =
+                Set.of("MEMORY.md", "AGENTS.md", "tools.json");
+        private static final List<String> SHELL_ROUTE_DIRECTORIES =
+                List.of("memory", "plans", "agents", "skills", "subagents", ".agentscope/bus");
+        AgentFilesystemProfile agentFilesystemProfile = AgentFilesystemProfile.AUTO;
 
         // Legacy state persistence and sandbox infrastructure slots. Native conversation
         // recovery always uses ThreadJournalStore, independently of this optional backend.
@@ -2296,11 +2321,31 @@ public class HarnessAgent implements Agent, AutoCloseable {
          * RoutedSandboxFilesystem} so {@code shell_execute} still targets the sandbox. Otherwise
          * the route is applied via {@link CompositeFilesystem}.
          *
-         * @param prefix path prefix for the route (e.g. {@code "memory-stores/notes/"})
+         * <p>Routes are part of the framework's internal metadata namespace. In {@link
+         * AgentFilesystemProfile#SHELL_WORKSPACE} mode they are not exposed to agent-facing file
+         * tools or shell: those use the primary real filesystem instead. In {@link
+         * AgentFilesystemProfile#VIRTUAL_ROUTED} mode the routes remain part of the virtual
+         * filesystem the agent sees. The shell workspace profile accepts only framework routes:
+         * {@code MEMORY.md}, {@code AGENTS.md}, {@code tools.json}, and routes at or below
+         * {@code memory/}, {@code plans/}, {@code agents/}, {@code skills/}, {@code subagents/},
+         * and {@code .agentscope/bus/}, plus the configured plan directory when Plan Mode is
+         * enabled. Knowledge and tool-result directories must be in the actual workspace.
+         *
+         * @param prefix path prefix for the route (e.g. {@code "memory/"})
          * @param filesystem backend serving paths under {@code prefix}
          */
         public Builder filesystemRoute(String prefix, AbstractFilesystem filesystem) {
             this.filesystemRoutes.put(prefix, filesystem);
+            return this;
+        }
+
+        /**
+         * Selects how agent-facing tools relate to the internal metadata namespace. Defaults to
+         * {@link AgentFilesystemProfile#AUTO}: shell-capable backends use a single real workspace
+         * for file tools and shell, while shell-less backends keep the routed virtual filesystem.
+         */
+        public Builder agentFilesystemProfile(AgentFilesystemProfile profile) {
+            this.agentFilesystemProfile = profile != null ? profile : AgentFilesystemProfile.AUTO;
             return this;
         }
 
@@ -3062,10 +3107,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                     : filesystem;
                 }
                 capturedSandboxFs = new SandboxBackedFilesystem(journalFilesystem);
-                filesystem =
-                        filesystemRoutes.isEmpty()
-                                ? capturedSandboxFs
-                                : new RoutedSandboxFilesystem(capturedSandboxFs, filesystemRoutes);
+                filesystem = capturedSandboxFs;
 
                 defaultSandboxContext = sandboxFilesystemSpec.toSandboxContext(resolvedWorkspace);
 
@@ -3092,9 +3134,18 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 executionGuard);
                 sandboxLifecycleMw =
                         new SandboxLifecycleMiddleware(sandboxManager, capturedSandboxFs);
-            } else if (!filesystemRoutes.isEmpty()) {
-                filesystem = withFilesystemRoutes(filesystem, filesystemRoutes);
             }
+            boolean shellWorkspace = agentFilesystemProfile.resolve(filesystem).shellWorkspace();
+            Map<String, AbstractFilesystem> resolvedRoutes =
+                    shellWorkspace ? resolveShellWorkspaceRoutes() : filesystemRoutes;
+            if (!resolvedRoutes.isEmpty()) {
+                filesystem = withFilesystemRoutes(filesystem, resolvedRoutes);
+            }
+            // platformFs keeps the metadata routes for framework services; workspaceFs is the
+            // single real filesystem shared by file tools, artifact delivery and shell when the
+            // primary backend can execute commands.
+            AgentFilesystemProfile.Layout fsLayout = agentFilesystemProfile.resolve(filesystem);
+            AbstractFilesystem workspaceFs = fsLayout.workspaceFs();
             WorkspaceManager wsManager =
                     new WorkspaceManager(resolvedWorkspace, filesystem, workspaceIndex, nsFactory);
             wsManager.validate();
@@ -3128,9 +3179,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 AbstractFilesystem hostControlFilesystem =
                         new LocalFilesystem(resolvedWorkspace, true);
                 controlFilesystem =
-                        filesystemRoutes.isEmpty()
+                        resolvedRoutes.isEmpty()
                                 ? hostControlFilesystem
-                                : withFilesystemRoutes(hostControlFilesystem, filesystemRoutes);
+                                : withFilesystemRoutes(hostControlFilesystem, resolvedRoutes);
             }
             if (!executionHostHandlesAsyncWork && messageBus == null && controlFilesystem != null) {
                 messageBus =
@@ -3173,10 +3224,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 effectiveDisableMemoryHooks);
                 markdownMw.setAdditionalContextFiles(additionalContextFiles);
                 markdownMw.setArtifactDeliveryEnabled(artifactDeliveryEnabled);
+                markdownMw.setShellWorkspace(fsLayout.shellWorkspace());
+                markdownMw.setWorkspaceFilesystem(workspaceFs);
                 inner.middleware(markdownMw);
             }
             if (!disableAtPathExpansion) {
-                inner.middleware(new AtPathExpansionMiddleware(wsManager));
+                inner.middleware(new AtPathExpansionMiddleware(wsManager, workspaceFs));
             }
             if (journalEnabled) {
                 inner.journalAgentId(resolvedAgentId);
@@ -3243,7 +3296,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
             ToolResultEvictionMiddleware contextEviction =
                     !disableToolResultEviction && toolResultEvictionConfig != null
-                            ? new ToolResultEvictionMiddleware(filesystem, toolResultEvictionConfig)
+                            ? new ToolResultEvictionMiddleware(
+                                    workspaceFs, toolResultEvictionConfig)
                             : null;
             if (!disableRepeatedFailureGuard) {
                 inner.middleware(new io.agentscope.harness.agent.middleware.RepeatedFailureGuard());
@@ -3342,9 +3396,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
             // ---- Toolkit (memory / filesystem / shell tools) ----
             if (!effectiveDisableMemoryTools) {
-                agentToolkit.registerTool(new MemorySearchTool(wsManager));
-                agentToolkit.registerTool(new MemoryGetTool(wsManager));
-                agentToolkit.registerTool(new MemorySaveTool(wsManager));
+                agentToolkit.registerTool(
+                        new MemorySearchTool(wsManager, !fsLayout.shellWorkspace()));
+                agentToolkit.registerTool(new MemoryGetTool(wsManager, !fsLayout.shellWorkspace()));
+                agentToolkit.registerTool(
+                        new MemorySaveTool(wsManager, !fsLayout.shellWorkspace()));
             }
             // Thread tools expose the native journal, not long-term memory; they stay available
             // unless explicitly opted out.
@@ -3352,7 +3408,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 agentToolkit.registerTool(new ThreadHistoryTool(effectiveThreadJournalStore));
             }
             WorkspacePathNormalizer pathNormalizer;
-            if (filesystem instanceof OverlayFilesystem ov
+            if (workspaceFs instanceof OverlayFilesystem ov
                     && ov.getUpper() instanceof LocalFilesystemWithShell) {
                 // Local overlay mode. ShellAwareOverlay is instanceof AbstractSandboxFilesystem,
                 // so this branch must come before the sandbox check below to avoid using the
@@ -3364,7 +3420,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 pathNormalizer =
                         WorkspacePathNormalizer.of(
                                 resolvedWorkspace.toAbsolutePath().toString(), nsFactory);
-            } else if (filesystem instanceof AbstractSandboxFilesystem) {
+            } else if (fsLayout.shellWorkspace()
+                    || workspaceFs instanceof LocalFilesystemWithShell) {
+                // Preserve absolute paths on real sandbox and direct host-shell backends.
+                // In particular, a host path spelled "/workspace" is not a sandbox alias.
+                pathNormalizer = WorkspacePathNormalizer.passthrough();
+            } else if (workspaceFs instanceof AbstractSandboxFilesystem) {
                 pathNormalizer =
                         WorkspacePathNormalizer.forSandbox(
                                 defaultSandboxContext != null
@@ -3381,16 +3442,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
             if (!disableFilesystemTools) {
                 agentToolkit.registerTool(
                         new FilesystemTool(
-                                filesystem, pathNormalizer, readFileMaxChars, activeTruncateArgs));
+                                workspaceFs, pathNormalizer, readFileMaxChars, activeTruncateArgs));
             }
             if (artifactDeliveryEnabled) {
                 agentToolkit.registerTool(
                         new ArtifactDeliveryTool(
-                                filesystem, pathNormalizer, artifactDeliveryTarget));
+                                workspaceFs, pathNormalizer, artifactDeliveryTarget));
             }
             if (!disableShellTool
-                    && FilesystemUtils.primaryBackend(filesystem)
-                            instanceof AbstractSandboxFilesystem sandbox) {
+                    && fsLayout.shellEnabled()
+                    && workspaceFs instanceof AbstractSandboxFilesystem sandbox) {
                 agentToolkit.registerTool(new ShellExecuteTool(sandbox, activeTruncateArgs));
             }
             if (!disableWebTools) {
@@ -3407,9 +3468,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
             PlanModeManager planModeManager = null;
             if (planModeEnabled) {
                 planModeManager = new PlanModeManager(wsManager, planFileDir);
-                agentToolkit.registerTool(new PlanModeTools.PlanEnterTool(planModeManager));
-                agentToolkit.registerTool(new PlanModeTools.PlanWriteTool(planModeManager));
+                agentToolkit.registerTool(
+                        new PlanModeTools.PlanEnterTool(
+                                planModeManager, fsLayout.shellWorkspace()));
+                agentToolkit.registerTool(
+                        new PlanModeTools.PlanWriteTool(
+                                planModeManager, fsLayout.shellWorkspace()));
                 agentToolkit.registerTool(new PlanModeTools.PlanExitTool(planModeManager));
+                if (fsLayout.shellWorkspace()) {
+                    agentToolkit.registerTool(new PlanModeTools.PlanReadTool(planModeManager));
+                }
                 final Toolkit roToolkit = agentToolkit;
                 java.util.Set<String> planExtraAllowed =
                         planModeAllowShell
@@ -3422,7 +3490,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                     AgentTool t = roToolkit.getTool(toolName);
                                     return t != null && t.isReadOnly();
                                 },
-                                planExtraAllowed));
+                                planExtraAllowed,
+                                fsLayout.shellWorkspace()));
             }
 
             Map<String, AgentTool> frameworkTools = new LinkedHashMap<>();
@@ -3620,6 +3689,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     delegate,
                     resolvedAgentId,
                     wsManager,
+                    workspaceFs,
                     workspaceFactoryFn,
                     workspaceIndex,
                     defaultSandboxContext,
@@ -3636,6 +3706,59 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     distributedStore,
                     pathNormalizer,
                     agentToolkit);
+        }
+
+        private Map<String, AbstractFilesystem> resolveShellWorkspaceRoutes() {
+            List<String> directories = new ArrayList<>(SHELL_ROUTE_DIRECTORIES);
+            if (planModeEnabled) {
+                String planDirectory =
+                        CompositeFilesystem.canonicalRoutePath(
+                                PlanModeManager.normalizePlanDirectory(planFileDir));
+                String root = planDirectory.toLowerCase(Locale.ROOT);
+                if (!underRoute(root, "knowledge") && !underRoute(root, "large_tool_results")) {
+                    directories.add(planDirectory);
+                }
+            }
+            Map<String, AbstractFilesystem> routes = new LinkedHashMap<>();
+            for (var entry : filesystemRoutes.entrySet()) {
+                String prefix = entry.getKey();
+                String path = CompositeFilesystem.canonicalRoutePath(prefix);
+                String key = path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
+                boolean supportedDirectory =
+                        directories.stream().anyMatch(root -> underRoute(key, root));
+                boolean validRelativeKey =
+                        !key.contains("\\")
+                                && Arrays.stream(key.split("/", -1))
+                                        .noneMatch(
+                                                segment ->
+                                                        segment.isEmpty()
+                                                                || segment.equals(".")
+                                                                || segment.equals(".."));
+                if (SHELL_ROUTE_FILES.contains(path) || (supportedDirectory && validRelativeKey)) {
+                    // A directory's bare spelling must still map its root to the backend root.
+                    String route =
+                            directories.contains(path) && !SHELL_ROUTE_FILES.contains(path)
+                                    ? path + "/"
+                                    : path;
+                    if (routes.containsKey(route)) {
+                        throw new IllegalArgumentException("Duplicate filesystemRoute: " + prefix);
+                    }
+                    routes.put(route, entry.getValue());
+                    continue;
+                }
+                throw new IllegalArgumentException(
+                        "filesystemRoute(\""
+                                + prefix
+                                + "\") is not an allowed framework route"
+                                + " in the shell workspace profile. To keep shell execution, put"
+                                + " the files in the actual workspace. To use virtual routes"
+                                + " instead, select VIRTUAL_ROUTED (no shell tool).");
+            }
+            return routes;
+        }
+
+        private static boolean underRoute(String path, String root) {
+            return path.equals(root) || path.startsWith(root + "/");
         }
     }
 

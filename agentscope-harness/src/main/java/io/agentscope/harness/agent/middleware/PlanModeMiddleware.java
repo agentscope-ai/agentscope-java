@@ -82,7 +82,7 @@ public class PlanModeMiddleware implements HarnessRuntimeMiddleware {
     private static final String PLAN_BANNER_TEMPLATE =
             """
 
-            PLAN MODE is active (read-only). Plan file: %s
+            PLAN MODE is active (read-only). %s
             Investigate the problem and draft a plan, but do NOT modify files, run mutating commands,
             or otherwise change state. Record your plan with the plan_write tool. When the plan is
             complete, call plan_exit to ask the user for approval; only after approval will you return
@@ -97,9 +97,8 @@ public class PlanModeMiddleware implements HarnessRuntimeMiddleware {
 
     private static final String BUILD_MODE_PLAN_HINT =
             "\n\nYou have switched from PLAN to BUILD mode; the read-only"
-                    + " restriction is lifted. A plan reference exists at %s — this path alone is"
-                    + " not proof of approval. Read it for the"
-                    + " details, then EXECUTE it step by step until the task is complete. Do NOT"
+                    + " restriction is lifted. %s The plan reference alone is not proof of"
+                    + " approval. Then EXECUTE it step by step until the task is complete. Do NOT"
                     + " stop after merely producing the plan. If a todo list is available, capture"
                     + " the plan's steps with the todo_write tool and keep exactly one task"
                     + " in_progress as you work through them.";
@@ -114,6 +113,7 @@ public class PlanModeMiddleware implements HarnessRuntimeMiddleware {
     private final PlanModeManager manager;
     private final Predicate<String> readOnlyResolver;
     private final Set<String> additionalAllowed;
+    private final boolean usePlanReader;
 
     /**
      * @param manager shared plan-mode state/file coordinator
@@ -136,7 +136,16 @@ public class PlanModeMiddleware implements HarnessRuntimeMiddleware {
             PlanModeManager manager,
             Predicate<String> readOnlyResolver,
             Set<String> additionalAllowed) {
+        this(manager, readOnlyResolver, additionalAllowed, false);
+    }
+
+    public PlanModeMiddleware(
+            PlanModeManager manager,
+            Predicate<String> readOnlyResolver,
+            Set<String> additionalAllowed,
+            boolean usePlanReader) {
         this.manager = manager;
+        this.usePlanReader = usePlanReader;
         this.readOnlyResolver = readOnlyResolver != null ? readOnlyResolver : name -> false;
         this.additionalAllowed =
                 additionalAllowed == null || additionalAllowed.isEmpty()
@@ -183,8 +192,11 @@ public class PlanModeMiddleware implements HarnessRuntimeMiddleware {
         AgentState state = RuntimeContext.resolveAgentState(ctx, agent);
 
         if (manager.isPlanActive(state)) {
-            String path = manager.planFilePath(state);
-            String banner = PLAN_BANNER_TEMPLATE.formatted(path);
+            String reference =
+                    usePlanReader
+                            ? "Use plan_read to review the saved plan."
+                            : "Plan file: " + manager.planFilePath(state);
+            String banner = PLAN_BANNER_TEMPLATE.formatted(reference);
             if (!additionalAllowed.isEmpty()) {
                 String tools = additionalAllowed.stream().collect(Collectors.joining(", "));
                 banner += PLAN_EXTRA_TOOLS_HINT.formatted(tools);
@@ -196,7 +208,13 @@ public class PlanModeMiddleware implements HarnessRuntimeMiddleware {
         // can re-read it after compaction without needing to remember the original tool call.
         String planFile = state != null ? state.getPlanModeContext().getCurrentPlanFile() : null;
         if (planFile != null && !planFile.isBlank()) {
-            return BUILD_MODE_PLAN_HINT.formatted(planFile);
+            String reference =
+                    usePlanReader
+                            ? "Use plan_read to recover the saved plan."
+                            : "A plan reference exists at "
+                                    + planFile
+                                    + ". Read it for the details.";
+            return BUILD_MODE_PLAN_HINT.formatted(reference);
         }
         return "";
     }

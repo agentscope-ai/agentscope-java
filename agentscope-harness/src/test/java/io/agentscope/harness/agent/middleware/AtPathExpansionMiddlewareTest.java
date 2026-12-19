@@ -29,6 +29,7 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.io.IOException;
@@ -254,6 +255,28 @@ class AtPathExpansionMiddlewareTest {
                 () -> "close tag inside content must be neutralised: " + expanded);
         int realCloses = expanded.split("</attached_file>", -1).length - 1;
         assertEquals(1, realCloses, "exactly one real closing tag should remain (the block's own)");
+    }
+
+    @Test
+    void usesWorkspaceFsForPathReadsWhenOneIsSupplied(
+            @TempDir Path project, @TempDir Path workspace, @TempDir Path offlineWorkspace)
+            throws IOException {
+        Files.writeString(project.resolve("shell-view.txt"), "SHELL_VIEW");
+        AbstractFilesystem workspaceFs =
+                new LocalFilesystemSpec().project(project).toFilesystem(workspace, null);
+        WorkspaceManager offlineManager =
+                new WorkspaceManager(offlineWorkspace, new LocalFilesystem(offlineWorkspace));
+        try {
+            AtPathExpansionMiddleware mw =
+                    new AtPathExpansionMiddleware(offlineManager, workspaceFs);
+
+            String expanded =
+                    runOnAgent(mw, userMsg("Read @./shell-view.txt")).get(0).getTextContent();
+
+            assertTrue(expanded.contains("SHELL_VIEW"), expanded);
+        } finally {
+            offlineManager.close();
+        }
     }
 
     // -----------------------------------------------------------------

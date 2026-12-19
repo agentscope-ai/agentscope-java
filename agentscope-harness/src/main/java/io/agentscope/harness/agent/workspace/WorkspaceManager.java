@@ -966,7 +966,7 @@ public class WorkspaceManager implements AutoCloseable {
     }
 
     /** Reads a workspace-relative file whose writes are namespaced, so its fallback stays there. */
-    private String readWritableWorkspaceRelativeUtf8(RuntimeContext rc, String relativePath) {
+    public String readWritableWorkspaceRelativeUtf8(RuntimeContext rc, String relativePath) {
         String normalized = requireSafeRelativePath(relativePath);
         if (normalized.isEmpty()) return "";
         return readNamespacedRuntimeData(rc, normalized);

@@ -60,6 +60,17 @@ public final class WorkspacePathNormalizer {
     }
 
     /**
+     * Creates a normalizer that leaves paths untouched.
+     *
+     * <p>Use this in the shell workspace profile: file tools and shell must resolve the exact same
+     * path spelling against the same real filesystem. Rewriting an absolute workspace path to
+     * {@code .} would give the file tools a different root spelling than the shell.
+     */
+    public static WorkspacePathNormalizer passthrough() {
+        return new WorkspacePathNormalizer(List.of(), null);
+    }
+
+    /**
      * Creates a normalizer that strips the given prefix.
      *
      * @param workspacePrefix the workspace root path for the active mode (e.g.
