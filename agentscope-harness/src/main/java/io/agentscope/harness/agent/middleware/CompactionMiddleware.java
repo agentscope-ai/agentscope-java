@@ -36,6 +36,7 @@ import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonException;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.context.LearnedContextWindows;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
@@ -95,6 +96,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     private final LearnedContextWindows learnedWindows;
     private final boolean memoryEnabled;
     private final String flushPrompt;
+    private final AbstractFilesystem filesystem;
 
     public CompactionMiddleware(
             WorkspaceManager workspaceManager, Model model, CompactionConfig config) {
@@ -130,12 +132,28 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             LearnedContextWindows learnedWindows,
             boolean memoryEnabled,
             String flushPrompt) {
+        this(workspaceManager, model, config, learnedWindows, memoryEnabled, flushPrompt, null);
+    }
+
+    /**
+     * @param filesystem scoped workspace filesystem for image offload; {@code null} uses
+     *     pathless removal notices
+     */
+    public CompactionMiddleware(
+            WorkspaceManager workspaceManager,
+            Model model,
+            CompactionConfig config,
+            LearnedContextWindows learnedWindows,
+            boolean memoryEnabled,
+            String flushPrompt,
+            AbstractFilesystem filesystem) {
         this.workspaceManager = workspaceManager;
         this.model = model;
         this.config = config;
         this.learnedWindows = learnedWindows;
         this.memoryEnabled = memoryEnabled;
         this.flushPrompt = flushPrompt;
+        this.filesystem = filesystem;
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -266,12 +284,14 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             .triggerMessages(1)
                                                             .keepMessages(recoveryTailSize(before))
                                                             .keepTokens(0)
+                                                            .maxImages(config.getMaxImages())
                                                             .flushBeforeCompact(
                                                                     config.isFlushBeforeCompact())
                                                             .build(),
                                                     learnedWindows,
                                                     memoryEnabled,
-                                                    flushPrompt);
+                                                    flushPrompt,
+                                                    filesystem);
                                     return forced.prepareCandidate(
                                                     agent,
                                                     ctx,
@@ -452,10 +472,19 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                     // Copies may retain message IDs. Only an unchanged view can become durable;
                     // matching IDs alone must not persist hook-edited content or metadata.
                     boolean canCommit = sameSerializedHistory(canonical, conversation);
+                    // Cap before the shared compactor decides what to preserve or summarize.
+                    var capped =
+                            ContextImageOffloader.cap(
+                                    conversation, effective.getMaxImages(), filesystem, rc);
+                    if (capped.isEmpty()) {
+                        // A failed offload leaves both the request and durable history unchanged.
+                        return Mono.just(new Candidate(input, canonical));
+                    }
+                    List<Msg> retained = capped.get();
                     return compactor
                             .compactIfNeeded(
                                     rc,
-                                    conversation,
+                                    retained,
                                     effective,
                                     agent.getName(),
                                     rc.getSessionId() == null ? "default" : rc.getSessionId())
@@ -472,9 +501,9 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                     })
                             .map(
                                     result -> {
-                                        if (result.isEmpty())
+                                        if (result.isEmpty() && retained == conversation)
                                             return new Candidate(input, canonical);
-                                        List<Msg> compacted = result.get();
+                                        List<Msg> compacted = result.orElse(retained);
                                         List<Msg> messages = new ArrayList<>(prefix);
                                         messages.addAll(compacted);
                                         return new Candidate(
