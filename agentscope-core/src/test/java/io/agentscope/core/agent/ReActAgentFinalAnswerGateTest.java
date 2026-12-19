@@ -1902,7 +1902,22 @@ class ReActAgentFinalAnswerGateTest {
         ScriptedModel model =
                 new ScriptedModel(
                         List.of(
-                                () -> Flux.just(textResponse("draft 1")),
+                                () ->
+                                        Flux.just(
+                                                ChatResponse.builder()
+                                                        .content(
+                                                                List.of(
+                                                                        TextBlock.builder()
+                                                                                .text("draft 1")
+                                                                                .build()))
+                                                        .usage(
+                                                                ChatUsage.builder()
+                                                                        .inputTokens(10)
+                                                                        .outputTokens(5)
+                                                                        .cachedTokens(8)
+                                                                        .time(1.0)
+                                                                        .build())
+                                                        .build()),
                                 () -> Flux.just(textResponse("draft 2")),
                                 () -> Flux.just(textResponse("draft 3"))));
         GateRecorder gate = GateRecorder.rejecting("draft", 2);
@@ -1914,6 +1929,67 @@ class ReActAgentFinalAnswerGateTest {
         assertEquals(10, gate.inputs.get(0).cumulativeUsage().getInputTokens());
         assertEquals(20, gate.inputs.get(1).cumulativeUsage().getInputTokens());
         assertEquals(30, gate.inputs.get(2).cumulativeUsage().getInputTokens());
+        assertTrue(gate.inputs.get(0).cumulativeUsage().hasCachedTokens());
+        assertEquals(8, gate.inputs.get(1).cumulativeUsage().getCachedTokens());
+        assertFalse(gate.inputs.get(1).cumulativeUsage().hasCachedTokens());
+        assertFalse(gate.inputs.get(2).cumulativeUsage().hasCachedTokens());
+    }
+
+    @Test
+    void cumulativeCacheReadIsIncompleteWhenEitherCompletedRoundOmitsUsage() {
+        ChatUsage known =
+                ChatUsage.builder().inputTokens(100).outputTokens(20).cachedTokens(80).build();
+        for (boolean knownFirst : new boolean[] {false, true}) {
+            assertCumulativeCacheRead(knownFirst ? known : null, knownFirst ? null : known);
+        }
+        assertCumulativeCacheRead(null, null);
+    }
+
+    private static void assertCumulativeCacheRead(ChatUsage first, ChatUsage second) {
+        ScriptedModel model =
+                new ScriptedModel(
+                        List.of(
+                                () ->
+                                        Flux.just(
+                                                ChatResponse.builder()
+                                                        .content(
+                                                                List.of(
+                                                                        TextBlock.builder()
+                                                                                .text("draft")
+                                                                                .build()))
+                                                        .usage(first)
+                                                        .build()),
+                                () ->
+                                        Flux.just(
+                                                ChatResponse.builder()
+                                                        .content(
+                                                                List.of(
+                                                                        TextBlock.builder()
+                                                                                .text("accepted")
+                                                                                .build()))
+                                                        .usage(second)
+                                                        .build())));
+        GateRecorder gate = GateRecorder.rejecting("draft", 1);
+        ReActAgent agent = baseBuilder(model).middleware(gate).build();
+
+        agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
+
+        assertEquals(List.of(0, 1), gate.retryCounts());
+        ChatUsage firstTotal = gate.inputs.get(0).cumulativeUsage();
+        if (first == null) {
+            assertNull(firstTotal);
+        } else {
+            assertTrue(firstTotal.hasCachedTokens());
+        }
+        ChatUsage finalTotal = gate.inputs.get(1).cumulativeUsage();
+        if (first == null && second == null) {
+            assertNull(finalTotal);
+        } else {
+            assertNotNull(finalTotal);
+            assertFalse(finalTotal.hasCachedTokens());
+            assertEquals(80, finalTotal.getCachedTokens());
+            assertEquals(120, finalTotal.getTotalTokens());
+        }
     }
 
     // ==== Concurrency isolation ====

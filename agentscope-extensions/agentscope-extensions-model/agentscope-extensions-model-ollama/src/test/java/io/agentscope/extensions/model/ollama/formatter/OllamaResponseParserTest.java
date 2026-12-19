@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.ollama.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -310,6 +311,21 @@ class OllamaResponseParserTest {
         // Assert
         assertNotNull(chatResponse);
         assertTrue(chatResponse.getContent().isEmpty());
+    }
+
+    @Test
+    void cacheReadPresenceDistinguishesMissingFromZero() {
+        OllamaResponse response = new OllamaResponse();
+        response.setMessage(new OllamaMessage("assistant", "Hello"));
+        response.setPromptEvalCount(10);
+        response.setEvalCount(20);
+        assertFalse(parser.parseResponse(response).getUsage().hasCachedTokens());
+
+        response.setPromptEvalCachedCount(0);
+        var usage = parser.parseResponse(response).getUsage();
+        assertTrue(usage.hasCachedTokens());
+        assertEquals(0, usage.getCachedTokens());
+        assertEquals(30, usage.getTotalTokens());
     }
 
     @Test
