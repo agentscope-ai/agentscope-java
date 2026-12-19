@@ -260,4 +260,10 @@ public class H2Dialect extends AbstractJdbcDialect {
         return "MERGE INTO durable_work(queue,record_key,work_id,ready_at,payload)"
                 + " KEY(queue,record_key,work_id) VALUES (?,?,?,?,?)";
     }
+
+    @Override
+    public String durableInsertSql() {
+        // H2 locks an existing row and updates only the supplied column, preserving payload.
+        return "MERGE INTO durable_records(record_key) KEY(record_key) VALUES (?)";
+    }
 }

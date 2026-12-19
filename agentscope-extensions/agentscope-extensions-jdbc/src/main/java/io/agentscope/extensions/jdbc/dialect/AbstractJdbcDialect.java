@@ -366,7 +366,7 @@ public abstract class AbstractJdbcDialect
                 ps.setString(1, lockName);
                 ps.executeUpdate();
                 LOG.debug("[table-lock] Acquired '{}'", lockName);
-                return new TableLease(ds, lockTableName(), lockName);
+                return TableLease.acquire(ds, lockTableName(), lockName);
             } catch (SQLException e) {
                 if (!isDuplicateKey(e)) {
                     throw new RuntimeException(
@@ -424,6 +424,11 @@ public abstract class AbstractJdbcDialect
         private final DataSource dataSource;
         private final String lockTableName;
         private final String lockName;
+
+        // Keep the optional Harness lease implementation out of dialect class verification.
+        static SandboxLease acquire(DataSource dataSource, String lockTableName, String lockName) {
+            return new TableLease(dataSource, lockTableName, lockName);
+        }
 
         TableLease(DataSource dataSource, String lockTableName, String lockName) {
             this.dataSource = dataSource;

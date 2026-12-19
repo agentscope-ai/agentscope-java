@@ -23,6 +23,10 @@ import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.SessionCommittedLog;
 import io.agentscope.durable.SessionEventPush;
 import io.agentscope.durable.store.RecordStore;
+import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
+import io.agentscope.extensions.jdbc.dialect.table.DurableRecordDialect;
+import io.agentscope.extensions.jdbc.dialect.vendor.PostgresDialect;
+import io.agentscope.extensions.jdbc.dialect.vendor.SqliteDialect;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -55,72 +59,8 @@ import jdk.jfr.Name;
 import jdk.jfr.StackTrace;
 import jdk.jfr.Timespan;
 
-/** SQLite/PostgreSQL transactions, with database time and no platform schema dependencies. */
+/** Dialect-backed transactions, with database time and no platform schema dependencies. */
 public final class JdbcRecordStore implements RecordStore {
-    private static final String POSTGRES_TIME =
-            "CAST(EXTRACT(EPOCH FROM clock_timestamp())*1000 AS BIGINT)";
-    private static final String SQLITE_TIME =
-            "CAST((julianday('now') - 2440587.5)*86400000 AS INTEGER)";
-    private static final String POSTGRES_FLUSH =
-            """
-            WITH roots AS (
-                    SELECT * FROM unnest(?::text[],?::text[]) AS r(record_key,payload)),
-                parts AS (
-                    SELECT * FROM unnest(?::text[],?::text[],?::text[])
-                    AS p(record_key,part_key,payload)),
-                work AS (
-                    SELECT * FROM unnest(?::text[],?::text[],?::text[],?::bigint[],?::text[])
-                    AS w(record_key,queue,work_id,ready_at,payload)),
-                put_parts AS (
-                    INSERT INTO durable_parts(record_key,part_key,payload)
-                    SELECT p.record_key,p.part_key,p.payload FROM parts p WHERE p.payload IS NOT NULL
-                    ON CONFLICT(record_key,part_key) DO UPDATE SET payload=excluded.payload),
-                delete_parts AS (
-                    DELETE FROM durable_parts d USING parts p
-                    WHERE d.record_key=p.record_key AND d.part_key=p.part_key AND p.payload IS NULL),
-                put_work AS (
-                    INSERT INTO durable_work(queue,record_key,work_id,ready_at,payload)
-                    SELECT w.queue,w.record_key,w.work_id,w.ready_at,w.payload FROM work w
-                    WHERE w.ready_at>=0
-                    ON CONFLICT(queue,record_key,work_id) DO UPDATE
-                    SET ready_at=excluded.ready_at,payload=excluded.payload
-                    WHERE durable_work.ready_at<>excluded.ready_at
-                        OR durable_work.payload<>excluded.payload),
-                delete_work AS (
-                    DELETE FROM durable_work d USING work w
-                    WHERE d.record_key=w.record_key AND d.queue=w.queue AND d.work_id=w.work_id
-                        AND w.ready_at<0)
-            UPDATE durable_records d SET payload=r.payload FROM roots r
-            WHERE d.record_key=r.record_key AND d.payload IS DISTINCT FROM r.payload
-            """;
-
-    private static final String POSTGRES_CREATE_SCOPES =
-            """
-            WITH seeds AS (
-                SELECT * FROM unnest(?::text[],?::text[]) AS s(record_key,payload)),
-                created AS (
-                    INSERT INTO durable_records(record_key,payload)
-                    SELECT record_key,payload FROM seeds ORDER BY record_key
-                    ON CONFLICT(record_key) DO UPDATE SET payload=excluded.payload
-                    WHERE durable_records.payload IS NULL RETURNING record_key),
-                parts AS (
-                    SELECT * FROM unnest(?::text[],?::text[],?::text[])
-                    AS p(record_key,part_key,payload)),
-                work AS (
-                    SELECT * FROM unnest(?::text[],?::text[],?::text[],?::bigint[],?::text[])
-                    AS w(record_key,queue,work_id,ready_at,payload)),
-                put_parts AS (
-                    INSERT INTO durable_parts(record_key,part_key,payload)
-                    SELECT p.record_key,p.part_key,p.payload FROM parts p JOIN created USING(record_key)
-                    ON CONFLICT(record_key,part_key) DO UPDATE SET payload=excluded.payload),
-                put_work AS (
-                    INSERT INTO durable_work(queue,record_key,work_id,ready_at,payload)
-                    SELECT w.queue,w.record_key,w.work_id,w.ready_at,w.payload
-                    FROM work w JOIN created USING(record_key)
-                    ON CONFLICT(queue,record_key,work_id) DO UPDATE
-                    SET ready_at=excluded.ready_at,payload=excluded.payload)
-            SELECT record_key FROM created
-            """;
 
     public enum Dialect {
         SQLITE,
@@ -147,7 +87,8 @@ public final class JdbcRecordStore implements RecordStore {
     private static final System.Logger log = System.getLogger(JdbcRecordStore.class.getName());
 
     private final Connections connections;
-    private final Dialect dialect;
+    private final DurableRecordDialect dialect;
+    private final DurableRecordDialect.DurableBatch batch;
     private final java.util.concurrent.atomic.AtomicLong idleMillis =
             new java.util.concurrent.atomic.AtomicLong(30_000);
 
@@ -165,10 +106,7 @@ public final class JdbcRecordStore implements RecordStore {
 
     @Override
     public Capabilities capabilities() {
-        return new Capabilities(
-                dialect == Dialect.SQLITE ? "sqlite" : "postgresql",
-                true,
-                dialect == Dialect.POSTGRESQL);
+        return new Capabilities(dialect.durableName(), true, dialect.durableShared());
     }
 
     public JdbcRecordStore(Connections connections, Dialect dialect) {
@@ -185,26 +123,38 @@ public final class JdbcRecordStore implements RecordStore {
             Dialect dialect,
             boolean initializeSchema,
             PostgresSessionEventPush eventPush) {
+        this(
+                connections,
+                switch (Objects.requireNonNull(dialect)) {
+                    case POSTGRESQL -> new PostgresDialect();
+                    case SQLITE -> new SqliteDialect();
+                },
+                initializeSchema,
+                eventPush);
+    }
+
+    /** Borrows connections from a host-owned pool. */
+    public JdbcRecordStore(
+            javax.sql.DataSource source, AbstractJdbcDialect dialect, boolean initializeSchema) {
+        this(source::getConnection, dialect, initializeSchema, null);
+    }
+
+    JdbcRecordStore(
+            Connections connections,
+            DurableRecordDialect dialect,
+            boolean initializeSchema,
+            PostgresSessionEventPush eventPush) {
         this.connections = Objects.requireNonNull(connections);
         this.dialect = Objects.requireNonNull(dialect);
+        this.batch = dialect.durableBatch();
         this.eventPush = eventPush;
         try (Connection c = connect();
                 var statement = c.createStatement()) {
             if (initializeSchema) {
                 // Pools may default to manual commit; schema initialization must survive return.
                 c.setAutoCommit(true);
-                statement.executeUpdate(
-                        "CREATE TABLE IF NOT EXISTS durable_records (record_key VARCHAR(512)"
-                                + " PRIMARY KEY, payload TEXT)");
-                statement.executeUpdate(
-                        "CREATE TABLE IF NOT EXISTS durable_parts (record_key VARCHAR(512) NOT"
-                                + " NULL, part_key VARCHAR(512) NOT NULL, payload TEXT NOT NULL,"
-                                + " PRIMARY KEY(record_key,part_key))");
-                statement.executeUpdate(
-                        "CREATE TABLE IF NOT EXISTS durable_work (queue VARCHAR(256) NOT NULL,"
-                            + " record_key VARCHAR(512) NOT NULL, work_id VARCHAR(512) NOT NULL,"
-                            + " ready_at BIGINT NOT NULL, payload TEXT NOT NULL, PRIMARY"
-                            + " KEY(queue,record_key,work_id))");
+                for (var ddls : dialect.durableTableDdls().values())
+                    statement.executeUpdate(ddls.get(0));
             }
             try {
                 statement
@@ -225,20 +175,8 @@ public final class JdbcRecordStore implements RecordStore {
                         incompatible);
             }
             if (initializeSchema) {
-                statement.executeUpdate(
-                        "CREATE INDEX IF NOT EXISTS durable_work_ready ON"
-                                + " durable_work(queue,ready_at,record_key,work_id)");
-                statement.executeUpdate(
-                        "CREATE INDEX IF NOT EXISTS durable_work_scoped_ready ON"
-                                + " durable_work(queue,record_key,ready_at,work_id)");
-                if (dialect == Dialect.POSTGRESQL) {
-                    statement.executeUpdate(
-                            "CREATE INDEX IF NOT EXISTS durable_records_key_order ON"
-                                    + " durable_records(record_key COLLATE \"C\")"
-                                    + " WHERE payload IS NOT NULL");
-                    statement.executeUpdate(
-                            "CREATE INDEX IF NOT EXISTS durable_parts_key_order ON"
-                                    + " durable_parts(record_key,part_key COLLATE \"C\")");
+                for (var ddls : dialect.durableTableDdls().values()) {
+                    for (int i = 1; i < ddls.size(); i++) statement.executeUpdate(ddls.get(i));
                 }
             }
         } catch (SQLException e) {
@@ -275,11 +213,7 @@ public final class JdbcRecordStore implements RecordStore {
         Connection c = null;
         try {
             c = connections.open();
-            if (dialect == Dialect.SQLITE)
-                try (var s = c.createStatement()) {
-                    s.execute("PRAGMA busy_timeout=10000");
-                    s.execute("PRAGMA synchronous=FULL");
-                }
+            dialect.configureDurableConnection(c);
             return trackClose(c);
         } catch (SQLException | RuntimeException | Error e) {
             if (c != null) {
@@ -483,33 +417,15 @@ public final class JdbcRecordStore implements RecordStore {
         long borrowedAt = 0;
         try (Connection connection = borrow(timing)) {
             if (timing != null) borrowedAt = System.nanoTime();
-            if (!writable && dialect == Dialect.POSTGRESQL) {
-                connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
-                connection.setReadOnly(true);
-            }
+            dialect.prepareDurableTransaction(connection, writable);
             connection.setAutoCommit(false);
             try {
                 var transaction = new Scopes(connection, writable, timing);
-                if (writable && dialect == Dialect.POSTGRESQL) {
-                    // Use the shorter of the database limit and the leases served by this host.
-                    try (var statement =
-                            connection.prepareStatement(
-                                    "SELECT set_config('idle_in_transaction_session_timeout', ?"
-                                        + " ,true) WHERE"
-                                        + " current_setting('idle_in_transaction_session_timeout')::interval"
-                                        + " = interval '0' OR"
-                                        + " current_setting('idle_in_transaction_session_timeout')::interval"
-                                        + " > ?::interval")) {
-                        String timeout = idleMillis.get() + "ms";
-                        statement.setString(1, timeout);
-                        statement.setString(2, timeout);
-                        statement.execute();
-                    }
-                }
+                if (writable) dialect.beginDurableWrite(connection, idleMillis.get());
                 T result = action.apply(transaction);
                 if (writable) {
                     transaction.flushSessionEvents();
-                    if (dialect == Dialect.POSTGRESQL) transaction.flushPostgres();
+                    if (batch != null) transaction.flushBatch();
                     else for (var parts : transaction.opened.values()) parts.flush();
                 }
                 if (timing == null) connection.commit();
@@ -584,7 +500,7 @@ public final class JdbcRecordStore implements RecordStore {
             }
         }
 
-        private void flushPostgres() throws SQLException {
+        private void flushBatch() throws SQLException {
             var keys = new ArrayList<String>();
             var roots = new ArrayList<String>();
             var partScopes = new ArrayList<String>();
@@ -616,7 +532,7 @@ public final class JdbcRecordStore implements RecordStore {
                         });
             }
             if (keys.isEmpty() && partKeys.isEmpty() && workIds.isEmpty()) return;
-            try (var statement = connection.prepareStatement(POSTGRES_FLUSH)) {
+            try (var statement = connection.prepareStatement(batch.flush())) {
                 statement.setObject(1, keys.toArray(String[]::new));
                 statement.setObject(2, roots.toArray(String[]::new));
                 statement.setObject(3, partScopes.toArray(String[]::new));
@@ -657,13 +573,10 @@ public final class JdbcRecordStore implements RecordStore {
 
             LockedRecord record;
             if (writable) {
-                record = dialect == Dialect.POSTGRESQL ? lockRecord(this, key) : null;
+                record = dialect.durableLockFirst() ? lockRecord(this, key) : null;
                 if (record == null) {
                     // The insert also starts a SQLite write transaction before its first read.
-                    try (var statement =
-                            connection.prepareStatement(
-                                    "INSERT INTO durable_records(record_key,payload) VALUES"
-                                            + " (?,NULL) ON CONFLICT(record_key) DO NOTHING")) {
+                    try (var statement = connection.prepareStatement(dialect.durableInsertSql())) {
                         statement.setString(1, key);
                         write(statement, "root.create", false);
                     }
@@ -674,7 +587,7 @@ public final class JdbcRecordStore implements RecordStore {
                 try (var statement =
                         connection.prepareStatement(
                                 "SELECT (SELECT payload FROM durable_records WHERE record_key=?), "
-                                        + clockExpression())) {
+                                        + dialect.durableClock())) {
                     statement.setString(1, key);
                     try (var rows = statement.executeQuery()) {
                         rows.next();
@@ -691,26 +604,21 @@ public final class JdbcRecordStore implements RecordStore {
     private record LockedRecord(String payload, long now) {}
 
     private LockedRecord lockRecord(Scopes scopes, String key) throws SQLException {
-        // The outer expression is evaluated after the CTE has obtained the lock.
-        String sql =
-                dialect == Dialect.POSTGRESQL
-                        ? "WITH locked AS (SELECT payload FROM durable_records WHERE record_key=?"
-                                + " FOR UPDATE) SELECT payload, "
-                                + POSTGRES_TIME
-                                + " FROM locked"
-                        : "SELECT payload, "
-                                + SQLITE_TIME
-                                + " FROM durable_records WHERE record_key=?";
+        String sql = dialect.durableLockSql();
         try (var statement = scopes.connection.prepareStatement(sql)) {
             statement.setString(1, key);
             try (var rows = scopes.query(statement, "root.lock")) {
-                return rows.next() ? new LockedRecord(rows.getString(1), rows.getLong(2)) : null;
+                if (!rows.next()) return null;
+                String payload = rows.getString(1);
+                if (dialect.durableLockReturnsClock())
+                    return new LockedRecord(payload, rows.getLong(2));
+                try (var clock = scopes.connection.createStatement();
+                        var time = clock.executeQuery("SELECT " + dialect.durableClock())) {
+                    if (!time.next()) throw new SQLException("Database clock unavailable");
+                    return new LockedRecord(payload, time.getLong(1));
+                }
             }
         }
-    }
-
-    private String clockExpression() {
-        return dialect == Dialect.POSTGRESQL ? POSTGRES_TIME : SQLITE_TIME;
     }
 
     private record WorkIdentity(String queue, String id) {}
@@ -843,11 +751,7 @@ public final class JdbcRecordStore implements RecordStore {
 
         private void flushParts() {
             if (writes.isEmpty()) return;
-            try (var upsert =
-                            connection.prepareStatement(
-                                    "INSERT INTO durable_parts(record_key,part_key,payload)"
-                                            + " VALUES (?,?,?) ON CONFLICT(record_key,part_key) DO"
-                                            + " UPDATE SET payload=excluded.payload");
+            try (var upsert = connection.prepareStatement(dialect.durablePartSql());
                     var delete =
                             connection.prepareStatement(
                                     "DELETE FROM durable_parts WHERE record_key=? AND"
@@ -872,9 +776,7 @@ public final class JdbcRecordStore implements RecordStore {
             flushParts();
             flushWork();
             if (!Objects.equals(originalRoot, rootPayload)) {
-                try (var statement =
-                        connection.prepareStatement(
-                                "UPDATE durable_records SET payload=? WHERE record_key=?")) {
+                try (var statement = connection.prepareStatement(dialect.durableUpdateSql())) {
                     statement.setString(1, rootPayload);
                     statement.setString(2, scope);
                     scopes.write(statement, "root.update", false);
@@ -920,9 +822,13 @@ public final class JdbcRecordStore implements RecordStore {
                     connection.prepareStatement(
                             "SELECT payload FROM durable_parts WHERE record_key=? AND "
                                     + key
-                                    + ">=? AND "
+                                    + ">="
+                                    + dialect.durableBound()
+                                    + " AND "
                                     + key
-                                    + "<=? ORDER BY "
+                                    + "<="
+                                    + dialect.durableBound()
+                                    + " ORDER BY "
                                     + key
                                     + " DESC LIMIT 1")) {
                 s.setString(1, scope);
@@ -951,15 +857,7 @@ public final class JdbcRecordStore implements RecordStore {
 
         private void flushWork() throws SQLException {
             if (work.isEmpty()) return;
-            try (var upsert =
-                            connection.prepareStatement(
-                                    "INSERT INTO"
-                                        + " durable_work(queue,record_key,work_id,ready_at,payload)"
-                                        + " VALUES (?,?,?,?,?) ON"
-                                        + " CONFLICT(queue,record_key,work_id) DO UPDATE SET"
-                                        + " ready_at=excluded.ready_at,payload=excluded.payload"
-                                        + " WHERE durable_work.ready_at<>excluded.ready_at OR"
-                                        + " durable_work.payload<>excluded.payload");
+            try (var upsert = connection.prepareStatement(dialect.durableWorkSql());
                     var delete =
                             connection.prepareStatement(
                                     "DELETE FROM durable_work WHERE queue=? AND record_key=? AND"
@@ -1021,10 +919,14 @@ public final class JdbcRecordStore implements RecordStore {
                         c.prepareStatement(
                                 "SELECT record_key,work_id,ready_at,payload FROM durable_work"
                                         + " WHERE queue=? AND ready_at<=(SELECT "
-                                        + clockExpression()
+                                        + dialect.durableClock()
                                         + ")"
                                         + scopeFilter
-                                        + " ORDER BY ready_at,record_key,work_id LIMIT ?")) {
+                                        + " ORDER BY ready_at,"
+                                        + orderedKey("record_key")
+                                        + ","
+                                        + orderedKey("work_id")
+                                        + " LIMIT ?")) {
             s.setString(1, queue);
             if (scope != null) s.setString(2, scope);
             s.setInt(scope == null ? 2 : 3, limit);
@@ -1047,7 +949,7 @@ public final class JdbcRecordStore implements RecordStore {
     @Override
     public Map<String, JsonNode> createScopes(List<ScopeSeed> seeds, String operation) {
         if (seeds.isEmpty()) return Map.of();
-        if (dialect != Dialect.POSTGRESQL) return RecordStore.super.createScopes(seeds, operation);
+        if (batch == null) return RecordStore.super.createScopes(seeds, operation);
         checkLimit(seeds.size());
         var ordered = seeds.stream().sorted(Comparator.comparing(ScopeSeed::scope)).toList();
         if (ordered.stream().map(ScopeSeed::scope).distinct().count() != ordered.size())
@@ -1067,7 +969,9 @@ public final class JdbcRecordStore implements RecordStore {
                     var readyTimes = new ArrayList<Long>();
                     var workValues = new ArrayList<String>();
                     long now;
-                    try (var s = scopes.connection.prepareStatement("SELECT " + POSTGRES_TIME);
+                    try (var s =
+                                    scopes.connection.prepareStatement(
+                                            "SELECT " + dialect.durableClock());
                             var rows = scopes.query(s, "seed.clock")) {
                         rows.next();
                         now = rows.getLong(1);
@@ -1091,7 +995,7 @@ public final class JdbcRecordStore implements RecordStore {
                         }
                     }
                     var absent = new HashSet<>(List.of(keys));
-                    try (var s = scopes.connection.prepareStatement(POSTGRES_CREATE_SCOPES)) {
+                    try (var s = scopes.connection.prepareStatement(batch.createScopes())) {
                         s.setObject(1, keys);
                         s.setObject(2, roots);
                         s.setObject(3, partScopes.toArray(String[]::new));
@@ -1108,10 +1012,7 @@ public final class JdbcRecordStore implements RecordStore {
                     }
                     var existing = new LinkedHashMap<String, JsonNode>();
                     if (!absent.isEmpty()) {
-                        try (var s =
-                                scopes.connection.prepareStatement(
-                                        "SELECT record_key,payload FROM durable_records WHERE"
-                                                + " record_key=ANY(?::text[])")) {
+                        try (var s = scopes.connection.prepareStatement(batch.existingScopes())) {
                             s.setObject(1, absent.toArray(String[]::new));
                             try (var rows = scopes.query(s, "seed.conflicts")) {
                                 while (rows.next())
@@ -1138,21 +1039,14 @@ public final class JdbcRecordStore implements RecordStore {
             int limit,
             Function<JsonNode, List<String>> parts,
             BiFunction<Work, Transaction, T> claim) {
-        if (dialect != Dialect.POSTGRESQL) return RecordStore.super.claimReady(queue, limit, claim);
+        if (batch == null) return RecordStore.super.claimReady(queue, limit, claim);
         checkKey(queue, 256, "queue");
         checkLimit(limit);
         return transact(
                 true,
                 TransactionTiming.create("work.claim-ready", ""),
                 scopes -> {
-                    String sql =
-                            "SELECT w.record_key,w.work_id,w.ready_at,w.payload,r.payload,"
-                                    + POSTGRES_TIME
-                                    + " FROM durable_work w JOIN durable_records r"
-                                    + " USING(record_key) WHERE w.queue=? AND w.ready_at<=(SELECT "
-                                    + POSTGRES_TIME
-                                    + ") ORDER BY w.ready_at,w.record_key,w.work_id LIMIT ? FOR"
-                                    + " UPDATE OF r SKIP LOCKED";
+                    String sql = batch.claimReady();
                     var ready = new ArrayList<Work>();
                     try (var s = scopes.connection.prepareStatement(sql)) {
                         s.setString(1, queue);
@@ -1203,11 +1097,7 @@ public final class JdbcRecordStore implements RecordStore {
             }
         }
         if (partKeys.isEmpty()) return;
-        try (var statement =
-                scopes.connection.prepareStatement(
-                        "SELECT p.record_key,p.part_key,p.payload FROM unnest(?::text[],?::text[])"
-                                + " AS requested(record_key,part_key) JOIN durable_parts p"
-                                + " USING(record_key,part_key)")) {
+        try (var statement = scopes.connection.prepareStatement(batch.prefetch())) {
             statement.setObject(1, scopeKeys.toArray(String[]::new));
             statement.setObject(2, partKeys.toArray(String[]::new));
             try (var rows = scopes.query(statement, "part.prefetch-ready")) {
@@ -1225,19 +1115,12 @@ public final class JdbcRecordStore implements RecordStore {
     public <T> List<T> mutateScopes(
             List<String> keys, String operation, BiFunction<String, Transaction, T> change) {
         if (keys.isEmpty()) return List.of();
-        if (dialect != Dialect.POSTGRESQL)
-            return RecordStore.super.mutateScopes(keys, operation, change);
+        if (batch == null) return RecordStore.super.mutateScopes(keys, operation, change);
         return transact(
                 true,
                 TransactionTiming.create(operation, ""),
                 scopes -> {
-                    try (var s =
-                            scopes.connection.prepareStatement(
-                                    "WITH locked AS MATERIALIZED (SELECT record_key,payload FROM"
-                                        + " durable_records WHERE record_key=ANY(?::text[]) ORDER"
-                                        + " BY record_key FOR UPDATE) SELECT record_key,payload,"
-                                            + POSTGRES_TIME
-                                            + " FROM locked")) {
+                    try (var s = scopes.connection.prepareStatement(batch.lockScopes())) {
                         s.setObject(1, keys.toArray(String[]::new));
                         try (var rows = scopes.query(s, "root.lock-batch")) {
                             while (rows.next()) {
@@ -1286,12 +1169,11 @@ public final class JdbcRecordStore implements RecordStore {
     }
 
     private String orderedKey(String column) {
-        return dialect == Dialect.POSTGRESQL ? column + " COLLATE \"C\"" : column;
+        return dialect.durableOrderedKey(column);
     }
 
-    private static String keyRange(String key, String end) {
-        String upper = end == null ? "" : " AND " + key + "<?";
-        return key + ">=? AND " + key + ">?" + upper + " ORDER BY " + key + " LIMIT ?";
+    private String keyRange(String key, String end) {
+        return dialect.durableRange(key, end != null);
     }
 
     private static void bindRange(

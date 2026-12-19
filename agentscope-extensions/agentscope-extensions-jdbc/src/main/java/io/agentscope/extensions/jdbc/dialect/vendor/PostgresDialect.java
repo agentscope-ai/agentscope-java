@@ -247,7 +247,7 @@ public class PostgresDialect extends AbstractJdbcDialect {
                         try (ResultSet rs = ps.executeQuery()) {
                             if (rs.next() && rs.getBoolean(1)) {
                                 LOG.debug("[postgres-lock] Acquired: {}", lockKey);
-                                return new PostgresLease(conn, lockKey);
+                                return PostgresLease.acquire(conn, lockKey);
                             }
                         }
                     }
@@ -303,6 +303,11 @@ public class PostgresDialect extends AbstractJdbcDialect {
 
         private final Connection conn;
         private final long lockKey;
+
+        // Keep the optional Harness lease implementation out of dialect class verification.
+        static SandboxLease acquire(Connection conn, long lockKey) {
+            return new PostgresLease(conn, lockKey);
+        }
 
         PostgresLease(Connection conn, long lockKey) {
             this.conn = conn;

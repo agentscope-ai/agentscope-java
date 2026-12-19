@@ -255,7 +255,7 @@ public class MysqlDialect extends AbstractJdbcDialect {
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next() && rs.getInt(1) == 1) {
                         log.debug("[mysql-lock] Acquired: {}", normalized);
-                        return new MysqlLease(conn, normalized);
+                        return MysqlLease.acquire(conn, normalized);
                     }
                 }
             } catch (Exception e) {
@@ -305,6 +305,11 @@ public class MysqlDialect extends AbstractJdbcDialect {
 
         private final Connection conn;
         private final String lockName;
+
+        // Keep the optional Harness lease implementation out of dialect class verification.
+        static SandboxLease acquire(Connection conn, String lockName) {
+            return new MysqlLease(conn, lockName);
+        }
 
         MysqlLease(Connection conn, String lockName) {
             this.conn = conn;
