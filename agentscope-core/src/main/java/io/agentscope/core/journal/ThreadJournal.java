@@ -54,6 +54,15 @@ public interface ThreadJournal {
         return null;
     }
 
+    /**
+     * The journal branch captured by this instance, or {@code null} when the backend has no
+     * branch concept. Export cursors for hosted journals are scoped to this branch so a
+     * restore/fork cannot silently continue exporting a different history at the same position.
+     */
+    default String journalBranch() {
+        return null;
+    }
+
     /** A runtime observation that does not occupy a recoverable log position. */
     record Observation(
             String eventId,

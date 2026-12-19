@@ -114,6 +114,7 @@ public final class InvocationRecorder {
     private final Map<String, String> actionIds = new ConcurrentHashMap<>();
     private final Map<String, String> messageModelCalls = new ConcurrentHashMap<>();
     private String previousState;
+    private String emittedState;
     private String pendingModelCallId;
     private String previousPendingModelCallId;
     private String modelAnswerId;
@@ -128,6 +129,13 @@ public final class InvocationRecorder {
 
     /** Identity of the last checkpoint written, chained through {@code parentCheckpointId}. */
     private String lastCheckpointId;
+
+    /** Staged startup checkpoint that can be relocated within the uncommitted startup batch. */
+    private long startupCheckpointSeq = -1;
+
+    private String startupCheckpointId;
+    private String startupCheckpointEventId;
+    private String startupCheckpointParentId;
 
     private static final Logger LOGGER = LoggerFactory.getLogger(InvocationRecorder.class);
 
@@ -152,6 +160,8 @@ public final class InvocationRecorder {
         try {
             var history = new InvocationHistory(turnId);
             long recoveryAfter = log.recoveryPosition();
+            var latestCheckpoint = new JournalEvent[1];
+            var earlierCheckpoint = new boolean[1];
             initial =
                     JournalProjection.read(
                             log,
@@ -170,12 +180,21 @@ public final class InvocationRecorder {
                                             .map(Msg::getId)
                                             .forEach(recordedMessages::add);
                                 }
-                                if ("state/checkpoint".equals(event.type())
-                                        && event.data().get("checkpointId") instanceof String id)
-                                    lastCheckpointId = id;
+                                if ("state/checkpoint".equals(event.type())) {
+                                    if (latestCheckpoint[0] != null) earlierCheckpoint[0] = true;
+                                    latestCheckpoint[0] = event;
+                                }
                                 for (var message : ThreadHistory.messages(log, event))
                                     recordedMessages.add(message.getId());
                             });
+            if (latestCheckpoint[0] != null) {
+                var data = history.checkpointData(latestCheckpoint[0]);
+                if (data.get("checkpointId") instanceof String id) lastCheckpointId = id;
+                else if (earlierCheckpoint[0])
+                    lastCheckpointId =
+                            findLastCheckpointId(log, recoveryAfter, latestCheckpoint[0].seq());
+            }
+            history.resolve();
             // Message identities and the checkpoint chain come from the checkpoint state itself,
             // already read above; no pre-anchor journal scan is required.
             durableSeq = initial.asOfSeq();
@@ -184,6 +203,7 @@ public final class InvocationRecorder {
                         "Explicit reconciliation required for unknown tool outcomes: "
                                 + initial.uncertainToolCalls());
             previousState = initial.stateJson();
+            emittedState = previousState;
             pendingModelCallId = history.pendingModelCallId;
             previousPendingModelCallId = pendingModelCallId;
             modelAnswerId = history.modelAnswerId;
@@ -221,14 +241,33 @@ public final class InvocationRecorder {
         private String pendingModelCallId;
         private String modelAnswerId;
         private String modelContinuationTurnId;
+        private JournalEvent lastCheckpoint;
+        private Map<String, Object> lastCheckpointData;
 
         private InvocationHistory(String turnId) {
             this.turnId = turnId;
         }
 
+        private Map<String, Object> checkpointData(JournalEvent event) {
+            if (lastCheckpoint == event) {
+                if (lastCheckpointData == null) lastCheckpointData = event.data();
+                return lastCheckpointData;
+            }
+            return event.data();
+        }
+
+        private void resolve() {
+            if (lastCheckpoint == null) return;
+            var data = checkpointData(lastCheckpoint);
+            pendingModelCallId = (String) data.get("pendingModelCallId");
+            modelAnswerId = (String) data.get("modelAnswerId");
+            lastCheckpoint = null;
+            lastCheckpointData = null;
+        }
+
         private void accept(JournalEvent event) {
-            var data = event.data();
-            if (Set.of("state/initialized", "state/restored").contains(event.type())) {
+            String type = event.type();
+            if (Set.of("state/initialized", "state/restored").contains(type)) {
                 latestRun = null;
                 latestTurn = null;
                 interruptedStep = null;
@@ -236,17 +275,22 @@ public final class InvocationRecorder {
                 pendingModelCallId = null;
                 modelAnswerId = null;
                 modelContinuationTurnId = null;
+                lastCheckpoint = null;
+                lastCheckpointData = null;
+                return;
             }
-            if ("state/checkpoint".equals(event.type())) {
-                pendingModelCallId = (String) data.get("pendingModelCallId");
-                modelAnswerId = (String) data.get("modelAnswerId");
+            if ("state/checkpoint".equals(type)) {
+                lastCheckpoint = event;
+                lastCheckpointData = null;
                 modelContinuationTurnId = event.turnId();
+                return;
             }
-            if ("run/start".equals(event.type())) {
+            if ("run/start".equals(type)) {
                 if (turnId == null && (finished || event.turnId() != null)) interruptedStep = null;
                 latestRun = event.executionRunId();
                 latestTurn = event.turnId();
                 finished = false;
+                return;
             }
             boolean belongs =
                     turnId != null
@@ -255,12 +299,14 @@ public final class InvocationRecorder {
                                     && latestTurn == null
                                     && latestRun.equals(event.executionRunId());
             if (!belongs) return;
-            if ("step/start".equals(event.type())) interruptedStep = (String) data.get("stepId");
-            if ("step/end".equals(event.type())
-                    && Set.of("completed", "continued").contains(data.get("status")))
-                interruptedStep = null;
-            if ("run/end".equals(event.type())
+            if ("step/start".equals(type)) {
+                interruptedStep = (String) event.data().get("stepId");
+            } else if ("step/end".equals(type)) {
+                if (Set.of("completed", "continued").contains(event.data().get("status")))
+                    interruptedStep = null;
+            } else if ("run/end".equals(type)
                     && Objects.equals(latestRun, event.executionRunId())) {
+                var data = event.data();
                 finished =
                         Set.of("completed", "cancelled").contains(data.get("status"))
                                 || "MAX_ITERATIONS".equals(data.get("reason"))
@@ -611,6 +657,8 @@ public final class InvocationRecorder {
             long expected;
             long target;
             String identity;
+            boolean batchContainsStartupCheckpoint;
+            String batchedStartupEventId;
             synchronized (this) {
                 check();
                 cancelDelayedFlush();
@@ -619,6 +667,22 @@ public final class InvocationRecorder {
                 target = acceptedVersion;
                 if (!batch.isEmpty() && batchId == null) batchId = UUID.randomUUID().toString();
                 identity = batchId;
+                batchContainsStartupCheckpoint = false;
+                batchedStartupEventId = null;
+                if (startupCheckpointSeq > durableSeq
+                        && startupCheckpointSeq <= durableSeq + batch.size()) {
+                    int snapshotIndex = (int) (startupCheckpointSeq - durableSeq - 1);
+                    var snapshotEvent = batch.get(snapshotIndex);
+                    if (snapshotEvent.seq() == startupCheckpointSeq
+                            && "state/checkpoint".equals(snapshotEvent.type())
+                            && snapshotEvent.eventId().equals(startupCheckpointEventId)) {
+                        batchContainsStartupCheckpoint = true;
+                        batchedStartupEventId = startupCheckpointEventId;
+                    }
+                }
+                // Once the snapshot is handed to commit, later captures must append a suffix
+                // instead of mutating events that are already in flight.
+                startupCheckpointSeq = -1;
             }
             log.renew(writer, LEASE);
             if (batch.isEmpty()) return;
@@ -631,22 +695,17 @@ public final class InvocationRecorder {
                 pendingBytes = 0;
                 for (int i = 0; i < pending.size(); i++) {
                     var event = pending.get(i);
-                    pending.set(
-                            i,
-                            new JournalEvent(
-                                    event.schemaVersion(),
-                                    event.eventId(),
-                                    durableSeq + i + 1,
-                                    event.occurredAt(),
-                                    event.type(),
-                                    event.executionRunId(),
-                                    event.turnId(),
-                                    event.required(),
-                                    event.payloadJson()));
+                    long rebasedSeq = durableSeq + i + 1;
+                    pending.set(i, withSeq(event, rebasedSeq));
+                    if (startupCheckpointSeq >= 0
+                            && event.eventId().equals(startupCheckpointEventId))
+                        startupCheckpointSeq = rebasedSeq;
                     pendingBytes += event.payloadJson().getBytes(StandardCharsets.UTF_8).length;
                 }
                 batchId = null;
-                if (bufferedStartup) {
+                if (batchContainsStartupCheckpoint
+                        && bufferedStartup
+                        && batchedStartupEventId.equals(startupCheckpointEventId)) {
                     bufferedStartup = false;
                     if (!pending.isEmpty()) scheduleFlush();
                 }
@@ -826,13 +885,23 @@ public final class InvocationRecorder {
     public synchronized void captureState(AgentState state, String reason) {
         check();
         String json = state.toJson();
-        if (json.equals(previousState)
+        boolean checkpointStateUnchanged = json.equals(previousState);
+        boolean emittedStateUnchanged =
+                previousState == emittedState
+                        ? checkpointStateUnchanged
+                        : json.equals(emittedState);
+        if (checkpointStateUnchanged
+                && emittedStateUnchanged
                 && executionPosition.equals(previousPosition)
                 && Objects.equals(pendingModelCallId, previousPendingModelCallId)
                 && Objects.equals(modelAnswerId, previousModelAnswerId)
                 && state.getContext().stream()
                         .allMatch(message -> recordedMessages.contains(message.getId()))) return;
-        var messages = messageJson(state);
+        var currentMessages = state.getContext();
+        var messages =
+                emittedStateUnchanged && currentMessages.size() == previousMessages.size()
+                        ? previousMessages
+                        : messageJson(state);
         int prefix = 0;
         while (prefix < previousMessages.size()
                 && prefix < messages.size()
@@ -844,11 +913,11 @@ public final class InvocationRecorder {
                             "reason",
                             reason,
                             "messages",
-                            state.getContext(),
+                            currentMessages,
                             "previousAsOfSeq",
                             durableSeq));
         for (int i = 0; i < messages.size(); i++) {
-            Msg message = state.getContext().get(i);
+            Msg message = currentMessages.get(i);
             if (!recordedMessages.add(message.getId())) continue;
             if (inputMessages.contains(message.getId()))
                 append("input/applied", Map.of("inputId", message.getId()));
@@ -872,26 +941,41 @@ public final class InvocationRecorder {
                                 "call",
                                 use));
         }
-        var current = JsonUtils.getJsonCodec().fromJson(json, Map.class);
-        var old =
-                previousState == null
-                        ? Map.of()
-                        : JsonUtils.getJsonCodec().fromJson(previousState, Map.class);
-        for (String field : List.of("tasks_context", "plan_mode_context", "permission_context")) {
-            Object value = current.get(field);
-            if (value != null && !Objects.equals(value, old.get(field)))
-                append(
-                        field.equals("tasks_context")
-                                ? "task/changed"
-                                : field.equals("plan_mode_context")
-                                        ? "plan/changed"
-                                        : "permission/changed",
-                        Map.of("state", value));
+        if (!emittedStateUnchanged) {
+            var current = JsonUtils.getJsonCodec().fromJson(json, Map.class);
+            var old =
+                    emittedState == null
+                            ? Map.of()
+                            : JsonUtils.getJsonCodec().fromJson(emittedState, Map.class);
+            for (String field :
+                    List.of("tasks_context", "plan_mode_context", "permission_context")) {
+                Object value = current.get(field);
+                if (value != null && !Objects.equals(value, old.get(field)))
+                    append(
+                            field.equals("tasks_context")
+                                    ? "task/changed"
+                                    : field.equals("plan_mode_context")
+                                            ? "plan/changed"
+                                            : "permission/changed",
+                            Map.of("state", value));
+            }
         }
-        String checkpointId = UUID.randomUUID().toString();
-        append("state/checkpoint", checkpointData(json, reason, checkpointId, lastCheckpointId));
-        lastCheckpointId = checkpointId;
+        boolean checkpointChanged =
+                !checkpointStateUnchanged
+                        || !executionPosition.equals(previousPosition)
+                        || !Objects.equals(pendingModelCallId, previousPendingModelCallId)
+                        || !Objects.equals(modelAnswerId, previousModelAnswerId);
+        if (checkpointChanged) {
+            if (!replacePendingStartupCheckpoint(json, reason)) {
+                String checkpointId = UUID.randomUUID().toString();
+                append(
+                        "state/checkpoint",
+                        checkpointData(json, reason, checkpointId, lastCheckpointId));
+                lastCheckpointId = checkpointId;
+            }
+        }
         previousState = json;
+        emittedState = json;
         previousPosition = executionPosition;
         previousPendingModelCallId = pendingModelCallId;
         previousModelAnswerId = modelAnswerId;
@@ -932,6 +1016,15 @@ public final class InvocationRecorder {
 
     private static List<String> messageJson(AgentState state) {
         return state.getContext().stream().map(m -> JsonUtils.getJsonCodec().toJson(m)).toList();
+    }
+
+    private static String findLastCheckpointId(ThreadJournal log, long after, long through) {
+        if (through <= after) return null;
+        String id = null;
+        for (var event : log.scanMetadata(after, through))
+            if ("state/checkpoint".equals(event.type())
+                    && event.data().get("checkpointId") instanceof String value) id = value;
+        return id;
     }
 
     /** Acknowledged checkpoint for synchronous callers already inside this execution. */
@@ -1015,10 +1108,11 @@ public final class InvocationRecorder {
                                 event ->
                                         event.type().equals("migration/baseline")
                                                 || event.type().equals("state/initialized"));
+        String stateJson = state.toJson();
         if (initial.stateJson() == null && !pendingBaseline)
             append(
                     "state/initialized",
-                    Map.of("stateJson", state.toJson(), "coverage", "baseline_only"));
+                    Map.of("stateJson", stateJson, "coverage", "baseline_only"));
         if (!initial.activeRuns().isEmpty())
             append(
                     "recovery/applied",
@@ -1033,10 +1127,98 @@ public final class InvocationRecorder {
         // A crash before the first model boundary must recover this invocation's
         // starting position, not counters from an earlier completed call.
         String checkpointId = UUID.randomUUID().toString();
-        append(
-                "state/checkpoint",
-                checkpointData(state.toJson(), "run_start", checkpointId, lastCheckpointId));
+        startupCheckpointId = checkpointId;
+        startupCheckpointParentId = lastCheckpointId;
+        startupCheckpointSeq =
+                append(
+                        "state/checkpoint",
+                        checkpointData(
+                                stateJson, "run_start", checkpointId, startupCheckpointParentId));
+        startupCheckpointEventId = pending.get(pending.size() - 1).eventId();
         lastCheckpointId = checkpointId;
+        previousState = stateJson;
+        previousPosition = executionPosition;
+        previousPendingModelCallId = pendingModelCallId;
+        previousModelAnswerId = modelAnswerId;
+    }
+
+    /**
+     * The startup checkpoint is still buffered with the first model barrier, so both become one
+     * atomic commit. Relocating it to the end of the still-uncommitted batch (instead of rewriting
+     * its payload in place) keeps the invariant that a checkpoint's seq reflects every fact its
+     * state already contains, while still keeping only one full state payload per commit.
+     */
+    private boolean replacePendingStartupCheckpoint(String stateJson, String reason) {
+        if (startupCheckpointSeq < 0) return false;
+        int index = -1;
+        for (int i = 0; i < pending.size(); i++) {
+            var candidate = pending.get(i);
+            if (candidate.eventId().equals(startupCheckpointEventId)
+                    && candidate.seq() == startupCheckpointSeq
+                    && "state/checkpoint".equals(candidate.type())) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) return false;
+        var current = pending.get(index);
+        Map<String, Object> payload =
+                checkpointData(stateJson, reason, startupCheckpointId, startupCheckpointParentId);
+        if (stepId != null) {
+            var scoped = new LinkedHashMap<String, Object>();
+            payload.forEach((key, value) -> scoped.put(key, value));
+            scoped.putIfAbsent("stepId", stepId);
+            payload = scoped;
+        }
+        String json = JsonUtils.getJsonCodec().toJson(typedPayload(payload));
+        int byteLength = json.getBytes(StandardCharsets.UTF_8).length;
+        int previousBytes = current.payloadJson().getBytes(StandardCharsets.UTF_8).length;
+        if (pendingBytes - previousBytes + byteLength > 16 * 1024 * 1024)
+            throw new JournalException("Thread pending buffer exhausted");
+        JournalEventTypes.validate(
+                new JournalEvent(
+                        current.schemaVersion(),
+                        current.eventId(),
+                        current.seq(),
+                        current.occurredAt(),
+                        current.type(),
+                        current.executionRunId(),
+                        current.turnId(),
+                        current.required(),
+                        json));
+        pending.remove(index);
+        pendingBytes -= previousBytes;
+        for (int i = index; i < pending.size(); i++)
+            pending.set(i, withSeq(pending.get(i), durableSeq + i + 1));
+        long relocatedSeq = durableSeq + pending.size() + 1;
+        pending.add(
+                new JournalEvent(
+                        current.schemaVersion(),
+                        current.eventId(),
+                        relocatedSeq,
+                        System.currentTimeMillis(),
+                        current.type(),
+                        current.executionRunId(),
+                        current.turnId(),
+                        current.required(),
+                        json));
+        pendingBytes += byteLength;
+        startupCheckpointSeq = relocatedSeq;
+        return true;
+    }
+
+    private static JournalEvent withSeq(JournalEvent event, long seq) {
+        if (event.seq() == seq) return event;
+        return new JournalEvent(
+                event.schemaVersion(),
+                event.eventId(),
+                seq,
+                event.occurredAt(),
+                event.type(),
+                event.executionRunId(),
+                event.turnId(),
+                event.required(),
+                event.payloadJson());
     }
 
     private synchronized boolean bufferedStartup() {

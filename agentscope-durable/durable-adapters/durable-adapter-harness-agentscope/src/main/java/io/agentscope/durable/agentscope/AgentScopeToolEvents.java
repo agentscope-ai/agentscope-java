@@ -74,6 +74,19 @@ final class AgentScopeToolEvents {
     }
 
     List<EventInput> accept(JournalEvent event, AgentScopeMessageEvents messages) {
+        switch (event.type()) {
+            case "tool/requested",
+                    "tool/dispatch",
+                    "presentation/tool_result",
+                    "interaction/requested",
+                    "interaction/resolved",
+                    "action/end",
+                    "tool/result",
+                    "recovery/applied" -> {}
+            default -> {
+                return List.of();
+            }
+        }
         var data = event.data();
         var result = new ArrayList<EventInput>();
         switch (event.type()) {

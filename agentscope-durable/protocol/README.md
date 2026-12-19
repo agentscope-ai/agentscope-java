@@ -277,7 +277,7 @@ private state and execution authority and must not be exposed as public user RPC
 | `taskGraph` | Read the current Turn graph, including dependencies and blockers, at one revision. |
 | `threadState` | Read a versioned business value by Thread and key. |
 | `usage` | Read scoped model totals and breakdowns. Set `includeTools` to include reported tool usage. |
-| `frame / journal` | Read private recovery state under a lease |
+| `frame / journal / committedJournal` | Read private recovery state under a lease; `committedJournal` reads committed history under a captured branch without requiring Turn ownership |
 | `commit / receipt / recordFailure` | Atomically commit progress, resolve commit receipts, and record recovery failures |
 | `execution / beginDispatch / acceptResult / acceptExecutionEvent` | Read persisted intent, fence dispatch, and accept execution results/events |
 | `delegate / delegation / cancelDelegation` | Atomically admit child work, retain its mapping, and persist cancellation |

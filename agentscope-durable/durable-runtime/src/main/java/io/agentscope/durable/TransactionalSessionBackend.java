@@ -2935,12 +2935,28 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     @Override
     public List<JsonNode> journal(Lease lease, long after, int limit) {
+        return journal(lease.thread(), lease, null, after, limit);
+    }
+
+    @Override
+    public List<JsonNode> committedJournal(ThreadKey thread, String branch, long after, int limit) {
+        DurableJson.text(branch, "Journal branch");
+        return journal(thread, null, branch, after, limit);
+    }
+
+    private List<JsonNode> journal(
+            ThreadKey thread, Lease lease, String expectedBranch, long after, int limit) {
         limit(limit);
         List<JsonNode> stored =
                 inspect(
-                        lease.thread(),
+                        thread,
                         (s, now) -> {
-                            owned(s, lease, now);
+                            if (lease != null) owned(s, lease, now);
+                            if (expectedBranch != null
+                                    && !expectedBranch.equals(s.thread.journalBranch))
+                                throw error(
+                                        DurableException.Code.CONFLICT,
+                                        "Native journal branch changed");
                             if (after < 0 || after > s.thread.journalPosition)
                                 throw error(
                                         DurableException.Code.INVALID,
@@ -2956,7 +2972,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                         "Native journal is discontinuous");
                             return entries.stream().map(RecordStore.Part::value).toList();
                         });
-        return stored.stream().map(entry -> readContent(lease.session(), entry)).toList();
+        return stored.stream().map(entry -> readContent(thread.session(), entry)).toList();
     }
 
     @Override

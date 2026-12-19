@@ -17,6 +17,7 @@ package io.agentscope.durable.agentscope;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -55,6 +56,25 @@ class JournalExportCoordinatorTest {
 
         second.advance("sink", 5, 9);
         assertEquals(9, second.cursor("sink"));
+    }
+
+    @Test
+    void branchChangeResetsCursorAndRejectsStaleAdvance() {
+        var thread = new ThreadKey(new SessionKey("ns", "branch-cursor"), "main");
+        var backend = mock(SessionBackend.class);
+        var sink = mock(JournalExportSink.class);
+        when(sink.name()).thenReturn("sink");
+        JournalExportCoordinator.register(backend, thread, sink);
+        var coordinator = JournalExportCoordinator.find(backend, thread);
+
+        coordinator.advance("sink", "branch-a", 0, 5);
+        assertEquals(5, coordinator.cursor("sink", "branch-a"));
+
+        assertEquals(0, coordinator.cursor("sink", "branch-b"));
+        coordinator.advance("sink", "branch-b", 0, 3);
+        assertEquals(3, coordinator.cursor("sink", "branch-b"));
+        assertThrows(
+                IllegalStateException.class, () -> coordinator.advance("sink", "branch-a", 0, 5));
     }
 
     @Test

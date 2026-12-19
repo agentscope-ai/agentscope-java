@@ -82,6 +82,7 @@ final class BackendThreadJournal implements ThreadJournal {
     private final JsonNode initialInput;
     private final Set<String> sealed = new HashSet<>();
     private final List<String> signalsToApply = new ArrayList<>();
+    private final String journalBranch;
 
     @Override
     public void registerExportSink(io.agentscope.core.journal.JournalExportSink sink) {
@@ -192,6 +193,7 @@ final class BackendThreadJournal implements ThreadJournal {
         cached.putArray("events");
         cached.putObject("receipts");
         var persistedHead = frame.journalHead();
+        journalBranch = persistedHead.branch();
         var commitId = persistedHead.commitId();
         cached.put(
                 "lastCommit",
@@ -314,14 +316,14 @@ final class BackendThreadJournal implements ThreadJournal {
     }
 
     private JournalEvent capture(JournalEvent event) {
-        if (!durableTools.isEmpty() && "interaction/requested".equals(event.type())) {
-            var call =
-                    JsonUtils.getJsonCodec()
-                            .convertValue(event.data().get("call"), ToolUseBlock.class);
+        String type = event.type();
+        if (!durableTools.isEmpty() && "interaction/requested".equals(type)) {
+            var data = event.data();
+            var call = JsonUtils.getJsonCodec().convertValue(data.get("call"), ToolUseBlock.class);
             var tool = durableTools.get(call.getName());
             if (tool != null) {
-                var data = new LinkedHashMap<>(event.data());
-                data.put("phaseBinding", tool.binding());
+                var updated = new LinkedHashMap<>(data);
+                updated.put("phaseBinding", tool.binding());
                 return new JournalEvent(
                         event.schemaVersion(),
                         event.eventId(),
@@ -331,42 +333,45 @@ final class BackendThreadJournal implements ThreadJournal {
                         event.executionRunId(),
                         event.turnId(),
                         event.required(),
-                        JsonUtils.getJsonCodec().toJson(data));
+                        JsonUtils.getJsonCodec().toJson(updated));
             }
         }
-        if ("tool/dispatch".equals(event.type())
-                && event.data().get("name") instanceof String name
-                && !executors.containsKey(name)) {
-            var data = new LinkedHashMap<>(event.data());
-            data.put(
-                    "replay",
-                    replay.getOrDefault(name, NativeToolRecovery.Replay.NEVER)
-                            .name()
-                            .toLowerCase(Locale.ROOT));
-            return new JournalEvent(
-                    event.schemaVersion(),
-                    event.eventId(),
-                    event.seq(),
-                    event.occurredAt(),
-                    event.type(),
-                    event.executionRunId(),
-                    event.turnId(),
-                    event.required(),
-                    JsonUtils.getJsonCodec().toJson(data));
+        if ("tool/dispatch".equals(type)) {
+            var data = event.data();
+            if (data.get("name") instanceof String name && !executors.containsKey(name)) {
+                var updated = new LinkedHashMap<>(data);
+                updated.put(
+                        "replay",
+                        replay.getOrDefault(name, NativeToolRecovery.Replay.NEVER)
+                                .name()
+                                .toLowerCase(Locale.ROOT));
+                return new JournalEvent(
+                        event.schemaVersion(),
+                        event.eventId(),
+                        event.seq(),
+                        event.occurredAt(),
+                        event.type(),
+                        event.executionRunId(),
+                        event.turnId(),
+                        event.required(),
+                        JsonUtils.getJsonCodec().toJson(updated));
+            }
         }
-        if ("model/request_started".equals(event.type())) {
+        if ("model/request_started".equals(type)) {
             var capture = captures.get(String.valueOf(event.data().get("modelCallId")));
             if (capture != null) capture.nextAttempt();
         }
-        boolean prepared = "request/prepared".equals(event.type());
-        if (!prepared && !"model/end".equals(event.type())) return event;
-        var capture = captures.get(String.valueOf(event.data().get("modelCallId")));
+        boolean prepared = "request/prepared".equals(type);
+        if (!prepared && !"model/end".equals(type)) return event;
+        var data = event.data();
+        var capture = captures.get(String.valueOf(data.get("modelCallId")));
         if (capture == null) return event;
-        var data = new LinkedHashMap<String, Object>(event.data());
+        var updated = new LinkedHashMap<String, Object>(data);
         if (prepared) {
-            data.put("durableRequestHash", capture.replayHash);
-            data.put("durableProviderKey", capture.providerKey);
-        } else data.put(ModelCapture.OUTCOME, capture.freeze(String.valueOf(data.get("status"))));
+            updated.put("durableRequestHash", capture.replayHash);
+            updated.put("durableProviderKey", capture.providerKey);
+        } else
+            updated.put(ModelCapture.OUTCOME, capture.freeze(String.valueOf(data.get("status"))));
         return new JournalEvent(
                 event.schemaVersion(),
                 event.eventId(),
@@ -376,7 +381,7 @@ final class BackendThreadJournal implements ThreadJournal {
                 event.executionRunId(),
                 event.turnId(),
                 event.required(),
-                JsonUtils.getJsonCodec().toJson(data));
+                JsonUtils.getJsonCodec().toJson(updated));
     }
 
     synchronized void consuming(List<String> signals) {
@@ -392,17 +397,22 @@ final class BackendThreadJournal implements ThreadJournal {
     }
 
     @Override
+    public String journalBranch() {
+        return journalBranch;
+    }
+
+    @Override
     public long exportCursor(String sink) {
         var coordinator =
                 JournalExportCoordinator.find(context.backend(), context.lease().thread());
-        return coordinator == null ? 0L : coordinator.cursor(sink);
+        return coordinator == null ? 0L : coordinator.cursor(sink, journalBranch);
     }
 
     @Override
     public void advanceExportCursor(String sink, long expected, long next) {
         var coordinator =
                 JournalExportCoordinator.find(context.backend(), context.lease().thread());
-        if (coordinator != null) coordinator.advance(sink, expected, next);
+        if (coordinator != null) coordinator.advance(sink, journalBranch, expected, next);
     }
 
     @Override
@@ -479,6 +489,7 @@ final class BackendThreadJournal implements ThreadJournal {
             TurnStatus turnStatus,
             String terminalError,
             boolean invocationFacts) {
+        events.forEach(JournalEvent::validatePayload);
         events = events.stream().map(this::capture).toList();
         String digest =
                 DurableJson.hash(
@@ -921,7 +932,7 @@ final class BackendThreadJournal implements ThreadJournal {
     public synchronized List<JournalEvent> readAfter(long after, int limit) {
         if (after < 0 || limit < 1) throw new IllegalArgumentException("Invalid native range");
         if (after < recoveryPosition)
-            return context.journal(after, limit).stream()
+            return context.committedJournal(journalBranch, after, limit).stream()
                     .map(entry -> DurableJson.convert(entry, JournalEvent.class))
                     .toList();
         var events = cached.path("events");

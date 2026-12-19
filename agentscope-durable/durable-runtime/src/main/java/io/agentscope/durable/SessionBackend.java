@@ -463,6 +463,18 @@ public interface SessionBackend extends AutoCloseable {
     List<JsonNode> journal(Lease lease, long after, int limit);
 
     /**
+     * Reads committed native journal entries without requiring current Turn ownership. This is a
+     * read-only history view for asynchronous export and transcript consumers; writers still
+     * require a fenced {@link Lease}. The caller supplies the captured {@code branch} so a
+     * restore/fork cannot silently mix histories.
+     */
+    default List<JsonNode> committedJournal(
+            ThreadKey thread, String branch, long after, int limit) {
+        throw new DurableException(
+                DurableException.Code.INCOMPATIBLE, "Committed journal history is not supported");
+    }
+
+    /**
      * Reads the immutable range captured by a successful claim. In-process callers must use the
      * head from that claim. Backends that cross a trust boundary can use the live lease read.
      */

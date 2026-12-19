@@ -624,6 +624,11 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public List<JsonNode> committedJournal(ThreadKey thread, String branch, long after, int limit) {
+        return delegate.committedJournal(thread, branch, after, limit);
+    }
+
+    @Override
     public List<JsonNode> replayJournal(Lease lease, JournalHead head, long after, int limit) {
         return delegate.replayJournal(lease, head, after, limit);
     }

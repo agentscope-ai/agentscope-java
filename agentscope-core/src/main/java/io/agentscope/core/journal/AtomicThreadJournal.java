@@ -186,6 +186,7 @@ public final class AtomicThreadJournal implements ThreadJournal {
     public Head commit(Writer writer, String batchId, long expectedSeq, List<JournalEvent> events) {
         if (events.isEmpty()) return head();
         List<JournalEvent> frozen = List.copyOf(events);
+        for (var event : frozen) event.validatePayload();
         long seq = expectedSeq;
         for (var event : frozen) {
             if (event.seq() != ++seq) throw new JournalException("Non-contiguous event batch");

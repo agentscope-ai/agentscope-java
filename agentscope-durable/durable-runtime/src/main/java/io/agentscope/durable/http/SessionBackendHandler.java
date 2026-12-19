@@ -231,6 +231,13 @@ public final class SessionBackendHandler {
                     result =
                             backend.journal(
                                     lease, p.path("after").asLong(), p.path("limit").asInt());
+            case "committedJournal" ->
+                    result =
+                            backend.committedJournal(
+                                    thread,
+                                    text(p, "branch"),
+                                    p.path("after").asLong(),
+                                    p.path("limit").asInt());
             case "receipt" ->
                     result =
                             backend.receipt(thread, text(p, "turnId"), text(p, "commitId"))

@@ -108,6 +108,20 @@ final class AgentScopeMessageEvents {
     }
 
     Output accept(JournalEvent event) {
+        switch (event.type()) {
+            case "step/start",
+                    "step/phase",
+                    "request/prepared",
+                    "model/chunk",
+                    "model/end",
+                    "presentation/text",
+                    "presentation/tool_arguments",
+                    "message/assistant",
+                    "run/output" -> {}
+            default -> {
+                return Output.none();
+            }
+        }
         var data = DurableJson.value(event.data());
         String stepId = data.path("stepId").asText();
         if ("step/start".equals(event.type())) {

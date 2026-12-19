@@ -333,6 +333,11 @@ public final class HarnessContext {
         return backend.journal(lease, after, limit);
     }
 
+    /** Reads committed history without requiring the current invocation's lease ownership. */
+    public List<JsonNode> committedJournal(String branch, long after, int limit) {
+        return backend.committedJournal(lease.thread(), branch, after, limit);
+    }
+
     /** Read just the immutable journal suffix captured by the claim. */
     public List<JsonNode> replayJournal(long after, int limit) {
         return backend.replayJournal(lease, initialFrame().journalHead(), after, limit);

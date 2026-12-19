@@ -2245,6 +2245,47 @@ public abstract class SessionBackendContract {
     }
 
     @Test
+    protected void committedJournalReadsHistoryWithoutCurrentTurnOwnership() {
+        submit();
+        var lease = claim();
+        var frame = backend.frame(lease);
+        var thread = new ThreadKey(key, "main");
+        var branch = frame.journalHead().branch();
+        var entry = DurableJson.value(Map.of("native", "entry"));
+        backend.commit(
+                lease,
+                new Commit(
+                        "journal-history",
+                        frame.turn().revision(),
+                        DurableJson.value("head"),
+                        List.of(tool()),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.RUNNING,
+                        null,
+                        null,
+                        null,
+                        new JournalAppend(0, List.of(entry))));
+        clock.addAndGet(60_000);
+        assertTrue(backend.claim(thread, "replacement", Duration.ofSeconds(30)).isPresent());
+        code(DurableException.Code.FENCED, () -> backend.journal(lease, 0, 10));
+
+        assertEquals(List.of(entry), backend.committedJournal(thread, branch, 0, 10));
+        assertEquals(List.of(), backend.committedJournal(thread, branch, 1, 10));
+        code(DurableException.Code.INVALID, () -> backend.committedJournal(thread, branch, -1, 10));
+        code(DurableException.Code.INVALID, () -> backend.committedJournal(thread, branch, 2, 10));
+        code(DurableException.Code.INVALID, () -> backend.committedJournal(thread, branch, 0, 0));
+        code(DurableException.Code.INVALID, () -> backend.committedJournal(thread, " ", 0, 10));
+        code(
+                DurableException.Code.CONFLICT,
+                () -> backend.committedJournal(thread, branch + "-changed", 0, 10));
+        var stopped = new HarnessContext(backend, lease, new AtomicBoolean(true));
+        assertEquals(List.of(entry), stopped.committedJournal(branch, 0, 10));
+        code(DurableException.Code.FENCED, () -> stopped.journal(0, 10));
+    }
+
+    @Test
     protected void checkpointEvidenceAndNativePrefixCommitWithOneTransactionalWinner() {
         var turn = submit();
         var thread = new ThreadKey(key, "main");

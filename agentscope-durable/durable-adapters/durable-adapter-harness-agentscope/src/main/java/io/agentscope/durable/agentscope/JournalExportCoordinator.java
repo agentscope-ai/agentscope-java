@@ -55,11 +55,13 @@ final class JournalExportCoordinator {
     /** Backend identity is part of the key so unrelated backends cannot collide on a ThreadKey. */
     private record Key(SessionBackend backend, ThreadKey thread) {}
 
+    private record Cursor(String branch, long seq) {}
+
     private static final Map<Key, JournalExportCoordinator> COORDINATORS =
             new ConcurrentHashMap<>();
 
     private final Map<String, JournalExportSink> sinks = new ConcurrentHashMap<>();
-    private final Map<String, Long> cursors = new ConcurrentHashMap<>();
+    private final Map<String, Cursor> cursors = new ConcurrentHashMap<>();
     private final Map<String, AtomicInteger> failures = new ConcurrentHashMap<>();
     private final AtomicReference<ThreadJournal> current = new AtomicReference<>();
     private final AtomicBoolean running = new AtomicBoolean();
@@ -99,20 +101,57 @@ final class JournalExportCoordinator {
 
     long cursor(String sink) {
         var value = cursors.get(sink);
-        return value == null ? 0L : value;
+        return value == null ? 0L : value.seq();
+    }
+
+    /**
+     * Returns the cursor for {@code branch}, resetting it to the start of that branch when the
+     * journal was restored/forked onto a different branch. Positions alone are meaningless across
+     * branches, so continuing a stale position would mix two histories or silently skip events.
+     */
+    long cursor(String sink, String branch) {
+        if (branch == null) return cursor(sink);
+        return cursors.compute(
+                        sink,
+                        (key, value) ->
+                                value == null || !branch.equals(value.branch())
+                                        ? new Cursor(branch, 0L)
+                                        : value)
+                .seq();
     }
 
     void advance(String sink, long expected, long next) {
         cursors.compute(
                 sink,
                 (key, value) -> {
-                    long current = value == null ? 0L : value;
+                    long current = value == null ? 0L : value.seq();
+                    String branch = value == null ? null : value.branch();
                     // A concurrent drain may have advanced past this batch; the sink is idempotent
                     // by event id, so a repeated acknowledgement is not a conflict.
-                    if (current >= next) return current;
+                    if (current >= next) return new Cursor(branch, current);
                     if (current != expected)
                         throw new IllegalStateException("Export cursor moved for sink " + sink);
-                    return next;
+                    return new Cursor(branch, next);
+                });
+    }
+
+    void advance(String sink, String branch, long expected, long next) {
+        cursors.compute(
+                sink,
+                (key, value) -> {
+                    if (value != null
+                            && branch != null
+                            && value.branch() != null
+                            && !branch.equals(value.branch()))
+                        throw new IllegalStateException(
+                                "Export cursor branch changed for sink " + sink);
+                    long current = value == null ? 0L : value.seq();
+                    String currentBranch = value == null ? branch : value.branch();
+                    if (branch != null) currentBranch = branch;
+                    if (current >= next) return new Cursor(currentBranch, current);
+                    if (current != expected)
+                        throw new IllegalStateException("Export cursor moved for sink " + sink);
+                    return new Cursor(currentBranch, next);
                 });
     }
 

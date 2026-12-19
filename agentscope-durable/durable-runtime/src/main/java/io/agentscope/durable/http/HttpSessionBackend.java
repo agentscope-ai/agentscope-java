@@ -562,6 +562,23 @@ public final class HttpSessionBackend implements SessionBackend {
     }
 
     @Override
+    public List<JsonNode> committedJournal(ThreadKey thread, String branch, long after, int limit) {
+        return List.of(
+                as(
+                        call(
+                                "committedJournal",
+                                "thread",
+                                thread,
+                                "branch",
+                                branch,
+                                "after",
+                                after,
+                                "limit",
+                                limit),
+                        JsonNode[].class));
+    }
+
+    @Override
     public Optional<CommitReceipt> receipt(ThreadKey session, String turnId, String commitId) {
         return Optional.ofNullable(
                 as(
