@@ -6470,8 +6470,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return Mono.deferContextual(
                 cv -> {
                     CallExecution scope = scopeFrom(cv);
-                    // Resolve the source from this execution's own interrupt signal.
-                    InterruptSource source = scope.interruption.getSource();
+                    InterruptSource source = context.getSource();
                     if (source == InterruptSource.SYSTEM) {
                         String requestId =
                                 (String) cv.getOrDefault(AgentBase.SHUTDOWN_REQUEST_ID_KEY, null);
@@ -6500,11 +6499,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         return Mono.empty();
                                     })
                             .then(
-                                    reactConfig.interruptionRaiseCancelledError()
+                                    source == InterruptSource.USER
+                                                    && scope.interruption.isInterrupted()
+                                                    && reactConfig.interruptionRaiseCancelledError()
                                             ? Mono.<Msg>error(
-                                                    () ->
-                                                            new CancellationException(
-                                                                    "Agent interrupted by user"))
+                                                    () -> new UserCancellation(scope.interruption))
                                             : Mono.just(recoveryMsg));
                 });
     }

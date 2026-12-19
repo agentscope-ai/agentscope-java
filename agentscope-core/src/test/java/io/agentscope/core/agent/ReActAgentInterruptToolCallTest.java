@@ -28,6 +28,9 @@ import io.agentscope.core.event.ModelCallEndEvent;
 import io.agentscope.core.hook.ErrorEvent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.HookEvent;
+import io.agentscope.core.hook.PreCallEvent;
+import io.agentscope.core.interruption.InterruptSource;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
@@ -43,10 +46,13 @@ import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.shutdown.AgentShuttingDownException;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.state.State;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tracing.NoopTracer;
+import io.agentscope.core.tracing.TracerRegistry;
 import java.time.Duration;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -55,6 +61,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -125,6 +132,15 @@ class ReActAgentInterruptToolCallTest {
      */
     private static final class InterruptAfterModelCallMiddleware implements MiddlewareBase {
         private final AtomicBoolean fired = new AtomicBoolean();
+        private final InterruptSource source;
+
+        InterruptAfterModelCallMiddleware() {
+            this(InterruptSource.USER);
+        }
+
+        InterruptAfterModelCallMiddleware(InterruptSource source) {
+            this.source = source;
+        }
 
         @Override
         public Set<ExtensionPoint> activePoints() {
@@ -143,7 +159,8 @@ class ReActAgentInterruptToolCallTest {
                                 if (event instanceof ModelCallEndEvent
                                         && fired.compareAndSet(false, true)) {
                                     if (agent instanceof ReActAgent r) {
-                                        r.interrupt(ctx);
+                                        if (source == InterruptSource.USER) r.interrupt(ctx);
+                                        else r.interrupt(source);
                                     } else {
                                         agent.interrupt();
                                     }
@@ -171,15 +188,126 @@ class ReActAgentInterruptToolCallTest {
     }
 
     private static ReActAgent.Builder interruptingBuilder(boolean raise) {
+        return interruptingBuilder(raise, InterruptSource.USER);
+    }
+
+    private static ReActAgent.Builder interruptingBuilder(boolean raise, InterruptSource source) {
         return ReActAgent.builder()
                 .name("asst")
                 .model(
                         new ScriptedModel(
                                 List.of(() -> Flux.just(toolUseResponse("tc1", "search")))))
                 .toolkit(new Toolkit())
-                .middlewares(List.of(new InterruptAfterModelCallMiddleware()))
+                .middlewares(List.of(new InterruptAfterModelCallMiddleware(source)))
                 .interruptionMessage("Paused")
                 .interruptionRaiseCancelledError(raise);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void journalAndHandleAgreeOnCooperativeCancellation(boolean events) {
+        assertCooperativeCancellation(events);
+    }
+
+    private void assertCooperativeCancellation(boolean events) {
+        ReActAgent agent =
+                interruptingBuilder(true)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .build();
+        RuntimeContext context =
+                RuntimeContext.builder().userId("u").sessionId("interrupt-journal").build();
+        List<Msg> input = List.of(userMsg("search"));
+        AgentRun<?> run =
+                events ? agent.prepareRun(input, context) : agent.prepareCall(input, context);
+        StepVerifier.create(run.stream().then())
+                .expectError(CancellationException.class)
+                .verify(Duration.ofSeconds(10));
+        assertEquals(AgentRun.Status.CANCELLED, run.status());
+        assertEquals(
+                RunOutcome.Status.CANCELLED, run.outcome().block(Duration.ofSeconds(2)).status());
+        assertJournalEnd(agent, context, run, "cancelled");
+    }
+
+    private static void assertJournalEnd(
+            ReActAgent agent, RuntimeContext context, AgentRun<?> run, String expected) {
+        assertEquals(
+                List.of(expected),
+                agent.threadJournal(context).readAfter(0, 1000).stream()
+                        .filter(e -> "run/end".equals(e.type()))
+                        .filter(e -> run.runId().equals(e.executionRunId()))
+                        .map(e -> e.data().get("status"))
+                        .toList());
+    }
+
+    @Test
+    void defaultInterruptStillCompletesWithInterruptedJournalOutcome() {
+        ReActAgent agent =
+                interruptingBuilder(false)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .build();
+        RuntimeContext context = RuntimeContext.builder().userId("u").sessionId("default").build();
+        var run = agent.prepareCall(List.of(userMsg("search")), context);
+        Msg result = run.stream().single().block(Duration.ofSeconds(10));
+        assertEquals(GenerateReason.INTERRUPTED, result.getGenerateReason());
+        assertEquals(AgentRun.Status.COMPLETED, run.status());
+        assertEquals(
+                RunOutcome.Status.INTERRUPTED, run.outcome().block(Duration.ofSeconds(2)).status());
+        assertJournalEnd(agent, context, run, "interrupted");
+    }
+
+    @Test
+    void toolInterruptDoesNotBecomeAUserCancellation() {
+        ReActAgent agent = interruptingBuilder(true, InterruptSource.TOOL).build();
+        var run = agent.prepareCall(List.of(userMsg("search")), null);
+        StepVerifier.create(run.stream())
+                .assertNext(
+                        msg -> assertEquals(GenerateReason.INTERRUPTED, msg.getGenerateReason()))
+                .expectComplete()
+                .verify(Duration.ofSeconds(10));
+        assertEquals(AgentRun.Status.COMPLETED, run.status());
+        assertEquals(
+                RunOutcome.Status.INTERRUPTED, run.outcome().block(Duration.ofSeconds(2)).status());
+    }
+
+    @Test
+    void shutdownDoesNotBecomeAUserCancellation() {
+        ReActAgent agent = interruptingBuilder(true, InterruptSource.SYSTEM).build();
+        var run = agent.prepareCall(List.of(userMsg("search")), null);
+        StepVerifier.create(run.stream())
+                .expectError(AgentShuttingDownException.class)
+                .verify(Duration.ofSeconds(10));
+        assertEquals(AgentRun.Status.FAILED, run.status());
+    }
+
+    @Test
+    void upstreamCancellationIsNotARecoverySignalEvenWhenInterrupted() {
+        var ctx = RuntimeContext.builder().userId("u").sessionId("upstream").build();
+        var upstream = new CancellationException("upstream");
+        var hook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        if (event instanceof PreCallEvent pre) {
+                            ((ReActAgent) pre.getAgent()).interrupt(ctx);
+                            return Mono.error(upstream);
+                        }
+                        return Mono.just(event);
+                    }
+                };
+        try (var agent =
+                interruptingBuilder(true)
+                        .hook(hook)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .build()) {
+            var run = agent.prepareCall(List.of(userMsg("test")), ctx);
+            StepVerifier.create(run.stream())
+                    .expectErrorMatches(e -> e == upstream)
+                    .verify(Duration.ofSeconds(10));
+            assertEquals(AgentRun.Status.FAILED, run.status());
+            assertEquals(
+                    RunOutcome.Status.FAILED, run.outcome().block(Duration.ofSeconds(2)).status());
+            assertJournalEnd(agent, ctx, run, "failed");
+        }
     }
 
     @Test
@@ -303,6 +431,28 @@ class ReActAgentInterruptToolCallTest {
                 context.get(context.size() - 2).getContentBlocks(ToolResultBlock.class).get(0);
         assertEquals("tc1", result.getId());
         assertEquals(ToolResultState.ERROR, result.getState());
+    }
+
+    @Test
+    void cancellationDoesNotPoisonTheNextCallBudget() {
+        ReActAgent agent =
+                interruptingBuilder(true)
+                        .maxIters(1)
+                        .model(
+                                new ScriptedModel(
+                                        List.of(
+                                                () -> Flux.just(toolUseResponse("tc1", "search")),
+                                                () -> Flux.just(textResponse("fresh")))))
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .build();
+        RuntimeContext first = RuntimeContext.builder().userId("u").sessionId("reuse").build();
+        RuntimeContext next = RuntimeContext.builder().userId("u").sessionId("reuse").build();
+        StepVerifier.create(agent.call(List.of(userMsg("search")), first))
+                .expectError(CancellationException.class)
+                .verify(Duration.ofSeconds(10));
+        Msg value = agent.call(List.of(userMsg("new request")), next).block(Duration.ofSeconds(10));
+        assertEquals(GenerateReason.MODEL_STOP, value.getGenerateReason());
+        assertEquals("fresh", value.getTextContent());
     }
 
     @Test
@@ -447,5 +597,35 @@ class ReActAgentInterruptToolCallTest {
             saveIfVersionCalls.incrementAndGet();
             return super.saveIfVersion(userId, sessionId, key, value, expectedVersion);
         }
+    }
+
+    @Test
+    @SuppressWarnings("removal")
+    void tracerWrappingCancellationPreservesJournalAndHandle() {
+        var previous = TracerRegistry.get();
+        try {
+            TracerRegistry.register(
+                    new NoopTracer() {
+                        @Override
+                        public Mono<Msg> callAgent(
+                                AgentBase agent, List<Msg> input, Supplier<Mono<Msg>> call) {
+                            return call.get()
+                                    .onErrorMap(
+                                            CancellationException.class, CompletionException::new);
+                        }
+                    });
+            assertCooperativeCancellation(false);
+        } finally {
+            TracerRegistry.register(previous);
+        }
+    }
+
+    @Test
+    void cleanupFailureWithCancellationCauseRemainsAFailure() {
+        RunControl control = new RunControl("test");
+        var cancellation = new AgentBase.UserCancellation(control.interruption());
+        assertFalse(new RunControl("test").isUserCancellation(cancellation));
+        control.finishError(new IllegalStateException("cleanup failed", cancellation));
+        assertEquals(AgentRun.Status.FAILED, control.status());
     }
 }

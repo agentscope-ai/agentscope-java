@@ -21,6 +21,7 @@ import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.PostCallEvent;
 import io.agentscope.core.hook.PreCallEvent;
 import io.agentscope.core.interruption.InterruptContext;
+import io.agentscope.core.interruption.InterruptControl;
 import io.agentscope.core.interruption.InterruptSource;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.GenerateReason;
@@ -35,6 +36,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -94,6 +96,16 @@ import reactor.core.publisher.Sinks;
  */
 @SuppressWarnings("deprecation")
 public abstract class AgentBase implements Agent {
+
+    /** Bind the recovery signal to its execution even if cleanup resets the interrupt flag. */
+    protected static final class UserCancellation extends CancellationException {
+        final transient InterruptControl owner;
+
+        public UserCancellation(InterruptControl owner) {
+            super("Agent interrupted by user");
+            this.owner = owner;
+        }
+    }
 
     private final String agentId;
     private final String name;
@@ -416,7 +428,9 @@ public abstract class AgentBase implements Agent {
                 acquireCallExecution(msgs, rc, control),
                 scope -> executeCallBody(msgs, doCallFn, requestId, control, gateKey, scope),
                 scope -> releaseCallExecution(scope, "completed"),
-                (scope, error) -> releaseCallExecution(scope, "failed"),
+                (scope, error) ->
+                        releaseCallExecution(
+                                scope, control.isUserCancellation(error) ? "cancelled" : "failed"),
                 scope -> {
                     // Cancellation cannot stop work this call has already started (e.g. a
                     // blocking state write). Publish the cleanup so the session gate stays held
