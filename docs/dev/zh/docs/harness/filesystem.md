@@ -36,8 +36,10 @@ en_link: /dev/en/docs/harness/filesystem
 | Virtual routed（模式 1） | 带路由的 `CompositeFilesystem` | 与 `workspaceFs` 相同 | 是，作为虚拟路径 |
 
 - **Shell workspace。** 内部路由服务于框架托管状态，例如记忆和 Plan Mode 计划，可通过 `memory_get`、`plan_read` 等工具访问。文件工具和 shell 不走这些路由。后端上的实际文件仍按路径策略可见，包括 `AGENTS.md`、`skills/` 等投影模板；项目规则也可以注入上下文。
-- **知识文件。** `knowledge/` 存放工作区参考资料。Shell workspace profile 下，请把文件放在实际工作区（或本机 overlay 的项目层），或通过沙箱投影、挂载提供。此 profile 的知识清单只列普通文件工具可见的文件；未投影的宿主 `knowledge/KNOWLEDGE.md` 仍可作为摘要注入。
+- **知识文件。** `knowledge/` 存放工作区参考资料。Shell workspace profile 下，请把文件放在实际工作区（或本机 overlay 的项目层），或通过沙箱投影、挂载提供。提示词引导 agent 按需读取 `knowledge/KNOWLEDGE.md` 或查找 `knowledge/` 下的资料；准备提示词时不读取概览，也不扫描目录。
 - **沙箱路径。** 文件工具把路径原样传给沙箱，不剥除工作区前缀。`.` 指沙箱工作目录，`/` 指容器根目录。
+
+可选上下文发现只有在本轮已绑定沙箱时才访问沙箱文件系统。尚未绑定时，项目规则和额外上下文使用宿主模板或持久路由，记忆使用宿主或路由存储；技能和子 agent 仍可从宿主或路由加载定义。这不改变 Harness 启动或释放沙箱的时机。
 - **本机 overlay 路径。** shell 从项目目录启动；文件工具仍按工作区 namespace、项目回退和 `LocalFsMode` 解析路径。因此同一相对路径可能指向不同文件。默认写时复制模式下，用文件工具编辑项目相对路径会在工作区生成副本，shell 仍看到原项目文件。
 - **Virtual routed。** 没有 shell 后端时不存在两套路径语义的问题。带路由的 `CompositeFilesystem` 就是 agent 看到的唯一文件系统，metadata 路径是普通的虚拟路径。`.` 表示工作区根；`/` 仍是 backend 显式的虚拟/容器根。
 

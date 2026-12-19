@@ -42,6 +42,7 @@ import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.subagent.task.TaskRecord;
 import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import java.io.IOException;
@@ -219,7 +220,9 @@ public class WorkspaceManager implements AutoCloseable {
             return;
         }
         boolean agentsMdExists = Files.isRegularFile(workspace.resolve(AGENTS_MD));
-        if (!agentsMdExists && filesystem != null) {
+        if (!agentsMdExists
+                && filesystem != null
+                && !FilesystemUtils.needsSandboxBinding(filesystem, null, AGENTS_MD)) {
             try {
                 agentsMdExists = filesystem.exists(RuntimeContext.empty(), AGENTS_MD);
             } catch (Exception e) {
@@ -277,14 +280,6 @@ public class WorkspaceManager implements AutoCloseable {
         return readWithOverride(rc, KNOWLEDGE_DIR + "/" + KNOWLEDGE_MD);
     }
 
-    /** Reads the knowledge summary from the given filesystem, with a host template fallback. */
-    public String readKnowledgeMd(RuntimeContext rc, AbstractFilesystem source) {
-        if (source == filesystem) {
-            return readKnowledgeMd(rc);
-        }
-        return readWithOverride(rc, KNOWLEDGE_DIR + "/" + KNOWLEDGE_MD, source);
-    }
-
     /**
      * Reads MEMORY.md content. Under a sandbox-backed filesystem this reads the host copy —
      * memory files are cross-call metadata written by the fire-and-forget flush after the
@@ -317,7 +312,8 @@ public class WorkspaceManager implements AutoCloseable {
         }
         if (memoryFilesRouteToLiveSandbox(normalized)) {
             Path hostPath = resolveRuntimeDataPath(rc, normalized);
-            if (!Files.isRegularFile(hostPath)) {
+            if (!Files.isRegularFile(hostPath)
+                    && !FilesystemUtils.needsSandboxBinding(filesystem, rc, normalized)) {
                 warnWhenSandboxLayerStillHolds(rc, normalized, hostPath);
             }
             return readFileQuietly(hostPath);
@@ -447,7 +443,8 @@ public class WorkspaceManager implements AutoCloseable {
     public List<Path> listKnowledgeFiles(RuntimeContext rc) {
         Set<String> relativePaths = new TreeSet<>();
 
-        if (filesystem != null) {
+        if (filesystem != null
+                && !FilesystemUtils.needsSandboxBinding(filesystem, rc, KNOWLEDGE_DIR)) {
             GlobResult glob = filesystem.glob(rc, "*", KNOWLEDGE_DIR);
             if (glob.isSuccess() && glob.matches() != null) {
                 for (FileInfo fi : glob.matches()) {
@@ -1089,14 +1086,11 @@ public class WorkspaceManager implements AutoCloseable {
      * workspace-root copy. Per-identity data uses {@link #readNamespacedRuntimeData} instead.
      */
     private String readWithOverride(RuntimeContext rc, String relativePath) {
-        return readWithOverride(rc, relativePath, filesystem);
-    }
-
-    private String readWithOverride(
-            RuntimeContext rc, String relativePath, AbstractFilesystem source) {
-        String fsContent = readTextThroughFilesystem(rc, relativePath, source);
-        if (!fsContent.isEmpty()) {
-            return fsContent;
+        if (!FilesystemUtils.needsSandboxBinding(filesystem, rc, relativePath)) {
+            String fsContent = readTextThroughFilesystem(rc, relativePath);
+            if (!fsContent.isEmpty()) {
+                return fsContent;
+            }
         }
         return readFileQuietly(workspace.resolve(relativePath));
     }
@@ -1152,15 +1146,10 @@ public class WorkspaceManager implements AutoCloseable {
     }
 
     private String readTextThroughFilesystem(RuntimeContext rc, String filePath) {
-        return readTextThroughFilesystem(rc, filePath, filesystem);
-    }
-
-    private String readTextThroughFilesystem(
-            RuntimeContext rc, String filePath, AbstractFilesystem source) {
-        if (source == null) {
+        if (filesystem == null) {
             return "";
         }
-        ReadResult r = source.read(rc, filePath, 0, 0);
+        ReadResult r = filesystem.read(rc, filePath, 0, 0);
         if (!r.isSuccess() || r.fileData() == null) {
             return "";
         }

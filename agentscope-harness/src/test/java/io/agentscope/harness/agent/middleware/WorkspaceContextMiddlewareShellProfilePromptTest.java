@@ -63,8 +63,8 @@ class WorkspaceContextMiddlewareShellProfilePromptTest {
             assertFalse(prompt.contains(metadataPath), metadataPath + " in prompt: " + prompt);
         }
         assertFalse(prompt.contains("Shell commands use the primary backend"));
-        assertFalse(prompt.contains("knowledge/"), prompt);
-        assertTrue(
+        assertTrue(prompt.contains("knowledge/KNOWLEDGE.md"), prompt);
+        assertFalse(
                 rc.get(WorkspaceContextMaterials.class).items().stream()
                         .anyMatch(
                                 item ->
@@ -87,12 +87,19 @@ class WorkspaceContextMiddlewareShellProfilePromptTest {
         WorkspaceManager wm = workspaceManagerWithInjectedRules("persona marker: keep this rule");
         WorkspaceContextMiddleware middleware = new WorkspaceContextMiddleware(wm);
 
-        String prompt =
-                WorkspacePromptTestSupport.render(middleware, RuntimeContext.empty(), "BASE");
+        RuntimeContext rc = RuntimeContext.empty();
+        String prompt = WorkspacePromptTestSupport.render(middleware, rc, "BASE");
 
         assertTrue(prompt.contains("MEMORY.md"), prompt);
         assertTrue(prompt.contains("memory/"), prompt);
         assertTrue(prompt.contains("Apply the AGENTS.md persona"), prompt);
+        assertTrue(
+                rc.get(WorkspaceContextMaterials.class).items().stream()
+                        .anyMatch(
+                                item ->
+                                        item.kind().equals("knowledge")
+                                                && item.content()
+                                                        .contains("custom knowledge summary")));
         assertFalse(prompt.contains("File tools and shell share the same workspace filesystem"));
     }
 

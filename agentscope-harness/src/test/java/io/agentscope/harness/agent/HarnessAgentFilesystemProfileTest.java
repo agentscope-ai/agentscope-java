@@ -25,7 +25,12 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -39,6 +44,7 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.harness.agent.context.ContextRenderer;
 import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
+import io.agentscope.harness.agent.example.support.InMemorySandboxFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.AgentFilesystemProfile;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
@@ -48,15 +54,15 @@ import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileData;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
-import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
-import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.BaseSandboxFilesystem;
+import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.middleware.PlanModeMiddleware;
 import io.agentscope.harness.agent.middleware.WorkspaceContextMiddleware;
+import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.tool.ShellExecuteTool;
@@ -310,8 +316,9 @@ class HarnessAgentFilesystemProfileTest {
     }
 
     @Test
-    void localShellCatalogUsesTheFileToolView(@TempDir Path project) throws Exception {
+    void localShellKnowledgeIsReadOnDemand(@TempDir Path project) throws Exception {
         Path knowledge = Files.createDirectories(project.resolve("knowledge"));
+        Files.writeString(knowledge.resolve("KNOWLEDGE.md"), "workspace overview");
         Files.writeString(knowledge.resolve("spec.md"), "workspace reference");
         Path hostTemplates = Files.createDirectories(workspace.resolve("knowledge"));
         Files.writeString(hostTemplates.resolve("host-only.md"), "not in Alice's view");
@@ -325,8 +332,10 @@ class HarnessAgentFilesystemProfileTest {
                         .build()) {
             String path = Path.of("knowledge", "spec.md").toString();
             String prompt = workspacePrompt(agent, rc);
-            assertTrue(prompt.contains("- " + path), prompt);
+            assertTrue(prompt.contains("knowledge/KNOWLEDGE.md"), prompt);
             assertTrue(prompt.contains("read_file"), prompt);
+            assertFalse(prompt.contains("workspace overview"), prompt);
+            assertFalse(prompt.contains("spec.md"), prompt);
             assertFalse(prompt.contains("host-only.md"), prompt);
             assertFalse(toolNames(agent).contains("knowledge_read"));
             assertEquals(
@@ -337,7 +346,7 @@ class HarnessAgentFilesystemProfileTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void sandboxCatalogOnlyListsFilesVisibleInTheSandbox(boolean projected) throws Exception {
+    void sandboxKnowledgeIsNotReadUntilTheFileToolIsCalled(boolean projected) throws Exception {
         Path templates = Files.createDirectories(workspace.resolve("knowledge"));
         Files.writeString(templates.resolve("KNOWLEDGE.md"), "host summary");
         Files.writeString(templates.resolve("spec.md"), "host template");
@@ -347,10 +356,6 @@ class HarnessAgentFilesystemProfileTest {
         when(primary.readSnapshot(any())).thenCallRealMethod();
         when(primary.read(any(), anyString(), anyInt(), anyInt()))
                 .thenReturn(ReadResult.fail("Not in sandbox"));
-        when(primary.glob(rc, "*", "knowledge"))
-                .thenReturn(
-                        GlobResult.success(
-                                projected ? List.of(FileInfo.ofFile(path, 14, "")) : List.of()));
         when(primary.read(rc, path, 0, 0))
                 .thenReturn(
                         projected
@@ -364,9 +369,11 @@ class HarnessAgentFilesystemProfileTest {
                         .abstractFilesystem(primary)
                         .build()) {
             String prompt = workspacePrompt(agent, rc);
-            assertTrue(prompt.contains("host summary"), prompt);
-            assertEquals(projected, prompt.contains("- " + path), prompt);
-            assertEquals(projected, prompt.contains("knowledge file catalog"), prompt);
+            verify(primary, never()).read(any(), startsWith("knowledge/"), anyInt(), anyInt());
+            verify(primary, never()).glob(any(), anyString(), anyString());
+            assertTrue(prompt.contains("knowledge/KNOWLEDGE.md"), prompt);
+            assertFalse(prompt.contains("host summary"), prompt);
+            assertFalse(prompt.contains("spec.md"), prompt);
             assertFalse(prompt.contains("host template"), prompt);
             ToolResultBlock result = invoke(agent, rc, "read_file", Map.of("path", path));
             if (projected) {
@@ -374,6 +381,51 @@ class HarnessAgentFilesystemProfileTest {
             } else {
                 assertEquals(ToolResultState.ERROR, result.getState());
             }
+        }
+    }
+
+    @Test
+    void modelPreparationUsesHostTemplatesAndPersistentRoutesWithoutACallSandbox(
+            @TempDir Path store) throws Exception {
+        Files.writeString(workspace.resolve("AGENTS.md"), "host project rules");
+        Files.writeString(workspace.resolve("reference.md"), "host reference material");
+        Files.writeString(store.resolve("MEMORY.md"), "routed memory material");
+        var siblingSandbox = mock(Sandbox.class);
+        Model model = stubModel();
+
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("unbound-prompt-test")
+                        .model(model)
+                        .workspace(workspace)
+                        .filesystem(new InMemorySandboxFilesystemSpec())
+                        .filesystemRoute("MEMORY.md", new LocalFilesystem(store, true, 10))
+                        .additionalContextFile("reference.md")
+                        .enableLongTermMemory()
+                        .disableMemoryHooks()
+                        .journalEnabled(false)
+                        .build()) {
+            assertInstanceOf(SandboxBackedFilesystem.class, agent.workspaceFilesystem())
+                    .setSandbox(siblingSandbox);
+            var rc = RuntimeContext.builder().sessionId("prompt-without-lease").build();
+            // Exercise the real model request preparation without calling the lifecycle wrapper.
+            agent.getDelegate().call("Hello @./sandbox-only.txt", rc).block(Duration.ofSeconds(10));
+
+            verifyNoInteractions(siblingSandbox);
+            verify(model).stream(
+                    argThat(
+                            messages -> {
+                                String text =
+                                        messages.stream()
+                                                .map(msg -> msg.getTextContent())
+                                                .collect(java.util.stream.Collectors.joining("\n"));
+                                return text.contains("host project rules")
+                                        && text.contains("host reference material")
+                                        && text.contains("routed memory material")
+                                        && text.contains("knowledge/KNOWLEDGE.md");
+                            }),
+                    any(),
+                    any());
         }
     }
 

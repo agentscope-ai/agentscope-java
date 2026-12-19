@@ -27,13 +27,11 @@ import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.ProjectAwareOverlay;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
-import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import io.agentscope.harness.agent.sandbox.SandboxWorkspaceRoot;
 import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.PathPolicy;
-import io.agentscope.harness.agent.workspace.WorkspaceConstants;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
@@ -96,6 +94,12 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
     private static final String KNOWLEDGE_FILES_GUIDANCE =
             """
             The knowledge file catalog lists reference paths under `knowledge/`. Use the catalog in HARNESS_CONTEXT when present; if omitted for budget, inspect `knowledge/` with targeted tools. Locate needed paths with grep_files or glob_files, then read_file for relevant content.
+            """;
+
+    private static final String ON_DEMAND_KNOWLEDGE_GUIDANCE =
+            """
+            ## Domain Knowledge
+            When the task calls for domain references, use file tools if available to read `knowledge/KNOWLEDGE.md`. Look for other relevant files under `knowledge/` with glob_files or grep_files, then open them with read_file. If no relevant files are available, continue without them.
             """;
 
     private static final String MEMORY_RECALL_GUIDANCE =
@@ -313,13 +317,10 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                         ? workspaceFilesystem
                         : workspaceManager.getFilesystem();
         String knowledgeContent =
-                (shellWorkspace
-                                ? workspaceManager.readKnowledgeMd(rc, filesystem)
-                                : workspaceManager.readKnowledgeMd(rc))
-                        .strip();
+                shellWorkspace ? "" : workspaceManager.readKnowledgeMd(rc).strip();
         List<String> knowledgeFiles =
                 shellWorkspace
-                        ? listWorkspaceKnowledgeFiles(rc, filesystem)
+                        ? List.of()
                         : workspaceManager.listKnowledgeFiles(rc).stream()
                                 .map(workspace::relativize)
                                 .map(Path::toString)
@@ -437,7 +438,9 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
     private String buildGuidance(
             String knowledgeContent, List<String> knowledgeFiles, boolean shellWorkspace) {
         StringBuilder sb = new StringBuilder();
-        if (!knowledgeContent.isBlank() || !knowledgeFiles.isEmpty()) {
+        if (shellWorkspace) {
+            sb.append(ON_DEMAND_KNOWLEDGE_GUIDANCE.strip()).append("\n\n");
+        } else if (!knowledgeContent.isBlank() || !knowledgeFiles.isEmpty()) {
             sb.append(DOMAIN_KNOWLEDGE_GUIDANCE.strip()).append("\n\n");
             if (!knowledgeFiles.isEmpty()) {
                 sb.append(KNOWLEDGE_FILES_GUIDANCE.strip()).append("\n\n");
@@ -785,33 +788,6 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
         int kept = maxChars - notice.length();
         int head = kept / MEMORY_HEAD_SHARE;
         return text.substring(0, head) + notice + text.substring(text.length() - (kept - head));
-    }
-
-    private static List<String> listWorkspaceKnowledgeFiles(
-            RuntimeContext rc, AbstractFilesystem fs) {
-        if (fs == null) {
-            return List.of();
-        }
-        var result = fs.glob(rc, "*", WorkspaceConstants.KNOWLEDGE_DIR);
-        if (!result.isSuccess() || result.matches() == null) {
-            return List.of();
-        }
-        boolean sandbox = isPureSandbox(fs);
-        return result.matches().stream()
-                .filter(file -> !file.isDirectory())
-                .map(FileInfo::path)
-                .filter(path -> path != null && !path.isBlank())
-                .map(path -> sandbox ? path : localKnowledgePath(path))
-                .distinct()
-                .sorted()
-                .toList();
-    }
-
-    private static String localKnowledgePath(String path) {
-        // The local project's virtual lower layer emits /knowledge/... for relative searches.
-        // Reuse the workspace-relative spelling rather than suggesting a host absolute path.
-        String virtualPrefix = "/" + WorkspaceConstants.KNOWLEDGE_DIR + "/";
-        return Path.of(path.startsWith(virtualPrefix) ? path.substring(1) : path).toString();
     }
 
     private String buildKnowledgeBlock(String knowledgeContent, List<String> knowledgeFiles) {

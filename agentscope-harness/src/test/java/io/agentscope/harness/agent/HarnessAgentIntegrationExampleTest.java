@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -174,10 +175,8 @@ class HarnessAgentIntegrationExampleTest {
                             || combined.contains("harness:memory"),
                     "memory should be injected as context; model saw: " + combined);
             assertTrue(combined.contains(memoryNote));
-            assertTrue(
-                    combined.contains("domain_knowledge_context")
-                            || combined.contains("workspace:knowledge"));
-            assertTrue(combined.contains(knowledgeLine));
+            assertTrue(combined.contains("knowledge/KNOWLEDGE.md"));
+            assertFalse(combined.contains(knowledgeLine));
             assertTrue(
                     combined.contains("## Subagents") || combined.contains("Subagents:"),
                     "subagent list should be injected into the system prompt");

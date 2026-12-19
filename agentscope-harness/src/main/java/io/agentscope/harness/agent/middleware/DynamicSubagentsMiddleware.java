@@ -25,6 +25,7 @@ import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.subagent.AgentSpecLoader;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
@@ -264,6 +265,9 @@ public class DynamicSubagentsMiddleware implements HarnessRuntimeMiddleware {
     }
 
     private List<SubagentDeclaration> loadDeclarationsViaFilesystem(RuntimeContext rc) {
+        if (FilesystemUtils.needsSandboxBinding(filesystem, rc, SUBAGENTS_DIR)) {
+            return List.of();
+        }
         GlobResult glob;
         try {
             glob = filesystem.glob(rc, SUBAGENT_GLOB, SUBAGENTS_DIR);

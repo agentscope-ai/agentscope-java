@@ -15,10 +15,14 @@
  */
 package io.agentscope.harness.agent.filesystem.util;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
+import io.agentscope.harness.agent.filesystem.sandbox.PinnedSandboxFilesystem;
+import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CharsetDecoder;
@@ -288,5 +292,23 @@ public final class FilesystemUtils {
             current = next;
         }
         return current;
+    }
+
+    /** Whether optional preparation IO needs a sandbox that is not bound to the current call. */
+    public static boolean needsSandboxBinding(
+            AbstractFilesystem fs, RuntimeContext rc, String path) {
+        var binding = rc == null ? null : rc.get(SandboxAcquireResult.class);
+        if (binding != null && !binding.isReleased()) {
+            return false;
+        }
+        AbstractFilesystem backend = fs;
+        if (fs instanceof RoutedSandboxFilesystem routed) {
+            backend = routed.backendFor(path);
+        } else if (fs instanceof CompositeFilesystem composite) {
+            backend = composite.filesystemFor(path);
+        }
+        // The proxy's shared fallback may be another call's sandbox. Do not use it here.
+        return backend instanceof SandboxBackedFilesystem
+                && !(backend instanceof PinnedSandboxFilesystem);
     }
 }
