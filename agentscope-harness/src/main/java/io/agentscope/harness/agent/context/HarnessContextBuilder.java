@@ -59,7 +59,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     /** Source id of the context item that carries the rendered skill catalog. */
     public static final String SKILL_CATALOG_SOURCE_ID = "harness:skills";
 
-    /** Source id of the context item that carries the session id and the resolved date. */
+    /** Source id of the context item that carries the resolved turn date. */
     public static final String SESSION_STATE_SOURCE_ID = "harness:session-state";
 
     /** Source id of the context item that carries rendered workspace knowledge. */
@@ -526,7 +526,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         return switch (item.placement()) {
             case SYSTEM -> "harness_instructions";
             case RUNTIME -> {
-                // The session id and date are framework control state, not business runtime data.
+                // The turn date is supplied by the framework and belongs in the system message.
                 if (SESSION_STATE_SOURCE_ID.equals(item.sourceId())) yield SESSION_STATE;
                 yield SKILL_CATALOG_SOURCE_ID.equals(item.sourceId())
                         ? SKILL_CATALOG
@@ -560,7 +560,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
 
     /**
      * Stable layout: system, skills, workspace knowledge, conversation, pending deliveries,
-     * state, references. Inside the system message, volatile framework state (session facts and
+     * state, references. Inside the system message, volatile framework state (the turn date and
      * middleware-supplied state) merges into a trailing text block after the stable instruction
      * prefix so both automatic prefix caches and explicit system-level cache breakpoints keep
      * the stable instructions cacheable.

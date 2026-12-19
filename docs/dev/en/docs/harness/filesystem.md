@@ -490,6 +490,8 @@ All file tools call through the `AbstractFilesystem` interface, passing the curr
 | Shared store | `CompositeFilesystem`: routed paths go through KV overlay (remote upper + local template lower); others go local |
 | Sandbox | All file operations forwarded into the sandbox container |
 
+Within one JVM, `edit_file` calls sharing the same sandbox object and path run one at a time, including during transfer fallback. Different paths can proceed in parallel. Each edit matches the latest content. Native Python edits also take an advisory file lock across processes. If the lock is unavailable, the edit fails without uploading. Transfer fallback and shell commands do not share that cross-process lock.
+
 ### Shell execution (execute)
 
 | Mode | Shell available? | Where it runs |
