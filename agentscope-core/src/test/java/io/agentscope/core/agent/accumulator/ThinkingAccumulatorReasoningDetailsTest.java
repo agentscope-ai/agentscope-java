@@ -134,6 +134,18 @@ class ThinkingAccumulatorReasoningDetailsTest {
         assertEquals(List.of("c"), details(accumulator.buildAggregated()));
     }
 
+    @Test
+    void mutatingASnapshotBeforeTheNextChunkDoesNotChangeAccumulatedDetails() {
+        ThinkingAccumulator accumulator = new ThinkingAccumulator();
+        accumulator.add(block(List.of("first")));
+        var snapshot = accumulator.buildAggregated();
+        details(snapshot).clear();
+
+        accumulator.add(block(List.of("second")));
+
+        assertEquals(List.of("first", "second"), details(accumulator.buildAggregated()));
+    }
+
     private static ThinkingBlock block(List<String> details) {
         return ThinkingBlock.builder()
                 .metadata(Map.of(ThinkingBlock.METADATA_REASONING_DETAILS, details))
