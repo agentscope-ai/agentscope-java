@@ -25,6 +25,7 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
+import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -94,6 +95,23 @@ class MiniMaxFormatterTest {
 
         assertNull(request.getMaxTokens());
         assertEquals(2048, request.getMaxCompletionTokens());
+    }
+
+    @Test
+    void m4PreservesReasoningEffortInBothFormatters() {
+        for (OpenAIChatFormatter candidate : List.of(formatter, new MiniMaxMultiAgentFormatter())) {
+            for (String effort : List.of("low", "medium", "high", "xhigh", "max")) {
+                OpenAIRequest request =
+                        OpenAIRequest.builder().model("MiniMax-M4").messages(List.of()).build();
+                candidate.applyOptions(
+                        request, GenerateOptions.builder().reasoningEffort(effort).build(), null);
+                assertEquals(effort, request.getReasoningEffort());
+            }
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("MiniMax-M4").messages(List.of()).build();
+            candidate.applyOptions(request, GenerateOptions.builder().build(), null);
+            assertNull(request.getReasoningEffort());
+        }
     }
 
     @Test
