@@ -1077,6 +1077,39 @@ class McpClientBuilderTest {
         assertEquals("/api/", endpoint);
     }
 
+    @Test
+    void testExtractEndpoint_PreservesPercentEncodedQueryValues() throws Exception {
+        assertEquals(
+                "/sse?label=a%26b", invokeExtractEndpoint("https://example.com/sse?label=a%26b"));
+        assertEquals(
+                "/sse?label=a%2Bb", invokeExtractEndpoint("https://example.com/sse?label=a%2Bb"));
+        assertEquals(
+                "/sse?label=100%25", invokeExtractEndpoint("https://example.com/sse?label=100%25"));
+        assertEquals(
+                "/mcp?label=%252F", invokeExtractEndpoint("https://example.com/mcp?label=%252F"));
+    }
+
+    @Test
+    void testExtractEndpoint_PreservesPercentEncodedPath() throws Exception {
+        assertEquals(
+                "/sse/folder%2Fname",
+                invokeExtractEndpoint("https://example.com/sse/folder%2Fname"));
+        assertEquals(
+                "/sse/hello%20world",
+                invokeExtractEndpoint("https://example.com/sse/hello%20world"));
+        assertEquals(
+                "/mcp/part%23two", invokeExtractEndpoint("https://example.com/mcp/part%23two"));
+    }
+
+    @Test
+    void testExtractEndpoint_EncodedQueryValueOverriddenByConfiguredParam() throws Exception {
+        Map<String, String> params = new HashMap<>();
+        params.put("label", "x&y");
+        assertEquals(
+                "/sse?label=x%26y",
+                invokeExtractEndpoint("https://example.com/sse?label=a%26b", params));
+    }
+
     // ==================== HTTP Client Customization Tests ====================
 
     @Test
