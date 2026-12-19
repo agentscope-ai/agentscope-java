@@ -247,8 +247,8 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
             if (response == null) {
                 throw invalid("Decisions response must be an object");
             }
-            String responseModel = response.model();
-            List<Decision.Answer> answers = response.answers();
+            String responseModel = response.modelOrThrow();
+            List<Decision.Answer> answers = response.answersOrThrow();
             if (answers.size() != request.questions().size()) {
                 throw invalid("Decisions response must answer every question");
             }
@@ -331,7 +331,8 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
             return new DecisionAnswer.Refusal();
         }
         if (question instanceof DecisionQuestion.Predicate && answer.isPredicate()) {
-            return new DecisionAnswer.Predicate(probability(answer.asPredicate().probability()));
+            return new DecisionAnswer.Predicate(
+                    probability(answer.asPredicate().probabilityOrThrow()));
         }
         if (question instanceof DecisionQuestion.Choice choice && answer.isChoice()) {
             return parseChoice(choice, answer.asChoice());
@@ -346,19 +347,19 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
             DecisionQuestion.Choice question, Decision.Answer.Choice answer) {
         var expected = new HashSet<Object>();
         question.choices().forEach(option -> expected.add(option.value()));
-        Object selected = choiceValue(answer.choice());
-        if (answer.probabilities().size() != expected.size()) {
+        Object selected = choiceValue(answer.choiceOrThrow());
+        if (answer.probabilitiesOrThrow().size() != expected.size()) {
             throw invalid("Probability distribution must contain every option");
         }
         List<DecisionAnswer.ChoiceProbability> probabilities = new ArrayList<>();
         var seen = new HashSet<Object>();
         double sum = 0;
-        for (var entry : answer.probabilities()) {
+        for (var entry : answer.probabilitiesOrThrow()) {
             if (entry == null) {
                 throw invalid("Choice probability must not be null");
             }
-            Object value = choiceValue(entry.value());
-            double p = probability(entry.probability());
+            Object value = choiceValue(entry.valueOrThrow());
+            double p = probability(entry.probabilityOrThrow());
             if (!expected.contains(value) || !seen.add(value)) {
                 throw invalid("Unknown or duplicate choice probability");
             }
@@ -369,44 +370,46 @@ public final class OpenAIDecisionsClient implements AutoCloseable {
         if (!seen.contains(selected)) {
             throw invalid("Selected choice must be one of the supplied options");
         }
-        return new DecisionAnswer.Choice(selected, probability(answer.confidence()), probabilities);
+        return new DecisionAnswer.Choice(
+                selected, probability(answer.confidenceOrThrow()), probabilities);
     }
 
     private static DecisionAnswer.Score parseScore(
             DecisionQuestion.Score question, Decision.Answer.Score answer) {
-        if (answer.probabilities().size() != question.levels().size()) {
+        if (answer.probabilitiesOrThrow().size() != question.levels().size()) {
             throw invalid("Probability distribution must contain every level");
         }
         var seen = new HashSet<Long>();
         List<DecisionAnswer.ScoreProbability> probabilities = new ArrayList<>();
         double sum = 0;
         double expectation = 0;
-        for (var entry : answer.probabilities()) {
+        for (var entry : answer.probabilitiesOrThrow()) {
             if (entry == null) {
                 throw invalid("Score probability must not be null");
             }
-            long index = entry.value();
-            String label = entry.label();
+            long index = entry.valueOrThrow();
+            String label = entry.labelOrThrow();
             if (index < 0
                     || index >= question.levels().size()
                     || !seen.add(index)
                     || !question.levels().get((int) index).label().equals(label)) {
                 throw invalid("Unknown, duplicate or mismatched score level");
             }
-            double p = probability(entry.probability());
+            double p = probability(entry.probabilityOrThrow());
             sum += p;
             expectation += index * p;
             probabilities.add(new DecisionAnswer.ScoreProbability((int) index, label, p));
         }
         validateSum(sum, question.levels().size());
-        double score = answer.score();
+        double score = answer.scoreOrThrow();
         if (!Double.isFinite(score)
                 || score < 0
                 || score > question.levels().size() - 1
                 || Math.abs(score - expectation) > TOLERANCE * question.levels().size()) {
             throw invalid("Score must match the probability-weighted level indices");
         }
-        return new DecisionAnswer.Score(score, probability(answer.confidence()), probabilities);
+        return new DecisionAnswer.Score(
+                score, probability(answer.confidenceOrThrow()), probabilities);
     }
 
     private static void validateSum(double sum, int size) {

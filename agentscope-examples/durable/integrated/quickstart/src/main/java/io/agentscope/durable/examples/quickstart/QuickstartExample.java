@@ -15,28 +15,22 @@
  */
 package io.agentscope.durable.examples.quickstart;
 
-import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
-import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.SessionKey;
-import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.TurnStatus;
-import io.agentscope.durable.EventProjection;
 import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.SessionStreamEvent;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
-import java.nio.file.Files;
+import io.agentscope.harness.agent.HarnessAgent;
+import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
@@ -75,59 +69,52 @@ public final class QuickstartExample implements ApplicationRunner {
     }
 
     Result execute() throws Exception {
-        Files.createDirectories(properties.getDataDirectory());
+        Path directory = properties.getDataDirectory().toAbsolutePath();
         var invocations = new AtomicInteger();
         Model model = offlineModel(invocations);
         var adapter =
-                AgentScopeAdapter.forReAct(
+                AgentScopeAdapter.forHarness(
                         binding ->
-                                ReActAgent.builder()
+                                HarnessAgent.builder()
                                         .name("quickstart-demo")
-                                        .model(model)
-                                        .stateStore(new InMemoryAgentStateStore()),
-                        Map.of());
-        try (var backend = LocalBackend.open(properties.getDataDirectory());
+                                        .workspace(directory.resolve("workspace"))
+                                        .model(model),
+                        List.of());
+        try (var backend = LocalBackend.open(directory);
                 var runtime =
                         DurableRuntime.builder()
                                 .backend(backend)
                                 .harness("quickstart-demo", "v1", adapter)
                                 .build()) {
             var key = new SessionKey(properties.getNamespace(), properties.getSessionId());
-            var session = runtime.createSession(key, "quickstart-demo");
-            var projection = new EventProjection(key);
-            var completed = new CountDownLatch(1);
+            String savedTurnId = properties.getTurnId();
+            var session =
+                    savedTurnId == null
+                            ? runtime.createSession(key, "quickstart-demo")
+                            : runtime.getSession(key);
+            var turn =
+                    savedTurnId == null
+                            ? session.submit(properties.getRequestId(), "hello")
+                            : session.getTurn(savedTurnId);
             try (var observer =
                     session.subscribeEvents(
-                            EventStreamOptions.defaults(),
-                            event -> {
-                                if (event instanceof SessionStreamEvent.SnapshotReset reset) {
-                                    projection.reset(reset.snapshot());
-                                    if (reset.snapshot().turns().stream()
-                                            .anyMatch(
-                                                    turn -> turn.status() == TurnStatus.SUCCEEDED))
-                                        completed.countDown();
-                                } else if (event
-                                        instanceof SessionStreamEvent.Committed committed) {
-                                    projection.accept(committed.event());
-                                    if ("turn.succeeded".equals(committed.event().type()))
-                                        completed.countDown();
-                                }
-                            })) {
-                var turn = session.submit(properties.getRequestId(), "hello");
-                runtime.start();
-                if (!completed.await(properties.getTimeout().toMillis(), TimeUnit.MILLISECONDS))
-                    throw new IllegalStateException(
-                            "Quickstart Turn did not finish",
-                            runtime.lastFailure(new ThreadKey(key, "main")));
+                            EventStreamOptions.builder().fromSnapshot().build(),
+                            QuickstartExample::printEvent)) {
                 var view = turn.status();
-                if (view.status() != TurnStatus.SUCCEEDED)
+                if (properties.isStartRuntime() && !view.status().terminal()) {
+                    runtime.start();
+                    view = turn.await(properties.getTimeout()).toCompletableFuture().join();
+                }
+                if (properties.isStartRuntime() && view.status() != TurnStatus.SUCCEEDED)
                     throw new IllegalStateException("Quickstart Turn did not succeed: " + view);
+                if (view.status() == TurnStatus.SUCCEEDED)
+                    System.out.println(
+                            "answer="
+                                    + view.output().path("content").path(0).path("text").asText());
                 var runs = turn.listRuns(null, 100).items();
                 int calls = 0;
                 for (var run : runs)
                     calls += turn.listModelCalls(run.runId(), null, null, 100).items().size();
-                if (runs.isEmpty() || calls == 0)
-                    throw new IllegalStateException("Missing Run/model-call evidence");
                 return new Result(
                         turn.turnId(),
                         view.status(),
@@ -136,6 +123,14 @@ public final class QuickstartExample implements ApplicationRunner {
                         runs.size(),
                         calls);
             }
+        }
+    }
+
+    private static void printEvent(SessionStreamEvent event) {
+        if (event instanceof SessionStreamEvent.SnapshotReset reset) {
+            System.out.println("snapshot turns=" + reset.snapshot().turns().size());
+        } else if (event instanceof SessionStreamEvent.Committed committed) {
+            System.out.println("event=" + committed.event().type());
         }
     }
 

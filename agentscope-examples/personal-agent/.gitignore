@@ -1,0 +1,31 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.artifacts/
+.saa/
+.env
+
+# Local processes and SQLite sidecars
+*.pid
+*.pid.lock
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# Scratch output and test runs
+.tmp/
+/tmp/
+/temp/
+/outputs/
+/test-reports/
+/tests/**/test-reports/
+/tests/**/artifacts/
+/tests/**/results/
+/tests/**/output/
+/tests/**/reports/
+*.hprof
+*.jfr
