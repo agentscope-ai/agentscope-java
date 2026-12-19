@@ -29,7 +29,6 @@ import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
-import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -215,9 +214,6 @@ public class AtPathExpansionMiddleware implements HarnessRuntimeMiddleware {
 
     private String tryRead(AbstractFilesystem fs, RuntimeContext rc, String ref) {
         String resolved = expandHome(ref);
-        if (FilesystemUtils.needsSandboxBinding(fs, rc, resolved)) {
-            return null;
-        }
         try {
             ReadResult r = fs.read(rc, resolved, 0, MAX_ATTACHED_LINES);
             if (r.isSuccess() && r.fileData() != null && r.fileData().content() != null) {

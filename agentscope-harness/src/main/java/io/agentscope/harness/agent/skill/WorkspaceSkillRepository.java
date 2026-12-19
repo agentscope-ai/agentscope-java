@@ -27,7 +27,6 @@ import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
-import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -150,9 +149,6 @@ public class WorkspaceSkillRepository
     @Override
     public List<AgentSkill> getAllSkills(RuntimeContext context) {
         RuntimeContext ctx = context != null ? context : RuntimeContext.empty();
-        if (FilesystemUtils.needsSandboxBinding(filesystem, ctx, skillsRelativeDir)) {
-            return List.of();
-        }
         GlobResult glob;
         try {
             glob = filesystem.glob(ctx, SKILL_FILE, skillsRelativeDir);

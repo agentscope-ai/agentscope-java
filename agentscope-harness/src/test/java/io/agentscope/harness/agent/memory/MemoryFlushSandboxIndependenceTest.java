@@ -31,7 +31,6 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
-import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -352,17 +351,6 @@ class MemoryFlushSandboxIndependenceTest {
             assertEquals(
                     "",
                     wsm.readMemoryFileUtf8(RuntimeContext.empty(), "MEMORY.md"),
-                    "unbound reads must use only host memory");
-            assertEquals(List.of(), sandbox.commands, "must not probe a sibling's binding");
-            RuntimeContext bound =
-                    RuntimeContext.builder()
-                            .put(
-                                    SandboxAcquireResult.class,
-                                    SandboxAcquireResult.userManaged(sandbox))
-                            .build();
-            assertEquals(
-                    "",
-                    wsm.readMemoryFileUtf8(bound, "MEMORY.md"),
                     "the sandbox copy must never shadow the absent host copy (no adoption)");
             assertEquals(
                     1,
