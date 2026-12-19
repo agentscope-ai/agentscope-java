@@ -68,6 +68,8 @@ import org.slf4j.LoggerFactory;
  * <p><b>Important Conversion Behaviors:</b>
  * <ul>
  *   <li>Tool result blocks are converted to independent "user" role Content</li>
+ *   <li>Local tool results use FunctionResponse "error" for terminal failure states (ERROR, DENIED,
+ *       INTERRUPTED) and "output" otherwise</li>
  *   <li>Multiple tool outputs are formatted with "- " prefix per line</li>
  *   <li>System messages are treated as "user" role (Gemini API requirement)</li>
  * </ul>
@@ -186,10 +188,16 @@ public class GeminiMessageConverter {
                                         });
                     } else {
                         String textOutput = convertToolResultToString(trb.getOutput());
-                        // Create FunctionResponse for local function calls, the output is
-                        // placed under the "output" key
+                        // Google GenAI FunctionResponse expects "error" for failed local calls and
+                        // "output" otherwise; non-failure states (including unset/RUNNING legacy
+                        // results) keep "output".
+                        String responseKey =
+                                switch (trb.getState()) {
+                                    case ERROR, DENIED, INTERRUPTED -> "error";
+                                    default -> "output";
+                                };
                         Map<String, Object> responseMap = new HashMap<>();
-                        responseMap.put("output", textOutput);
+                        responseMap.put(responseKey, textOutput);
 
                         FunctionResponse functionResponse =
                                 FunctionResponse.builder()
