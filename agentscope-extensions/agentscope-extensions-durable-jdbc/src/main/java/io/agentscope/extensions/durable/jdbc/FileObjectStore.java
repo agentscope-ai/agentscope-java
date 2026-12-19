@@ -15,74 +15,27 @@
  */
 package io.agentscope.extensions.durable.jdbc;
 
-import io.agentscope.durable.DurableException;
 import io.agentscope.durable.store.ObjectStore;
-import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.file.FileAlreadyExistsException;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.UUID;
 
-/** Immutable local content with durable file data and atomic publication. */
+/** @deprecated Use {@link io.agentscope.extensions.jdbc.durable.FileObjectStore}. */
+@Deprecated(since = "2.1", forRemoval = true)
 public final class FileObjectStore implements ObjectStore {
-    private final Path root;
+    private final io.agentscope.extensions.jdbc.durable.FileObjectStore delegate;
 
-    public FileObjectStore(Path root) {
-        this.root = root.toAbsolutePath().normalize();
+    public FileObjectStore(Path path) {
+        delegate = new io.agentscope.extensions.jdbc.durable.FileObjectStore(path);
     }
 
     public String id() {
-        return "files";
+        return delegate.id();
     }
 
     public Reference put(String scope, byte[] bytes) {
-        var ref = ObjectStore.reference(id(), scope, bytes);
-        var destination = root.resolve(ref.key());
-        Path temporary = destination.resolveSibling("stage-" + UUID.randomUUID());
-        try {
-            Files.createDirectories(destination.getParent());
-            try (var channel =
-                    FileChannel.open(
-                            temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                var buffer = ByteBuffer.wrap(bytes);
-                while (buffer.hasRemaining()) channel.write(buffer);
-                channel.force(true);
-            }
-            try {
-                Files.createLink(destination, temporary);
-            } catch (FileAlreadyExistsException existing) {
-                ObjectStore.verify(id(), ref, read(ref));
-            }
-            try (var directory =
-                    FileChannel.open(destination.getParent(), StandardOpenOption.READ)) {
-                directory.force(true);
-            }
-            return ref;
-        } catch (IOException failure) {
-            throw new DurableException(
-                    DurableException.Code.UNAVAILABLE,
-                    "Immutable object publication failed",
-                    failure);
-        } finally {
-            try {
-                Files.deleteIfExists(temporary);
-            } catch (IOException ignored) {
-                /* Unreferenced staging can be removed by maintenance. */
-            }
-        }
+        return delegate.put(scope, bytes);
     }
 
-    public byte[] read(Reference ref) {
-        if (!id().equals(ref.store()))
-            throw new DurableException(DurableException.Code.INVALID, "Object store differs");
-        try (var input = Files.newInputStream(root.resolve(ref.key()))) {
-            return ObjectStore.verify(id(), ref, input.readNBytes(MAX_BYTES + 1));
-        } catch (IOException failure) {
-            throw new DurableException(
-                    DurableException.Code.UNAVAILABLE, "Immutable object unavailable", failure);
-        }
+    public byte[] read(Reference reference) {
+        return delegate.read(reference);
     }
 }

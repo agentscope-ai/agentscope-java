@@ -466,24 +466,19 @@ public class PostgresDialect extends AbstractJdbcDialect {
     @Override
     public java.util.Map<String, java.util.List<String>> durableTableDdls() {
         var tables = super.durableTableDdls();
-        tables.forEach(
-                (name, ddls) -> {
-                    if (name.equals("durable_records"))
-                        tables.put(
-                                name,
-                                java.util.List.of(
-                                        ddls.get(0),
-                                        "CREATE INDEX IF NOT EXISTS durable_records_key_order ON"
-                                                + " durable_records(record_key COLLATE \"C\") WHERE"
-                                                + " payload IS NOT NULL"));
-                    if (name.equals("durable_parts"))
-                        tables.put(
-                                name,
-                                java.util.List.of(
-                                        ddls.get(0),
-                                        "CREATE INDEX IF NOT EXISTS durable_parts_key_order ON"
-                                            + " durable_parts(record_key,part_key COLLATE \"C\")"));
-                });
+        tables.put(
+                "durable_records",
+                java.util.List.of(
+                        tables.get("durable_records").get(0),
+                        "CREATE INDEX IF NOT EXISTS durable_records_key_order ON"
+                                + " durable_records(record_key COLLATE \"C\") WHERE payload IS NOT"
+                                + " NULL"));
+        tables.put(
+                "durable_parts",
+                java.util.List.of(
+                        tables.get("durable_parts").get(0),
+                        "CREATE INDEX IF NOT EXISTS durable_parts_key_order ON"
+                                + " durable_parts(record_key,part_key COLLATE \"C\")"));
         return tables;
     }
 

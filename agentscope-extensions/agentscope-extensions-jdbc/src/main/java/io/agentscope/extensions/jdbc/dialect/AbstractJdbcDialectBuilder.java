@@ -38,11 +38,8 @@ import javax.sql.DataSource;
  * carry exactly the declared columns and no
  * component constructor touches the schema afterwards.
  *
- * <p>Table groups: {@link #enableBaseTables(boolean)} (default on) and {@link
- * #enableSkillTables(boolean)} and {@link #enableDurableTables(boolean)} (both default off) scope which groups the DDL execution and
- * validation cover; they are orthogonal to {@code autoCreateTable}. At least one group must
- * stay enabled — {@link #build()} fails fast when all are off, since a dialect assembled
- * with no tables would only fail at first use.
+ * <p>Base tables default to on. Skill and Durable tables default to off. Enable at least one
+ * group. The same groups are validated regardless of {@link #autoCreateTable(boolean)}.
  *
  * <p>Detection uses JDK {@link ServiceLoader} to discover all {@link AbstractJdbcDialect}
  * implementations on the classpath. Candidates are sorted by
@@ -160,8 +157,8 @@ public class AbstractJdbcDialectBuilder {
         if (!enableBaseTables && !enableSkillTables && !enableDurableTables) {
             throw new IllegalStateException(
                     "No table groups enabled: enableBaseTables(false) combined with"
-                            + " enableSkillTables(false) leaves build() nothing to create or"
-                            + " validate. Enable at least one group.");
+                        + " enableSkillTables(false) and enableDurableTables(false) leaves nothing"
+                        + " to create or validate. Enable at least one group.");
         }
         AbstractJdbcDialect dialect = detectDialect();
         dialect.tablePrefix(this.tablePrefix);

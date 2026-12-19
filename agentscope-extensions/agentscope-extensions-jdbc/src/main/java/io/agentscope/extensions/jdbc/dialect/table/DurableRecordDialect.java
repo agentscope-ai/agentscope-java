@@ -154,4 +154,38 @@ public interface DurableRecordDialect {
             String claimReady,
             String prefetch,
             String lockScopes) {}
+
+    /** Bind the scope, inclusive prefix and inclusive upper bound. */
+    default String durableFloorSql() {
+        String key = durableOrderedKey("part_key");
+        return "SELECT payload FROM durable_parts WHERE record_key=? AND "
+                + key
+                + ">="
+                + durableBound()
+                + " AND "
+                + key
+                + "<="
+                + durableBound()
+                + " ORDER BY "
+                + key
+                + " DESC LIMIT 1";
+    }
+
+    default String durableHasWorkSql() {
+        return "SELECT 1 FROM durable_work WHERE queue=? LIMIT 1";
+    }
+
+    /** Bind queue, optional scope and limit. Ownership is checked again under the scope lock. */
+    default String durableReadySql(boolean scoped) {
+        return "SELECT record_key,work_id,ready_at,payload FROM durable_work WHERE queue=? AND"
+                + " ready_at<=(SELECT "
+                + durableClock()
+                + ")"
+                + (scoped ? " AND record_key=?" : "")
+                + " ORDER BY ready_at,"
+                + durableOrderedKey("record_key")
+                + ","
+                + durableOrderedKey("work_id")
+                + " LIMIT ?";
+    }
 }
