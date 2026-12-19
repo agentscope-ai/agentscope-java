@@ -109,7 +109,7 @@ This mode **does not provide shell** — on purpose: for shell, use mode 2 (sand
 
 ### Mode 2: sandbox (`SandboxFilesystemSpec` family)
 
-For "code may run untrusted operations" or "isolate from the production host". Every file op and shell command goes to the sandbox; the host is untouched.
+For "code may run untrusted operations" or "isolate from the production host". File operations and shell commands run in the sandbox. Explicit bind mounts can expose host files to those operations, including writes when mounted read-write.
 
 #### Docker sandbox
 
@@ -148,6 +148,43 @@ HarnessAgent agent = HarnessAgent.builder()
 | `executionGuard(SandboxExecutionGuard)` | Concurrency guard for AGENT / GLOBAL scope | none |
 | `workspaceProjectionEnabled(boolean)` | Enable host → sandbox static asset projection | `true` |
 | `workspaceProjectionRoots(List)` | Root paths included in projection | `AGENTS.md`, `skills`, `subagents`, `knowledge`, `.skills-cache` |
+
+#### Expose a host file directory to Docker
+
+The default workspace projection copies selected static assets into the sandbox; it does not expose a live directory of runtime uploads. To make an existing host directory available inside a Docker sandbox, add a `BindMountEntry` to the `WorkspaceSpec`. This example uses the `model` and `workspace` from above, assumes the application and Docker daemon see the same host filesystem, and runs in a method that handles `IOException`:
+
+```java
+import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
+import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
+import io.agentscope.harness.agent.sandbox.layout.BindMountEntry;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+Path hostFiles = Path.of("/srv/myapp/runtime-files");
+Files.createDirectories(hostFiles); // Before the container starts.
+
+BindMountEntry files = new BindMountEntry();
+files.setHostPath(hostFiles.toString());
+files.setReadOnly(false);
+
+WorkspaceSpec spec = new WorkspaceSpec();
+spec.getEntries().put("files", files);
+
+HarnessAgent agent = HarnessAgent.builder()
+    .name("sandbox-agent")
+    .model(model)
+    .workspace(workspace)
+    .filesystem(new DockerFilesystemSpec()
+        .image("ubuntu:24.04")
+        .workspaceSpec(spec))
+    .build();
+```
+
+With the default workspace root, `files` maps to `/workspace/files`. Changes are visible on both sides while the mount is active; they remain on the host when the container is removed. Set `files.setReadOnly(true)` when the sandbox only needs to read. Bind-mounted content is excluded from workspace snapshots, so back it up separately.
+
+Create the source directory on the **Docker daemon host** before starting the sandbox and ensure the daemon, container user, and application have the intended permissions. If the daemon runs remotely, the path refers to its host, not necessarily the application's machine. Docker may create a missing source directory with ownership unsuitable for the application.
+
+The mount exposes the selected host directory to the agent and its tools. A fixed `hostPath` in a shared agent configuration is the **same directory for every user or session using that configuration**; `IsolationScope.USER` alone does not select a different host path. Route each tenant to an appropriately configured agent or mount, restrict who can choose host paths, and mount only directories that sandbox workloads are allowed to access. This example is for Docker; cloud sandbox backends may ignore `BindMountEntry`.
 
 #### Kubernetes sandbox (agent-sandbox)
 
