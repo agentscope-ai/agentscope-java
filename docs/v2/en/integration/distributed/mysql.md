@@ -72,7 +72,7 @@ SandboxSnapshotSpec spec = new JdbcSnapshotSpec(dataSource);
 
 ### 4. JdbcSandboxExecutionGuard
 
-Distributed lock via MySQL `GET_LOCK()` / `RELEASE_LOCK()`.
+Distributed lock via MySQL `GET_LOCK()` / `RELEASE_LOCK()`. When `GET_LOCK()` fails outright with a `SQLException` — e.g. OceanBase MySQL mode, which does not provide the function — acquisition automatically falls back to a table-based lock (`agentscope_sandbox_locks`: expiry purge + `INSERT` contention with exponential backoff, per-row TTL defaulting to 10 minutes, configurable via `builder.tableLockTtl(Duration)`; rows carry an owner token so a release only ever deletes its own row). A lock-wait timeout does not fall back.
 
 ```java
 import io.agentscope.extensions.mysql.sandbox.JdbcSandboxExecutionGuard;

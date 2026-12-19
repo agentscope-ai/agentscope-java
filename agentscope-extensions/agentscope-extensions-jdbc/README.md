@@ -78,7 +78,7 @@ No code changes needed elsewhere — SPI auto-discovers the new dialect.
 | — Incremental list append | ✅ | ✅ | ✅ | ✅ |
 | — Hash-based change detection | ✅ | ✅ | ✅ | ✅ |
 | **Snapshot** (RemoteSnapshotClient) | ✅ LONGBLOB | ✅ BYTEA | ✅ BLOB | ✅ BLOB |
-| **Distributed Lock** | ✅ GET_LOCK | ✅ table-based | ✅ table-based | ✅ table-based |
+| **Distributed Lock** | ✅ GET_LOCK (+ table fallback) | ✅ table-based | ✅ table-based | ✅ table-based |
 
 ### Lock Strategy Notes
 
@@ -87,7 +87,9 @@ The dialect itself is the lock strategy: `AbstractJdbcDialect` implements
 to the dialect's `tryEnter(lockName, timeoutSeconds)`.
 
 - **MySQL**: Overrides `tryEnter` to use native `GET_LOCK()` / `RELEASE_LOCK()`.
-  Locks auto-release on connection close (crash-safe).
+  Locks auto-release on connection close (crash-safe). If `GET_LOCK()` fails with a
+  `SQLException` (e.g. OceanBase MySQL mode), falls back to the portable table lock
+  below. A lock-wait timeout does not fall back.
 - **PostgreSQL / H2 / SQLite**: Inherit the portable default `tryEnter` — an
   INSERT/DELETE-based lock on the `agentscope_distributed_locks` table that works
   on any JDBC database. A vendor dialect can override `tryEnter` to use native
