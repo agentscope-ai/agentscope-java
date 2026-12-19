@@ -321,7 +321,7 @@ When a sandbox starts, the framework tars the workspace's "static assets" and hy
 - `knowledge/` (knowledge base)
 - `.skills-cache/` (skill cache)
 
-Projection compares content by SHA-256; unchanged files skip hydration. Customize which paths are included via `workspaceProjectionRoots(List)`, or disable entirely with `workspaceProjectionEnabled(false)`.
+Projection compares content by SHA-256; a preserved workspace can skip hydration when the projection is unchanged. A fresh workspace without a restored snapshot always receives the projection, even when the host files have not changed. Customize which paths are included via `workspaceProjectionRoots(List)`, or disable entirely with `workspaceProjectionEnabled(false)`.
 
 ---
 
@@ -519,6 +519,8 @@ All file tools call through the `AbstractFilesystem` interface, passing the curr
 | Local | `OverlayFilesystem`: writes land in workspace (upper); reads check workspace first, then project (lower). With `projectWritable(true)`, non-metadata writes are routed to the project directory |
 | Shared store | `CompositeFilesystem`: routed paths go through KV overlay (remote upper + local template lower); others go local |
 | Sandbox | All file operations forwarded into the sandbox container |
+
+Within one JVM, `edit_file` calls sharing the same sandbox object and path run one at a time, including during transfer fallback. Different paths can proceed in parallel. Each edit matches the latest content. Native Python edits also take an advisory file lock across processes. If the lock is unavailable, the edit fails without uploading. Transfer fallback and shell commands do not share that cross-process lock.
 
 ### Shell execution (execute)
 

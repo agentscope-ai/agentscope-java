@@ -201,7 +201,7 @@ Behind the scenes, subagent lifecycle is split across two groups of tools:
 | `task_output` | Retrieve the result of a background task by `task_id` (blocking or non-blocking) |
 | `wait_async_results` | Wait for background results; can wait for specific `task_ids` to all finish, or use `wait_all=true` for a snapshot of unfinished tasks in the current session |
 | `task_cancel` | Cancel a running background task |
-| `task_list` | List all background tasks with their current statuses |
+| `task_list` | List background tasks in the current session. Filter by `running`, `completed`, `failed`, or `cancelled`. The `pending` filter matches only repositories that expose that status. Omit the filter or use `all` to list every task in the session. Unknown statuses return an error. |
 
 `agent_spawn` / `agent_send` manage subagent **instances** (create, reuse, communicate); `task_output` / `wait_async_results` / `task_cancel` / `task_list` manage background **task results** (check status, fetch output, wait, cancel). The bridge between them is the `task_id` — returned by `agent_spawn` or `agent_send` when `timeout_seconds=0`.
 
