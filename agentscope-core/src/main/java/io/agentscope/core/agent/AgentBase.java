@@ -37,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -498,8 +499,13 @@ public abstract class AgentBase implements Agent {
                                                                         .thenReturn(result))
                                                 .onErrorResume(
                                                         createErrorHandler(
-                                                                control,
-                                                                msgs.toArray(new Msg[0]))));
+                                                                control, msgs.toArray(new Msg[0]))))
+                        .onErrorMap(
+                                CompletionException.class,
+                                error -> {
+                                    UserCancellation signal = control.userCancellation(error);
+                                    return signal != null ? signal : error;
+                                });
         body =
                 body.doOnNext(
                         result -> {

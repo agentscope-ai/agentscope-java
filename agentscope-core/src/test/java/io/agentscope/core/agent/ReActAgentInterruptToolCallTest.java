@@ -18,6 +18,7 @@ package io.agentscope.core.agent;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -601,7 +602,7 @@ class ReActAgentInterruptToolCallTest {
 
     @Test
     @SuppressWarnings("removal")
-    void tracerWrappingCancellationPreservesJournalAndHandle() {
+    void tracerWrappingCancellationPreservesDirectCallsAndHandle() {
         var previous = TracerRegistry.get();
         try {
             TracerRegistry.register(
@@ -615,6 +616,17 @@ class ReActAgentInterruptToolCallTest {
                         }
                     });
             assertCooperativeCancellation(false);
+            List<Msg> input = List.of(userMsg("search"));
+            try (var agent = interruptingBuilder(true).build()) {
+                StepVerifier.create(agent.call(input))
+                        .expectError(CancellationException.class)
+                        .verify(Duration.ofSeconds(5));
+            }
+            try (var agent = interruptingBuilder(true).build()) {
+                StepVerifier.create(agent.streamEvents(input).then())
+                        .expectError(CancellationException.class)
+                        .verify(Duration.ofSeconds(5));
+            }
         } finally {
             TracerRegistry.register(previous);
         }
@@ -624,7 +636,9 @@ class ReActAgentInterruptToolCallTest {
     void cleanupFailureWithCancellationCauseRemainsAFailure() {
         RunControl control = new RunControl("test");
         var cancellation = new AgentBase.UserCancellation(control.interruption());
-        assertFalse(new RunControl("test").isUserCancellation(cancellation));
+        var wrapped = new CompletionException(cancellation);
+        assertSame(cancellation, control.userCancellation(wrapped));
+        assertFalse(new RunControl("test").isUserCancellation(wrapped));
         control.finishError(new IllegalStateException("cleanup failed", cancellation));
         assertEquals(AgentRun.Status.FAILED, control.status());
     }

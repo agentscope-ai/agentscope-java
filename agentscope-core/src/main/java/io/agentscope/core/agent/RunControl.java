@@ -129,11 +129,17 @@ public final class RunControl {
     }
 
     boolean isUserCancellation(Throwable error) {
-        // Tracers may bridge a completion stage. Other wrappers can represent a new failure.
+        return userCancellation(error) != null;
+    }
+
+    // Tracers may bridge a completion stage. Other wrappers can represent a new failure.
+    AgentBase.UserCancellation userCancellation(Throwable error) {
         while (error instanceof CompletionException) {
             error = error.getCause();
         }
-        return error instanceof AgentBase.UserCancellation signal && signal.owner == interruption;
+        return error instanceof AgentBase.UserCancellation signal && signal.owner == interruption
+                ? signal
+                : null;
     }
 
     public void finish(AgentRun.Status terminal) {

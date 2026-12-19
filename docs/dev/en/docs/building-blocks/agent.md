@@ -344,8 +344,8 @@ This convenience API selects the call currently running in `(userId, sessionId)`
 
 **What happens after interrupt:**
 - The current reasoning/tool execution is stopped at the next checkpoint (start of reasoning, start of acting, each streaming chunk)
-- The agent returns a Msg tagged with `GenerateReason.INTERRUPTED`
-- State is saved through the configured backend, and the next call reads the saved context. Pending tool interactions still require the corresponding answers; a tool’s internal execution progress is not restored
+- After attempting to save state, the agent returns the recovery message by default or signals `CancellationException` when `interruptionRaiseCancelledError(true)` is set. This applies even if the save fails.
+- The next call reads the saved context. Pending tool interactions still require the corresponding answers. A tool’s internal execution progress is not restored.
 
 You can also use raw `(userId, sessionId)` strings:
 

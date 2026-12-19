@@ -346,8 +346,8 @@ agent.interrupt(target, new UserMessage("用户已取消操作"));
 
 **中断后的行为：**
 - 当前推理/工具执行在下一个检查点（reasoning 开始、acting 开始、streaming 每个 chunk）被拦截
-- agent 返回一个带 `GenerateReason.INTERRUPTED` 标记的 Msg
-- 按已配置的后端保存状态；下次调用读取已保存的上下文。继续挂起的工具请求仍需提供相应答案，不会恢复工具内部的执行进度
+- Agent 尝试保存状态。无论保存是否成功，默认返回恢复消息。开启 `interruptionRaiseCancelledError(true)` 后，调用方会收到 `CancellationException`
+- 下次调用读取已保存的上下文。继续挂起的工具请求仍需提供相应答案，不会恢复工具内部的执行进度
 
 也可以直接用 `(userId, sessionId)` 字符串：
 
