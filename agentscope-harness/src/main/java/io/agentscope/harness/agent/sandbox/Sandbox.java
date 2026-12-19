@@ -49,6 +49,24 @@ public interface Sandbox extends AutoCloseable {
         // no-op by default
     }
 
+    /**
+     * Backend maintenance after a successful stop when the harness retains the sandbox.
+     * Implementations may reconcile snapshot retention here without destroying the live sandbox.
+     * Explicit {@link #shutdown()} and {@link #close()} remain destructive operations.
+     */
+    default void onRetained() throws Exception {
+        // No maintenance by default.
+    }
+
+    /**
+     * Releases the resources a failed {@link #start()} allocated, without persisting a partial
+     * workspace. Called once per failed start for every {@link SandboxReleasePolicy}, before the
+     * policy is applied to the sandbox recorded in the state: only this start's own allocations may
+     * be destroyed. No-op by default, so override it if {@link #start()} allocates resources,
+     * whether or not the backend supports retention.
+     */
+    default void cleanupAfterStartFailure() throws Exception {}
+
     @Override
     void close() throws Exception;
 

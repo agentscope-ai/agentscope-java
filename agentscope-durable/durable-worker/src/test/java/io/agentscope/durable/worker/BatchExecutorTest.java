@@ -31,11 +31,9 @@ import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.Executor;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -73,7 +71,7 @@ class BatchExecutorTest {
     }
 
     @Test
-    void parallelManifestBoundsOutstandingCallsAndReplaysAttributedOutputAcrossReplacement()
+    void parallelManifestPreservesOrderedResultsAcrossReplacementWithoutSealingChildOutput()
             throws Exception {
         var started = new HashSet<String>();
         var finished = new HashSet<String>();
@@ -109,20 +107,7 @@ class BatchExecutorTest {
                     }
 
                     public OutputPage output(ExecutionRequest call, long offset) {
-                        boolean terminal = query(call, null).state().terminal();
-                        var data =
-                                terminal
-                                        ? call.call().name().getBytes(StandardCharsets.UTF_8)
-                                        : new byte[0];
-                        if (offset > 0)
-                            return new OutputPage(offset, offset, "", offset, terminal, null);
-                        return new OutputPage(
-                                0,
-                                data.length,
-                                Base64.getEncoder().encodeToString(data),
-                                data.length,
-                                terminal,
-                                null);
+                        return fail("Child previews must never be read to settle the batch");
                     }
                 };
         var base = request();
@@ -174,24 +159,14 @@ class BatchExecutorTest {
             assertEquals(
                     "SUCCEEDED",
                     result.result().path("results").get(0).path("result").path("state").asText());
-            long offset = 0;
-            var outputCalls = new HashSet<String>();
-            for (int i = 0; i < 10; i++) {
-                var page = replacement.output(request, offset);
-                if (!page.data().isEmpty()) {
-                    var line =
-                            DurableJson.parse(
-                                    new String(
-                                            Base64.getDecoder().decode(page.data()),
-                                            StandardCharsets.UTF_8));
-                    assertEquals("durable.batch.output.v1", line.path("format").asText());
-                    outputCalls.add(line.path("callId").asText());
-                }
-                offset = page.nextOffset();
-                if (page.terminal()) break;
+            assertEquals(false, replacement.capabilities().output());
+            var results = result.result().required("results");
+            for (int i = 0; i < calls.size(); i++) {
+                assertEquals(calls.get(i).callId(), results.get(i).required("callId").asText());
+                assertEquals(
+                        i == 0 ? "SUCCEEDED" : "CANCELLED",
+                        results.get(i).required("result").required("state").asText());
             }
-            assertTrue(replacement.output(request, offset).terminal());
-            assertEquals(Set.of("first", "second", "third"), outputCalls);
             assertEquals(result, replacement.startExecution(request));
         }
     }
