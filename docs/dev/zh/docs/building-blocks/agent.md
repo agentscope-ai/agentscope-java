@@ -189,6 +189,7 @@ ReActAgent.Builder agentBuilder =
 | `defaultSessionId` | `String` | agent `name` | 当某次调用的 `RuntimeContext` 没带 `sessionId` 时的兜底值 |
 | `permissionContext` | `PermissionContextState` | 默认 `DEFAULT` 模式 | 工具执行的细粒度规则，参见 [权限系统](/dev/zh/docs/building-blocks/permission-system) |
 | `maxIters` | `int` | `10` | ReAct 主循环最大迭代次数 |
+| `structuredOutputGraceIters` | `int` | `5` | 工具降级路径的结构化输出重试总预算，必须为正整数。 |
 
 ## 运行智能体
 
@@ -604,6 +605,10 @@ System.out.println(weather.temperature());   // "18°C"
 |------|------|------|
 | **原生路径** | 模型支持 `response_format` + tools 并行（OpenAI、DashScope 等） | 将 JSON Schema 通过 `response_format` 直接传给模型 API，模型保证输出合法 JSON，循环自然结束 |
 | **降级路径** | 模型不支持原生结构化输出（Anthropic、Ollama 等） | 注入 `generate_response` 合成工具 + 指令提示，模型以 tool call 方式输出结构化结果 |
+
+在降级路径中，`.structuredOutputGraceIters(2)` 表示每次回复最多有两次恢复机会，`call` 和 `streamEvents` 遵循相同规则。JSON 字段为 `structured_output_grace_iters`。在达到 `maxIters` 之前，纯文本回复最多触发三次强制重试，每次扣除一个名额。例如，提前重试过一次，主循环到达上限后就只剩一次机会。
+
+超过主循环上限后，模型只能看到 `generate_response`。框架会提示模型调用该工具，并在模型支持时指定工具选择。即使模型请求其他业务工具，框架也不会执行。如果到达上限且预算耗尽，Agent 将返回不带工具的总结，结束原因为 `GenerateReason.MAX_ITERATIONS`。恢复待执行的工具调用时会保留剩余预算。预算耗尽并进入总结后，最终答案审核要求重试时只会重新生成无工具总结。读取结构化结果前请先检查 `result.hasStructuredData()`。此配置不改变普通回复和原生结构化输出。
 
 无论哪条路径，调用方的代码完全相同——路径选择对用户透明。
 

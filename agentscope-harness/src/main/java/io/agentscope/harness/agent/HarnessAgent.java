@@ -1841,10 +1841,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 }
             }
 
-            // Reasoning loop. maxIters already covered above; only stopOnReject left.
+            // Remaining reasoning-loop settings. maxIters is already covered above.
             ReactConfig rc = agent.getReactConfig();
             if (rc != null) {
                 b.stopOnReject(rc.stopOnReject());
+                b.inner.structuredOutputGraceIters(rc.structuredOutputGraceIters());
             }
 
             // Execution configs.

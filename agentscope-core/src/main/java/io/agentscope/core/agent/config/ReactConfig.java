@@ -23,19 +23,32 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  * Reasoning-loop configuration. {@link #maxIters()} caps the number of
  * reasoning→acting iterations within a single reply; {@link #stopOnReject()} controls whether
  * a permission rejection of any tool call terminates the loop (instead of feeding the rejection
- * back into the next reasoning round).
+ * back into the next reasoning round). {@link #structuredOutputGraceIters()} bounds recovery
+ * attempts for synthetic structured output; it does not extend ordinary replies.
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record ReactConfig(
         @JsonProperty("max_iters") int maxIters,
-        @JsonProperty("stop_on_reject") boolean stopOnReject) {
+        @JsonProperty("stop_on_reject") boolean stopOnReject,
+        @JsonProperty("structured_output_grace_iters") int structuredOutputGraceIters) {
 
     public static final int DEFAULT_MAX_ITERS = 20;
     public static final boolean DEFAULT_STOP_ON_REJECT = false;
 
+    public static final int DEFAULT_STRUCTURED_OUTPUT_GRACE_ITERS = 5;
+
+    /** Retains the original constructor for callers that only configure the main loop. */
+    public ReactConfig(int maxIters, boolean stopOnReject) {
+        this(maxIters, stopOnReject, DEFAULT_STRUCTURED_OUTPUT_GRACE_ITERS);
+    }
+
     public ReactConfig {
         if (maxIters <= 0) {
             throw new IllegalArgumentException("maxIters must be > 0: " + maxIters);
+        }
+        if (structuredOutputGraceIters <= 0) {
+            throw new IllegalArgumentException(
+                    "structuredOutputGraceIters must be > 0: " + structuredOutputGraceIters);
         }
     }
 
@@ -47,9 +60,13 @@ public record ReactConfig(
     @JsonCreator
     static ReactConfig fromJson(
             @JsonProperty("max_iters") Integer maxIters,
-            @JsonProperty("stop_on_reject") Boolean stopOnReject) {
+            @JsonProperty("stop_on_reject") Boolean stopOnReject,
+            @JsonProperty("structured_output_grace_iters") Integer structuredOutputGraceIters) {
         return new ReactConfig(
                 maxIters == null ? DEFAULT_MAX_ITERS : maxIters,
-                stopOnReject == null ? DEFAULT_STOP_ON_REJECT : stopOnReject);
+                stopOnReject == null ? DEFAULT_STOP_ON_REJECT : stopOnReject,
+                structuredOutputGraceIters == null
+                        ? DEFAULT_STRUCTURED_OUTPUT_GRACE_ITERS
+                        : structuredOutputGraceIters);
     }
 }
