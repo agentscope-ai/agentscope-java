@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.memory.compaction;
 
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelRegistry;
 import java.util.HashSet;
@@ -196,6 +197,7 @@ public class CompactionConfig {
     private final TruncateArgsConfig truncateArgsConfig;
     private final PruneConfig pruneConfig;
     private final Model model;
+    private final GenerateOptions summaryGenerateOptions;
     private final ConversationCompactionStrategy strategy;
 
     private CompactionConfig(Builder b) {
@@ -212,6 +214,7 @@ public class CompactionConfig {
         this.truncateArgsConfig = b.truncateArgsConfig;
         this.pruneConfig = b.pruneConfig;
         this.model = b.model;
+        this.summaryGenerateOptions = b.summaryGenerateOptions;
         this.strategy = b.strategy;
     }
 
@@ -306,6 +309,11 @@ public class CompactionConfig {
         return model;
     }
 
+    /** Optional generation options for compaction summary calls; null inherits model defaults. */
+    public GenerateOptions getSummaryGenerateOptions() {
+        return summaryGenerateOptions;
+    }
+
     /**
      * Creates a resolved copy with effective trigger and keep values computed from a model's
      * context window. Used by {@code CompactionMiddleware} to resolve dynamic defaults.
@@ -326,6 +334,7 @@ public class CompactionConfig {
         b.truncateArgsConfig = this.truncateArgsConfig;
         b.pruneConfig = this.pruneConfig;
         b.model = this.model;
+        b.summaryGenerateOptions = this.summaryGenerateOptions;
         b.strategy = this.strategy;
         return b;
     }
@@ -379,6 +388,7 @@ public class CompactionConfig {
         private TruncateArgsConfig truncateArgsConfig = null;
         private PruneConfig pruneConfig = PruneConfig.defaults();
         private Model model = null;
+        private GenerateOptions summaryGenerateOptions = null;
         private ConversationCompactionStrategy strategy;
 
         /** Uses an optional policy before standard compaction; null preserves existing behavior. */
@@ -490,6 +500,15 @@ public class CompactionConfig {
          */
         public Builder model(String modelId) {
             this.model = ModelRegistry.resolve(modelId);
+            return this;
+        }
+
+        /**
+         * Sets per-call generation options applied to compaction summary calls (for example,
+         * capping {@code maxTokens} or disabling thinking). Defaults to {@code null}.
+         */
+        public Builder summaryGenerateOptions(GenerateOptions summaryGenerateOptions) {
+            this.summaryGenerateOptions = summaryGenerateOptions;
             return this;
         }
 

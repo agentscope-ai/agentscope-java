@@ -268,6 +268,9 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             .keepTokens(0)
                                                             .flushBeforeCompact(
                                                                     config.isFlushBeforeCompact())
+                                                            .summaryGenerateOptions(
+                                                                    config
+                                                                            .getSummaryGenerateOptions())
                                                             .build(),
                                                     learnedWindows,
                                                     memoryEnabled,
