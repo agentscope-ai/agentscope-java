@@ -37,6 +37,36 @@ en_link: /dev/en/docs/building-blocks/message-and-event
 | `getTimestamp()` | `String` | 创建时间（`yyyy-MM-dd HH:mm:ss.SSS`） |
 | `getUsage()` | `ChatUsage` | Token 用量（仅 assistant 消息） |
 | `getGenerateReason()` | `GenerateReason` | 退出原因：`MODEL_STOP` / `TOOL_SUSPENDED` / `REASONING_STOP_REQUESTED` / `ACTING_STOP_REQUESTED` / `ALL_TOOLS_DENIED` / `INTERRUPTED` / `MAX_ITERATIONS` |
+| `getFinishedReason()` | `ReplyFinishedReason` | 逻辑回复的终止原因，未记录时为 `null` |
+| `getError()` | `ErrorInfo` | 仅当终止原因为 `ERROR` 时可能提供的脱敏错误信息 |
+
+### 判断回复是否被截断
+
+`ReActAgent` 的最终消息和对应的 `AgentEndEvent` 使用同一个终止原因。可选值为
+`COMPLETED`、`LENGTH`、`INTERRUPTED`、`EXCEED_MAX_ITERS` 和 `ERROR`。
+例如，模型达到输出上限时，最终消息仍可返回 `GenerateReason.MODEL_STOP`，
+同时通过 `ReplyFinishedReason.LENGTH` 表明内容不完整。
+达到迭代上限后，如果模型生成的总结也被截断，回复终止原因同样为 `LENGTH`，
+而 `getGenerateReason()` 仍返回 `MAX_ITERATIONS`。
+
+一次调用可以在等待权限或外部工具时结束。此时逻辑回复尚未完成，
+`getFinishedReason()` 返回 `null`。普通消息、旧数据以及没有对应终止原因的
+`ALL_TOOLS_DENIED` 也可能返回 `null`。请使用 `getGenerateReason()` 判断如何恢复执行。
+
+当 `ReActAgent` 内部回复流程失败时，可以读取终止事件 `AgentEndEvent` 的 `getError()` 获取可展示的安全提示。仍需单独处理随后的 `onError`，原始异常可能包含敏感信息。
+
+若回复在工具执行期间失败，Agent 会保留已有结果，并在保存状态前为缺失的结果补写 `reply_failed` 错误。若工具执行后的 Hook 失败，Agent 会保留工具的完成状态，用占位提示替代未经处理的输出。若 Durable 的结果归一化失败，恢复时可以从日志重新归一化，无需再次执行工具。等待审批或外部执行的调用仍可恢复，分批回填时尚未收到结果的调用也会保留。
+
+```java
+import io.agentscope.core.message.ReplyFinishedReason;
+
+agent.call("Summarize the report").subscribe(reply -> {
+    if (reply.getFinishedReason() == ReplyFinishedReason.LENGTH) {
+        System.out.println("Partial answer");
+    }
+    System.out.println(reply.getTextContent());
+}, error -> System.err.println("Request failed"));
+```
 
 ### 内容块
 
@@ -214,11 +244,13 @@ sequenceDiagram
     | `getName()` | `String` | 智能体名称 |
     | `getRole()` | `String` | 智能体角色（默认 `"assistant"`） |
 
-    **AgentEndEvent** — 智能体完成回复。
+    **AgentEndEvent** — 本次智能体调用结束。
 
     | 方法 | 类型 | 说明 |
     |------|------|------|
     | `getReplyId()` | `String` | 回复消息 ID |
+    | `getFinishedReason()` | `ReplyFinishedReason` | 逻辑回复的终止原因，未记录时为 `null` |
+    | `getError()` | `ErrorInfo` | 仅当终止原因为 `ERROR` 时可能提供的脱敏错误信息 |
 
     **ExceedMaxItersEvent** — 智能体达到最大推理-执行迭代次数。
 
@@ -414,8 +446,12 @@ agent.streamEvents(userMsg)
             } else if (event instanceof ToolResultEndEvent end) {
                 System.out.println("[tool result state=" + end.getState() + "]");
             } else if (event instanceof AgentEndEvent end) {
-                System.out.println("\n[end] full text:\n" + accumulated);
+                System.out.println("\n[" + end.getFinishedReason() + "]\n" + accumulated);
             }
+        })
+        .onErrorResume(failure -> {
+            System.err.println("流式调用失败");
+            return reactor.core.publisher.Flux.empty();
         })
         .blockLast();
 ```
@@ -450,8 +486,12 @@ agent.streamEvents(new UserMessage("user", "帮我修复这个 bug"))
             } else if (event instanceof ToolResultEndEvent end) {
                 System.out.println("[工具执行完成：" + end.getState() + "]");
             } else if (event instanceof AgentEndEvent end) {
-                System.out.println("\n[完成]");
+                System.out.println("\n[" + end.getFinishedReason() + "]");
             }
+        })
+        .onErrorResume(failure -> {
+            System.err.println("流式调用失败");
+            return reactor.core.publisher.Flux.empty();
         })
         .blockLast();
 ```

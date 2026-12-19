@@ -18,10 +18,12 @@ package io.agentscope.core.message;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import com.fasterxml.jackson.core.type.TypeReference;
+import io.agentscope.core.exception.ErrorInfo;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.state.State;
 import io.agentscope.core.util.JsonUtils;
@@ -130,6 +132,9 @@ public class Msg implements State {
 
     private final ChatUsage usage;
 
+    private final ReplyFinishedReason finishedReason;
+    private final ErrorInfo error;
+
     /**
      * Creates a new message with the specified fields.
      *
@@ -140,6 +145,17 @@ public class Msg implements State {
      * @param metadata Optional metadata map for additional information
      * @param timestamp Optional timestamp string (if null, will be generated automatically)
      */
+    protected Msg(
+            String id,
+            String name,
+            MsgRole role,
+            List<ContentBlock> content,
+            Map<String, Object> metadata,
+            String timestamp,
+            ChatUsage usage) {
+        this(id, name, role, content, metadata, timestamp, usage, null, null);
+    }
+
     @JsonCreator
     protected Msg(
             @JsonProperty("id") String id,
@@ -148,7 +164,9 @@ public class Msg implements State {
             @JsonProperty("content") List<ContentBlock> content,
             @JsonProperty("metadata") Map<String, Object> metadata,
             @JsonProperty("timestamp") String timestamp,
-            @JsonProperty("usage") ChatUsage usage) {
+            @JsonProperty("usage") ChatUsage usage,
+            @JsonProperty("finished_reason") ReplyFinishedReason finishedReason,
+            @JsonProperty("error") ErrorInfo error) {
         this.id = id;
         this.name = name;
         this.role = role;
@@ -169,6 +187,8 @@ public class Msg implements State {
         }
         this.timestamp = timestamp;
         this.usage = usage;
+        this.finishedReason = finishedReason;
+        this.error = finishedReason == ReplyFinishedReason.ERROR ? error : null;
         validateRoleContent(this.role, this.content);
     }
 
@@ -234,13 +254,23 @@ public class Msg implements State {
                 && Objects.equals(content, other.content)
                 && ValueEquality.equal(metadata, other.metadata)
                 && Objects.equals(timestamp, other.timestamp)
-                && Objects.equals(usage, other.usage);
+                && Objects.equals(usage, other.usage)
+                && finishedReason == other.finishedReason
+                && Objects.equals(error, other.error);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(
-                id, name, role, content, ValueEquality.hash(metadata), timestamp, usage);
+                id,
+                name,
+                role,
+                content,
+                ValueEquality.hash(metadata),
+                timestamp,
+                usage,
+                finishedReason,
+                error);
     }
 
     /**
@@ -712,7 +742,8 @@ public class Msg implements State {
      * Creates a new message with the specified generate reason.
      *
      * <p>This method returns a new Msg instance with the updated generate reason
-     * stored in metadata. The original message is not modified (immutable).
+     * stored in metadata. A different generation reason invalidates a prior reply outcome.
+     * The original message is not modified.
      *
      * @param reason The generate reason to set
      * @return A new Msg instance with the updated generate reason
@@ -727,7 +758,9 @@ public class Msg implements State {
                 this.content,
                 newMetadata,
                 this.timestamp,
-                this.usage);
+                this.usage,
+                reason == getGenerateReason() ? finishedReason : null,
+                error);
     }
 
     /**
@@ -744,7 +777,9 @@ public class Msg implements State {
                 newContent,
                 this.metadata,
                 this.timestamp,
-                this.usage);
+                this.usage,
+                finishedReason,
+                error);
     }
 
     /**
@@ -761,7 +796,49 @@ public class Msg implements State {
                 this.content,
                 newMetadata,
                 this.timestamp,
-                this.usage);
+                this.usage,
+                finishedReason,
+                error);
+    }
+
+    /** Returns the logical reply reason, or null if no terminal reason was recorded. */
+    @JsonProperty("finished_reason")
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public ReplyFinishedReason getFinishedReason() {
+        return finishedReason;
+    }
+
+    /** Returns sanitized details of a fatal reply error, if available. */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public ErrorInfo getError() {
+        return error;
+    }
+
+    /**
+     * Projects the generation reason at the reply boundary. Ordinary and intermediate
+     * messages are left unclassified until the agent selects a result.
+     */
+    public Msg asReplyResult() {
+        if (finishedReason != null) {
+            return this;
+        }
+        ReplyFinishedReason reason =
+                ReplyFinishedReason.project(
+                        getGenerateReason(),
+                        Boolean.TRUE.equals(
+                                metadata.get(MessageMetadataKeys.OUTPUT_LIMIT_REACHED)));
+        if (reason == null) {
+            return this;
+        }
+        return builderForRole(role)
+                .id(id)
+                .name(name)
+                .content(content)
+                .metadata(metadata)
+                .timestamp(timestamp)
+                .usage(usage)
+                .finishedReason(reason)
+                .build();
     }
 
     public static class Builder {
@@ -779,6 +856,20 @@ public class Msg implements State {
         protected String timestamp = TIMESTAMP_FORMATTER.format(Instant.now());
 
         protected ChatUsage usage;
+        protected ReplyFinishedReason finishedReason;
+        protected ErrorInfo error;
+
+        /** Sets the logical reply termination reason. */
+        public Builder finishedReason(ReplyFinishedReason reason) {
+            this.finishedReason = reason;
+            return this;
+        }
+
+        /** Sets sanitized error details for an ERROR reply. */
+        public Builder error(ErrorInfo error) {
+            this.error = error;
+            return this;
+        }
 
         /**
          * Creates a new builder with a randomly generated message ID.
@@ -929,7 +1020,8 @@ public class Msg implements State {
          * @return A new immutable message
          */
         public Msg build() {
-            return new Msg(id, name, role, content, metadata, timestamp, usage);
+            return new Msg(
+                    id, name, role, content, metadata, timestamp, usage, finishedReason, error);
         }
     }
 }

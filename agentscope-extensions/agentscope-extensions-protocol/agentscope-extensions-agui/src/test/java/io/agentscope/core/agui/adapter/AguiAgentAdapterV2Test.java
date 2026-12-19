@@ -72,6 +72,8 @@ import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ReplyFinishedReason;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
@@ -2065,6 +2067,45 @@ class AguiAgentAdapterV2Test {
             assertEquals(
                     List.of(AguiEventType.RUN_STARTED, AguiEventType.RUN_ERROR), types(events));
             assertErrorRun(events.subList(1, 2), "boom", "INTERNAL_ERROR");
+        }
+
+        @Test
+        void normalCompletionWithExplicitErrorMessageStillFinishes() {
+            var result =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .textContent("result")
+                            .finishedReason(ReplyFinishedReason.ERROR)
+                            .build();
+            var events =
+                    runReActFlux(
+                            Flux.just(
+                                    new AgentStartEvent("thread-v2", "reply", "react"),
+                                    new AgentResultEvent(result),
+                                    AgentEndEvent.forReply(
+                                            "reply", ReplyFinishedReason.ERROR, null)));
+            assertEquals(
+                    List.of(AguiEventType.RUN_STARTED, AguiEventType.RUN_FINISHED), types(events));
+        }
+
+        @Test
+        void realReplyFailureHasOnlyTheConfiguredTerminalEvents() {
+            try (var agent = ReActAgent.builder().name("test").model("missing:unknown").build()) {
+                for (boolean legacy : List.of(false, true)) {
+                    var config =
+                            AguiAdapterConfig.builder().emitRunFinishedAfterError(legacy).build();
+                    var events =
+                            new AguiAgentAdapter(agent, config).run(input()).collectList().block();
+                    assertEquals(
+                            legacy
+                                    ? List.of(
+                                            AguiEventType.RUN_STARTED,
+                                            AguiEventType.RUN_ERROR,
+                                            AguiEventType.RUN_FINISHED)
+                                    : List.of(AguiEventType.RUN_STARTED, AguiEventType.RUN_ERROR),
+                            types(events));
+                }
+            }
         }
 
         @Test

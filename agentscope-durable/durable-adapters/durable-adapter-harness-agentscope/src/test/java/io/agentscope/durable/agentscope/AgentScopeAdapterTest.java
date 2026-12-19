@@ -4448,8 +4448,9 @@ class AgentScopeAdapterTest {
         }
     }
 
-    @Test
-    void localToolResultReusesItsNormalizationAfterTheCheckpointFails() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void localToolResultRecoversAfterNormalizerOrCheckpointFailure(boolean failNormalizer) {
         var calls = new AtomicInteger();
         var normalizations = new AtomicInteger();
         var recorded = new AtomicBoolean();
@@ -4491,7 +4492,12 @@ class AgentScopeAdapterTest {
                                         List.of(),
                                         List.of(
                                                 input -> {
-                                                    normalizations.incrementAndGet();
+                                                    if (normalizations.incrementAndGet() == 1
+                                                            && failNormalizer) {
+                                                        stopped.set(true);
+                                                        throw new IllegalStateException(
+                                                                "Transient normalization failure");
+                                                    }
                                                     return List.of(
                                                             TextBlock.builder()
                                                                     .text("normalized")
@@ -4523,7 +4529,7 @@ class AgentScopeAdapterTest {
                     .when(interrupt)
                     .commit(any(), any());
             String turnId;
-            try (var first = runtime(interrupt, adapter, null)) {
+            try (var first = runtime(failNormalizer ? storage : interrupt, adapter, null)) {
                 var turn = first.createSession(key, "agent").submit("initial", "run job");
                 turnId = turn.turnId();
                 first.tick(thread);
@@ -4541,7 +4547,7 @@ class AgentScopeAdapterTest {
                 assertEquals(TurnStatus.SUCCEEDED, turn.status(), turn.error());
             }
             assertEquals(1, calls.get());
-            assertEquals(1, normalizations.get());
+            assertEquals(failNormalizer ? 2 : 1, normalizations.get());
             var modelResults =
                     model.inputs.get(model.inputs.size() - 1).stream()
                             .flatMap(

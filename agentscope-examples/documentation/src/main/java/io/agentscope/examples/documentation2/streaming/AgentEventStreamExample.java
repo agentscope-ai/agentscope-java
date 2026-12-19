@@ -107,7 +107,13 @@ public class AgentEventStreamExample {
         //   event.getCreatedAt()  — ISO-8601 timestamp
         //
         // Use instanceof to access type-specific fields.
-        agent.streamEvents(userMsg).doOnNext(AgentEventStreamExample::handleEvent).blockLast();
+        try {
+            agent.streamEvents(userMsg).doOnNext(AgentEventStreamExample::handleEvent).blockLast();
+        } catch (RuntimeException failure) {
+            // The terminal event carries the display message. Keep provider details off the
+            // console.
+            System.err.println("The agent stream failed.");
+        }
     }
 
     /**
@@ -166,8 +172,13 @@ public class AgentEventStreamExample {
                     "[TOOL_RESULT_END]    callId=%s  state=%s%n", e.getToolCallId(), e.getState());
 
         } else if (event instanceof AgentEndEvent e) {
-            // Emitted once after the agent finishes all iterations.
-            System.out.printf("[AGENT_END]          replyId=%s%n", e.getReplyId());
+            // A failed reply still propagates the original exception after this event.
+            System.out.printf(
+                    "[AGENT_END]          replyId=%s  reason=%s%n",
+                    e.getReplyId(), e.getFinishedReason());
+            if (e.getError() != null) {
+                System.err.println(e.getError().message());
+            }
 
         } else {
             // All other events (TEXT_BLOCK_START/END, TOOL_RESULT_START, THINKING_BLOCK_*, etc.)
