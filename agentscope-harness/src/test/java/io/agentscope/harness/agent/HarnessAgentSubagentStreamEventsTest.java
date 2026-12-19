@@ -277,6 +277,7 @@ class HarnessAgentSubagentStreamEventsTest {
                         .workspace(workspace)
                         .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
+                        .disableMemoryHooks()
                         .build();
 
         RuntimeContext ctx = RuntimeContext.builder().sessionId("sess-multi-instance").build();

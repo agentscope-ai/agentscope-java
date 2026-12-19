@@ -135,6 +135,20 @@ public class GeminiResponseParser {
                                                 METADATA_URL_CONTEXT, toMap(metadata)));
             }
 
+            String blockReason =
+                    response.promptFeedback()
+                            .flatMap(feedback -> feedback.blockReason())
+                            .map(Object::toString)
+                            .filter(
+                                    reason ->
+                                            !reason.isBlank()
+                                                    && !"BLOCKED_REASON_UNSPECIFIED".equals(reason))
+                            .orElse(null);
+            if (blockReason != null) {
+                finishReason = blockReason;
+                responseMetadata.put("gemini.promptFeedback.blockReason", blockReason);
+            }
+
             // Parse usage metadata
             ChatUsage usage = null;
             if (response.usageMetadata().isPresent()) {

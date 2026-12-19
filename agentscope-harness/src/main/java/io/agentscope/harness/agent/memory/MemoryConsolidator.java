@@ -36,7 +36,9 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -318,13 +320,43 @@ public class MemoryConsolidator {
         private boolean sawToolBlock;
         private boolean outputLimited;
         private boolean sawIncomplete;
+        private boolean providerAborted;
 
         void accept(ChatResponse chunk) {
             if (chunk.getFinishReason() != null) {
                 finishReason = chunk.getFinishReason();
+                providerAborted |=
+                        switch (finishReason.toLowerCase(Locale.ROOT)) {
+                            case "failed",
+                                    "error",
+                                    "cancelled",
+                                    "content_filter",
+                                    "refusal",
+                                    "safety",
+                                    "recitation",
+                                    "blocklist",
+                                    "prohibited_content",
+                                    "spii" ->
+                                    true;
+                            default -> false;
+                        };
             }
             if (chunk.getMetadata() != null && !chunk.getMetadata().isEmpty()) {
                 metadata.putAll(chunk.getMetadata());
+                String status = Objects.toString(metadata.get("openai.response.status"), null);
+                sawIncomplete |= "incomplete".equalsIgnoreCase(status);
+                providerAborted |=
+                        (status != null
+                                        && !"completed".equalsIgnoreCase(status)
+                                        && !"incomplete".equalsIgnoreCase(status))
+                                || metadata.containsKey("gemini.promptFeedback.blockReason")
+                                || Boolean.TRUE.equals(metadata.get("openai.refusal"))
+                                || "content_filter"
+                                        .equalsIgnoreCase(
+                                                Objects.toString(
+                                                        metadata.get(
+                                                                "openai.response.incomplete_reason"),
+                                                        null));
             }
             sawIncomplete |= "incomplete".equalsIgnoreCase(chunk.getFinishReason());
             outputLimited |=
@@ -352,7 +384,11 @@ public class MemoryConsolidator {
 
         /** Any explicit incomplete chunk vetoes commit, even without a token-limit cause. */
         boolean incomplete() {
-            return sawIncomplete || outputLimited();
+            return sawIncomplete || providerAborted || outputLimited();
+        }
+
+        boolean providerAborted() {
+            return providerAborted;
         }
 
         boolean outputLimited() {

@@ -26,7 +26,7 @@ The memory pipeline runs **three independent LLM calls**, each with its own prom
 
 | # | Operation | Writes to | Default prompt | Customize via |
 |---|------|----------|---------------|----------|
-| 1 | **Flush** — extracts long-term facts from a conversation window | `memory/YYYY-MM-DD.md` (append) | `MemoryFlushManager.DEFAULT_FLUSH_PROMPT` | `MemoryConfig.builder().flushPrompt(...)` |
+| 1 | **Flush** — extracts long-term facts from original messages | `memory/YYYY-MM-DD.md` (append) | `MemoryFlushManager.DEFAULT_FLUSH_PROMPT` | `MemoryConfig.builder().flushPrompt(...)` |
 | 2 | **Consolidation** — merges daily ledgers into `MEMORY.md` | `MEMORY.md` (full rewrite) | `MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT` | `MemoryConfig.builder().consolidationPrompt(...)` |
 | 3 | **Compaction summary** — distills the conversation prefix into one summary message | Injected into the current context | `CompactionConfig.DEFAULT_SUMMARY_PROMPT` | `CompactionConfig.builder().summaryPrompt(...)` |
 
@@ -41,7 +41,7 @@ graph LR
     Flush -->|extract new facts| Daily["memory/YYYY-MM-DD.md"]
     Conv -->|over threshold| Compactor["conversation compaction"]
     Conv -->|commit execution facts| Sess["Native Thread journal"]
-    Compactor -->|flush again before summarizing| Flush
+    Sess -->|unconsumed original messages| Flush
     Daily -. throttled background consolidation .-> MEM["MEMORY.md"]
     MEM -->|loaded per call| SYS["HARNESS_CONTEXT reference message"]
 ```
@@ -69,9 +69,25 @@ context-overflow recovery, with either `call()` or `streamEvents()`. Leaving it 
 
 Per-call long-term memory flush runs in the background; pre-compaction flush belongs to the compaction step. Native Thread journal commits at execution boundaries: it is not a background copy, and failure to commit required facts stops further execution.
 
-Flush appends extracted text only after the complete extraction stream finishes normally. Explicit output-limit termination such as `length`, output containing tool blocks even when mixed with text, empty output, `NO_REPLY`, model errors and cancellation do not append partial text to the daily ledger. A missing finish reason remains accepted for older providers that do not report it. If useful facts were not saved, retrieve them from the conversation history and save the confirmed facts explicitly rather than treat a partial extraction as durable memory.
+## Incremental extraction
 
-Replayed to Flush as deduplication context, `MEMORY.md` keeps only its leading 32,000 characters and today's ledger only its trailing 32,000 characters; the cut is marked in the prompt and logged at WARN. `MEMORY.md` is meant to be size-bounded by consolidation, but entries appended directly by `memory_save` are not. Without that cap, once the files outgrow the model's input window, flush and consolidation keep failing together and `MEMORY.md` can never shrink again.
+With native journaling, each eligible flush selects up to 256 committed original messages from at most 4,096 consecutive journal events. Non-message events count only toward the journal scan limit. Unprocessed history remains for later flushes, and large messages are split across batches. Compaction does not extract the same history a second time. Disabling journaling restores context-based extraction, without a durable cursor.
+
+The per-Thread cursor under `memory/.flush-state/` selects one outcome per starting position. A batch with facts first records a pending delivery there, appends the complete batch to the selected daily ledger, and only then advances the confirmed cursor. Recovery uses the same batch and date, recognizes its marker in the ledger, and does not rerun extraction or admission for that batch. Disabling new extraction does not discard an outstanding delivery. A winning no-op (including `NO_REPLY` or a fully rejected batch) advances the cursor without writing anything to the daily ledger. Concurrent attempts may repeat a model call, but a losing result cannot write its facts.
+
+Replicas must share the journal and memory workspace. Stop older writers before upgrading a shared workspace; older versions use different local lock paths and do not honor pending deliveries. An outstanding batch written by an older version can still be recognized by its same-day marker. If the underlying journal has changed, extraction stops. Back up and reconcile the ledger before resetting a cursor; deleting it alone does not remove delivery markers.
+
+The limits bound source selection and model input, not raw file I/O. Extraction still reads whole memory files, and an oversized journal event is rendered in full before a slice is selected. Deduplication assumes the selected ledger remains in place during recovery.
+
+The journal route (`agents/`) needs atomic journal storage, and both memory routes (`MEMORY.md` and `memory/`) need conditional text writes. COS/OSS-only storage does not provide these operations; use a capable backend or explicitly disable journaling. Standalone extraction runs in the background; Durable performs it during finalization against the bound workspace to preserve replay. A timeout leaves unconfirmed messages for the next trigger.
+
+## Optional extraction admission
+
+`MemoryConfig.builder().admission(gate)` accepts a pluggable `MemoryAdmission` (default `null`) before ledger append. Rejections consume the source; errors retain the batch. JEV supplies `new JevMemoryGate(judge).admission()`; see [memory admission](/dev/en/docs/harness/jev/guides/memory-api#connect-to-harness-extraction) for policy and recovery limits.
+
+Flush appends extracted text only after the complete extraction stream finishes normally. Explicit output-limit termination such as `length`, output containing tool blocks even when mixed with text, empty output, `NO_REPLY`, model errors and cancellation do not append partial text to the daily ledger. A missing finish reason remains accepted for older providers that do not report it. If useful facts were not saved, retrieve them from the conversation history and save the confirmed facts explicitly rather than treat a partial extraction as durable memory. Journal extraction retries a page the model truncates with half the input budget, up to three times, and only then leaves it to the next trigger; a page that cannot shrink keeps failing instead of appending partial text.
+
+For context-based Flush without native journaling, `MEMORY.md` keeps only its leading 32,000 characters and today's ledger only its trailing 32,000 characters when replayed as deduplication context; the cut is marked in the prompt and logged at WARN. Native extraction bounds its excerpts separately according to its prompt budget. `MEMORY.md` is meant to be size-bounded by consolidation, but entries appended directly by `memory_save` are not. Without a cap on the excerpts, files can grow beyond the model's input window and keep flush and consolidation from succeeding.
 
 <span id="enable-compaction" />
 
@@ -100,7 +116,7 @@ Common options:
 | `triggerTokens` | `0` | Trigger by estimated tokens; `0` = dynamic, based on the budget left for conversation history in the final model request |
 | `keepMessages` | `20` | Number of tail messages to keep |
 | `keepTokens` | `-1` | `-1` = dynamic (based on the remaining conversation budget in the final model request); `0` = use `keepMessages`; `>0` = fixed token budget, overriding `keepMessages` |
-| `flushBeforeCompact` | `true` | Extract new facts to the daily log before compacting (path 2) |
+| `flushBeforeCompact` | `true` | Pre-compaction extraction in legacy mode; native mode retains originals in the journal |
 | `summaryPrompt` | see `DEFAULT_SUMMARY_PROMPT` | Path-3 summary prompt (must contain `{messages}`) |
 | `model` | `null` (uses the agent's primary model) | Dedicated model for the compaction summarization call |
 
@@ -121,13 +137,13 @@ CompactionConfig.builder()
 
 ## Customizing the memory pipeline: `MemoryConfig`
 
-`MemoryConfig` is the single place to configure flush / consolidation prompts, throttling, retention, and the per-call flush trigger. Every field has a default; not calling `.memory(...)` reproduces the historical behaviour bit-for-bit.
+`MemoryConfig` is the single place to configure flush / consolidation prompts, throttling, retention, and the per-call flush trigger. Every field has a default.
 
 Per-call flush and background consolidation have independent throttle windows. In both cases, the first eligible `call()` runs the work immediately; a minimum gap limits only subsequent runs and is not an initial delay.
 
 ### Example 1: throttle per-call flush to save tokens
 
-A flush LLM call after every agent invocation can add up on long sessions. Throttle it to at most once every 10 minutes:
+Each eligible invocation consumes unextracted messages, using multiple model calls when needed. Set the trigger interval to 10 minutes:
 
 ```java
 HarnessAgent.builder()
@@ -140,7 +156,7 @@ HarnessAgent.builder()
 
 Notes:
 
-- `THROTTLED` only affects **path 1** (per-call flush). The flush embedded in compaction (path 2) and the overflow flush (path 3) still fire on their own triggers — compaction is rare, so those two are infrequent by construction.
+- `THROTTLED` affects per-call extraction. Only legacy mode retains separate compaction and overflow flushes.
 - The first eligible call flushes immediately; `Duration.ofMinutes(10)` limits only later per-call flushes.
 - **Native history is unaffected**: flush throttling does not disable Thread journal, history search or checkpoint recovery.
 
@@ -152,7 +168,7 @@ Notes:
     .build())
 ```
 
-Now flush only happens when compaction does (same cost as raw compaction).
+Native mode stops automatic extraction while preserving source messages. Legacy mode can still flush before compaction.
 
 > To turn off flush **and** background maintenance use `.disableMemoryHooks()`; `flushTrigger(NEVER)` only stops the per-call flush — background consolidation still runs.
 
@@ -222,6 +238,7 @@ HarnessAgent.builder()
 | `consolidationMinGap` | `30 min` | Gap between background maintenance runs; the first eligible call runs immediately |
 | `dailyFileRetentionDays` | `90` | Days before a daily log moves to `memory/archive/` |
 | `flushTrigger` | `FlushTrigger.always()` | `ALWAYS` / `NEVER` / `THROTTLED(Duration)` |
+| `flushTimeout` | `2 min` | Total time per trigger, including journal selection, extraction, and serial admission across all batches |
 
 ## Large tool-result offloading
 

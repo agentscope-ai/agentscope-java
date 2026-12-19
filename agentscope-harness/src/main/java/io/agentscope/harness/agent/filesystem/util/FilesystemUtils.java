@@ -34,6 +34,18 @@ import java.util.Set;
  */
 public final class FilesystemUtils {
 
+    /** Directory name reserved for local journal and conditional write internals. */
+    public static final String RUNTIME_DIRECTORY = ".agentscope-runtime";
+
+    /** Tests path components, not filename suffixes. The input uses slash separators. */
+    public static boolean isRuntimePath(String path) {
+        if (path == null) return false;
+        for (String part : path.split("/")) {
+            if (RUNTIME_DIRECTORY.equalsIgnoreCase(part)) return true;
+        }
+        return false;
+    }
+
     /**
      * Comparable key for a listed entry: separators unified, leading {@code ./} and leading or
      * trailing slashes dropped. Layers spell the same entry differently -- a virtual layer reports
