@@ -651,6 +651,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             scope.loadedContextSize);
                             if (written != AgentStateStore.UNVERSIONED)
                                 scope.loadedVersion = written;
+                            scope.loadedContextSize = scope.state.getContext().size();
                         })
                 .subscribeOn(JournalSchedulers.commits());
     }
@@ -2615,6 +2616,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     final class CallExecution {
         private static final String PERMISSION_DENIED_BY_USER = "Permission denied by user";
         private static final String PERMISSION_DENIED_BY_RULES = "Permission denied by rules";
+        private static final String EXTERNAL_TOOL_WAITS_METADATA = "agentscope_external_tool_waits";
         private static final String OUTPUT_LIMIT_TOOL_ARGUMENTS =
                 "Tool call not executed: the response stopped at its output token limit before"
                         + " complete arguments could be parsed. Do not repeat the same large"
@@ -2945,8 +2947,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 List<ToolUseBlock> originalBatch =
                         MessageUtils.extractRecentToolCalls(state.contextMutable(), getName());
                 String externalReplyId =
-                        resolvePendingRequestReplyId(
-                                Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
+                        resolveExternalRequestReplyId(
+                                recorder,
+                                providedResults.stream()
+                                        .map(ToolResultBlock::getId)
+                                        .collect(Collectors.toSet()));
                 List<Map.Entry<ToolUseBlock, ToolResultBlock>> externalPairs =
                         pairProvidedToolResults(pendingBatch, providedResults);
                 boolean returnDirectResume =
@@ -3117,12 +3122,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * metadata there lets the next call recover it from session state.
          */
         private void persistPendingRequestReplyId(String metadataKey, String replyId) {
+            persistPendingRequestMetadata(Map.of(metadataKey, replyId));
+        }
+
+        private void persistPendingRequestMetadata(Map<String, Object> requestMetadata) {
             Msg lastAssistant = MessageUtils.lastAssistantMessage(state.contextMutable());
             if (lastAssistant == null) {
                 return;
             }
             Map<String, Object> metadata = new HashMap<>(lastAssistant.getMetadata());
-            metadata.put(metadataKey, replyId);
+            metadata.putAll(requestMetadata);
             MessageUtils.replaceLastMessageByRole(
                     state.contextMutable(),
                     MsgRole.ASSISTANT,
@@ -3130,16 +3139,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         /** Remove HITL correlation metadata after the resume payload is accepted. */
-        private void clearPendingRequestReplyId(String metadataKey) {
+        private void clearPendingRequestReplyId(String... metadataKeys) {
             Msg lastAssistant = MessageUtils.lastAssistantMessage(state.contextMutable());
             if (lastAssistant == null || lastAssistant.getMetadata() == null) {
                 return;
             }
-            if (!lastAssistant.getMetadata().containsKey(metadataKey)) {
-                return;
-            }
             Map<String, Object> metadata = new HashMap<>(lastAssistant.getMetadata());
-            metadata.remove(metadataKey);
+            if (!metadata.keySet().removeAll(List.of(metadataKeys))) return;
             MessageUtils.replaceLastMessageByRole(
                     state.contextMutable(),
                     MsgRole.ASSISTANT,
@@ -3319,6 +3325,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 event.withExecution(executionIdentity);
             InvocationRecorder recorder = InvocationRecorder.from(rc);
             if (recorder != null) recorder.observe(event);
+            notifyEventObservers(event);
+        }
+
+        private void notifyEventObservers(AgentEvent event) {
             for (MiddlewareBase middleware :
                     middlewaresAt(MiddlewareBase.ExtensionPoint.ON_AGENT_EVENT)) {
                 try {
@@ -3419,25 +3429,69 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 + ", Pending: "
                                 + pendingIds);
             }
+            var recorder = InvocationRecorder.from(rc);
+            String replyId = resolveExternalRequestReplyId(recorder, providedIds);
+            if (replyId.isEmpty()) {
+                if (recorder == null) {
+                    state.contextMutable().addAll(msgsToPersist);
+                    return;
+                }
+                List<ToolResultBlock> recordedExternal =
+                        results.stream()
+                                .filter(r -> recorder.initialExternalRequest(r.getId()) != null)
+                                .toList();
+                synchronized (recorder) {
+                    state.contextMutable().addAll(msgsToPersist);
+                    if (recordedExternal.isEmpty()) {
+                        recorder.captureState(state, "external_results_applied");
+                    } else {
+                        var resolved = new ExternalExecutionResultEvent("", recordedExternal);
+                        resolved.withExecution(executionIdentity);
+                        recorder.captureExternalResults(state, resolved);
+                    }
+                }
+                return;
+            }
+            var event = new ExternalExecutionResultEvent(replyId, results);
+            event.withExecution(executionIdentity);
+            if (recorder == null) {
+                addExternalResults(msgsToPersist, providedIds);
+            } else {
+                synchronized (recorder) {
+                    addExternalResults(msgsToPersist, providedIds);
+                    recorder.captureExternalResults(state, event);
+                }
+            }
+            notifyEventObservers(event);
+            if (publishResultEvent) {
+                emitEvent(event);
+            }
+        }
+
+        private String resolveExternalRequestReplyId(
+                InvocationRecorder recorder, Set<String> providedIds) {
             String replyId =
                     resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
-            if (!replyId.isEmpty()) {
-                ExternalExecutionResultEvent event =
-                        new ExternalExecutionResultEvent(replyId, results);
-                // A gate defers only the public emission of a returnDirect resume: the journal
-                // must record the supplied results whatever the verdict turns out to be.
-                if (publishResultEvent) {
-                    publishEvent(event);
-                } else {
-                    recordEvent(event);
+            if (!replyId.isEmpty() || recorder == null) {
+                return replyId;
+            }
+            for (String id : providedIds) {
+                String recorded = recorder.initialExternalReplyId(id);
+                if (!recorded.isEmpty()) {
+                    return recorded;
                 }
-                clearPendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
+            }
+            return "";
+        }
+
+        private void addExternalResults(List<Msg> msgsToPersist, Set<String> providedIds) {
+            if (awaitingExternalResults().stream()
+                    .allMatch(call -> providedIds.contains(call.getId()))) {
+                clearPendingRequestReplyId(
+                        Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID,
+                        EXTERNAL_TOOL_WAITS_METADATA);
             }
             state.contextMutable().addAll(msgsToPersist);
-            // Capture the acting continuation before the next iteration advances its Step.
-            // The host commits this checkpoint with result application, never just receipt.
-            var recorder = InvocationRecorder.from(rc);
-            if (recorder != null) recorder.captureState(state, "external_results_applied");
         }
 
         /**
@@ -3543,11 +3597,59 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         /**
-         * Resume entry point when pending tool calls remain from a previous turn:
-         * jumps directly into the acting phase without another reasoning step.
+         * Resume pending local tools, or keep waiting for external calls already dispatched.
          */
         private Mono<Msg> resumeAgent() {
+            List<ToolUseBlock> awaiting = awaitingExternalResults();
+            if (!awaiting.isEmpty()) {
+                return Mono.just(
+                        buildSuspendedMsg(
+                                awaiting.stream().map(this::restoreSuspendedTool).toList()));
+            }
             return runLoop(new ActingStep(lastSessionIteration));
+        }
+
+        private List<ToolUseBlock> awaitingExternalResults() {
+            List<ToolUseBlock> pending =
+                    MessageUtils.extractPendingToolCalls(state.contextMutable(), getName());
+            InvocationRecorder recorder = InvocationRecorder.from(rc);
+            if (recorder != null) {
+                return pending.stream()
+                        .map(call -> recorder.initialExternalRequest(call.getId()))
+                        .filter(Objects::nonNull)
+                        .toList();
+            }
+            if (resolvePendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID)
+                    .isEmpty()) return List.of();
+            Map<?, ?> saved = savedExternalToolWaits();
+            return pending.stream().filter(call -> saved.containsKey(call.getId())).toList();
+        }
+
+        private Map<?, ?> savedExternalToolWaits() {
+            Msg request = MessageUtils.lastAssistantMessage(state.contextMutable());
+            Object saved =
+                    request == null
+                            ? null
+                            : request.getMetadata().get(EXTERNAL_TOOL_WAITS_METADATA);
+            return saved instanceof Map<?, ?> waits ? waits : Map.of();
+        }
+
+        private Map.Entry<ToolUseBlock, ToolResultBlock> restoreSuspendedTool(ToolUseBlock call) {
+            InvocationRecorder recorder = InvocationRecorder.from(rc);
+            if (recorder != null) {
+                ToolResultBlock result = recorder.initialExternalSuspension(call.getId());
+                if (result != null) return Map.entry(call, result);
+            }
+            Object value = savedExternalToolWaits().get(call.getId());
+            if (value != null) {
+                ExternalToolWait wait =
+                        value instanceof ExternalToolWait typed
+                                ? typed
+                                : JsonUtils.getJsonCodec()
+                                        .convertValue(value, ExternalToolWait.class);
+                return Map.entry(wait.call(), wait.result());
+            }
+            return Map.entry(call, ToolResultBlock.suspended(call));
         }
 
         private int lastSessionIteration;
@@ -4498,8 +4600,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
                                 if (successPairs.isEmpty()) {
                                     if (!pendingPairs.isEmpty()) {
-                                        return Mono.just(
-                                                new LoopDone(buildSuspendedMsg(pendingPairs)));
+                                        return publishExternalExecutionRequest(
+                                                        replyId, pendingPairs)
+                                                .thenReturn(
+                                                        new LoopDone(
+                                                                buildSuspendedMsg(pendingPairs)));
                                     }
                                     return Mono.just(new ReasoningStep(iter + 1, false));
                                 }
@@ -4550,10 +4655,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     }
 
                                                     if (!pendingPairs.isEmpty()) {
-                                                        return Mono.just(
-                                                                new LoopDone(
-                                                                        buildSuspendedMsg(
-                                                                                pendingPairs)));
+                                                        return publishExternalExecutionRequest(
+                                                                        replyId, pendingPairs)
+                                                                .thenReturn(
+                                                                        new LoopDone(
+                                                                                buildSuspendedMsg(
+                                                                                        pendingPairs)));
                                                     }
 
                                                     return Mono.just(
@@ -4617,6 +4724,70 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 finalAnswerGateEngine.publishEvent(event);
                                 return Mono.just(event);
                             });
+        }
+
+        private Mono<Void> publishExternalExecutionRequest(
+                String replyId, List<Map.Entry<ToolUseBlock, ToolResultBlock>> pendingPairs) {
+            return Mono.defer(
+                    () -> {
+                        List<ToolUseBlock> suspendedCalls =
+                                persistExternalExecutionRequest(replyId, pendingPairs);
+                        if (suspendedCalls.isEmpty()) {
+                            return Mono.empty();
+                        }
+                        var external = new RequireExternalExecutionEvent(replyId, suspendedCalls);
+                        if (external.getSource() == null || external.getSource().isBlank()) {
+                            external.withExecution(executionIdentity);
+                        }
+                        InvocationRecorder recorder = InvocationRecorder.from(rc);
+                        if (recorder != null) {
+                            return Mono.defer(
+                                            () -> {
+                                                recorder.captureExternalRequest(state, external);
+                                                return recorder.flush();
+                                            })
+                                    .doOnError(
+                                            error ->
+                                                    clearPendingRequestReplyId(
+                                                            Msg
+                                                                    .METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID,
+                                                            EXTERNAL_TOOL_WAITS_METADATA))
+                                    .then(
+                                            mirrorMainThreadState(this)
+                                                    .onErrorResume(
+                                                            mirrorFailure -> {
+                                                                log.warn(
+                                                                        "Failed to mirror external"
+                                                                                + " execution"
+                                                                                + " request to"
+                                                                                + " standalone"
+                                                                                + " state store"
+                                                                                + " after journal"
+                                                                                + " commit",
+                                                                        mirrorFailure);
+                                                                return Mono.empty();
+                                                            }))
+                                    .then(
+                                            Mono.fromRunnable(
+                                                    () -> {
+                                                        notifyEventObservers(external);
+                                                        emitEvent(external);
+                                                    }));
+                        }
+                        return saveStoredState(this)
+                                .doOnError(
+                                        error ->
+                                                clearPendingRequestReplyId(
+                                                        Msg
+                                                                .METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID,
+                                                        EXTERNAL_TOOL_WAITS_METADATA))
+                                .then(
+                                        Mono.fromRunnable(
+                                                () -> {
+                                                    notifyEventObservers(external);
+                                                    emitEvent(external);
+                                                }));
+                    });
         }
 
         private Flux<AgentEvent> gateToolPlan(
@@ -4897,21 +5068,6 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                                             ungranted,
                                                                                             deniedEntries,
                                                                                             results));
-                                                                            List<ToolUseBlock>
-                                                                                    suspendedCalls =
-                                                                                            getSuspendedToolCalls(
-                                                                                                    results);
-                                                                            if (!suspendedCalls
-                                                                                    .isEmpty()) {
-                                                                                persistPendingRequestReplyId(
-                                                                                        Msg
-                                                                                                .METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID,
-                                                                                        replyId);
-                                                                                sink.next(
-                                                                                        new RequireExternalExecutionEvent(
-                                                                                                replyId,
-                                                                                                suspendedCalls));
-                                                                            }
                                                                             sink.complete();
                                                                         },
                                                                         sink::error);
@@ -5171,12 +5327,27 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             return merged;
         }
 
-        private List<ToolUseBlock> getSuspendedToolCalls(
-                List<Map.Entry<ToolUseBlock, ToolResultBlock>> results) {
-            return results.stream()
-                    .filter(entry -> entry.getValue().isSuspended())
-                    .map(Map.Entry::getKey)
-                    .toList();
+        private record ExternalToolWait(ToolUseBlock call, ToolResultBlock result) {}
+
+        private List<ToolUseBlock> persistExternalExecutionRequest(
+                String replyId, List<Map.Entry<ToolUseBlock, ToolResultBlock>> results) {
+            List<ToolUseBlock> calls = new ArrayList<>();
+            Map<String, ExternalToolWait> waits = new HashMap<>();
+            boolean stateOnly = InvocationRecorder.from(rc) == null;
+            for (var entry : results) {
+                if (!entry.getValue().isSuspended()) continue;
+                ToolUseBlock call = entry.getKey();
+                calls.add(call);
+                if (stateOnly)
+                    waits.put(call.getId(), new ExternalToolWait(call, entry.getValue()));
+            }
+            if (!calls.isEmpty()) {
+                Map<String, Object> request = new HashMap<>();
+                request.put(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID, replyId);
+                if (stateOnly) request.put(EXTERNAL_TOOL_WAITS_METADATA, Map.copyOf(waits));
+                persistPendingRequestMetadata(request);
+            }
+            return calls;
         }
 
         /**
