@@ -63,13 +63,17 @@ AgentScope currently ships these built-in tools:
 | Tool | Description | Read-only |
 |------|-------------|-----------|
 | `TodoTools.todoWrite` | Maintain a structured task list for the current session (full-list-replace semantics; `todo_write` returns an immutable short receipt while `todoWrite(...)` preserves rendered checklist output) | no |
+| `PowerShellTool` | Execute PowerShell commands with cached `pwsh` → `powershell.exe` detection, UTF-16LE `-EncodedCommand` execution, and CLIXML stderr decoding (`ASK` permission by default) | no |
 
 Usage:
 
 ```java
 Toolkit toolkit = new Toolkit();
 toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
+toolkit.registerTool(new io.agentscope.core.tool.coding.PowerShellTool());
 ```
+
+`PowerShellTool` runs commands in the current directory by default. Pass a working directory or an explicit PowerShell executable when the local shell is configured elsewhere; otherwise it detects `pwsh` and falls back to `powershell.exe`. The three-argument constructor also accepts a `maxOutputChars` cap (`null` keeps the full output).
 
 
 <Note>
@@ -567,6 +571,8 @@ ReActAgent agent =
 ```
 
 - **`HarnessAgent`** — the harness module ships workspace-aware shell and file tools (`execute`, `read_file`, `write_file`, etc.) out of the box; no extra registration needed.
+
+For `ReActAgent` toolkits whose skills run PowerShell scripts, also register `PowerShellTool` (`io.agentscope.core.tool.coding.PowerShellTool`).
 
 ### Skill + ToolGroup: on-demand tool disclosure
 
