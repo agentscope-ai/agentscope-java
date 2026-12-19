@@ -222,4 +222,48 @@ public class H2Dialect extends AbstractJdbcDialect {
     public boolean supports(DatabaseMetaData metaData) throws SQLException {
         return metaData.getDatabaseProductName().toLowerCase(Locale.ROOT).contains("h2");
     }
+
+    @Override
+    public String durableName() {
+        return "h2";
+    }
+
+    @Override
+    public boolean durableShared() {
+        return false;
+    }
+
+    @Override
+    public String durableClock() {
+        return "DATEDIFF('MILLISECOND',TIMESTAMP WITH TIME ZONE '1970-01-01"
+                + " 00:00:00+00',CURRENT_TIMESTAMP)";
+    }
+
+    @Override
+    public String durableOrderedKey(String key) {
+        return "STRINGTOUTF8(" + key + ")";
+    }
+
+    @Override
+    public String durableBound() {
+        return "STRINGTOUTF8(?)";
+    }
+
+    @Override
+    public String durablePartSql() {
+        return "MERGE INTO durable_parts(record_key,part_key,payload) KEY(record_key,part_key)"
+                + " VALUES (?,?,?)";
+    }
+
+    @Override
+    public String durableWorkSql() {
+        return "MERGE INTO durable_work(queue,record_key,work_id,ready_at,payload)"
+                + " KEY(queue,record_key,work_id) VALUES (?,?,?,?,?)";
+    }
+
+    @Override
+    public String durableInsertSql() {
+        // H2 locks an existing row and updates only the supplied column, preserving payload.
+        return "MERGE INTO durable_records(record_key) KEY(record_key) VALUES (?)";
+    }
 }

@@ -255,7 +255,7 @@ public class MysqlDialect extends AbstractJdbcDialect {
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next() && rs.getInt(1) == 1) {
                         log.debug("[mysql-lock] Acquired: {}", normalized);
-                        return new MysqlLease(conn, normalized);
+                        return MysqlLease.acquire(conn, normalized);
                     }
                 }
             } catch (Exception e) {
@@ -306,6 +306,11 @@ public class MysqlDialect extends AbstractJdbcDialect {
         private final Connection conn;
         private final String lockName;
 
+        // Keep the optional Harness lease implementation out of dialect class verification.
+        static SandboxLease acquire(Connection conn, String lockName) {
+            return new MysqlLease(conn, lockName);
+        }
+
         MysqlLease(Connection conn, String lockName) {
             this.conn = conn;
             this.lockName = lockName;
@@ -333,5 +338,64 @@ public class MysqlDialect extends AbstractJdbcDialect {
     public boolean supports(DatabaseMetaData metaData) throws SQLException {
         String name = metaData.getDatabaseProductName().toLowerCase(Locale.ROOT);
         return name.contains("mysql") || name.contains("mariadb");
+    }
+
+    @Override
+    public String durableName() {
+        return "mysql";
+    }
+
+    @Override
+    public String durableClock() {
+        return "CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)";
+    }
+
+    @Override
+    public String durableInsertSql() {
+        return "INSERT INTO durable_records(record_key) VALUES (?) ON DUPLICATE KEY UPDATE"
+                + " record_key=record_key";
+    }
+
+    @Override
+    public String durablePartSql() {
+        return "INSERT INTO durable_parts(record_key,part_key,payload) VALUES (?,?,?) ON DUPLICATE"
+                + " KEY UPDATE payload=VALUES(payload)";
+    }
+
+    @Override
+    public String durableWorkSql() {
+        return "INSERT INTO durable_work(queue,record_key,work_id,ready_at,payload) VALUES"
+                + " (?,?,?,?,?) ON DUPLICATE KEY UPDATE"
+                + " ready_at=VALUES(ready_at),payload=VALUES(payload)";
+    }
+
+    @Override
+    public java.util.Map<String, java.util.List<String>> durableTableDdls() {
+        // 512 UTF-16 code units need at most 1536 UTF-8 bytes. The three work keys together
+        // exceed InnoDB's 3072-byte index limit, so index a digest of the full framed identity.
+        return java.util.Map.of(
+                "durable_records",
+                        java.util.List.of(
+                                "CREATE TABLE IF NOT EXISTS durable_records (record_key"
+                                        + " VARBINARY(1536) PRIMARY KEY, payload LONGTEXT)"
+                                        + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"),
+                "durable_parts",
+                        java.util.List.of(
+                                "CREATE TABLE IF NOT EXISTS durable_parts (record_key"
+                                    + " VARBINARY(1536) NOT NULL, part_key VARBINARY(1536) NOT"
+                                    + " NULL, payload LONGTEXT NOT NULL, PRIMARY"
+                                    + " KEY(record_key,part_key)) ENGINE=InnoDB ROW_FORMAT=DYNAMIC"
+                                    + " DEFAULT CHARSET=utf8mb4"),
+                "durable_work",
+                        java.util.List.of(
+                                "CREATE TABLE IF NOT EXISTS durable_work (queue VARBINARY(768) NOT"
+                                    + " NULL, record_key VARBINARY(1536) NOT NULL, work_id"
+                                    + " VARBINARY(1536) NOT NULL, ready_at BIGINT NOT NULL, payload"
+                                    + " LONGTEXT NOT NULL, identity_key BINARY(32) GENERATED ALWAYS"
+                                    + " AS (UNHEX(SHA2(CONCAT_WS(':',HEX(queue),HEX(record_key),HEX(work_id)),256)))"
+                                    + " STORED, UNIQUE KEY durable_work_identity(identity_key),"
+                                    + " INDEX durable_work_ready(queue,ready_at), INDEX"
+                                    + " durable_work_scoped_ready(queue,record_key,ready_at))"
+                                    + " ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4"));
     }
 }
