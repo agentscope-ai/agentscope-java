@@ -15,24 +15,99 @@
  */
 package io.agentscope.extensions.scheduler.quartz;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
+import io.agentscope.core.hook.Hook;
+import io.agentscope.core.hook.HookEvent;
 import io.agentscope.extensions.scheduler.ScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
+import java.lang.management.ManagementFactory;
+import java.util.List;
+import java.util.Properties;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.quartz.CronTrigger;
+import org.quartz.JobBuilder;
+import org.quartz.JobExecutionContext;
+import org.quartz.JobExecutionException;
+import org.quartz.JobKey;
+import org.quartz.Scheduler;
+import org.quartz.SimpleTrigger;
+import org.quartz.Trigger;
+import org.quartz.Trigger.TriggerState;
+import org.quartz.TriggerBuilder;
+import org.quartz.TriggerKey;
+import org.quartz.impl.StdSchedulerFactory;
+import org.quartz.listeners.JobListenerSupport;
+import reactor.core.publisher.Mono;
 
-@Timeout(10)
+@Timeout(20)
 class QuartzFixedDelayIntegrationTest {
 
+    private static final String TASK = "FixedDelayAgent";
+    private static final String CRON = "0/1 * * * * ?";
+    private static final long DELAY_MS = 200;
+
+    private final LinkedBlockingQueue<Outcome> outcomes = new LinkedBlockingQueue<>();
+    private Scheduler quartz;
     private QuartzAgentScheduler scheduler;
 
     @BeforeEach
-    void setUp() {
-        scheduler = QuartzAgentScheduler.builder().autoStart(true).build();
+    void setUp() throws Exception {
+        String schedulerId = "fixed-delay-" + UUID.randomUUID();
+        Properties props = new Properties();
+        props.setProperty("org.quartz.scheduler.instanceName", schedulerId);
+        props.setProperty("org.quartz.threadPool.threadCount", "2");
+        quartz = new StdSchedulerFactory(props).getScheduler();
+        scheduler =
+                QuartzAgentScheduler.builder()
+                        .scheduler(quartz)
+                        .schedulerId(schedulerId)
+                        .autoStart(false)
+                        .build();
+        quartz.getListenerManager()
+                .addJobListener(
+                        new JobListenerSupport() {
+                            @Override
+                            public String getName() {
+                                return "fixed-delay-outcomes";
+                            }
+
+                            @Override
+                            public void jobWasExecuted(
+                                    JobExecutionContext context, JobExecutionException error) {
+                                outcomes.add(
+                                        new Outcome(
+                                                context.getFireInstanceId(),
+                                                context.getTrigger().getKey(),
+                                                context.getRefireCount(),
+                                                error));
+                            }
+                        });
     }
 
     @AfterEach
@@ -45,38 +120,538 @@ class QuartzFixedDelayIntegrationTest {
     }
 
     @Test
-    void testFixedDelayReschedulesAndRunsMultipleTimes() throws InterruptedException {
-        RuntimeAgentConfig agentConfig =
-                RuntimeAgentConfig.builder()
-                        .name("FDIntegrationAgent")
-                        .modelConfig(new StubModelConfig())
-                        .sysPrompt("test")
-                        .build();
-
-        ScheduleConfig scheduleConfig =
-                ScheduleConfig.builder().fixedDelay(100L).initialDelay(10L).build();
-
-        ScheduleAgentTask task = scheduler.schedule(agentConfig, scheduleConfig);
-
-        QuartzScheduleAgentTask qt = (QuartzScheduleAgentTask) task;
-
+    void testFixedDelayReschedulesAndRunsMultipleTimes() throws Exception {
+        ScheduleAgentTask task = scheduleFixedDelay(new StubModelConfig(), "test");
         try {
-            long start = System.currentTimeMillis();
-            long timeoutMs = 5000;
-            long count = 0;
-            while (System.currentTimeMillis() - start < timeoutMs) {
-                count = qt.getExecutionCount();
-                if (count >= 2) {
+            quartz.start();
+            assertNull(nextOutcome().error());
+            assertNull(nextOutcome().error());
+        } finally {
+            task.cancel();
+        }
+    }
+
+    @Test
+    void manualFiringDoesNotStartAnotherFixedDelayWhilePaused() throws Exception {
+        var runs = new AtomicInteger();
+        var task = scheduleFixedDelay(new StubModelConfig(runs::incrementAndGet), "test");
+        try {
+            var scheduled = quartz.getTriggersOfJob(task.getJobKey()).get(0).getKey();
+            assertTrue(scheduler.pause(TASK));
+            quartz.triggerJob(task.getJobKey());
+            quartz.start();
+            var manual = nextOutcome();
+            assertNull(manual.error());
+            assertNotEquals(scheduled, manual.trigger());
+            assertEquals(1, runs.get());
+            assertNull(outcomes.poll(DELAY_MS * 2, TimeUnit.MILLISECONDS));
+            assertEquals(TriggerState.PAUSED, scheduler.getStatus(TASK));
+
+            assertTrue(scheduler.resume(TASK));
+            assertEquals(scheduled, nextOutcome().trigger());
+        } finally {
+            task.cancel();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void namedControlsWithQueuedOneShot(boolean cron, boolean keepRecurring) throws Exception {
+        var config =
+                cron
+                        ? ScheduleConfig.builder().cron(CRON).build()
+                        : ScheduleConfig.builder().fixedRate(DELAY_MS).build();
+        var task =
+                (QuartzScheduleAgentTask)
+                        scheduler.schedule(config(new StubModelConfig(), "test"), config);
+        var jobKey = task.getJobKey();
+        var recurringKey = TriggerKey.triggerKey(jobKey.getName(), jobKey.getGroup());
+        if (!keepRecurring) {
+            assertTrue(quartz.unscheduleJob(recurringKey));
+            assertTrue(quartz.getJobDetail(jobKey).isDurable());
+        }
+        quartz.triggerJob(jobKey);
+        var triggers = quartz.getTriggersOfJob(jobKey);
+        assertEquals(keepRecurring ? 2 : 1, triggers.size());
+        var manual =
+                triggers.stream()
+                        .map(Trigger::getKey)
+                        .filter(key -> !recurringKey.equals(key))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(
+                0,
+                assertInstanceOf(SimpleTrigger.class, quartz.getTrigger(manual))
+                        .getRepeatInterval());
+
+        var normal = keepRecurring ? TriggerState.NORMAL : TriggerState.NONE;
+        var paused = keepRecurring ? TriggerState.PAUSED : TriggerState.NONE;
+        assertAll(
+                () -> assertEquals(normal, scheduler.getStatus(TASK)),
+                () -> {
+                    assertTrue(scheduler.pause(TASK));
+                    assertEquals(TriggerState.NORMAL, quartz.getTriggerState(manual));
+                    assertEquals(paused, scheduler.getStatus(TASK));
+                },
+                () -> {
+                    assertTrue(scheduler.resume(TASK));
+                    assertEquals(TriggerState.NORMAL, quartz.getTriggerState(manual));
+                    assertEquals(normal, scheduler.getStatus(TASK));
+                });
+        var controller = newController(quartz);
+        try {
+            var restored = controller.getScheduledAgent(TASK).getScheduleConfig();
+            if (keepRecurring && cron) {
+                assertEquals(CRON, restored.getCronExpression());
+            } else if (keepRecurring) {
+                assertEquals(DELAY_MS, restored.getFixedRate());
+            }
+        } finally {
+            controller.shutdown(false);
+        }
+    }
+
+    @Test
+    void namedControlsFindLegacyFixedDelaySuccessor() throws Exception {
+        var jobKey = JobKey.jobKey(TASK, "agentscope-quartz");
+        var successor = TriggerKey.triggerKey("legacy-successor", jobKey.getGroup());
+        quartz.scheduleJob(
+                JobBuilder.newJob(AgentQuartzJob.class)
+                        .withIdentity(jobKey)
+                        .storeDurably(true)
+                        .usingJobData("fixedDelay", DELAY_MS)
+                        .build(),
+                TriggerBuilder.newTrigger().withIdentity(successor).build());
+
+        assertEquals(TriggerState.NORMAL, scheduler.getStatus(TASK));
+        assertTrue(scheduler.pause(TASK));
+        assertEquals(TriggerState.PAUSED, scheduler.getStatus(TASK));
+        assertTrue(scheduler.resume(TASK));
+        assertEquals(TriggerState.NORMAL, scheduler.getStatus(TASK));
+    }
+
+    @Test
+    void testFixedDelayContinuesAfterFailedExecution() throws Exception {
+        var attempts = new AtomicInteger();
+        var model =
+                new StubModelConfig(
+                        () -> {
+                            if (attempts.incrementAndGet() == 1) {
+                                throw new IllegalArgumentException("Model unavailable");
+                            }
+                        });
+        var task = scheduleFixedDelay(model, "test");
+        try {
+            quartz.start();
+            var first = nextOutcome();
+            assertNotNull(first.error());
+            assertInstanceOf(IllegalArgumentException.class, first.error().getCause());
+            assertFalse(first.error().refireImmediately());
+            var second = nextOutcome();
+            assertNull(second.error());
+            assertEquals(0, second.refireCount());
+            assertNotEquals(first.fireId(), second.fireId());
+            assertNotEquals(first.trigger(), second.trigger());
+        } finally {
+            task.cancel();
+        }
+    }
+
+    @Test
+    void failedRunDoesNotReplaceNewScheduleAfterCancellation() throws Exception {
+        var model = new BlockedFailure();
+        var replacementRan = new CountDownLatch(1);
+        var oldTask = scheduleFixedDelay(model.config(), "test");
+        try {
+            quartz.start();
+            assertTrue(model.started.await(5, TimeUnit.SECONDS));
+            assertTrue(scheduler.cancel(TASK));
+            scheduler.schedule(
+                    config(new StubModelConfig(replacementRan::countDown), "test"),
+                    ScheduleConfig.builder().cron(CRON).build());
+            model.finish.countDown();
+
+            var key = oldTask.getJobKey();
+            var trigger = quartz.getTrigger(TriggerKey.triggerKey(key.getName(), key.getGroup()));
+            assertEquals(CRON, assertInstanceOf(CronTrigger.class, trigger).getCronExpression());
+            assertTrue(replacementRan.await(5, TimeUnit.SECONDS), "replacement cron must fire");
+        } finally {
+            model.finish.countDown();
+            scheduler.cancel(TASK);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true"})
+    void namedControlsFollowReplacementInSharedQuartzStore(
+            boolean oldFixedDelay, boolean newFixedDelay) throws Exception {
+        var oldTask =
+                (QuartzScheduleAgentTask)
+                        scheduler.schedule(
+                                config(new StubModelConfig(), "old"),
+                                oldFixedDelay
+                                        ? ScheduleConfig.builder().fixedDelay(DELAY_MS).build()
+                                        : ScheduleConfig.builder().fixedRate(DELAY_MS).build());
+        var oldKey = quartz.getTriggersOfJob(oldTask.getJobKey()).get(0).getKey();
+        var controller =
+                QuartzAgentScheduler.builder()
+                        .scheduler(quartz)
+                        .schedulerId("replacement-" + UUID.randomUUID())
+                        .autoStart(false)
+                        .build();
+        try {
+            assertTrue(controller.cancel(TASK));
+            var runs = new AtomicInteger();
+            var replacement =
+                    controller.schedule(
+                            config(new StubModelConfig(runs::incrementAndGet), "replacement"),
+                            newFixedDelay
+                                    ? ScheduleConfig.builder().fixedDelay(DELAY_MS).build()
+                                    : ScheduleConfig.builder().fixedRate(DELAY_MS).build());
+            var key = quartz.getTriggersOfJob(oldTask.getJobKey()).get(0).getKey();
+            assertNotEquals(oldKey.getGroup(), key.getGroup());
+            assertSame(oldTask, scheduler.getScheduledAgent(TASK));
+            assertEquals(TriggerState.NORMAL, scheduler.getStatus(TASK));
+            assertTrue(scheduler.pause(TASK));
+            assertEquals(TriggerState.PAUSED, quartz.getTriggerState(key));
+            assertEquals(TriggerState.PAUSED, scheduler.getStatus(TASK));
+            assertTrue(scheduler.resume(TASK));
+            assertEquals(TriggerState.NORMAL, quartz.getTriggerState(key));
+            assertEquals(TriggerState.NORMAL, scheduler.getStatus(TASK));
+            assertFalse(quartz.getPausedTriggerGroups().contains(oldKey.getGroup()));
+            assertSame(oldTask, scheduler.getScheduledAgent(TASK));
+            assertSame(replacement, controller.getScheduledAgent(TASK));
+            scheduler.rescheduleNextFixedDelay(oldTask, oldKey, DELAY_MS);
+            assertEquals(
+                    List.of(key),
+                    quartz.getTriggersOfJob(oldTask.getJobKey()).stream()
+                            .map(trigger -> trigger.getKey())
+                            .toList());
+            quartz.start();
+            var first = nextOutcome();
+            assertEquals(key, first.trigger());
+            assertNull(first.error());
+            assertNull(nextOutcome().error());
+            assertTrue(runs.get() > 0);
+            assertTrue(scheduler.pause(TASK));
+            assertTrue(scheduler.cancel(TASK));
+            assertFalse(quartz.checkExists(oldTask.getJobKey()));
+            assertFalse(quartz.getPausedTriggerGroups().contains(key.getGroup()));
+            assertFalse(scheduler.cancel(TASK));
+        } finally {
+            controller.cancel(TASK);
+            controller.shutdown(false);
+        }
+    }
+
+    @Test
+    void ownerCanRescheduleAfterAnotherControllerDeletesItsJob() throws Exception {
+        var oldTask = scheduleFixedDelay(new StubModelConfig(), "old");
+        var controller =
+                QuartzAgentScheduler.builder()
+                        .scheduler(quartz)
+                        .schedulerId("replacement-" + UUID.randomUUID())
+                        .autoStart(false)
+                        .build();
+        try {
+            assertTrue(controller.cancel(TASK));
+            assertFalse(scheduler.cancel(TASK));
+            var replacement = scheduleFixedDelay(new StubModelConfig(), "replacement");
+            assertNotSame(oldTask, replacement);
+            assertTrue(quartz.checkExists(replacement.getJobKey()));
+            quartz.start();
+            assertNull(nextOutcome().error());
+        } finally {
+            scheduler.cancel(TASK);
+            controller.shutdown(false);
+        }
+    }
+
+    @Test
+    void concurrentReplacementDoesNotOrphanItsPausedGroup() throws Exception {
+        var oldTask = scheduleFixedDelay(new StubModelConfig(), "old");
+        var jobKey = oldTask.getJobKey();
+        assertTrue(scheduler.pause(TASK));
+
+        var detailRead = new CountDownLatch(1);
+        var allowDelete = new CountDownLatch(1);
+        var shared = blockFirstDetailRead(jobKey, detailRead, allowDelete);
+        var canceller = newController(shared);
+        var replacer = newController(shared);
+        var cancel = new FutureTask<>(() -> canceller.cancel(TASK));
+        var replace =
+                new FutureTask<>(
+                        () -> {
+                            replacer.cancel(TASK);
+                            replacer.schedule(
+                                    config(new StubModelConfig(), "replacement"),
+                                    ScheduleConfig.builder().fixedDelay(DELAY_MS).build());
+                            var key = quartz.getTriggersOfJob(jobKey).get(0).getKey();
+                            assertTrue(replacer.pause(TASK));
+                            assertTrue(quartz.unscheduleJob(key));
+                            assertTrue(quartz.getJobDetail(jobKey).isDurable());
+                            assertTrue(quartz.getPausedTriggerGroups().contains(key.getGroup()));
+                            return key.getGroup();
+                        });
+        try {
+            overlapCancellation(cancel, replace, detailRead, allowDelete);
+            assertTrue(cancel.get(5, TimeUnit.SECONDS));
+            String group = replace.get(5, TimeUnit.SECONDS);
+            assertFalse(quartz.getPausedTriggerGroups().contains(oldTask.fixedDelayGroup()));
+            assertEquals(
+                    quartz.checkExists(jobKey),
+                    quartz.getPausedTriggerGroups().contains(group),
+                    "replacement pause marker must not outlive its registration");
+        } finally {
+            replacer.cancel(TASK);
+            replacer.shutdown(false);
+            canceller.shutdown(false);
+        }
+    }
+
+    @Test
+    void cancelOfMissingJobDoesNotEvictConcurrentSchedule() throws Exception {
+        var jobKey = JobKey.jobKey(TASK, "agentscope-quartz");
+        var detailRead = new CountDownLatch(1);
+        var allowDelete = new CountDownLatch(1);
+        var controller = newController(blockFirstDetailRead(jobKey, detailRead, allowDelete));
+        var cancel = new FutureTask<>(() -> controller.cancel(TASK));
+        var schedule =
+                new FutureTask<>(
+                        () ->
+                                controller.schedule(
+                                        config(new StubModelConfig(), "new registration"),
+                                        ScheduleConfig.builder().fixedDelay(DELAY_MS).build()));
+        try {
+            overlapCancellation(cancel, schedule, detailRead, allowDelete);
+            assertFalse(cancel.get(5, TimeUnit.SECONDS));
+            var task = schedule.get(5, TimeUnit.SECONDS);
+            assertTrue(quartz.checkExists(jobKey));
+            quartz.start();
+            assertNull(nextOutcome().error(), "new registration must run with its runtime config");
+            assertSame(task, controller.getScheduledAgent(TASK));
+        } finally {
+            controller.cancel(TASK);
+            controller.shutdown(false);
+        }
+    }
+
+    private Scheduler blockFirstDetailRead(
+            JobKey jobKey, CountDownLatch detailRead, CountDownLatch allowDelete) throws Exception {
+        // Coordinate just the interleaving; all JobDetail, trigger and pause state is real Quartz.
+        var shared = mock(Scheduler.class, delegatesTo(quartz));
+        doAnswer(
+                        call -> {
+                            var detail = quartz.getJobDetail(jobKey);
+                            if (detailRead.getCount() != 0) {
+                                detailRead.countDown();
+                                assertTrue(allowDelete.await(10, TimeUnit.SECONDS));
+                            }
+                            return detail;
+                        })
+                .when(shared)
+                .getJobDetail(jobKey);
+        return shared;
+    }
+
+    private static void overlapCancellation(
+            FutureTask<Boolean> cancel,
+            FutureTask<?> registration,
+            CountDownLatch detailRead,
+            CountDownLatch allowDelete)
+            throws InterruptedException {
+        var cancelThread = new Thread(cancel, "cancel-original");
+        var registrationThread = new Thread(registration, "register-task");
+        try {
+            cancelThread.start();
+            assertTrue(detailRead.await(5, TimeUnit.SECONDS));
+            registrationThread.start();
+            // Let the competing operation run unless it is waiting on the cancellation monitor.
+            var threads = ManagementFactory.getThreadMXBean();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!registration.isDone()) {
+                var info = threads.getThreadInfo(registrationThread.getId());
+                if (info != null && info.getLockOwnerId() == cancelThread.getId()) {
                     break;
                 }
-                Thread.sleep(100);
+                assertTrue(System.nanoTime() < deadline, "registration neither ran nor blocked");
+                Thread.sleep(1);
             }
-            assertTrue(count >= 2);
         } finally {
-            // Stop the recurring trigger before shutdown(true) waits for running jobs. On a
-            // loaded Windows runner, leaving the fixed-delay task active can race teardown and
-            // keep the Surefire fork alive until its process timeout.
+            allowDelete.countDown();
+            cancelThread.join(5000);
+            registrationThread.join(5000);
+        }
+    }
+
+    private QuartzAgentScheduler newController(Scheduler shared) {
+        return QuartzAgentScheduler.builder()
+                .scheduler(shared)
+                .schedulerId("controller-" + UUID.randomUUID())
+                .autoStart(false)
+                .build();
+    }
+
+    @Test
+    void failedRunWhilePausedContinuesOnlyAfterResume() throws Exception {
+        var model = new BlockedFailure();
+        var task = scheduleFixedDelay(model.config(), "test");
+        // A controller for the same Quartz store has no copy of the runtime task.
+        var controller =
+                QuartzAgentScheduler.builder()
+                        .scheduler(quartz)
+                        .schedulerId("controller-" + UUID.randomUUID())
+                        .autoStart(false)
+                        .build();
+        try {
+            quartz.start();
+            assertTrue(model.started.await(5, TimeUnit.SECONDS));
+            assertTrue(controller.pause(TASK));
+            model.finish.countDown();
+            assertNotNull(nextOutcome().error());
+            assertEquals(TriggerState.PAUSED, controller.getStatus(TASK));
+            assertNull(outcomes.poll(DELAY_MS * 2, TimeUnit.MILLISECONDS));
+
+            assertTrue(controller.resume(TASK));
+            assertNull(nextOutcome().error());
+        } finally {
+            model.finish.countDown();
             task.cancel();
+            controller.shutdown(false);
+        }
+    }
+
+    @Test
+    void invalidAgentConfigurationDoesNotKeepFiring() throws Exception {
+        var task = scheduleFixedDelay(new StubModelConfig(), "");
+        try {
+            quartz.start();
+            assertInstanceOf(IllegalArgumentException.class, nextOutcome().error().getCause());
+            assertNull(outcomes.poll(DELAY_MS * 2, TimeUnit.MILLISECONDS));
+        } finally {
+            task.cancel();
+        }
+    }
+
+    @Test
+    void agentBuilderFailurePreservesOriginalCauseAndDoesNotKeepFiring() throws Exception {
+        var failure = new IllegalStateException("Cannot install hook tools");
+        var hook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        return Mono.just(event);
+                    }
+
+                    @Override
+                    public List<Object> tools() {
+                        throw failure;
+                    }
+                };
+        var config =
+                RuntimeAgentConfig.builder()
+                        .name(TASK)
+                        .modelConfig(new StubModelConfig())
+                        .sysPrompt("test")
+                        .hooks(List.of(hook))
+                        .build();
+        var task =
+                scheduler.schedule(config, ScheduleConfig.builder().fixedDelay(DELAY_MS).build());
+        try {
+            // Calling block here allows this check to run with eager or deferred construction.
+            assertSame(
+                    failure, assertThrows(IllegalStateException.class, () -> task.run().block()));
+            quartz.start();
+            assertSame(failure, nextOutcome().error().getCause());
+            assertNull(outcomes.poll(DELAY_MS * 2, TimeUnit.MILLISECONDS));
+        } finally {
+            task.cancel();
+        }
+    }
+
+    @Test
+    void slowCompletionListenerCannotConsumeTheSuccessorsTrigger() throws Exception {
+        var completing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var completions = new AtomicInteger();
+        quartz.getListenerManager()
+                .addJobListener(
+                        new JobListenerSupport() {
+                            @Override
+                            public String getName() {
+                                return "slow-completion";
+                            }
+
+                            @Override
+                            public void jobWasExecuted(
+                                    JobExecutionContext context, JobExecutionException error) {
+                                if (completions.incrementAndGet() == 1) {
+                                    completing.countDown();
+                                    awaitRelease(release);
+                                }
+                            }
+                        });
+        var task = scheduleFixedDelay(new StubModelConfig(), "test");
+        try {
+            quartz.start();
+            var first = nextOutcome();
+            assertNull(first.error());
+            assertTrue(completing.await(5, TimeUnit.SECONDS));
+            var second = nextOutcome();
+            assertNull(second.error());
+            assertNotEquals(first.trigger(), second.trigger());
+            release.countDown();
+            assertNull(nextOutcome().error());
+        } finally {
+            release.countDown();
+            task.cancel();
+        }
+    }
+
+    private QuartzScheduleAgentTask scheduleFixedDelay(StubModelConfig model, String prompt) {
+        return (QuartzScheduleAgentTask)
+                scheduler.schedule(
+                        config(model, prompt),
+                        ScheduleConfig.builder().fixedDelay(DELAY_MS).build());
+    }
+
+    private RuntimeAgentConfig config(StubModelConfig model, String prompt) {
+        return RuntimeAgentConfig.builder().name(TASK).modelConfig(model).sysPrompt(prompt).build();
+    }
+
+    private Outcome nextOutcome() throws InterruptedException {
+        var outcome = outcomes.poll(5, TimeUnit.SECONDS);
+        assertNotNull(outcome, "expected another Quartz firing");
+        return outcome;
+    }
+
+    private record Outcome(
+            String fireId, TriggerKey trigger, int refireCount, JobExecutionException error) {}
+
+    private static void awaitRelease(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(5, TimeUnit.SECONDS), "test did not release the first run");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    private static final class BlockedFailure {
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch finish = new CountDownLatch(1);
+        private final AtomicInteger attempts = new AtomicInteger();
+
+        private StubModelConfig config() {
+            return new StubModelConfig(
+                    () -> {
+                        if (attempts.incrementAndGet() != 1) {
+                            return;
+                        }
+                        started.countDown();
+                        awaitRelease(finish);
+                        throw new IllegalStateException("Model unavailable");
+                    });
         }
     }
 }

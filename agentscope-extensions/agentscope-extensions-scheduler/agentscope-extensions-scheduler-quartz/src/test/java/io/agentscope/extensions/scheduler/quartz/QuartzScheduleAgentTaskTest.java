@@ -16,67 +16,44 @@
 package io.agentscope.extensions.scheduler.quartz;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.Mockito.doThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.quartz.JobKey;
-import org.quartz.Scheduler;
-import org.quartz.SchedulerException;
 
 /** Unit tests for {@link QuartzScheduleAgentTask}. */
 class QuartzScheduleAgentTaskTest {
 
-    private QuartzScheduleAgentTask task;
-    private Scheduler mockQuartzScheduler;
-    private JobKey jobKey;
-
-    @BeforeEach
-    void setUp() {
-        RuntimeAgentConfig agentConfig = mock(RuntimeAgentConfig.class);
-        ScheduleConfig scheduleConfig = mock(ScheduleConfig.class);
-        QuartzAgentScheduler scheduler = mock(QuartzAgentScheduler.class);
-        mockQuartzScheduler = mock(Scheduler.class);
-        jobKey = new JobKey("testJob", "testGroup");
-
-        task =
-                new QuartzScheduleAgentTask(
-                        agentConfig, scheduleConfig, scheduler, jobKey, mockQuartzScheduler);
-    }
+    private final JobKey jobKey = new JobKey("testJob", "testGroup");
 
     @Test
-    void testGetJobKey() {
+    void legacyRegistrationUsesJobGroup() {
+        var task = task(null);
         assertEquals(jobKey, task.getJobKey());
+        assertTrue(task.matchesRegistration(null));
+        assertFalse(task.matchesRegistration("replacement"));
+        assertEquals(jobKey.getGroup(), task.fixedDelayGroup());
     }
 
     @Test
-    void testPause() throws SchedulerException {
-        task.pause();
-        verify(mockQuartzScheduler).pauseJob(jobKey);
+    void fixedDelayTaskMatchesOnlyItsRegistration() {
+        var task = task("registration");
+        assertTrue(task.matchesRegistration("registration"));
+        assertFalse(task.matchesRegistration("replacement"));
+        assertFalse(task.matchesRegistration(null));
+        assertEquals("registration", task.fixedDelayGroup());
     }
 
-    @Test
-    void testPauseWithException() throws SchedulerException {
-        doThrow(new SchedulerException("Pause failed")).when(mockQuartzScheduler).pauseJob(jobKey);
-        assertThrows(RuntimeException.class, () -> task.pause());
-    }
-
-    @Test
-    void testResume() throws SchedulerException {
-        task.resume();
-        verify(mockQuartzScheduler).resumeJob(jobKey);
-    }
-
-    @Test
-    void testResumeWithException() throws SchedulerException {
-        doThrow(new SchedulerException("Resume failed"))
-                .when(mockQuartzScheduler)
-                .resumeJob(jobKey);
-        assertThrows(RuntimeException.class, () -> task.resume());
+    private QuartzScheduleAgentTask task(String group) {
+        return new QuartzScheduleAgentTask(
+                mock(RuntimeAgentConfig.class),
+                mock(ScheduleConfig.class),
+                mock(QuartzAgentScheduler.class),
+                jobKey,
+                group);
     }
 }

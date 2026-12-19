@@ -63,6 +63,8 @@ ScheduleConfig schedule = ScheduleConfig.builder()
 scheduler.schedule(agent, schedule);
 ```
 
+With `fixedDelay(...)`, a failure during Agent execution is recorded by Quartz and the next run is still scheduled after the configured delay. Pausing suspends the periodic runs until resume. Calling Quartz's `Scheduler.triggerJob` explicitly runs the task once without starting another period. Failures before the Agent starts, such as an invalid Agent configuration, do not schedule another run.
+
 Runtime control:
 
 ```java

@@ -175,11 +175,24 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
      */
     @Override
     public Mono<Msg> run(Msg... msgs) {
+        return runWithAgentCreated(() -> {}, msgs);
+    }
+
+    /**
+     * Executes the task and notifies the scheduler after the Agent is constructed, before calling
+     * it. The callback is not invoked if construction fails.
+     *
+     * @param agentCreated callback for the successful construction
+     * @param msgs messages passed to the Agent
+     * @return the Agent's response
+     */
+    protected final Mono<Msg> runWithAgentCreated(Runnable agentCreated, Msg... msgs) {
         if (cancelled.get()) {
             throw new IllegalStateException("Cannot run a cancelled task: " + getName());
         }
         // Create a fresh Agent instance for this execution
         Agent agent = createAgent();
+        agentCreated.run();
 
         Mono<Msg> result =
                 agent.call(msgs == null || msgs.length == 0 ? List.of() : Arrays.asList(msgs));

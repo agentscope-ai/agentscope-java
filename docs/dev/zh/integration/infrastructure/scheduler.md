@@ -63,6 +63,8 @@ ScheduleConfig schedule = ScheduleConfig.builder()
 scheduler.schedule(agent, schedule);
 ```
 
+使用 `fixedDelay(...)` 时，Quartz 会记录 Agent 执行过程中的失败，并在指定延迟后安排下一次执行。暂停只会挂起周期执行，直到任务恢复；显式调用 Quartz 的 `Scheduler.triggerJob` 会执行一次任务，不会启动第二个周期。若在 Agent 开始执行前就失败（例如配置无效），则不会安排下一次执行。
+
 支持运行时管控：
 
 ```java

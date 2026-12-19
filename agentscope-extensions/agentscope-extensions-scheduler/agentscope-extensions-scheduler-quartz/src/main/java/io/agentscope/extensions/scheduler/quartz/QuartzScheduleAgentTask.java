@@ -15,23 +15,23 @@
  */
 package io.agentscope.extensions.scheduler.quartz;
 
+import io.agentscope.core.message.Msg;
 import io.agentscope.extensions.scheduler.BaseScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
+import java.util.Objects;
 import org.quartz.JobKey;
-import org.quartz.Scheduler;
-import org.quartz.SchedulerException;
+import reactor.core.publisher.Mono;
 
 /**
  * Implementation of {@link io.agentscope.extensions.scheduler.ScheduleAgentTask} for Quartz.
  *
- * <p>This class wraps the Quartz {@link JobKey} and provides access to the underlying
- * Quartz scheduler for operations like pausing and resuming.
+ * <p>This task holds the runtime configuration and the identity of its Quartz registration.
  */
 class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     private final JobKey jobKey;
-    private final Scheduler quartzScheduler;
+    private final String fixedDelayTriggerGroup;
 
     /**
      * Constructs a new QuartzScheduleAgentTask.
@@ -40,17 +40,17 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
      * @param scheduleConfig The schedule configuration
      * @param scheduler      The parent QuartzAgentScheduler
      * @param jobKey         The Quartz JobKey
-     * @param quartzScheduler The Quartz Scheduler instance
+     * @param fixedDelayTriggerGroup the dedicated trigger group, or null for a legacy or other job
      */
     QuartzScheduleAgentTask(
             RuntimeAgentConfig agentConfig,
             ScheduleConfig scheduleConfig,
             QuartzAgentScheduler scheduler,
             JobKey jobKey,
-            Scheduler quartzScheduler) {
+            String fixedDelayTriggerGroup) {
         super(agentConfig, scheduleConfig, scheduler);
         this.jobKey = jobKey;
-        this.quartzScheduler = quartzScheduler;
+        this.fixedDelayTriggerGroup = fixedDelayTriggerGroup;
     }
 
     /**
@@ -62,25 +62,15 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
         return jobKey;
     }
 
-    /**
-     * Pause the Quartz job associated with this task.
-     */
-    void pause() {
-        try {
-            quartzScheduler.pauseJob(jobKey);
-        } catch (SchedulerException e) {
-            throw new RuntimeException(e);
-        }
+    boolean matchesRegistration(String triggerGroup) {
+        return Objects.equals(fixedDelayTriggerGroup, triggerGroup);
     }
 
-    /**
-     * Resume the Quartz job associated with this task.
-     */
-    void resume() {
-        try {
-            quartzScheduler.resumeJob(jobKey);
-        } catch (SchedulerException e) {
-            throw new RuntimeException(e);
-        }
+    Mono<Msg> runForQuartz(Runnable agentCreated, Msg... msgs) {
+        return runWithAgentCreated(agentCreated, msgs);
+    }
+
+    String fixedDelayGroup() {
+        return fixedDelayTriggerGroup == null ? jobKey.getGroup() : fixedDelayTriggerGroup;
     }
 }
