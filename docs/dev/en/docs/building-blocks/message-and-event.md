@@ -52,7 +52,11 @@ If the model truncates the summary after the iteration limit, the reply also rep
 An invocation can end while the agent waits for permission or an external tool.
 The reply remains open and `getFinishedReason()` returns `null`. Ordinary messages,
 legacy payloads, and unmapped stops such as `ALL_TOOLS_DENIED` can also return `null`.
-Use `getGenerateReason()` to decide how to resume. Continue handling reactive stream errors.
+Use `getGenerateReason()` to decide how to resume.
+
+If the `ReActAgent` reply lifecycle fails, read `getError()` on the terminal `AgentEndEvent` for a safe message to display. Handle the subsequent `onError` separately. The original exception may contain sensitive details.
+
+If the reply fails during tool execution, the agent preserves completed results and records a `reply_failed` error for missing results before saving state. If a post-acting hook fails, the agent retains the completion status and uses a placeholder for unprocessed output. If a Durable result normalizer fails, recovery can retry normalization from the journal without rerunning the tool. Calls awaiting approval or external execution remain open, including those still outstanding after partial results arrive.
 
 ```java
 import io.agentscope.core.message.ReplyFinishedReason;
@@ -439,8 +443,12 @@ agent.streamEvents(userMsg)
             } else if (event instanceof ToolResultEndEvent end) {
                 System.out.println("[tool result state=" + end.getState() + "]");
             } else if (event instanceof AgentEndEvent end) {
-                System.out.println("\n[end] full text:\n" + accumulated);
+                System.out.println("\n[" + end.getFinishedReason() + "]\n" + accumulated);
             }
+        })
+        .onErrorResume(failure -> {
+            System.err.println("Stream failed");
+            return reactor.core.publisher.Flux.empty();
         })
         .blockLast();
 ```
@@ -475,8 +483,12 @@ agent.streamEvents(new UserMessage("user", "Help me fix this bug"))
             } else if (event instanceof ToolResultEndEvent end) {
                 System.out.println("[tool finished: " + end.getState() + "]");
             } else if (event instanceof AgentEndEvent end) {
-                System.out.println("\n[done]");
+                System.out.println("\n[" + end.getFinishedReason() + "]");
             }
+        })
+        .onErrorResume(failure -> {
+            System.err.println("Stream failed");
+            return reactor.core.publisher.Flux.empty();
         })
         .blockLast();
 ```

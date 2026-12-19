@@ -309,7 +309,9 @@ run.cancel();
 
 ## 错误分类（Error Classification）
 
-`agentscope-core` 在 `io.agentscope.core.exception` 中提供了与模型提供商解耦的错误分类契约，包括 `ErrorClassifier`、`ErrorType`、`ErrorInfo` 以及受众异常基类 `DeveloperOrientedException` 和 `AgentOrientedException`。调用方可在捕获 `call()` / `streamEvents()` 或回复前准备阶段的异常时显式调用分类器（当前阶段不会自动写入回复消息或终止事件）：
+`agentscope-core` 在 `io.agentscope.core.exception` 中提供了与模型提供商解耦的错误分类契约，包括 `ErrorClassifier`、`ErrorType`、`ErrorInfo` 以及受众异常基类 `DeveloperOrientedException` 和 `AgentOrientedException`。当模型解析或 `ReActAgent` 内部回复流程失败时，`streamEvents()` 先发出带有 `ReplyFinishedReason.ERROR` 和脱敏 `ErrorInfo` 的 `AgentEndEvent`，随后传播原始异常。`call()` 和 `streamEvents()` 都通过 `onError` 报告失败，不会返回合成的回复消息。外层 `onAgent` 中间件自身抛出的异常可能直接触发 `onError`，不经过结束事件。
+
+模型解析、初始状态加载或 `onAgentStateReady` 失败时，分类器保留可识别的错误类型，仅对未识别的异常使用 `SETUP`。回复执行期间的兜底类型为 `UNKNOWN`。调用方也可以直接对异常分类。
 
 ```java
 import io.agentscope.core.exception.ErrorClassifier;
