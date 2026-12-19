@@ -108,6 +108,21 @@ class BaseStoreContractTest {
     }
 
     @Test
+    void search_respectsPaginationBoundsWithoutOverflow() {
+        BaseStore store = newStore();
+        List<String> ns = List.of("page");
+        store.put(ns, "a", Map.of());
+        store.put(ns, "b", Map.of());
+        store.put(ns, "c", Map.of());
+
+        assertEquals(List.of(store.get(ns, "b")), store.search(ns, 1, 1));
+        assertEquals(
+                List.of(store.get(ns, "b"), store.get(ns, "c")),
+                store.search(ns, Integer.MAX_VALUE, 1));
+        assertEquals(List.of(), store.search(ns, Integer.MAX_VALUE, Integer.MAX_VALUE));
+    }
+
+    @Test
     void search_includesChildNamespaceItems() {
         BaseStore store = newStore();
 
