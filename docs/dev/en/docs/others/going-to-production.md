@@ -165,7 +165,7 @@ HarnessAgent agent = HarnessAgent.builder()
         .distributedStore(store)           // auto-wires stateStore + baseStore
         .filesystem(new RemoteFilesystemSpec() // baseStore injected from store
                 .isolationScope(IsolationScope.USER)
-                .workspaceIndex(WorkspaceIndex.open(workspace)))  // speeds up ls/glob
+                .workspaceIndex(WorkspaceIndex.open(workspace)))  // short-circuits exists
         .build();
 
 // Or with JDBC:
@@ -211,7 +211,7 @@ Effect: **writes always go to Remote; reads check Remote first, fall back to the
 .filesystem(new RemoteFilesystemSpec(store).workspaceIndex(WorkspaceIndex.open(workspace)))
 ```
 
-Speeds up `ls` / `glob` / `exists` / `grep` under Remote mode — without it every call scans the full KV. `WorkspaceIndex` is a best-effort SQLite file (under `<workspace>/.index/`), failures degrade silently without affecting correctness.
+Short-circuits `exists` checks under Remote mode; enumeration (`ls` / `glob` / `grep`) always reads the authoritative store. `WorkspaceIndex` is a best-effort SQLite file (under `<workspace>/.index/`), failures degrade silently without affecting correctness.
 
 ## 4. Skill marketplaces: which `SkillRepository` to pick
 

@@ -54,7 +54,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `isolationScope(IsolationScope)` | Namespace isolation dimension (see [IsolationScope](#isolationscope--bucketing-across-users-and-replicas) below) | `USER` |
 | `anonymousUserId(String)` | Fallback identifier when `userId` is absent | `"_default"` |
 | `addSharedPrefix(String)` | Route additional workspace-relative prefixes to the KV (e.g. `"prompts/"`, `"configs/"`) | none |
-| `workspaceIndex(WorkspaceIndex)` | SQLite index to accelerate remote ls/glob/grep | none (falls back to full store scan) |
+| `workspaceIndex(WorkspaceIndex)` | SQLite index to short-circuit `exists`; enumeration (`ls`/`glob`/`grep`) always reads the store | none (`exists` reads the store directly) |
 
 #### Built-in routing rules
 

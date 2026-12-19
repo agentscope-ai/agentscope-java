@@ -34,11 +34,10 @@ import org.slf4j.LoggerFactory;
  * Best-effort SQLite index for the local workspace.
  *
  * <p>Tracks files that have been materialized locally under two path prefixes:
- * {@code agents/&#42;/sessions/&#42;&#42;} and {@code memory/&#42;&#42;}. The index is used to speed up
- * {@code ls / glob / exists / grep} in remote-backed workspace mode by avoiding full-store
- * key scans when enumerating paths under a prefix. File <em>content</em> is never stored in
- * the index — {@code grep} still fetches each candidate file from the remote store
- * authoritatively.
+ * {@code agents/&#42;/sessions/&#42;&#42;} and {@code memory/&#42;&#42;}. In remote-backed mode the
+ * index only short-circuits {@code exists}; enumeration ({@code ls / glob / grep})
+ * always reads the authoritative store, since a locally complete index cannot be assumed.
+ * File <em>content</em> is never stored in the index.
  *
  * <p><strong>Consistency model:</strong> the index is best-effort and may lag remote changes.
  * Remote writes remain authoritative. Index update failures are silently logged and never
