@@ -307,7 +307,9 @@ Run managers own lookup, authorization and terminal cleanup. The Agent does not 
 
 ## Error Classification
 
-`agentscope-core` provides a provider-agnostic reply error classification API in `io.agentscope.core.exception`: `ErrorClassifier`, `ErrorType`, `ErrorInfo`, and the audience exception base classes `DeveloperOrientedException` and `AgentOrientedException`. When model resolution or the internal `ReActAgent` reply lifecycle fails, `streamEvents()` emits an `AgentEndEvent` with `ReplyFinishedReason.ERROR` and a sanitized `ErrorInfo` before propagating the original exception. Both `call()` and `streamEvents()` signal the failure through `onError`. Neither returns a synthetic reply message. Always handle `onError` so you can release resources and update the UI even if you receive no `AgentEndEvent`.
+`agentscope-core` provides a provider-agnostic reply error classification API in `io.agentscope.core.exception`: `ErrorClassifier`, `ErrorType`, `ErrorInfo`, and the audience exception base classes `DeveloperOrientedException` and `AgentOrientedException`. When model resolution or the internal `ReActAgent` reply lifecycle fails, `streamEvents()` emits an `AgentEndEvent` with `ReplyFinishedReason.ERROR` and a sanitized `ErrorInfo` before propagating the original exception. Both `call()` and `streamEvents()` signal the failure through `onError`. Neither returns a synthetic reply message.
+
+An exception thrown by an outer `onAgent` middleware can reach `onError` without an `AgentEndEvent`. Always handle `onError` so you can release resources and update the UI when an error occurs.
 
 If model resolution, initial state loading, or `onAgentStateReady` fails, the classifier preserves recognized error types and uses `SETUP` for unrecognized errors. During reply execution the fallback is `UNKNOWN`. You can also classify exceptions directly.
 
