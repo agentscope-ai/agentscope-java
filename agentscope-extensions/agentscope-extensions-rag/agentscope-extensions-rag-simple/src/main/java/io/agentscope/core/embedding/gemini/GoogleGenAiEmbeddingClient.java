@@ -70,7 +70,7 @@ final class GoogleGenAiEmbeddingClient implements GeminiEmbeddingClient {
         if (config.vertexAI() != null) {
             builder.vertexAI(config.vertexAI());
         }
-        builder.httpOptions(buildClientHttpOptions(config.baseUrl(), config.apiVersion()));
+        builder.httpOptions(buildClientHttpOptions(config));
         return builder.build();
     }
 
@@ -78,9 +78,16 @@ final class GoogleGenAiEmbeddingClient implements GeminiEmbeddingClient {
      * Disables internal SDK retries ({@code attempts = 1}) so {@code ExecutionConfig} via
      * {@code EmbeddingUtils.applyTimeoutAndRetry} is the single source of truth for retries.
      */
-    private static HttpOptions buildClientHttpOptions(String baseUrl, String apiVersion) {
+    private static HttpOptions buildClientHttpOptions(ClientConfig config) {
         HttpOptions.Builder builder =
                 HttpOptions.builder().retryOptions(HttpRetryOptions.builder().attempts(1).build());
+        // Reactor cancellation alone does not interrupt a stalled socket read.
+        if (config.timeout() != null) {
+            long millis = config.timeout().toMillis();
+            builder.timeout((int) Math.max(1, Math.min(millis, Integer.MAX_VALUE)));
+        }
+        String baseUrl = config.baseUrl();
+        String apiVersion = config.apiVersion();
         if (baseUrl != null && !baseUrl.isBlank()) {
             builder.baseUrl(baseUrl);
         }

@@ -91,7 +91,7 @@ public class GeminiEmbedding implements EmbeddingModel, EmbeddingCacheIdentity, 
 
     // Guarded by this; SDK initialization and close must not race.
     private GeminiEmbeddingClient client;
-    private boolean closed;
+    private volatile boolean closed;
 
     GeminiEmbedding(
             GeminiEmbeddingClient.ClientConfig clientConfig,
@@ -182,12 +182,11 @@ public class GeminiEmbedding implements EmbeddingModel, EmbeddingCacheIdentity, 
         // Check at subscription time, outside retry, including Monos created before close().
         return Mono.defer(
                 () -> {
-                    synchronized (this) {
-                        if (closed) {
-                            return Mono.error(
-                                    new EmbeddingException(
-                                            "GeminiEmbedding is closed", modelName, PROVIDER));
-                        }
+                    // Never wait on SDK initialization on the subscribing thread.
+                    if (closed) {
+                        return Mono.error(
+                                new EmbeddingException(
+                                        "GeminiEmbedding is closed", modelName, PROVIDER));
                     }
                     if (defaultSdkFactory && !isGoogleGenAiAvailable()) {
                         return Mono.error(
@@ -785,9 +784,17 @@ public class GeminiEmbedding implements EmbeddingModel, EmbeddingCacheIdentity, 
             }
 
             Boolean effectiveVertexAI = vertexMode ? Boolean.TRUE : vertexAI;
+            ExecutionConfig effectiveConfig =
+                    EmbeddingUtils.ensureDefaultExecutionConfig(defaultExecutionConfig);
             GeminiEmbeddingClient.ClientConfig clientConfig =
                     new GeminiEmbeddingClient.ClientConfig(
-                            apiKey, baseUrl, apiVersion, project, location, effectiveVertexAI);
+                            apiKey,
+                            baseUrl,
+                            apiVersion,
+                            project,
+                            location,
+                            effectiveVertexAI,
+                            effectiveConfig.getTimeout());
             GeminiEmbeddingClient.RequestConfig requestConfig =
                     new GeminiEmbeddingClient.RequestConfig(
                             dimensions,
@@ -797,8 +804,6 @@ public class GeminiEmbedding implements EmbeddingModel, EmbeddingCacheIdentity, 
                             documentOcr,
                             audioTrackExtraction,
                             apiVersion);
-            ExecutionConfig effectiveConfig =
-                    EmbeddingUtils.ensureDefaultExecutionConfig(defaultExecutionConfig);
 
             return new GeminiEmbedding(
                     clientConfig,

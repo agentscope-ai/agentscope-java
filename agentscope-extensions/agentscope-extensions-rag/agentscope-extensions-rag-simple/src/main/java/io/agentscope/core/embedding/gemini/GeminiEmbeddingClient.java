@@ -16,6 +16,7 @@
 package io.agentscope.core.embedding.gemini;
 
 import io.agentscope.core.embedding.EmbeddingResponse;
+import java.time.Duration;
 
 /**
  * Package-private boundary between {@link GeminiEmbedding} and the optional Google GenAI SDK.
@@ -71,7 +72,8 @@ interface GeminiEmbeddingClient extends AutoCloseable {
             String apiVersion,
             String project,
             String location,
-            Boolean vertexAI) {}
+            Boolean vertexAI,
+            Duration timeout) {}
 
     /**
      * Per-request embedding options mapped onto {@code EmbedContentConfig}.

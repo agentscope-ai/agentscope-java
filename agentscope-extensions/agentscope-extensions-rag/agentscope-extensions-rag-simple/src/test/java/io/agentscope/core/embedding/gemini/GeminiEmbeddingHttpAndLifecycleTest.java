@@ -41,12 +41,17 @@ import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ExecutionConfig;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -307,6 +312,73 @@ class GeminiEmbeddingHttpAndLifecycleTest {
         assertNull(error.get());
         assertNotNull(response.get());
         assertEquals(0.5, response.get().getEmbedding()[0], 1e-6);
+    }
+
+    @Test
+    @DisplayName("A concurrent subscription should return while the SDK client is initializing")
+    void subscriptionDoesNotWaitForClientInitialization() throws Exception {
+        CountDownLatch initializing = new CountDownLatch(1);
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        GeminiEmbeddingClient client = mock(GeminiEmbeddingClient.class);
+        when(client.embedText(any(), any(), any()))
+                .thenReturn(new EmbeddingResponse(new double[] {0.1, 0.2}, null));
+
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
+                        .apiKey(TEST_API_KEY)
+                        .clientFactory(
+                                cfg -> {
+                                    initializing.countDown();
+                                    release.join();
+                                    return client;
+                                })
+                        .build()) {
+            var first = model.embed(HELLO).toFuture();
+            var loop = Schedulers.newSingle("gemini-subscriber");
+            CompletableFuture<EmbeddingResponse> second;
+            try {
+                assertTrue(initializing.await(5, TimeUnit.SECONDS));
+                second =
+                        CompletableFuture.supplyAsync(
+                                        () -> model.embed(HELLO).toFuture(), loop::schedule)
+                                .get(5, TimeUnit.SECONDS);
+                assertFalse(second.isDone());
+            } finally {
+                release.complete(null);
+                loop.dispose();
+            }
+            assertNotNull(first.get(5, TimeUnit.SECONDS));
+            assertNotNull(second.get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    @DisplayName("The SDK should close a stalled connection even after the reactive timeout")
+    void stalledConnectionClosesAfterTimeout() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+                GeminiEmbedding model =
+                        GeminiEmbedding.builder()
+                                .apiKey(TEST_API_KEY)
+                                .vertexAI(false)
+                                .baseUrl("http://127.0.0.1:" + server.getLocalPort() + "/")
+                                .executionConfig(
+                                        ExecutionConfig.builder()
+                                                .timeout(Duration.ofSeconds(3))
+                                                .maxAttempts(1)
+                                                .build())
+                                .build()) {
+            server.setSoTimeout(5000);
+            var result = model.embed(HELLO).toFuture();
+            try (var socket = server.accept()) {
+                socket.setSoTimeout(8000);
+                // Read the request but never respond. EOF proves the client closed the socket.
+                assertTrue(socket.getInputStream().transferTo(OutputStream.nullOutputStream()) > 0);
+                ExecutionException failure =
+                        assertThrows(
+                                ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS));
+                assertInstanceOf(EmbeddingException.class, failure.getCause());
+            }
+        }
     }
 
     @Test
