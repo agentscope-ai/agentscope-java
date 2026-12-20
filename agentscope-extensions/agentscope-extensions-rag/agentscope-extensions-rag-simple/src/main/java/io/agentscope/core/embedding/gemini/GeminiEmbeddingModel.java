@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.embedding.gemini;
 
+import io.agentscope.core.embedding.EmbeddingCacheIdentity;
 import io.agentscope.core.embedding.EmbeddingException;
 import io.agentscope.core.embedding.EmbeddingModel;
 import io.agentscope.core.embedding.EmbeddingResponse;
@@ -30,7 +31,9 @@ import io.agentscope.core.message.URLSource;
 import io.agentscope.core.message.VideoBlock;
 import io.agentscope.core.model.ExecutionConfig;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -59,7 +62,7 @@ import reactor.core.scheduler.Schedulers;
  * <p>Reuses one lazily initialized SDK client per model across concurrent calls and retries. Close
  * the model when it is no longer needed, after all in-flight embedding calls have completed.
  */
-public class GeminiEmbeddingModel implements EmbeddingModel, AutoCloseable {
+public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdentity, AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(GeminiEmbeddingModel.class);
 
@@ -440,6 +443,45 @@ public class GeminiEmbeddingModel implements EmbeddingModel, AutoCloseable {
                 client.close();
             }
         }
+    }
+
+    @Override
+    public Map<String, ?> cacheParameters() {
+        // Keep cache lookup independent of SDK initialization and credentials.
+        Map<String, Object> parameters = new HashMap<>();
+        Boolean vertex = clientConfig.vertexAI();
+        parameters.put("vertexAI", vertex);
+        if (vertex == null) {
+            parameters.put("useVertexAI", System.getenv("GOOGLE_GENAI_USE_VERTEXAI"));
+            parameters.put("useEnterprise", System.getenv("GOOGLE_GENAI_USE_ENTERPRISE"));
+        }
+        String baseUrl = clientConfig.baseUrl();
+        if (baseUrl != null && !baseUrl.isBlank()) {
+            parameters.putAll(EmbeddingCacheIdentity.forEndpoint(baseUrl));
+        } else {
+            for (String name : new String[] {"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL"}) {
+                String endpoint = System.getenv(name);
+                if (endpoint != null && !endpoint.isBlank()) {
+                    parameters.put(name, EmbeddingCacheIdentity.forEndpoint(endpoint));
+                }
+            }
+        }
+        parameters.put("project", configuredOrEnv(clientConfig.project(), "GOOGLE_CLOUD_PROJECT"));
+        parameters.put(
+                "location", configuredOrEnv(clientConfig.location(), "GOOGLE_CLOUD_LOCATION"));
+        parameters.put(
+                "apiVersion",
+                configuredOrEnv(clientConfig.apiVersion(), "GOOGLE_GENAI_API_VERSION"));
+        parameters.put("taskType", requestConfig.taskType());
+        parameters.put("title", requestConfig.title());
+        parameters.put("autoTruncate", requestConfig.autoTruncate());
+        parameters.put("documentOcr", requestConfig.documentOcr());
+        parameters.put("audioTrackExtraction", requestConfig.audioTrackExtraction());
+        return parameters;
+    }
+
+    private static String configuredOrEnv(String value, String variable) {
+        return value == null || value.isBlank() ? System.getenv(variable) : value;
     }
 
     @Override
