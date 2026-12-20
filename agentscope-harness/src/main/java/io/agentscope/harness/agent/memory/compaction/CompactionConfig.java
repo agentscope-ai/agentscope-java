@@ -183,6 +183,7 @@ public class CompactionConfig {
             </messages>\
             """;
 
+    private final double compactContextBuffer;
     private final int triggerMessages;
     private final int triggerTokens;
     private final int reserved;
@@ -200,6 +201,7 @@ public class CompactionConfig {
     private final ConversationCompactionStrategy strategy;
 
     private CompactionConfig(Builder b) {
+        this.compactContextBuffer = b.compactContextBuffer;
         this.triggerMessages = b.triggerMessages;
         this.triggerTokens = b.triggerTokens;
         this.reserved = b.reserved;
@@ -320,6 +322,7 @@ public class CompactionConfig {
     /** Copies every field into a fresh Builder so the withers cannot drift apart. */
     private Builder copy() {
         Builder b = new Builder();
+        b.compactContextBuffer = compactContextBuffer;
         b.triggerMessages = this.triggerMessages;
         b.triggerTokens = this.triggerTokens;
         b.reserved = this.reserved;
@@ -336,6 +339,23 @@ public class CompactionConfig {
         b.model = this.model;
         b.strategy = this.strategy;
         return b;
+    }
+
+    public boolean isCompactContextEnabled() {
+        return compactContextBuffer > 0;
+    }
+
+    CompactionConfig requested() {
+        Builder b = copy();
+        b.triggerTokens = buffered(triggerTokens);
+        b.triggerMessages = buffered(triggerMessages);
+        return new CompactionConfig(b);
+    }
+
+    private int buffered(int trigger) {
+        return trigger <= 0
+                ? trigger
+                : Math.max(1, trigger - (int) (trigger * compactContextBuffer));
     }
 
     public CompactionConfig withEffective(int effectiveTriggerTokens, int effectiveKeepTokens) {
@@ -374,6 +394,7 @@ public class CompactionConfig {
 
     public static class Builder {
 
+        private double compactContextBuffer;
         private int triggerMessages = 50;
         private int triggerTokens = 0;
         private int reserved = 20_000;
@@ -393,6 +414,18 @@ public class CompactionConfig {
         /** Uses an optional policy before standard compaction; null preserves existing behavior. */
         public Builder strategy(ConversationCompactionStrategy strategy) {
             this.strategy = strategy;
+            return this;
+        }
+
+        /**
+         * Enables the Harness compact_context tool (off by default). A buffer of 0.2
+         * lowers enabled message and effective token triggers by 20% for that request only.
+         */
+        public Builder enableCompactContext(double bufferRatio) {
+            if (!(bufferRatio > 0 && bufferRatio < 1)) {
+                throw new IllegalArgumentException("bufferRatio must be between 0 and 1 exclusive");
+            }
+            compactContextBuffer = bufferRatio;
             return this;
         }
 

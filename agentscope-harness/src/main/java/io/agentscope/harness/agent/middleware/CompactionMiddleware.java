@@ -486,7 +486,8 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             agent.getName(),
                                                             rc.getSessionId() == null
                                                                     ? "default"
-                                                                    : rc.getSessionId())
+                                                                    : rc.getSessionId(),
+                                                            canCommit)
                                                     .onErrorResume(
                                                             error -> {
                                                                 if (ExceptionUtils

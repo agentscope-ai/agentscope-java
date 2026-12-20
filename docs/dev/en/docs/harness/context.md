@@ -283,6 +283,12 @@ Compaction changes the conversation list, not the independently stored task, pla
 
 <span id="3-overflow-safety-net" />
 
+### Request compaction at a subtask boundary
+
+To let the model request an earlier summary, add `.enableCompactContext(0.2)` to the `CompactionConfig.builder()` chain. Harness registers `compact_context` only when you opt in and compaction is enabled. The buffer must be greater than 0 and less than 1. Here it lowers the effective token and enabled message thresholds by 20% for that batch only. Automatic triggers and retention settings stay unchanged.
+
+The tool returns `pending: compact_context` immediately. After the batch completes, Harness processes requests from that batch together while preparing the next model call. The original journal keeps the pending receipt. The validated request and active history show `compressed` with message counts before and after, `not_long_enough` if the threshold or safe cutoff prevented summarization, or `failed` if the summary failed validation or generation. If no further request is prepared, the pending receipt does not imply success.
+
 ### Recover from provider overflow
 
 The estimator cannot exactly predict every provider's token accounting. When the provider reports a recognized context overflow, enabled compaction can force a smaller conversation and retry that reasoning request once within the same execution. Both `call()` and `streamEvents()` use this recovery with native session logging or the legacy state store. The retry preserves the request's output constraints and continues with the results of tools that already ran. If compaction is disabled, recovery cannot reduce the input, or the retry fails, the error propagates.

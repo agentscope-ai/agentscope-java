@@ -324,6 +324,12 @@ builder.compaction(CompactionConfig.builder()
 
 <span id="3-上下文溢出兜底" />
 
+### 在子任务结束时请求压缩
+
+在 `CompactionConfig.builder()` 调用链中加入 `.enableCompactContext(0.2)`，允许模型提前请求摘要。只有显式开启且未禁用压缩时，Harness 才注册 `compact_context`。缓冲比例必须大于 0 且小于 1。示例中，仅本批请求的有效 token 阈值和已启用的消息数阈值降低 20%。自动压缩阈值和近期消息保留策略保持不变。
+
+工具立即返回 `pending: compact_context`。同批工具完成后，Harness 在准备下一次模型请求时合并处理本批压缩请求。原始日志保留待处理回执。通过校验的请求和活跃历史会显示最终结果。压缩成功时返回 `compressed` 和压缩前后的消息数，未达到阈值或没有安全截断点时返回 `not_long_enough`，摘要生成或校验失败时返回 `failed`。如果后续没有准备模型请求，待处理回执不能视为压缩成功。
+
 ### 超出窗口时如何继续
 
 发送前，Harness 会检查最终预算以及工具调用与结果的配对。检查通过、准备期间状态也没有发生冲突，才会采用压缩后的工作历史并发出请求。如果 System、必需材料或其他内容仍然放不下，会抛出 `ContextBudgetExceededException`，此时需要缩小材料、工具定义或调整预算。
