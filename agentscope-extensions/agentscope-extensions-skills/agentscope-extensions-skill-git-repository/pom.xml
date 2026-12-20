@@ -43,5 +43,11 @@
             <groupId>org.eclipse.jgit</groupId>
             <artifactId>org.eclipse.jgit</artifactId>
         </dependency>
+        <!-- JGit discovers its SSH session factory through ServiceLoader. -->
+        <dependency>
+            <groupId>org.eclipse.jgit</groupId>
+            <artifactId>org.eclipse.jgit.ssh.apache</artifactId>
+            <scope>runtime</scope>
+        </dependency>
     </dependencies>
 </project>
