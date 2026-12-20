@@ -76,6 +76,8 @@ The resulting `Document` objects already carry metadata; pair with `TextChunker`
 | `OpenAITextEmbedding` | OpenAI-compatible API | Text |
 | `OllamaTextEmbedding` | Local Ollama | Text |
 
+By default, each built-in embedding model retries a request that exceeds the five-minute timeout, with up to three attempts in total. If retries are disabled, the request fails with an `EmbeddingException` caused by a `TimeoutException`.
+
 Implement `EmbeddingModel` to add your own.
 
 ## Built-in vector stores

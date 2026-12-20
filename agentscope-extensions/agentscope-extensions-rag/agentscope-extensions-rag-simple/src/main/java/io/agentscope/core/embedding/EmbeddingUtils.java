@@ -18,6 +18,7 @@ package io.agentscope.core.embedding;
 import io.agentscope.core.model.ExecutionConfig;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
 import org.slf4j.Logger;
 import reactor.core.publisher.Mono;
@@ -86,12 +87,14 @@ public final class EmbeddingUtils {
         // Apply timeout if configured
         Duration timeout = config.getTimeout();
         if (timeout != null) {
+            String message = operationType + " request timeout after " + timeout;
             embeddingMono =
                     embeddingMono.timeout(
                             timeout,
                             Mono.error(
                                     new EmbeddingException(
-                                            operationType + " request timeout after " + timeout,
+                                            message,
+                                            new TimeoutException(message),
                                             modelName,
                                             provider)));
             logger.debug("Applied timeout: {} for {} model: {}", timeout, operationType, modelName);
