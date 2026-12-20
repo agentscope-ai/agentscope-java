@@ -198,6 +198,8 @@ HarnessAgent agent = HarnessAgent.builder()
 
 #### Daytona 沙箱
 
+> **Daytona 维护状态：** [Daytona 官方项目](https://github.com/daytonaio/daytona)已停止维护。AgentScope 的 Daytona sandbox 模块仍可使用，但后续不再接受更新。
+
 ```java
 HarnessAgent agent = HarnessAgent.builder()
     .name("daytona-agent")

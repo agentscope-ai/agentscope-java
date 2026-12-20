@@ -52,7 +52,7 @@ Isolated code execution stores. Docker is built-in; the rest are standalone exte
 - Docker — built-in default, no extra dependency
 - [Kubernetes](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-kubernetes`
 - [AgentRun (Alibaba Cloud)](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-agentrun`
-- [Daytona](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-daytona`
+- [Daytona](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-daytona` (maintenance mode)
 - [E2B](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-e2b`
 
 ## Memory

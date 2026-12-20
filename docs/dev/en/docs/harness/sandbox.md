@@ -244,11 +244,13 @@ Pass the same `externalSandbox` to each agent's `call()`, then `shutdown()` it y
 |---------|----------|
 | **Docker** | Local dev / single machine / trusted shell |
 | **Kubernetes** | Self-hosted K8s; fully based on [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) (SandboxClaim / WarmPool), workspace persistence via PVC (see below) |
-| **Daytona** | Generic managed sandbox HTTP API |
+| **Daytona** | Generic managed sandbox HTTP API; maintenance mode (see below) |
 | **E2B** | Generic managed sandbox + native platform snapshots |
 | **AgentRun** | Aliyun-managed sandbox (Function Compute FC 3.0); per-instance NAS / OSS auto-mount; mainland-China low latency. Treated as a regular `SandboxFilesystemSpec` — full setup details (templates, RAM permissions, NAS-first config) live in the integration docs |
 
 All stores implement the same interface; agent code, toolkit, and `AGENTS.md` don't change.
+
+> **Daytona maintenance mode:** The upstream [Daytona project](https://github.com/daytonaio/daytona) is no longer maintained. The AgentScope Daytona sandbox module remains available, but it will not receive further updates.
 
 ## Runtime image contract
 
