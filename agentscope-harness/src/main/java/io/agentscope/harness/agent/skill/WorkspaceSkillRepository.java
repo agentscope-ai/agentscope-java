@@ -34,6 +34,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -73,10 +74,17 @@ public class WorkspaceSkillRepository
     private static final String DEFAULT_SOURCE = "workspace";
     private static final String ARCHIVE_PREFIX = ".archive";
 
+    /**
+     * Default maximum skill-directory depth. Unlimited preserves the repository's existing recursive
+     * discovery behavior.
+     */
+    public static final int DEFAULT_MAX_SCAN_DEPTH = Integer.MAX_VALUE;
+
     private final AbstractFilesystem filesystem;
     private final String skillsRelativeDir;
 
     private final String source;
+    private final int maxScanDepth;
 
     private volatile boolean writable;
 
@@ -105,10 +113,37 @@ public class WorkspaceSkillRepository
             String skillsRelativeDir,
             String source,
             boolean writable) {
+        this(filesystem, skillsRelativeDir, source, writable, DEFAULT_MAX_SCAN_DEPTH);
+    }
+
+    /**
+     * Creates a repository with explicit maximum skill-directory depth.
+     *
+     * <p>The depth counts directory levels below {@code skillsRelativeDir}: a direct child skill is
+     * depth {@code 1}. This limit filters manifest discovery; it does not add a depth constraint to
+     * the backend's glob traversal.
+     *
+     * @param filesystem backing filesystem
+     * @param skillsRelativeDir directory containing skills
+     * @param source custom source identifier, or null for the default
+     * @param writable whether write operations are allowed
+     * @param maxScanDepth maximum skill-directory depth; must be at least one
+     * @throws IllegalArgumentException if maxScanDepth is less than one
+     */
+    public WorkspaceSkillRepository(
+            AbstractFilesystem filesystem,
+            String skillsRelativeDir,
+            String source,
+            boolean writable,
+            int maxScanDepth) {
+        if (maxScanDepth < 1) {
+            throw new IllegalArgumentException("maxScanDepth must be greater than zero");
+        }
         this.filesystem = Objects.requireNonNull(filesystem, "filesystem");
         this.skillsRelativeDir = Objects.requireNonNull(skillsRelativeDir, "skillsRelativeDir");
         this.source = (source == null || source.isBlank()) ? DEFAULT_SOURCE : source;
         this.writable = writable;
+        this.maxScanDepth = maxScanDepth;
     }
 
     // =========================================================================
@@ -149,26 +184,10 @@ public class WorkspaceSkillRepository
     @Override
     public List<AgentSkill> getAllSkills(RuntimeContext context) {
         RuntimeContext ctx = context != null ? context : RuntimeContext.empty();
-        GlobResult glob;
-        try {
-            glob = filesystem.glob(ctx, SKILL_FILE, skillsRelativeDir);
-        } catch (Exception e) {
-            log.debug("Filesystem glob for skills failed: {}", e.getMessage());
-            return Collections.emptyList();
-        }
-        if (!glob.isSuccess() || glob.matches() == null || glob.matches().isEmpty()) {
-            return Collections.emptyList();
-        }
-
-        List<AgentSkill> skills = new ArrayList<>(glob.matches().size());
-        for (FileInfo fi : glob.matches()) {
+        List<FileInfo> matches = findManifestMatches(ctx);
+        List<AgentSkill> skills = new ArrayList<>(matches.size());
+        for (FileInfo fi : matches) {
             String path = fi.path();
-            if (path == null || path.isBlank()) {
-                continue;
-            }
-            if (hasMetadataAncestor(path, skillsRelativeDir)) {
-                continue;
-            }
             try {
                 ReadResult rr = filesystem.read(ctx, path, 0, 0);
                 if (!rr.isSuccess() || rr.fileData() == null || rr.fileData().content() == null) {
@@ -183,6 +202,72 @@ public class WorkspaceSkillRepository
             }
         }
         return skills;
+    }
+
+    /** Returns manifest matches below the skills root in deterministic path order. */
+    private List<FileInfo> findManifestMatches(RuntimeContext ctx) {
+        GlobResult glob;
+        try {
+            glob = filesystem.glob(ctx, SKILL_FILE, skillsRelativeDir);
+        } catch (Exception e) {
+            log.debug("Filesystem glob for skills failed: {}", e.getMessage());
+            return Collections.emptyList();
+        }
+        if (!glob.isSuccess() || glob.matches() == null || glob.matches().isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        List<FileInfo> matches = new ArrayList<>(glob.matches().size());
+        for (FileInfo fi : glob.matches()) {
+            if (fi == null) {
+                continue;
+            }
+            String path = fi.path();
+            if (path == null || path.isBlank()) {
+                continue;
+            }
+            String normalized = path.replace('\\', '/');
+            if (!SKILL_FILE.equals(normalized.substring(normalized.lastIndexOf('/') + 1))) {
+                continue;
+            }
+            if (hasMetadataAncestor(path, skillsRelativeDir)) {
+                continue;
+            }
+            String relative = relativePathBelowBase(path, skillsRelativeDir);
+            if (relative != null && skillDirectoryDepth(relative) > maxScanDepth) {
+                continue;
+            }
+            matches.add(fi);
+        }
+        matches.sort(Comparator.comparing(fi -> fi.path().replace('\\', '/')));
+        return matches;
+    }
+
+    /**
+     * Resolves an existing skill to the directory containing its manifest. Returns empty when the
+     * current context cannot discover a skill with that name.
+     */
+    private Optional<String> findExistingSkillRoot(String skillName, RuntimeContext ctx) {
+        if (skillName == null || skillName.isBlank()) {
+            return Optional.empty();
+        }
+        for (FileInfo fi : findManifestMatches(ctx)) {
+            try {
+                ReadResult rr = filesystem.read(ctx, fi.path(), 0, 0);
+                if (!rr.isSuccess() || rr.fileData() == null || rr.fileData().content() == null) {
+                    continue;
+                }
+                AgentSkill skill = SkillUtil.createFrom(rr.fileData().content(), null, source);
+                if (skillName.equals(skill.getName())) {
+                    String normalized = fi.path().replace('\\', '/');
+                    int slash = normalized.lastIndexOf('/');
+                    return Optional.of(slash < 0 ? "." : normalized.substring(0, slash));
+                }
+            } catch (Exception e) {
+                log.debug("Failed to resolve skill root from '{}': {}", fi.path(), e.getMessage());
+            }
+        }
+        return Optional.empty();
     }
 
     @Override
@@ -225,7 +310,10 @@ public class WorkspaceSkillRepository
             return SkillResources.empty();
         }
         RuntimeContext effectiveCtx = ctx != null ? ctx : RuntimeContext.empty();
-        return new FilesystemSkillResources(filesystem, skillDirRelative(skillName), effectiveCtx);
+        String skillRoot =
+                findExistingSkillRoot(skillName, effectiveCtx)
+                        .orElseGet(() -> skillDirRelative(skillName));
+        return new FilesystemSkillResources(filesystem, skillRoot, effectiveCtx);
     }
 
     // =========================================================================
@@ -253,13 +341,17 @@ public class WorkspaceSkillRepository
                 allOk = false;
                 continue;
             }
-            if (!force && getSkill(skill.getName(), ctx) != null) {
+            Optional<String> existingRoot = findExistingSkillRoot(skill.getName(), ctx);
+            if (!force && existingRoot.isPresent()) {
                 log.debug("Skill '{}' already exists; skipping (force=false)", skill.getName());
                 allOk = false;
                 continue;
             }
             try {
-                writeSkill(skill, ctx);
+                writeSkill(
+                        skill,
+                        ctx,
+                        existingRoot.orElseGet(() -> skillDirRelative(skill.getName())));
             } catch (Exception e) {
                 log.warn("Failed to save skill '{}': {}", skill.getName(), e.getMessage());
                 allOk = false;
@@ -283,11 +375,11 @@ public class WorkspaceSkillRepository
             return false;
         }
         RuntimeContext ctx = context != null ? context : RuntimeContext.empty();
-        AgentSkill existing = getSkill(skillName, ctx);
-        if (existing == null) {
+        Optional<String> existingRoot = findExistingSkillRoot(skillName, ctx);
+        if (existingRoot.isEmpty()) {
             return false;
         }
-        String src = skillDirRelative(skillName);
+        String src = existingRoot.get();
         String archiveDest = archiveDestRelative(skillName);
         try {
             WriteResult moveResult = filesystem.move(ctx, src, archiveDest);
@@ -324,10 +416,10 @@ public class WorkspaceSkillRepository
         if (skillName == null || skillName.isBlank() || relPath == null || relPath.isBlank()) {
             return null;
         }
-        String path = skillDirRelative(skillName) + "/" + relPath;
+        RuntimeContext ctx = context != null ? context : RuntimeContext.empty();
+        String path = resolveSkillRoot(skillName, ctx) + "/" + relPath;
         try {
-            ReadResult rr =
-                    filesystem.read(context != null ? context : RuntimeContext.empty(), path, 0, 0);
+            ReadResult rr = filesystem.read(ctx, path, 0, 0);
             if (rr.isSuccess() && rr.fileData() != null) {
                 return rr.fileData().content();
             }
@@ -359,10 +451,11 @@ public class WorkspaceSkillRepository
                 || content == null) {
             return false;
         }
-        String path = skillDirRelative(skillName) + "/" + relPath;
+        RuntimeContext ctx = context != null ? context : RuntimeContext.empty();
+        String path = resolveSkillRoot(skillName, ctx) + "/" + relPath;
         try {
             filesystem.uploadFiles(
-                    context != null ? context : RuntimeContext.empty(),
+                    ctx,
                     List.of(
                             new AbstractMap.SimpleImmutableEntry<>(
                                     path, content.getBytes(StandardCharsets.UTF_8))));
@@ -389,10 +482,10 @@ public class WorkspaceSkillRepository
         if (skillName == null || skillName.isBlank() || relPath == null || relPath.isBlank()) {
             return false;
         }
-        String path = skillDirRelative(skillName) + "/" + relPath;
+        RuntimeContext ctx = context != null ? context : RuntimeContext.empty();
+        String path = resolveSkillRoot(skillName, ctx) + "/" + relPath;
         try {
-            WriteResult r =
-                    filesystem.delete(context != null ? context : RuntimeContext.empty(), path);
+            WriteResult r = filesystem.delete(ctx, path);
             return r.isSuccess();
         } catch (Exception e) {
             log.warn("deleteSkillFile({}, {}) failed: {}", skillName, relPath, e.getMessage());
@@ -400,9 +493,18 @@ public class WorkspaceSkillRepository
         }
     }
 
-    /** Returns the relative skill root path for callers building sub-paths. */
+    /** Returns the relative skill root path, resolving nested discovered skills in the default namespace. */
     public String resolveSkillRoot(String skillName) {
-        return skillDirRelative(skillName);
+        return resolveSkillRoot(skillName, RuntimeContext.empty());
+    }
+
+    /**
+     * Returns the relative skill root path for callers building sub-paths, including nested skills
+     * discovered in the supplied request context.
+     */
+    public String resolveSkillRoot(String skillName, RuntimeContext context) {
+        RuntimeContext ctx = context != null ? context : RuntimeContext.empty();
+        return findExistingSkillRoot(skillName, ctx).orElseGet(() -> skillDirRelative(skillName));
     }
 
     // =========================================================================
@@ -417,13 +519,17 @@ public class WorkspaceSkillRepository
         return skillsRelativeDir;
     }
 
+    /** Maximum skill-directory depth relative to {@link #skillsRelativeDir()}. */
+    public int getMaxScanDepth() {
+        return maxScanDepth;
+    }
+
     // =========================================================================
     //  Internals
     // =========================================================================
 
-    private void writeSkill(AgentSkill skill, RuntimeContext ctx) {
+    private void writeSkill(AgentSkill skill, RuntimeContext ctx, String skillDir) {
         String skillMd = toMarkdown(skill);
-        String skillDir = skillDirRelative(skill.getName());
         String skillMdPath = skillDir + "/" + SKILL_FILE;
 
         List<Map.Entry<String, byte[]>> uploads = new ArrayList<>();
@@ -500,62 +606,75 @@ public class WorkspaceSkillRepository
 
     /**
      * Returns {@code true} when the path represents a skill living inside a metadata subtree
-     * (e.g. {@code _drafts/}, {@code .archive/}, {@code .audit/}, {@code .backups/}) directly
-     * under {@code base}. Looks for the pattern {@code "/<base>/<x>/"} where {@code <x>} starts
-     * with {@code _} or {@code .}.
+     * (e.g. {@code _drafts/}, {@code .archive/}, {@code .audit/}, {@code .backups/}) anywhere
+     * under {@code base}. Any relative path segment starting with {@code _} or {@code .}
+     * identifies a metadata directory.
      *
-     * <p>Special-cases {@code base == "."} and {@code base == ""}: in those cases checks
-     * whether the path's first segment starts with {@code _} or {@code .}, so a workspace-root
-     * scan still filters {@code .skills-cache/} and similar metadata trees.
+     * <p>Special-cases {@code base == "."} and {@code base == ""}: in those cases the whole path
+     * is treated as relative to the workspace root.
      *
      * <p>Backend-agnostic: works on absolute paths (LocalFilesystem default), virtual paths,
      * and namespaced paths alike, because it matches a substring rather than relying on the
      * path being relative to the search root.
      */
     static boolean hasMetadataAncestor(String path, String base) {
-        if (path == null || base == null) {
+        String relative = relativePathBelowBase(path, base);
+        if (relative == null) {
             return false;
+        }
+        for (String segment : relative.split("/")) {
+            if (!segment.isEmpty() && (segment.charAt(0) == '_' || segment.charAt(0) == '.')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Returns the slash-normalized path below {@code base}, or null when it is not under it. */
+    private static String relativePathBelowBase(String path, String base) {
+        if (path == null || base == null) {
+            return null;
         }
         String normalized = path.replace('\\', '/');
         String b = base.replace('\\', '/');
 
-        // base = "." or ""  →  any path whose first non-leading-slash segment starts with
-        // '_' or '.' is metadata. Avoids the marker "/./" matching nothing.
+        // base = "." or "" → treat the whole path as relative.
         if (b.isEmpty() || ".".equals(b)) {
-            String trimmed = normalized.startsWith("/") ? normalized.substring(1) : normalized;
-            int slash = trimmed.indexOf('/');
-            if (slash <= 0) {
-                return false;
-            }
-            char first = trimmed.charAt(0);
-            return first == '_' || first == '.';
+            return normalized.replaceFirst("^/+", "");
         }
-
-        if (b.startsWith("/")) {
+        while (b.startsWith("/")) {
             b = b.substring(1);
         }
-        if (b.endsWith("/")) {
+        while (b.endsWith("/")) {
             b = b.substring(0, b.length() - 1);
+        }
+        if (normalized.startsWith(b + "/")) {
+            return normalized.substring(b.length() + 1);
         }
         String marker = "/" + b + "/";
         int idx = normalized.indexOf(marker);
-        if (idx < 0) {
-            if (normalized.startsWith(b + "/")) {
-                int afterBase = b.length() + 1;
-                if (afterBase >= normalized.length()) {
-                    return false;
-                }
-                char first = normalized.charAt(afterBase);
-                return first == '_' || first == '.';
+        if (idx >= 0) {
+            return normalized.substring(idx + marker.length());
+        }
+        return null;
+    }
+
+    /**
+     * Counts skill-directory levels below the skills root, excluding the manifest filename.
+     * A direct child skill has depth 1.
+     */
+    private static int skillDirectoryDepth(String relativeManifestPath) {
+        int slash = relativeManifestPath.lastIndexOf('/');
+        if (slash < 0) {
+            return 0;
+        }
+        int depth = 0;
+        for (String segment : relativeManifestPath.substring(0, slash).split("/")) {
+            if (!segment.isEmpty() && !".".equals(segment)) {
+                depth++;
             }
-            return false;
         }
-        int afterBase = idx + marker.length();
-        if (afterBase >= normalized.length()) {
-            return false;
-        }
-        char first = normalized.charAt(afterBase);
-        return first == '_' || first == '.';
+        return depth;
     }
 
     // =========================================================================

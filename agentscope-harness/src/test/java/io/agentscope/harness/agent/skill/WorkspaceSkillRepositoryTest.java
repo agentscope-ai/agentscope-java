@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -26,6 +27,7 @@ import io.agentscope.core.skill.AgentSkill;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -164,6 +166,137 @@ class WorkspaceSkillRepositoryTest {
             assertTrue(repo.getAllSkillNames().isEmpty());
             assertFalse(repo.skillExists("anything"));
             assertNull(repo.getSkill("anything"));
+        }
+    }
+
+    @Nested
+    class NestedSkills {
+
+        @Test
+        void nestedSkillResourcesAndSubFilesUseTheManifestParentDirectory() throws IOException {
+            Path skillDir = workspace.resolve("skills/category/team/deep-dir");
+            Files.createDirectories(skillDir);
+            Files.writeString(
+                    skillDir.resolve("SKILL.md"),
+                    skillMd("nested-skill", "Nested description.", "# Nested"));
+            writeResource("skills/category/team/deep-dir/references/guide.md", "nested guide");
+
+            WorkspaceSkillRepository repo =
+                    new WorkspaceSkillRepository(fs, "skills", "test", true);
+
+            assertEquals(List.of("nested-skill"), repo.getAllSkillNames());
+            assertEquals("nested-skill", repo.getSkill("nested-skill").getName());
+            assertEquals("skills/category/team/deep-dir", repo.resolveSkillRoot("nested-skill"));
+
+            SkillResources resources = repo.resourcesFor("nested-skill", RuntimeContext.empty());
+            assertEquals(Optional.of("nested guide"), resources.read("references/guide.md"));
+            assertTrue(resources.list().contains("references/guide.md"));
+            assertEquals("nested guide", repo.readSkillFile("nested-skill", "references/guide.md"));
+
+            assertTrue(repo.writeSkillFile("nested-skill", "scripts/run.sh", "echo hi"));
+            assertEquals("echo hi", repo.readSkillFile("nested-skill", "scripts/run.sh"));
+            assertTrue(repo.deleteSkillFile("nested-skill", "scripts/run.sh"));
+            assertNull(repo.readSkillFile("nested-skill", "scripts/run.sh"));
+        }
+
+        @Test
+        void nestedSkillSaveAndDeleteKeepUsingTheExistingDirectory() throws IOException {
+            Path skillDir = workspace.resolve("skills/category/team/nested-dir");
+            Files.createDirectories(skillDir);
+            Files.writeString(
+                    skillDir.resolve("SKILL.md"),
+                    skillMd("nested-skill", "Nested description.", "# Nested"));
+            Path flatDuplicate = workspace.resolve("skills/nested-skill");
+
+            WorkspaceSkillRepository repo =
+                    new WorkspaceSkillRepository(fs, "skills", "test", true);
+
+            AgentSkill current = repo.getSkill("nested-skill");
+            assertNotNull(current);
+            AgentSkill updated = current.toBuilder().skillContent("# Updated").build();
+
+            assertTrue(repo.save(List.of(updated), true));
+            assertTrue(Files.isDirectory(skillDir));
+            assertFalse(Files.exists(flatDuplicate));
+            assertTrue(repo.getSkill("nested-skill").getSkillContent().contains("# Updated"));
+            assertFalse(repo.save(List.of(updated), false));
+
+            assertTrue(repo.delete("nested-skill"));
+            assertFalse(Files.exists(skillDir));
+            assertFalse(repo.skillExists("nested-skill"));
+        }
+
+        @Test
+        void metadataDirectoriesAreSkippedAtNestedDepths() throws IOException {
+            writeSkillAt("skills/category/_drafts/draft-skill", "Draft skill desc.", "# Draft");
+            writeSkillAt("skills/category/.archive/old-skill", "Old skill desc.", "# Old");
+            writeSkillAt("skills/category/.audit/audit-skill", "Audit skill desc.", "# Audit");
+            writeSkillAt("skills/category/visible", "Visible skill desc.", "# Visible");
+
+            WorkspaceSkillRepository repo = new WorkspaceSkillRepository(fs, "skills");
+
+            assertEquals(List.of("visible"), repo.getAllSkillNames());
+        }
+
+        @Test
+        void maxScanDepthLimitsNestedDiscoveryAndDefaultsToUnlimited() throws IOException {
+            writeSkillAt("skills/direct", "Direct skill.", "# Direct");
+            writeSkillAt("skills/a/two", "Depth two skill.", "# Two");
+            writeSkillAt("skills/a/b/three", "Depth three skill.", "# Three");
+
+            WorkspaceSkillRepository depthTwo =
+                    new WorkspaceSkillRepository(fs, "skills", "test", false, 2);
+            assertEquals(2, depthTwo.getMaxScanDepth());
+            assertEquals(List.of("two", "direct"), depthTwo.getAllSkillNames());
+            assertNotNull(depthTwo.getSkill("two"));
+            assertNull(depthTwo.getSkill("three"));
+            assertFalse(depthTwo.skillExists("three"));
+            assertTrue(depthTwo.resourcesFor("three", RuntimeContext.empty()).list().isEmpty());
+
+            assertEquals(
+                    List.of("direct"),
+                    new WorkspaceSkillRepository(fs, "skills", "test", false, 1)
+                            .getAllSkillNames());
+            assertEquals(
+                    List.of("three", "two", "direct"),
+                    new WorkspaceSkillRepository(fs, "skills").getAllSkillNames());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> new WorkspaceSkillRepository(fs, "skills", "test", false, 0));
+        }
+
+        @Test
+        void nestedSkillResolutionHonorsTheRuntimeContextNamespace() throws IOException {
+            NamespaceFactory nsf =
+                    rc -> {
+                        String tenant = rc != null ? (String) rc.get("tenant") : null;
+                        return tenant != null ? List.of("tenants", tenant) : List.of();
+                    };
+            LocalFilesystem nsFs = new LocalFilesystem(workspace, false, 64, nsf);
+
+            Path aliceDir = workspace.resolve("tenants/alice/skills/category/alice-dir");
+            Path bobDir = workspace.resolve("tenants/bob/skills/category/bob-dir");
+            Files.createDirectories(aliceDir);
+            Files.createDirectories(bobDir);
+            Files.writeString(
+                    aliceDir.resolve("SKILL.md"),
+                    skillMd("shared-skill", "Alice skill desc.", "# Alice"));
+            Files.writeString(aliceDir.resolve("reference.txt"), "alice", StandardCharsets.UTF_8);
+            Files.writeString(
+                    bobDir.resolve("SKILL.md"),
+                    skillMd("shared-skill", "Bob skill desc.", "# Bob"));
+            Files.writeString(bobDir.resolve("reference.txt"), "bob", StandardCharsets.UTF_8);
+
+            WorkspaceSkillRepository repo = new WorkspaceSkillRepository(nsFs, "skills");
+            RuntimeContext aliceCtx = RuntimeContext.builder().put("tenant", "alice").build();
+            RuntimeContext bobCtx = RuntimeContext.builder().put("tenant", "bob").build();
+
+            assertEquals(
+                    Optional.of("alice"),
+                    repo.resourcesFor("shared-skill", aliceCtx).read("reference.txt"));
+            assertEquals(
+                    Optional.of("bob"),
+                    repo.resourcesFor("shared-skill", bobCtx).read("reference.txt"));
         }
     }
 
@@ -430,6 +563,22 @@ class WorkspaceSkillRepositoryTest {
                     WorkspaceSkillRepository.hasMetadataAncestor(
                             ".skills-cache/git/foo/SKILL.md", ""));
             assertFalse(WorkspaceSkillRepository.hasMetadataAncestor("skills/real/SKILL.md", "."));
+        }
+
+        @Test
+        void detectsMetadataDirectoriesAtNestedDepths() {
+            assertTrue(
+                    WorkspaceSkillRepository.hasMetadataAncestor(
+                            "skills/category/_drafts/x/SKILL.md", "skills"));
+            assertTrue(
+                    WorkspaceSkillRepository.hasMetadataAncestor(
+                            "/foo/skills/category/.archive/x/SKILL.md", "skills"));
+            assertTrue(
+                    WorkspaceSkillRepository.hasMetadataAncestor(
+                            "skills/category/.hidden/x/SKILL.md", "."));
+            assertFalse(
+                    WorkspaceSkillRepository.hasMetadataAncestor(
+                            "skills/category/real/SKILL.md", "skills"));
         }
     }
 

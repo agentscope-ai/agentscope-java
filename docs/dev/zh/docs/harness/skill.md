@@ -156,6 +156,8 @@ workspace/skills/
         └── run-checks.sh
 ```
 
+工作区 skill 的发现是递归的，因此 skill 也可以放在 `skills/` 下的嵌套分类目录中。资源按 manifest 所在父目录解析。任意层级下以 `.` 或 `_` 开头的目录都视为元数据目录并被忽略。可通过 `WorkspaceSkillRepository` 构造器的 `maxScanDepth` 排除超过指定层级的技能（直接子目录中的技能深度为 `1`）；默认不限制深度，该限制只过滤发现结果，不会改变后端 `glob` 的遍历成本。
+
 适合放项目特有的规范、内部约定。
 
 ### 单个用户用

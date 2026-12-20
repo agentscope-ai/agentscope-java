@@ -27,7 +27,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -60,7 +59,7 @@ import org.slf4j.LoggerFactory;
 public class FileSystemSkillRepository implements AgentSkillRepository {
 
     private static final Logger logger = LoggerFactory.getLogger(FileSystemSkillRepository.class);
-    private static final String SKILL_FILE_NAME = "SKILL.md";
+    public static final int DEFAULT_MAX_SCAN_DEPTH = SkillFileSystemHelper.DEFAULT_MAX_SCAN_DEPTH;
 
     private final Path baseDir;
     private final String source;
@@ -74,6 +73,12 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
      */
     private final boolean lazy;
 
+    /** Whether {@link #getAllSkills()} scans nested category directories. */
+    private final boolean scanSubdir;
+
+    /** Maximum depth below {@code baseDir} at which a skill root may be found. */
+    private final int maxScanDepth;
+
     /**
      * Memoises (skillDirAbsolutePath → snapshot) so that repeated {@link #getAllSkills()} calls
      * skip the {@code readString} of any SKILL.md whose mtime + size are unchanged.
@@ -81,7 +86,7 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
     private final Map<Path, Snapshot> skillCache = new ConcurrentHashMap<>();
 
     public FileSystemSkillRepository(Path baseDir) {
-        this(baseDir, true, null, false);
+        this(baseDir, true, null, false, false, DEFAULT_MAX_SCAN_DEPTH);
     }
 
     /**
@@ -93,7 +98,7 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
      *                                  or is empty
      */
     public FileSystemSkillRepository(Path baseDir, boolean writeable) {
-        this(baseDir, writeable, null, false);
+        this(baseDir, writeable, null, false, false, DEFAULT_MAX_SCAN_DEPTH);
     }
 
     /**
@@ -106,7 +111,7 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
      *                                  or is empty
      */
     public FileSystemSkillRepository(Path baseDir, boolean writeable, String source) {
-        this(baseDir, writeable, source, false);
+        this(baseDir, writeable, source, false, false, DEFAULT_MAX_SCAN_DEPTH);
     }
 
     /**
@@ -122,9 +127,50 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
      *                                  or is empty
      */
     public FileSystemSkillRepository(Path baseDir, boolean writeable, String source, boolean lazy) {
+        this(baseDir, writeable, source, lazy, false, DEFAULT_MAX_SCAN_DEPTH);
+    }
+
+    /**
+     * Creates a FileSystemSkillRepository with optional recursive skill discovery.
+     *
+     * @param baseDir The base directory containing skill directories (must not be null)
+     * @param writeable Whether the repository supports write operations
+     * @param source The custom source identifier for skills (null to use default)
+     * @param lazy when {@code true}, support files are NOT pre-loaded
+     * @param scanSubdir when {@code true}, search nested category directories for skills
+     * @throws IllegalArgumentException if baseDir is invalid
+     */
+    public FileSystemSkillRepository(
+            Path baseDir, boolean writeable, String source, boolean lazy, boolean scanSubdir) {
+        this(baseDir, writeable, source, lazy, scanSubdir, DEFAULT_MAX_SCAN_DEPTH);
+    }
+
+    /**
+     * Creates a FileSystemSkillRepository with explicit recursive scan options.
+     *
+     * @param baseDir The base directory containing skill directories (must not be null)
+     * @param writeable Whether the repository supports write operations
+     * @param source The custom source identifier for skills (null to use default)
+     * @param lazy when {@code true}, support files are NOT pre-loaded
+     * @param scanSubdir when {@code true}, search nested category directories for skills
+     * @param maxScanDepth maximum depth of a skill directory below {@code baseDir}
+     * @throws IllegalArgumentException if baseDir is invalid or maxScanDepth is less than one
+     */
+    public FileSystemSkillRepository(
+            Path baseDir,
+            boolean writeable,
+            String source,
+            boolean lazy,
+            boolean scanSubdir,
+            int maxScanDepth) {
+        if (maxScanDepth < 1) {
+            throw new IllegalArgumentException("maxScanDepth must be greater than zero");
+        }
         this.writeable = writeable;
         this.source = source;
         this.lazy = lazy;
+        this.scanSubdir = scanSubdir;
+        this.maxScanDepth = maxScanDepth;
         if (baseDir == null) {
             throw new IllegalArgumentException("Base directory cannot be null");
         }
@@ -144,12 +190,27 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
         }
 
         logger.info(
-                "FileSystemSkillRepository initialized [baseDir={}, lazy={}]", this.baseDir, lazy);
+                "FileSystemSkillRepository initialized [baseDir={}, lazy={}, scanSubdir={},"
+                        + " maxScanDepth={}]",
+                this.baseDir,
+                lazy,
+                scanSubdir,
+                maxScanDepth);
     }
 
     /** Whether this repository only reads SKILL.md and defers support-file loading. */
     public boolean isLazy() {
         return lazy;
+    }
+
+    /** Whether this repository scans nested category directories for skills. */
+    public boolean isScanSubdir() {
+        return scanSubdir;
+    }
+
+    /** Maximum skill-directory depth used when recursive scanning is enabled. */
+    public int getMaxScanDepth() {
+        return maxScanDepth;
     }
 
     @Override
@@ -167,51 +228,43 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
         }
         // Fallback path for cases where a skill was just written and the cache hasn't seen
         // it: read directly. Honour the lazy flag.
-        return SkillFileSystemHelper.loadSkill(baseDir, name, getSource());
+        return SkillFileSystemHelper.loadSkill(
+                baseDir, name, getSource(), !lazy, scanSubdir, maxScanDepth);
     }
 
     @Override
     public List<String> getAllSkillNames() {
-        return SkillFileSystemHelper.getAllSkillNames(baseDir);
+        return SkillFileSystemHelper.getAllSkillNames(baseDir, scanSubdir, maxScanDepth);
     }
 
     @Override
     public List<AgentSkill> getAllSkills() {
         List<AgentSkill> out = new ArrayList<>();
         Set<Path> seenDirs = new HashSet<>();
-        try (Stream<Path> subdirs = Files.list(baseDir)) {
-            for (Path dir : (Iterable<Path>) subdirs::iterator) {
-                if (!Files.isDirectory(dir)) {
+        for (Path dir :
+                SkillFileSystemHelper.scanSkillDirectories(baseDir, scanSubdir, maxScanDepth)) {
+            Path skillFile = dir.resolve("SKILL.md");
+            Path key = dir.toAbsolutePath().normalize();
+            seenDirs.add(key);
+            try {
+                BasicFileAttributes attrs =
+                        Files.readAttributes(skillFile, BasicFileAttributes.class);
+                long mtime = attrs.lastModifiedTime().toMillis();
+                long size = attrs.size();
+                Snapshot cached = skillCache.get(key);
+                if (cached != null && cached.mtime == mtime && cached.size == size) {
+                    out.add(cached.skill);
                     continue;
                 }
-                Path skillFile = dir.resolve(SKILL_FILE_NAME);
-                if (!Files.exists(skillFile)) {
-                    continue;
-                }
-                Path key = dir.toAbsolutePath().normalize();
-                seenDirs.add(key);
-                try {
-                    BasicFileAttributes attrs =
-                            Files.readAttributes(skillFile, BasicFileAttributes.class);
-                    long mtime = attrs.lastModifiedTime().toMillis();
-                    long size = attrs.size();
-                    Snapshot cached = skillCache.get(key);
-                    if (cached != null && cached.mtime == mtime && cached.size == size) {
-                        out.add(cached.skill);
-                        continue;
-                    }
-                    AgentSkill skill =
-                            SkillFileSystemHelper.loadSkillFromDirectory(dir, getSource(), !lazy);
-                    skillCache.put(key, new Snapshot(mtime, size, skill));
-                    out.add(skill);
-                } catch (IOException e) {
-                    logger.warn("Failed to stat SKILL.md for '{}': {}", dir, e.getMessage(), e);
-                } catch (Exception e) {
-                    logger.warn("Failed to load skill from '{}': {}", dir, e.getMessage(), e);
-                }
+                AgentSkill skill =
+                        SkillFileSystemHelper.loadSkillFromDirectory(dir, getSource(), !lazy);
+                skillCache.put(key, new Snapshot(mtime, size, skill));
+                out.add(skill);
+            } catch (IOException e) {
+                logger.warn("Failed to stat SKILL.md for '{}': {}", dir, e.getMessage(), e);
+            } catch (Exception e) {
+                logger.warn("Failed to load skill from '{}': {}", dir, e.getMessage(), e);
             }
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to list skill directories", e);
         }
         // Evict entries whose backing directory disappeared between calls so the cache does
         // not pin removed skills.
@@ -233,7 +286,8 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
             return false;
         }
 
-        boolean ok = SkillFileSystemHelper.saveSkills(baseDir, skills, force);
+        boolean ok =
+                SkillFileSystemHelper.saveSkills(baseDir, skills, force, scanSubdir, maxScanDepth);
         skillCache.clear();
         return ok;
     }
@@ -245,14 +299,15 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
             return false;
         }
 
-        boolean ok = SkillFileSystemHelper.deleteSkill(baseDir, skillName);
+        boolean ok =
+                SkillFileSystemHelper.deleteSkill(baseDir, skillName, scanSubdir, maxScanDepth);
         skillCache.clear();
         return ok;
     }
 
     @Override
     public boolean skillExists(String skillName) {
-        return SkillFileSystemHelper.skillExists(baseDir, skillName);
+        return SkillFileSystemHelper.skillExists(baseDir, skillName, scanSubdir, maxScanDepth);
     }
 
     @Override

@@ -21,6 +21,7 @@ import io.agentscope.core.skill.util.MarkdownSkillParser.ParsedMarkdown;
 import java.io.IOException;
 import java.nio.charset.MalformedInputException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -48,7 +49,19 @@ public final class SkillFileSystemHelper {
     private static final Logger logger = LoggerFactory.getLogger(SkillFileSystemHelper.class);
     private static final String SKILL_FILE_NAME = "SKILL.md";
 
+    /** Default maximum skill-root depth for opt-in recursive directory discovery. */
+    public static final int DEFAULT_MAX_SCAN_DEPTH = 5;
+
     private SkillFileSystemHelper() {}
+
+    /** Options shared by the recursive skill discovery overloads. */
+    private record ScanOptions(boolean scanSubdir, int maxScanDepth) {
+        private ScanOptions {
+            if (maxScanDepth < 1) {
+                throw new IllegalArgumentException("maxScanDepth must be greater than zero");
+            }
+        }
+    }
 
     /**
      * Reads a relative resource from a skill directory, using {@code base64:} for binary data.
@@ -148,14 +161,37 @@ public final class SkillFileSystemHelper {
      * @throws IllegalArgumentException if the skill cannot be found or is invalid
      */
     public static AgentSkill loadSkill(Path baseDir, String skillName, String source) {
+        return loadSkill(baseDir, skillName, source, true, false, DEFAULT_MAX_SCAN_DEPTH);
+    }
+
+    /**
+     * Loads a skill by name from the given base directory with optional recursive discovery.
+     *
+     * @param baseDir The base directory containing skill folders
+     * @param skillName The skill name to load
+     * @param source The source identifier for the created skill
+     * @param includeResources when {@code false}, support resources are left unloaded
+     * @param scanSubdir whether to search nested category directories
+     * @param maxScanDepth maximum skill-root depth below {@code baseDir}
+     * @return The loaded AgentSkill
+     * @throws IllegalArgumentException if the skill cannot be found or is invalid
+     */
+    public static AgentSkill loadSkill(
+            Path baseDir,
+            String skillName,
+            String source,
+            boolean includeResources,
+            boolean scanSubdir,
+            int maxScanDepth) {
         Path skillDir =
-                findSkillDirectoryByName(baseDir, skillName)
+                findSkillDirectoryByName(
+                                baseDir, skillName, new ScanOptions(scanSubdir, maxScanDepth))
                         .orElseThrow(
                                 () ->
                                         new IllegalArgumentException(
                                                 "Skill directory does not exist for skill name: "
                                                         + skillName));
-        return loadSkillFromDirectory(skillDir, source);
+        return loadSkillFromDirectory(skillDir, source, includeResources);
     }
 
     /**
@@ -209,26 +245,141 @@ public final class SkillFileSystemHelper {
     }
 
     /**
+     * Returns the skill root directories below {@code baseDir}.
+     *
+     * <p>With {@code scanSubdir=false} this is the legacy single-level scan. With {@code
+     * scanSubdir=true} directories are walked recursively up to {@code maxScanDepth}, dot-prefixed
+     * directories are pruned, nested symbolic links are not followed, and a directory containing a
+     * manifest is treated as a skill root without descending into its resources.
+     *
+     * @param baseDir root directory containing skill folders
+     * @param scanSubdir whether to scan nested category directories
+     * @param maxScanDepth maximum depth of a skill root below {@code baseDir}
+     * @return skill root directories; sorted by relative path in recursive mode
+     */
+    public static List<Path> scanSkillDirectories(
+            Path baseDir, boolean scanSubdir, int maxScanDepth) {
+        ScanOptions options = new ScanOptions(scanSubdir, maxScanDepth);
+        List<Path> skillDirs = new ArrayList<>();
+
+        if (!options.scanSubdir()) {
+            try (Stream<Path> subdirs = Files.list(baseDir)) {
+                subdirs.filter(Files::isDirectory)
+                        .forEach(
+                                dir -> {
+                                    if (hasSkillManifest(dir)) {
+                                        skillDirs.add(dir);
+                                    }
+                                });
+            } catch (IOException e) {
+                throw new RuntimeException("Failed to list skill directories", e);
+            }
+            return skillDirs;
+        }
+
+        boolean depthLimited;
+        try {
+            depthLimited = collectSkillDirectories(baseDir, 1, options.maxScanDepth(), skillDirs);
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to list skill directories", e);
+        }
+        if (depthLimited) {
+            logger.warn(
+                    "Skill scan reached maxScanDepth={} under '{}'; deeper directories were not"
+                            + " scanned",
+                    options.maxScanDepth(),
+                    baseDir);
+        }
+        Path absoluteBase = baseDir.toAbsolutePath().normalize();
+        skillDirs.sort(
+                Comparator.comparing(
+                        dir ->
+                                absoluteBase
+                                        .relativize(dir.toAbsolutePath().normalize())
+                                        .toString()
+                                        .replace('\\', '/')));
+        return skillDirs;
+    }
+
+    /**
+     * Collects nested skill directories depth-first. Returns whether the depth limit cut off a
+     * directory that did not itself contain a skill manifest.
+     */
+    private static boolean collectSkillDirectories(
+            Path dir, int depth, int maxScanDepth, List<Path> skillDirs) throws IOException {
+        boolean depthLimited = false;
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
+            for (Path entry : stream) {
+                if (!Files.isDirectory(entry)) {
+                    continue;
+                }
+                String name = entry.getFileName().toString();
+                if (name.startsWith(".")) {
+                    continue;
+                }
+                boolean symbolicLink = Files.isSymbolicLink(entry);
+                if (symbolicLink && depth > 1) {
+                    continue;
+                }
+                boolean hasManifest = hasSkillManifest(entry);
+                if (hasManifest) {
+                    skillDirs.add(entry);
+                    continue;
+                }
+                if (symbolicLink) {
+                    continue;
+                }
+                if (depth >= maxScanDepth) {
+                    depthLimited = true;
+                    continue;
+                }
+                try {
+                    depthLimited |=
+                            collectSkillDirectories(entry, depth + 1, maxScanDepth, skillDirs);
+                } catch (IOException | DirectoryIteratorException e) {
+                    logger.warn(
+                            "Failed to scan skill directories in '{}': {}", entry, e.getMessage());
+                }
+            }
+        } catch (DirectoryIteratorException e) {
+            throw e.getCause();
+        }
+        return depthLimited;
+    }
+
+    /**
+     * Checks for the manifest while retaining top-level symbolic-link behavior from the legacy
+     * repository scan (a link to a skill directory containing SKILL.md is still discoverable).
+     */
+    private static boolean hasSkillManifest(Path dir) {
+        return hasSkillFile(dir)
+                || (Files.isSymbolicLink(dir) && Files.isRegularFile(dir.resolve(SKILL_FILE_NAME)));
+    }
+
+    /**
      * Retrieves all skill names by parsing SKILL.md metadata in each skill folder.
      *
      * @param baseDir The base directory containing skill folders
      * @return A list of skill names sorted alphabetically
      */
     public static List<String> getAllSkillNames(Path baseDir) {
+        return getAllSkillNames(baseDir, false, DEFAULT_MAX_SCAN_DEPTH);
+    }
+
+    /**
+     * Retrieves all skill names, optionally scanning nested category directories.
+     *
+     * @param baseDir The base directory containing skill folders
+     * @param scanSubdir whether to search nested category directories
+     * @param maxScanDepth maximum skill-root depth below {@code baseDir}
+     * @return A list of skill names sorted alphabetically
+     */
+    public static List<String> getAllSkillNames(
+            Path baseDir, boolean scanSubdir, int maxScanDepth) {
         List<String> skillNames = new ArrayList<>();
-
-        try (Stream<Path> subdirs = Files.list(baseDir)) {
-            subdirs.filter(Files::isDirectory)
-                    .forEach(
-                            dir -> {
-                                if (hasSkillFile(dir)) {
-                                    readSkillName(dir).ifPresent(skillNames::add);
-                                }
-                            });
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to list skill directories", e);
+        for (Path dir : scanSkillDirectories(baseDir, scanSubdir, maxScanDepth)) {
+            readSkillName(dir).ifPresent(skillNames::add);
         }
-
         skillNames.sort(String::compareTo);
         return skillNames;
     }
@@ -253,30 +404,33 @@ public final class SkillFileSystemHelper {
      */
     public static List<AgentSkill> getAllSkills(
             Path baseDir, String source, boolean includeResources) {
+        return getAllSkills(baseDir, source, includeResources, false, DEFAULT_MAX_SCAN_DEPTH);
+    }
+
+    /**
+     * Retrieves all skills, optionally scanning nested category directories.
+     *
+     * @param baseDir The base directory containing skill folders
+     * @param source The source identifier for created skills
+     * @param includeResources when {@code false}, each skill's resource map is left unloaded
+     * @param scanSubdir whether to search nested category directories
+     * @param maxScanDepth maximum skill-root depth below {@code baseDir}
+     * @return A list of skills sorted by relative skill directory path in recursive mode
+     */
+    public static List<AgentSkill> getAllSkills(
+            Path baseDir,
+            String source,
+            boolean includeResources,
+            boolean scanSubdir,
+            int maxScanDepth) {
         List<AgentSkill> skills = new ArrayList<>();
-
-        try (Stream<Path> subdirs = Files.list(baseDir)) {
-            subdirs.filter(Files::isDirectory)
-                    .forEach(
-                            dir -> {
-                                if (hasSkillFile(dir)) {
-                                    try {
-                                        skills.add(
-                                                loadSkillFromDirectory(
-                                                        dir, source, includeResources));
-                                    } catch (Exception e) {
-                                        logger.warn(
-                                                "Failed to load skill from '{}': {}",
-                                                dir,
-                                                e.getMessage(),
-                                                e);
-                                    }
-                                }
-                            });
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to list skill directories", e);
+        for (Path dir : scanSkillDirectories(baseDir, scanSubdir, maxScanDepth)) {
+            try {
+                skills.add(loadSkillFromDirectory(dir, source, includeResources));
+            } catch (Exception e) {
+                logger.warn("Failed to load skill from '{}': {}", dir, e.getMessage(), e);
+            }
         }
-
         return skills;
     }
 
@@ -289,16 +443,40 @@ public final class SkillFileSystemHelper {
      * @return true if all skills were saved, false otherwise
      */
     public static boolean saveSkills(Path baseDir, List<AgentSkill> skills, boolean force) {
+        return saveSkills(baseDir, skills, force, false, DEFAULT_MAX_SCAN_DEPTH);
+    }
+
+    /**
+     * Saves skills to the base directory, optionally updating skills found in nested directories.
+     *
+     * @param baseDir The base directory to save skills
+     * @param skills The skills to save
+     * @param force Whether to overwrite existing skills
+     * @param scanSubdir whether to locate existing skills in nested category directories
+     * @param maxScanDepth maximum skill-root depth below {@code baseDir}
+     * @return true if all skills were saved, false otherwise
+     */
+    public static boolean saveSkills(
+            Path baseDir,
+            List<AgentSkill> skills,
+            boolean force,
+            boolean scanSubdir,
+            int maxScanDepth) {
         if (skills == null || skills.isEmpty()) {
             return false;
         }
+        ScanOptions options = new ScanOptions(scanSubdir, maxScanDepth);
 
         int size = skills.size();
         int saveCount = 0;
         try {
             for (AgentSkill skill : skills) {
                 String skillName = skill.getName();
-                Path skillDir = validateAndResolvePath(baseDir, skillName);
+                Path skillDir =
+                        (options.scanSubdir()
+                                        ? findSkillDirectoryByName(baseDir, skillName, options)
+                                        : Optional.<Path>empty())
+                                .orElseGet(() -> validateAndResolvePath(baseDir, skillName));
 
                 if (Files.exists(skillDir)) {
                     if (!force) {
@@ -356,7 +534,23 @@ public final class SkillFileSystemHelper {
      * @return true if deleted, false if not found
      */
     public static boolean deleteSkill(Path baseDir, String skillName) {
-        Optional<Path> skillDir = findSkillDirectoryByName(baseDir, skillName);
+        return deleteSkill(baseDir, skillName, false, DEFAULT_MAX_SCAN_DEPTH);
+    }
+
+    /**
+     * Deletes a skill by name, optionally searching nested category directories.
+     *
+     * @param baseDir The base directory containing skill folders
+     * @param skillName The skill name to delete
+     * @param scanSubdir whether to search nested category directories
+     * @param maxScanDepth maximum skill-root depth below {@code baseDir}
+     * @return true if deleted, false if not found
+     */
+    public static boolean deleteSkill(
+            Path baseDir, String skillName, boolean scanSubdir, int maxScanDepth) {
+        Optional<Path> skillDir =
+                findSkillDirectoryByName(
+                        baseDir, skillName, new ScanOptions(scanSubdir, maxScanDepth));
         if (skillDir.isEmpty()) {
             logger.warn("Skill directory does not exist: {}", skillName);
             return false;
@@ -380,10 +574,26 @@ public final class SkillFileSystemHelper {
      * @return true if a matching skill exists
      */
     public static boolean skillExists(Path baseDir, String skillName) {
+        return skillExists(baseDir, skillName, false, DEFAULT_MAX_SCAN_DEPTH);
+    }
+
+    /**
+     * Checks whether a skill exists, optionally searching nested category directories.
+     *
+     * @param baseDir The base directory containing skill folders
+     * @param skillName The skill name to check
+     * @param scanSubdir whether to search nested category directories
+     * @param maxScanDepth maximum skill-root depth below {@code baseDir}
+     * @return true if a matching skill exists
+     */
+    public static boolean skillExists(
+            Path baseDir, String skillName, boolean scanSubdir, int maxScanDepth) {
         if (skillName == null || skillName.isEmpty()) {
             return false;
         }
-        return findSkillDirectoryByName(baseDir, skillName).isPresent();
+        return findSkillDirectoryByName(
+                        baseDir, skillName, new ScanOptions(scanSubdir, maxScanDepth))
+                .isPresent();
     }
 
     /**
@@ -543,19 +753,19 @@ public final class SkillFileSystemHelper {
         }
     }
 
-    private static Optional<Path> findSkillDirectoryByName(Path baseDir, String skillName) {
+    private static Optional<Path> findSkillDirectoryByName(
+            Path baseDir, String skillName, ScanOptions options) {
         if (skillName == null || skillName.isEmpty()) {
             return Optional.empty();
         }
 
-        try (Stream<Path> subdirs = Files.list(baseDir)) {
-            return subdirs.filter(Files::isDirectory)
-                    .filter(SkillFileSystemHelper::hasSkillFile)
-                    .filter(dir -> skillName.equals(readSkillName(dir).orElse(null)))
-                    .findFirst();
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to list skill directories", e);
+        for (Path dir :
+                scanSkillDirectories(baseDir, options.scanSubdir(), options.maxScanDepth())) {
+            if (skillName.equals(readSkillName(dir).orElse(null))) {
+                return Optional.of(dir);
+            }
         }
+        return Optional.empty();
     }
 
     private static Optional<String> readSkillName(Path skillDir) {
