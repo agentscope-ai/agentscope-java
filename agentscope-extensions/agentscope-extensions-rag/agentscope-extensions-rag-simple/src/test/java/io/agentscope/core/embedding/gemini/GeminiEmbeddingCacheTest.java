@@ -18,6 +18,7 @@ package io.agentscope.core.embedding.gemini;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -25,13 +26,16 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.genai.Client;
 import io.agentscope.core.embedding.CachingEmbeddingModel;
 import io.agentscope.core.embedding.EmbeddingResponse;
 import io.agentscope.core.embedding.FileEmbeddingCache;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.ExecutionConfig;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
@@ -91,6 +95,79 @@ class GeminiEmbeddingCacheTest {
     }
 
     @Test
+    void reusesEntryWithEquivalentModeAndDifferentRetrySettings() {
+        var client = mock(GeminiEmbeddingClient.class);
+        when(client.embedText(any(), any(), any()))
+                .thenReturn(new EmbeddingResponse(new double[] {1, 2}, null));
+        var builder =
+                GeminiEmbeddingModel.builder().apiKey("test-key").clientFactory(config -> client);
+        assertMiss(builder, TEXT);
+        try (var sdk = Client.builder().apiKey("test-key").build();
+                var explicit =
+                        builder.vertexAI(sdk.vertexAI())
+                                .executionConfig(ExecutionConfig.builder().maxAttempts(1).build())
+                                .build()) {
+            assertTrue(embed(explicit, TEXT).isCacheHit());
+        }
+        verify(client).embedText(any(), any(), any());
+    }
+
+    @Test
+    void usesOnlyTheActiveBackendEnvironment() {
+        var builder = GeminiEmbeddingModel.builder().apiKey("test-key");
+        try (var inferred = builder.build();
+                var developer = builder.vertexAI(false).build();
+                var vertex = builder.vertexAI(true).build()) {
+            var defaults = inferred.cacheParameters(Map.of());
+            assertEquals(developer.cacheParameters(Map.of()), defaults);
+            assertEquals(
+                    defaults,
+                    inferred.cacheParameters(
+                            Map.of(
+                                    "GOOGLE_GENAI_USE_ENTERPRISE", "false",
+                                    "GOOGLE_GENAI_USE_VERTEXAI", "true",
+                                    "GOOGLE_VERTEX_BASE_URL", "https://vertex.test",
+                                    "GOOGLE_CLOUD_PROJECT", "other",
+                                    "GOOGLE_CLOUD_LOCATION", "us-central1")));
+            var vertexDefaults = vertex.cacheParameters(Map.of());
+            assertNotEquals(defaults, vertexDefaults);
+            assertEquals(
+                    vertexDefaults,
+                    inferred.cacheParameters(
+                            Map.of(
+                                    "GOOGLE_GENAI_USE_ENTERPRISE", "",
+                                    "GOOGLE_GENAI_USE_VERTEXAI", "TRUE",
+                                    "GOOGLE_GEMINI_BASE_URL", "https://developer.test")));
+            assertNotEquals(
+                    defaults,
+                    developer.cacheParameters(
+                            Map.of("GOOGLE_GEMINI_BASE_URL", "https://developer.test")));
+            assertNotEquals(
+                    vertexDefaults,
+                    vertex.cacheParameters(
+                            Map.of("GOOGLE_VERTEX_BASE_URL", "https://vertex.test")));
+        }
+    }
+
+    @Test
+    void distinguishesVertexProjectPathsAtTheSameProxy() {
+        String proxy = "https://vertex.test";
+        var env =
+                Map.of(
+                        "GOOGLE_VERTEX_BASE_URL", proxy,
+                        "GOOGLE_CLOUD_PROJECT", "project-a",
+                        "GOOGLE_CLOUD_LOCATION", "us-central1");
+        var builder = GeminiEmbeddingModel.builder().vertexAI(true);
+        try (var inherited = builder.build();
+                var direct = builder.baseUrl(proxy).build();
+                var scoped = builder.project("project-a").location("us-central1").build()) {
+            assertNotEquals(inherited.cacheParameters(env), direct.cacheParameters(env));
+            assertEquals(direct.cacheParameters(Map.of()), direct.cacheParameters(env));
+            assertEquals(inherited.cacheParameters(env), scoped.cacheParameters(env));
+        }
+    }
+
+    @Test
     void isolatesDeploymentsVersionsDimensionsAndTextOptions() {
         var client = mock(GeminiEmbeddingClient.class);
         when(client.embedText(any(), any(), any()))
@@ -109,9 +186,9 @@ class GeminiEmbeddingCacheTest {
         assertMiss(builder.taskType("RETRIEVAL_QUERY"), TEXT);
         assertMiss(builder.taskType("RETRIEVAL_DOCUMENT"), TEXT);
         assertMiss(builder.title("title"), TEXT);
-        assertMiss(builder.autoTruncate(false), TEXT);
         assertMiss(builder.vertexAI(true), TEXT);
-        builder.project("project-a").location("us-central1");
+        assertMiss(builder.autoTruncate(false), TEXT);
+        builder.apiKey(null).project("project-a").location("us-central1");
         assertMiss(builder, TEXT);
         assertMiss(builder.project("project-b"), TEXT);
         assertMiss(builder.location("asia-east1"), TEXT);
@@ -124,7 +201,11 @@ class GeminiEmbeddingCacheTest {
         var client = mock(GeminiEmbeddingClient.class);
         when(client.embedText(any(), any(), any()))
                 .thenReturn(new EmbeddingResponse(new double[] {1, 2}, null));
-        var builder = GeminiEmbeddingModel.builder().vertexAI(true).clientFactory(config -> client);
+        var builder =
+                GeminiEmbeddingModel.builder()
+                        .vertexAI(true)
+                        .baseUrl("https://vertex.test")
+                        .clientFactory(config -> client);
         assertMiss(builder, TEXT);
         assertMiss(builder.apiKey("first-key"), TEXT);
         try (var rotated = builder.apiKey("rotated-key").build()) {
@@ -134,13 +215,14 @@ class GeminiEmbeddingCacheTest {
     }
 
     @Test
-    void isolatesMultimodalOptionsAndReusesInlineImage() {
+    void isolatesVertexMediaOptionsAndReusesEquivalentInputs() {
         var client = mock(GeminiEmbeddingClient.class);
         when(client.embedMultimodalBytes(any(), any(), any(), any()))
                 .thenReturn(new EmbeddingResponse(new double[] {1, 2}, null));
         var builder =
                 GeminiEmbeddingModel.builder()
-                        .apiKey("test-key")
+                        .project("project-a")
+                        .location("us-central1")
                         .modelName("gemini-embedding-2")
                         .clientFactory(config -> client);
         var image =
@@ -148,12 +230,29 @@ class GeminiEmbeddingCacheTest {
                         .source(Base64Source.builder().mediaType("image/png").data("AQID").build())
                         .build();
         assertMiss(builder, image);
-        assertMiss(builder.documentOcr(true), image);
-        assertMiss(builder.audioTrackExtraction(false), image);
-        try (var model = builder.build()) {
+        try (var model = builder.vertexAI(true).build()) {
             assertTrue(embed(model, image).isCacheHit());
         }
-        verify(client, times(3)).embedMultimodalBytes(any(), any(), any(), any());
+        var pdf =
+                DataBlock.builder()
+                        .source(
+                                Base64Source.builder()
+                                        .mediaType("application/pdf")
+                                        .data("AQID")
+                                        .build())
+                        .build();
+        var video =
+                DataBlock.builder()
+                        .source(Base64Source.builder().mediaType("video/mp4").data("AQID").build())
+                        .build();
+        assertMiss(builder, pdf);
+        assertMiss(builder.documentOcr(true), pdf);
+        assertMiss(builder.documentOcr(null), video);
+        assertMiss(builder.audioTrackExtraction(true), video);
+        try (var model = builder.vertexAI(true).build()) {
+            assertTrue(embed(model, video).isCacheHit());
+        }
+        verify(client, times(5)).embedMultimodalBytes(any(), any(), any(), any());
     }
 
     private void assertMiss(GeminiEmbeddingModel.Builder builder, ContentBlock block) {

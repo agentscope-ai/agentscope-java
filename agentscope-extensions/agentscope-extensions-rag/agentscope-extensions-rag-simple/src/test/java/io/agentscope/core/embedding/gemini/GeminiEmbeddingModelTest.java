@@ -97,11 +97,6 @@ class GeminiEmbeddingModelTest {
                         .apiKey(TEST_API_KEY)
                         .modelName("gemini-embedding-2-exp")
                         .outputDimensionality(768)
-                        .taskType("RETRIEVAL_DOCUMENT")
-                        .title("Guide")
-                        .autoTruncate(true)
-                        .documentOcr(true)
-                        .audioTrackExtraction(false)
                         .build()) {
             assertEquals("gemini-embedding-2-exp", model.getModelName());
             assertEquals(768, model.getDimensions());
@@ -170,8 +165,9 @@ class GeminiEmbeddingModelTest {
                         .apiKey(TEST_API_KEY)
                         .modelName("gemini-embedding-001")
                         .dimensions(3)
-                        .taskType("RETRIEVAL_QUERY")
-                        .title("Query")
+                        .vertexAI(true)
+                        .taskType("RETRIEVAL_DOCUMENT")
+                        .title("Guide")
                         .autoTruncate(true)
                         .executionConfig(ExecutionConfig.builder().maxAttempts(1).build())
                         .clientFactory(cfg -> mockClient)
@@ -196,8 +192,8 @@ class GeminiEmbeddingModelTest {
                     .embedText(
                             eq("gemini-embedding-001"), eq("hello world"), configCaptor.capture());
             assertEquals(3, configCaptor.getValue().outputDimensionality());
-            assertEquals("RETRIEVAL_QUERY", configCaptor.getValue().taskType());
-            assertEquals("Query", configCaptor.getValue().title());
+            assertEquals("RETRIEVAL_DOCUMENT", configCaptor.getValue().taskType());
+            assertEquals("Guide", configCaptor.getValue().title());
             assertEquals(Boolean.TRUE, configCaptor.getValue().autoTruncate());
         }
     }
@@ -279,8 +275,6 @@ class GeminiEmbeddingModelTest {
                         .apiKey(TEST_API_KEY)
                         .modelName("gemini-embedding-2")
                         .dimensions(2)
-                        .documentOcr(true)
-                        .audioTrackExtraction(true)
                         .executionConfig(ExecutionConfig.builder().maxAttempts(1).build())
                         .clientFactory(cfg -> mockClient)
                         .build()) {

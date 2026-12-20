@@ -446,42 +446,27 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
 
     @Override
     public Map<String, ?> cacheParameters() {
-        // Keep cache lookup independent of SDK initialization and credentials.
+        return cacheParameters(System.getenv());
+    }
+
+    Map<String, ?> cacheParameters(Map<String, String> env) {
         Map<String, Object> parameters = new HashMap<>();
-        Boolean vertex = clientConfig.vertexAI();
+        boolean vertex = resolveVertexAI(env);
         parameters.put("vertexAI", vertex);
-        if (vertex == null) {
-            parameters.put("useVertexAI", System.getenv("GOOGLE_GENAI_USE_VERTEXAI"));
-            parameters.put("useEnterprise", System.getenv("GOOGLE_GENAI_USE_ENTERPRISE"));
+        String endpoint =
+                configuredOrDefault(
+                        clientConfig.baseUrl(),
+                        env.get(vertex ? "GOOGLE_VERTEX_BASE_URL" : "GOOGLE_GEMINI_BASE_URL"));
+        if (endpoint != null && !endpoint.isBlank()) {
+            parameters.putAll(EmbeddingCacheIdentity.forEndpoint(endpoint));
         }
-        String baseUrl = clientConfig.baseUrl();
-        if (baseUrl != null && !baseUrl.isBlank()) {
-            parameters.putAll(EmbeddingCacheIdentity.forEndpoint(baseUrl));
-        } else {
-            for (String name : new String[] {"GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL"}) {
-                String endpoint = System.getenv(name);
-                if (endpoint != null && !endpoint.isBlank()) {
-                    parameters.put(name, EmbeddingCacheIdentity.forEndpoint(endpoint));
-                }
-            }
-        }
-        // An explicit Vertex API key takes precedence over project and location from the
-        // environment.
-        if (Boolean.TRUE.equals(vertex)
-                && clientConfig.apiKey() != null
-                && !clientConfig.apiKey().isEmpty()
-                && clientConfig.project() == null
-                && clientConfig.location() == null) {
-            parameters.put("vertexApiKeyRoute", true);
-        } else {
-            parameters.put(
-                    "project", configuredOrEnv(clientConfig.project(), "GOOGLE_CLOUD_PROJECT"));
-            parameters.put(
-                    "location", configuredOrEnv(clientConfig.location(), "GOOGLE_CLOUD_LOCATION"));
+        if (vertex) {
+            addVertexIdentity(parameters, env);
         }
         parameters.put(
                 "apiVersion",
-                configuredOrEnv(clientConfig.apiVersion(), "GOOGLE_GENAI_API_VERSION"));
+                configuredOrDefault(
+                        clientConfig.apiVersion(), env.get("GOOGLE_GENAI_API_VERSION")));
         parameters.put("taskType", requestConfig.taskType());
         parameters.put("title", requestConfig.title());
         parameters.put("autoTruncate", requestConfig.autoTruncate());
@@ -490,8 +475,42 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
         return parameters;
     }
 
-    private static String configuredOrEnv(String value, String variable) {
-        return value == null || value.isBlank() ? System.getenv(variable) : value;
+    private boolean resolveVertexAI(Map<String, String> env) {
+        if (clientConfig.vertexAI() != null) {
+            return clientConfig.vertexAI();
+        }
+        // The SDK gives the newer Enterprise flag precedence over the legacy Vertex flag.
+        String enterprise = env.get("GOOGLE_GENAI_USE_ENTERPRISE");
+        return Boolean.parseBoolean(
+                enterprise == null || enterprise.isEmpty()
+                        ? env.get("GOOGLE_GENAI_USE_VERTEXAI")
+                        : enterprise);
+    }
+
+    private void addVertexIdentity(Map<String, Object> parameters, Map<String, String> env) {
+        // An explicit Vertex API key takes precedence over an environment-only project.
+        boolean hasKey = clientConfig.apiKey() != null && !clientConfig.apiKey().isEmpty();
+        if (hasKey && clientConfig.project() == null && clientConfig.location() == null) {
+            parameters.put("vertexApiKeyRoute", true);
+            return;
+        }
+        // With an explicit proxy the SDK omits the project path unless both fields are set.
+        if (!hasKey
+                && clientConfig.baseUrl() != null
+                && !clientConfig.baseUrl().isBlank()
+                && (clientConfig.project() == null || clientConfig.location() == null)) {
+            return;
+        }
+        parameters.put(
+                "project",
+                configuredOrDefault(clientConfig.project(), env.get("GOOGLE_CLOUD_PROJECT")));
+        parameters.put(
+                "location",
+                configuredOrDefault(clientConfig.location(), env.get("GOOGLE_CLOUD_LOCATION")));
+    }
+
+    private static String configuredOrDefault(String value, String fallback) {
+        return value == null || value.isBlank() ? fallback : value;
     }
 
     @Override
