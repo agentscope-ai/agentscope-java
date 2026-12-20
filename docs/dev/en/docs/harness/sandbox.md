@@ -309,24 +309,46 @@ The Kubernetes store is fully based on agent-sandbox: sandbox pods are managed b
 
 The framework needs no special handling for PVCs: on resume, startup probes `test -d /workspace`; when the PVC is there, the "workspace preserved" branch is taken and snapshot restore is skipped entirely.
 
-**Three things you must configure correctly:**
+### Install the CRDs and controller
 
-1. **The PVC must be mounted at `workspaceRoot`** (default `/workspace`). Mount it elsewhere or use `emptyDir`, and the workspace is gone on every pod restart — each call degrades to snapshot restore or a cold start. Reference template (from the upstream agent-sandbox examples):
+AgentScope uses `agents.x-k8s.io/v1beta1` for Sandbox and `extensions.agents.x-k8s.io/v1beta1` for SandboxTemplate, SandboxWarmPool and SandboxClaim. Install both groups with the [agent-sandbox v1.0.15 bundle](https://github.com/kubernetes-sigs/agent-sandbox/releases/tag/v1.0.15). This release requires Kubernetes 1.25 or later with CRD CEL validation enabled. Upstream recommends 1.29 or later.
+
+Have a cluster administrator check the target context and apply the bundle once. It installs the controller in `agent-sandbox-system` with its service account, cluster roles and bindings.
+
+```bash
+kubectl config current-context
+kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.15/sandbox-with-extensions.yaml
+kubectl wait --for=condition=Established --timeout=90s \
+  crd/sandboxes.agents.x-k8s.io \
+  crd/sandboxtemplates.extensions.agents.x-k8s.io \
+  crd/sandboxwarmpools.extensions.agents.x-k8s.io \
+  crd/sandboxclaims.extensions.agents.x-k8s.io
+kubectl -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout=120s
+```
+
+### Verify claim allocation and storage
+
+Save the following as `sandbox-check.yaml`. The pool keeps zero idle sandboxes, so the controller creates one on demand when the claim arrives. The pod writes to the mounted workspace before sleeping. This check requires a default StorageClass that can provision a 1 GiB volume, or a suitable available volume.
 
 ```yaml
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxTemplate
+metadata:
+  name: agent-runtime
 spec:
   podTemplate:
     spec:
+      automountServiceAccountToken: false
       containers:
       - name: runtime
-        image: your-conformant-runtime:latest   # must satisfy the runtime image contract above
-        ports:
-        - containerPort: 8888
+        image: alpine:3.22
+        command: ["sh", "-c", "touch /workspace/ready && sleep 600"]
+        readinessProbe:
+          exec:
+            command: ["test", "-f", "/workspace/ready"]
         volumeMounts:
         - name: workspace
-          mountPath: /workspace                 # = workspaceRoot = fileApiBaseDir
+          mountPath: /workspace
   volumeClaimTemplates:
   - metadata:
       name: workspace
@@ -335,7 +357,48 @@ spec:
       resources:
         requests:
           storage: 1Gi
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: agent-pool
+spec:
+  replicas: 0
+  sandboxTemplateRef:
+    name: agent-runtime
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxClaim
+metadata:
+  name: workspace-check
+spec:
+  warmPoolRef:
+    name: agent-pool
 ```
+
+Create a fresh namespace for this check. Keep the template, pool and claim in the same namespace.
+
+```bash
+kubectl create namespace agentscope-check
+kubectl -n agentscope-check create -f sandbox-check.yaml
+kubectl -n agentscope-check wait --for=condition=Ready --timeout=180s \
+  sandboxclaims.extensions.agents.x-k8s.io/workspace-check
+kubectl -n agentscope-check get sandboxes.agents.x-k8s.io,pods,pvc
+```
+
+Expect a ready Sandbox, a running pod and a `Bound` PVC. If the wait times out, run `kubectl -n agentscope-check describe sandboxclaim workspace-check` and check pod and PVC events for image pull or provisioning failures. After the check, remove the disposable namespace with `kubectl delete namespace agentscope-check`.
+
+### Connect Harness
+
+The Alpine container only tests allocation and storage. For the application, deploy the template and pool in your application namespace. Replace Alpine with an image that implements the [runtime API](#additional-contract-for-kubernetes-agent-sandbox) and remove the test `command` and `readinessProbe`. Set `KubernetesFilesystemSpec.namespace(...)` and `warmPoolName("agent-pool")` to match the deployment. Harness creates its own claims.
+
+Grant the application service account `create/get/list/watch/delete` on SandboxClaims and `get/watch` on Sandboxes in that namespace. The default local tunnel also needs `get` on Endpoints and `get/create` on `pods/portforward`. It looks for `sandbox-router-svc` in the sandbox namespace.
+
+[Deploy the router](https://github.com/kubernetes-sigs/agent-sandbox/blob/v1.0.15/examples/quickstart/README.md#step-6-deploy-router) separately. If it runs in `agent-sandbox-system`, configure `apiUrl(...)` with a router address reachable from the application. The upstream example accepts unauthenticated requests by default. Use that configuration only for local testing.
+
+### Plan workspace recovery
+
+1. **Mount the PVC at `workspaceRoot`** (default `/workspace`). Keep the volume mount name and the claim template name identical. Mounting the PVC elsewhere or using `emptyDir` loses the workspace on pod replacement.
 
 2. **Mind the claim lifecycle boundary.** Once `shutdownTime` / `shutdownPolicy: Delete` removes the Sandbox, PVC-based warm recovery is over. With the default `DELETE` policy, a failed resume falls back to a fresh sandbox with an empty new PVC; with `RETAIN`, the resume failure is propagated so a live claim cannot be silently replaced. Whether the workspace comes back after confirmed claim loss depends on point 3. Set `shutdownAfterSeconds(...)` to write this lifecycle so the cluster can reclaim claims after an abnormal exit. It defaults to unset; when set, the lifetime starts at creation and resume does not renew it, so allow enough time for the whole sandbox session.
 

@@ -308,24 +308,46 @@ Kubernetes 后端完全基于 agent-sandbox：沙箱 pod 由 agent-sandbox 控�
 
 框架不需要为 PVC 做任何特殊适配：resume 后启动时会探测 `test -d /workspace`，PVC 在的话直接命中"工作区仍存活"分支，快照恢复整个跳过。
 
-**必须配置对的三件事：**
+### 安装 CRD 和控制器
 
-1. **PVC 必须挂载在 `workspaceRoot` 上**（默认 `/workspace`）。挂错位置或用 `emptyDir`，pod 一重启工作区就丢，每次 call 都退化成快照恢复甚至冷启动。参考模板（来自 agent-sandbox 官方示例）：
+AgentScope 通过 `agents.x-k8s.io/v1beta1` 访问 Sandbox，通过 `extensions.agents.x-k8s.io/v1beta1` 访问 SandboxTemplate、SandboxWarmPool 和 SandboxClaim。使用 [agent-sandbox v1.0.15 的合并清单](https://github.com/kubernetes-sigs/agent-sandbox/releases/tag/v1.0.15) 可以一次安装这两组资源定义。该版本要求 Kubernetes 1.25 或更高版本，并启用 CRD 的 CEL 校验。上游推荐使用 Kubernetes 1.29 或更高版本。
+
+请集群管理员先确认当前上下文指向目标集群，再应用清单。每个集群只需安装一次。清单会在 `agent-sandbox-system` 命名空间部署控制器，并为它配置服务账号、集群角色和角色绑定。
+
+```bash
+kubectl config current-context
+kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.15/sandbox-with-extensions.yaml
+kubectl wait --for=condition=Established --timeout=90s \
+  crd/sandboxes.agents.x-k8s.io \
+  crd/sandboxtemplates.extensions.agents.x-k8s.io \
+  crd/sandboxwarmpools.extensions.agents.x-k8s.io \
+  crd/sandboxclaims.extensions.agents.x-k8s.io
+kubectl -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout=120s
+```
+
+### 验证沙箱分配和存储
+
+将下面的清单保存为 `sandbox-check.yaml`。预热池不保留空闲沙箱，控制器收到 claim 后才创建实例。Pod 会先在挂载的工作区写入文件，再进入休眠。集群需要有能动态提供 1 GiB 存储卷的默认 StorageClass，或已有满足要求的可用卷。
 
 ```yaml
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxTemplate
+metadata:
+  name: agent-runtime
 spec:
   podTemplate:
     spec:
+      automountServiceAccountToken: false
       containers:
       - name: runtime
-        image: your-conformant-runtime:latest   # 须满足上面的运行时镜像约束
-        ports:
-        - containerPort: 8888
+        image: alpine:3.22
+        command: ["sh", "-c", "touch /workspace/ready && sleep 600"]
+        readinessProbe:
+          exec:
+            command: ["test", "-f", "/workspace/ready"]
         volumeMounts:
         - name: workspace
-          mountPath: /workspace                 # = workspaceRoot = fileApiBaseDir
+          mountPath: /workspace
   volumeClaimTemplates:
   - metadata:
       name: workspace
@@ -334,7 +356,48 @@ spec:
       resources:
         requests:
           storage: 1Gi
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: agent-pool
+spec:
+  replicas: 0
+  sandboxTemplateRef:
+    name: agent-runtime
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxClaim
+metadata:
+  name: workspace-check
+spec:
+  warmPoolRef:
+    name: agent-pool
 ```
+
+为本次验证新建一个专用命名空间。模板、预热池和 claim 必须在同一命名空间中。
+
+```bash
+kubectl create namespace agentscope-check
+kubectl -n agentscope-check create -f sandbox-check.yaml
+kubectl -n agentscope-check wait --for=condition=Ready --timeout=180s \
+  sandboxclaims.extensions.agents.x-k8s.io/workspace-check
+kubectl -n agentscope-check get sandboxes.agents.x-k8s.io,pods,pvc
+```
+
+验证成功时，Sandbox 已就绪，Pod 正在运行，PVC 状态为 `Bound`。如果等待超时，运行 `kubectl -n agentscope-check describe sandboxclaim workspace-check` 查看原因，再检查 Pod 和 PVC 事件，确认镜像拉取和存储卷分配是否成功。验证结束后，用 `kubectl delete namespace agentscope-check` 删除本次新建的临时命名空间。
+
+### 接入 Harness
+
+Alpine 容器仅用于验证沙箱分配和存储。接入应用时，在应用的命名空间里部署模板和预热池。将 Alpine 换成满足[运行时 API 约束](#kubernetesagent-sandbox附加约束)的镜像，并移除验证用的 `command` 和 `readinessProbe`。按实际部署设置 `KubernetesFilesystemSpec.namespace(...)` 和 `warmPoolName("agent-pool")`。Harness 会自行创建 claim。
+
+在该命名空间内，给应用的服务账号授予 SandboxClaim 的 `create/get/list/watch/delete` 权限和 Sandbox 的 `get/watch` 权限。默认的本地隧道还需要 Endpoints 的 `get` 权限和 `pods/portforward` 的 `get/create` 权限。它会在沙箱所在的命名空间寻找 `sandbox-router-svc`。
+
+路由器需要[单独部署](https://github.com/kubernetes-sigs/agent-sandbox/blob/v1.0.15/examples/quickstart/README.md#step-6-deploy-router)。如果路由器部署在 `agent-sandbox-system`，请用 `apiUrl(...)` 配置应用能访问的路由器地址。上游示例默认允许未认证的请求，仅适用于本地测试。
+
+### 配置工作区恢复
+
+1. **将 PVC 挂载到 `workspaceRoot`**（默认 `/workspace`）。挂载卷名要与 PVC 模板名称一致。把 PVC 挂载到其他位置或使用 `emptyDir`，都会在替换 Pod 时丢失工作区。
 
 2. **注意 claim 的生命周期边界**。`shutdownTime` / `shutdownPolicy: Delete` 到期删除 Sandbox 后，PVC 模式的热恢复就失效了。默认 `DELETE` 策略下，resume 失败会回退为创建新沙箱（新 PVC 是空的）；`RETAIN` 策略下则会直接抛出 resume 失败，避免悄悄替换仍然存活的 claim。确认 claim 丢失后能不能找回工作区，取决于第 3 条。设置 `shutdownAfterSeconds(...)` 可写入此生命周期，让集群在进程异常退出后回收 claim；默认不设。设置后从创建时计时，resume 不续期，因此须覆盖整个沙箱会话的时长。
 
