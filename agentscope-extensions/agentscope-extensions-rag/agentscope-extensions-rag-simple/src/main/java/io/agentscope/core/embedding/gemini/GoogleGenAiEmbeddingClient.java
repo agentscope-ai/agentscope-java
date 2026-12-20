@@ -149,7 +149,7 @@ final class GoogleGenAiEmbeddingClient implements GeminiEmbeddingClient {
 
     /**
      * Keeps Gemini Developer API calls on {@code v1beta} unless Vertex AI or an explicit API
-     * version is configured, matching Python upstream {@code GeminiEmbeddingModel}.
+     * version is configured, matching the Python Gemini embedding provider.
      */
     private void applyDefaultApiVersion(EmbedContentConfig.Builder builder, String apiVersion) {
         if (client.vertexAI()) {

@@ -71,11 +71,11 @@ import reactor.test.StepVerifier;
 
 /**
  * Local HTTP wire-format, non-blocking scheduler, and client-lifecycle tests for
- * {@link GeminiEmbeddingModel}.
+ * {@link GeminiEmbedding}.
  */
 @Tag("unit")
-@DisplayName("GeminiEmbeddingModel HTTP and Lifecycle Tests")
-class GeminiEmbeddingModelHttpAndLifecycleTest {
+@DisplayName("GeminiEmbedding HTTP and Lifecycle Tests")
+class GeminiEmbeddingHttpAndLifecycleTest {
 
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String TEST_API_KEY = "test-gemini-key";
@@ -96,8 +96,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
                                             + "\"totalTokenCount\":6}}"));
             server.start();
 
-            try (GeminiEmbeddingModel model =
-                    GeminiEmbeddingModel.builder()
+            try (GeminiEmbedding model =
+                    GeminiEmbedding.builder()
                             .apiKey(TEST_API_KEY)
                             .baseUrl(server.url("/").toString())
                             .modelName("gemini-embedding-001")
@@ -140,8 +140,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
                             .setBody("{\"embeddings\":[{\"values\":[0.25,0.75]}]}"));
             server.start();
 
-            try (GeminiEmbeddingModel model =
-                    GeminiEmbeddingModel.builder()
+            try (GeminiEmbedding model =
+                    GeminiEmbedding.builder()
                             .apiKey(TEST_API_KEY)
                             .baseUrl(server.url("/").toString())
                             .apiVersion("v1")
@@ -189,8 +189,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
                             .setBody("{\"embeddings\":[{\"values\":[0.8,0.2]}]}"));
             server.start();
 
-            try (GeminiEmbeddingModel model =
-                    GeminiEmbeddingModel.builder()
+            try (GeminiEmbedding model =
+                    GeminiEmbedding.builder()
                             .apiKey(TEST_API_KEY)
                             .baseUrl(server.url("/").toString())
                             .modelName("gemini-embedding-2")
@@ -268,8 +268,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
         Disposable subscription = null;
         boolean requestObserved;
         boolean markerObserved;
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .baseUrl(server.url("/").toString())
                         .modelName("gemini-embedding-001")
@@ -317,8 +317,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
         when(mockClient.embedText(any(), any(), any()))
                 .thenReturn(new EmbeddingResponse(new double[] {0.1, 0.2}, null));
 
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .modelName("gemini-embedding-001")
                         .dimensions(2)
@@ -385,8 +385,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
                 .thenThrow(new IllegalStateException("temporary failure"))
                 .thenReturn(new EmbeddingResponse(new double[] {0.1}, null));
 
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .executionConfig(
                                 ExecutionConfig.builder()
@@ -416,8 +416,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
         when(mockClient.embedText(any(), any(), any()))
                 .thenReturn(new EmbeddingResponse(new double[] {0.1}, null));
 
-        GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .executionConfig(
                                 ExecutionConfig.builder()
@@ -485,8 +485,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
                             .setBody("{\"error\":{\"code\":500,\"message\":\"internal error\"}}"));
             server.start();
 
-            try (GeminiEmbeddingModel model =
-                    GeminiEmbeddingModel.builder()
+            try (GeminiEmbedding model =
+                    GeminiEmbedding.builder()
                             .apiKey(TEST_API_KEY)
                             .baseUrl(server.url("/").toString())
                             .executionConfig(ExecutionConfig.builder().maxAttempts(1).build())
@@ -522,8 +522,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
                             .setBody("{\"embeddings\":[{\"values\":[0.7,0.3]}]}"));
             server.start();
 
-            try (GeminiEmbeddingModel model =
-                    GeminiEmbeddingModel.builder()
+            try (GeminiEmbedding model =
+                    GeminiEmbedding.builder()
                             .apiKey(TEST_API_KEY)
                             .baseUrl(server.url("/").toString())
                             .dimensions(2)
@@ -551,8 +551,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
         when(mockClient.embedText(any(), any(), any()))
                 .thenReturn(new EmbeddingResponse(new double[] {0.1, 0.2}, null));
 
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .project("my-gcp-project")
                         .location("us-central1")
                         .dimensions(2)
@@ -591,8 +591,8 @@ class GeminiEmbeddingModelHttpAndLifecycleTest {
 
         // Standard Developer API without vertexAI(...) leaves vertexAI unset for SDK env detection.
         AtomicReference<GeminiEmbeddingClient.ClientConfig> capturedDev = new AtomicReference<>();
-        try (GeminiEmbeddingModel devModel =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding devModel =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .executionConfig(ExecutionConfig.builder().maxAttempts(1).build())
                         .clientFactory(

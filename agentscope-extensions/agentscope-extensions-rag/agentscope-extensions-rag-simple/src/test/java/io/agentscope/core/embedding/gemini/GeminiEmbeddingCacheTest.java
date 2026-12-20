@@ -51,7 +51,7 @@ class GeminiEmbeddingCacheTest {
     private static final TextBlock TEXT = TextBlock.builder().text("hello").build();
     @TempDir Path directory;
 
-    private EmbeddingResponse embed(GeminiEmbeddingModel model, ContentBlock block) {
+    private EmbeddingResponse embed(GeminiEmbedding model, ContentBlock block) {
         return new CachingEmbeddingModel(model, new FileEmbeddingCache(directory, 100, 1), Map.of())
                 .embed(block)
                 .block(Duration.ofSeconds(10));
@@ -70,16 +70,9 @@ class GeminiEmbeddingCacheTest {
                                     """));
             server.start();
             String url = server.url("/private-route/").toString();
-            try (var first =
-                            GeminiEmbeddingModel.builder()
-                                    .apiKey("first-key")
-                                    .baseUrl(url)
-                                    .build();
+            try (var first = GeminiEmbedding.builder().apiKey("first-key").baseUrl(url).build();
                     var second =
-                            GeminiEmbeddingModel.builder()
-                                    .apiKey("rotated-key")
-                                    .baseUrl(url)
-                                    .build()) {
+                            GeminiEmbedding.builder().apiKey("rotated-key").baseUrl(url).build()) {
                 assertFalse(first.cacheParameters().toString().contains("first-key"));
                 assertFalse(first.cacheParameters().toString().contains("private-route"));
                 EmbeddingResponse miss = embed(first, TEXT);
@@ -99,8 +92,7 @@ class GeminiEmbeddingCacheTest {
         var client = mock(GeminiEmbeddingClient.class);
         when(client.embedText(any(), any(), any()))
                 .thenReturn(new EmbeddingResponse(new double[] {1, 2}, null));
-        var builder =
-                GeminiEmbeddingModel.builder().apiKey("test-key").clientFactory(config -> client);
+        var builder = GeminiEmbedding.builder().apiKey("test-key").clientFactory(config -> client);
         assertMiss(builder, TEXT);
         try (var sdk = Client.builder().apiKey("test-key").build();
                 var explicit =
@@ -114,7 +106,7 @@ class GeminiEmbeddingCacheTest {
 
     @Test
     void usesOnlyTheActiveBackendEnvironment() {
-        var builder = GeminiEmbeddingModel.builder().apiKey("test-key");
+        var builder = GeminiEmbedding.builder().apiKey("test-key");
         try (var inferred = builder.build();
                 var developer = builder.vertexAI(false).build();
                 var vertex = builder.vertexAI(true).build()) {
@@ -157,7 +149,7 @@ class GeminiEmbeddingCacheTest {
                         "GOOGLE_VERTEX_BASE_URL", proxy,
                         "GOOGLE_CLOUD_PROJECT", "project-a",
                         "GOOGLE_CLOUD_LOCATION", "us-central1");
-        var builder = GeminiEmbeddingModel.builder().vertexAI(true);
+        var builder = GeminiEmbedding.builder().vertexAI(true);
         try (var inherited = builder.build();
                 var direct = builder.baseUrl(proxy).build();
                 var scoped = builder.project("project-a").location("us-central1").build()) {
@@ -173,7 +165,7 @@ class GeminiEmbeddingCacheTest {
         when(client.embedText(any(), any(), any()))
                 .thenReturn(new EmbeddingResponse(new double[] {1, 2}, null));
         var builder =
-                GeminiEmbeddingModel.builder()
+                GeminiEmbedding.builder()
                         .apiKey("test-key")
                         .baseUrl("https://example.test/a")
                         .apiVersion("v1beta")
@@ -202,7 +194,7 @@ class GeminiEmbeddingCacheTest {
         when(client.embedText(any(), any(), any()))
                 .thenReturn(new EmbeddingResponse(new double[] {1, 2}, null));
         var builder =
-                GeminiEmbeddingModel.builder()
+                GeminiEmbedding.builder()
                         .vertexAI(true)
                         .baseUrl("https://vertex.test")
                         .clientFactory(config -> client);
@@ -220,7 +212,7 @@ class GeminiEmbeddingCacheTest {
         when(client.embedMultimodalBytes(any(), any(), any(), any()))
                 .thenReturn(new EmbeddingResponse(new double[] {1, 2}, null));
         var builder =
-                GeminiEmbeddingModel.builder()
+                GeminiEmbedding.builder()
                         .project("project-a")
                         .location("us-central1")
                         .modelName("gemini-embedding-2")
@@ -255,7 +247,7 @@ class GeminiEmbeddingCacheTest {
         verify(client, times(5)).embedMultimodalBytes(any(), any(), any(), any());
     }
 
-    private void assertMiss(GeminiEmbeddingModel.Builder builder, ContentBlock block) {
+    private void assertMiss(GeminiEmbedding.Builder builder, ContentBlock block) {
         try (var model = builder.build()) {
             assertFalse(embed(model, block).isCacheHit());
         }

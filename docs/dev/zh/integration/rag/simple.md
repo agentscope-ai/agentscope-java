@@ -75,9 +75,9 @@ List<Document> hits = knowledge.retrieve(
 | `DashScopeMultiModalEmbedding` | 阿里云百炼 DashScope | 多模态（文本/图像） |
 | `OpenAITextEmbedding` | OpenAI 兼容接口 | 文本 |
 | `OllamaTextEmbedding` | Ollama 本地 | 文本 |
-| `GeminiEmbeddingModel` | Google Gemini（Developer API / Vertex AI） | 文本（`gemini-embedding-001`）与多模态（`gemini-embedding-2`） |
+| `GeminiEmbedding` | Google Gemini（Developer API / Vertex AI） | 文本（`gemini-embedding-001`）与多模态（`gemini-embedding-2`） |
 
-`GeminiEmbeddingModel` 以可选依赖方式引入 `com.google.genai:google-genai`，使用 Gemini Embedding 时请在项目中显式添加该依赖。
+`GeminiEmbedding` 以可选依赖方式引入 `com.google.genai:google-genai`，使用 Gemini Embedding 时请在项目中显式添加该依赖。
 
 也可以实现 `EmbeddingModel` 自行扩展。
 

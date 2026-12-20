@@ -62,9 +62,9 @@ import reactor.core.scheduler.Schedulers;
  * <p>Reuses one lazily initialized SDK client per model across concurrent calls and retries. Close
  * the model when it is no longer needed, after all in-flight embedding calls have completed.
  */
-public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdentity, AutoCloseable {
+public class GeminiEmbedding implements EmbeddingModel, EmbeddingCacheIdentity, AutoCloseable {
 
-    private static final Logger log = LoggerFactory.getLogger(GeminiEmbeddingModel.class);
+    private static final Logger log = LoggerFactory.getLogger(GeminiEmbedding.class);
 
     /** Default Gemini embedding model name. */
     public static final String DEFAULT_MODEL_NAME = "gemini-embedding-001";
@@ -73,7 +73,7 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
     private static final String GOOGLE_GENAI_CLIENT_CLASS = "com.google.genai.Client";
     private static final String MISSING_SDK_MESSAGE =
             "Google GenAI SDK (com.google.genai:google-genai) is not on the classpath."
-                    + " Add it as a dependency to use GeminiEmbeddingModel.";
+                    + " Add it as a dependency to use GeminiEmbedding.";
     private static final String MODELS_PREFIX = "models/";
     private static final String MULTIMODAL_MODEL_PREFIX = "gemini-embedding-2";
     private static final int UNSPECIFIED_DIMENSIONS = -1;
@@ -93,7 +93,7 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
     private GeminiEmbeddingClient client;
     private boolean closed;
 
-    GeminiEmbeddingModel(
+    GeminiEmbedding(
             GeminiEmbeddingClient.ClientConfig clientConfig,
             String modelName,
             Integer dimensions,
@@ -109,11 +109,11 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
                 EmbeddingUtils.ensureDefaultExecutionConfig(defaultExecutionConfig);
         this.defaultSdkFactory = (clientFactory == null);
         this.clientFactory =
-                clientFactory != null ? clientFactory : GeminiEmbeddingModel::createSdkClient;
+                clientFactory != null ? clientFactory : GeminiEmbedding::createSdkClient;
     }
 
     /**
-     * Creates a new builder for {@link GeminiEmbeddingModel}.
+     * Creates a new builder for {@link GeminiEmbedding}.
      *
      * @return a new Builder instance
      */
@@ -143,8 +143,7 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
 
     private static boolean isGoogleGenAiAvailable() {
         try {
-            Class.forName(
-                    GOOGLE_GENAI_CLIENT_CLASS, false, GeminiEmbeddingModel.class.getClassLoader());
+            Class.forName(GOOGLE_GENAI_CLIENT_CLASS, false, GeminiEmbedding.class.getClassLoader());
             return true;
         } catch (ClassNotFoundException | LinkageError e) {
             return false;
@@ -187,7 +186,7 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
                         if (closed) {
                             return Mono.error(
                                     new EmbeddingException(
-                                            "GeminiEmbeddingModel is closed", modelName, PROVIDER));
+                                            "GeminiEmbedding is closed", modelName, PROVIDER));
                         }
                     }
                     if (defaultSdkFactory && !isGoogleGenAiAvailable()) {
@@ -277,7 +276,7 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
         }
 
         throw new EmbeddingException(
-                "GeminiEmbeddingModel ("
+                "GeminiEmbedding ("
                         + modelName
                         + ") only supports TextBlock, ImageBlock, AudioBlock, VideoBlock,"
                         + " and DataBlock, but got: "
@@ -411,7 +410,7 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
 
     private synchronized GeminiEmbeddingClient getClient() {
         if (closed) {
-            throw new EmbeddingException("GeminiEmbeddingModel is closed", modelName, PROVIDER);
+            throw new EmbeddingException("GeminiEmbedding is closed", modelName, PROVIDER);
         }
         if (client == null) {
             try {
@@ -552,7 +551,7 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
     private record InlinePayload(byte[] data, String mimeType) {}
 
     /**
-     * Builder for {@link GeminiEmbeddingModel}.
+     * Builder for {@link GeminiEmbedding}.
      */
     public static class Builder {
 
@@ -754,12 +753,12 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
         }
 
         /**
-         * Builds the configured {@link GeminiEmbeddingModel} instance.
+         * Builds the configured {@link GeminiEmbedding} instance.
          *
-         * @return configured {@link GeminiEmbeddingModel}
+         * @return configured {@link GeminiEmbedding}
          * @throws IllegalStateException if required parameters are missing or invalid
          */
-        public GeminiEmbeddingModel build() {
+        public GeminiEmbedding build() {
             if (modelName == null || modelName.isBlank()) {
                 throw new IllegalStateException(
                         "modelName is required and cannot be null or empty");
@@ -801,7 +800,7 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
             ExecutionConfig effectiveConfig =
                     EmbeddingUtils.ensureDefaultExecutionConfig(defaultExecutionConfig);
 
-            return new GeminiEmbeddingModel(
+            return new GeminiEmbedding(
                     clientConfig,
                     modelName,
                     dimensions,

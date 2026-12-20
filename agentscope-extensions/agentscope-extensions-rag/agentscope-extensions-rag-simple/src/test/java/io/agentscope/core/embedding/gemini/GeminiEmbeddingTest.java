@@ -68,11 +68,11 @@ import org.mockito.ArgumentCaptor;
 import reactor.test.StepVerifier;
 
 /**
- * Unit tests for {@link GeminiEmbeddingModel} and {@link GoogleGenAiEmbeddingClient}.
+ * Unit tests for {@link GeminiEmbedding} and {@link GoogleGenAiEmbeddingClient}.
  */
 @Tag("unit")
-@DisplayName("GeminiEmbeddingModel Unit Tests")
-class GeminiEmbeddingModelTest {
+@DisplayName("GeminiEmbedding Unit Tests")
+class GeminiEmbeddingTest {
 
     private static final String TEST_API_KEY = "test-gemini-api-key";
     private static final String SAMPLE_BASE64 =
@@ -81,9 +81,8 @@ class GeminiEmbeddingModelTest {
     @Test
     @DisplayName("Should build with defaults and expose model metadata")
     void testBuilderDefaults() {
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder().apiKey(TEST_API_KEY).build()) {
-            assertEquals(GeminiEmbeddingModel.DEFAULT_MODEL_NAME, model.getModelName());
+        try (GeminiEmbedding model = GeminiEmbedding.builder().apiKey(TEST_API_KEY).build()) {
+            assertEquals(GeminiEmbedding.DEFAULT_MODEL_NAME, model.getModelName());
             assertEquals(-1, model.getDimensions());
             assertFalse(model.isMultimodal());
         }
@@ -92,8 +91,8 @@ class GeminiEmbeddingModelTest {
     @Test
     @DisplayName("Should support outputDimensionality alias and multimodal model detection")
     void testBuilderOptionsAndMultimodalDetection() {
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .modelName("gemini-embedding-2-exp")
                         .outputDimensionality(768)
@@ -103,17 +102,17 @@ class GeminiEmbeddingModelTest {
             assertTrue(model.isMultimodal());
         }
 
-        assertTrue(GeminiEmbeddingModel.isMultimodalModel("gemini-embedding-2"));
-        assertTrue(GeminiEmbeddingModel.isMultimodalModel("models/gemini-embedding-2-preview"));
-        assertFalse(GeminiEmbeddingModel.isMultimodalModel("gemini-embedding-001"));
-        assertFalse(GeminiEmbeddingModel.isMultimodalModel("models/gemini-embedding-001"));
+        assertTrue(GeminiEmbedding.isMultimodalModel("gemini-embedding-2"));
+        assertTrue(GeminiEmbedding.isMultimodalModel("models/gemini-embedding-2-preview"));
+        assertFalse(GeminiEmbedding.isMultimodalModel("gemini-embedding-001"));
+        assertFalse(GeminiEmbedding.isMultimodalModel("models/gemini-embedding-001"));
     }
 
     @Test
     @DisplayName("Should allow Vertex AI configuration without apiKey")
     void testVertexAiBuilderWithoutApiKey() {
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .project("my-gcp-project")
                         .location("us-central1")
                         .modelName("gemini-embedding-001")
@@ -127,28 +126,25 @@ class GeminiEmbeddingModelTest {
     @Test
     @DisplayName("Should validate required builder parameters")
     void testBuilderValidation() {
-        assertThrows(IllegalStateException.class, () -> GeminiEmbeddingModel.builder().build());
+        assertThrows(IllegalStateException.class, () -> GeminiEmbedding.builder().build());
+        assertThrows(
+                IllegalStateException.class, () -> GeminiEmbedding.builder().apiKey("  ").build());
         assertThrows(
                 IllegalStateException.class,
-                () -> GeminiEmbeddingModel.builder().apiKey("  ").build());
+                () -> GeminiEmbedding.builder().apiKey(TEST_API_KEY).modelName("").build());
         assertThrows(
                 IllegalStateException.class,
-                () -> GeminiEmbeddingModel.builder().apiKey(TEST_API_KEY).modelName("").build());
+                () -> GeminiEmbedding.builder().apiKey(TEST_API_KEY).dimensions(0).build());
         assertThrows(
                 IllegalStateException.class,
-                () -> GeminiEmbeddingModel.builder().apiKey(TEST_API_KEY).dimensions(0).build());
+                () -> GeminiEmbedding.builder().apiKey(TEST_API_KEY).dimensions(-5).build());
         assertThrows(
                 IllegalStateException.class,
-                () -> GeminiEmbeddingModel.builder().apiKey(TEST_API_KEY).dimensions(-5).build());
+                () -> GeminiEmbedding.builder().apiKey(TEST_API_KEY).taskType("  ").build());
         assertThrows(
-                IllegalStateException.class,
-                () -> GeminiEmbeddingModel.builder().apiKey(TEST_API_KEY).taskType("  ").build());
+                IllegalStateException.class, () -> GeminiEmbedding.builder().project("  ").build());
         assertThrows(
-                IllegalStateException.class,
-                () -> GeminiEmbeddingModel.builder().project("  ").build());
-        assertThrows(
-                IllegalStateException.class,
-                () -> GeminiEmbeddingModel.builder().location("").build());
+                IllegalStateException.class, () -> GeminiEmbedding.builder().location("").build());
     }
 
     @Test
@@ -160,8 +156,8 @@ class GeminiEmbeddingModelTest {
         when(mockClient.embedText(eq("gemini-embedding-001"), eq("hello world"), any()))
                 .thenReturn(new EmbeddingResponse(new double[] {0.1, 0.2, 0.3}, usage));
 
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .modelName("gemini-embedding-001")
                         .dimensions(3)
@@ -202,8 +198,8 @@ class GeminiEmbeddingModelTest {
     @DisplayName("Should reject null, empty, and non-text blocks on text-only model")
     void testTextModelRejectsInvalidInputs() {
         GeminiEmbeddingClient mockClient = mock(GeminiEmbeddingClient.class);
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .modelName("gemini-embedding-001")
                         .executionConfig(ExecutionConfig.builder().maxAttempts(1).build())
@@ -270,8 +266,8 @@ class GeminiEmbeddingModelTest {
         when(mockClient.embedMultimodalBytes(eq("gemini-embedding-2"), any(), any(), any()))
                 .thenReturn(new EmbeddingResponse(vector, null));
 
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .modelName("gemini-embedding-2")
                         .dimensions(2)
@@ -373,8 +369,8 @@ class GeminiEmbeddingModelTest {
     @DisplayName("Should reject unsupported sources, MIME types, and blocks on multimodal model")
     void testMultimodalRejectsUnsupportedInputs() {
         GeminiEmbeddingClient mockClient = mock(GeminiEmbeddingClient.class);
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .modelName("gemini-embedding-2")
                         .executionConfig(ExecutionConfig.builder().maxAttempts(1).build())
@@ -624,8 +620,8 @@ class GeminiEmbeddingModelTest {
                             return new EmbeddingResponse(new double[] {1.0}, null);
                         });
 
-        try (GeminiEmbeddingModel timeoutModel =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding timeoutModel =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .executionConfig(
                                 ExecutionConfig.builder()
@@ -648,8 +644,8 @@ class GeminiEmbeddingModelTest {
                 .thenThrow(new RuntimeException("transient network error"))
                 .thenReturn(new EmbeddingResponse(new double[] {0.42}, null));
 
-        try (GeminiEmbeddingModel retryModel =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding retryModel =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .executionConfig(
                                 ExecutionConfig.builder()
@@ -682,8 +678,8 @@ class GeminiEmbeddingModelTest {
                 .thenReturn(new EmbeddingResponse(new double[] {0.95, 0.05, 0.0}, null));
 
         List<EmbeddingUsage> observedUsages = new ArrayList<>();
-        try (GeminiEmbeddingModel model =
-                GeminiEmbeddingModel.builder()
+        try (GeminiEmbedding model =
+                GeminiEmbedding.builder()
                         .apiKey(TEST_API_KEY)
                         .modelName("gemini-embedding-001")
                         .dimensions(3)

@@ -47,17 +47,16 @@ import reactor.core.publisher.Mono;
 /**
  * Verifies that {@code com.google.genai:google-genai} behaves strictly as an optional dependency:
  * sibling RAG classes work when {@code com.google.genai.*} is absent from the classpath, and
- * invoking {@link GeminiEmbeddingModel} without the SDK produces a clear {@link EmbeddingException}.
+ * invoking {@link GeminiEmbedding} without the SDK produces a clear {@link EmbeddingException}.
  */
 @Tag("unit")
-@DisplayName("GeminiEmbeddingModel Optional Classpath Tests")
+@DisplayName("GeminiEmbedding Optional Classpath Tests")
 class GeminiEmbeddingOptionalClasspathTest {
 
     @Test
     @DisplayName("Should load sibling RAG classes and fail clearly on Gemini without google-genai")
     void testOptionalClasspathIsolation() throws Exception {
-        URL classesRoot =
-                GeminiEmbeddingModel.class.getProtectionDomain().getCodeSource().getLocation();
+        URL classesRoot = GeminiEmbedding.class.getProtectionDomain().getCodeSource().getLocation();
         List<URL> urls = new ArrayList<>();
         urls.add(classesRoot);
         for (String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
@@ -73,7 +72,7 @@ class GeminiEmbeddingOptionalClasspathTest {
         }
 
         ClassLoader parentWithoutGenAi =
-                new ClassLoader(GeminiEmbeddingModel.class.getClassLoader()) {
+                new ClassLoader(GeminiEmbedding.class.getClassLoader()) {
                     @Override
                     protected Class<?> loadClass(String name, boolean resolve)
                             throws ClassNotFoundException {
@@ -115,8 +114,8 @@ class GeminiEmbeddingOptionalClasspathTest {
                                     })
                             .build();
 
-            // GeminiEmbeddingModel itself can be loaded and built cleanly until SDK client init.
-            Class<?> geminiClass = isolatedLoader.loadClass(GeminiEmbeddingModel.class.getName());
+            // GeminiEmbedding itself can be loaded and built cleanly until SDK client init.
+            Class<?> geminiClass = isolatedLoader.loadClass(GeminiEmbedding.class.getName());
             Object builder = geminiClass.getMethod("builder").invoke(null);
             Class<?> builderClass = builder.getClass();
             builderClass.getMethod("apiKey", String.class).invoke(builder, "test-key");

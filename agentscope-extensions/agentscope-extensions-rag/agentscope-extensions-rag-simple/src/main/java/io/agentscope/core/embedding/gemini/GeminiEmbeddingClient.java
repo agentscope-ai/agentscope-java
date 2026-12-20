@@ -18,10 +18,10 @@ package io.agentscope.core.embedding.gemini;
 import io.agentscope.core.embedding.EmbeddingResponse;
 
 /**
- * Package-private boundary between {@link GeminiEmbeddingModel} and the optional Google GenAI SDK.
+ * Package-private boundary between {@link GeminiEmbedding} and the optional Google GenAI SDK.
  *
  * <p>Keeping all {@code com.google.genai.*} references behind this interface allows
- * {@link GeminiEmbeddingModel} and sibling classes in {@code agentscope-extensions-rag-simple} to
+ * {@link GeminiEmbedding} and sibling classes in {@code agentscope-extensions-rag-simple} to
  * load without {@code google-genai} on the classpath.
  */
 interface GeminiEmbeddingClient extends AutoCloseable {
