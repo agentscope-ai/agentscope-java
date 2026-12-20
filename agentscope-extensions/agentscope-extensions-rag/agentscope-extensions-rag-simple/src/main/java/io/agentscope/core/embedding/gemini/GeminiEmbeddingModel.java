@@ -321,11 +321,10 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
             throw new EmbeddingException(
                     blockTypeName + " source cannot be null", modelName, PROVIDER);
         }
-        if (source instanceof URLSource urlSource) {
+        if (source instanceof URLSource) {
             throw new EmbeddingException(
                     "Gemini embedding API requires inline data (Base64Source). URLSource is not"
-                            + " directly supported for embedding: "
-                            + urlSource.getUrl(),
+                            + " directly supported for embedding.",
                     modelName,
                     PROVIDER);
         }
@@ -466,9 +465,20 @@ public class GeminiEmbeddingModel implements EmbeddingModel, EmbeddingCacheIdent
                 }
             }
         }
-        parameters.put("project", configuredOrEnv(clientConfig.project(), "GOOGLE_CLOUD_PROJECT"));
-        parameters.put(
-                "location", configuredOrEnv(clientConfig.location(), "GOOGLE_CLOUD_LOCATION"));
+        // An explicit Vertex API key takes precedence over project and location from the
+        // environment.
+        if (Boolean.TRUE.equals(vertex)
+                && clientConfig.apiKey() != null
+                && !clientConfig.apiKey().isEmpty()
+                && clientConfig.project() == null
+                && clientConfig.location() == null) {
+            parameters.put("vertexApiKeyRoute", true);
+        } else {
+            parameters.put(
+                    "project", configuredOrEnv(clientConfig.project(), "GOOGLE_CLOUD_PROJECT"));
+            parameters.put(
+                    "location", configuredOrEnv(clientConfig.location(), "GOOGLE_CLOUD_LOCATION"));
+        }
         parameters.put(
                 "apiVersion",
                 configuredOrEnv(clientConfig.apiVersion(), "GOOGLE_GENAI_API_VERSION"));

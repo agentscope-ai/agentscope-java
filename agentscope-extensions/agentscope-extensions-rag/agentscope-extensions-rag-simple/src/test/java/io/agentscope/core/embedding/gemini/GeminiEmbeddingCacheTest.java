@@ -120,6 +120,20 @@ class GeminiEmbeddingCacheTest {
     }
 
     @Test
+    void separatesVertexKeyRoutingFromProjectRoutingButAllowsKeyRotation() {
+        var client = mock(GeminiEmbeddingClient.class);
+        when(client.embedText(any(), any(), any()))
+                .thenReturn(new EmbeddingResponse(new double[] {1, 2}, null));
+        var builder = GeminiEmbeddingModel.builder().vertexAI(true).clientFactory(config -> client);
+        assertMiss(builder, TEXT);
+        assertMiss(builder.apiKey("first-key"), TEXT);
+        try (var rotated = builder.apiKey("rotated-key").build()) {
+            assertTrue(embed(rotated, TEXT).isCacheHit());
+        }
+        verify(client, times(2)).embedText(any(), any(), any());
+    }
+
+    @Test
     void isolatesMultimodalOptionsAndReusesInlineImage() {
         var client = mock(GeminiEmbeddingClient.class);
         when(client.embedMultimodalBytes(any(), any(), any(), any()))

@@ -390,13 +390,19 @@ class GeminiEmbeddingModelTest {
             // URLSource rejected (matches Python upstream)
             ImageBlock urlImage =
                     ImageBlock.builder()
-                            .source(URLSource.builder().url("https://example.com/a.png").build())
+                            .source(
+                                    URLSource.builder()
+                                            .url(
+                                                    "https://example.com/a.png?signature=test-signature")
+                                            .build())
                             .build();
             StepVerifier.create(model.embed(urlImage))
                     .expectErrorSatisfies(
                             err -> {
                                 assertInstanceOf(EmbeddingException.class, err);
                                 assertTrue(err.getMessage().contains("Base64Source"));
+                                assertFalse(err.getMessage().contains("test-signature"));
+                                assertFalse(err.getMessage().contains("example.com"));
                             })
                     .verify();
 
