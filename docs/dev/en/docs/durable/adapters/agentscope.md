@@ -98,6 +98,32 @@ var adapter = AgentScopeAdapter.forReAct(
 
 The name `support` and version `v1` identify this agent definition. Keep definitions compatible with their bound Threads. When switching agent types or changing the state format, register a new version for new Threads and keep the original available for existing work.
 
+## Admit a direct message through HarnessGateway
+
+For one direct user text message, use the runtime above and route to a registered definition. Use a trusted sender ID as the Durable namespace and a stable event ID for retries. Only the text is submitted to the primary Thread. Per-call context attributes and reply addresses are not saved with the input.
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.durable.agentscope.DurableGatewayIntake;
+import io.agentscope.harness.agent.gateway.HarnessGateway;
+import io.agentscope.harness.agent.gateway.channel.ChannelConfig;
+import io.agentscope.harness.agent.gateway.channel.InboundMessage;
+
+var gateway = HarnessGateway.create();
+var intake = new DurableGatewayIntake(runtime);
+var config = ChannelConfig.of("chat", "support");
+var message = InboundMessage.dm("chat", "alice", List.of(new UserMessage("Hello")));
+var receipt = gateway.submit(config, message, "event-42", intake).block();
+var status = intake.resolve("alice", receipt).block();
+System.out.println(status.phase() + " " + status.turn().status());
+```
+
+Subscribe to submit. The example blocks on the calling thread outside a reactive event loop. The receipt identifies the admitted Turn. It does not confirm execution or delivery. Retrying the same request ID and text on the same Thread returns the same Turn. Changing the text causes a conflict. Use one execution path per conversation. Existing `run` and `runStream` calls still use the local gate by default.
+
+With a transactional backend, authorize the session and pass the authenticated sender ID to `resolve`. Each subscription reads one snapshot using the storage clock. A Turn can be `QUEUED`, `CLAIMED` (leased), `ACTIVE` (native invocation running), `WAITING` (no owner after release), or `FINISHED`. Check `turn().status()` for the actual outcome, including failure or cancellation. `EXPIRED` means the previous lease elapsed. The receipt remains valid across takeover. The public transport alone does not support this lookup.
+
+Start workers against the same durable storage. The configured `TurnScheduler` or the runtime's ready scan drives FIFO execution and lease recovery. Closing the gateway host leaves committed inputs available after restart. Retry unconfirmed submissions with the same ID. Avoid combining this path with an in-memory queue or local `SessionTurnGate` busy handling for the same conversation. Use `Channel.deliverWithReceipt` separately for outbound confirmation.
+
 ## Reconnect to the same Turn
 
 Save `key` and `turnId`. After a restart, reopen the same data directory, register the same definition and start the runtime. The following code retrieves the original Turn on the main Thread. For other Threads use `session.getThread(threadId).getTurn(turnId)`.

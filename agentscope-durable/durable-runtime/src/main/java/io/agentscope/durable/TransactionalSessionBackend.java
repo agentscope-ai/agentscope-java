@@ -66,6 +66,7 @@ import io.agentscope.durable.DurableTypes.RecoveryView;
 import io.agentscope.durable.DurableTypes.RemoteJobProgress;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
+import io.agentscope.durable.DurableTypes.RunStatus;
 import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.RunView;
 import io.agentscope.durable.DurableTypes.SessionActivity;
@@ -1560,6 +1561,30 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 (state, now) ->
                         Optional.ofNullable(state.admissions.get(requestId))
                                 .map(Admission::receipt));
+    }
+
+    @Override
+    public ReceiptStatus resolveReceipt(TurnReceipt receipt) {
+        return inspect(
+                receipt.thread(),
+                (state, now) -> {
+                    var admission = state.admissions.get(receipt.requestId());
+                    if (admission == null || !receipt.equals(admission.receipt()))
+                        throw error(DurableException.Code.NOT_FOUND, "Turn receipt not found");
+                    var turn = requireTurn(state, receipt.turnId());
+                    return new ReceiptStatus(receiptPhase(state, turn, now), view(state, turn));
+                });
+    }
+
+    private static ReceiptPhase receiptPhase(State state, TurnData turn, long now) {
+        if (turn.status.terminal()) return ReceiptPhase.FINISHED;
+        if (turn.status == TurnStatus.QUEUED) return ReceiptPhase.QUEUED;
+        if (turn.owner == null) return ReceiptPhase.WAITING;
+        if (turn.expiresAt <= now) return ReceiptPhase.EXPIRED;
+        if (turn.lastRunId != null
+                && invocations(state, turn).run(turn.lastRunId).status() == RunStatus.RUNNING)
+            return ReceiptPhase.ACTIVE;
+        return ReceiptPhase.CLAIMED;
     }
 
     @Override

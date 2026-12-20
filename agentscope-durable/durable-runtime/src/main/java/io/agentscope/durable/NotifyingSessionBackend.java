@@ -370,6 +370,11 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public ReceiptStatus resolveReceipt(TurnReceipt receipt) {
+        return delegate.resolveReceipt(receipt);
+    }
+
+    @Override
     public List<SessionView> sessions(String after, int limit) {
         return delegate.sessions(after, limit);
     }
