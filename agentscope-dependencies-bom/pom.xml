@@ -82,7 +82,7 @@
         <bailian.version>2.15.1</bailian.version>
         <openai-java.version>5.0.1</openai-java.version>
         <anthropic.version>3.19.0</anthropic.version>
-        <mcp.version>2.2.0</mcp.version>
+        <mcp.version>2.2.1</mcp.version>
         <slf4j.version>2.0.17</slf4j.version>
         <logback.version>1.5.18</logback.version>
         <qdrant.version>1.17.0</qdrant.version>
