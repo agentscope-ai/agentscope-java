@@ -258,6 +258,32 @@ class FileSystemSkillRepositoryRecursiveTest {
     }
 
     @Test
+    void forcedSaveRefusesToDeleteCategoryDirectoryThatIsNotTheMatchingSkill() throws IOException {
+        Path nested = writeSkillAt(baseDir.resolve("tools/lint"), "lint", "lint body");
+        Path resource = Files.createDirectories(nested.resolve("scripts")).resolve("run.sh");
+        Files.writeString(resource, "echo lint", StandardCharsets.UTF_8);
+        String originalManifest =
+                Files.readString(nested.resolve("SKILL.md"), StandardCharsets.UTF_8);
+
+        AgentSkill categoryCollision =
+                AgentSkill.builder()
+                        .name("tools")
+                        .description("A new skill using the category directory name")
+                        .skillContent("new body")
+                        .build();
+        FileSystemSkillRepository repository = recursiveRepository(5);
+
+        assertFalse(repository.save(List.of(categoryCollision), true));
+
+        assertEquals(
+                originalManifest,
+                Files.readString(nested.resolve("SKILL.md"), StandardCharsets.UTF_8));
+        assertEquals("echo lint", Files.readString(resource, StandardCharsets.UTF_8));
+        assertFalse(Files.exists(baseDir.resolve("tools/SKILL.md")));
+        assertEquals(List.of("lint"), skillNames(repository.getAllSkills()));
+    }
+
+    @Test
     void helperOverloadsUseTheSameRecursiveDirectorySet() throws IOException {
         writeSkillAt(baseDir.resolve("category/helper"), "helper", "helper body");
 

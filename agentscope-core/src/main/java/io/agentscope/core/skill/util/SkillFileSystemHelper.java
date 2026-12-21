@@ -449,6 +449,10 @@ public final class SkillFileSystemHelper {
     /**
      * Saves skills to the base directory, optionally updating skills found in nested directories.
      *
+     * <p>With recursive discovery enabled, {@code force} only overwrites a directory identified as
+     * the skill with the same name. An existing fallback path that is not identified as that skill
+     * (for example, a category directory) is left untouched and the save is skipped.
+     *
      * @param baseDir The base directory to save skills
      * @param skills The skills to save
      * @param force Whether to overwrite existing skills
@@ -472,17 +476,25 @@ public final class SkillFileSystemHelper {
         try {
             for (AgentSkill skill : skills) {
                 String skillName = skill.getName();
+                Optional<Path> discoveredSkillDir =
+                        options.scanSubdir()
+                                ? findSkillDirectoryByName(baseDir, skillName, options)
+                                : Optional.empty();
                 Path skillDir =
-                        (options.scanSubdir()
-                                        ? findSkillDirectoryByName(baseDir, skillName, options)
-                                        : Optional.<Path>empty())
-                                .orElseGet(() -> validateAndResolvePath(baseDir, skillName));
+                        discoveredSkillDir.orElseGet(
+                                () -> validateAndResolvePath(baseDir, skillName));
 
                 if (Files.exists(skillDir)) {
                     if (!force) {
                         logger.info(
                                 "Skill directory already exists and force=false: {}", skillName);
                         continue; // Skip to the next skill if force=false
+                    } else if (options.scanSubdir() && discoveredSkillDir.isEmpty()) {
+                        logger.warn(
+                                "Refusing to overwrite '{}': it was not identified as skill '{}'",
+                                skillDir,
+                                skillName);
+                        continue;
                     } else {
                         logger.info("Overwriting existing skill directory: {}", skillName);
                         deleteDirectory(skillDir);
