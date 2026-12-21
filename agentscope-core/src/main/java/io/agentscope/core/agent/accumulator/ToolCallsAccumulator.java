@@ -371,6 +371,12 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
             if (builder != null) {
                 return builder.build();
             }
+            // Calls without a provider ID are keyed by name or index.
+            for (ToolCallBuilder candidate : builders.values()) {
+                if (id.equals(candidate.generatedId)) {
+                    return candidate.build();
+                }
+            }
         }
 
         // Fallback to lastToolCallKey if ID is empty or not found
@@ -413,7 +419,7 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
             return null;
         }
 
-        return builder.toolId;
+        return builder.resolveId();
     }
 
     /**

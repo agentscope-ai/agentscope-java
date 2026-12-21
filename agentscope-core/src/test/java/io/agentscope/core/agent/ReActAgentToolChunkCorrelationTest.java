@@ -88,6 +88,21 @@ class ReActAgentToolChunkCorrelationTest {
     }
 
     @Test
+    void sameChunkKeepsGeneratedIdsForBothTools() {
+        ReasoningContext context = new ReasoningContext("test");
+        List<Msg> chunks =
+                context.processChunk(
+                        response(tool(null, "first", FIRST), tool(null, "second", SECOND)));
+        List<ToolUseBlock> calls = context.buildFinalMessage().getContentBlocks(ToolUseBlock.class);
+
+        for (int i = 0; i < 2; i++) {
+            ToolUseBlock block = chunks.get(i).getFirstContentBlock(ToolUseBlock.class);
+            assertEquals(calls.get(i).getId(), block.getId());
+            assertEquals(block.getName(), context.getAccumulatedToolCall(block.getId()).getName());
+        }
+    }
+
+    @Test
     void accumulatorEnrichesEachFragmentBeforeTheNextToolStarts() {
         ReasoningContext context = new ReasoningContext("test");
         List<ChatResponse> chunks = chunks();
