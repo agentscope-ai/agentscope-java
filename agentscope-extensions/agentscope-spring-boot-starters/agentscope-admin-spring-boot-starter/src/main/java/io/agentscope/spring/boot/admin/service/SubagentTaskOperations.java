@@ -30,7 +30,7 @@ import reactor.core.scheduler.Schedulers;
  * Read/cancel operations over a {@link TaskRepository}-managed pool of subagent background tasks.
  *
  * <p>The {@code TaskRepository} bean is optional. When absent (no user wired one into Spring),
- * every method returns an empty result without raising — the endpoint is still reachable but
+ * valid requests return an empty result without raising — the endpoint is still reachable but
  * inert, which is the same fail-soft behaviour as the rest of the inventory.
  */
 public final class SubagentTaskOperations {
@@ -46,9 +46,9 @@ public final class SubagentTaskOperations {
     }
 
     public Mono<List<SubagentTaskView>> list(String sessionId, String statusFilter) {
+        TaskStatus filter = TaskStatus.parseFilter(statusFilter);
         TaskRepository repo = repoProvider.getIfAvailable();
         if (repo == null) return Mono.just(List.of());
-        TaskStatus filter = parseStatus(statusFilter);
         return Mono.fromCallable(
                         () -> {
                             List<SubagentTaskView> out = new ArrayList<>();
@@ -78,14 +78,5 @@ public final class SubagentTaskOperations {
         if (repo == null) return Mono.just(false);
         return Mono.fromCallable(() -> repo.cancelTask(RuntimeContext.empty(), sessionId, taskId))
                 .subscribeOn(Schedulers.boundedElastic());
-    }
-
-    private static TaskStatus parseStatus(String raw) {
-        if (raw == null || raw.isBlank()) return null;
-        try {
-            return TaskStatus.valueOf(raw.trim().toUpperCase());
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
     }
 }

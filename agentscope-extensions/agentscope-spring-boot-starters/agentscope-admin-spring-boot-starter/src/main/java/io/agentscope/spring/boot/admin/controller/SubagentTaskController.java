@@ -29,6 +29,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 
 /**
@@ -43,7 +44,8 @@ import reactor.core.publisher.Mono;
  *  DELETE /v1/admin/sessions/{id}/subagent-tasks/{taskId}        # cancel (write)
  * </pre>
  *
- * <p>When no {@code TaskRepository} bean is wired, {@code GET} returns 200 + empty list and
+ * <p>Status names are case insensitive; an unknown status returns 400. When no
+ * {@code TaskRepository} bean is wired, a valid list request returns 200 with an empty list and
  * {@code DELETE} returns 404 — a deliberate fail-soft so the route is always reachable and
  * `/actuator/agentscope-doctor` can flag the missing repository as a config issue.
  */
@@ -69,20 +71,25 @@ public class SubagentTaskController {
             @PathVariable String sessionId,
             @RequestParam(value = "status", required = false) String status,
             @RequestHeader(value = OPERATOR_HEADER, required = false) String operator) {
-        return ops.list(sessionId, status)
-                .doOnSuccess(
-                        list ->
-                                audit.record(
-                                        "subagent.task.list",
-                                        operator,
-                                        sessionId,
-                                        false,
-                                        "ok",
-                                        Map.of(
-                                                "count",
-                                                list.size(),
-                                                "status",
-                                                status == null ? "" : status)));
+        Mono<List<SubagentTaskView>> result;
+        try {
+            result = ops.list(sessionId, status);
+        } catch (IllegalArgumentException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage(), e);
+        }
+        return result.doOnSuccess(
+                list ->
+                        audit.record(
+                                "subagent.task.list",
+                                operator,
+                                sessionId,
+                                false,
+                                "ok",
+                                Map.of(
+                                        "count",
+                                        list.size(),
+                                        "status",
+                                        status == null ? "" : status)));
     }
 
     @GetMapping(

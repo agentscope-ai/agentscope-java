@@ -76,9 +76,19 @@ public class ConversationCompactor {
     /** Marker stored in message name to identify injected summary messages. */
     public static final String SUMMARY_MSG_NAME = "__compaction_summary__";
 
+    /**
+     * Boolean metadata flag for synthetic messages that must not be sent to the compaction
+     * summary or memory-flush model. The message remains eligible for normal reasoning.
+     */
+    public static final String EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY =
+            "agentscope.compaction.exclude_from_model_input";
+
     /** Metadata marker preventing an existing preview from being pruned again. */
     static final String TOOL_RESULT_PRUNED_METADATA_KEY =
             "agentscope.compaction.tool_result_pruned";
+
+    /** Metadata marker preventing already-truncated tool arguments from being rewritten again. */
+    static final String TOOL_ARGS_TRUNCATED_METADATA_KEY = "agentscope.tool_args_truncated";
 
     /**
      * Metadata key recording the ID of the latest genuine user message when it was kept in the
@@ -325,7 +335,10 @@ public class ConversationCompactor {
         List<Msg> tail = partition.tail();
         Msg carriedLatestUser = partition.carriedLatestUser();
         boolean hasUnseenTail = partition.hasUnseenTail();
-        List<Msg> flushInput = filterSummaryMessages(replacedPrefix);
+        List<Msg> flushInput =
+                filterSummaryMessages(replacedPrefix).stream()
+                        .filter(message -> !excludedFromCompactionModelInput(message))
+                        .toList();
 
         log.info(
                 "Compaction triggered: total={} msgs / {} tokens, cutoff={}, keeping={} msgs",
@@ -336,7 +349,7 @@ public class ConversationCompactor {
 
         // Step 2: Flush long-term memories only from newly compacted raw messages (best-effort).
         Mono<Void> flushStep =
-                config.isFlushBeforeCompact() && flushManager != null
+                config.isFlushBeforeCompact() && flushManager != null && !flushInput.isEmpty()
                         ? flushManager
                                 .flushMemories(rc, flushInput)
                                 .doOnSuccess(v -> log.debug("Memory flush before compaction done"))
@@ -756,12 +769,12 @@ public class ConversationCompactor {
      * rather than an error, so already-successful lightweight reductions still apply.
      */
     private Mono<Optional<String>> summarizePrefix(List<Msg> prefix, CompactionConfig config) {
-        if (prefix.isEmpty()) {
+        List<String> parts = renderSummaryMessages(prefix);
+        if (parts.isEmpty()) {
             return Mono.just(Optional.of("No previous conversation history."));
         }
 
-        return Mono.defer(
-                () -> summarizeBatch(renderSummaryMessages(prefix), "", config.getSummaryPrompt()));
+        return Mono.defer(() -> summarizeBatch(parts, "", config.getSummaryPrompt()));
     }
 
     private Mono<Optional<String>> summarizeBatch(
@@ -894,9 +907,17 @@ public class ConversationCompactor {
     private static List<String> renderSummaryMessages(List<Msg> messages) {
         return messages.stream()
                 .filter(m -> m.getRole() != null && m.getRole() != MsgRole.SYSTEM)
+                .filter(message -> !excludedFromCompactionModelInput(message))
                 .map(ConversationCompactor::renderMessageForSummary)
                 .filter(s -> !s.isBlank())
                 .toList();
+    }
+
+    private static boolean excludedFromCompactionModelInput(Msg message) {
+        Map<String, Object> metadata = message.getMetadata();
+        return metadata != null
+                && Boolean.TRUE.equals(metadata.get(Msg.METADATA_SYNTHETIC))
+                && Boolean.TRUE.equals(metadata.get(EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY));
     }
 
     private static final int SUMMARY_PREVIEW_CHARS = 600;
@@ -1330,6 +1351,9 @@ public class ConversationCompactor {
         if (tu.isServerTool()) {
             return tu;
         }
+        if (Boolean.TRUE.equals(tu.getMetadata().get(TOOL_ARGS_TRUNCATED_METADATA_KEY))) {
+            return tu;
+        }
 
         Map<String, Object> input = tu.getInput();
         if (input == null || input.isEmpty()) {
@@ -1340,7 +1364,7 @@ public class ConversationCompactor {
         Map<String, Object> newInput = new HashMap<>(input);
         for (Map.Entry<String, Object> entry : input.entrySet()) {
             if (entry.getValue() instanceof String s && s.length() > cfg.getMaxArgLength()) {
-                newInput.put(entry.getKey(), s.substring(0, 20) + cfg.getTruncationText());
+                newInput.put(entry.getKey(), cfg.formatTruncatedArg(s.length()));
                 anyModified = true;
             }
         }
@@ -1348,12 +1372,14 @@ public class ConversationCompactor {
         if (!anyModified) {
             return tu;
         }
+        Map<String, Object> metadata = new HashMap<>(tu.getMetadata());
+        metadata.put(TOOL_ARGS_TRUNCATED_METADATA_KEY, Boolean.TRUE);
         // Drop raw content so request formatters serialize the truncated input.
         return ToolUseBlock.builder()
                 .id(tu.getId())
                 .name(tu.getName())
                 .input(newInput)
-                .metadata(tu.getMetadata())
+                .metadata(metadata)
                 .state(tu.getState())
                 .build();
     }

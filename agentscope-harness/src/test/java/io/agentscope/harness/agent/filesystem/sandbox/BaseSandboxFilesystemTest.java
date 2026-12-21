@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.filesystem.sandbox;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -35,11 +36,15 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Nested;
@@ -530,6 +535,24 @@ class BaseSandboxFilesystemTest {
         }
 
         @Test
+        void edit_lockFailureDoesNotRetryThroughUnlockedTransfer() {
+            EditSpyFilesystem fs = new EditSpyFilesystem();
+            fs.withExecuteResult(
+                    new ExecuteResponse(
+                            "__RESULT__{\"error\":\"lock_failed\",\"detail\":\"Operation not"
+                                    + " supported\"}",
+                            0,
+                            false));
+            EditResult result = fs.edit(RT, "/workspace/file", "old", "new", false);
+            assertFalse(result.isSuccess());
+            assertEquals(
+                    "Error locking file '/workspace/file': Operation not supported",
+                    result.error());
+            assertTrue(fs.downloadedPaths.isEmpty());
+            assertTrue(fs.uploadedFiles.isEmpty());
+        }
+
+        @Test
         void edit_native_stringNotFound_mapsError() {
             EditSpyFilesystem fs = new EditSpyFilesystem();
             fs.withExecuteResult(
@@ -1003,6 +1026,40 @@ class BaseSandboxFilesystemTest {
             LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
             LsResult r = fs.ls(RT, file.toAbsolutePath().toString());
             assertFalse(r.isSuccess(), "ls on a file path should fail");
+        }
+
+        @Test
+        void edit_reopensTargetReplacedWhileWaitingForLock() throws Exception {
+            Path target = Files.writeString(tmpDir.resolve("shared"), "one two");
+            Path replacement = Files.writeString(tmpDir.resolve("new"), "1 two");
+            String lock =
+                    """
+                    import fcntl, sys
+                    with open(sys.argv[1], "r+b") as f:
+                        fcntl.flock(f, fcntl.LOCK_EX)
+                        print("locked", flush=True)
+                        sys.stdin.read()
+                    """;
+            Process holder =
+                    new ProcessBuilder("python3", "-c", lock, target.toString())
+                            .redirectErrorStream(true)
+                            .start();
+            var pool = Executors.newSingleThreadExecutor();
+            try {
+                assertEquals("locked", holder.inputReader().readLine());
+                var fs = new LocalShellSandboxFilesystem(true);
+                var edit = pool.submit(() -> fs.edit(RT, target.toString(), "two", "2", false));
+                assertThrows(TimeoutException.class, () -> edit.get(300, TimeUnit.MILLISECONDS));
+                // Both versions match "two". Reading the old inode would silently lose "1".
+                Files.move(replacement, target, StandardCopyOption.REPLACE_EXISTING);
+                holder.getOutputStream().close();
+                EditResult result = edit.get(5, TimeUnit.SECONDS);
+                assertTrue(result.isSuccess(), result.error());
+                assertEquals("1 2", Files.readString(target));
+            } finally {
+                holder.destroyForcibly();
+                pool.shutdownNow();
+            }
         }
 
         @Test

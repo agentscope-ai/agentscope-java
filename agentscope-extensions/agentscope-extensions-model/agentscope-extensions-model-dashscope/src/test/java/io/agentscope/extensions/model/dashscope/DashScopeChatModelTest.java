@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelException;
@@ -269,6 +270,188 @@ class DashScopeChatModelTest {
         assertTrue(root.path("parameters").has("skill"), body);
         assertTrue(
                 root.path("skill").isMissingNode(), "skill must not sit at the body root: " + body);
+
+        server.shutdown();
+    }
+
+    private List<Msg> messagesWithThinkingHistory() {
+        return List.of(
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(TextBlock.builder().text("Why?").build())
+                        .build(),
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder().thinking("Because 6*7.").build(),
+                                        TextBlock.builder().text("42.").build()))
+                        .build(),
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(TextBlock.builder().text("And 7*8?").build())
+                        .build());
+    }
+
+    private DashScopeChatModel preserveThinkingModel(
+            MockWebServer server, Boolean preserveThinking) {
+        return DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen-plus")
+                .baseUrl(server.url("/").toString().replaceAll("/$", ""))
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(true)
+                .preserveThinking(preserveThinking)
+                .build();
+    }
+
+    private com.fasterxml.jackson.databind.JsonNode captureRequestBody(MockWebServer server)
+            throws Exception {
+        RecordedRequest recorded = server.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull(recorded, "expected a request within 5s");
+        String body = recorded.getBody().readUtf8();
+        return new com.fasterxml.jackson.databind.ObjectMapper().readTree(body);
+    }
+
+    @Test
+    @DisplayName("preserveThinking(true) replays reasoning_content and sets preserve_thinking")
+    void testPreserveThinkingReplaysReasoningContent() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody("data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n")
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        preserveThinkingModel(server, true)
+                .doStream(
+                        messagesWithThinkingHistory(), List.of(), GenerateOptions.builder().build())
+                .blockLast();
+
+        com.fasterxml.jackson.databind.JsonNode root = captureRequestBody(server);
+        assertTrue(root.path("parameters").path("preserve_thinking").asBoolean(), root.toString());
+        com.fasterxml.jackson.databind.JsonNode assistant =
+                root.path("input").path("messages").get(1);
+        assertEquals("assistant", assistant.path("role").asText());
+        assertEquals("Because 6*7.", assistant.path("reasoning_content").asText());
+        assertEquals("42.", assistant.path("content").asText());
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName("Default model sends neither preserve_thinking nor reasoning_content")
+    void testPreserveThinkingDisabledByDefault() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody("data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n")
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        preserveThinkingModel(server, null)
+                .doStream(
+                        messagesWithThinkingHistory(), List.of(), GenerateOptions.builder().build())
+                .blockLast();
+
+        com.fasterxml.jackson.databind.JsonNode root = captureRequestBody(server);
+        assertFalse(root.path("parameters").has("preserve_thinking"), root.toString());
+        assertFalse(
+                root.path("input").path("messages").get(1).has("reasoning_content"),
+                root.toString());
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName("preserveThinking(false) sends preserve_thinking=false without replay")
+    void testPreserveThinkingFalseSendsParameterOnly() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody("data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n")
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        preserveThinkingModel(server, false)
+                .doStream(
+                        messagesWithThinkingHistory(), List.of(), GenerateOptions.builder().build())
+                .blockLast();
+
+        com.fasterxml.jackson.databind.JsonNode root = captureRequestBody(server);
+        assertTrue(root.path("parameters").has("preserve_thinking"), root.toString());
+        assertFalse(root.path("parameters").path("preserve_thinking").asBoolean(), root.toString());
+        assertFalse(
+                root.path("input").path("messages").get(1).has("reasoning_content"),
+                root.toString());
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName("preserveThinking(true) with an explicit default formatter sends parameter only")
+    void testPreserveThinkingWithExplicitFormatterDoesNotReplay() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody("data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n")
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen-plus")
+                .baseUrl(server.url("/").toString().replaceAll("/$", ""))
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(true)
+                .preserveThinking(true)
+                .formatter(new DashScopeChatFormatter())
+                .build()
+                .doStream(
+                        messagesWithThinkingHistory(), List.of(), GenerateOptions.builder().build())
+                .blockLast();
+
+        com.fasterxml.jackson.databind.JsonNode root = captureRequestBody(server);
+        assertTrue(root.path("parameters").path("preserve_thinking").asBoolean(), root.toString());
+        assertFalse(
+                root.path("input").path("messages").get(1).has("reasoning_content"),
+                root.toString());
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName("A replay-enabled formatter without the builder flag replays without parameter")
+    void testFormatterReplayWithoutBuilderFlagSendsNoParameter() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody("data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n")
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen-plus")
+                .baseUrl(server.url("/").toString().replaceAll("/$", ""))
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(true)
+                .formatter(new DashScopeChatFormatter(true))
+                .build()
+                .doStream(
+                        messagesWithThinkingHistory(), List.of(), GenerateOptions.builder().build())
+                .blockLast();
+
+        com.fasterxml.jackson.databind.JsonNode root = captureRequestBody(server);
+        assertFalse(root.path("parameters").has("preserve_thinking"), root.toString());
+        assertEquals(
+                "Because 6*7.",
+                root.path("input").path("messages").get(1).path("reasoning_content").asText());
 
         server.shutdown();
     }
