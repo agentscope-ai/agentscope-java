@@ -96,6 +96,7 @@ HarnessAgent agent = HarnessAgent.builder()
 |------|------|------|
 | `triggerMessages` | `50` | 按条数触发（`0` 表示关闭） |
 | `triggerTokens` | `0` | 按 token 估算触发（`0` 表示动态计算，依据最终模型请求为对话历史留下的预算） |
+| `minCompactTokens` | `0` | 常规压缩前，可移出的历史前缀至少要达到多少个 token 才会提取记忆和生成摘要。设为 `0` 关闭检查。 |
 | `keepMessages` | `20` | 保留尾部条数 |
 | `keepTokens` | `-1` | `-1` 表示动态计算（基于最终模型请求的对话剩余预算）；`0` 表示使用 `keepMessages`；`>0` 表示固定 token 预算并覆盖 `keepMessages` |
 | `flushBeforeCompact` | `true` | 压缩前先把新事实写入日流水账（路径 2） |

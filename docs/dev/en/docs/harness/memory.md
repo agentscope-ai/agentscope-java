@@ -98,6 +98,7 @@ Common options:
 |-------|---------|---------|
 | `triggerMessages` | `50` | Trigger by message count (`0` = off) |
 | `triggerTokens` | `0` | Trigger by estimated tokens; `0` = dynamic, based on the budget left for conversation history in the final model request |
+| `minCompactTokens` | `0` | Minimum estimated tokens removable from the prefix before routine memory flush and summarization. Set to `0` to disable the check. |
 | `keepMessages` | `20` | Number of tail messages to keep |
 | `keepTokens` | `-1` | `-1` = dynamic (based on the remaining conversation budget in the final model request); `0` = use `keepMessages`; `>0` = fixed token budget, overriding `keepMessages` |
 | `flushBeforeCompact` | `true` | Extract new facts to the daily log before compacting (path 2) |

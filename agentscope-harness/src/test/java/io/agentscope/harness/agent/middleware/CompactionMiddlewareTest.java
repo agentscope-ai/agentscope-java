@@ -222,8 +222,9 @@ class CompactionMiddlewareTest {
         assertEquals(AgentRun.Status.COMPLETED, run.status());
     }
 
-    @Test
-    void nativeOverflowRecoveryKeepsOneExecutionAndRecordsBothModelCalls() {
+    @ParameterizedTest
+    @ValueSource(ints = {0, Integer.MAX_VALUE})
+    void nativeOverflowRecoveryKeepsOneExecutionAndRecordsBothModelCalls(int minimum) {
         AtomicInteger calls = new AtomicInteger();
         ChatModelBase model =
                 new ChatModelBase() {
@@ -242,7 +243,8 @@ class CompactionMiddlewareTest {
                                         .build());
                     }
                 };
-        var recovery = new CompactionMiddleware(null, new SuccessfulSummaryModel(), fixedConfig());
+        var recovery =
+                new CompactionMiddleware(null, new SuccessfulSummaryModel(), fixedConfig(minimum));
         var agent =
                 ReActAgent.builder()
                         .name("overflow-test")
@@ -713,6 +715,48 @@ class CompactionMiddlewareTest {
                 () -> "default model must not compact: " + rendered);
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {99, 100, 101})
+    void minimumCannotBlockCompactionAtTheConversationBudget(int budget) {
+        var config =
+                CompactionConfig.builder()
+                        .triggerTokens(10)
+                        .keepTokens(0)
+                        .keepMessages(1)
+                        .minCompactTokens(80)
+                        .flushBeforeCompact(false)
+                        .build();
+        var model = new SuccessfulSummaryModel();
+        var middleware = new CompactionMiddleware(null, model, config);
+        List<Msg> history = new ArrayList<>();
+        history.add(userMessage("old" + PAD));
+        history.add(userMessage("latest"));
+        var input = new ModelCallInput(history, new ArrayList<>(), null, model);
+        var candidate =
+                middleware
+                        .prepareCandidate(
+                                mock(Agent.class),
+                                RuntimeContext.empty(),
+                                input,
+                                budget,
+                                history,
+                                messages -> {
+                                    if (messages.size() == 1) {
+                                        return 50L;
+                                    }
+                                    return messages.equals(history) ? 100L : 70L;
+                                },
+                                ignored -> 0)
+                        .block();
+        assertNotNull(candidate);
+        if (budget > 100) {
+            assertEquals(history, candidate.history());
+        } else {
+            assertEquals("latest", candidate.history().get(1).getTextContent());
+            assertTrue(candidate.history().get(0).getTextContent().contains("summary"));
+        }
+    }
+
     @Test
     void pruneSkipsToolsThatDeclareNonPrunable() {
         CompactionConfig config =
@@ -849,7 +893,12 @@ class CompactionMiddlewareTest {
 
     /** Creates stable configuration that enters the compaction branch. */
     private CompactionConfig fixedConfig() {
+        return fixedConfig(0);
+    }
+
+    private CompactionConfig fixedConfig(int minimum) {
         return CompactionConfig.builder()
+                .minCompactTokens(minimum)
                 .triggerTokens(1)
                 .keepTokens(1)
                 .flushBeforeCompact(false)
