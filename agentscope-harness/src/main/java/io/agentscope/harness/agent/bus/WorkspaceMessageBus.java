@@ -188,7 +188,22 @@ public class WorkspaceMessageBus implements MessageBus {
                 continue;
             String content = readFileContent(path);
             if (content == null) continue;
-            var result = JsonUtils.getJsonCodec().fromJson(content, BackgroundCompletion.class);
+            BackgroundCompletion result;
+            try {
+                result = JsonUtils.getJsonCodec().fromJson(content, BackgroundCompletion.class);
+            } catch (RuntimeException error) {
+                // One unreadable entry must not take down the whole wake-polling path:
+                // CI runs #4936/#4950 died here on non-JSON bytes in a completion entry,
+                // and every caller (inbox drain, dispatcher scan, wakeup check) is a
+                // polling loop that would otherwise keep failing on the same file.
+                // Unlike queueDrain, which deletes corrupt entries to break the drain
+                // loop, the entry is kept and re-WARNed on each poll: completions are
+                // ack-able state, and deleting an unreadable file could destroy a
+                // completion the operator could still recover. The cost is a repeated
+                // WARN until the entry is acknowledged or removed manually.
+                log.warn("Skipping unreadable message bus completion {}", path, error);
+                continue;
+            }
             if (!wakeOnly || result.wake()) results.add(result);
             if (results.size() >= max) break;
         }
