@@ -1613,12 +1613,7 @@ public class AgentSpawnTool implements AutoCloseable {
                                                         wakeOnCompletion,
                                                         innerSub);
                                             } else {
-                                                sink.success(
-                                                        ToolResultBlock.success(
-                                                                header
-                                                                        + "\n"
-                                                                        + formatLocalSyncReply(
-                                                                                msg)));
+                                                sink.success(localSyncResult(msg, header));
                                             }
                                         });
 
@@ -1830,6 +1825,34 @@ public class AgentSpawnTool implements AutoCloseable {
         } finally {
             releaseRegistry(runtimeContext, registry);
         }
+    }
+
+    /**
+     * Renders the child's synchronous reply as the parent's {@code agent_spawn} tool result. A
+     * child that suspended while waiting for a tool permission confirmation (or any other host
+     * pause) must NOT be reported as a completed success: the parent's tool call is marked
+     * {@link ToolResultState#SUSPENDED} with the child's pause context, so the parent run pauses
+     * on the pending confirmation instead of silently dropping it (#4961).
+     */
+    private static ToolResultBlock localSyncResult(Msg msg, String header) {
+        RunOutcome outcome = RunOutcome.fromResult(msg);
+        if (outcome.status() != RunOutcome.Status.SUSPENDED) {
+            return ToolResultBlock.success(header + "' + ESC + '" + formatLocalSyncReply(msg));
+        }
+        String pause = outcome.reason() != null ? outcome.reason() : "SUSPENDED";
+        String body =
+                header
+                        + "' + ESC + 'status: pending_confirmation' + ESC + '"
+                        + "generate_reason: "
+                        + pause
+                        + "' + ESC + '"
+                        + "note: The subagent is waiting for a tool permission confirmation"
+                        + " and has not produced a final result. Resolve the pending"
+                        + " confirmation in the subagent session; once the subagent finishes,"
+                        + " a later parent turn reflects the subagent's real outcome."
+                        + "' + ESC + 'reply:' + ESC + '"
+                        + textOf(msg);
+        return ToolResultBlock.success(body).withState(ToolResultState.SUSPENDED);
     }
 
     private static String formatLocalSyncReply(Msg msg) {
