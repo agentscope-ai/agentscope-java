@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.middleware;
 
+import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.formatter.MediaUtils;
 import io.agentscope.core.journal.JournalException;
@@ -42,11 +43,13 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Exceptions;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /** Builds a replacement history only after all requested workspace uploads succeed. */
 final class ContextImageOffloader {
@@ -60,14 +63,14 @@ final class ContextImageOffloader {
 
     private ContextImageOffloader() {}
 
-    /** Empty on ordinary offload failure; unchanged conversations keep their identity. */
-    static Optional<List<Msg>> cap(
+    /** Ordinary offload failures return the original messages for normal compaction. */
+    static Mono<List<Msg>> cap(
             List<Msg> conversation,
             int maxImages,
             AbstractFilesystem filesystem,
             RuntimeContext rc) {
         if (maxImages == 0) {
-            return Optional.of(conversation);
+            return Mono.just(conversation);
         }
         List<Source> images = new ArrayList<>();
         for (Msg message : conversation) {
@@ -75,15 +78,31 @@ final class ContextImageOffloader {
         }
         int excess = images.size() - maxImages;
         if (excess <= 0) {
-            return Optional.of(conversation);
+            return Mono.just(conversation);
         }
 
+        List<Source> older = images.subList(0, excess);
+        Callable<List<Msg>> replace = () -> replaceExcess(conversation, older, filesystem, rc);
+        if (filesystem == null || older.stream().noneMatch(Base64Source.class::isInstance)) {
+            return Mono.fromCallable(replace);
+        }
+        // An asynchronous context source may emit on a non-blocking worker.
+        var host = rc.get(AgentExecutionHost.class);
+        return host == null
+                ? Mono.fromCallable(replace).subscribeOn(Schedulers.boundedElastic())
+                : host.blockingPreparation("context.images.offload.queue", replace);
+    }
+
+    private static List<Msg> replaceExcess(
+            List<Msg> conversation,
+            List<Source> older,
+            AbstractFilesystem filesystem,
+            RuntimeContext rc) {
         Set<String> uploaded = new HashSet<>();
-        List<TextBlock> replacements = new ArrayList<>(excess);
+        List<TextBlock> replacements = new ArrayList<>(older.size());
         try {
             checkInterrupted();
-            for (int i = 0; i < excess; i++) {
-                Source source = images.get(i);
+            for (Source source : older) {
                 String reminder = REMOVED;
                 // Never resolve file:// sources on the host or fetch arbitrary remote URLs.
                 if (filesystem != null && source instanceof Base64Source inline) {
@@ -97,7 +116,7 @@ final class ContextImageOffloader {
                             log.warn(
                                     "Could not offload all context images; keeping original"
                                             + " history");
-                            return Optional.empty();
+                            return conversation;
                         }
                     }
                     reminder =
@@ -115,7 +134,7 @@ final class ContextImageOffloader {
             }
             // Storage errors may contain absolute paths or image data; do not log them here.
             log.warn("Could not offload context images; keeping original history");
-            return Optional.empty();
+            return conversation;
         }
 
         Iterator<TextBlock> remaining = replacements.iterator();
@@ -124,7 +143,7 @@ final class ContextImageOffloader {
             List<ContentBlock> content = replaceImages(message.getContent(), remaining);
             capped.add(content == message.getContent() ? message : message.withContent(content));
         }
-        return Optional.of(capped);
+        return capped;
     }
 
     private static void checkInterrupted() {

@@ -442,14 +442,15 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             (conversationBudget
                                                                     * config
                                                                             .getKeepTokensRatio())));
-                    CompactionConfig effective =
+                    CompactionConfig budgeted =
                             config.withEffective(
                                     Math.max(1, trigger),
                                     Math.min(keep, Math.max(0, conversationBudget / 2)));
                     Set<String> nonPrunable = nonPrunableToolNames(agent);
-                    if (!nonPrunable.isEmpty()) {
-                        effective = effective.withPruneExclusions(nonPrunable);
-                    }
+                    CompactionConfig effective =
+                            nonPrunable.isEmpty()
+                                    ? budgeted
+                                    : budgeted.withPruneExclusions(nonPrunable);
                     // Dedicated compaction model when configured; otherwise the executing
                     // agent's per-call model (context pin or identity resolution, else its
                     // default), so the summary follows the model serving the conversation.
@@ -473,47 +474,57 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                     // matching IDs alone must not persist hook-edited content or metadata.
                     boolean canCommit = sameSerializedHistory(canonical, conversation);
                     // Cap before the shared compactor decides what to preserve or summarize.
-                    var capped =
-                            ContextImageOffloader.cap(
-                                    conversation, effective.getMaxImages(), filesystem, rc);
-                    if (capped.isEmpty()) {
-                        // A failed offload leaves both the request and durable history unchanged.
-                        return Mono.just(new Candidate(input, canonical));
-                    }
-                    List<Msg> retained = capped.get();
-                    return compactor
-                            .compactIfNeeded(
-                                    rc,
-                                    retained,
-                                    effective,
-                                    agent.getName(),
-                                    rc.getSessionId() == null ? "default" : rc.getSessionId())
-                            .onErrorResume(
-                                    error -> {
-                                        if (ExceptionUtils.containsInterruptedException(error)
-                                                || JournalException.causedBy(error))
-                                            return Mono.error(error);
-                                        log.warn(
-                                                "Compaction failed; final request budget validation"
-                                                        + " still applies",
-                                                error);
-                                        return Mono.just(Optional.empty());
-                                    })
-                            .map(
-                                    result -> {
-                                        if (result.isEmpty() && retained == conversation)
-                                            return new Candidate(input, canonical);
-                                        List<Msg> compacted = result.orElse(retained);
-                                        List<Msg> messages = new ArrayList<>(prefix);
-                                        messages.addAll(compacted);
-                                        return new Candidate(
-                                                new ModelCallInput(
-                                                        List.copyOf(messages),
-                                                        input.tools(),
-                                                        input.options(),
-                                                        input.model()),
-                                                canCommit ? compacted : canonical);
-                                    });
+                    return ContextImageOffloader.cap(
+                                    conversation, effective.getMaxImages(), filesystem, rc)
+                            .flatMap(
+                                    retained ->
+                                            compactor
+                                                    .compactIfNeeded(
+                                                            rc,
+                                                            retained,
+                                                            effective,
+                                                            agent.getName(),
+                                                            rc.getSessionId() == null
+                                                                    ? "default"
+                                                                    : rc.getSessionId())
+                                                    .onErrorResume(
+                                                            error -> {
+                                                                if (ExceptionUtils
+                                                                                .containsInterruptedException(
+                                                                                        error)
+                                                                        || JournalException
+                                                                                .causedBy(error))
+                                                                    return Mono.error(error);
+                                                                log.warn(
+                                                                        "Compaction failed; final"
+                                                                            + " request budget"
+                                                                            + " validation still"
+                                                                            + " applies",
+                                                                        error);
+                                                                return Mono.just(Optional.empty());
+                                                            })
+                                                    .map(
+                                                            result -> {
+                                                                if (result.isEmpty()
+                                                                        && retained == conversation)
+                                                                    return new Candidate(
+                                                                            input, canonical);
+                                                                List<Msg> compacted =
+                                                                        result.orElse(retained);
+                                                                List<Msg> messages =
+                                                                        new ArrayList<>(prefix);
+                                                                messages.addAll(compacted);
+                                                                return new Candidate(
+                                                                        new ModelCallInput(
+                                                                                List.copyOf(
+                                                                                        messages),
+                                                                                input.tools(),
+                                                                                input.options(),
+                                                                                input.model()),
+                                                                        canCommit
+                                                                                ? compacted
+                                                                                : canonical);
+                                                            }));
                 });
     }
 
