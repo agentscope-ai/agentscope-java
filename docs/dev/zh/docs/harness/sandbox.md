@@ -243,12 +243,14 @@ SandboxContext callCtx = SandboxContext.builder()
 |------|------|
 | **Docker** | 本地开发 / 单机 / 信任 shell |
 | **Kubernetes** | 自建 K8s 集群；完全基于 [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox)（SandboxClaim / WarmPool），工作区持久化靠 PVC（见下文） |
-| **Daytona** | 通用托管沙箱 HTTP API |
+| **Daytona** | 通用托管沙箱 HTTP API；维护模式（见下方说明） |
 | **E2B** | 通用托管沙箱 + 平台原生快照 |
 | **OpenSandbox** | 自建或托管的沙箱服务 |
 | **AgentRun** | 阿里云托管沙箱（函数计算 FC 3.0），实例级 NAS / OSS 动态挂载，中国大陆区域低延迟。模板配置 / RAM 权限 / NAS-first 等接入细节归在 integration 文档下 |
 
 所有后端实现同一组接口，agent 代码、工具集、`AGENTS.md` 都不用变。
+
+> **Daytona 维护状态：** [Daytona 官方项目](https://github.com/daytonaio/daytona)已停止维护。AgentScope 的 Daytona sandbox 模块仍可使用，但后续不再接受更新。
 
 ## 运行时镜像约束
 
