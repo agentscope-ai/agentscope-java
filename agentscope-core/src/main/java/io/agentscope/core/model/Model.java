@@ -42,6 +42,17 @@ public interface Model {
     String getModelName();
 
     /**
+     * Starts per-request options with an output token limit. Adapters can choose the field
+     * accepted by their configured endpoint.
+     *
+     * @param limit the maximum number of output tokens
+     * @return a new options builder with the output token limit set
+     */
+    default GenerateOptions.Builder outputLimitOptions(int limit) {
+        return GenerateOptions.builder().maxTokens(limit);
+    }
+
+    /**
      * Whether every provider attempt uses the call-scoped {@link ModelRequestObserver}.
      * Implementations opting in must defer all provider effects until the observed publisher is
      * subscribed, including retries and the first invocation of {@link #stream}.

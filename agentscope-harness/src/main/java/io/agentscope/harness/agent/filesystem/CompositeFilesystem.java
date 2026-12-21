@@ -81,6 +81,11 @@ public class CompositeFilesystem implements AbstractFilesystem {
         return defaultBackend.readSnapshot(chain);
     }
 
+    public AtomicTextFile atomicTextFile(RuntimeContext rc, String path, boolean inheritLower) {
+        RouteResult route = routeForPath(path);
+        return route.backend().atomicTextFile(rc, route.backendPath(), inheritLower);
+    }
+
     @Override
     public io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext rc) {
         return journalBackend.journalStorage(rc);

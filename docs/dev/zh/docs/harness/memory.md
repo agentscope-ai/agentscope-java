@@ -25,7 +25,7 @@ en_link: /dev/en/docs/harness/memory
 
 | # | 操作 | 写入目标 | Prompt 默认值 | 定制入口 |
 |---|------|----------|---------------|----------|
-| 1 | **Flush** —— 从对话窗口抽取长期事实 | `memory/YYYY-MM-DD.md`（追加） | `MemoryFlushManager.DEFAULT_FLUSH_PROMPT` | `MemoryConfig.builder().flushPrompt(...)` |
+| 1 | **Flush** —— 从原始消息抽取长期事实 | `memory/YYYY-MM-DD.md`（追加） | `MemoryFlushManager.DEFAULT_FLUSH_PROMPT` | `MemoryConfig.builder().flushPrompt(...)` |
 | 2 | **Consolidation** —— 把每日流水账合并到 `MEMORY.md` | `MEMORY.md`（整体重写） | `MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT` | `MemoryConfig.builder().consolidationPrompt(...)` |
 | 3 | **Compaction summary** —— 把对话前缀蒸馏成一条摘要消息 | 注入到当前上下文 | `CompactionConfig.DEFAULT_SUMMARY_PROMPT` | `CompactionConfig.builder().summaryPrompt(...)` |
 
@@ -40,7 +40,7 @@ graph LR
     Flush -->|提炼新事实| Daily["memory/YYYY-MM-DD.md"]
     Conv -->|超阈值| Compactor["对话压缩"]
     Conv -->|执行事实提交| Sess["原生 Thread 日志"]
-    Compactor -->|压缩前再 flush 一次| Flush
+    Sess -->|尚未消费的原始消息| Flush
     Daily -. 节流后台 Consolidation .-> MEM["MEMORY.md"]
     MEM -->|每次 call 加载| SYS["HARNESS_CONTEXT 参考消息"]
 ```
@@ -67,9 +67,25 @@ Flush（路径 1）会在以下三个时机被触发：
 
 每轮结束后的长期记忆 Flush 在后台执行；压缩前 Flush 属于压缩步骤。原生 Thread 日志 在执行边界提交，不能把它当作异步日志副本：关键事实提交失败会阻止继续执行。
 
-Flush 只在完整的提炼流正常结束后追加提取的文字。明确因输出上限终止（如 `length`）、包含工具块的输出（即使混有文字）、空输出、`NO_REPLY`、模型异常和取消都不会把部分文字追加到日流水账。旧 provider 未报告 finish reason 时仍兼容接受。若有用事实未被保存，应从对话历史取回，并显式保存已确认的事实，不要把部分提炼结果当成持久记忆。
+## 增量抽取
 
-作为去重上下文回放给 Flush 的 `MEMORY.md` 只取开头、当日流水账只取结尾，各不超过 32,000 字符，被裁掉的部分在提示词中以省略标记说明，并记一条 WARN 日志。`MEMORY.md` 本应受 consolidation 的体积约束，但 `memory_save` 直接追加的内容不受该约束；若回放不设上限，文件一旦超过模型输入窗口，Flush 与 consolidation 会一起持续失败，`MEMORY.md` 也就再无法收缩。
+启用原生 Thread 日志时，每次符合触发条件的抽取最多扫描 4,096 条连续日志事件，从中选取最多 256 条已提交的原始消息。非消息事件仅计入扫描上限。未处理的历史留待后续抽取，长消息分批处理。压缩不会再次抽取同一段历史。关闭日志后恢复基于上下文的抽取，不保存续读进度。
+
+每个 Thread 在 `memory/.flush-state/` 中为每个起始位置选择一个抽取结果。有事实的批次先在此记录待投递内容，再将完整批次追加到选定的日账本，最后确认进度。恢复时沿用同一批次和日期，通过账本标记识别已经追加的内容，不会重新执行该批次的抽取或准入。禁用新的抽取不会丢弃待投递结果。如果获胜结果无事实（例如 `NO_REPLY` 或全部候选被拒绝），则直接推进进度，不写日账本。并发尝试可能重复调用模型，但落败结果不能写入事实。
+
+多副本须共享日志和记忆工作区。升级共享工作区前请先停止旧版写入进程：旧版使用不同的本地锁路径，也不识别待投递结果。旧版尚未确认进度的批次仍可通过同日账本中的标记识别。日志被替换时抽取会停止。重置进度前先备份并核对账本；只删除进度文件不会移除账本里的投递标记。
+
+上述上限约束来源选取和模型输入，不等同于底层文件读取上限：抽取仍会读取完整记忆文件，超长日志事件仍需完整渲染再选取片段。恢复去重依赖所选账本保持在原位。
+
+日志路由（`agents/`）需要原子日志存储；两条记忆路由（`MEMORY.md` 和 `memory/`）都需要条件文本写入。纯 COS/OSS 不提供这些操作，须使用支持的后端或显式关闭日志。独立 Agent 在后台抽取；Durable 在结束调用时使用绑定的工作区，以便重放。超时后，尚未确认的消息留给下次处理。
+
+## 可选抽取准入
+
+`MemoryConfig.builder().admission(gate)` 接受可插拔的 `MemoryAdmission`（默认 `null`），在追加账本前判断候选。拒绝消费来源，错误保留批次。JEV 提供 `new JevMemoryGate(judge).admission()`，政策与恢复限制见[记忆准入](/dev/zh/docs/harness/jev/guides/memory-api#接入-harness-抽取)。
+
+Flush 只在完整的提炼流正常结束后追加提取的文字。明确因输出上限终止（如 `length`）、包含工具块的输出（即使混有文字）、空输出、`NO_REPLY`、模型异常和取消都不会把部分文字追加到日流水账。旧 provider 未报告 finish reason 时仍兼容接受。若有用事实未被保存，应从对话历史取回，并显式保存已确认的事实，不要把部分提炼结果当成持久记忆。Journal 抽取遇到因输出上限被截断的批次时，会把输入预算减半重试，最多三次；仍截断则留给下一次触发，批次无法再缩小时保持失败，不会追加部分文字。
+
+未启用原生日志、基于上下文执行 Flush 时，作为去重上下文的 `MEMORY.md` 只取开头、当日流水账只取结尾，各不超过 32,000 字符；截断会在提示词中标明并记录 WARN 日志。原生抽取则根据自身提示词预算单独限制摘录。`MEMORY.md` 本应受 consolidation 的体积约束，但 `memory_save` 直接追加的内容不受该约束；若摘录不设上限，文件一旦超过模型输入窗口，Flush 与 consolidation 可能持续失败。
 
 <span id="开启压缩" />
 
@@ -98,7 +114,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `triggerTokens` | `0` | 按 token 估算触发（`0` 表示动态计算，依据最终模型请求为对话历史留下的预算） |
 | `keepMessages` | `20` | 保留尾部条数 |
 | `keepTokens` | `-1` | `-1` 表示动态计算（基于最终模型请求的对话剩余预算）；`0` 表示使用 `keepMessages`；`>0` 表示固定 token 预算并覆盖 `keepMessages` |
-| `flushBeforeCompact` | `true` | 压缩前先把新事实写入日流水账（路径 2） |
+| `flushBeforeCompact` | `true` | 旧模式压缩前抽取；原生模式把原文保留在日志中 |
 | `summaryPrompt` | 见 `DEFAULT_SUMMARY_PROMPT` | 路径 3 的摘要 prompt（必须含 `{messages}` 占位符） |
 | `model` | `null`（使用 agent 主模型） | 压缩摘要使用的独立模型 |
 
@@ -119,13 +135,13 @@ CompactionConfig.builder()
 
 ## 定制 Memory pipeline：`MemoryConfig`
 
-`MemoryConfig` 集中管理 flush / consolidation 两条路径的 prompt、节流、保留时长，以及 per-call flush 的触发策略。所有字段都有默认值，不调 `.memory(...)` 时与历史行为完全一致。
+`MemoryConfig` 集中管理 flush / consolidation 两条路径的 prompt、节流、保留时长，以及 per-call flush 的触发策略。所有字段都有默认值。
 
 Per-call flush 与后台 consolidation 使用两套独立的节流窗口。两者第一次符合条件的 `call()` 都会立即放行；最小间隔只限制后续运行，不表示首次运行前需要等待。
 
 ### 例 1：节流 per-call flush，省 token
 
-每次 agent 调用结束都做一次 flush LLM 调用，对长会话来说成本不低。把它节流到「最多每 10 分钟一次」：
+每次符合条件的调用会消费尚未抽取的消息，必要时分多批调用模型。把触发间隔设为 10 分钟：
 
 ```java
 HarnessAgent.builder()
@@ -138,7 +154,7 @@ HarnessAgent.builder()
 
 注意：
 
-- `THROTTLED` 只影响**路径 1**（per-call flush）。压缩内嵌的 flush（路径 2）和兜底 flush（路径 3）按各自的触发条件照常跑——压缩很少发生，那两条本来就不频繁。
+- `THROTTLED` 控制每轮抽取；只有旧模式保留单独的压缩前和溢出抽取。
 - 第一次符合条件的 call 会立即 flush；`Duration.ofMinutes(10)` 只限制后续的 per-call flush。
 - **原生日志不受影响**：Flush 节流不会停用 Thread 日志、历史检索或 checkpoint 恢复。
 
@@ -150,7 +166,7 @@ HarnessAgent.builder()
     .build())
 ```
 
-这样只有压缩发生时才会 flush（成本和原始压缩成本一致）。
+原生模式停止自动抽取并保留原文；旧模式仍可能在压缩前抽取。
 
 > 想把 flush + 后台维护**全部**关掉用 `.disableMemoryHooks()`；`flushTrigger(NEVER)` 只关 per-call flush，后台 consolidation 仍跑。
 
@@ -220,6 +236,7 @@ HarnessAgent.builder()
 | `consolidationMinGap` | `30 min` | 后台维护运行间隔；第一次符合条件的 call 立即放行 |
 | `dailyFileRetentionDays` | `90` | 多少天后把日流水账归档到 `memory/archive/` |
 | `flushTrigger` | `FlushTrigger.always()` | `ALWAYS` / `NEVER` / `THROTTLED(Duration)` |
+| `flushTimeout` | `2 min` | 每次触发的总时限，覆盖日志筛选、抽取和所有批次的串行准入 |
 
 ## 大工具结果卸载
 

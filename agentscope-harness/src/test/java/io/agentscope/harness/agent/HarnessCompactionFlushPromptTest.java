@@ -79,6 +79,7 @@ class HarnessCompactionFlushPromptTest {
         try (HarnessAgent agent =
                 HarnessAgent.builder()
                         .name("flush-prompt-test")
+                        .journalEnabled(false)
                         .model(reasoning)
                         .workspace(workspace)
                         .memory(memory)
@@ -131,6 +132,7 @@ class HarnessCompactionFlushPromptTest {
         try (HarnessAgent agent =
                 HarnessAgent.builder()
                         .name("per-call-flush-prompt-test")
+                        .journalEnabled(false)
                         .model(defaultModel)
                         .workspace(workspace)
                         .memory(
@@ -259,9 +261,7 @@ class HarnessCompactionFlushPromptTest {
             String text =
                     messages.size() == 2
                                     && messages.get(0).getRole() == MsgRole.SYSTEM
-                                    && messages.get(1)
-                                            .getTextContent()
-                                            .startsWith("Extract NEW memories")
+                                    && "memory:input".equals(messages.get(1).getId())
                             ? "NO_REPLY"
                             : "answer";
             return Flux.just(

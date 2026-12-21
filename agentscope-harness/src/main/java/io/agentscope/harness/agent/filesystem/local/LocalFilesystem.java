@@ -343,6 +343,16 @@ public class LocalFilesystem implements AbstractFilesystem {
     }
 
     @Override
+    public io.agentscope.harness.agent.filesystem.AtomicTextFile atomicTextFile(
+            RuntimeContext rc, String path, boolean inheritLower) {
+        Path resolved = resolvePath(rc, path);
+        if (isHiddenFromCaller(resolved)) {
+            throw new SecurityException("Path not found: " + path);
+        }
+        return new LocalAtomicTextFile(resolved);
+    }
+
+    @Override
     public Optional<FileInfo> stat(RuntimeContext runtimeContext, String path) {
         Path resolved;
         try {
@@ -801,7 +811,7 @@ public class LocalFilesystem implements AbstractFilesystem {
     @Override
     public io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext rc) {
         return new io.agentscope.harness.agent.journal.LocalJournalStorage(
-                resolvePath(rc, ".").resolve(".agentscope-runtime"));
+                resolvePath(rc, ".").resolve(FilesystemUtils.RUNTIME_DIRECTORY));
     }
 
     /**
@@ -860,6 +870,7 @@ public class LocalFilesystem implements AbstractFilesystem {
 
         private final Path spelled;
         private final Path physical;
+        private final boolean runtimeRoot;
 
         /** Physical root of the caller's own namespace, or {@code null} without isolation. */
         private final Path namespaceRoot;
@@ -869,8 +880,9 @@ public class LocalFilesystem implements AbstractFilesystem {
 
         WalkScope(RuntimeContext runtimeContext, Path root) {
             this.spelled = root.toAbsolutePath().normalize();
-            this.physical = guardedSubtrees.isEmpty() ? null : realPath(this.spelled);
-            this.layerRoot = namespaceBoundary ? physicalCwd() : null;
+            this.physical = realPath(this.spelled);
+            this.layerRoot = physicalCwd();
+            this.runtimeRoot = isRuntimePath(physical, layerRoot);
             this.namespaceRoot = ownNamespaceRoot(runtimeContext);
         }
 
@@ -883,15 +895,15 @@ public class LocalFilesystem implements AbstractFilesystem {
                 return false;
             }
             Path absolute = entry.toAbsolutePath().normalize();
+            if (runtimeRoot || isSpelledRuntimePath(absolute, layerRoot)) {
+                return true;
+            }
             if (escapesOwnNamespace(absolute)) {
                 // A junction, a link or a bind mount is not a symbolic link, so it passes the
                 // link flag below; its position is what says it left the caller's namespace.
                 return true;
             }
-            if (guardedSubtrees.isEmpty()) {
-                return false;
-            }
-            Path position = positionOf(absolute);
+            Path position = guardedSubtrees.isEmpty() ? null : positionOf(absolute);
             for (GuardedSubtree root : guardedSubtrees) {
                 boolean spelledInside = absolute.startsWith(root.path());
                 boolean positionInside = position != null && position.startsWith(root.realPath());
@@ -960,8 +972,7 @@ public class LocalFilesystem implements AbstractFilesystem {
      * from looking into a subtree the walk would have skipped entry by entry.
      */
     private boolean isWalkClosed(RuntimeContext runtimeContext, Path path) {
-        return (!guardedSubtrees.isEmpty() || ownNamespaceRoot(runtimeContext) != null)
-                && new WalkScope(runtimeContext, path).skips(path, Files.isSymbolicLink(path));
+        return new WalkScope(runtimeContext, path).skips(path, Files.isSymbolicLink(path));
     }
 
     /**
@@ -987,32 +998,51 @@ public class LocalFilesystem implements AbstractFilesystem {
 
     /** Hidden: lexically inside a hidden root, or resolving into one through a link. */
     protected boolean isHiddenFromCaller(Path path) {
-        return isHiddenFromCaller(path, null);
+        return isHiddenFromCaller(path, null, physicalCwd());
     }
 
     /** Same answer, resolving each directory once per search rather than once per hit. */
-    private boolean isHiddenFromCaller(Path path, Map<Path, Path> resolvedDirs) {
+    private boolean isHiddenFromCaller(Path path, Map<Path, Path> resolvedDirs, Path physicalRoot) {
         if (path == null) {
             return false;
         }
         Path absolute = path.toAbsolutePath().normalize();
-        if (isSpelledInsideHiddenRoot(absolute)) {
+        if (isSpelledRuntimePath(absolute, physicalRoot) || isSpelledInsideHiddenRoot(absolute)) {
             return true;
-        }
-        if (!hasBound(Bound.HIDDEN)) {
-            return false;
         }
         Path parent = absolute.getParent();
         Path real =
                 resolvedDirs == null || parent == null
                         ? realPath(absolute)
                         : resolveCached(resolvedDirs, parent, absolute);
-        return real != null
-                && guardedSubtrees.stream()
-                        .anyMatch(
-                                root ->
-                                        root.bound() == Bound.HIDDEN
-                                                && real.startsWith(root.realPath()));
+        return isRuntimePath(real, physicalRoot)
+                || (real != null
+                        && guardedSubtrees.stream()
+                                .anyMatch(
+                                        root ->
+                                                root.bound() == Bound.HIDDEN
+                                                        && real.startsWith(root.realPath())));
+    }
+
+    private boolean isSpelledRuntimePath(Path path, Path physicalRoot) {
+        return isRuntimePath(path, path.startsWith(cwd) ? cwd : physicalRoot);
+    }
+
+    /** Only components below the workspace root are reserved; outside it keep the full check. */
+    private static boolean isRuntimePath(Path path, Path root) {
+        if (path == null) {
+            return false;
+        }
+        if (!path.startsWith(root)) {
+            return FilesystemUtils.isRuntimePath(
+                    path.toString().replace(path.getFileSystem().getSeparator(), "/"));
+        }
+        for (int i = root.getNameCount(); i < path.getNameCount(); i++) {
+            if (FilesystemUtils.RUNTIME_DIRECTORY.equalsIgnoreCase(path.getName(i).toString())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Path resolveCached(Map<Path, Path> resolvedDirs, Path parent, Path path) {
@@ -1059,11 +1089,23 @@ public class LocalFilesystem implements AbstractFilesystem {
         return guardedSubtrees.stream().anyMatch(root -> root.bound() == bound);
     }
 
+    private boolean isRuntimeKey(String key) {
+        if (key == null || !FilesystemUtils.isRuntimePath(key.replace('\\', '/'))) {
+            return false;
+        }
+        // Relative and virtual keys do not include the host workspace prefix.
+        if (mode == LocalFsMode.SANDBOXED || !isAbsolutePathString(key)) {
+            return true;
+        }
+        Path target = Path.of(key);
+        Path root = target.startsWith(cwd) ? cwd : physicalCwd();
+        return !target.startsWith(root) || isRuntimePath(target, root);
+    }
+
     protected Path resolvePath(RuntimeContext rc, String key) {
-        if (key != null
-                && java.util.Arrays.stream(key.replace('\\', '/').split("/"))
-                        .anyMatch(".agentscope-runtime"::equalsIgnoreCase))
-            throw new SecurityException("Session journal is reserved for the runtime");
+        if (isRuntimeKey(key)) {
+            throw new SecurityException("Path is reserved for the runtime");
+        }
         // A blank key is the caller's own root, not the shared workspace root it used to reach.
         String effectiveKey = applyNamespacePrefix(rc, (key == null || key.isBlank()) ? "." : key);
         if (effectiveKey == null || effectiveKey.isBlank()) {
@@ -1441,6 +1483,8 @@ public class LocalFilesystem implements AbstractFilesystem {
             cmd.add("--glob");
             cmd.add(includeGlob);
         }
+        cmd.add("--iglob");
+        cmd.add("!" + FilesystemUtils.RUNTIME_DIRECTORY + "/**");
         // rg matches --glob against the working directory, not the search root, so both the
         // exclusions and the process directory are derived from the glob base.
         Path globBase = Files.isDirectory(basePath) ? basePath : basePath.getParent();
@@ -1479,12 +1523,15 @@ public class LocalFilesystem implements AbstractFilesystem {
             if (walkPhysical == null) {
                 walkPhysical = basePath.toAbsolutePath().normalize();
             }
+            Path physicalRoot = physicalCwd();
             try (BufferedReader reader =
                     new BufferedReader(
                             new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
-                    GrepMatch match = parseRipgrepJsonLine(rc, line, resolvedDirs, walkPhysical);
+                    GrepMatch match =
+                            parseRipgrepJsonLine(
+                                    rc, line, resolvedDirs, walkPhysical, physicalRoot);
                     if (match != null) {
                         matches.add(match);
                     }
@@ -1503,7 +1550,11 @@ public class LocalFilesystem implements AbstractFilesystem {
     }
 
     private GrepMatch parseRipgrepJsonLine(
-            RuntimeContext rc, String jsonLine, Map<Path, Path> resolvedDirs, Path walkPhysical) {
+            RuntimeContext rc,
+            String jsonLine,
+            Map<Path, Path> resolvedDirs,
+            Path walkPhysical,
+            Path physicalRoot) {
         try {
             if (!jsonLine.contains("\"type\":\"match\"")) {
                 return null;
@@ -1518,7 +1569,7 @@ public class LocalFilesystem implements AbstractFilesystem {
             Path reported = Path.of(pathText);
             // The exclusion globs are the fast path, not the boundary: a pattern that fails to
             // exclude a subtree must not surface its content.
-            if (isHiddenFromCaller(reported, resolvedDirs)
+            if (isHiddenFromCaller(reported, resolvedDirs, physicalRoot)
                     || closesRefusedRoot(reported, walkPhysical, resolvedDirs)) {
                 return null;
             }

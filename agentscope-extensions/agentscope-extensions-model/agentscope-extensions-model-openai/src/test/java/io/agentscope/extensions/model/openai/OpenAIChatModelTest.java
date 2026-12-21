@@ -21,7 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.formatter.JsonSchema;
 import io.agentscope.core.formatter.ResponseFormat;
 import io.agentscope.core.message.Msg;
@@ -51,6 +53,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import reactor.test.StepVerifier;
 
 /**
@@ -286,6 +290,102 @@ class OpenAIChatModelTest {
         assertTrue(body.contains("\"temperature\":0.7"));
         assertTrue(body.contains("\"max_tokens\":1000"));
         assertTrue(body.contains("\"parallel_tool_calls\":true"));
+    }
+
+    @Test
+    void outputLimitOverrideKeepsConfiguredCompletionTokenField() throws Exception {
+        JsonNode body =
+                requestWithOutputLimit(
+                        "o3", GenerateOptions.builder().maxCompletionTokens(4000).build());
+        assertEquals(8192, body.path("max_completion_tokens").asInt());
+        assertFalse(body.has("max_tokens"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "o1, max_completion_tokens",
+        "o1-mini, max_completion_tokens",
+        "o3, max_completion_tokens",
+        "o3-mini-2025-01-31, max_completion_tokens",
+        "o4-mini, max_completion_tokens",
+        "gpt-5, max_completion_tokens",
+        "gpt-5.4-mini, max_completion_tokens",
+        "gpt-5-mini-2025-08-07, max_completion_tokens",
+        "o30, max_tokens",
+        "gpt-50, max_tokens",
+        "gpt-4o, max_tokens"
+    })
+    void outputLimitUsesTheModelFamilyWhenNoFieldIsConfigured(String modelName, String field)
+            throws Exception {
+        JsonNode body = requestWithOutputLimit(modelName, null);
+        assertEquals(8192, body.path(field).asInt(), body::toString);
+        assertFalse(body.has(field.equals("max_tokens") ? "max_completion_tokens" : "max_tokens"));
+    }
+
+    @Test
+    void outputLimitKeepsExplicitLegacyFieldForCompatibleEndpoint() throws Exception {
+        JsonNode body =
+                requestWithOutputLimit("o3", GenerateOptions.builder().maxTokens(4000).build());
+        assertEquals(8192, body.path("max_tokens").asInt());
+        assertFalse(body.has("max_completion_tokens"));
+    }
+
+    @Test
+    void outputLimitReplacesRawLegacyLimitOnAReasoningModel() throws Exception {
+        JsonNode body =
+                requestWithOutputLimit(
+                        "o3",
+                        GenerateOptions.builder()
+                                .additionalBodyParam("max_tokens", 4000)
+                                .additionalBodyParam("custom", true)
+                                .build());
+        assertEquals(8192, body.path("max_tokens").asInt());
+        assertFalse(body.has("max_completion_tokens"));
+        assertTrue(body.path("custom").asBoolean());
+    }
+
+    @Test
+    void outputLimitReplacesConflictingRawAndTypedLimits() throws Exception {
+        JsonNode body =
+                requestWithOutputLimit(
+                        "gpt-4o",
+                        GenerateOptions.builder()
+                                .maxTokens(2000)
+                                .additionalBodyParam("max_completion_tokens", 4000)
+                                .additionalBodyParam("max_tokens", 3000)
+                                .build());
+        assertEquals(8192, body.path("max_completion_tokens").asInt());
+        assertFalse(body.has("max_tokens"));
+    }
+
+    private JsonNode requestWithOutputLimit(String modelName, GenerateOptions defaults)
+            throws Exception {
+        OpenAIChatModel limitedModel =
+                OpenAIChatModel.builder()
+                        .apiKey("test-api-key")
+                        .baseUrl(mockServer.url("/").toString())
+                        .modelName(modelName)
+                        .stream(false)
+                        .generateOptions(defaults)
+                        .httpTransport(transport)
+                        .build();
+        mockServer.enqueue(
+                new MockResponse()
+                        .setHeader("Content-Type", "application/json")
+                        .setBody(
+                                """
+                                {"choices":[{"index":0,"message":{"role":"assistant",
+                                "content":"Done"},"finish_reason":"stop"}]}
+                                """));
+        List<Msg> messages = List.of(Msg.builder().role(MsgRole.USER).textContent("Hello").build());
+        GenerateOptions limit = limitedModel.outputLimitOptions(8192).build();
+        limitedModel.stream(messages, List.of(), limit).blockLast(Duration.ofSeconds(5));
+
+        RecordedRequest request = mockServer.takeRequest(1, TimeUnit.SECONDS);
+        assertNotNull(request);
+        return new ObjectMapper()
+                .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                .readTree(request.getBody().readUtf8());
     }
 
     @Test
