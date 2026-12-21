@@ -62,7 +62,7 @@ AgentScope currently ships these built-in tools:
 
 | Tool | Description | Read-only |
 |------|-------------|-----------|
-| `TodoTools.todoWrite` | Maintain a structured task list for the current session (full-list-replace semantics) | no |
+| `TodoTools.todoWrite` | Maintain a structured task list for the current session (full-list-replace semantics; `todo_write` returns an immutable short receipt while `todoWrite(...)` preserves rendered checklist output) | no |
 
 Usage:
 
@@ -404,6 +404,45 @@ toolkit.registerMcpClient(search).block();
 
 Runnable examples: `agentscope-examples/documentation/.../mcp/McpStdioExample.java`, `mcp/McpSseExample.java`, `mcp/McpStreamableHttpExample.java`.
 
+### Request-scoped HTTP authentication
+
+For credentials that vary by user or request, capture the credential at your application's request boundary and pass it in Reactor Context. The HTTP request customizer can then read it from its `McpTransportContext` argument even when execution moves to another thread. A Spring Security `Authentication` stored in a thread-local is not automatically available inside the customizer.
+
+Clients created by both `buildSync()` and `buildAsync()` support this for SSE and Streamable HTTP. The synchronous wrapper continues to run blocking SDK operations on `boundedElastic`.
+
+```java
+import io.agentscope.core.message.Msg;
+import io.modelcontextprotocol.common.McpTransportContext;
+import reactor.core.publisher.Mono;
+
+McpClientWrapper orders = McpClientBuilder.create("orders")
+        .streamableHttpTransport(mcpUrl)
+        .httpRequestCustomizer((builder, method, uri, body, ctx) -> {
+            String token = (String) ctx.get("orders.accessToken");
+            if (token != null) {
+                builder.setHeader("Authorization", "Bearer " + token);
+            }
+        })
+        .buildSync();
+
+Toolkit toolkit = new Toolkit();
+McpTransportContext setupContext = McpTransportContext.create(
+        Map.of("orders.accessToken", registrationToken));
+toolkit.registerMcpClient(orders)
+        .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, setupContext))
+        .block();
+
+// Build the agent with this toolkit. Capture userToken before crossing threads.
+McpTransportContext callContext = McpTransportContext.create(
+        Map.of("orders.accessToken", userToken));
+Mono<Msg> reply = agent.call(message, runtimeContext)
+        .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, callContext));
+```
+
+Return `reply` from your reactive request handler, or subscribe at the application's execution boundary. Supply the registration credential for initialization and tool discovery, then create a context for each agent invocation. The same `contextWrite` works with `streamEvents()` and direct wrapper operations such as `listTools()` and `callTool()`. Keep the context on each returned publisher instead of storing a current token on the shared agent or client. Use separate metadata keys when a call needs credentials for several MCP clients. Reusing a client across identities also requires the MCP server to permit that use of its session.
+
+`RuntimeContext` attributes and MCP request `_meta` are not automatically converted into HTTP authentication. If you construct an SDK `McpSyncClient` yourself and pass it to `McpSyncClientWrapper`, its configured SDK context provider remains authoritative; the builder's Reactor Context bridge does not reconfigure external clients.
+
 ### MCP tool result metadata
 
 An MCP server may attach a `_meta` map to a tool result. AgentScope does not expose that raw map by default. To expose selected values, register an ordered `resultCustomizers` list on the connection. AgentScope stores the metadata accumulated by the customizers under `McpTool.METADATA_MCP_RESULT_META` (`io.agentscope/mcpResultMeta`) on the tool result block. The runtime copies the block metadata onto `ToolResultEndEvent` and sends the tool result's `output` to the model.
@@ -452,6 +491,12 @@ ReActAgent agent =
 ```
 
 Multiple `skillRepository(...)` calls append in order (low → high priority); when two repositories expose a skill with the same name, the later entry wins. Use `skillRepositories(List<AgentSkillRepository>)` to replace the list.
+
+If you use `DynamicSkillMiddleware.toolOnly(...)` to read resources on demand through the loader, pass all repositories to that single middleware in low-to-high priority order. The agent builder rejects a second dynamic skill middleware that contributes to the prompt, including one installed by `skillRepository(...)`.
+
+In `toolOnly` mode, keep `load_skill_through_path` local and ungrouped. The first prompt pass rejects presets for `skillId` or `path` because they override the model’s choice. Use `toolkit.hasToolPresetParameter(toolName, parameterName)` to check for a preset without reading its value.
+
+Each `toolOnly` call must also keep the local loader available in its `ToolRequestConfig`. The call fails before reading repositories or invoking the model if you use `EXTERNAL_ONLY` or supply an external tool named `load_skill_through_path`. To include external tools alongside skills, use `MERGE_EXTERNAL_PRIORITY` with distinct names. A rejected request leaves the local loader available for subsequent calls.
 
 Reference implementations: `agentscope-examples/documentation/.../skill/AgentSkillExample.java`, `skill/SkillWithToolGroupExample.java`.
 

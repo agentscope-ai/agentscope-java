@@ -23,18 +23,23 @@ import io.agentscope.core.journal.JournalEvent;
 import io.agentscope.core.journal.JournalEventTypes;
 import io.agentscope.core.journal.ThreadJournal;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskVerification;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.durable.DelegatedJobExecutor;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages.Input;
 import io.agentscope.durable.DurableMessages.Message;
 import io.agentscope.durable.DurableTypes.AppliedResult;
 import io.agentscope.durable.DurableTypes.Commit;
+import io.agentscope.durable.DurableTypes.DelegationDeny;
+import io.agentscope.durable.DurableTypes.DelegationPolicy;
 import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.JournalAppend;
 import io.agentscope.durable.DurableTypes.LiveEventInput;
@@ -55,9 +60,11 @@ import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.codec.agentscope.AgentScopeCheckpointCodec;
 import io.agentscope.durable.codec.agentscope.DurableEventSchemas;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -68,7 +75,9 @@ import java.util.UUID;
 final class BackendThreadJournal implements ThreadJournal {
     private final HarnessContext context;
     private final Map<String, String> executors;
+    private final Map<String, DurableTool> durableTools;
     private final Map<String, ToolBinding> bindings;
+    private final Map<String, JsonNode> delegationContexts = new LinkedHashMap<>();
     private final String initialInputId;
     private final JsonNode initialInput;
     private final Set<String> sealed = new HashSet<>();
@@ -83,6 +92,11 @@ final class BackendThreadJournal implements ThreadJournal {
     private final boolean saveThinking;
     private volatile String completedRemoteStep;
 
+    @Override
+    public Object journalOptions(GenerateOptions options) {
+        return QueuedModelRequest.generationOptions(options);
+    }
+
     boolean previewsThinking() {
         return thinkingPreviews;
     }
@@ -95,6 +109,7 @@ final class BackendThreadJournal implements ThreadJournal {
         completedRemoteStep = step;
     }
 
+    private final Map<String, NativeToolRecovery.Replay> replay;
     private final Map<String, ModelCapture> captures = new LinkedHashMap<>();
     private ObjectNode cached;
     private final long recoveryPosition;
@@ -111,6 +126,18 @@ final class BackendThreadJournal implements ThreadJournal {
             Map<String, String> executors,
             Map<String, ToolBinding> bindings,
             AgentScopeAdapter.ThinkingPolicy thinking) {
+        this(context, executors, bindings, thinking, Map.of(), Map.of());
+    }
+
+    BackendThreadJournal(
+            HarnessContext context,
+            Map<String, String> executors,
+            Map<String, ToolBinding> bindings,
+            AgentScopeAdapter.ThinkingPolicy thinking,
+            Map<String, NativeToolRecovery.Replay> replay,
+            Map<String, DurableTool> durableTools) {
+        this.durableTools = durableTools;
+        this.replay = replay;
         thinkingPreviews = thinking.preview();
         saveThinking = thinking.save();
         previews = new AgentScopeMessageEvents(thinking.save());
@@ -121,7 +148,8 @@ final class BackendThreadJournal implements ThreadJournal {
         this.executors = executors;
         var frame = context.initialFrame();
         for (var tool : frame.tools())
-            if (!tool.applied()) unappliedToolCalls.add(tool.request().call().callId());
+            if (!tool.applied() && tool.request().call().parentCallId() == null)
+                unappliedToolCalls.add(tool.request().call().callId());
         initialInputId = frame.turn().inputMessageId();
         initialInput = frame.input();
         var checkpoint = frame.checkpoint();
@@ -179,6 +207,65 @@ final class BackendThreadJournal implements ThreadJournal {
         return workspaceVersion;
     }
 
+    synchronized void captureDelegationContext(ToolUseBlock call, AgentState state) {
+        var binding = bindings.get(call.getName());
+        if (!DelegatedJobExecutor.START.equals(call.getName()) || binding == null) return;
+        Object name = call.getInput().get("agent");
+        if (!(name instanceof String child)) return;
+        var registered = binding.target().path("children").path(child);
+        if (registered.isMissingNode()) return;
+        var inherited = context.initialFrame().delegationPolicy();
+        var deny = new LinkedHashSet<DelegationDeny>();
+        if (inherited != null) deny.addAll(inherited.denyRules());
+        if (registered.path("inheritPermissions").asBoolean())
+            state.getPermissionContext()
+                    .getDenyRules()
+                    .values()
+                    .forEach(
+                            rules ->
+                                    rules.forEach(
+                                            rule ->
+                                                    deny.add(
+                                                            new DelegationDeny(
+                                                                    rule.toolName(),
+                                                                    rule.ruleContent()))));
+        boolean readOnly =
+                state.getPlanModeContext().isPlanActive()
+                        || inherited != null && inherited.readOnly();
+        var policy =
+                readOnly || !deny.isEmpty()
+                        ? new DelegationPolicy(readOnly, List.copyOf(deny))
+                        : null;
+        var history =
+                registered.path("includeParentContext").asBoolean()
+                        ? excerpt(state)
+                        : List.<String>of();
+        if (policy != null || !history.isEmpty())
+            delegationContexts.put(
+                    call.getId(),
+                    DurableJson.value(new DurableSubagentTools.Context(history, policy)));
+    }
+
+    private static List<String> excerpt(AgentState state) {
+        var messages = state.getContext();
+        var text = new ArrayDeque<String>();
+        for (int i = messages.size() - 1; i >= 0 && text.size() < 12; i--) {
+            var message = messages.get(i);
+            if (message.getRole() != MsgRole.USER && message.getRole() != MsgRole.ASSISTANT)
+                continue;
+            String value = message.getTextContent();
+            if (value.isBlank()) continue;
+            int end =
+                    value.offsetByCodePoints(
+                            0, Math.min(1000, value.codePointCount(0, value.length())));
+            text.addFirst(
+                    message.getRole().name().toLowerCase(Locale.ROOT)
+                            + ": "
+                            + value.substring(0, end));
+        }
+        return List.copyOf(text);
+    }
+
     synchronized void pinWorkspace(SessionResources.Version version) {
         if (workspaceVersion != null && !workspaceVersion.equals(version))
             throw new DurableException(
@@ -196,20 +283,68 @@ final class BackendThreadJournal implements ThreadJournal {
         captures.put(id, capture);
     }
 
+    synchronized String providerKey(String id) {
+        return captures.get(id).providerKey;
+    }
+
     synchronized void modelChunk(String id, ChatResponse chunk) {
         captures.get(id).accept(chunk);
     }
 
     private JournalEvent capture(JournalEvent event) {
+        if (!durableTools.isEmpty() && "interaction/requested".equals(event.type())) {
+            var call =
+                    JsonUtils.getJsonCodec()
+                            .convertValue(event.data().get("call"), ToolUseBlock.class);
+            var tool = durableTools.get(call.getName());
+            if (tool != null) {
+                var data = new LinkedHashMap<>(event.data());
+                data.put("phaseBinding", tool.binding());
+                return new JournalEvent(
+                        event.schemaVersion(),
+                        event.eventId(),
+                        event.seq(),
+                        event.occurredAt(),
+                        event.type(),
+                        event.executionRunId(),
+                        event.turnId(),
+                        event.required(),
+                        JsonUtils.getJsonCodec().toJson(data));
+            }
+        }
+        if ("tool/dispatch".equals(event.type())
+                && event.data().get("name") instanceof String name
+                && !executors.containsKey(name)) {
+            var data = new LinkedHashMap<>(event.data());
+            data.put(
+                    "replay",
+                    replay.getOrDefault(name, NativeToolRecovery.Replay.NEVER)
+                            .name()
+                            .toLowerCase(Locale.ROOT));
+            return new JournalEvent(
+                    event.schemaVersion(),
+                    event.eventId(),
+                    event.seq(),
+                    event.occurredAt(),
+                    event.type(),
+                    event.executionRunId(),
+                    event.turnId(),
+                    event.required(),
+                    JsonUtils.getJsonCodec().toJson(data));
+        }
         if ("model/request_started".equals(event.type())) {
             var capture = captures.get(String.valueOf(event.data().get("modelCallId")));
             if (capture != null) capture.nextAttempt();
         }
-        if (!"model/end".equals(event.type())) return event;
+        boolean prepared = "request/prepared".equals(event.type());
+        if (!prepared && !"model/end".equals(event.type())) return event;
         var capture = captures.get(String.valueOf(event.data().get("modelCallId")));
         if (capture == null) return event;
         var data = new LinkedHashMap<String, Object>(event.data());
-        data.put(ModelCapture.OUTCOME, capture.freeze(String.valueOf(data.get("status"))));
+        if (prepared) {
+            data.put("durableRequestHash", capture.replayHash);
+            data.put("durableProviderKey", capture.providerKey);
+        } else data.put(ModelCapture.OUTCOME, capture.freeze(String.valueOf(data.get("status"))));
         return new JournalEvent(
                 event.schemaVersion(),
                 event.eventId(),
@@ -431,7 +566,8 @@ final class BackendThreadJournal implements ThreadJournal {
                                             ? bindings.get(call.getName()).digest()
                                             : null,
                                     new RunStepRef(
-                                            event.executionRunId(), (String) data.get("stepId"))));
+                                            event.executionRunId(), (String) data.get("stepId")),
+                                    delegationContexts.get(call.getId())));
             }
             if ("interaction/requested".equals(event.type())
                     || "interaction/resolved".equals(event.type())) {
@@ -458,7 +594,8 @@ final class BackendThreadJournal implements ThreadJournal {
                     view.put(
                             "automatic",
                             "external_execution".equals(data.get("kind"))
-                                    && executors.containsKey(call.getName()));
+                                    && (executors.containsKey(call.getName())
+                                            || data.containsKey("phaseBinding")));
                 }
                 publicEvents.add(
                         new EventInput(
@@ -617,6 +754,7 @@ final class BackendThreadJournal implements ThreadJournal {
             data.put("model", nativeData.required("model").asText());
             data.put("purpose", nativeData.required("purpose").asText());
             data.put("iteration", nativeData.required("iteration").asInt());
+            if (nativeData.path("collecting").asBoolean()) data.put("collecting", true);
             data.put("startedAt", event.occurredAt());
         } else if (type.equals("model.call.ended")) {
             data.put("status", nativeData.required("status").asText().toUpperCase(Locale.ROOT));

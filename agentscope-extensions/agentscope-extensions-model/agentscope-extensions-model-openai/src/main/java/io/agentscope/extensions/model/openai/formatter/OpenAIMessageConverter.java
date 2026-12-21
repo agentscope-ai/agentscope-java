@@ -24,7 +24,6 @@ import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.HintBlock;
 import io.agentscope.core.message.ImageBlock;
-import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.Source;
@@ -82,6 +81,8 @@ public class OpenAIMessageConverter {
      * @param msg The message to convert
      * @param hasMediaContent Whether the message contains media (images/audio)
      * @return OpenAIMessage for OpenAI API
+     * @throws IllegalArgumentException if the input contains multiple tool results. Use
+     *     {@link OpenAIChatFormatter#format(List)} to emit one message per result.
      */
     public OpenAIMessage convertToMessage(Msg msg, boolean hasMediaContent) {
         // Check if SYSTEM message contains tool result - treat as TOOL role
@@ -462,7 +463,13 @@ public class OpenAIMessageConverter {
      * @return OpenAIMessage
      */
     private OpenAIMessage convertToolMessage(Msg msg) {
-        ToolResultBlock result = msg.getFirstContentBlock(ToolResultBlock.class);
+        var results = msg.getContentBlocks(ToolResultBlock.class);
+        if (results.size() > 1) {
+            throw new IllegalArgumentException(
+                    "Multiple tool results require OpenAIChatFormatter.format(List) to preserve"
+                            + " every tool_call_id");
+        }
+        ToolResultBlock result = results.isEmpty() ? null : results.get(0);
         String toolCallId =
                 result != null && result.getId() != null
                         ? result.getId()
@@ -611,11 +618,7 @@ public class OpenAIMessageConverter {
      * @param result the converted OpenAI message
      */
     void applyCacheControlFromMetadata(Msg msg, OpenAIMessage result) {
-        if (msg.getMetadata() == null) {
-            return;
-        }
-        Object cacheFlag = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
-        if (Boolean.TRUE.equals(cacheFlag)) {
+        if (Boolean.TRUE.equals(OpenAIBaseFormatter.cacheControlDirective(msg))) {
             OpenAIBaseFormatter.setCacheControlOnContent(result);
         }
     }

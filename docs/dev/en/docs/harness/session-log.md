@@ -4,13 +4,13 @@ description: Read messages and Run/Step facts, persist checkpoints and explicitl
 zh_link: /dev/zh/docs/harness/session-log
 ---
 
-HarnessAgent records execution facts and checkpoints in a native Thread journal by default. This supports continuous conversations, history and explicit recovery. Use [Durable](/dev/en/docs/harness/durable) for background queues, pause, persistent controls and autonomous takeover. A journal does not start a task scheduler.
+HarnessAgent records execution facts and checkpoints in a native Thread journal by default. This supports continuous conversations, history and explicit recovery. Use [Durable](/dev/en/docs/durable/index) for background queues, pause, persistent controls and autonomous takeover. A journal does not start a task scheduler.
 
 ## Choose the invocation model
 
 Direct `agent.call(input, ctx)` and `agent.streamEvents(input, ctx)` leave subscription and invocation lifetime to the application. Calls on the same Thread reuse context, while each new invocation gets a new Run. Native `turnId` may be absent; journaling does not create persistent tasks.
 
-Background applications obtain Sessions through `runtime` and submit Turns on the primary or another Thread. Controls target the Turn; Run/Step describe actual execution. The following assumes a Runtime configured using the [Durable guide](/dev/en/docs/harness/durable):
+Background applications obtain Sessions through `runtime` and submit Turns on the primary or another Thread. Controls target the Turn; Run/Step describe actual execution. The following assumes a Runtime configured using the [Durable guide](/dev/en/docs/durable/index):
 
 ```java
 var session = runtime.getSession(sessionKey);
@@ -103,6 +103,8 @@ Recording failures do not trigger provider retries, and committed-result replay 
 Harness defaults to `WorkspaceThreadJournalStore`, scoped by its Workspace Filesystem. POSIX local storage uses atomic file commits under `.agentscope-runtime/`; Windows uses `journal.sqlite3` in that directory. Remote storage uses a reserved BaseStore partition. Do not edit internal files or keys manually.
 
 With `RemoteFilesystemSpec`, native thread journals use the remote `sessions` backend and its configured isolation scope. Custom `CompositeFilesystem` assemblies can pass an explicit journal backend as the third constructor argument; file routing remains independent. Existing local journals are not migrated automatically.
+
+With a sandbox filesystem, the default journal uses the host workspace's reserved storage with the configured isolation scope. USER scope falls back to the current session when there is no user ID. When `.distributedStore(...)` is set, the journal uses the shared `sessions` backend and requires atomic journal support from the BaseStore. A journal backend mounted at `agents/` still takes precedence over these defaults. The sandbox handles workspace files and commands; releasing it does not remove the journal.
 
 Override storage with `.threadJournalStore(store)`. Custom backends implement `ThreadJournalStore`; atomic storage implementations can supply `AtomicJournalStorage` and reuse `AtomicThreadJournal`. Preserve CAS, writer fencing, ordered/idempotent batches and export cursors. Filesystems expose this through `journalStorage(context)`; ordinary file reads/writes cannot implement atomic journal commits.
 

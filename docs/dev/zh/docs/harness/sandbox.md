@@ -53,9 +53,38 @@ agent.call(msg, RuntimeContext.builder()
     .isolationScope(IsolationScope.SESSION))
 ```
 
-`SESSION` 是天然并发安全（每个 session 自己一份）；`USER` / `AGENT` / `GLOBAL` 多副本部署时建议配并发互斥（见下面的"并发控制"）。
+不同 `SESSION` 使用不同的状态槽，但同一隔离键的并发调用仍需要串行化。此要求适用于所有隔离范围，尤其是保留运行中的沙箱时；请使用 execution guard 或外部协调（见下面的“并发控制”）。
 
 **USER 降级逻辑：** 当 `IsolationScope.USER` 生效（不管是默认还是显式设置），但 `RuntimeContext.userId` 缺失时，框架自动降级为按 `sessionId` 隔离。不需要额外处理 userId 为空的情况——沙箱会优雅降级。
+
+## 跨调用保留沙箱
+
+默认策略为 `SandboxReleasePolicy.DELETE`：每次框架管理的调用保存已配置的快照后销毁沙箱。Docker、Kubernetes、E2B 和 AgentRun 支持显式选择 `RETAIN`，跨调用复用仍在运行的远端实例。以 AgentRun 为例：
+
+```java
+AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
+    .apiKey(System.getenv("AGENTRUN_API_KEY"))
+    .accountId("your-account-id")
+    .region("cn-hangzhou")
+    .templateName("python3.12")
+    .sandboxIdleTimeoutSeconds(600)
+    .releasePolicy(SandboxReleasePolicy.RETAIN)
+    .snapshotSpec(new LocalSnapshotSpec("./sandbox-snapshots"));
+spec.isolationScope(IsolationScope.SESSION);
+```
+
+启用 `RETAIN` 后，每次调用结束仍会执行 `stop()` 并保存已配置的快照（在 AgentRun 挂载 NAS 工作区时执行 `sync` 刷盘），关闭本次调用建立的本地传输通道（例如 AgentRun 的 MCP 连接），仅跳过销毁远端实例。下一次调用使用持久化的沙箱 ID 重新连接；在 AgentRun 上，如果远端实例已过期（HTTP `404`），下次启动会按确定性沙箱 ID 和既有的 NAS/OSS 挂载配置重新创建，并从快照恢复工作区（或直接复用持久化 NAS/OSS 目录）。显式调用 `sandbox.close()`、`sandbox.shutdown()` 或 `client.delete(sandbox)` 仍会销毁自有实例。
+
+Docker 只根据 `SandboxState` 中记录的容器 ID 恢复，容器已停止时负责重新启动，绝不会按名称发现或附着容器。创建响应丢失或结果不确定时，启动会失败，但不会附着或删除同名容器，而是保留现场，等待人工或外部流程处理；处理完成前，后续重试可能因名称冲突而失败。Docker 本身没有服务端空闲超时：保留的容器会一直占用资源，直到显式删除或由外部清理任务移除。Kubernetes 在释放时只关闭 SDK 本地连接，下次调用重新附着到同一个 `SandboxClaim`。可选的 `shutdownAfterSeconds(...)` 表示 claim 从创建时开始计算的绝对存活时间，不是空闲超时，resume 也不会续期。
+
+复用 Kubernetes 客户端时，通过 `KubernetesFilesystemSpec` 或 `SandboxContext.clientOptions` 提供的连接选项（如 `namespace`、`apiUrl` 和 Gateway 配置）会同时用于创建和框架管理的恢复过程。定位既有 claim 仍使用持久化状态中的 `claimName` 和 namespace。连接选项须由应用在每次调用时提供，不会序列化到沙箱状态中。直接调用 `client.resume(state)` 或传入 `externalSandboxState` 时仍使用客户端默认配置；需要显式指定本次连接选项时，可自行调用 `client.resume(state, options)`。 框架在未提供调用级选项时仍调用原来的单参恢复方法；通过子类定制带调用级选项的恢复行为时，应覆盖双参方法。
+
+- 同一隔离键只允许一个写入者，包括同一 `SESSION`；请配置 `executionGuard(...)` 或在外部串行化。
+- 使用持久化状态存储，并配置外部清理或后端支持的有限生命周期（如 AgentRun 的 `sandboxIdleTimeoutSeconds`、Kubernetes 的 `shutdownAfterSeconds`）。状态记录丢失或隔离键变更时，SDK 不会自动发现或回收遗留实例；请在移除状态记录前显式删除不再使用的沙箱。
+- 实例过期后的文件恢复仍依赖快照（除非工作区位于持久化 NAS/OSS 挂载目录），`NoopSnapshotSpec` 无法恢复临时工作区文件。
+- 启动失败只清理本轮新分配的资源并关闭本地传输通道；既有已保留实例会保留以供重试。如果 Kubernetes claim 已确认分配，但后续创建流程失败且清理也失败，`start()` 会报告创建失败，随后由失败启动清理流程重试删除；若删除仍然失败，claim 标识会保留在持久化状态中。启动过程已经部分修改工作区时，框架会使工作区元数据失效；但对既有实例的只读探测失败时会保留元数据，因为原工作区可能仍然完好。
+- 在 `RETAIN` 策略下，Kubernetes resume 或重新附着失败会直接抛出，而不会盲目创建替代 claim。请先检查并重试既有 claim；确认 claim 丢失后，按[显式恢复步骤](#恢复已丢失的-kubernetes-claim)操作，清理状态前先保留旧快照 ID。如果首次启动失败并成功删除本次新建的自有 claim，同一隔离范围的下次调用会按当前配置创建新沙箱，并沿用保存的快照 ID 恢复工作区。删除失败时保留 claim 标识，下次调用仍重试该 claim。能否恢复工作区取决于快照或 PVC。
+- 显式传入 `externalSandboxState` 且没有隔离键时，调用方必须自行串行化调用、保存更新后的状态并负责显式删除。
 
 ## 跨调用恢复 = 快照
 
@@ -64,6 +93,8 @@ agent.call(msg, RuntimeContext.builder()
 - 容器还在 + 工作区还在 → 直接接着用（最快）
 - 容器没了 → 拿快照重新起一个，恢复工作区
 - 没快照 → 按 `WorkspaceSpec` 全量初始化（冷启动）
+
+冷启动会重新注入宿主工作区投影（`AGENTS.md`、技能及其他配置的静态资产），即使内容 hash 没变。默认 `NoopSnapshotSpec` 不保留已删除容器内生成的文件；若要恢复这些运行时文件，需要配置持久化快照。
 
 快照存到哪里取决于你配的 `snapshotSpec`：
 
@@ -82,6 +113,30 @@ agent.call(msg, RuntimeContext.builder()
 ```
 
 `AGENTS.md` / `skills/` / `subagents/` / `knowledge/` 等宿主侧的工作区文件会在每次沙箱启动时同步进沙箱（按内容哈希增量）。你改了 `skills/` 里的脚本，下次 `call()` 沙箱里就是新版。
+
+### 恢复已丢失的 Kubernetes claim
+
+对于 SDK 自有的已保留 claim，可以使用现有状态和快照 API 恢复工作区：
+
+1. 恢复期间，在所有副本上串行化原隔离键的调用。先确认旧 claim 在原集群、原 namespace 中确实已不存在；单次查询或连接失败不能作为 claim 丢失的依据。
+2. 清理或替换状态记录前，将完整序列化 JSON 和旧 `state.getSnapshot().getId()` 持久备份到该记录之外，同时保留匹配的 `snapshotSpec`、存储位置和访问配置。删除完整状态记录也会丢失快照指针：新沙箱会使用新的快照 ID，仅配置 OSS 或 Redis 不会自动找到旧归档。`NoopSnapshotSpec` 或归档已不存在时，无法恢复旧文件。
+3. 从备份重建恢复状态，清除失效的 claim 引用，并显式绑定旧快照 ID，然后写回原隔离槽位；即使原槽位已被清空，也应写回这份恢复状态。以下示例中的 `savedStateJson` 和 `oldSnapshotId` 来自第 2 步的备份；`client`、`snapshotSpec`、`sandboxStateStore` 和 `isolationKey` 分别为应用已有的 Kubernetes 客户端、快照配置、沙箱状态存储和原槽位键。备份状态须满足 `claimOwned == true`，不要通过修改归属来恢复调用方自管的 claim。
+
+```java
+KubernetesSandboxState recoveryState = (KubernetesSandboxState)
+    client.deserializeState(savedStateJson, snapshotSpec);
+SandboxSnapshot oldSnapshot = snapshotSpec.build(oldSnapshotId);
+if (!oldSnapshot.isRestorable()) {
+    throw new IllegalStateException("Saved workspace snapshot is unavailable");
+}
+recoveryState.setClaimName(null);
+recoveryState.setWorkspaceRootReady(false);
+recoveryState.setWorkspaceProjectionHash(null);
+recoveryState.setSnapshot(oldSnapshot);
+sandboxStateStore.save(isolationKey, client.serializeState(recoveryState));
+```
+
+4. 使用同一隔离键、匹配的 `snapshotSpec` 和当前 Kubernetes 连接选项，通过框架正常调用 Agent。框架会为尚无分配资源的自有状态创建新 claim，沿用旧快照 ID，并在 `start()` 时恢复该归档。确认文件已恢复且新 claim 状态已持久化后，再移除备份。恢复失败时，保留备份和框架写回的状态，用于排查和重试。
 
 ## 分布式部署
 
@@ -139,6 +194,12 @@ HarnessAgent.builder()
 
 内置实现：`RedisSandboxExecutionGuard`（Redis `SET NX PX`）、`JdbcSandboxExecutionGuard`（MySQL `GET_LOCK()`）。也可以实现 `SandboxExecutionGuard` 接口接其他锁后端（Zookeeper / etcd 等）。
 
+## 消息总线和异步工具记录
+
+沙箱模式下，默认消息总线和异步工具注册表使用宿主工作区的 `.agentscope/bus` 目录。工具文件仍使用沙箱文件系统，因此释放本轮沙箱后仍可检查收件箱和投递异步结果。为 `.agentscope/bus` 或其子路径配置的 `filesystemRoute(...)` 优先于宿主工作区默认位置。
+
+显式设置的 `messageBus(...)` 和 `asyncToolRegistry(...)` 优先，其次是 `distributedStore(...)` 提供的组件。启用 `executionHostHandlesAsyncWork()` 时，Harness 不会创建这些默认组件；请向执行宿主注册异步工具和子智能体。调用可能分配到不同副本时，请使用共享实现。旧沙箱快照中的待处理消息和工具记录不会自动迁移到宿主。
+
 ## 自管沙箱实例（高级）
 
 默认沙箱的整个生命周期由框架托管。三种"我自己管"的场景：
@@ -151,7 +212,7 @@ mySandbox.start();
 
 SandboxContext callCtx = SandboxContext.builder()
     .client(dockerClient)
-    .externalSandbox(mySandbox)       // 框架在 call 结束时只 stop()，不 shutdown()
+    .externalSandbox(mySandbox)       // stop/快照保存与 shutdown 均由调用方负责
     .build();
 
 agent.call(msgs, RuntimeContext.builder()
@@ -275,7 +336,7 @@ spec:
           storage: 1Gi
 ```
 
-2. **注意 claim 的生命周期边界**。`shutdownTime` / `shutdownPolicy: Delete` 到期删除 Sandbox 后，PVC 模式的热恢复就失效了——下次 resume 找不到 claim，框架会新建沙箱（新 PVC 是空的）。能不能找回工作区，取决于第 3 条。设置 `shutdownAfterSeconds(...)` 可写入此生命周期，让集群在进程异常退出后回收 claim；默认不设。设置后从创建时计时，resume 不续期，因此须覆盖整个沙箱会话的时长。
+2. **注意 claim 的生命周期边界**。`shutdownTime` / `shutdownPolicy: Delete` 到期删除 Sandbox 后，PVC 模式的热恢复就失效了。默认 `DELETE` 策略下，resume 失败会回退为创建新沙箱（新 PVC 是空的）；`RETAIN` 策略下则会直接抛出 resume 失败，避免悄悄替换仍然存活的 claim。确认 claim 丢失后能不能找回工作区，取决于第 3 条。设置 `shutdownAfterSeconds(...)` 可写入此生命周期，让集群在进程异常退出后回收 claim；默认不设。设置后从创建时计时，resume 不续期，因此须覆盖整个沙箱会话的时长。
 
 3. **按需选 snapshotSpec**。PVC + `NoopSnapshotSpec`（默认）：省掉每次 call 结束的 tar 打包传输，代价是 claim 没了就冷启动；PVC + OSS / Redis 快照：双保险，claim 过期、PVC 丢失、跨集群迁移都能从快照冷恢复，代价是每次 call 结束多一次全量打包。
 

@@ -419,7 +419,7 @@ agent.streamEvents(userMsg)
 
 <Tip>
 
-For live output within the current request, adapt AgentEvent to SSE. `streamEvents()` starts execution and has no durable cursor; do not execute the request again to catch up after a disconnect. Harness also saves logs for direct calls by default. See [Thread journals](/dev/en/docs/harness/session-log) for native history and [Durable](/dev/en/docs/harness/durable) for background tasks, public snapshots and events.
+For live output within the current request, adapt AgentEvent to SSE. `streamEvents()` starts execution and has no durable cursor; do not execute the request again to catch up after a disconnect. Harness also saves logs for direct calls by default. See [Thread journals](/dev/en/docs/harness/session-log) for native history and [Durable](/dev/en/docs/durable/index) for background tasks, public snapshots and events.
 </Tip>
 
 

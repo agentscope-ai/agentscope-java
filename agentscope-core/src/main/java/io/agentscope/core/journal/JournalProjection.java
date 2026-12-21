@@ -126,16 +126,25 @@ public record JournalProjection(
                 for (var result : message.getContentBlocks(ToolResultBlock.class))
                     existing.add(result.getId());
             var pending = MessageUtils.pendingToolUseIds(restored.getContext());
+            boolean recoveredActionResult = false;
             for (var entry : results.entrySet())
                 if (pending.contains(entry.getKey())
                         && !existing.contains(entry.getKey())
-                        && !entry.getValue().isSuspended())
+                        && !entry.getValue().isSuspended()) {
                     restored.contextMutable()
                             .add(
                                     ToolResultMessage.builder()
                                             .id("recovered_" + entry.getKey())
                                             .result(entry.getValue())
                                             .build());
+                    recoveredActionResult = true;
+                }
+            // Completed actions may be durable before the closing assistant reply.
+            if (recoveredActionResult
+                    && checkpoint != null
+                    && checkpoint.turnId() != null
+                    && ThreadRecovery.returnsDirectly(log, cursor, checkpoint.turnId(), restored))
+                restored.setReturnDirectTurn(checkpoint.turnId());
             for (var report : verifications)
                 restored.getTasksContext()
                         .recordVerification(

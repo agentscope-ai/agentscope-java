@@ -16,6 +16,11 @@ header:
       See the License for the specific language governing permissions and
       limitations under the License.
 
+  language:
+    Diff:
+      extensions: [".patch"]
+      comment_style_id: SlashAsterisk
+
   paths-ignore:
     # Configuration files (including example configurations)
     - '**/.env'
@@ -130,6 +135,8 @@ header:
     # Generated sources (controller-gen / protoc output)
     - '**/zz_generated.*.go'
     - '**/*.pb.go'
+    - 'agentscope-examples/managed-agents/control-plane/sdk/python/managed_agents/proto/runtime_pb2*'
+    - 'agentscope-examples/managed-agents/build-support/agent-service-java-routes.csv'
   comment: on-failure
 
   license-location-threshold: 130

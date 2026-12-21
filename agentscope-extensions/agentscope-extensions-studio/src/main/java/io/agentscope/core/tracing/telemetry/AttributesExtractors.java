@@ -395,7 +395,8 @@ final class AttributesExtractors {
                                                     ToolCallRequestPart.create(
                                                             toolUseBlock.getId(),
                                                             toolUseBlock.getName(),
-                                                            toolUseBlock.getContent()));
+                                                            JsonUtils.resolveToolCallArgsJson(
+                                                                    toolUseBlock)));
                                         } else if (content
                                                 instanceof ToolResultBlock toolResultBlock) {
                                             parts.add(
@@ -458,7 +459,7 @@ final class AttributesExtractors {
                                         return ToolCallRequestPart.create(
                                                 toolUseBlock.getId(),
                                                 toolUseBlock.getName(),
-                                                toolUseBlock.getContent());
+                                                resolveOutputToolCallArguments(toolUseBlock));
                                     } else if (content instanceof ToolResultBlock toolResultBlock) {
                                         return ToolCallResponsePart.create(
                                                 toolResultBlock.getId(),
@@ -500,7 +501,7 @@ final class AttributesExtractors {
                         ToolCallRequestPart.create(
                                 toolUseBlock.getId(),
                                 toolUseBlock.getName(),
-                                toolUseBlock.getContent()));
+                                resolveOutputToolCallArguments(toolUseBlock)));
             } else if (content instanceof ToolResultBlock toolResultBlock) {
                 parts.add(
                         ToolCallResponsePart.create(
@@ -523,6 +524,15 @@ final class AttributesExtractors {
             LOGGER.warn("Failed to serialize output messages, due to: {}", e.getMessage());
             return null;
         }
+    }
+
+    private static String resolveOutputToolCallArguments(ToolUseBlock toolUseBlock) {
+        if (toolUseBlock.hasMalformedArguments()
+                && toolUseBlock.getContent() != null
+                && !toolUseBlock.getContent().isEmpty()) {
+            return toolUseBlock.getContent();
+        }
+        return JsonUtils.resolveToolCallArgsJson(toolUseBlock);
     }
 
     private static String getToolCallArguments(Map<String, Object> input) {

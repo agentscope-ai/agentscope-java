@@ -32,6 +32,55 @@ import org.junit.jupiter.api.Test;
 class GenerateOptionsTest {
 
     @Test
+    @DisplayName("A request maxTokens replaces either inherited output limit")
+    void requestMaxTokensReplacesInheritedCompletionLimit() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().maxTokens(64).build(),
+                        GenerateOptions.builder().maxCompletionTokens(16000).build());
+
+        assertEquals(64, merged.getMaxTokens());
+        assertNull(merged.getMaxCompletionTokens());
+    }
+
+    @Test
+    @DisplayName("A request maxCompletionTokens replaces either inherited output limit")
+    void requestCompletionLimitReplacesInheritedMaxTokens() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().maxCompletionTokens(64).build(),
+                        GenerateOptions.builder().maxTokens(16000).build());
+
+        assertEquals(64, merged.getMaxCompletionTokens());
+        assertNull(merged.getMaxTokens());
+    }
+
+    @Test
+    @DisplayName("Request options without an output limit keep both inherited limits")
+    void requestWithoutOutputLimitKeepsInheritedLimits() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().temperature(0.1).build(),
+                        GenerateOptions.builder().maxCompletionTokens(16000).build());
+
+        assertEquals(16000, merged.getMaxCompletionTokens());
+        assertNull(merged.getMaxTokens());
+        assertEquals(0.1, merged.getTemperature());
+    }
+
+    @Test
+    @DisplayName("A request supplying both output limits keeps both")
+    void requestSupplyingBothLimitsKeepsBoth() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().maxTokens(64).maxCompletionTokens(128).build(),
+                        GenerateOptions.builder().maxTokens(16000).build());
+
+        assertEquals(64, merged.getMaxTokens());
+        assertEquals(128, merged.getMaxCompletionTokens());
+    }
+
+    @Test
     @DisplayName("Should build GenerateOptions with all parameters using builder")
     void testBuilderAllParameters() {
         GenerateOptions options =

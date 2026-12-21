@@ -254,14 +254,14 @@ public final class ResponsesServerToolHelper {
                                 Base64Source.builder()
                                         .mediaType(
                                                 imageMediaType(event.outputFormat().orElse("png")))
-                                        .data(event.partialImageB64())
+                                        .data(event.partialImageB64OrThrow())
                                         .build())
-                        .id(event.itemId() + "-partial-" + event.partialImageIndex())
-                        .name("partial-image-" + event.partialImageIndex())
+                        .id(event.itemIdOrThrow() + "-partial-" + event.partialImageIndexOrThrow())
+                        .name("partial-image-" + event.partialImageIndexOrThrow())
                         .build();
 
         return ToolResultBlock.builder()
-                .id(event.itemId())
+                .id(event.itemIdOrThrow())
                 .name(OpenAIServerTool.IMAGE_GENERATION)
                 .output(List.of(partialImage))
                 .metadata(Map.of(ToolResultBlock.METADATA_SERVER_TOOL, true))
@@ -276,28 +276,28 @@ public final class ResponsesServerToolHelper {
         for (int i = 0; i < outputs.size(); i++) {
             ResponseCodeInterpreterToolCall.Output result = outputs.get(i);
             if (result.isLogs()) {
-                output.add(TextBlock.builder().text(result.asLogs().logs()).build());
+                output.add(TextBlock.builder().text(result.asLogs().logsOrThrow()).build());
             } else if (result.isImage()) {
                 output.add(
                         DataBlock.builder()
                                 .source(
                                         URLSource.builder()
-                                                .url(result.asImage().url())
+                                                .url(result.asImage().urlOrThrow())
                                                 .mimeType(
                                                         imageMediaTypeFromUrl(
-                                                                result.asImage().url()))
+                                                                result.asImage().urlOrThrow()))
                                                 .build())
-                                .id(call.id() + "-image-" + i)
+                                .id(call.idOrThrow() + "-image-" + i)
                                 .name("code-interpreter-image")
                                 .build());
             }
         }
         if (output.isEmpty()) {
-            output.add(TextBlock.builder().text(call.status().asString()).build());
+            output.add(TextBlock.builder().text(call.statusOrThrow().asString()).build());
         }
 
         return ToolResultBlock.builder()
-                .id(call.id())
+                .id(call.idOrThrow())
                 .name(OpenAIServerTool.CODE_INTERPRETER)
                 .output(output)
                 .metadata(
@@ -307,8 +307,8 @@ public final class ResponsesServerToolHelper {
                                 MD_RESPONSES_SERVER_TOOL_ITEM,
                                 json,
                                 MD_CODE_INTERPRETER_CONTAINER_ID,
-                                call.containerId()))
-                .state(resultState(call.status().asString()))
+                                call.containerIdOrThrow()))
+                .state(resultState(call.statusOrThrow().asString()))
                 .build();
     }
 

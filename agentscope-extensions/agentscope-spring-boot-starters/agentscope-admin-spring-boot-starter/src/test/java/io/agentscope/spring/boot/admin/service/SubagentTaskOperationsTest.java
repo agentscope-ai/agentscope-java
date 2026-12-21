@@ -20,15 +20,27 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import io.agentscope.harness.agent.subagent.task.BackgroundTask;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.TaskStatus;
+import io.agentscope.spring.boot.admin.audit.AdminAuditLogger;
+import io.agentscope.spring.boot.admin.controller.SubagentTaskController;
+import io.agentscope.spring.boot.admin.properties.AdminProperties;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import reactor.test.StepVerifier;
 
 class SubagentTaskOperationsTest {
@@ -53,6 +65,31 @@ class SubagentTaskOperationsTest {
                 .assertNext(l -> assertThat(l).isEmpty())
                 .verifyComplete();
         verify(repo).listTasks(any(), eq("sess"), eq(TaskStatus.COMPLETED));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void invalidStatusFilterReturnsBadRequestWithoutQueryingRepository(boolean configured)
+            throws Exception {
+        TaskRepository repo = mock(TaskRepository.class);
+        SubagentTaskController controller =
+                new SubagentTaskController(
+                        new SubagentTaskOperations(configured ? provider(repo) : emptyProvider()),
+                        mock(AdminAuditLogger.class),
+                        new AdminProperties());
+        var mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        String path = "/v1/admin/sessions/sess/subagent-tasks";
+        mvc.perform(get(path).param("status", "runnning")).andExpect(status().isBadRequest());
+        verifyNoInteractions(repo);
+        if (!configured) {
+            var pending =
+                    mvc.perform(get(path).param("status", "running"))
+                            .andExpect(request().asyncStarted())
+                            .andReturn();
+            mvc.perform(asyncDispatch(pending))
+                    .andExpect(status().isOk())
+                    .andExpect(content().json("[]"));
+        }
     }
 
     @Test
