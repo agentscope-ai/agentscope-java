@@ -41,6 +41,9 @@ import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.AllToolsDeniedEvent;
 import io.agentscope.core.event.ConfirmResult;
+import io.agentscope.core.event.DataBlockDeltaEvent;
+import io.agentscope.core.event.DataBlockEndEvent;
+import io.agentscope.core.event.DataBlockStartEvent;
 import io.agentscope.core.event.ExceedMaxItersEvent;
 import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
@@ -87,7 +90,9 @@ import io.agentscope.core.memory.LongTermMemoryTools;
 import io.agentscope.core.memory.Memory;
 import io.agentscope.core.memory.StaticLongTermMemoryHook;
 import io.agentscope.core.message.AssistantMessage;
+import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
@@ -4189,7 +4194,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 boolean withToolEvents,
                 List<AgentEvent> events) {
 
-            if (block instanceof TextBlock tb) {
+            if (block instanceof DataBlock data) {
+                blockLifecycle.emitData(data, events);
+            } else if (block instanceof TextBlock tb) {
                 blockLifecycle.startText(events);
                 if (tb.getText() != null && !tb.getText().isEmpty()) {
                     events.add(
@@ -4281,6 +4288,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             private final AtomicReference<String> currentThinkingBlockId = new AtomicReference<>();
             private final Map<String, String> startedToolCalls = new ConcurrentHashMap<>();
 
+            private final LinkedHashSet<String> dataIds = new LinkedHashSet<>();
+
+            private void emitData(DataBlock data, List<AgentEvent> events) {
+                if (data.getSource() instanceof Base64Source source) {
+                    String id = data.getId();
+                    if (dataIds.add(id))
+                        events.add(new DataBlockStartEvent(replyId, id, source.getMediaType()));
+                    events.add(new DataBlockDeltaEvent(replyId, id, source.getData()));
+                }
+            }
+
             private ModelCallBlockLifecycle(String replyId) {
                 this.replyId = replyId;
             }
@@ -4354,6 +4372,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
 
             private void flushAll(List<AgentEvent> events) {
+                for (String id : dataIds) events.add(new DataBlockEndEvent(replyId, id));
+                dataIds.clear();
                 flushText(events);
                 flushThinking(events);
                 flushAllToolCalls(events);
@@ -6024,7 +6044,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         List<AgentEvent> events = new ArrayList<>();
                                                         for (ContentBlock block :
                                                                 chunk.getContent()) {
-                                                            if (block instanceof TextBlock tb) {
+                                                            if (block instanceof DataBlock data) {
+                                                                blockLifecycle.emitData(
+                                                                        data, events);
+                                                            } else if (block
+                                                                    instanceof TextBlock tb) {
                                                                 blockLifecycle.startText(events);
                                                                 if (tb.getText() != null
                                                                         && !tb.getText()
@@ -6144,11 +6168,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
             List<ToolUseBlock> toolCalls = msg.getContentBlocks(ToolUseBlock.class);
             if (toolCalls.isEmpty()) {
-                return msg.getContentBlocks(TextBlock.class).stream()
-                        .anyMatch(
-                                textBlock ->
-                                        textBlock.getText() != null
-                                                && !textBlock.getText().isBlank());
+                return msg.hasContentBlocks(DataBlock.class)
+                        || msg.getContentBlocks(TextBlock.class).stream()
+                                .anyMatch(
+                                        textBlock ->
+                                                textBlock.getText() != null
+                                                        && !textBlock.getText().isBlank());
             }
 
             // Server tool calls are executed by the provider and their results arrive in the

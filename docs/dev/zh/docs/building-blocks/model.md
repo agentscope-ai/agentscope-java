@@ -24,6 +24,10 @@ CredentialBase/
 
 这种分层与前端的自然交互流程一致 —— 先注册凭证，再从凭证下挑选模型 —— 让界面只需鉴权一次，就能展示该提供商支持的所有模型。
 
+## 流式模型音频
+
+适配器可以用稳定的 ID 和媒体类型发送多个 `DataBlock`，每段音频独立进行 Base64 编解码。对于 PCM，只在开头添加一次 `WavUtils.buildStreamingWavHeader()`（默认 24 kHz 单声道 16 位）。最终消息包含补全长度的 WAV 文件。相同 ID 的图片和视频保留最新值。
+
 ## 模型扩展模块
 
 特定模型提供商的实现已经从 `agentscope-core` 迁移到独立扩展模块中。每个模型适配模块自己维护 chat model、credential、formatter、DTO、异常、SDK/API client 等。

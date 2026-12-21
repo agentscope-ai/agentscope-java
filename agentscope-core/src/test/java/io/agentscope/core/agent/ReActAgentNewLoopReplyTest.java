@@ -41,7 +41,9 @@ import io.agentscope.core.event.ToolCallStartEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.event.ToolResultStartEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
+import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
@@ -61,7 +63,9 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.util.WavUtils;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
@@ -79,6 +83,92 @@ import reactor.core.publisher.Mono;
 
 /** End-to-end tests for the ReAct reply loop. */
 class ReActAgentNewLoopReplyTest {
+
+    private static DataBlock media(String id, String type, byte[] bytes) {
+        return DataBlock.builder()
+                .id(id)
+                .name(id)
+                .source(
+                        Base64Source.builder()
+                                .mediaType(type)
+                                .data(Base64.getEncoder().encodeToString(bytes))
+                                .build())
+                .build();
+    }
+
+    @Test
+    void audioDeltasAndAtomicImageHaveMatchingCallAndEventResults() {
+        var first =
+                ChatResponse.builder()
+                        .content(
+                                List.of(
+                                        media(
+                                                "voice",
+                                                "audio/wav",
+                                                WavUtils.buildStreamingWavHeader()),
+                                        media("pic", "image/png", new byte[] {1})))
+                        .build();
+        var lastImage = media("pic", "image/png", new byte[] {3});
+        var last =
+                ChatResponse.builder()
+                        .content(List.of(media("voice", "audio/wav", new byte[] {5, 6}), lastImage))
+                        .build();
+        Supplier<Flux<ChatResponse>> response = () -> Flux.just(first, last);
+        var expected = java.util.Arrays.copyOf(WavUtils.buildWavHeader(2), 46);
+        expected[44] = 5;
+        expected[45] = 6;
+        try (var agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(new ScriptedModel(List.of(response, response)))
+                        .toolkit(new Toolkit())
+                        .build()) {
+            var result = agent.call(List.of()).block();
+            assertEquals(
+                    List.of(media("voice", "audio/wav", expected), lastImage), result.getContent());
+            var events = agent.streamEvents(List.of()).collectList().block();
+            assertEquals(
+                    result.getContent(),
+                    events.stream()
+                            .filter(AgentResultEvent.class::isInstance)
+                            .map(AgentResultEvent.class::cast)
+                            .findFirst()
+                            .orElseThrow()
+                            .getResult()
+                            .getContent());
+            assertEquals(
+                    List.of(
+                            "DATA_BLOCK_START",
+                            "DATA_BLOCK_DELTA",
+                            "DATA_BLOCK_START",
+                            "DATA_BLOCK_DELTA",
+                            "DATA_BLOCK_DELTA",
+                            "DATA_BLOCK_DELTA",
+                            "DATA_BLOCK_END",
+                            "DATA_BLOCK_END"),
+                    events.stream()
+                            .map(e -> e.getType().name())
+                            .filter(t -> t.startsWith("DATA_BLOCK_"))
+                            .toList());
+        }
+    }
+
+    @Test
+    void wavHeaderUsesLittleEndianPcmFields() {
+        var header =
+                java.nio.ByteBuffer.wrap(WavUtils.buildStreamingWavHeader())
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        assertEquals(-1, header.getInt(4));
+        assertEquals(24000, header.getInt(24));
+        assertEquals(48000, header.getInt(28));
+        assertEquals(-1, header.getInt(40));
+        var regular = WavUtils.buildWavHeader(16, 16000, 2, 16);
+        assertEquals(
+                16,
+                java.nio.ByteBuffer.wrap(WavUtils.finalizeStreamingWav(regular))
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .getInt(40));
+    }
 
     private static AgentState newState() {
         return AgentState.builder().sessionId("session-1").build();
