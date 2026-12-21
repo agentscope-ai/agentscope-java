@@ -1836,21 +1836,24 @@ public class AgentSpawnTool implements AutoCloseable {
      */
     private static ToolResultBlock localSyncResult(Msg msg, String header) {
         RunOutcome outcome = RunOutcome.fromResult(msg);
-        if (outcome.status() != RunOutcome.Status.SUSPENDED) {
-            return ToolResultBlock.success(header + "' + ESC + '" + formatLocalSyncReply(msg));
+        // Only a child paused on a tool permission confirmation suspends the parent's spawn
+        // result (#4961); every other pause reason keeps the reply-delivered contract.
+        if (outcome.status() != RunOutcome.Status.SUSPENDED
+                || !GenerateReason.PERMISSION_ASKING.name().equals(outcome.reason())) {
+            return ToolResultBlock.success(header + "\n" + formatLocalSyncReply(msg));
         }
         String pause = outcome.reason() != null ? outcome.reason() : "SUSPENDED";
         String body =
                 header
-                        + "' + ESC + 'status: pending_confirmation' + ESC + '"
+                        + "\nstatus: pending_confirmation\n"
                         + "generate_reason: "
                         + pause
-                        + "' + ESC + '"
+                        + "\n"
                         + "note: The subagent is waiting for a tool permission confirmation"
                         + " and has not produced a final result. Resolve the pending"
                         + " confirmation in the subagent session; once the subagent finishes,"
                         + " a later parent turn reflects the subagent's real outcome."
-                        + "' + ESC + 'reply:' + ESC + '"
+                        + "\nreply:\n"
                         + textOf(msg);
         return ToolResultBlock.success(body).withState(ToolResultState.SUSPENDED);
     }
