@@ -18,6 +18,7 @@ package io.agentscope.core.tool;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -46,6 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -1341,8 +1343,279 @@ class ToolkitMcpRefreshTest {
                 toolkit.getToolSchemas().stream().anyMatch(s -> "migrated".equals(s.getName())));
     }
 
+    @Test
+    void rollbackAndRefreshRemainScopedToOriginalToolGroupInstances() {
+        Toolkit toolkit = new Toolkit(ToolkitConfig.builder().allowToolDeletion(true).build());
+        toolkit.registerAgentTool(localTool("conflict_local", "local"));
+        toolkit.createToolGroup("recreated-a", "Original Inactive A", false);
+        toolkit.createToolGroup("group-b", "Inactive B", false);
+        toolkit.createToolGroup("keep-inactive", "Keep Inactive", false);
+        toolkit.createToolGroup("recreated-b", "Original Inactive B", false);
+
+        // 1. Deleted + recreated prior group A must not receive rolled-back inactive tool.
+        AtomicReference<List<McpSchema.Tool>> catalogA =
+                new AtomicReference<>(List.of(remoteTool("doomed_tool", "v1")));
+        FakeMcpClientWrapper clientA =
+                new FakeMcpClientWrapper("recreated-a-mcp", () -> Mono.just(catalogA.get()));
+        toolkit.registration().mcpClient(clientA).group("recreated-a").apply();
+
+        catalogA.set(
+                List.of(
+                        remoteTool("doomed_tool", "v2"),
+                        hookedRemoteTool(
+                                "conflict_local",
+                                "boom",
+                                () -> {
+                                    toolkit.removeToolGroups(List.of("recreated-a"));
+                                    toolkit.createToolGroup("recreated-a", "New Active A", true);
+                                })));
+        assertThrows(
+                IllegalStateException.class,
+                () -> toolkit.registration().mcpClient(clientA).group("group-b").apply());
+        assertNull(toolkit.getTool("doomed_tool"));
+        assertFalse(
+                toolkit.getToolSchemas().stream().anyMatch(s -> "doomed_tool".equals(s.getName())));
+
+        // 2. Deleted + recreated target group B with explicit manual addition must survive
+        // rollback when another group keeps the tool registered; and recreating old A with an
+        // explicit manual addition must survive a subsequent succeeding refresh.
+        toolkit.createToolGroup("ephemeral-a", "Old Reg Group", false);
+        AtomicReference<List<McpSchema.Tool>> catalogB =
+                new AtomicReference<>(List.of(remoteTool("kept_tool", "v1")));
+        FakeMcpClientWrapper clientB =
+                new FakeMcpClientWrapper("recreated-b-mcp", () -> Mono.just(catalogB.get()));
+        toolkit.registration().mcpClient(clientB).group("ephemeral-a").apply();
+        toolkit.addToolToGroup("keep-inactive", "kept_tool");
+
+        catalogB.set(
+                List.of(
+                        remoteTool("kept_tool", "v2"),
+                        hookedRemoteTool(
+                                "conflict_local",
+                                "boom",
+                                () -> {
+                                    toolkit.removeToolGroups(List.of("recreated-b"));
+                                    toolkit.createToolGroup("recreated-b", "New Active B", true);
+                                    toolkit.addToolToGroup("recreated-b", "kept_tool");
+                                })));
+        assertThrows(
+                IllegalStateException.class,
+                () -> toolkit.registration().mcpClient(clientB).group("recreated-b").apply());
+        assertEquals("v1", toolkit.getTool("kept_tool").getDescription());
+        assertEquals(
+                Set.of("ephemeral-a", "keep-inactive", "recreated-b"),
+                toolkit.getToolGroupsOf("kept_tool"));
+
+        toolkit.removeToolGroups(List.of("ephemeral-a"));
+        toolkit.createToolGroup("ephemeral-a", "Recreated Active A", true);
+        toolkit.addToolToGroup("ephemeral-a", "kept_tool");
+        catalogB.set(List.of(remoteTool("kept_tool", "v2")));
+        toolkit.registration().mcpClient(clientB).group("group-b").apply();
+        assertEquals("v2", toolkit.getTool("kept_tool").getDescription());
+        assertEquals(
+                Set.of("keep-inactive", "recreated-b", "ephemeral-a", "group-b"),
+                toolkit.getToolGroupsOf("kept_tool"));
+    }
+
+    @Test
+    void copyToolkitNeverExposesInactiveToolRetiredOrRemovedConcurrently() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Toolkit source = new Toolkit(ToolkitConfig.builder().allowToolDeletion(true).build());
+            source.createToolGroup("inactive", "Inactive", false);
+
+            AtomicReference<List<McpSchema.Tool>> catalog =
+                    new AtomicReference<>(List.of(remoteTool("retired_secret", "v1")));
+            FakeMcpClientWrapper client =
+                    new FakeMcpClientWrapper("copy-race-mcp", () -> Mono.just(catalog.get()));
+            source.registration().mcpClient(client).group("inactive").apply();
+
+            CountDownLatch enteredExclusion = new CountDownLatch(1);
+            CountDownLatch releaseExclusion = new CountDownLatch(1);
+            AgentTool pausingExcluded =
+                    new AgentTool() {
+                        @Override
+                        public String getName() {
+                            enteredExclusion.countDown();
+                            try {
+                                assertTrue(releaseExclusion.await(10, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(e);
+                            }
+                            return "unrelated_excluded";
+                        }
+
+                        @Override
+                        public String getDescription() {
+                            return "excluded";
+                        }
+
+                        @Override
+                        public Map<String, Object> getParameters() {
+                            return Map.of("type", "object", "properties", Map.of());
+                        }
+
+                        @Override
+                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                            return Mono.just(ToolResultBlock.text("excluded"));
+                        }
+                    };
+
+            Future<Toolkit> copiedFuture =
+                    executor.submit(() -> source.copyExcludingTools(List.of(pausingExcluded)));
+            assertTrue(enteredExclusion.await(10, TimeUnit.SECONDS));
+
+            // Empty-catalog refresh retires "retired_secret" between registry and group reads.
+            catalog.set(List.of());
+            source.registration().mcpClient(client).group("inactive").apply();
+            assertNull(source.getTool("retired_secret"));
+
+            releaseExclusion.countDown();
+            Toolkit copied = copiedFuture.get(10, TimeUnit.SECONDS);
+
+            assertFalse(
+                    copied.getToolSchemas().stream()
+                            .anyMatch(s -> "retired_secret".equals(s.getName())),
+                    "copied toolkit must not advertise retired inactive tool as ungrouped");
+
+            // Also cover Toolkit.copy() racing mid-removal (empty-catalog retirement &
+            // removeToolGroups) paused inside ToolGroup.removeTool.
+            PausingToolGroup pausingGroup = new PausingToolGroup("pausing-inactive");
+            source.registerToolGroup(pausingGroup);
+            catalog.set(List.of(remoteTool("retired_mid_copy", "v1")));
+            source.registration().mcpClient(client).group("pausing-inactive").apply();
+
+            pausingGroup.pauseNextRemovalOf("retired_mid_copy");
+            catalog.set(List.of());
+            Future<?> retiring =
+                    executor.submit(
+                            () ->
+                                    source.registration()
+                                            .mcpClient(client)
+                                            .group("pausing-inactive")
+                                            .apply());
+            ExecutorService copyRunner = Executors.newSingleThreadExecutor();
+            try {
+                pausingGroup.awaitPaused();
+                Future<Toolkit> midCopy = copyRunner.submit(source::copy);
+                pausingGroup.releasePaused();
+                retiring.get(10, TimeUnit.SECONDS);
+                Toolkit copiedDuringRetire = midCopy.get(10, TimeUnit.SECONDS);
+                assertNull(copiedDuringRetire.getTool("retired_mid_copy"));
+                assertFalse(
+                        copiedDuringRetire.getToolSchemas().stream()
+                                .anyMatch(s -> "retired_mid_copy".equals(s.getName())));
+
+                // Same for removeToolGroups deleting an inactive group ("doomed-g1") before
+                // toolRegistry.removeTools runs.
+                source.createToolGroup("doomed-g1", "Doomed Inactive", false);
+                catalog.set(List.of(remoteTool("group_removed_secret", "v1")));
+                source.registration().mcpClient(client).group("doomed-g1").apply();
+                pausingGroup.pauseNextGetTools();
+                Future<?> groupRemoval =
+                        executor.submit(
+                                () ->
+                                        source.removeToolGroups(
+                                                List.of("doomed-g1", "pausing-inactive")));
+                pausingGroup.awaitPaused();
+                assertFalse(
+                        source.getToolSchemas().stream()
+                                .anyMatch(s -> "group_removed_secret".equals(s.getName())));
+                Future<Toolkit> midGroupRemovalCopy = copyRunner.submit(source::copy);
+                pausingGroup.releasePaused();
+                groupRemoval.get(10, TimeUnit.SECONDS);
+                Toolkit copiedDuringGroupRemoval = midGroupRemovalCopy.get(10, TimeUnit.SECONDS);
+                assertNull(copiedDuringGroupRemoval.getTool("group_removed_secret"));
+                assertFalse(
+                        copiedDuringGroupRemoval.getToolSchemas().stream()
+                                .anyMatch(s -> "group_removed_secret".equals(s.getName())));
+
+                // Re-registering the orphaned name concurrently with removeToolGroups must wait for
+                // atomic removal rather than hitting a tombstone duplicate-registration error.
+                source.createToolGroup("doomed-g2", "Doomed Inactive 2", false);
+                source.registerToolGroup(pausingGroup);
+                catalog.set(List.of(remoteTool("rebound_after_drop", "v1")));
+                source.registration().mcpClient(client).group("doomed-g2").apply();
+                pausingGroup.pauseNextGetTools();
+                Future<?> secondGroupRemoval =
+                        executor.submit(
+                                () ->
+                                        source.removeToolGroups(
+                                                List.of("doomed-g2", "pausing-inactive")));
+                pausingGroup.awaitPaused();
+                Future<?> rebound =
+                        copyRunner.submit(
+                                () ->
+                                        source.registerAgentTool(
+                                                localTool("rebound_after_drop", "fresh local")));
+                pausingGroup.releasePaused();
+                secondGroupRemoval.get(10, TimeUnit.SECONDS);
+                rebound.get(10, TimeUnit.SECONDS);
+                assertEquals("fresh local", source.getTool("rebound_after_drop").getDescription());
+
+                // Concurrent Toolkit.copy() during active refresh (v1 -> v2) and rollback (v2 ->
+                // v1) must never observe a transiently-removed live tool.
+                source.registerAgentTool(localTool("conflict_copy", "local"));
+                source.createToolGroup("active-a", "Active A", true);
+                source.createToolGroup("active-b", "Active B", true);
+                AtomicReference<List<McpSchema.Tool>> liveCatalog =
+                        new AtomicReference<>(List.of(remoteTool("live_refresh", "v1")));
+                FakeMcpClientWrapper liveClient =
+                        new FakeMcpClientWrapper(
+                                "live-copy-mcp", () -> Mono.just(liveCatalog.get()));
+                source.registration().mcpClient(liveClient).group("active-a").apply();
+
+                AtomicBoolean keepRefreshing = new AtomicBoolean(true);
+                Future<?> refresher =
+                        executor.submit(
+                                () -> {
+                                    for (int i = 0; keepRefreshing.get() && i < 60; i++) {
+                                        liveCatalog.set(
+                                                List.of(remoteTool("live_refresh", "v2-" + i)));
+                                        source.registration()
+                                                .mcpClient(liveClient)
+                                                .group("active-b")
+                                                .apply();
+                                        liveCatalog.set(
+                                                List.of(
+                                                        remoteTool("live_refresh", "v3-" + i),
+                                                        remoteTool("conflict_copy", "boom")));
+                                        assertThrows(
+                                                IllegalStateException.class,
+                                                () ->
+                                                        source.registration()
+                                                                .mcpClient(liveClient)
+                                                                .group("active-a")
+                                                                .apply());
+                                    }
+                                });
+                for (int i = 0; i < 100; i++) {
+                    Toolkit snapshot = source.copy();
+                    assertNotNull(
+                            snapshot.getTool("live_refresh"),
+                            "concurrent copy() must never drop an active refreshing/rolling-back"
+                                    + " tool");
+                    assertTrue(
+                            snapshot.getToolSchemas().stream()
+                                    .anyMatch(s -> "live_refresh".equals(s.getName())));
+                }
+                keepRefreshing.set(false);
+                refresher.get(10, TimeUnit.SECONDS);
+            } finally {
+                pausingGroup.releasePaused();
+                copyRunner.shutdownNow();
+                copyRunner.awaitTermination(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
     private static final class PausingToolGroup extends ToolGroup {
         private volatile String targetTool;
+        private volatile boolean pauseGetTools;
         private volatile CountDownLatch paused = new CountDownLatch(1);
         private volatile CountDownLatch release = new CountDownLatch(1);
 
@@ -1356,12 +1629,34 @@ class ToolkitMcpRefreshTest {
             this.targetTool = toolName;
         }
 
+        private void pauseNextGetTools() {
+            this.paused = new CountDownLatch(1);
+            this.release = new CountDownLatch(1);
+            this.pauseGetTools = true;
+        }
+
         private void awaitPaused() throws InterruptedException {
             assertTrue(paused.await(10, TimeUnit.SECONDS));
         }
 
         private void releasePaused() {
             release.countDown();
+        }
+
+        @Override
+        public Set<String> getTools() {
+            Set<String> snapshot = super.getTools();
+            if (pauseGetTools) {
+                pauseGetTools = false;
+                paused.countDown();
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }
+            return snapshot;
         }
 
         @Override

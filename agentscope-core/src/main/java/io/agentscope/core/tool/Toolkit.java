@@ -301,48 +301,54 @@ public class Toolkit {
             groupManager.validateGroupExists(groupName);
         }
 
-        // Create registered wrapper with preset parameters and registration group
+        // Create registered wrapper with preset parameters
         RegisteredToolFunction registered =
-                new RegisteredToolFunction(
-                        tool, extendedModel, mcpClientName, presetParameters, groupName);
+                new RegisteredToolFunction(tool, extendedModel, mcpClientName, presetParameters);
 
-        RegisteredToolFunction displaced =
-                toolRegistry.registerTool(
-                        toolName,
-                        tool,
-                        registered,
-                        allowReplace,
-                        existing -> {
-                            if (canPublish != null && !canPublish.getAsBoolean()) {
-                                throw new IllegalStateException(
-                                        "MCP client '"
-                                                + mcpClientName
-                                                + "' was removed or cancelled while its"
-                                                + " registration was in flight");
-                            }
-                            boolean replaceMcpGroup =
-                                    !allowReplace
-                                            && mcpClientName != null
-                                            && existing != null
-                                            && mcpClientName.equals(existing.getMcpClientName());
-                            ToolGroupManager.GroupTransition transition =
-                                    groupManager.transitionRegistrationGroup(
-                                            toolName,
-                                            existing == null ? null : existing.getGroupName(),
-                                            groupName,
-                                            !replaceMcpGroup,
-                                            () -> {
-                                                if (existing != null) {
-                                                    existing.markRemoved();
-                                                }
-                                            });
-                            if (onGroupTransition != null) {
-                                onGroupTransition.accept(
-                                        existing == null
-                                                ? ToolGroupManager.GroupTransition.NONE
-                                                : transition);
-                            }
-                        });
+        RegisteredToolFunction displaced;
+        synchronized (ToolGroupManager.lockFor(groupManager)) {
+            displaced =
+                    toolRegistry.registerTool(
+                            toolName,
+                            tool,
+                            registered,
+                            allowReplace,
+                            existing -> {
+                                if (canPublish != null && !canPublish.getAsBoolean()) {
+                                    throw new IllegalStateException(
+                                            "MCP client '"
+                                                    + mcpClientName
+                                                    + "' was removed or cancelled while its"
+                                                    + " registration was in flight");
+                                }
+                                boolean replaceMcpGroup =
+                                        !allowReplace
+                                                && mcpClientName != null
+                                                && existing != null
+                                                && mcpClientName.equals(
+                                                        existing.getMcpClientName());
+                                ToolGroupManager.GroupTransition transition =
+                                        groupManager.transitionRegistrationGroup(
+                                                toolName,
+                                                existing == null
+                                                        ? null
+                                                        : existing.getRegistrationGroup(),
+                                                groupName,
+                                                !replaceMcpGroup,
+                                                () -> {
+                                                    if (existing != null) {
+                                                        existing.markRemoved();
+                                                    }
+                                                });
+                                registered.setRegistrationGroup(transition.targetGroup());
+                                if (onGroupTransition != null) {
+                                    onGroupTransition.accept(
+                                            existing == null
+                                                    ? ToolGroupManager.GroupTransition.NONE
+                                                    : transition);
+                                }
+                            });
+        }
 
         // system = exempt from trimming; INFO audit trail, framework and business tools alike.
         if (tool.isSystem()) {
@@ -1228,9 +1234,12 @@ public class Toolkit {
                     "Tool deletion is disabled - ignoring removal of tool groups: {}", groupNames);
             return;
         }
-        Set<String> toolsToRemove = groupManager.removeToolGroups(groupNames);
-        // Remove tools from registry
-        toolRegistry.removeTools(toolsToRemove);
+        synchronized (ToolGroupManager.lockFor(groupManager)) {
+            Set<String> toolsToRemove =
+                    groupManager.removeToolGroups(groupNames, toolRegistry::removeTool);
+            // Remove tools from registry
+            toolRegistry.removeTools(toolsToRemove);
+        }
     }
 
     /**
@@ -1375,14 +1384,24 @@ public class Toolkit {
         Objects.requireNonNull(excludedTools, "excludedTools");
         Toolkit copy = new Toolkit(this.config);
 
-        // Share tool instances (stateless/thread-safe); copy registry metadata into the target.
-        this.toolRegistry.copyTo(copy.toolRegistry);
+        // Deep-copy tool groups and registry metadata under one group snapshot so a binding
+        // retired or rolled back concurrently is never copied without its group memberships.
+        this.groupManager.copyTo(
+                copy.groupManager,
+                () ->
+                        this.toolRegistry.copyTo(
+                                copy.toolRegistry,
+                                sourceGroup ->
+                                        sourceGroup != null
+                                                        && this.groupManager.getToolGroup(
+                                                                        sourceGroup.getName())
+                                                                == sourceGroup
+                                                ? copy.groupManager.getToolGroup(
+                                                        sourceGroup.getName())
+                                                : null));
         for (AgentTool tool : excludedTools) {
             copy.toolRegistry.removeToolIfSame(tool.getName(), tool);
         }
-
-        // Deep-copy tool groups and activation flags for isolated group state.
-        this.groupManager.copyTo(copy.groupManager);
 
         // The framework meta tool captures its owner's group manager; bind it to the copy.
         if (registeredMetaTool != null

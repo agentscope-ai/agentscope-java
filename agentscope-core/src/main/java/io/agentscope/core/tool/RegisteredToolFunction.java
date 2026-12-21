@@ -30,7 +30,7 @@ class RegisteredToolFunction {
     private final AgentTool tool;
     private final ExtendedModel extendedModel; // null if no extensions
     private final String mcpClientName; // null for non-MCP tools
-    private final String groupName; // null when registered ungrouped
+    private volatile ToolGroup registrationGroup; // null when registered ungrouped
     private volatile Map<String, Object>
             presetParameters; // preset parameters for context injection
     private volatile boolean removed;
@@ -71,23 +71,9 @@ class RegisteredToolFunction {
             ExtendedModel extendedModel,
             String mcpClientName,
             Map<String, Object> presetParameters) {
-        this(tool, extendedModel, mcpClientName, presetParameters, null);
-    }
-
-    /**
-     * Creates a new registered tool function with metadata, preset parameters, and registration
-     * group.
-     */
-    public RegisteredToolFunction(
-            AgentTool tool,
-            ExtendedModel extendedModel,
-            String mcpClientName,
-            Map<String, Object> presetParameters,
-            String groupName) {
         this.tool = tool;
         this.extendedModel = extendedModel;
         this.mcpClientName = mcpClientName;
-        this.groupName = groupName;
         this.presetParameters = normalizePresetParameters(presetParameters);
     }
 
@@ -118,9 +104,12 @@ class RegisteredToolFunction {
         return mcpClientName;
     }
 
-    /** Gets the group assigned at registration time, or {@code null} when registered ungrouped. */
-    public String getGroupName() {
-        return groupName;
+    ToolGroup getRegistrationGroup() {
+        return registrationGroup;
+    }
+
+    void setRegistrationGroup(ToolGroup registrationGroup) {
+        this.registrationGroup = registrationGroup;
     }
 
     void markRemoved() {
@@ -132,8 +121,14 @@ class RegisteredToolFunction {
     }
 
     RegisteredToolFunction copy() {
-        return new RegisteredToolFunction(
-                tool, extendedModel, mcpClientName, presetParameters, groupName);
+        return copy(registrationGroup);
+    }
+
+    RegisteredToolFunction copy(ToolGroup mappedGroup) {
+        RegisteredToolFunction copied =
+                new RegisteredToolFunction(tool, extendedModel, mcpClientName, presetParameters);
+        copied.setRegistrationGroup(mappedGroup);
+        return copied;
     }
 
     /**

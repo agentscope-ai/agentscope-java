@@ -621,7 +621,7 @@ class ToolGroupManagerTest {
                 () ->
                         manager.transitionRegistrationGroup(
                                 "guarded",
-                                "source-inactive",
+                                manager.getToolGroup("source-inactive"),
                                 "missing-target",
                                 false,
                                 () -> beforeMutateRan.set(true)));
@@ -638,9 +638,11 @@ class ToolGroupManagerTest {
         manager.addToolToGroup("ga", "t1");
 
         // 1. Transition ga -> gb, add concurrent manual group, then roll back: ga + manual survive.
+        ToolGroup ga = manager.getToolGroup("ga");
+        ToolGroup gb = manager.getToolGroup("gb");
         ToolGroupManager.GroupTransition delta =
-                manager.transitionRegistrationGroup("t1", "ga", "gb", false);
-        assertEquals(new ToolGroupManager.GroupTransition("gb", "ga", true), delta);
+                manager.transitionRegistrationGroup("t1", ga, "gb", false);
+        assertEquals(new ToolGroupManager.GroupTransition(gb, gb, ga, true), delta);
         manager.addToolToGroup("manual", "t1");
         assertTrue(manager.rollbackRegistrationGroup("t1", delta));
         assertEquals(Set.of("ga", "manual"), manager.getGroupsOfTool("t1"));
@@ -649,7 +651,7 @@ class ToolGroupManagerTest {
         // 2. Complete deletion of prior group with no surviving manual group declines restore.
         manager.removeToolFromGroup("manual", "t1");
         ToolGroupManager.GroupTransition doomedDelta =
-                manager.transitionRegistrationGroup("t1", "ga", "gb", false);
+                manager.transitionRegistrationGroup("t1", ga, "gb", false);
         manager.removeToolGroups(List.of("ga"));
         assertFalse(manager.rollbackRegistrationGroup("t1", doomedDelta));
         assertTrue(manager.getGroupsOfTool("t1").isEmpty());
@@ -658,7 +660,7 @@ class ToolGroupManagerTest {
         // 3. Originally ungrouped tool transitioning to gb rolls back to ungrouped cleanly.
         ToolGroupManager.GroupTransition fromUngrouped =
                 manager.transitionRegistrationGroup("t2", null, "gb", true);
-        assertEquals(new ToolGroupManager.GroupTransition("gb", null, false), fromUngrouped);
+        assertEquals(new ToolGroupManager.GroupTransition(gb, gb, null, false), fromUngrouped);
         assertTrue(manager.rollbackRegistrationGroup("t2", fromUngrouped));
         assertTrue(manager.getGroupsOfTool("t2").isEmpty());
     }
@@ -703,11 +705,13 @@ class ToolGroupManagerTest {
                         }
                     });
 
+            ToolGroup sourceGroup = manager.getToolGroup("source-inactive");
+            ToolGroup targetGroup = manager.getToolGroup("target-inactive");
             assertEquals(
                     new ToolGroupManager.GroupTransition(
-                            "target-inactive", "source-inactive", true),
+                            targetGroup, targetGroup, sourceGroup, true),
                     manager.transitionRegistrationGroup(
-                            "guarded", "source-inactive", "target-inactive", false));
+                            "guarded", sourceGroup, "target-inactive", false));
             assertEquals(Set.of("guarded"), transitionRemoveFuture.get().get(5, TimeUnit.SECONDS));
             assertFalse(manager.isGroupedTool("guarded"));
 
@@ -746,7 +750,7 @@ class ToolGroupManagerTest {
             manager.createToolGroup("group-b", "Group B", false);
             manager.addToolToGroup("group-a", "delete_db");
             ToolGroupManager.GroupTransition move =
-                    manager.transitionRegistrationGroup("delete_db", "group-a", "group-b", false);
+                    manager.transitionRegistrationGroup("delete_db", groupA, "group-b", false);
             interceptRestore.set(true);
 
             assertTrue(manager.rollbackRegistrationGroup("delete_db", move));

@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,6 +38,13 @@ class ToolGroupManager {
     private final Map<String, ToolGroup> toolGroups = new ConcurrentHashMap<>(); // group -> tools
     private final Map<String, Set<String>> tools = new ConcurrentHashMap<>(); // tool -> groups
     private volatile List<String> activeGroups = new CopyOnWriteArrayList<>();
+
+    static Object lockFor(ToolGroupManager manager) {
+        if (manager == null) {
+            return ToolGroupManager.class;
+        }
+        return manager.groupLock != null ? manager.groupLock : manager;
+    }
 
     /**
      * Create tool groups and record them in the manager.
@@ -200,6 +208,10 @@ class ToolGroupManager {
      * @return Set of tool names that were in the removed groups
      */
     public Set<String> removeToolGroups(List<String> groupNames) {
+        return removeToolGroups(groupNames, ignored -> {});
+    }
+
+    Set<String> removeToolGroups(List<String> groupNames, Consumer<String> beforeOrphan) {
         synchronized (groupLock) {
             Set<String> toolsToRemove = new HashSet<>();
 
@@ -215,6 +227,12 @@ class ToolGroupManager {
 
                 // Remove group mapping from tool index
                 for (String toolName : groupTools) {
+                    Set<String> memberships = tools.get(toolName);
+                    if (memberships != null
+                            && memberships.size() == 1
+                            && memberships.contains(groupName)) {
+                        beforeOrphan.accept(toolName);
+                    }
                     if (removeGroupFromToolIndex(toolName, groupName)) {
                         toolsToRemove.add(toolName);
                     }
@@ -525,9 +543,13 @@ class ToolGroupManager {
         return true;
     }
 
-    /** Records only the group-membership delta owned by one registration transition. */
-    record GroupTransition(String addedGroup, String removedGroup, boolean hadGroupsBefore) {
-        static final GroupTransition NONE = new GroupTransition(null, null, false);
+    /** Records only the group-instance delta owned by one registration transition. */
+    record GroupTransition(
+            ToolGroup targetGroup,
+            ToolGroup addedGroup,
+            ToolGroup removedGroup,
+            boolean hadGroupsBefore) {
+        static final GroupTransition NONE = new GroupTransition(null, null, null, false);
     }
 
     /**
@@ -536,64 +558,73 @@ class ToolGroupManager {
      */
     GroupTransition transitionRegistrationGroup(
             String toolName,
-            String previousGroupName,
+            ToolGroup previousGroup,
             String newGroupName,
             boolean preservePrevious) {
         return transitionRegistrationGroup(
-                toolName, previousGroupName, newGroupName, preservePrevious, () -> {});
+                toolName, previousGroup, newGroupName, preservePrevious, () -> {});
     }
 
     GroupTransition transitionRegistrationGroup(
             String toolName,
-            String previousGroupName,
+            ToolGroup previousGroup,
             String newGroupName,
             boolean preservePrevious,
             Runnable beforeMutate) {
         synchronized (groupLock) {
-            if (newGroupName != null && !toolGroups.containsKey(newGroupName)) {
-                throw new IllegalArgumentException(
-                        String.format("Tool group '%s' does not exist", newGroupName));
+            ToolGroup targetGroup = null;
+            if (newGroupName != null) {
+                targetGroup = toolGroups.get(newGroupName);
+                if (targetGroup == null) {
+                    throw new IllegalArgumentException(
+                            String.format("Tool group '%s' does not exist", newGroupName));
+                }
             }
             beforeMutate.run();
             Set<String> previousGroups = getGroupsOfTool(toolName);
             boolean hadGroupsBefore = !previousGroups.isEmpty();
-            String addedGroup = null;
-            if (newGroupName != null) {
+            ToolGroup addedGroup = null;
+            if (targetGroup != null) {
                 boolean alreadyMember = previousGroups.contains(newGroupName);
                 addToolToGroupLocked(newGroupName, toolName);
                 if (!alreadyMember) {
-                    addedGroup = newGroupName;
+                    addedGroup = targetGroup;
                 }
             }
-            String removedGroup = null;
+            ToolGroup removedGroup = null;
             if (!preservePrevious
-                    && previousGroupName != null
-                    && !previousGroupName.equals(newGroupName)
-                    && previousGroups.contains(previousGroupName)) {
-                removedGroup = previousGroupName;
-                removeToolFromGroupLocked(previousGroupName, toolName);
+                    && previousGroup != null
+                    && previousGroup != targetGroup
+                    && toolGroups.get(previousGroup.getName()) == previousGroup
+                    && previousGroups.contains(previousGroup.getName())) {
+                removedGroup = previousGroup;
+                removeToolFromGroupLocked(previousGroup.getName(), toolName);
             }
-            return new GroupTransition(addedGroup, removedGroup, hadGroupsBefore);
+            return new GroupTransition(targetGroup, addedGroup, removedGroup, hadGroupsBefore);
         }
     }
 
     /**
-     * Reverts only the group delta owned by a failed registration transition. Returns {@code false}
-     * when the tool was grouped before the transition and no group survives once the transition's
-     * added group is discounted.
+     * Reverts only the group delta owned by a failed registration transition, checking group
+     * instance identity so recreated same-name groups are untouched. Returns {@code false} when the
+     * tool was grouped before the transition and no group survives once the transition's added
+     * group is discounted.
      */
     boolean rollbackRegistrationGroup(String toolName, GroupTransition transition) {
         synchronized (groupLock) {
             GroupTransition delta = transition != null ? transition : GroupTransition.NONE;
-            if (delta.removedGroup() != null) {
-                addToolToGroupLocked(delta.removedGroup(), toolName);
+            ToolGroup removed = delta.removedGroup();
+            if (removed != null && toolGroups.get(removed.getName()) == removed) {
+                addToolToGroupLocked(removed.getName(), toolName);
             }
-            String added = delta.addedGroup();
+            ToolGroup added = delta.addedGroup();
+            boolean addedStillSame = added != null && toolGroups.get(added.getName()) == added;
             boolean hasSurvivingGroup = false;
             Set<String> currentGroups = tools.get(toolName);
             if (currentGroups != null) {
                 for (String groupName : currentGroups) {
-                    if (!groupName.equals(added) && toolGroups.containsKey(groupName)) {
+                    ToolGroup current = toolGroups.get(groupName);
+                    if (current != null && (!addedStillSame || current != added)) {
                         hasSurvivingGroup = true;
                         break;
                     }
@@ -603,8 +634,8 @@ class ToolGroupManager {
                 removeToolFromAllGroupsLocked(toolName);
                 return false;
             }
-            if (added != null) {
-                removeToolFromGroupLocked(added, toolName);
+            if (addedStillSame) {
+                removeToolFromGroupLocked(added.getName(), toolName);
             }
             return true;
         }
@@ -728,6 +759,10 @@ class ToolGroupManager {
      * @param target The target manager to copy tool groups to
      */
     void copyTo(ToolGroupManager target) {
+        copyTo(target, () -> {});
+    }
+
+    void copyTo(ToolGroupManager target, Runnable whileLocked) {
         synchronized (groupLock) {
             target.tools.clear();
             target.toolGroups.clear();
@@ -743,6 +778,7 @@ class ToolGroupManager {
 
             // Copy activeGroups list
             target.activeGroups = new CopyOnWriteArrayList<>(this.activeGroups);
+            whileLocked.run();
         }
     }
 

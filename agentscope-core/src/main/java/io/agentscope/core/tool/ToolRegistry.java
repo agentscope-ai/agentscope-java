@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 /**
  * Stores each tool and its metadata in one registration. Per-name atomic updates prevent
@@ -352,11 +353,19 @@ class ToolRegistry {
      * @param target The target registry to copy tools to
      */
     void copyTo(ToolRegistry target) {
+        copyTo(target, UnaryOperator.identity());
+    }
+
+    void copyTo(ToolRegistry target, UnaryOperator<ToolGroup> groupMapper) {
         target.externalExecution.addAll(externalExecution);
         registeredTools.forEach(
                 (toolName, registration) -> {
                     if (!registration.isRemoved()) {
-                        target.registerTool(toolName, registration.getTool(), registration.copy());
+                        target.registerTool(
+                                toolName,
+                                registration.getTool(),
+                                registration.copy(
+                                        groupMapper.apply(registration.getRegistrationGroup())));
                     }
                 });
     }

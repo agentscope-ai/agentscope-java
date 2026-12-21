@@ -704,17 +704,23 @@ class McpClientManager {
             String toolName = tool.getName();
             ToolGroupManager.GroupTransition transition = displaced.groupTransition();
             RegisteredToolFunction restored = displaced.registration().copy();
-            if (toolRegistry.replaceToolIfSame(
-                    toolName,
-                    tool,
-                    restored,
-                    () -> {
-                        if (mcpClients.get(clientName) != claim) {
-                            groupManager.removeToolFromAllGroups(toolName);
-                            return false;
-                        }
-                        return groupManager.rollbackRegistrationGroup(toolName, transition);
-                    })) {
+            boolean replaced;
+            synchronized (ToolGroupManager.lockFor(groupManager)) {
+                replaced =
+                        toolRegistry.replaceToolIfSame(
+                                toolName,
+                                tool,
+                                restored,
+                                () -> {
+                                    if (mcpClients.get(clientName) != claim) {
+                                        groupManager.removeToolFromAllGroups(toolName);
+                                        return false;
+                                    }
+                                    return groupManager.rollbackRegistrationGroup(
+                                            toolName, transition);
+                                });
+            }
+            if (replaced) {
                 if (mcpClients.get(clientName) != claim) {
                     removeToolBinding(restored.getTool());
                 } else {
@@ -727,8 +733,15 @@ class McpClientManager {
     }
 
     private void removeToolBinding(AgentTool tool) {
-        if (toolRegistry.removeToolIfSame(
-                tool.getName(), tool, () -> groupManager.removeToolFromAllGroups(tool.getName()))) {
+        boolean removed;
+        synchronized (ToolGroupManager.lockFor(groupManager)) {
+            removed =
+                    toolRegistry.removeToolIfSame(
+                            tool.getName(),
+                            tool,
+                            () -> groupManager.removeToolFromAllGroups(tool.getName()));
+        }
+        if (removed) {
             logger.debug("Removed MCP tool: {}", tool.getName());
         }
     }
