@@ -59,6 +59,7 @@ import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.PathPolicy;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -74,6 +75,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 class HarnessContextBudgetTest {
     private final Agent agent = mock(Agent.class);
@@ -569,6 +571,90 @@ class HarnessContextBudgetTest {
     }
 
     @Test
+    void asyncContextSourceDoesNotRunWorkspaceUploadOnItsNonBlockingWorker() {
+        AbstractFilesystem filesystem = mock(AbstractFilesystem.class);
+        when(filesystem.uploadFiles(same(rc), anyList()))
+                .thenAnswer(
+                        invocation -> {
+                            assertFalse(Schedulers.isInNonBlockingThread());
+                            List<Map.Entry<String, byte[]>> files = invocation.getArgument(1);
+                            return List.of(FileUploadResponse.success(files.get(0).getKey()));
+                        });
+        ContextSources sources =
+                ContextSources.empty()
+                        .withSource(
+                                "async",
+                                request ->
+                                        Mono.delay(Duration.ofMillis(10))
+                                                .map(
+                                                        tick -> {
+                                                            assertTrue(
+                                                                    Schedulers
+                                                                            .isInNonBlockingThread());
+                                                            return List.<ContextBlock>of();
+                                                        }),
+                                ContextSourceOptions.defaults());
+        var newest = image();
+        var prepared =
+                prepare(
+                        imageCapBuilder(
+                                CompactionConfig.builder().maxImages(1).triggerMessages(0).build(),
+                                filesystem,
+                                sources),
+                        input(List.of(image(data("image/png", "AQ==")), newest)));
+
+        assertTrue(prepared.messages().get(0).getTextContent().contains("saved to workspace"));
+        assertSame(newest, prepared.messages().get(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedOffloadStillCompactsOriginalImages(boolean invalidBase64) {
+        AbstractFilesystem filesystem = mock(AbstractFilesystem.class);
+        AtomicInteger writes = new AtomicInteger();
+        when(filesystem.uploadFiles(same(rc), anyList()))
+                .thenAnswer(
+                        invocation -> {
+                            List<Map.Entry<String, byte[]>> files = invocation.getArgument(1);
+                            String path = files.get(0).getKey();
+                            return List.of(
+                                    writes.incrementAndGet() == 1
+                                            ? FileUploadResponse.success(path)
+                                            : FileUploadResponse.fail(
+                                                    path, "synthetic write failure"));
+                        });
+        List<Msg> history =
+                List.of(
+                        image(data("image/png", "AQ==")),
+                        image(data("image/png", invalidBase64 ? "!" : "Ag==")),
+                        image());
+        var compacted = List.of(message("compacted"));
+        var seen = new ArrayList<List<Msg>>();
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .maxImages(1)
+                        .triggerMessages(1)
+                        .flushBeforeCompact(false)
+                        .strategy(
+                                request -> {
+                                    seen.add(request.messages());
+                                    return Mono.just(Optional.of(compacted));
+                                })
+                        .build();
+
+        var prepared =
+                prepare(
+                        imageCapBuilder(config, filesystem, ContextSources.empty()),
+                        input(history));
+
+        assertEquals(invalidBase64 ? 1 : 2, writes.get());
+        assertEquals(1, seen.size());
+        for (int i = 0; i < history.size(); i++) assertSame(history.get(i), seen.get(0).get(i));
+        assertEquals(compacted, prepared.messages());
+        assertEquals(compacted, state.contextMutable());
+    }
+
+    @Test
     void aPartialUploadFailureLeavesBothViewsUnchanged() {
         AbstractFilesystem filesystem = mock(AbstractFilesystem.class);
         AtomicInteger writes = new AtomicInteger();
@@ -659,21 +745,24 @@ class HarnessContextBudgetTest {
     }
 
     private HarnessContextBuilder imageCapBuilder(int maxImages, AbstractFilesystem filesystem) {
+        return imageCapBuilder(
+                CompactionConfig.builder()
+                        .maxImages(maxImages)
+                        .triggerMessages(0)
+                        .flushBeforeCompact(false)
+                        .build(),
+                filesystem,
+                ContextSources.empty());
+    }
+
+    private HarnessContextBuilder imageCapBuilder(
+            CompactionConfig config, AbstractFilesystem filesystem, ContextSources sources) {
         return new HarnessContextBuilder(
                 new ContextPolicy(8000, 1, 1, ContextTokenEstimator.approximate(), manifests::add),
-                new CompactionMiddleware(
-                        null,
-                        summary,
-                        CompactionConfig.builder()
-                                .maxImages(maxImages)
-                                .triggerMessages(0)
-                                .flushBeforeCompact(false)
-                                .build(),
-                        null,
-                        false,
-                        null,
-                        filesystem),
-                null);
+                new CompactionMiddleware(null, summary, config, null, false, null, filesystem),
+                null,
+                sources,
+                ContextSelectionPolicy.defaults());
     }
 
     private static DataBlock data(String mediaType, String bytes) {
