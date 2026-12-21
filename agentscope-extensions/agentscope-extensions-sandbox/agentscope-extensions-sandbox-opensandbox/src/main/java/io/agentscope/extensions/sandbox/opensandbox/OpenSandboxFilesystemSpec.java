@@ -82,6 +82,11 @@ public class OpenSandboxFilesystemSpec extends SandboxFilesystemSpec {
         return this;
     }
 
+    public OpenSandboxFilesystemSpec renewalExtendSeconds(int seconds) {
+        options.setRenewalExtendSeconds(seconds);
+        return this;
+    }
+
     public OpenSandboxFilesystemSpec useServerProxy(boolean enabled) {
         options.setUseServerProxy(enabled);
         return this;

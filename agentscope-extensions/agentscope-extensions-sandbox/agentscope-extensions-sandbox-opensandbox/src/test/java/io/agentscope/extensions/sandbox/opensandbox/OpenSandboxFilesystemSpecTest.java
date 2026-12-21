@@ -52,6 +52,7 @@ class OpenSandboxFilesystemSpecTest {
         assertSame(spec, spec.sandboxTimeoutSeconds(901));
         assertSame(spec, spec.readyTimeoutSeconds(41));
         assertSame(spec, spec.requestTimeoutSeconds(42));
+        assertSame(spec, spec.renewalExtendSeconds(600));
         assertSame(spec, spec.useServerProxy(true));
         assertSame(spec, spec.workspaceRoot("/temporary-root"));
         assertSame(spec, spec.workspaceSpec(workspace));
@@ -66,6 +67,7 @@ class OpenSandboxFilesystemSpecTest {
         assertEquals(901, options.getSandboxTimeoutSeconds());
         assertEquals(41, options.getReadyTimeoutSeconds());
         assertEquals(42, options.getRequestTimeoutSeconds());
+        assertEquals(600, options.getRenewalExtendSeconds());
         assertEquals(true, options.isUseServerProxy());
         assertSame(workspace, spec.workspaceSpec());
         assertSame(snapshot, spec.snapshotSpec());

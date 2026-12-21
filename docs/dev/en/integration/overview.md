@@ -54,6 +54,7 @@ Isolated code execution stores. Docker is built-in; the rest are standalone exte
 - [AgentRun (Alibaba Cloud)](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-agentrun`
 - [Daytona](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-daytona`
 - [E2B](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-e2b`
+- [OpenSandbox](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-opensandbox`
 
 ## Memory
 

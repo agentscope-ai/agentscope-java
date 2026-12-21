@@ -54,6 +54,7 @@ en_link: /dev/en/integration/overview
 - [AgentRun（阿里云）](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-agentrun`
 - [Daytona](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-daytona`
 - [E2B](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-e2b`
+- [OpenSandbox](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-opensandbox`
 
 ## 记忆（Memory）
 

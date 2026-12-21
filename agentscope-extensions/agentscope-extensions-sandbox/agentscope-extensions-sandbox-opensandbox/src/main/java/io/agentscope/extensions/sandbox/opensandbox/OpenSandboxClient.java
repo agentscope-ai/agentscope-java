@@ -82,13 +82,17 @@ public class OpenSandboxClient implements SandboxClient<OpenSandboxClientOptions
 
     @Override
     public Sandbox resume(SandboxState state) {
+        return resume(state, null);
+    }
+
+    @Override
+    public Sandbox resume(SandboxState state, OpenSandboxClientOptions options) {
         if (!(state instanceof OpenSandboxState openSandboxState)) {
             throw new IllegalArgumentException(
                     "Expected OpenSandboxState but got "
                             + (state == null ? "null" : state.getClass().getName()));
         }
-        return new OpenSandbox(
-                openSandboxState, OpenSandboxClientOptions.copyOf(defaultOptions), sdk);
+        return new OpenSandbox(openSandboxState, merge(options), sdk);
     }
 
     @Override

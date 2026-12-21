@@ -60,14 +60,32 @@ class OpenSandboxTest {
     }
 
     @Test
-    void failedWorkspaceSetupClosesCreatedHandle() {
+    void failedWorkspaceSetupClosesAndReclaimsCreatedSandbox() throws Exception {
         Fixture fixture = fixture();
         fixture.sdk.handle.nextResult = new ExecResult(9, "", "mkdir failed", false);
 
         assertThrows(SandboxException.WorkspaceStartException.class, fixture.sandbox::start);
 
         assertEquals(1, fixture.sdk.handle.closeCalls);
+        fixture.sandbox.cleanupAfterStartFailure();
+        assertEquals(List.of("created-id"), fixture.sdk.killedIds);
+        assertNull(fixture.state.getSandboxId());
         assertFalse(fixture.state.isWorkspaceRootReady());
+        assertNull(fixture.state.getWorkspaceProjectionHash());
+        assertNull(fixture.state.getProjectedWorkspacePaths());
+    }
+
+    @Test
+    void cleanupAfterStartFailureDoesNotKillPreexistingSandbox() throws Exception {
+        Fixture fixture = fixture();
+        fixture.state.setSandboxId("retained");
+        fixture.sdk.connectFailure = new IOException("connect failed");
+
+        assertThrows(IOException.class, fixture.sandbox::start);
+        fixture.sandbox.cleanupAfterStartFailure();
+
+        assertTrue(fixture.sdk.killedIds.isEmpty());
+        assertEquals("retained", fixture.state.getSandboxId());
     }
 
     @Test
@@ -143,6 +161,20 @@ class OpenSandboxTest {
     }
 
     @Test
+    void recreateAfterNotFoundClearsProjectionMetadata() throws Exception {
+        Fixture fixture = fixture();
+        fixture.state.setSandboxId("gone");
+        fixture.state.setWorkspaceProjectionHash("projection-hash");
+        fixture.state.setProjectedWorkspacePaths(List.of("skills/tool.md"));
+        fixture.sdk.connectFailure = new NotFoundException();
+
+        fixture.sandbox.start();
+
+        assertNull(fixture.state.getWorkspaceProjectionHash());
+        assertNull(fixture.state.getProjectedWorkspacePaths());
+    }
+
+    @Test
     void blankSandboxIdCreatesInsteadOfConnecting() throws Exception {
         Fixture fixture = fixture();
         fixture.state.setSandboxId(" ");
@@ -166,6 +198,8 @@ class OpenSandboxTest {
     @Test
     void shutdownKillsOwnedSandboxByIdAfterHandleWasClosed() throws Exception {
         Fixture fixture = fixture();
+        fixture.state.setWorkspaceProjectionHash("projection-hash");
+        fixture.state.setProjectedWorkspacePaths(List.of("skills/tool.md"));
         fixture.sandbox.start();
 
         fixture.sandbox.stop();
@@ -175,6 +209,8 @@ class OpenSandboxTest {
         assertEquals(List.of("created-id"), fixture.sdk.killedIds);
         assertNull(fixture.state.getSandboxId());
         assertFalse(fixture.state.isWorkspaceRootReady());
+        assertNull(fixture.state.getWorkspaceProjectionHash());
+        assertNull(fixture.state.getProjectedWorkspacePaths());
     }
 
     @Test
@@ -275,7 +311,7 @@ class OpenSandboxTest {
 
         fixture.sandbox.hydrateWorkspace(new ByteArrayInputStream(new byte[] {1, 2, 3}));
 
-        assertTrue(fixture.sdk.handle.commands.stream().anyMatch(c -> c.contains("tar -xf")));
+        assertTrue(fixture.sdk.handle.commands.stream().anyMatch(c -> c.contains("tar -xpf")));
         assertTrue(fixture.sdk.handle.commands.stream().anyMatch(c -> c.contains("rm -f")));
     }
 
@@ -357,7 +393,7 @@ class OpenSandboxTest {
 
         fixture.sandbox.hydrateWorkspace(new ByteArrayInputStream(new byte[] {1}));
 
-        assertTrue(fixture.sdk.handle.commands.stream().anyMatch(c -> c.contains("tar -xf")));
+        assertTrue(fixture.sdk.handle.commands.stream().anyMatch(c -> c.contains("tar -xpf")));
     }
 
     @Test

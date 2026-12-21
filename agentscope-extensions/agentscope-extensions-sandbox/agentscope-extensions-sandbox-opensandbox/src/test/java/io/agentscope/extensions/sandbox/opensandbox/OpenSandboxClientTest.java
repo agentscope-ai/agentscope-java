@@ -204,6 +204,38 @@ class OpenSandboxClientTest {
     }
 
     @Test
+    void resumeCallOptionsOverrideClientDefaults() throws Exception {
+        OpenSandboxClientOptions defaults = new OpenSandboxClientOptions();
+        defaults.setEndpoint("https://default.example.com");
+        defaults.setApiKey("default-key");
+        defaults.setReadyTimeoutSeconds(30);
+        defaults.setRequestTimeoutSeconds(30);
+        defaults.setUseServerProxy(false);
+        RecordingSdk sdk = new RecordingSdk();
+        OpenSandboxClient client = new OpenSandboxClient(defaults, null, sdk);
+        OpenSandboxClientOptions call = new OpenSandboxClientOptions();
+        call.setEndpoint("https://sandbox.example.com:8443");
+        call.setApiKey("call-key");
+        call.setReadyTimeoutSeconds(41);
+        call.setRequestTimeoutSeconds(42);
+        call.setUseServerProxy(true);
+        OpenSandboxState state = new OpenSandboxState();
+        state.setSandboxId("sandbox-existing");
+        state.setWorkspaceSpec(workspace("/resumed"));
+
+        OpenSandbox resumed = (OpenSandbox) client.resume(state, call);
+        resumed.start();
+
+        assertSame(state, resumed.getState());
+        assertEquals("sandbox-existing", sdk.lastConnectedId);
+        assertEquals("https://sandbox.example.com:8443", sdk.lastConnectOptions.getEndpoint());
+        assertEquals("call-key", sdk.lastConnectOptions.getApiKey());
+        assertEquals(41, sdk.lastConnectOptions.getReadyTimeoutSeconds());
+        assertEquals(42, sdk.lastConnectOptions.getRequestTimeoutSeconds());
+        assertTrue(sdk.lastConnectOptions.isUseServerProxy());
+    }
+
+    @Test
     void deleteHandlesNullSuccessAndFailure() throws Exception {
         OpenSandboxClient client = new OpenSandboxClient();
         Sandbox successful = mock(Sandbox.class);
@@ -296,41 +328,47 @@ class OpenSandboxClientTest {
 
     private static final class RecordingSdk implements OpenSandboxSdk {
         private OpenSandboxClientOptions lastOptions;
+        private OpenSandboxClientOptions lastConnectOptions;
+        private String lastConnectedId;
+        private final Handle handle =
+                new Handle() {
+                    @Override
+                    public String id() {
+                        return lastConnectedId != null ? lastConnectedId : "sandbox-created";
+                    }
+
+                    @Override
+                    public ExecResult exec(
+                            String command, String workingDirectory, int timeoutSeconds) {
+                        return new ExecResult(0, "", "", false);
+                    }
+
+                    @Override
+                    public InputStream read(String absolutePath) {
+                        return new ByteArrayInputStream(new byte[0]);
+                    }
+
+                    @Override
+                    public void write(String absolutePath, byte[] content) {}
+
+                    @Override
+                    public void renew(java.time.Duration timeout) {}
+
+                    @Override
+                    public void close() {}
+                };
 
         @Override
         public Handle create(OpenSandboxState state, OpenSandboxClientOptions options) {
             lastOptions = options;
-            return new Handle() {
-                @Override
-                public String id() {
-                    return "sandbox-created";
-                }
-
-                @Override
-                public ExecResult exec(
-                        String command, String workingDirectory, int timeoutSeconds) {
-                    return new ExecResult(0, "", "", false);
-                }
-
-                @Override
-                public InputStream read(String absolutePath) {
-                    return new ByteArrayInputStream(new byte[0]);
-                }
-
-                @Override
-                public void write(String absolutePath, byte[] content) {}
-
-                @Override
-                public void renew(java.time.Duration timeout) {}
-
-                @Override
-                public void close() {}
-            };
+            return handle;
         }
 
         @Override
         public Handle connect(String sandboxId, OpenSandboxClientOptions options) {
-            throw new UnsupportedOperationException();
+            lastConnectOptions = options;
+            lastConnectedId = sandboxId;
+            return handle;
         }
 
         @Override
