@@ -59,7 +59,7 @@ Distinct `SESSION` keys use separate slots, but concurrent calls with the same k
 
 ## Retaining a sandbox between calls
 
-`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Docker, Kubernetes, E2B, and AgentRun support explicitly selecting `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
+`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Docker, Kubernetes, E2B, AgentRun, and OpenSandbox support explicitly selecting `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
 
 ```java
 AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
@@ -244,34 +244,10 @@ Pass the same `externalSandbox` to each agent's `call()`, then `shutdown()` it y
 | **Kubernetes** | Self-hosted K8s; fully based on [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) (SandboxClaim / WarmPool), workspace persistence via PVC (see below) |
 | **Daytona** | Generic managed sandbox HTTP API |
 | **E2B** | Generic managed sandbox + native platform snapshots |
-| **OpenSandbox** | Self-hosted or managed OpenSandbox service with lifecycle, command execution, native file transfer, and Harness snapshots |
+| **OpenSandbox** | Self-hosted or managed sandbox service |
 | **AgentRun** | Aliyun-managed sandbox (Function Compute FC 3.0); per-instance NAS / OSS auto-mount; mainland-China low latency. Treated as a regular `SandboxFilesystemSpec` — full setup details (templates, RAM permissions, NAS-first config) live in the integration docs |
 
 All stores implement the same interface; agent code, toolkit, and `AGENTS.md` don't change.
-
-### OpenSandbox
-
-Add the standalone extension module:
-
-```xml
-<dependency>
-    <groupId>io.agentscope</groupId>
-    <artifactId>agentscope-extensions-sandbox-opensandbox</artifactId>
-    <version>${agentscope.version}</version>
-</dependency>
-```
-
-```java
-new OpenSandboxFilesystemSpec()
-        .endpoint("http://localhost:8080")
-        .apiKey(System.getenv("OPEN_SANDBOX_API_KEY"))
-        .image("ubuntu:22.04")
-        .workspaceRoot("/workspace");
-```
-
-Inject the API key from the environment or external configuration; it is never serialized into sandbox state. The adapter owns sandbox lifecycle, shell commands, and file transfer only. MCP processes and connections remain host-side.
-
-OpenSandbox supports `SandboxReleasePolicy.RETAIN`. Each acquisition of an owned sandbox renews its provider timeout, `stop()` only closes the SDK connection, and `shutdown()` destroys the sandbox. Non-owned (connect-existing) sandboxes are never renewed. Optionally set `renewalExtendSeconds(...)` to declare the OpenSandbox server's renew-on-access policy at creation; this requires server-side renew-on-access support and does not replace the explicit provider-timeout renewal.
 
 ## Runtime image contract
 
@@ -370,7 +346,7 @@ One more reminder: the `SandboxState` identity layer is never optional — in mu
 
 Host-side key files under `workspace/` (`AGENTS.md`, `skills/`, `subagents/`, `knowledge/`) are synced into the sandbox at each start, content-hash-gated — unchanged content is skipped.
 
-To bind a host directory into the sandbox (e.g. a code repo), use `BindMountEntry` (Docker only; for Kubernetes, declare mounts in the cluster-side `SandboxTemplate` pod template instead; managed sandboxes like Daytona / E2B run in the cloud and can't mount your host paths).
+To bind a host directory into the sandbox (e.g. a code repo), use `BindMountEntry` (Docker only; for Kubernetes, declare mounts in the cluster-side `SandboxTemplate` pod template instead; remote sandboxes such as Daytona, E2B, and OpenSandbox cannot mount host paths).
 
 File changes inside the sandbox don't sync back to the host — to retrieve sandbox-produced artifacts, have the agent `read_file` them.
 

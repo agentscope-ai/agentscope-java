@@ -113,6 +113,31 @@ class OpenSandboxTest {
     }
 
     @Test
+    void nonOwnedSandboxNotFoundDoesNotRecreate() {
+        Fixture fixture = fixture();
+        fixture.state.setSandboxId("external");
+        fixture.state.setSandboxOwned(false);
+        fixture.sdk.connectFailure = new NotFoundException();
+
+        assertThrows(NotFoundException.class, fixture.sandbox::start);
+
+        assertEquals(0, fixture.sdk.createCalls);
+        assertEquals("external", fixture.state.getSandboxId());
+    }
+
+    @Test
+    void nonOwnedSandboxWithoutIdDoesNotCreate() {
+        Fixture fixture = fixture();
+        fixture.state.setSandboxId(null);
+        fixture.state.setSandboxOwned(false);
+
+        assertThrows(SandboxException.SandboxConfigurationException.class, fixture.sandbox::start);
+
+        assertEquals(0, fixture.sdk.createCalls);
+        assertNull(fixture.state.getSandboxId());
+    }
+
+    @Test
     void createDoesNotRenewProviderTimeout() throws Exception {
         Fixture fixture = fixture();
 

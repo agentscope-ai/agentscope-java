@@ -67,7 +67,10 @@ public class OpenSandboxClient implements SandboxClient<OpenSandboxClientOptions
         OpenSandboxClientOptions merged = merge(options);
         OpenSandboxState state = new OpenSandboxState();
         state.setSessionId(UUID.randomUUID().toString());
-        state.setWorkspaceSpec(workspaceSpec != null ? workspaceSpec.copy() : new WorkspaceSpec());
+        WorkspaceSpec effectiveWorkspaceSpec =
+                workspaceSpec != null ? workspaceSpec.copy() : new WorkspaceSpec();
+        requireAbsoluteWorkspaceRoot(effectiveWorkspaceSpec.getRoot());
+        state.setWorkspaceSpec(effectiveWorkspaceSpec);
         state.setImage(merged.getImage());
         state.setEntrypoint(merged.getEntrypoint());
         state.setResourceLimits(merged.getResourceLimits());
@@ -92,7 +95,16 @@ public class OpenSandboxClient implements SandboxClient<OpenSandboxClientOptions
                     "Expected OpenSandboxState but got "
                             + (state == null ? "null" : state.getClass().getName()));
         }
-        return new OpenSandbox(openSandboxState, merge(options), sdk);
+        OpenSandboxClientOptions merged = merge(options);
+        requireAbsoluteWorkspaceRoot(
+                openSandboxState.getWorkspaceSpec() == null
+                        ? null
+                        : openSandboxState.getWorkspaceSpec().getRoot());
+        if (options == null || !options.isSandboxTimeoutSecondsSet()) {
+            merged.setSandboxTimeoutSeconds(openSandboxState.getSandboxTimeoutSeconds());
+        }
+        openSandboxState.setSandboxTimeoutSeconds(merged.getSandboxTimeoutSeconds());
+        return new OpenSandbox(openSandboxState, merged, sdk);
     }
 
     @Override
@@ -189,5 +201,15 @@ public class OpenSandboxClient implements SandboxClient<OpenSandboxClientOptions
             merged.setUseServerProxy(call.isUseServerProxy());
         }
         return merged;
+    }
+
+    static void requireAbsoluteWorkspaceRoot(String workspaceRoot) {
+        if (workspaceRoot == null
+                || workspaceRoot.isBlank()
+                || !workspaceRoot.strip().startsWith("/")) {
+            throw new SandboxException.SandboxConfigurationException(
+                    "OpenSandbox workspaceRoot must be an absolute in-sandbox path but was: "
+                            + workspaceRoot);
+        }
     }
 }

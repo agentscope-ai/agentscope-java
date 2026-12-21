@@ -61,6 +61,12 @@ public class OpenSandbox extends AbstractBaseSandbox implements SandboxFileTrans
     @Override
     protected void doPrepareSandbox() throws Exception {
         sandboxCreatedDuringStart = null;
+        if (WorkspaceMountSupport.hasBindMounts(state.getWorkspaceSpec())) {
+            log.warn(
+                    "[sandbox-opensandbox] WorkspaceSpec contains bind_mount entries; "
+                            + "OpenSandbox does not apply host bind mounts, so paths are not"
+                            + " mounted.");
+        }
         ensureSandbox();
     }
 
@@ -230,6 +236,10 @@ public class OpenSandbox extends AbstractBaseSandbox implements SandboxFileTrans
             return;
         }
         if (isBlank(state.getSandboxId())) {
+            if (!state.isSandboxOwned()) {
+                throw new SandboxException.SandboxConfigurationException(
+                        "Non-owned OpenSandbox state requires a sandbox id");
+            }
             createSandbox();
             return;
         }
@@ -238,6 +248,9 @@ public class OpenSandbox extends AbstractBaseSandbox implements SandboxFileTrans
             connected = sdk.connect(state.getSandboxId(), options);
         } catch (Exception error) {
             if (!sdk.isNotFound(error)) {
+                throw error;
+            }
+            if (!state.isSandboxOwned()) {
                 throw error;
             }
             invalidateWorkspaceMetadata();

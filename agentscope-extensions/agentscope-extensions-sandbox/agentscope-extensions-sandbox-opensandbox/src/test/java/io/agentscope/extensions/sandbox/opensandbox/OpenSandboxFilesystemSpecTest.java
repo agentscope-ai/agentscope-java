@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.agentscope.harness.agent.sandbox.SandboxClient;
+import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.NoopSnapshotSpec;
 import java.util.List;
@@ -82,5 +83,22 @@ class OpenSandboxFilesystemSpecTest {
         assertSame(client, spec.createClient());
         assertThrows(IllegalArgumentException.class, () -> spec.cpu(" "));
         assertThrows(IllegalArgumentException.class, () -> spec.memory(null));
+    }
+
+    @Test
+    void workspaceRootMustBeAbsolute() {
+        OpenSandboxFilesystemSpec spec = new OpenSandboxFilesystemSpec();
+        WorkspaceSpec invalidRoot = new WorkspaceSpec();
+        invalidRoot.setRoot("relative-workspace");
+
+        assertThrows(
+                SandboxException.SandboxConfigurationException.class,
+                () -> spec.workspaceRoot("relative"));
+        assertThrows(
+                SandboxException.SandboxConfigurationException.class,
+                () -> spec.workspaceRoot(null));
+        assertThrows(
+                SandboxException.SandboxConfigurationException.class,
+                () -> spec.workspaceSpec(invalidRoot));
     }
 }

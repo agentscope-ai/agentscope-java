@@ -93,11 +93,15 @@ public class OpenSandboxFilesystemSpec extends SandboxFilesystemSpec {
     }
 
     public OpenSandboxFilesystemSpec workspaceRoot(String workspaceRoot) {
+        OpenSandboxClient.requireAbsoluteWorkspaceRoot(workspaceRoot);
         defaultWorkspaceSpec.setRoot(workspaceRoot);
         return this;
     }
 
     public OpenSandboxFilesystemSpec workspaceSpec(WorkspaceSpec workspaceSpec) {
+        if (workspaceSpec != null) {
+            OpenSandboxClient.requireAbsoluteWorkspaceRoot(workspaceSpec.getRoot());
+        }
         this.defaultWorkspaceSpec = workspaceSpec;
         return this;
     }

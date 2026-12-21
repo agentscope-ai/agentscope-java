@@ -44,6 +44,8 @@ import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshot;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -216,6 +218,7 @@ class OpenSandboxClientTest {
         OpenSandboxClientOptions call = new OpenSandboxClientOptions();
         call.setEndpoint("https://sandbox.example.com:8443");
         call.setApiKey("call-key");
+        call.setSandboxTimeoutSeconds(901);
         call.setReadyTimeoutSeconds(41);
         call.setRequestTimeoutSeconds(42);
         call.setUseServerProxy(true);
@@ -228,11 +231,51 @@ class OpenSandboxClientTest {
 
         assertSame(state, resumed.getState());
         assertEquals("sandbox-existing", sdk.lastConnectedId);
+        assertEquals(901, state.getSandboxTimeoutSeconds());
+        assertEquals(List.of(Duration.ofSeconds(901)), sdk.renewedTimeouts);
         assertEquals("https://sandbox.example.com:8443", sdk.lastConnectOptions.getEndpoint());
         assertEquals("call-key", sdk.lastConnectOptions.getApiKey());
         assertEquals(41, sdk.lastConnectOptions.getReadyTimeoutSeconds());
         assertEquals(42, sdk.lastConnectOptions.getRequestTimeoutSeconds());
         assertTrue(sdk.lastConnectOptions.isUseServerProxy());
+    }
+
+    @Test
+    void resumeWithoutCallTimeoutKeepsPersistedTimeout() throws Exception {
+        OpenSandboxClientOptions defaults = new OpenSandboxClientOptions();
+        defaults.setSandboxTimeoutSeconds(600);
+        RecordingSdk sdk = new RecordingSdk();
+        OpenSandboxClient client = new OpenSandboxClient(defaults, null, sdk);
+        OpenSandboxState state = new OpenSandboxState();
+        state.setSandboxId("sandbox-existing");
+        state.setSandboxTimeoutSeconds(901);
+        state.setWorkspaceSpec(workspace("/resumed"));
+
+        OpenSandbox resumed = (OpenSandbox) client.resume(state);
+        resumed.start();
+
+        assertEquals(901, state.getSandboxTimeoutSeconds());
+        assertEquals(List.of(Duration.ofSeconds(901)), sdk.renewedTimeouts);
+    }
+
+    @Test
+    void createRejectsRelativeWorkspaceRoot() {
+        OpenSandboxClient client = new OpenSandboxClient();
+
+        assertThrows(
+                SandboxException.SandboxConfigurationException.class,
+                () -> client.create(workspace("relative-workspace"), null, null));
+    }
+
+    @Test
+    void resumeRejectsMissingWorkspaceRoot() {
+        OpenSandboxClient client = new OpenSandboxClient();
+        OpenSandboxState state = new OpenSandboxState();
+        state.setSandboxId("sandbox-existing");
+        state.setWorkspaceSpec(workspace(null));
+
+        assertThrows(
+                SandboxException.SandboxConfigurationException.class, () -> client.resume(state));
     }
 
     @Test
@@ -330,6 +373,7 @@ class OpenSandboxClientTest {
         private OpenSandboxClientOptions lastOptions;
         private OpenSandboxClientOptions lastConnectOptions;
         private String lastConnectedId;
+        private final List<Duration> renewedTimeouts = new ArrayList<>();
         private final Handle handle =
                 new Handle() {
                     @Override
@@ -352,7 +396,9 @@ class OpenSandboxClientTest {
                     public void write(String absolutePath, byte[] content) {}
 
                     @Override
-                    public void renew(java.time.Duration timeout) {}
+                    public void renew(Duration timeout) {
+                        renewedTimeouts.add(timeout);
+                    }
 
                     @Override
                     public void close() {}
