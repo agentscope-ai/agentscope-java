@@ -153,10 +153,10 @@ class PostgresBaseStoreTest {
     }
 
     @Test
-    void initializeSchemaDefaultDoesNotCreateTable() throws SQLException {
+    void initializeSchemaDefaultDoesNotBorrowConnection() throws SQLException {
         PostgresBaseStore store = PostgresBaseStore.builder(dataSource).build();
         assertNotNull(store);
-        verify(connection, org.mockito.Mockito.never()).createStatement();
+        verify(dataSource, never()).getConnection();
     }
 
     @Test
@@ -170,8 +170,7 @@ class PostgresBaseStoreTest {
                         org.mockito.ArgumentMatchers.contains("CREATE TABLE agentscope_store"));
         verify(statement)
                 .executeUpdate(
-                        "CREATE INDEX \"agentscope_store_key_prefix_idx\" ON"
-                                + " agentscope_store (namespace_path, item_key COLLATE"
+                        "CREATE INDEX ON agentscope_store (namespace_path, item_key COLLATE"
                                 + " pg_catalog.\"C\")");
         verify(connection).commit();
     }
@@ -444,6 +443,19 @@ class PostgresBaseStoreTest {
         when(statement.executeQuery(anyString())).thenReturn(encoding);
         when(encoding.next()).thenReturn(true);
         when(encoding.getBoolean(1)).thenReturn(utf8);
+    }
+
+    @Test
+    void batchRejectsInvalidKeysBeforeReading() throws SQLException {
+        PostgresBaseStore store = PostgresBaseStore.builder(dataSource).build();
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> store.getMany(List.of("ns"), Arrays.asList("valid", null)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> store.getMany(List.of("ns"), List.of("valid", "")));
+        verify(dataSource, never()).getConnection();
     }
 
     @Test

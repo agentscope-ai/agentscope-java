@@ -132,21 +132,6 @@ public class InMemoryStore implements BaseStore {
     }
 
     @Override
-    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
-        if (keys == null || keys.isEmpty()) {
-            return List.of();
-        }
-        List<StoreItem> result = new ArrayList<>(keys.size());
-        for (String key : keys) {
-            StoreItem item = store.get(new NamespaceKey(namespace, key));
-            if (item != null) {
-                result.add(item);
-            }
-        }
-        return result;
-    }
-
-    @Override
     public void delete(List<String> namespace, String key) {
         store.remove(new NamespaceKey(namespace, key));
     }

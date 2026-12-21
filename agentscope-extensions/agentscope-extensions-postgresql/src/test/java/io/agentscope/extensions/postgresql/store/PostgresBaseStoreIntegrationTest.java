@@ -212,34 +212,73 @@ class PostgresBaseStoreIntegrationTest {
     }
 
     @Test
+    void implicitInitializationCreatesTableInTheFirstSchema() throws Exception {
+        String laterSchema = schema + "_later";
+        execute("CREATE SCHEMA " + laterSchema);
+        try {
+            execute("CREATE TABLE " + laterSchema + ".agentscope_store (sentinel int)");
+            dataSource.setCurrentSchema(schema + "," + laterSchema);
+            var store = PostgresBaseStore.builder(dataSource).initializeSchema(true).build();
+            assertEquals(2, indexCount("agentscope_store"));
+            store.put(NAMESPACE, "notes", Map.of("v", 1));
+            assertEquals(List.of("notes"), store.listKeys(NAMESPACE, "no", 10, 0));
+        } finally {
+            execute("DROP SCHEMA " + laterSchema + " CASCADE");
+        }
+    }
+
+    @Test
+    void initializationCreatesAnIndexAfterTheOldStoreIsRenamed() throws Exception {
+        createLegacyTable();
+        execute("CREATE INDEX \"" + INDEX + "\" ON " + qualifiedTable + " (namespace_path)");
+        execute("ALTER TABLE " + qualifiedTable + " RENAME TO old_store");
+        storeBuilder(dataSource).initializeSchema(true).build();
+        assertEquals(2, indexCount());
+        assertEquals(2, indexCount("old_store"));
+    }
+
+    @Test
+    void nameKeyBatchMatchesPointReads() throws Exception {
+        createLegacyTable();
+        execute("ALTER TABLE " + qualifiedTable + " ALTER COLUMN item_key TYPE name");
+        dataSource.setStringType("unspecified");
+        var store = storeBuilder(dataSource).build();
+        String key = "a".repeat(63);
+        String alias = key + "z";
+        store.put(NAMESPACE, key, Map.of("v", 1));
+        var exact = store.get(NAMESPACE, key);
+        var truncated = store.get(NAMESPACE, alias);
+        assertEquals(new StoreItem(alias, Map.of("v", 1), 1L), truncated);
+        assertEquals(
+                List.of(truncated, exact, truncated),
+                store.getMany(NAMESPACE, List.of(alias, "miss", key, alias)));
+    }
+
+    @Test
     void failedIndexCreationRollsBackTheNewTable() throws Exception {
-        String conflictingTable = schema + ".\"" + INDEX + "\"";
-        execute("CREATE TABLE " + conflictingTable + " (id int)");
+        try (var c = dataSource.getConnection()) {
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> storeBuilder(sourceWithFailingIndex(c)).initializeSchema(true).build());
+        }
 
-        assertThrows(
-                IllegalStateException.class,
-                () -> storeBuilder(dataSource).initializeSchema(true).build());
         assertEquals(0, indexCount());
-
-        execute("DROP TABLE " + conflictingTable);
         storeBuilder(dataSource).initializeSchema(true).build();
         assertEquals(2, indexCount());
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void initializationPreservesTheCallersTransaction(boolean indexConflict) throws Exception {
-        if (indexConflict) {
-            execute("CREATE TABLE " + schema + ".\"" + INDEX + "\" (id int)");
-        }
+    void initializationPreservesTheCallersTransaction(boolean indexFailure) throws Exception {
         String marker = schema + ".caller_marker";
         execute("CREATE TABLE " + marker + " (id int)");
         try (var c = dataSource.getConnection();
                 var st = c.createStatement()) {
             c.setAutoCommit(false);
             st.executeUpdate("INSERT INTO " + marker + " VALUES (1)");
-            var builder = storeBuilder(borrowedSource(c)).initializeSchema(true);
-            if (indexConflict) {
+            var source = indexFailure ? sourceWithFailingIndex(c) : borrowedSource(c);
+            var builder = storeBuilder(source).initializeSchema(true);
+            if (indexFailure) {
                 assertThrows(IllegalStateException.class, builder::build);
             } else {
                 builder.build();
@@ -272,6 +311,28 @@ class PostgresBaseStoreIntegrationTest {
                 assertTrue(rs.next());
             }
         }
+    }
+
+    private static DataSource sourceWithFailingIndex(Connection c) throws SQLException {
+        var source = borrowedSource(c);
+        var borrowed = source.getConnection();
+        doAnswer(
+                        call -> {
+                            var real = c.createStatement();
+                            var intercepted = mock(Statement.class, delegatesTo(real));
+                            doAnswer(
+                                            failure ->
+                                                    real.executeUpdate(
+                                                            "CREATE INDEX ON missing_table (id)"))
+                                    .when(intercepted)
+                                    .executeUpdate(
+                                            org.mockito.ArgumentMatchers.startsWith(
+                                                    "CREATE INDEX ON "));
+                            return intercepted;
+                        })
+                .when(borrowed)
+                .createStatement();
+        return source;
     }
 
     private static DataSource borrowedSource(Connection c) throws SQLException {
@@ -314,6 +375,38 @@ class PostgresBaseStoreIntegrationTest {
         assertEquals(
                 unspecifiedStrings ? List.of(alias, beta, exact, alias) : List.of(beta, exact),
                 store.getMany(NAMESPACE, List.of("a%0", "Beta", "missing", "A%0", "a%0")));
+    }
+
+    @Test
+    void batchReadDetectsCitextWhenTableIsCreatedAfterConstruction() throws Exception {
+        try (var c = dataSource.getConnection();
+                var st = c.createStatement();
+                var rs = st.executeQuery("SELECT to_regtype('citext') IS NOT NULL")) {
+            assumeTrue(rs.next() && rs.getBoolean(1), "fixture has no citext extension");
+        }
+        dataSource.setStringType("unspecified");
+        var store = storeBuilder(dataSource).build();
+        assertThrows(IllegalStateException.class, () -> store.getMany(NAMESPACE, List.of("notes")));
+        execute("CREATE TABLE " + qualifiedTable + " ()");
+        assertThrows(IllegalStateException.class, () -> store.getMany(NAMESPACE, List.of("notes")));
+        execute("DROP TABLE " + qualifiedTable);
+        createLegacyTable();
+        execute("ALTER TABLE " + qualifiedTable + " ALTER COLUMN item_key TYPE citext");
+        store.put(NAMESPACE, "Notes", Map.of("v", 1));
+
+        String searchPath = dataSource.getCurrentSchema();
+        dataSource.setCurrentSchema(schema);
+        try {
+            // Resolve the type with the extension schema off the search path.
+            var exact = new StoreItem("Notes", Map.of("v", 1), 1L);
+            assertEquals(List.of(exact), store.getMany(NAMESPACE, List.of("Notes")));
+        } finally {
+            dataSource.setCurrentSchema(searchPath);
+        }
+
+        var alias = store.get(NAMESPACE, "notes");
+        assertEquals(new StoreItem("notes", Map.of("v", 1), 1L), alias);
+        assertEquals(List.of(alias), store.getMany(NAMESPACE, List.of("notes")));
     }
 
     @Test

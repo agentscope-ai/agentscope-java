@@ -16,7 +16,9 @@
 package io.agentscope.harness.agent.filesystem.remote.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -26,6 +28,18 @@ import org.junit.jupiter.api.Test;
  * different tuples share one slot.
  */
 class InMemoryStoreNamespaceTest {
+
+    @Test
+    void batchReadsKeepValidEmptyKeysAndRejectNullElements() {
+        InMemoryStore store = new InMemoryStore();
+        List<String> namespace = List.of("ws");
+        store.put(namespace, "", Map.of("content", "empty key"));
+
+        assertEquals(List.of(store.get(namespace, "")), store.getMany(namespace, List.of("")));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> store.getMany(namespace, Arrays.asList("", null)));
+    }
 
     @Test
     void namespaceIsComparedComponentByComponent() {

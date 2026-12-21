@@ -58,6 +58,7 @@ class SqliteJdbcStoreTest {
 
     @Test
     void searchDoesNotPassRawNamespaceToLegacyLikeOverride() {
+        var dataSource = dataSource();
         var dialect =
                 new SqliteJdbcStoreDialect() {
                     @Override
@@ -67,7 +68,7 @@ class SqliteJdbcStoreTest {
                                 + " ORDER BY item_key LIMIT ? OFFSET ?";
                     }
                 };
-        var store = JdbcStore.builder(dataSource()).dialect(dialect).initializeSchema(true).build();
+        var store = JdbcStore.builder(dataSource).dialect(dialect).initializeSchema(true).build();
         var namespace = List.of("shared%_");
         store.put(namespace, "wanted", Map.of());
         store.put(List.of("sharedother"), "other", Map.of());
@@ -77,6 +78,23 @@ class SqliteJdbcStoreTest {
                 List.of("wanted"),
                 store.search(namespace, 1, 0).stream().map(StoreItem::key).toList());
         assertEquals(List.of(), store.search(namespace, 1, 1));
+
+        var migratedDialect =
+                new SqliteJdbcStoreDialect() {
+                    @Override
+                    public String getSearchExactSql() {
+                        return "SELECT item_key, value_json, version FROM %s"
+                                + " WHERE namespace_path = ? AND version > 1"
+                                + " ORDER BY item_key LIMIT ? OFFSET ?";
+                    }
+                };
+        var migrated = JdbcStore.builder(dataSource).dialect(migratedDialect).build();
+        assertEquals(List.of(), migrated.search(namespace, 10, 0));
+        migrated.put(namespace, "wanted", Map.of());
+        migrated.put(List.of("sharedother"), "other", Map.of());
+        assertEquals(
+                List.of("wanted"),
+                migrated.search(namespace, 10, 0).stream().map(StoreItem::key).toList());
     }
 
     @Test

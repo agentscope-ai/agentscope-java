@@ -121,10 +121,9 @@ public class JdbcStore implements BaseStore {
     }
 
     private void initializeSchema() {
-        String ddl = String.format(dialect.getCreateTableSql(), tableName);
         try (Connection c = dataSource.getConnection();
                 Statement st = c.createStatement()) {
-            st.executeUpdate(ddl);
+            dialect.initializeSchema(st, tableName);
         } catch (SQLException e) {
             throw new IllegalStateException(
                     "Failed to initialize JdbcStore schema for table " + tableName, e);
@@ -292,14 +291,16 @@ public class JdbcStore implements BaseStore {
         if (keys == null || keys.isEmpty()) {
             return List.of();
         }
+        for (String key : keys) {
+            validateKey(key);
+        }
         Boolean pointReads = pointReadsForBatch;
         if (pointReads == null) {
             pointReads = dialect.requiresPointReadsForBatch(dataSource, tableName);
             pointReadsForBatch = pointReads;
         }
         if (pointReads) {
-            return BaseStore.super.getMany(
-                    namespace, keys.stream().filter(key -> key != null && !key.isEmpty()).toList());
+            return BaseStore.super.getMany(namespace, keys);
         }
         List<StoreItem> result = new ArrayList<>(keys.size());
         for (List<String> batch : KeyBatches.of(keys)) {

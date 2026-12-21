@@ -111,10 +111,10 @@ public interface BaseStore {
      * Lists the keys of this namespace under a prefix in stable backend order.
      *
      * <p>Override this when the store can scan by key prefix (sorted set, composite primary key,
-     * object-store listing). The default walks {@link #search}, so it still reads every value in
-     * the namespace before filtering. Keys from child namespaces are not returned: they are not
-     * addressable as bare keys in this namespace. Pagination follows the backend order
-     * (generally ascending key order; legacy layouts can document a different order).
+     * object-store listing). The default reads values from {@link #search} before filtering. It
+     * expects consecutive pages of results and an empty page at the end; a nonempty page may be
+     * shorter than requested. Stores whose search offset counts entries omitted from the response
+     * must override this method. Pagination follows the backend order and namespace layout.
      *
      * @param namespace hierarchical namespace path
      * @param prefix key prefix; empty lists the whole namespace
@@ -130,8 +130,12 @@ public interface BaseStore {
         int skip = Math.max(offset, 0);
         List<String> result = new ArrayList<>();
         final int pageSize = 100;
-        for (int rawOffset = 0; ; rawOffset += pageSize) {
+        int rawOffset = 0;
+        while (true) {
             List<StoreItem> page = search(namespace, pageSize, rawOffset);
+            if (page.isEmpty()) {
+                return result;
+            }
             for (StoreItem item : page) {
                 String key = item.key();
                 if (key == null || !key.startsWith(effectivePrefix)) {
@@ -146,37 +150,31 @@ public interface BaseStore {
                     return result;
                 }
             }
-            if (page.size() < pageSize) {
-                return result;
-            }
+            rawOffset = Math.addExact(rawOffset, page.size());
         }
-    }
-
-    /**
-     * Whether this store normalizes key shape, so {@code "/memory/a"} and {@code "memory/a"} name
-     * the same item. Callers that otherwise probe both shapes need only one scan when it returns
-     * {@code true}.
-     *
-     * @return {@code true} when leading slashes are stripped before a key is stored
-     */
-    default boolean normalizesKeys() {
-        return false;
     }
 
     /**
      * Fetches several items in one call, so a caller holding a candidate set from {@link
      * #listKeys} does not pay one round trip per key.
      *
-     * <p>The result keeps the order of {@code keys} and skips keys that are not in the store.
-     * Override this when the store has a batch read (pipeline, {@code IN (...)}).
+     * <p>The result keeps request order and duplicates, and skips keys that are not in the store.
+     * A null or empty list returns no items. Each element must be non-null and satisfy the same
+     * key restrictions as {@link #get}. Override this when the store has a batch read.
      *
      * @param namespace hierarchical namespace path
      * @param keys keys to fetch, in the order they should be returned
      * @return the items that exist, in the requested order
+     * @throws IllegalArgumentException if a key is null or violates the store's key restrictions
      */
     default List<StoreItem> getMany(List<String> namespace, List<String> keys) {
         if (keys == null || keys.isEmpty()) {
             return List.of();
+        }
+        for (String key : keys) {
+            if (key == null) {
+                throw new IllegalArgumentException("key must not be null");
+            }
         }
         List<StoreItem> result = new ArrayList<>(keys.size());
         for (String key : keys) {

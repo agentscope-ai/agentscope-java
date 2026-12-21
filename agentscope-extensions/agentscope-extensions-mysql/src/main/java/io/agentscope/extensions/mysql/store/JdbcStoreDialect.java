@@ -22,6 +22,7 @@ import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -67,6 +68,11 @@ public interface JdbcStoreDialect {
      * @return CREATE TABLE statement; must use {@code %s} for the table name
      */
     String getCreateTableSql();
+
+    /** Initializes the store table with the dialect's reference DDL by default. */
+    default void initializeSchema(Statement statement, String tableName) throws SQLException {
+        statement.executeUpdate(String.format(getCreateTableSql(), tableName));
+    }
 
     /**
      * Returns the SQL to insert-or-update an item, incrementing {@code version} on update.

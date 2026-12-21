@@ -20,6 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 
 import java.util.List;
 import java.util.Map;
@@ -147,6 +150,23 @@ class BaseStoreContractTest {
         assertEquals(List.of("f2", "f3"), store.listKeys(ns, "f", 2, 2));
         assertEquals(List.of("f3", "f4"), store.listKeys(ns, "f", 2, 3));
         assertEquals(List.of(), store.listKeys(ns, "f", 2, 10));
+    }
+
+    @Test
+    void defaultListKeysKeepsReadingAfterAShortPage() {
+        BaseStore store = mock(BaseStore.class, CALLS_REAL_METHODS);
+        List<String> ns = List.of("ws");
+        doReturn(
+                        List.of(
+                                new StoreItem("other", Map.of(), 1),
+                                new StoreItem("notes/a", Map.of(), 1)))
+                .when(store)
+                .search(ns, 100, 0);
+        doReturn(List.of(new StoreItem("notes/b", Map.of(), 1))).when(store).search(ns, 100, 2);
+        doReturn(List.of()).when(store).search(ns, 100, 3);
+
+        assertEquals(List.of("notes/b"), store.listKeys(ns, "notes/", 1, 1));
+        assertEquals(List.of("notes/a", "notes/b"), store.listKeys(ns, "notes/", 10, 0));
     }
 
     @Test

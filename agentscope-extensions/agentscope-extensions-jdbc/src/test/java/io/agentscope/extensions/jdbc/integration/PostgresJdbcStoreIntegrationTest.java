@@ -17,6 +17,7 @@ package io.agentscope.extensions.jdbc.integration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -53,6 +54,30 @@ class PostgresJdbcStoreIntegrationTest {
 
     private static final List<String> NAMESPACE = List.of("ws");
     private static final String TABLE = "workspace_store";
+
+    @Test
+    void fixedWidthKeyBatchMatchesPointReads() throws SQLException {
+        var ds = new PGSimpleDataSource();
+        ds.setUrl(System.getenv("AGENTSCOPE_TEST_POSTGRES_URL"));
+        String schema = "jdbc_test_" + UUID.randomUUID().toString().replace("-", "");
+        execute(ds, "CREATE SCHEMA " + schema);
+        ds.setCurrentSchema(schema);
+        try {
+            open(ds, true);
+            execute(ds, "ALTER TABLE " + TABLE + " ALTER COLUMN item_key TYPE char(4)");
+            ds.setStringType("unspecified");
+            var store = open(ds, false);
+            store.put(NAMESPACE, "a", Map.of("v", 1));
+            var exact = store.get(NAMESPACE, "a");
+            var padded = store.get(NAMESPACE, "a ");
+            assertEquals(new StoreItem("a ", Map.of("v", 1), 1L), padded);
+            assertEquals(
+                    List.of(padded, exact, padded),
+                    store.getMany(NAMESPACE, List.of("a ", "miss", "a", "a ")));
+        } finally {
+            execute(ds, "DROP SCHEMA " + schema + " CASCADE");
+        }
+    }
 
     @ParameterizedTest
     @CsvSource({
@@ -109,15 +134,30 @@ class PostgresJdbcStoreIntegrationTest {
             assertEquals(beta, store.get(NAMESPACE, "Beta"));
             assertNull(store.get(NAMESPACE, "missing"));
             assertEquals(aliasesMatch ? alias : null, store.get(NAMESPACE, "a%0"));
+            if (citext
+                    && stringType.equals("unspecified")
+                    && queryMode == PreferQueryMode.EXTENDED) {
+                ds.setCurrentSchema(schema);
+                try {
+                    assertEquals(List.of(exact), store.getMany(NAMESPACE, List.of("A%0")));
+                } finally {
+                    ds.setCurrentSchema(schema + ",public");
+                }
+            }
             assertEquals(List.of(), store.getMany(NAMESPACE, null));
             assertEquals(List.of(), store.getMany(NAMESPACE, List.of()));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> store.getMany(NAMESPACE, Arrays.asList("Beta", null)));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> store.getMany(NAMESPACE, List.of("Beta", "")));
             assertEquals(
                     aliasesMatch
                             ? List.of(alias, beta, exact, alias, beta)
                             : List.of(beta, exact, beta),
                     store.getMany(
-                            NAMESPACE,
-                            Arrays.asList("a%0", "Beta", null, "missing", "A%0", "a%0", "Beta")));
+                            NAMESPACE, List.of("a%0", "Beta", "missing", "A%0", "a%0", "Beta")));
         } finally {
             execute(ds, "DROP SCHEMA " + schema + " CASCADE");
         }
@@ -133,22 +173,46 @@ class PostgresJdbcStoreIntegrationTest {
         execute(ds, "CREATE SCHEMA " + schema);
         ds.setCurrentSchema(schema + ",public");
         try {
-            open(ds, true);
             if (citext) {
                 try (var c = ds.getConnection();
                         var st = c.createStatement();
                         var row = st.executeQuery("SELECT to_regtype('citext') IS NOT NULL")) {
                     assumeTrue(row.next() && row.getBoolean(1), "fixture has no citext extension");
                 }
-                execute(ds, "ALTER TABLE " + TABLE + " ALTER COLUMN item_key TYPE citext");
+                execute(
+                        ds,
+                        """
+                        CREATE TABLE %s (
+                            namespace_path VARCHAR(2048) NOT NULL,
+                            item_key citext NOT NULL,
+                            value_json TEXT NOT NULL,
+                            version BIGINT NOT NULL,
+                            updated_at BIGINT NOT NULL,
+                            PRIMARY KEY (namespace_path, item_key)
+                        )
+                        """
+                                .formatted(TABLE));
+                open(ds, true);
+                try (var c = ds.getConnection();
+                        var st = c.createStatement();
+                        var row =
+                                st.executeQuery(
+                                        "SELECT count(*) FROM pg_catalog.pg_index"
+                                                + " WHERE indrelid = '"
+                                                + TABLE
+                                                + "'::regclass"
+                                                + " AND indexprs IS NOT NULL")) {
+                    row.next();
+                    assertEquals(0, row.getInt(1), "existing table must use explicit migration");
+                }
+                execute(
+                        ds,
+                        "CREATE INDEX ON "
+                                + TABLE
+                                + " (namespace_path, (item_key::text) COLLATE pg_catalog.\"C\")");
+            } else {
+                open(ds, true);
             }
-            execute(
-                    ds,
-                    "CREATE INDEX "
-                            + TABLE
-                            + "_key_prefix_idx ON "
-                            + TABLE
-                            + " (namespace_path, (item_key::text) COLLATE pg_catalog.\"C\")");
             execute(
                     ds,
                     "INSERT INTO "
@@ -192,9 +256,6 @@ class PostgresJdbcStoreIntegrationTest {
 
                 assertEquals(expected, preparedStore.listKeys(NAMESPACE, prefix, 2, 0));
                 JsonNode plan = explainGenericListKeysPlan(statement);
-                assertTrue(
-                        plan.findValuesAsText("Index Name").contains(TABLE + "_key_prefix_idx"),
-                        plan::toPrettyString);
                 assertTrue(
                         plan.findValuesAsText("Index Cond").stream()
                                 .map(cond -> cond.replaceAll("[()]|::text", ""))

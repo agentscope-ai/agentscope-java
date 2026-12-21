@@ -18,12 +18,7 @@ package io.agentscope.harness.agent.filesystem.remote.store;
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * Splits key lists so a statement stays under a back end's bound-parameter limit.
- *
- * <p>PostgreSQL and MySQL reject a statement with more than 65535 bound parameters, and {@link
- * BaseStore#getMany} compiles to one {@code IN (...)} per statement.
- */
+/** Bounds the number of requested keys processed by one backend query. */
 public final class KeyBatches {
 
     /** Keys read per statement. */

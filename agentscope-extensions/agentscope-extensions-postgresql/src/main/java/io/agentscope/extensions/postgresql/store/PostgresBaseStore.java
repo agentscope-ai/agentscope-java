@@ -21,7 +21,6 @@ import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -32,10 +31,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.UUID;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
@@ -104,9 +101,6 @@ public class PostgresBaseStore implements BaseStore {
     public static final String DEFAULT_TABLE_NAME = "agentscope_store";
 
     private static final Pattern VALID_IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
-    private static final int MAX_IDENTIFIER_LENGTH = 63;
-    private static final String PREFIX_INDEX_SUFFIX = "_key_prefix_idx";
-
     private static final String CREATE_TABLE_SQL =
             """
             CREATE TABLE %s (
@@ -120,20 +114,27 @@ public class PostgresBaseStore implements BaseStore {
             """;
 
     private static final String CREATE_PREFIX_INDEX_SQL =
-            "CREATE INDEX \"%s\" ON %s (namespace_path, item_key COLLATE pg_catalog.\"C\")";
+            "CREATE INDEX ON %s (namespace_path, item_key COLLATE pg_catalog.\"C\")";
 
     private static final String TABLE_STATUS_SQL =
             """
-            WITH store_table AS (SELECT pg_catalog.to_regclass(?) AS relation)
+            WITH store_table AS (
+                SELECT CASE WHEN ? THEN pg_catalog.quote_ident(pg_catalog.current_schema())
+                    || '.' || ? ELSE ? END AS table_name
+            ), resolved AS (
+                SELECT table_name, pg_catalog.to_regclass(table_name) AS relation FROM store_table
+            )
             SELECT relation IS NOT NULL,
                    pg_catalog.to_regnamespace(?) IS NOT NULL,
-                   EXISTS (
-                       SELECT 1 FROM pg_catalog.pg_attribute AS a
-                       JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
+                   (
+                       SELECT a.atttypid IN ('pg_catalog.varchar'::pg_catalog.regtype,
+                                             'pg_catalog.text'::pg_catalog.regtype)
+                       FROM pg_catalog.pg_attribute AS a
                        WHERE a.attrelid = relation AND a.attname = 'item_key'
-                         AND NOT a.attisdropped AND t.typname = 'citext'
-                   )
-            FROM store_table
+                         AND NOT a.attisdropped
+                   ),
+                   table_name
+            FROM resolved
             """;
 
     private static final String SELECT_SQL =
@@ -205,7 +206,8 @@ public class PostgresBaseStore implements BaseStore {
     private final String schemaName;
     private final String tableName;
     private final String qualifiedTableName;
-    private final boolean citextKey;
+    // The data source must keep resolving the store to the same relation and key type.
+    private volatile Boolean batchSupported;
 
     private final String selectSql;
     private final String upsertSql;
@@ -232,7 +234,9 @@ public class PostgresBaseStore implements BaseStore {
         this.listKeysSql = LIST_KEYS_SQL.formatted(qualifiedTableName, "");
         this.listKeysByRangeSql = LIST_KEYS_SQL.formatted(qualifiedTableName, KEY_RANGE_PREDICATE);
         this.listKeysByLikeSql = LIST_KEYS_SQL.formatted(qualifiedTableName, KEY_LIKE_PREDICATE);
-        this.citextKey = initializeStore(b.initializeSchema);
+        if (b.initializeSchema) {
+            initializeStore();
+        }
     }
 
     /** Creates a builder for {@link PostgresBaseStore}. */
@@ -240,9 +244,13 @@ public class PostgresBaseStore implements BaseStore {
         return new Builder(dataSource);
     }
 
-    private boolean initializeStore(boolean createTable) {
+    private void initializeStore() {
         try (Connection c = dataSource.getConnection()) {
-            return initializeTable(c, createTable);
+            Boolean supported = initializeTable(c);
+            // For an unqualified table, operation lookup can also see a temporary table.
+            if (schemaName != null) {
+                batchSupported = supported;
+            }
         } catch (SQLException e) {
             throw new IllegalStateException(
                     "Failed to initialize PostgresBaseStore schema for table " + qualifiedTableName,
@@ -250,7 +258,7 @@ public class PostgresBaseStore implements BaseStore {
         }
     }
 
-    private boolean initializeTable(Connection c, boolean createTable) throws SQLException {
+    private Boolean initializeTable(Connection c) throws SQLException {
         for (int attempt = 0; ; attempt++) {
             boolean autoCommit = c.getAutoCommit();
             // Even the catalog lookup can abort a borrowed transaction (e.g. missing schema USAGE).
@@ -258,21 +266,12 @@ public class PostgresBaseStore implements BaseStore {
             boolean creatingTable = false;
             boolean ownTransaction = false;
             try {
-                boolean createSchema;
-                try (PreparedStatement ps = c.prepareStatement(TABLE_STATUS_SQL)) {
-                    ps.setString(1, qualifiedTableName);
-                    ps.setString(2, schemaName == null ? null : "\"" + schemaName + "\"");
-                    try (ResultSet rs = ps.executeQuery()) {
-                        rs.next();
-                        if (rs.getBoolean(1) || !createTable) {
-                            boolean citext = rs.getBoolean(3);
-                            if (!autoCommit) {
-                                c.releaseSavepoint(savepoint);
-                            }
-                            return citext;
-                        }
-                        createSchema = schemaName != null && !rs.getBoolean(2);
+                TableStatus status = readTableStatus(c, schemaName == null);
+                if (status.exists()) {
+                    if (!autoCommit) {
+                        c.releaseSavepoint(savepoint);
                     }
+                    return status.batchSupported();
                 }
                 if (autoCommit) {
                     c.setAutoCommit(false);
@@ -280,16 +279,16 @@ public class PostgresBaseStore implements BaseStore {
                 }
                 creatingTable = true;
                 try (Statement st = c.createStatement()) {
-                    if (createSchema) {
+                    if (schemaName != null && !status.schemaExists()) {
                         st.executeUpdate("CREATE SCHEMA IF NOT EXISTS \"" + schemaName + "\"");
                     }
                     // Plain CREATE guarantees this transaction owns the new table before indexing
                     // it.
-                    st.executeUpdate(CREATE_TABLE_SQL.formatted(qualifiedTableName));
+                    String target =
+                            status.tableName() == null ? qualifiedTableName : status.tableName();
+                    st.executeUpdate(CREATE_TABLE_SQL.formatted(target));
                     creatingTable = false;
-                    st.executeUpdate(
-                            CREATE_PREFIX_INDEX_SQL.formatted(
-                                    prefixIndexName(), qualifiedTableName));
+                    st.executeUpdate(CREATE_PREFIX_INDEX_SQL.formatted(target));
                 }
                 if (autoCommit) {
                     c.commit();
@@ -320,23 +319,36 @@ public class PostgresBaseStore implements BaseStore {
             if (autoCommit) {
                 c.setAutoCommit(true);
             }
-            return false;
+            return true;
+        }
+    }
+
+    private record TableStatus(
+            boolean exists, boolean schemaExists, Boolean batchSupported, String tableName) {}
+
+    private TableStatus readTableStatus(Connection connection, boolean inCreationSchema)
+            throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(TABLE_STATUS_SQL)) {
+            ps.setBoolean(1, inCreationSchema);
+            ps.setString(2, qualifiedTableName);
+            ps.setString(3, qualifiedTableName);
+            ps.setString(4, schemaName == null ? null : "\"" + schemaName + "\"");
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    throw new SQLException("Cannot inspect store table " + qualifiedTableName);
+                }
+                return new TableStatus(
+                        rs.getBoolean(1),
+                        rs.getBoolean(2),
+                        rs.getObject(3, Boolean.class),
+                        rs.getString(4));
+            }
         }
     }
 
     private static boolean isSchemaOrTableConflict(SQLException e) {
         String state = e.getSQLState();
         return "42P06".equals(state) || "42P07".equals(state) || "23505".equals(state);
-    }
-
-    private String prefixIndexName() {
-        String name = schemaName == null ? tableName.toLowerCase(Locale.ROOT) : tableName;
-        if (name.length() + PREFIX_INDEX_SUFFIX.length() > MAX_IDENTIFIER_LENGTH) {
-            // Derive the name from the actual relation name, not the truncated index name.
-            name = name.substring(0, Math.min(name.length(), MAX_IDENTIFIER_LENGTH));
-            name = "as_" + UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.US_ASCII));
-        }
-        return name + PREFIX_INDEX_SUFFIX;
     }
 
     private static String getQualifiedTableName(String schemaName, String tableName) {
@@ -503,19 +515,45 @@ public class PostgresBaseStore implements BaseStore {
 
     @Override
     public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
-        // A varchar[] join uses text equality for citext. Point reads may instead use
-        // citext equality, depending on the driver's string parameter type.
-        if (citextKey) {
-            return BaseStore.super.getMany(namespace, keys);
-        }
         if (keys == null || keys.isEmpty()) {
             return List.of();
+        }
+        for (String key : keys) {
+            validateKey(key);
+        }
+        // An array join can select a different equality operator than a point parameter.
+        if (!supportsBatchKeyType()) {
+            return BaseStore.super.getMany(namespace, keys);
         }
         List<StoreItem> result = new ArrayList<>(keys.size());
         for (List<String> batch : KeyBatches.of(keys)) {
             result.addAll(readChunk(namespace, batch));
         }
         return result;
+    }
+
+    private boolean supportsBatchKeyType() {
+        Boolean detected = batchSupported;
+        if (detected == null) {
+            // A separately managed table may not exist at construction. Resolve the type only
+            // once a batch actually needs it; a failed lookup must not cache a type.
+            try (Connection c = dataSource.getConnection()) {
+                TableStatus status = readTableStatus(c, false);
+                if (!status.exists()) {
+                    throw new SQLException(
+                            "Store table does not exist: " + qualifiedTableName, "42P01");
+                }
+                detected = status.batchSupported();
+                if (detected == null) {
+                    throw new SQLException(
+                            "Store table has no item_key: " + qualifiedTableName, "42703");
+                }
+            } catch (SQLException e) {
+                throw new IllegalStateException("PostgresBaseStore getMany failed", e);
+            }
+            batchSupported = detected;
+        }
+        return detected;
     }
 
     private List<StoreItem> readChunk(List<String> namespace, List<String> keys) {
@@ -693,7 +731,7 @@ public class PostgresBaseStore implements BaseStore {
             return this;
         }
 
-        /** Builds the {@link PostgresBaseStore} and reads the key column type. */
+        /** Builds the {@link PostgresBaseStore}. */
         public PostgresBaseStore build() {
             PostgresBaseStore store = new PostgresBaseStore(this);
             LOG.debug("PostgresBaseStore built: table={}", store.qualifiedTableName);

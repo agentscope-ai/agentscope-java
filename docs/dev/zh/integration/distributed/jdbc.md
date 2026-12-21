@@ -104,16 +104,27 @@ BaseStore store = JdbcStore.builder(dataSource)
 ALTER TABLE agentscope_store ALTER COLUMN item_key TYPE VARCHAR(2048);
 ```
 
-**PostgreSQL 键前缀索引**：前缀末字符有 ASCII 后继，或有安全的 Unicode 上界且服务端、客户端均使用 UTF-8 时，`listKeys` 按字节序过滤。其他前缀回退到字面 `LIKE` 匹配。结果仍按键列原有规则排序。两套 JDBC 方言都使用以下表达式索引，包括键列为 `citext` 的表。若没有同样定义的索引，请在事务外创建。给其他表创建时，表名和索引名都要替换；同一 schema 内的索引名不能重复。
+**PostgreSQL 键前缀索引**：前缀末字符有 ASCII 后继，或有安全的 Unicode 上界且服务端、客户端均使用 UTF-8 时，`listKeys` 按字节序过滤。其他前缀回退到字面 `LIKE` 匹配。结果仍按键列原有规则排序。两套 JDBC 方言在新建存储表时会创建匹配的表达式索引。存量表（包括键列为 `citext` 的表）若没有该索引，请在事务外创建。给其他表创建时，表名和索引名都要替换；同一 schema 内的索引名不能重复。
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS agentscope_store_jdbc_key_prefix_idx
     ON agentscope_store (namespace_path, (item_key::text) COLLATE pg_catalog."C");
 ```
 
+如果并发建索引失败，请检查是否留下了无效索引。重试前先删除该无效索引；
+`IF NOT EXISTS` 会跳过同名索引，即使它已经无效。
+
 **SQLite 键前缀查询**：UTF-8 数据库在前缀有安全上界时按二进制范围查询，默认复合主键支持该范围。
 如果键列采用 `NOCASE` 等其他排序规则，需要匹配的 `(namespace_path, item_key COLLATE BINARY)`
 索引才能按键缩小扫描范围。其他编码或没有安全上界的前缀仍使用字节比较。
+
+**自定义搜索方言**：`JdbcStore.search()` 现使用精确匹配命名空间的扩展方法。
+统一 JDBC 方言应将自定义条件从 `storeSearch()` 移到 `storeSearchExact()`；
+旧版方言则从 `getSearchSql()` 移到 `getSearchExactSql()`。
+例如，将 `WHERE namespace_path LIKE ? ESCAPE '!' AND version > 1`
+改为 `WHERE namespace_path = ? AND version > 1`。直接绑定传入的命名空间路径，
+不要转义或追加通配符。保留返回列 `item_key, value_json, version`
+及参数顺序：命名空间、limit、offset。
 
 ### 3. JdbcSnapshotSpec
 

@@ -99,19 +99,23 @@ HarnessAgent agent = HarnessAgent.builder()
 #### Store 查询与 PostgreSQL 前缀索引
 
 `BaseStore.listKeys(namespace, prefix, limit, offset)` 列出一个命名空间内的匹配键。
-`getMany(namespace, keys)` 按请求顺序返回存在的条目。自定义 Store 可以沿用默认实现，
-其中默认的列键仍通过 `search` 读取文件值。
+`getMany(namespace, keys)` 按请求顺序返回存在的条目。默认列键通过 `search`
+读取文件值；遇到非空短页会继续，直到取够匹配项或遇到空页。列键的偏移量只计算前缀匹配项，
+不能直接用作 `search` 的偏移量。如果自定义 Store 的搜索偏移量会计入未返回的条目，
+需要自行实现列键。OSS 和 COS 直接按对象键的存储拼写匹配前缀，无需下载文件值，并沿用现有以斜杠分隔的
+命名空间布局和列举顺序。两者读完并排序所有匹配对象名后，才应用偏移量和条数限制。
+旧布局不声明按精确命名空间原生列键的能力。
 
-原先会搜索子命名空间的内置 Store，现在只查询指定命名空间。覆盖过旧 `storeSearch`
+原先会搜索子命名空间的内置数据库 Store，现在只查询指定命名空间。覆盖过旧 `storeSearch`
 SQL 的自定义 JDBC 方言，如需定制精确命名空间查询，请改为覆盖 `storeSearchExact`；
 新方法接收的是命名空间原值，而非 `LIKE` 匹配模式。
 
 专用 JDBC 扩展（`agentscope-extensions-mysql`）应覆盖 `getSearchExactSql`，
-而非旧 `getSearchSql`；它同样接收命名空间原值。JDBC 批读沿用数据库单条读取的匹配规则，
+而非旧 `getSearchSql`；它同样接收命名空间原值。JDBC 批读沿用键列的相等比较规则，
 返回请求中的键拼写，并保留重复项。专用 `PostgresBaseStore` 也遵循该规则，包括存量键列使用
 大小写不敏感排序规则时。
-内置 SQL 方言在分页前按字面前缀匹配，保留键列的排序顺序。两个 MySQL JDBC 入口即使使用
-较窄的连接字符集，列键时也返回库中实际的拼写；其他操作沿用原有编码规则。
+内置 SQL 方言在分页前按字面前缀匹配，保留键列的排序顺序。两个 MySQL JDBC 入口的
+`listKeys` 和 `getMany` 不会因连接字符集较窄而丢失键字符；单条读取沿用原有编码行为。
 
 MongoDB 的单条读取、批读、搜索、写入和删除统一使用 simple（二进制）排序规则比较地址。
 即使集合默认使用其他排序规则，大小写别名也不再匹配已有地址。
@@ -132,7 +136,10 @@ CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
     ON agentscope_store (namespace_path, item_key COLLATE pg_catalog."C");
 ```
 
-`initializeSchema(true)` 创建新存储表时会同时创建前缀索引。存量表的索引请通过显式迁移管理。
+`initializeSchema(true)` 创建新存储表时会同时创建前缀索引。关闭初始化时，构造专用 Store 不会连接
+PostgreSQL，而在首次非空批读时检查键列类型。PostgreSQL 存储对 `varchar` 和 `text` 键使用批读，
+其他类型回退到逐条读，保留键列原有的比较规则。更改键列类型或切换到另一张表后，请重新创建 Store 实例。
+存量表的索引请通过显式迁移管理。
 PostgreSQL JDBC 方言（`PostgresDialect` 与 legacy 的 `PostgresJdbcStoreDialect`）的 JDBC 存储表
 使用相同的键范围条件和等价的表达式索引（`(namespace_path, (item_key::text) COLLATE pg_catalog."C")`），
 索引语句见 JDBC 集成文档。

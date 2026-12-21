@@ -171,6 +171,28 @@ class JdbcStoreH2Test {
         assertEquals(
                 List.of("wanted"),
                 custom.search(namespace, 10, 0).stream().map(StoreItem::key).toList());
+
+        var migratedDialect =
+                new H2Dialect() {
+                    @Override
+                    public BoundSql storeSearchExact(String namespacePath, int limit, int offset) {
+                        return new BoundSql(
+                                "SELECT item_key, value_json, version FROM "
+                                        + storeTableName()
+                                        + " WHERE namespace_path = ? AND version > 1"
+                                        + " ORDER BY item_key LIMIT ? OFFSET ?",
+                                namespacePath,
+                                limit,
+                                offset);
+                    }
+                };
+        var migrated = JdbcStore.builder(dataSource).dialect(migratedDialect).build();
+        assertEquals(List.of(), migrated.search(namespace, 10, 0));
+        migrated.put(namespace, "wanted", Map.of());
+        migrated.put(List.of("sharedother"), "other", Map.of());
+        assertEquals(
+                List.of("wanted"),
+                migrated.search(namespace, 10, 0).stream().map(StoreItem::key).toList());
     }
 
     @Test

@@ -104,18 +104,29 @@ BaseStore store = JdbcStore.builder(dataSource)
 ALTER TABLE agentscope_store ALTER COLUMN item_key TYPE VARCHAR(2048);
 ```
 
-**PostgreSQL key listing index**: `listKeys` uses a bytewise range when the final character has an ASCII successor, or when a safe Unicode upper bound exists and both server and client encodings are UTF-8. Other prefixes use literal `LIKE` matching. Output follows the key column's sort order. Both JDBC dialects use the following expression index, including for `citext` keys. If you do not already have an index with this definition, add it outside a transaction. For another table, replace both the table name and the index name; index names must be unique within the schema.
+**PostgreSQL key listing index**: `listKeys` uses a bytewise range when the final character has an ASCII successor, or when a safe Unicode upper bound exists and both server and client encodings are UTF-8. Other prefixes use literal `LIKE` matching. Output follows the key column's sort order. Both JDBC dialects create a matching expression index when they create a new store table. For an existing table (including one with `citext` keys), add the index outside a transaction if it is missing. Replace both names for a different table; index names must be unique within the schema.
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS agentscope_store_jdbc_key_prefix_idx
     ON agentscope_store (namespace_path, (item_key::text) COLLATE pg_catalog."C");
 ```
 
+If a concurrent build fails, check whether it left an invalid index. Drop that index before
+retrying; `IF NOT EXISTS` skips any index with the same name, even an invalid one.
+
 **SQLite key listing**: UTF-8 databases use a binary range when the prefix has a safe upper bound.
 The default composite primary key supports this range. If your key column uses a different
 collation, such as `NOCASE`, a matching index on `(namespace_path, item_key COLLATE BINARY)`
 is needed to narrow the index scan by key. Other encodings or prefixes without a safe upper bound
 use the byte-comparison fallback.
+
+**Custom search dialects**: `JdbcStore.search()` now uses the exact namespace hooks.
+Move any custom predicates from `storeSearch()` to `storeSearchExact()` in the unified
+dialect, or from `getSearchSql()` to `getSearchExactSql()` in the legacy dialect.
+For example, change `WHERE namespace_path LIKE ? ESCAPE '!' AND version > 1` to
+`WHERE namespace_path = ? AND version > 1`. Use the supplied namespace path as is,
+without escaping it or appending a wildcard. Keep the projection
+`item_key, value_json, version` and the binding order namespace, limit, offset.
 
 ### 3. JdbcSnapshotSpec
 
