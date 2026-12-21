@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.skill;
 
+import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.skill.util.SkillFileSystemHelper;
@@ -22,6 +23,7 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.ToolContextState;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolRequestConfig;
 import io.agentscope.core.tool.Toolkit;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -44,7 +46,7 @@ class SkillToolFactory {
 
     static final String LOAD_TOOL_NAME = "load_skill_through_path";
     private static final String LOAD_TOOL_DESCRIPTION =
-            "Load and activate a skill resource by its ID and resource path.\n\n"
+            "Load and activate a skill resource by its skillId and resource path.\n\n"
                 + "**Functionality:**\n"
                 + "1. Activates the specified skill for this session (adding its tool groups to"
                 + " this session's active set)\n"
@@ -75,38 +77,25 @@ class SkillToolFactory {
         this.toolkit = toolkit;
     }
 
-    /**
-     * Whether a {@code load_skill_through_path} tool is already present on the given toolkit,
-     * regardless of which path registered it (dynamic middleware, static {@code SkillBox},
-     * or any caller).
-     *
-     * @param toolkit the toolkit to inspect
-     * @return {@code true} when a same-named load tool is already registered
-     */
-    static boolean isRuntimeLoadToolRegistered(Toolkit toolkit) {
-        return toolkit.getTool(LOAD_TOOL_NAME) != null;
+    // Stateless. Toolkit.copy() preserves tool identity, so even a custom tool with the
+    // same schema cannot be mistaken for the loader that resolves this call's SkillBox.
+    private static final AgentTool RUNTIME_LOAD_TOOL = createRuntimeLoadTool();
+
+    static boolean hasRuntimeLoader(Toolkit toolkit, ToolRequestConfig requestConfig) {
+        return toolkit.getTool(LOAD_TOOL_NAME, requestConfig) == RUNTIME_LOAD_TOOL;
     }
 
-    /**
-     * Registers the shared, runtime-resolving {@code load_skill_through_path} tool on the given
-     * toolkit. Used by the dynamic-skill path: the tool is registered once at build time and
-     * resolves the current per-call {@link SkillBox} from the {@link RuntimeContext} at invocation
-     * time, so the shared toolkit is never mutated per call.
-     *
-     * @param toolkit the shared toolkit to register the load tool on
-     */
-    static void registerRuntimeLoadTool(Toolkit toolkit) {
-        if (isRuntimeLoadToolRegistered(toolkit)) {
-            // Already registered by another path (e.g. the static skillBox); never overwrite.
-            // Mixing static and dynamic skill configuration is unsupported, so surface it.
-            logger.warn(
-                    "load_skill_through_path already registered; skipping (a same-named tool is"
-                            + " already present on this toolkit)");
-            return;
+    static void registerRuntimeLoadTool(Toolkit toolkit, boolean requireRuntimeLoader) {
+        AgentTool existing = toolkit.getTool(LOAD_TOOL_NAME);
+        if (existing == null) {
+            toolkit.registration().agentTool(RUNTIME_LOAD_TOOL).apply();
+        } else if (requireRuntimeLoader && existing != RUNTIME_LOAD_TOOL) {
+            throw new IllegalStateException(
+                    "Skill repositories require the runtime loader '"
+                            + LOAD_TOOL_NAME
+                            + "'. Remove the static SkillBox loader or rename the conflicting tool"
+                            + " in the Toolkit or Hook.");
         }
-        // Registered ungrouped so it is always visible/callable and is never dropped by the
-        // META-scoped reset_equipped_tools replacement (like reset_equipped_tools itself).
-        toolkit.registration().agentTool(createRuntimeLoadTool()).apply();
     }
 
     /**
@@ -115,7 +104,7 @@ class SkillToolFactory {
      * tool carries no per-box state, so a single instance is safe to share across concurrent
      * sessions.
      */
-    static AgentTool createRuntimeLoadTool() {
+    private static AgentTool createRuntimeLoadTool() {
         return new AgentTool() {
             @Override
             public String getName() {
@@ -125,6 +114,12 @@ class SkillToolFactory {
             @Override
             public String getDescription() {
                 return LOAD_TOOL_DESCRIPTION;
+            }
+
+            @Override
+            public boolean isSystem() {
+                // Framework meta tool: ungrouped, always visible, usable even under DENY_ALL.
+                return true;
             }
 
             @Override
@@ -207,8 +202,14 @@ class SkillToolFactory {
             }
 
             @Override
+            public boolean isSystem() {
+                // Aligned with the runtime load tool: ungrouped and always visible;
+                // grant decisions live in loadSkillResourceImpl.
+                return true;
+            }
+
+            @Override
             public Map<String, Object> getParameters() {
-                // Get all available skill IDs
                 List<String> availableSkillIds = new ArrayList<>(skillRegistry.getSkillIds());
 
                 return Map.of(
@@ -220,7 +221,7 @@ class SkillToolFactory {
                                                         "type",
                                                         "string",
                                                         "description",
-                                                        "The unique identifier of the" + " skill.",
+                                                        "The unique identifier of the skill.",
                                                         "enum",
                                                         availableSkillIds),
                                         "path",
@@ -255,7 +256,12 @@ class SkillToolFactory {
                                 ToolResultBlock.error("Missing or empty required parameter: path"));
                     }
 
-                    String result = loadSkillResourceImpl(skillId, path, resolveToolContext(param));
+                    String result =
+                            loadSkillResourceImpl(
+                                    skillId,
+                                    path,
+                                    resolveToolContext(param),
+                                    param.getRuntimeContext());
                     return Mono.just(ToolResultBlock.text(result));
                 } catch (IllegalArgumentException e) {
                     logger.warn("Error loading skill resource: {}", e.getMessage());
@@ -273,15 +279,22 @@ class SkillToolFactory {
     }
 
     /**
-     * Implementation of skill resource loading logic.
+     * Implementation of skill resource loading logic. Both load paths (per-call box and the
+     * build-time bound static tool) converge here, so the grant gate lives in this method only.
      *
      * @param skillId The unique identifier of the skill
      * @param path The path to the resource file
+     * @param tcs the per-call tool context state (may be {@code null})
+     * @param rc the tool call's runtime context (may be {@code null} → unrestricted: direct
+     *     execution does not pass through grant resolution)
      * @return The formatted resource content or error message with available resources
-     * @throws IllegalArgumentException if skill doesn't exist or resource not found
+     * @throws IllegalArgumentException if skill doesn't exist, is not granted, or resource not
+     *     found
      */
-    String loadSkillResourceImpl(String skillId, String path, ToolContextState tcs) {
+    String loadSkillResourceImpl(
+            String skillId, String path, ToolContextState tcs, RuntimeContext rc) {
         AgentSkill skill = validateSkillExists(skillId);
+        requireSkillGranted(skillId, skill, rc);
 
         // Special handling for SKILL.md - return the skill's markdown content
         if ("SKILL.md".equals(path)) {
@@ -317,7 +330,7 @@ class SkillToolFactory {
     /**
      * Build response for SKILL.md content.
      *
-     * @param skillId The skill ID
+     * @param skillId The skill identifier (echoed as supplied)
      * @param skill The skill instance
      * @return Formatted skill markdown response
      */
@@ -326,7 +339,10 @@ class SkillToolFactory {
         result.append("Successfully loaded skill: ").append(skillId).append("\n\n");
         result.append("Name: ").append(skill.getName()).append("\n");
         result.append("Description: ").append(skill.getDescription()).append("\n");
-        result.append("Source: ").append(skill.getSource()).append("\n\n");
+        if (skill.getSource() != null) {
+            result.append("Source: ").append(skill.getSource()).append("\n");
+        }
+        result.append("\n");
         result.append("Content:\n");
         result.append("---\n");
         result.append(skill.getSkillContent());
@@ -337,7 +353,7 @@ class SkillToolFactory {
     /**
      * Build response for regular resource content.
      *
-     * @param skillId The skill ID
+     * @param skillId The skill identifier (echoed as supplied)
      * @param path The resource path
      * @param resourceContent The resource content
      * @return Formatted resource response
@@ -356,7 +372,7 @@ class SkillToolFactory {
     /**
      * Build error message with available resource paths when resource is not found.
      *
-     * @param skillId The skill ID
+     * @param skillId The skill identifier (echoed as supplied)
      * @param path The requested path that was not found
      * @param resources The available resources map
      * @return Formatted error message with available resources
@@ -391,6 +407,33 @@ class SkillToolFactory {
     }
 
     /**
+     * Grant gate for skill loading (both load paths converge here). A missing surface means
+     * this load never entered an agent call() (whose funnel always writes one): treat it as
+     * unrestricted — direct execution is trusted assembler code.
+     *
+     * @param skillId the caller-supplied skill identifier (authoritative for the error echo)
+     * @param skill the resolved skill (from {@link #validateSkillExists})
+     * @param rc the tool call's runtime context (may be {@code null})
+     * @throws IllegalArgumentException when the skill is not granted — byte-identical to the
+     *     {@link #validateSkillExists} not-found wording: do not reveal existence
+     */
+    private void requireSkillGranted(String skillId, AgentSkill skill, RuntimeContext rc) {
+        CapabilitySurface surface = rc != null ? rc.get(CapabilitySurface.class) : null;
+        if (surface == null) {
+            surface = CapabilitySurface.ALLOW_ALL;
+        }
+        if (!surface.allowsSkill(skill)) {
+            logger.warn(
+                    "Skill load denied (grant): skillId='{}', userId='{}', sessionId='{}'",
+                    skillId,
+                    rc != null ? rc.getUserId() : null,
+                    rc != null ? rc.getSessionId() : null);
+            throw new IllegalArgumentException(
+                    String.format("Skill not found: '%s'. Please check the skill ID.", skillId));
+        }
+    }
+
+    /**
      * Validates that a skill is registered and returns its instance.
      *
      * @param skillId The unique identifier of the skill
@@ -399,18 +442,11 @@ class SkillToolFactory {
      * @throws IllegalStateException if the skill cannot be loaded after validation
      */
     private AgentSkill validateSkillExists(String skillId) {
-        if (!skillRegistry.exists(skillId)) {
-            throw new IllegalArgumentException(
-                    String.format("Skill not found: '%s'. Please check the skill ID.", skillId));
-        }
-        // Get skill
+        // Exact skillId lookup; a bare name is itself the source-less id form.
         AgentSkill skill = skillRegistry.getSkill(skillId);
         if (skill == null) {
-            throw new IllegalStateException(
-                    String.format(
-                            "Failed to load skill '%s' after validation. This is an internal"
-                                    + " error.",
-                            skillId));
+            throw new IllegalArgumentException(
+                    String.format("Skill not found: '%s'. Please check the skill ID.", skillId));
         }
         return skill;
     }

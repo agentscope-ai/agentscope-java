@@ -479,17 +479,26 @@ class JevSupervisionMiddlewareTest {
         if (failed) assertEquals("WORKER_FAILED", observations.get(0).decision().reason());
     }
 
+    /**
+     * Same synchronous worker as
+     * {@link #synchronousWorkerIsSubscribedOnceAndAllEventsAreIdentical()}: only the terminal
+     * assessment may fire, so the periodic tick is scheduled beyond any test lifetime. With the
+     * shared helper's 10ms tick, a loaded -T1C runner could preempt the subscribing thread
+     * mid-subscription and publish a superseded CONTINUE first (main runs of #4583 on 2026-12-03
+     * and #4666 on 2026-12-07, ubuntu-latest).
+     */
     @Test
     void humanAdviceDoesNotInterruptOrReplayTheWorker() {
         AtomicInteger executions = new AtomicInteger();
         var observations = new CopyOnWriteArrayList<JevSupervisionMiddleware.Observation>();
         var m =
-                middleware(
-                        JevSupervisionTest.answers(
-                                Map.of("core.human-escalation__needs_human", .99)),
-                        observations,
-                        5,
-                        3);
+                new JevSupervisionMiddleware(
+                        JevSupervisionTest.supervisor(
+                                JevSupervisionTest.answers(
+                                        Map.of("core.human-escalation__needs_human", .99))),
+                        new JevSupervisionMiddleware.Schedule(
+                                Duration.ofDays(1), Duration.ofDays(1), 5, 3),
+                        (ctx, o) -> observations.add(o));
         var result = new AgentResultEvent(new AssistantMessage("done"));
         assertEquals(
                 List.of(result),

@@ -20,20 +20,44 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.test.MockModel;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.AgentSkillRepositoryInfo;
+import io.agentscope.core.tool.SchemaOnlyTool;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolMergeMode;
+import io.agentscope.core.tool.ToolRequestConfig;
 import io.agentscope.core.tool.Toolkit;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 class DynamicSkillMiddlewareTest {
@@ -112,10 +136,20 @@ class DynamicSkillMiddlewareTest {
         return new DynamicSkillMiddleware(List.of(new StubRepo(skills)));
     }
 
+    /**
+     * Direct onSystemPrompt calls bypass the agent call() entry, so the grant layer's
+     * fail-closed skill filtering would cut every skill. Seed ALLOW_ALL explicitly.
+     */
+    private static RuntimeContext grantRc() {
+        RuntimeContext rc = RuntimeContext.empty();
+        rc.put(CapabilitySurface.class, CapabilitySurface.ALLOW_ALL);
+        return rc;
+    }
+
     @Test
     void emptyRepositoryProducesNoBox() {
         DynamicSkillMiddleware mw = middleware(List.of());
-        RuntimeContext rc = RuntimeContext.empty();
+        RuntimeContext rc = grantRc();
 
         String prompt = mw.onSystemPrompt(agent, rc, "base").block();
 
@@ -127,7 +161,7 @@ class DynamicSkillMiddlewareTest {
     void repositorySkillIsExposedViaRuntimeContext() {
         AgentSkill skill = new AgentSkill("my-skill", "My Skill", "# Content", null);
         DynamicSkillMiddleware mw = middleware(List.of(skill));
-        RuntimeContext rc = RuntimeContext.empty();
+        RuntimeContext rc = grantRc();
 
         String prompt = mw.onSystemPrompt(agent, rc, "base").block();
 
@@ -137,11 +171,46 @@ class DynamicSkillMiddlewareTest {
     }
 
     @Test
+    void directUseWithoutSurfaceKeepsVisibleSkills() {
+        // Pre-grant compatibility: onSystemPrompt invoked outside an agent call() funnel
+        // carries no surface on the rc. Direct middleware use is trusted assembler code
+        // (the same stance as the core execution gates), so the skills must stay visible.
+        AgentSkill skill = new AgentSkill("my-skill", "My Skill", "# Content", null);
+        DynamicSkillMiddleware mw = middleware(List.of(skill));
+        RuntimeContext rc = RuntimeContext.empty();
+
+        String prompt = mw.onSystemPrompt(agent, rc, "base").block();
+
+        assertTrue(
+                prompt.contains("my-skill"),
+                "direct use without a surface must keep visible skills (pre-grant usage)");
+        assertNotNull(rc.get(SkillBox.class), "the per-call SkillBox must still be exposed");
+    }
+
+    @Test
+    void restrictedSurfaceStillFiltersOnDirectUse() {
+        // The unrestricted default for a missing surface must not weaken filtering when a
+        // surface IS present: an alpha-only grant keeps alpha and cuts beta.
+        AgentSkill alpha = new AgentSkill("alpha", "Alpha", "# Alpha", null);
+        AgentSkill beta = new AgentSkill("beta", "Beta", "# Beta", null);
+        DynamicSkillMiddleware mw = middleware(List.of(alpha, beta));
+        RuntimeContext rc = RuntimeContext.empty();
+        rc.put(
+                CapabilitySurface.class,
+                new CapabilitySurface(java.util.Set.of("alpha"), null, null));
+
+        String prompt = mw.onSystemPrompt(agent, rc, "base").block();
+
+        assertTrue(prompt.contains("alpha"), "the granted skill must stay visible");
+        assertFalse(prompt.contains("beta"), "the ungranted skill must be cut");
+    }
+
+    @Test
     void reusedRuntimeContextClearsStaleBox() {
         AgentSkill skill = new AgentSkill("my-skill", "My Skill", "# Content", null);
         StubRepo repo = new StubRepo(List.of(skill));
         DynamicSkillMiddleware mw = new DynamicSkillMiddleware(List.of(repo));
-        RuntimeContext rc = RuntimeContext.empty();
+        RuntimeContext rc = grantRc();
 
         mw.onSystemPrompt(agent, rc, "base").block();
         assertNotNull(rc.get(SkillBox.class));
@@ -154,6 +223,173 @@ class DynamicSkillMiddlewareTest {
     }
 
     @Test
+    void toolOnlyReadsMemoryAndOriginWithoutCreatingDirectories() throws Exception {
+        Path origin = Files.createDirectory(workDir.resolve("origin"));
+        Files.writeString(origin.resolve("guide.txt"), "from disk");
+        AgentSkill memory =
+                spy(
+                        new AgentSkill(
+                                "memory",
+                                "Memory",
+                                "instructions",
+                                Map.of("guide.txt", "from memory")));
+        AgentSkill disk =
+                new AgentSkill(
+                        Map.of("name", "disk", "description", "Disk"),
+                        "instructions",
+                        Map.of(),
+                        "local",
+                        origin);
+        var middleware =
+                DynamicSkillMiddleware.toolOnly(
+                        List.of(new StubRepo(List.of(memory)), new StubRepo(List.of(disk))));
+        RuntimeContext rc = grantRc();
+        String prompt = middleware.onSystemPrompt(agent, rc, "").block();
+        assertTrue(prompt.contains(memory.getSkillId()));
+        assertTrue(prompt.contains(disk.getSkillId()));
+        verify(memory, never()).getResourcePaths();
+        verify(memory, never()).getResource(anyString());
+        SkillBox box = rc.get(SkillBox.class);
+        assertNull(box.getCodeExecutionWorkDir());
+        assertNull(box.getUploadDir());
+        for (AgentSkill skill : List.of(memory, disk)) {
+            String result =
+                    box.loadSkillResource(
+                            ToolCallParam.builder()
+                                    .input(
+                                            Map.of(
+                                                    "skillId",
+                                                    skill.getSkillId(),
+                                                    "path",
+                                                    "guide.txt"))
+                                    .runtimeContext(rc)
+                                    .build());
+            assertTrue(result.contains("from " + skill.getName()), result);
+        }
+        try (var entries = Files.list(workDir)) {
+            assertEquals(List.of(origin), entries.toList());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void rejectsMultipleActiveDynamicSkillMiddlewaresWithToolOnly(boolean automatic) {
+        AgentSkillRepository first = mock(AgentSkillRepository.class);
+        AgentSkillRepository second = mock(AgentSkillRepository.class);
+        Model model = mock(Model.class);
+        var builder =
+                ReActAgent.builder()
+                        .name("conflicting-skills")
+                        .model(model)
+                        .middleware(DynamicSkillMiddleware.toolOnly(List.of(first)));
+        if (automatic) {
+            builder.skillRepository(second);
+        } else {
+            builder.middleware(DynamicSkillMiddleware.toolOnly(List.of(second)));
+        }
+
+        var failure = assertThrows(IllegalStateException.class, builder::build);
+        assertTrue(failure.getMessage().contains("one ordered repository list"));
+        verifyNoInteractions(first, second, model);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "EXTERNAL_ONLY,",
+        "EXTERNAL_ONLY,other",
+        "EXTERNAL_ONLY,load_skill_through_path",
+        "MERGE_EXTERNAL_PRIORITY,load_skill_through_path",
+        ",load_skill_through_path"
+    })
+    void toolOnlyRejectsHiddenOrShadowedLoaderPerCall(ToolMergeMode mode, String external) {
+        AgentSkill skill = new AgentSkill("report", "Report", "instructions", null);
+        StubRepo repo = spy(new StubRepo(List.of(skill)));
+        MockModel model = new MockModel("ok");
+        try (var agent =
+                ReActAgent.builder()
+                        .name("tool-only")
+                        .model(model)
+                        .middleware(DynamicSkillMiddleware.toolOnly(List.of(repo)))
+                        .build()) {
+            var restricted = toolRequest(mode, external);
+            var failure =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> agent.call(List.<Msg>of(), restricted).block());
+            assertTrue(failure.getMessage().contains(SkillToolFactory.LOAD_TOOL_NAME));
+            verify(repo, never()).getAllSkills();
+            assertEquals(0, model.getCallCount());
+
+            agent.call(List.<Msg>of(), toolRequest(ToolMergeMode.MERGE_EXTERNAL_PRIORITY, "other"))
+                    .block();
+            assertTrue(
+                    model.getLastMessages().get(0).getTextContent().contains(skill.getSkillId()));
+            assertEquals(
+                    List.of(SkillToolFactory.LOAD_TOOL_NAME, "other"),
+                    model.getLastTools().stream().map(ToolSchema::getName).toList());
+            var loader = agent.getToolkit().getTool(SkillToolFactory.LOAD_TOOL_NAME);
+            assertNotNull(loader);
+
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> agent.streamEvents(List.of(), toolRequest(mode, external)).blockLast());
+            verify(repo, times(1)).getAllSkills();
+            assertEquals(1, model.getCallCount());
+
+            agent.call(List.<Msg>of()).block();
+            assertEquals(2, model.getCallCount());
+            verify(repo, times(2)).getAllSkills();
+            assertTrue(
+                    model.getLastMessages().get(0).getTextContent().contains(skill.getSkillId()));
+            assertEquals(
+                    List.of(SkillToolFactory.LOAD_TOOL_NAME),
+                    model.getLastTools().stream().map(ToolSchema::getName).toList());
+            assertSame(loader, agent.getToolkit().getTool(SkillToolFactory.LOAD_TOOL_NAME));
+        }
+    }
+
+    @Test
+    void toolOnlyUsesTheSameRequestSnapshotAsModelAndExecutor() {
+        var repo = mock(AgentSkillRepository.class);
+        var model = new MockModel("ok");
+        var reset =
+                new MiddlewareBase() {
+                    @Override
+                    public Mono<String> onSystemPrompt(
+                            Agent agent, RuntimeContext ctx, String prompt) {
+                        ctx.setToolRequestConfig(null);
+                        return Mono.just(prompt);
+                    }
+                };
+        try (var agent =
+                ReActAgent.builder()
+                        .name("tool-snapshot")
+                        .model(model)
+                        .middleware(reset)
+                        .middleware(DynamicSkillMiddleware.toolOnly(List.of(repo)))
+                        .build()) {
+            var restricted = toolRequest(ToolMergeMode.EXTERNAL_ONLY, null);
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> agent.call(List.<Msg>of(), restricted).block());
+            verifyNoInteractions(repo);
+            assertEquals(0, model.getCallCount());
+        }
+    }
+
+    private static RuntimeContext toolRequest(ToolMergeMode mode, String name) {
+        Map<String, SchemaOnlyTool> tools =
+                name == null
+                        ? Map.of()
+                        : Map.of(
+                                name,
+                                new SchemaOnlyTool(name, "External", Map.of("type", "object")));
+        return RuntimeContext.builder()
+                .toolRequestConfig(new ToolRequestConfig(tools, mode))
+                .build();
+    }
+
+    @Test
     void alternatingContentKeepsMaterializedResourcesIsolated() throws Exception {
         AgentSkill a =
                 new AgentSkill(
@@ -163,8 +399,8 @@ class DynamicSkillMiddlewareTest {
                         "shared", "Shared", "instructions", java.util.Map.of("data.txt", "B"));
         StubRepo repo = new StubRepo(List.of(a));
         DynamicSkillMiddleware mw = new DynamicSkillMiddleware(List.of(repo), true);
-        RuntimeContext rcA = RuntimeContext.empty();
-        RuntimeContext rcB = RuntimeContext.empty();
+        RuntimeContext rcA = grantRc();
+        RuntimeContext rcB = grantRc();
         mw.onSystemPrompt(agent, rcA, "").block();
         SkillBox boxA = rcA.get(SkillBox.class);
         String id = boxA.getAllSkillIds().iterator().next();
@@ -212,7 +448,7 @@ class DynamicSkillMiddlewareTest {
                 futures.add(
                         pool.submit(
                                 () -> {
-                                    RuntimeContext rc = RuntimeContext.empty();
+                                    RuntimeContext rc = grantRc();
                                     mw.onSystemPrompt(agent, rc, "").block();
                                     SkillBox box = rc.get(SkillBox.class);
                                     assertEquals(
@@ -244,13 +480,13 @@ class DynamicSkillMiddlewareTest {
                         java.util.Map.of("data.txt", "original"));
         StubRepo repo = new StubRepo(List.of(skill));
         DynamicSkillMiddleware mw = new DynamicSkillMiddleware(List.of(repo));
-        RuntimeContext rc = RuntimeContext.empty();
+        RuntimeContext rc = grantRc();
         mw.onSystemPrompt(agent, rc, "").block();
         SkillBox active = rc.get(SkillBox.class);
         Path activeFile = active.getUploadDir().resolve(skill.getSkillId()).resolve("data.txt");
         for (int i = 0; i < 32; i++) {
             repo.skills = List.of(new AgentSkill("other" + i, "Other", "content", null));
-            mw.onSystemPrompt(agent, RuntimeContext.empty(), "").block();
+            mw.onSystemPrompt(agent, grantRc(), "").block();
         }
         // An executing skill may have modified its workspace; rebuilding must leave it alone.
         java.nio.file.Files.writeString(activeFile, "in use");
@@ -275,6 +511,8 @@ class DynamicSkillMiddlewareTest {
                         io.agentscope.core.skill.repository.RuntimeContextSkillRepository.class);
         RuntimeContext a = RuntimeContext.builder().userId("A").sessionId("s").build();
         RuntimeContext b = RuntimeContext.builder().userId("B").sessionId("s").build();
+        a.put(CapabilitySurface.class, CapabilitySurface.ALLOW_ALL);
+        b.put(CapabilitySurface.class, CapabilitySurface.ALLOW_ALL);
         org.mockito.Mockito.when(repo.getAllSkills(a))
                 .thenReturn(List.of(new AgentSkill("skill-a", "A", "A", null)));
         org.mockito.Mockito.when(repo.getAllSkills(b))
@@ -315,13 +553,13 @@ class DynamicSkillMiddlewareTest {
                     second.getToolkit().getTool(SkillToolFactory.LOAD_TOOL_NAME),
                     "an agent without a prompt pass must stay unregistered");
 
-            mw.onSystemPrompt(first, RuntimeContext.empty(), "base").block();
+            mw.onSystemPrompt(first, grantRc(), "base").block();
 
             assertNotNull(
                     first.getToolkit().getTool(SkillToolFactory.LOAD_TOOL_NAME),
                     "the first prompt pass must make the load tool available");
             // Repeated passes must not duplicate the registration.
-            mw.onSystemPrompt(first, RuntimeContext.empty(), "base").block();
+            mw.onSystemPrompt(first, grantRc(), "base").block();
             assertEquals(
                     1,
                     first.getToolkit().getToolSchemas().stream()
@@ -329,7 +567,7 @@ class DynamicSkillMiddlewareTest {
                             .count(),
                     "repeated passes must not register the load tool twice");
             // Each agent registers on its own toolkit at its own first pass.
-            mw.onSystemPrompt(second, RuntimeContext.empty(), "base").block();
+            mw.onSystemPrompt(second, grantRc(), "base").block();
             assertNotNull(
                     second.getToolkit().getTool(SkillToolFactory.LOAD_TOOL_NAME),
                     "a rebuilt agent must gain the load tool at its own first pass");
@@ -354,7 +592,7 @@ class DynamicSkillMiddlewareTest {
                     agent.getToolkit().getTool(SkillToolFactory.LOAD_TOOL_NAME),
                     "build alone must not register the load tool");
 
-            mw.onSystemPrompt(agent, RuntimeContext.empty(), "").block();
+            mw.onSystemPrompt(agent, grantRc(), "").block();
 
             assertNotNull(
                     agent.getToolkit().getTool(SkillToolFactory.LOAD_TOOL_NAME),
@@ -372,7 +610,7 @@ class DynamicSkillMiddlewareTest {
         assertNull(
                 toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME), "construction must not register");
 
-        mw.onSystemPrompt(wired, RuntimeContext.empty(), "base").block();
+        mw.onSystemPrompt(wired, grantRc(), "base").block();
 
         assertNotNull(
                 toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME),
@@ -383,8 +621,9 @@ class DynamicSkillMiddlewareTest {
     @Test
     void registerSkillToolsIsANoopWhenLoadToolIsAlreadyPresent() {
         Toolkit toolkit = new Toolkit();
-        io.agentscope.core.tool.AgentTool preexisting = SkillToolFactory.createRuntimeLoadTool();
-        toolkit.registration().agentTool(preexisting).apply();
+        DynamicSkillMiddleware.toolOnly(List.of()).registerSkillTools(toolkit);
+        var preexisting = toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME);
+        assertNotNull(preexisting);
 
         DynamicSkillMiddleware mw = new DynamicSkillMiddleware(List.of(new StubRepo(List.of())));
         mw.registerSkillTools(toolkit);
@@ -399,6 +638,18 @@ class DynamicSkillMiddlewareTest {
                         .filter(s -> SkillToolFactory.LOAD_TOOL_NAME.equals(s.getName()))
                         .count(),
                 "the load tool must not be registered twice");
+    }
+
+    @Test
+    void toolOnlyRejectsStaticLoaderWhileDefaultRegistrationPreservesIt() {
+        Toolkit toolkit = new Toolkit();
+        new SkillBox(toolkit).registerSkillLoadTool();
+        var original = toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME);
+        new DynamicSkillMiddleware(List.of()).registerSkillTools(toolkit);
+        assertSame(original, toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME));
+        var strict = DynamicSkillMiddleware.toolOnly(List.of());
+        assertThrows(IllegalStateException.class, () -> strict.registerSkillTools(toolkit));
+        assertSame(original, toolkit.getTool(SkillToolFactory.LOAD_TOOL_NAME));
     }
 
     @Test
@@ -434,11 +685,11 @@ class DynamicSkillMiddlewareTest {
         org.mockito.Mockito.when(agent.getSkillFilter())
                 .thenReturn(SkillFilter.only("alpha", "beta"));
 
-        String baseline = mw.onSystemPrompt(agent, RuntimeContext.empty(), "").block();
+        String baseline = mw.onSystemPrompt(agent, grantRc(), "").block();
         assertTrue(baseline.contains("alpha"), "the agent baseline must show alpha");
         assertTrue(baseline.contains("beta"), "the agent baseline must show beta");
 
-        RuntimeContext rc = RuntimeContext.empty();
+        RuntimeContext rc = grantRc();
         rc.put(SkillFilter.class, SkillFilter.disable("alpha"));
         String overlayed = mw.onSystemPrompt(agent, rc, "").block();
         assertFalse(overlayed.contains("alpha"), "the runtime overlay must disable alpha");
@@ -460,8 +711,8 @@ class DynamicSkillMiddlewareTest {
         org.mockito.Mockito.when(gammaOnly.getSkillFilter()).thenReturn(SkillFilter.only("gamma"));
         org.mockito.Mockito.when(gammaOnly.getSkillWorkDir()).thenReturn(workDir);
 
-        String forAlpha = mw.onSystemPrompt(alphaOnly, RuntimeContext.empty(), "").block();
-        String forGamma = mw.onSystemPrompt(gammaOnly, RuntimeContext.empty(), "").block();
+        String forAlpha = mw.onSystemPrompt(alphaOnly, grantRc(), "").block();
+        String forGamma = mw.onSystemPrompt(gammaOnly, grantRc(), "").block();
 
         assertTrue(forAlpha.contains("alpha"), "agent A's baseline must apply to its pass");
         assertFalse(forAlpha.contains("gamma"), "agent A's baseline must exclude gamma");
@@ -476,7 +727,7 @@ class DynamicSkillMiddlewareTest {
         DynamicSkillMiddleware mw =
                 new DynamicSkillMiddleware(List.of(new StubRepo(List.of(alpha, gamma))));
 
-        String prompt = mw.onSystemPrompt(agent, RuntimeContext.empty(), "").block();
+        String prompt = mw.onSystemPrompt(agent, grantRc(), "").block();
 
         assertTrue(prompt.contains("alpha"), "no agent baseline must default to all-allowed");
         assertTrue(prompt.contains("gamma"), "no agent baseline must default to all-allowed");
@@ -491,7 +742,7 @@ class DynamicSkillMiddlewareTest {
         DynamicSkillMiddleware mw =
                 new DynamicSkillMiddleware(List.of(new StubRepo(List.of(skill))));
 
-        RuntimeContext rc = RuntimeContext.empty();
+        RuntimeContext rc = grantRc();
         mw.onSystemPrompt(bare, rc, "").block();
 
         SkillBox box = rc.get(SkillBox.class);
@@ -554,7 +805,7 @@ class DynamicSkillMiddlewareTest {
                         });
         DynamicSkillMiddleware mw = new DynamicSkillMiddleware(List.of(repo));
 
-        StepVerifier.create(mw.onSystemPrompt(null, RuntimeContext.empty(), "base"))
+        StepVerifier.create(mw.onSystemPrompt(null, grantRc(), "base"))
                 .assertNext(prompt -> assertTrue(prompt.contains("my-skill")))
                 .verifyComplete();
 
@@ -570,7 +821,7 @@ class DynamicSkillMiddlewareTest {
         AgentSkillRepository repo = org.mockito.Mockito.mock(AgentSkillRepository.class);
         org.mockito.Mockito.when(repo.getAllSkills()).thenReturn(List.of(skill));
         DynamicSkillMiddleware mw = new DynamicSkillMiddleware(List.of(repo));
-        RuntimeContext rc = RuntimeContext.empty();
+        RuntimeContext rc = grantRc();
 
         String first = mw.onSystemPrompt(null, rc, "base").block();
         SkillBox firstBox = rc.get(SkillBox.class);

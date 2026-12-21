@@ -16,21 +16,26 @@
 package io.agentscope.harness.agent.middleware;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentBase;
+import io.agentscope.core.agent.RunOutcome;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.JournalException;
+import io.agentscope.core.message.Msg;
 import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.coordination.LocalPeriodicGate;
 import io.agentscope.harness.agent.coordination.PeriodicGate;
-import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
-import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.memory.MemoryBackgroundTasks;
 import io.agentscope.harness.agent.memory.MemoryConsolidator;
 import io.agentscope.harness.agent.workspace.WorkspaceConstants;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
 import java.util.EnumSet;
 import java.util.Set;
 import java.util.function.Function;
@@ -134,7 +139,7 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
     @Override
     public Set<ExtensionPoint> activePoints() {
-        return EnumSet.of(ExtensionPoint.ON_AGENT);
+        return EnumSet.of(ExtensionPoint.ON_AGENT, ExtensionPoint.ON_AGENT_FINISH);
     }
 
     @Override
@@ -144,6 +149,8 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
             AgentInput input,
             Function<AgentInput, Flux<AgentEvent>> next) {
         final RuntimeContext rc = ctx != null ? ctx : RuntimeContext.empty();
+        if (Boolean.TRUE.equals(rc.get(MemoryFlushMiddleware.INLINE_CONTEXT_KEY)))
+            return next.apply(input);
         // The maintenance body — including the gate claim, which is remote I/O under a
         // store-backed gate — runs on the background scheduler. Only the in-flight counter is
         // updated synchronously, so a quiescence check can never observe an empty in-flight
@@ -155,6 +162,23 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
                                 ContextView contextView = signal.getContextView();
                                 scheduleMaintenance(rc, contextView);
                             }
+                        });
+    }
+
+    @Override
+    public Mono<Void> onAgentFinish(Agent agent, RuntimeContext rc, Msg result) {
+        if (!Boolean.TRUE.equals(rc.get(MemoryFlushMiddleware.INLINE_CONTEXT_KEY))
+                || InvocationRecorder.from(rc) == null
+                || RunOutcome.fromResult(result).status() != RunOutcome.Status.COMPLETED)
+            return Mono.empty();
+        return Mono.defer(() -> doMaintenance(rc))
+                .subscribeOn(Schedulers.boundedElastic())
+                .contextWrite(context -> context.put(AgentBase.RUNTIME_CONTEXT_KEY, rc))
+                .onErrorResume(
+                        error -> {
+                            if (JournalException.causedBy(error)) return Mono.error(error);
+                            log.warn("Memory maintenance failed: {}", error.getMessage());
+                            return Mono.empty();
                         });
     }
 
@@ -212,44 +236,63 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
                 .consolidate(rc)
                 .onErrorResume(
                         e -> {
+                            if (JournalException.causedBy(e)) return Mono.error(e);
                             log.warn("Memory consolidation failed: {}", e.getMessage());
                             return Mono.empty();
                         });
     }
 
     private void expireDailyFiles(RuntimeContext rc) {
-        AbstractFilesystem fs = workspaceManager.getFilesystem();
-        if (fs == null) {
-            return;
-        }
-        GlobResult glob = fs.glob(rc, "*.md", WorkspaceConstants.MEMORY_DIR);
-        if (glob == null || glob.matches() == null) {
-            return;
-        }
-
-        LocalDate cutoff = LocalDate.now().minusDays(dailyFileRetentionDays);
-        for (FileInfo fi : glob.matches()) {
+        Clock clock = rc == null ? null : rc.get(Clock.class);
+        LocalDate cutoff =
+                LocalDate.now(clock == null ? Clock.systemDefaultZone() : clock)
+                        .minusDays(dailyFileRetentionDays);
+        for (FileInfo fi : workspaceManager.listMemoryFileInfos(rc)) {
             if (fi.isDirectory()) {
                 continue;
             }
-            String fileName = fileName(fi.path());
-            if (fileName.startsWith(".")) {
+            String listedPath;
+            try {
+                listedPath = WorkspaceManager.requireSafeRelativePath(fi.path());
+            } catch (IllegalArgumentException e) {
+                log.debug("Skipping invalid memory ledger path");
                 continue;
             }
-            String baseName =
-                    fileName.endsWith(".md")
-                            ? fileName.substring(0, fileName.length() - 3)
-                            : fileName;
+            String fileName = fileName(listedPath);
+            if (fileName.startsWith(".") || !fileName.endsWith(".md")) {
+                continue;
+            }
+            LocalDate fileDate;
             try {
-                LocalDate fileDate = LocalDate.parse(baseName);
-                if (fileDate.isBefore(cutoff)) {
-                    String fromPath = WorkspaceConstants.MEMORY_DIR + "/" + fileName;
-                    String toPath = WorkspaceConstants.MEMORY_DIR + "/archive/" + fileName;
-                    fs.move(rc, fromPath, toPath);
+                fileDate = LocalDate.parse(fileName.substring(0, fileName.length() - 3));
+            } catch (DateTimeParseException e) {
+                continue;
+            }
+            if (!fileDate.isBefore(cutoff)) {
+                continue;
+            }
+
+            String fromPath = WorkspaceConstants.MEMORY_DIR + "/" + fileName;
+            String toPath = WorkspaceConstants.MEMORY_DIR + "/archive/" + fileName;
+            try {
+                String namespacedPath =
+                        workspaceManager.toWorkspaceRelativeString(
+                                workspaceManager.resolveRuntimeDataPath(rc, fromPath));
+                // Some backends glob recursively; do not widen the current namespace.
+                if (!listedPath.equals(fromPath) && !listedPath.equals(namespacedPath)) {
+                    log.debug("Skipping daily ledger {}: unexpected memory listing path", fileName);
+                    continue;
+                }
+                var moved = workspaceManager.moveMemoryFile(rc, fromPath, toPath);
+                if (moved.isSuccess()) {
                     log.debug("Archived expired daily file: {}", fileName);
+                } else if (workspaceManager.isDailyMemoryFileArchived(rc, fileDate)) {
+                    log.debug("Skipping already archived daily file: {}", fileName);
+                } else {
+                    log.warn("Failed to archive daily file {}: {}", fileName, moved.error());
                 }
             } catch (Exception e) {
-                // not a date-named file, skip
+                log.warn("Failed to archive daily file {}: {}", fileName, e.toString());
             }
         }
     }

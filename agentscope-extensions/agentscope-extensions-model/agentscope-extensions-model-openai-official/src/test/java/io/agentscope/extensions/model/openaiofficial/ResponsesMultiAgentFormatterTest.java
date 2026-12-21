@@ -18,6 +18,7 @@ package io.agentscope.extensions.model.openaiofficial;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.openai.models.responses.EasyInputMessage;
@@ -27,6 +28,8 @@ import com.openai.models.responses.ResponseReasoningItem;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DataBlock;
+import io.agentscope.core.message.DocumentBlock;
+import io.agentscope.core.message.FileIdSource;
 import io.agentscope.core.message.HintBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
@@ -37,6 +40,8 @@ import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +49,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Unit tests for {@link ResponsesMultiAgentFormatter}.
@@ -127,12 +133,12 @@ class ResponsesMultiAgentFormatterTest {
             return "";
         }
         EasyInputMessage msg = item.asEasyInputMessage();
-        EasyInputMessage.Content content = msg.content();
+        EasyInputMessage.Content content = msg.contentOrThrow();
         if (content.isResponseInputMessageContentList()) {
             StringBuilder sb = new StringBuilder();
             for (ResponseInputContent part : content.asResponseInputMessageContentList()) {
                 if (part.isInputText()) {
-                    sb.append(part.asInputText().text());
+                    sb.append(part.asInputText().textOrThrow());
                 }
             }
             return sb.toString();
@@ -144,7 +150,7 @@ class ResponsesMultiAgentFormatterTest {
         return items.stream()
                 .filter(ResponseInputItem::isEasyInputMessage)
                 .map(ResponseInputItem::asEasyInputMessage)
-                .filter(m -> m.role() == role)
+                .filter(m -> m.roleOrThrow() == role)
                 .count();
     }
 
@@ -152,8 +158,8 @@ class ResponsesMultiAgentFormatterTest {
         return items.stream()
                 .filter(ResponseInputItem::isEasyInputMessage)
                 .map(ResponseInputItem::asEasyInputMessage)
-                .filter(m -> m.content().isResponseInputMessageContentList())
-                .flatMap(m -> m.content().asResponseInputMessageContentList().stream())
+                .filter(m -> m.contentOrThrow().isResponseInputMessageContentList())
+                .flatMap(m -> m.contentOrThrow().asResponseInputMessageContentList().stream())
                 .filter(ResponseInputContent::isInputImage)
                 .count();
     }
@@ -169,7 +175,8 @@ class ResponsesMultiAgentFormatterTest {
                     formatter.formatHistory(List.of(system("You are helpful")));
             assertEquals(1, result.size());
             assertTrue(result.get(0).isEasyInputMessage());
-            assertEquals(EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().roleOrThrow());
             assertTrue(extractText(result.get(0)).contains("You are helpful"));
         }
 
@@ -180,8 +187,10 @@ class ResponsesMultiAgentFormatterTest {
                     formatter.formatHistory(
                             List.of(system("System prompt A"), system("System prompt B")));
             assertEquals(2, result.size());
-            assertEquals(EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().role());
-            assertEquals(EasyInputMessage.Role.SYSTEM, result.get(1).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().roleOrThrow());
+            assertEquals(
+                    EasyInputMessage.Role.SYSTEM, result.get(1).asEasyInputMessage().roleOrThrow());
             assertTrue(extractText(result.get(0)).contains("System prompt A"));
             assertTrue(extractText(result.get(1)).contains("System prompt B"));
         }
@@ -196,8 +205,10 @@ class ResponsesMultiAgentFormatterTest {
                                     user("Alice", text("Hello")),
                                     assistant("Bob", text("Hi there"))));
             assertEquals(2, result.size());
-            assertEquals(EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().role());
-            assertEquals(EasyInputMessage.Role.USER, result.get(1).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().roleOrThrow());
+            assertEquals(
+                    EasyInputMessage.Role.USER, result.get(1).asEasyInputMessage().roleOrThrow());
             String convText = extractText(result.get(1));
             assertTrue(convText.contains("<history>"));
             assertTrue(convText.contains("Hello"));
@@ -219,7 +230,8 @@ class ResponsesMultiAgentFormatterTest {
                                     assistant("Bob", text("Hi Alice!")),
                                     user("Alice", text("How are you?"))));
             assertEquals(1, result.size());
-            assertEquals(EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().roleOrThrow());
             String content = extractText(result.get(0));
             assertTrue(content.contains("# Conversation History"));
             assertTrue(content.contains("<history>"));
@@ -329,7 +341,8 @@ class ResponsesMultiAgentFormatterTest {
                     formatter.formatHistory(List.of(bypassUser(text("Direct message"))));
             assertEquals(1, result.size());
             assertTrue(result.get(0).isEasyInputMessage());
-            assertEquals(EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().roleOrThrow());
             assertTrue(extractText(result.get(0)).contains("Direct message"));
         }
 
@@ -341,7 +354,8 @@ class ResponsesMultiAgentFormatterTest {
             assertEquals(1, result.size());
             assertTrue(result.get(0).isEasyInputMessage());
             assertEquals(
-                    EasyInputMessage.Role.ASSISTANT, result.get(0).asEasyInputMessage().role());
+                    EasyInputMessage.Role.ASSISTANT,
+                    result.get(0).asEasyInputMessage().roleOrThrow());
             assertTrue(extractText(result.get(0)).contains("Assistant reply"));
         }
 
@@ -575,7 +589,8 @@ class ResponsesMultiAgentFormatterTest {
             assertNotNull(result);
             assertTrue(result.size() >= 3);
             assertTrue(result.get(0).isEasyInputMessage());
-            assertEquals(EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().roleOrThrow());
             assertTrue(result.stream().anyMatch(ResponseInputItem::isFunctionCall));
             assertTrue(result.stream().anyMatch(ResponseInputItem::isFunctionCallOutput));
             assertEquals(2, countRole(result, EasyInputMessage.Role.USER));
@@ -625,7 +640,8 @@ class ResponsesMultiAgentFormatterTest {
                     formatter.formatHistory(List.of(assistant("Bob", text("Hello world"))));
             assertEquals(1, result.size());
             assertTrue(result.get(0).isEasyInputMessage());
-            assertEquals(EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().roleOrThrow());
             String content = extractText(result.get(0));
             assertTrue(content.contains("Hello world"));
             assertTrue(content.contains("<history>"));
@@ -715,7 +731,7 @@ class ResponsesMultiAgentFormatterTest {
             for (ResponseInputItem item : result) {
                 if (item.isEasyInputMessage()) {
                     EasyInputMessage m = item.asEasyInputMessage();
-                    if (m.role() == EasyInputMessage.Role.ASSISTANT
+                    if (m.roleOrThrow() == EasyInputMessage.Role.ASSISTANT
                             && extractText(item).contains("4")) {
                         assistantHasText4 = true;
                     }
@@ -742,6 +758,137 @@ class ResponsesMultiAgentFormatterTest {
             String allText = extractAllText(result);
             assertTrue(allText.contains("<history>"));
             assertTrue(allText.contains("Hello!"));
+        }
+    }
+
+    @Nested
+    class DocumentInput {
+
+        @TempDir Path directory;
+
+        @Test
+        void mergedDocumentsPreserveContentOrderAcrossMessages() {
+            List<ResponseInputItem> result =
+                    formatter.formatHistory(
+                            List.of(
+                                    user(
+                                            "Alice",
+                                            text("before"),
+                                            DocumentBlock.builder()
+                                                    .source(
+                                                            new URLSource(
+                                                                    "https://example.com/report.docx"))
+                                                    .build(),
+                                            text("middle")),
+                                    user(
+                                            "Bob",
+                                            DocumentBlock.builder()
+                                                    .source(new FileIdSource("openai", "file-123"))
+                                                    .build(),
+                                            text("after"))));
+            List<ResponseInputContent> parts =
+                    result.get(0)
+                            .asEasyInputMessage()
+                            .contentOrThrow()
+                            .asResponseInputMessageContentList();
+            assertEquals(5, parts.size());
+            assertTrue(parts.get(0).asInputText().textOrThrow().contains("Alice: before"));
+            assertEquals(
+                    "https://example.com/report.docx",
+                    parts.get(1).asInputFile().fileUrl().orElseThrow());
+            assertTrue(parts.get(2).asInputText().textOrThrow().contains("Alice: middle"));
+            assertEquals("file-123", parts.get(3).asInputFile().fileId().orElseThrow());
+            assertTrue(parts.get(4).asInputText().textOrThrow().contains("Bob: after"));
+            assertTrue(parts.get(4).asInputText().textOrThrow().contains("</history>"));
+        }
+
+        @Test
+        void assistantDocumentIsRenderedAsATextReference() {
+            DocumentBlock document =
+                    DocumentBlock.builder()
+                            .source(new FileIdSource("anthropic", "file-123"))
+                            .name("report.pdf")
+                            .mimeType("application/pdf")
+                            .build();
+
+            List<ResponseInputContent> parts =
+                    formatter
+                            .formatHistory(List.of(assistant(document)))
+                            .get(0)
+                            .asEasyInputMessage()
+                            .contentOrThrow()
+                            .asResponseInputMessageContentList();
+
+            assertEquals(1, parts.size());
+            assertFalse(parts.get(0).isInputFile());
+            assertTrue(
+                    parts.get(0)
+                            .asInputText()
+                            .textOrThrow()
+                            .contains(
+                                    "[document: report.pdf, application/pdf, provider file id:"
+                                            + " file-123 (anthropic)]"));
+        }
+
+        @Test
+        void mergedLocalDocumentUsesSameConversionAsDirectMapping() throws Exception {
+            Path path = directory.resolve("报告 #1.pdf");
+            Files.writeString(path, "abc");
+            Msg message =
+                    user(
+                            DocumentBlock.builder()
+                                    .source(new URLSource(path.toUri().toString()))
+                                    .mimeType("application/pdf")
+                                    .build());
+            List<ResponseInputContent> merged =
+                    formatter
+                            .formatHistory(List.of(message))
+                            .get(0)
+                            .asEasyInputMessage()
+                            .contentOrThrow()
+                            .asResponseInputMessageContentList();
+            List<ResponseInputContent> direct =
+                    ResponsesRequestMapper.mapHistory(List.of(message))
+                            .get(0)
+                            .asEasyInputMessage()
+                            .contentOrThrow()
+                            .asResponseInputMessageContentList();
+            assertEquals(direct.get(0).asInputFile(), merged.get(1).asInputFile());
+        }
+
+        @Test
+        void bypassDocumentKeepsNativeFileInput() {
+            Msg message =
+                    bypassUser(
+                            DocumentBlock.builder()
+                                    .source(new Base64Source("text/csv", "YWJj"))
+                                    .name("report.csv")
+                                    .build());
+            List<ResponseInputContent> parts =
+                    formatter
+                            .formatHistory(List.of(message))
+                            .get(0)
+                            .asEasyInputMessage()
+                            .contentOrThrow()
+                            .asResponseInputMessageContentList();
+            assertEquals(1, parts.size());
+            assertEquals("report.csv", parts.get(0).asInputFile().filename().orElseThrow());
+            assertEquals(
+                    "data:text/csv;base64,YWJj",
+                    parts.get(0).asInputFile().fileData().orElseThrow());
+        }
+
+        @Test
+        void invalidDocumentFailsInsteadOfBeingSilentlyDropped() {
+            Msg message =
+                    user(
+                            text("summarize"),
+                            DocumentBlock.builder()
+                                    .source(new FileIdSource("anthropic", "file-123"))
+                                    .build());
+            assertThrows(
+                    OpenAIOfficialModelException.class,
+                    () -> formatter.formatHistory(List.of(message)));
         }
     }
 

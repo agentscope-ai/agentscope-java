@@ -68,6 +68,10 @@ public class DashScopeParameters {
     @JsonProperty("reasoning_effort")
     private String reasoningEffort;
 
+    /** Whether to feed historical assistant reasoning_content back to the model. */
+    @JsonProperty("preserve_thinking")
+    private Boolean preserveThinking;
+
     /** Enable search mode. */
     @JsonProperty("enable_search")
     private Boolean enableSearch;
@@ -114,6 +118,17 @@ public class DashScopeParameters {
     /** The configuration for the llm response format. */
     @JsonProperty("response_format")
     ResponseFormat responseFormat;
+
+    /**
+     * Skills for document-capable models, e.g. PPT generation on {@code qwen-doc-turbo}. Requires
+     * streaming: the API rejects the parameter in non-streaming mode.
+     *
+     * <p>From {@link io.agentscope.core.model.GenerateOptions} this is set per call with
+     * {@code additionalBodyParam("skill", List.of(DashScopeSkill.pptTemplate("news_01")))}; the
+     * DashScope HTTP client merges additional body params into this parameters object.
+     */
+    @JsonProperty("skill")
+    private List<DashScopeSkill> skill;
 
     public DashScopeParameters() {}
 
@@ -195,6 +210,14 @@ public class DashScopeParameters {
 
     public void setReasoningEffort(String reasoningEffort) {
         this.reasoningEffort = reasoningEffort;
+    }
+
+    public Boolean getPreserveThinking() {
+        return preserveThinking;
+    }
+
+    public void setPreserveThinking(Boolean preserveThinking) {
+        this.preserveThinking = preserveThinking;
     }
 
     public Boolean getEnableSearch() {
@@ -285,6 +308,24 @@ public class DashScopeParameters {
         this.responseFormat = responseFormat;
     }
 
+    /**
+     * Get the skills enabled for this request.
+     *
+     * @return the skill list, or null when no skill is configured
+     */
+    public List<DashScopeSkill> getSkill() {
+        return skill;
+    }
+
+    /**
+     * Set the skills enabled for this request.
+     *
+     * @param skill the skill list (e.g. PPT generation for qwen-doc-turbo)
+     */
+    public void setSkill(List<DashScopeSkill> skill) {
+        this.skill = skill;
+    }
+
     public static Builder builder() {
         return new Builder();
     }
@@ -342,6 +383,11 @@ public class DashScopeParameters {
             return this;
         }
 
+        public Builder preserveThinking(Boolean preserveThinking) {
+            params.setPreserveThinking(preserveThinking);
+            return this;
+        }
+
         public Builder enableSearch(Boolean enableSearch) {
             params.setEnableSearch(enableSearch);
             return this;
@@ -394,6 +440,17 @@ public class DashScopeParameters {
 
         public Builder responseFormat(ResponseFormat responseFormat) {
             params.setResponseFormat(responseFormat);
+            return this;
+        }
+
+        /**
+         * Set the skills enabled for this request.
+         *
+         * @param skill the skill list (e.g. PPT generation for qwen-doc-turbo)
+         * @return this builder
+         */
+        public Builder skill(List<DashScopeSkill> skill) {
+            params.setSkill(skill);
             return this;
         }
 

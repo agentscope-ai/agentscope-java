@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.filesystem.sandbox;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.AtomicJournalStorage;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -32,6 +33,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -62,10 +64,27 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     private static final Logger log = LoggerFactory.getLogger(SandboxBackedFilesystem.class);
 
     private final String fsId;
+    private final AbstractFilesystem journalBackend;
     private volatile Sandbox sandbox;
 
     public SandboxBackedFilesystem() {
+        this(null);
+    }
+
+    /**
+     * @param journalBackend backing filesystem for native Thread journals, or {@code null} when
+     *     not configured; only journal operations delegate to this backend
+     */
+    public SandboxBackedFilesystem(AbstractFilesystem journalBackend) {
         this.fsId = "sandbox-" + UUID.randomUUID().toString().substring(0, 8);
+        this.journalBackend = journalBackend;
+    }
+
+    @Override
+    public AtomicJournalStorage journalStorage(RuntimeContext runtimeContext) {
+        return journalBackend != null
+                ? journalBackend.journalStorage(runtimeContext)
+                : super.journalStorage(runtimeContext);
     }
 
     @Override
@@ -97,6 +116,21 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     }
 
     @Override
+    EditScope editScope(RuntimeContext context) {
+        Sandbox active = requireSandbox(context);
+        // A concurrent setSandbox must not redirect a waiting edit or its upload.
+        if (context == null || context.get(SandboxAcquireResult.class) == null) {
+            context =
+                    RuntimeContext.builder(context)
+                            .put(
+                                    SandboxAcquireResult.class,
+                                    SandboxAcquireResult.userManaged(active))
+                            .build();
+        }
+        return new EditScope(active, context);
+    }
+
+    @Override
     public ExecuteResponse execute(
             RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
         Sandbox active = requireSandbox(runtimeContext);
@@ -104,15 +138,17 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
             ExecResult result = active.exec(runtimeContext, command, timeoutSeconds);
             return new ExecuteResponse(
                     result.combinedOutput(), result.exitCode(), result.truncated());
+        } catch (SandboxException.ExecStatusUnknownException e) {
+            return new ExecuteResponse(e.getMessage(), null, false);
         } catch (SandboxException.ExecTimeoutException e) {
-            return new ExecuteResponse(e.getMessage(), 124, false);
+            return new ExecuteResponse(e.getMessage(), 124, false, true);
         } catch (SandboxException.ExecException e) {
             String combined =
                     (e.getStdout() != null ? e.getStdout() : "")
                             + (e.getStderr() != null && !e.getStderr().isBlank()
                                     ? "\n" + e.getStderr()
                                     : "");
-            return new ExecuteResponse(combined, e.getExitCode(), false);
+            return new ExecuteResponse(combined, e.getExitCode(), false, e.isTimedOut());
         } catch (Exception e) {
             log.error("[sandbox-fs] execute failed: {}", command, e);
             return new ExecuteResponse("Internal sandbox error: " + e.getMessage(), -1, false);
@@ -271,7 +307,11 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
 
         String archivePath = resolveArchivePath(active, path);
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        try (TarArchiveOutputStream tar = new TarArchiveOutputStream(output)) {
+        // UTF-8 entry names: this archive is extracted container-side, where tar decodes
+        // names as UTF-8 — the platform default would mangle non-ASCII paths on JVMs
+        // whose default is not UTF-8 (same pinning as the projection tar writer).
+        try (TarArchiveOutputStream tar =
+                new TarArchiveOutputStream(output, StandardCharsets.UTF_8.name())) {
             tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
             TarArchiveEntry entry = new TarArchiveEntry(archivePath);
             entry.setSize(content.length);

@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.context;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -40,16 +41,26 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.builtin.TodoTools;
 import io.agentscope.core.tool.builtin.TodoTools.TodoItem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
+import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
+import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
+import io.agentscope.harness.agent.workspace.PathPolicy;
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
@@ -61,6 +72,7 @@ class HarnessContextBudgetTest {
     private final RuntimeContext rc = RuntimeContext.builder().agentState(state).build();
     private final List<ContextManifest> manifests = new ArrayList<>();
     private final AtomicInteger summaryCalls = new AtomicInteger();
+    @TempDir Path tempDir;
     private final Model summary =
             new Model() {
                 @Override
@@ -160,7 +172,7 @@ class HarnessContextBudgetTest {
         Msg receipt = todoReceipt("task".repeat(1000));
         List<Msg> history = new ArrayList<>();
         if (visibleReceipt) {
-            history.add(toolCall("todo", "todo_write"));
+            history.add(todoCall("todo", "task".repeat(1000)));
             history.add(receipt);
         }
         history.addAll(readHistory("older", "recent"));
@@ -208,11 +220,98 @@ class HarnessContextBudgetTest {
     }
 
     @Test
+    void perMessageCostIsMeasuredWithoutToolSchemas() {
+        List<Integer> toolCounts = new ArrayList<>();
+        ContextTokenEstimator estimator =
+                request -> {
+                    if (request.messages().size() == 1) {
+                        toolCounts.add(request.tools().size());
+                    }
+                    return ContextTokenEstimator.approximate().estimate(request);
+                };
+        List<Msg> history = readHistory("oldest", "older", "recent");
+        ModelCallInput original = input(history);
+        ModelCallInput request =
+                new ModelCallInput(
+                        original.messages(), List.of(tool("read", "Read files")), null, primary);
+
+        prepare(pruningBuilder(estimator, 300, 300), request);
+
+        assertFalse(toolCounts.isEmpty(), "pruning should cost individual messages");
+        assertTrue(toolCounts.stream().allMatch(count -> count == 0));
+    }
+
+    @Test
+    void toolSchemasAreChargedTheSameNumberOfTimesForAnyHistoryLength() {
+        assertEquals(
+                toolSchemaCharges(8),
+                toolSchemaCharges(24),
+                "candidate probes must not re-serialise tool schemas");
+    }
+
+    private int toolSchemaCharges(int messageCount) {
+        AtomicInteger charges = new AtomicInteger();
+        ContextTokenEstimator approximate = ContextTokenEstimator.approximate();
+        ContextTokenEstimator estimator =
+                request -> {
+                    if (!request.tools().isEmpty()) charges.incrementAndGet();
+                    return approximate.estimate(request);
+                };
+        state.contextMutable().clear();
+        List<Msg> history = new ArrayList<>();
+        for (int i = 0; i < messageCount; i++) history.add(message("x".repeat(2500)));
+        ModelCallInput original = input(history);
+
+        prepare(
+                builder(2000, estimator, 400),
+                new ModelCallInput(
+                        original.messages(), List.of(tool("read", "Read files")), null, primary));
+
+        return charges.get();
+    }
+
+    @Test
+    void candidateProbesPriceEachProjectedMessageOncePerPass() {
+        Set<Msg> priced = Collections.newSetFromMap(new IdentityHashMap<>());
+        AtomicInteger repeated = new AtomicInteger();
+        AtomicInteger listPrices = new AtomicInteger();
+        ContextTokenEstimator approximate = ContextTokenEstimator.approximate();
+        ContextTokenEstimator estimator =
+                new ContextTokenEstimator() {
+                    @Override
+                    public ContextTokenEstimator.Estimate estimate(ModelCallInput request) {
+                        return approximate.estimate(request);
+                    }
+
+                    @Override
+                    public long estimateMessages(ModelCallInput request) {
+                        if (request.messages().size() > 1) listPrices.incrementAndGet();
+                        for (Msg message : request.messages())
+                            if (!priced.add(message)) repeated.incrementAndGet();
+                        return approximate.estimateMessages(request);
+                    }
+                };
+        state.contextMutable().clear();
+        List<Msg> history = new ArrayList<>();
+        for (int i = 0; i < 24; i++) history.add(message("x".repeat(2500)));
+        ModelCallInput original = input(history);
+
+        prepare(
+                builder(2000, estimator, 400),
+                new ModelCallInput(
+                        original.messages(), List.of(tool("read", "Read files")), null, primary));
+
+        assertTrue(priced.size() >= history.size(), "the pass priced the whole history");
+        assertEquals(0, listPrices.get(), "probes price one message at a time");
+        assertEquals(0, repeated.get(), "a projected message is priced once per pass");
+    }
+
+    @Test
     void tokenTailKeepsReceiptWhenRemovingItWouldIncreaseProjectedCost() {
         List<Msg> history =
                 List.of(
                         message("x".repeat(10_000)),
-                        toolCall("todo", "todo_write"),
+                        todoCall("todo", "<".repeat(400)),
                         todoReceipt("<".repeat(400)),
                         message("follow-up one"),
                         message("follow-up two"),
@@ -236,7 +335,8 @@ class HarnessContextBudgetTest {
                 request -> {
                     assertSame(primary, request.model());
                     assertSame(options, request.options());
-                    assertEquals(tools, request.tools());
+                    // No call sees a truncated tool list.
+                    if (!request.tools().isEmpty()) assertEquals(tools, request.tools());
                     return new ContextTokenEstimator.Estimate(
                             200 + 150L * request.tools().size() + 100L * request.messages().size(),
                             "request-overhead",
@@ -298,6 +398,111 @@ class HarnessContextBudgetTest {
         assertEquals(1, summaryCalls.get());
         assertEquals(List.of(history.get(2), history.get(3)), prepared.messages().subList(2, 4));
         assertEquals(790, manifests.get(0).estimatedInputTokens());
+    }
+
+    @Test
+    void maxIterationSummaryCompactsInsteadOfFailing() {
+        List<Msg> history = new ArrayList<>();
+        for (int i = 0; i < 10; i++) history.add(message("x".repeat(500)));
+        history.add(message("continue"));
+        // The fallback appends a closing instruction after the working history
+        // (ReActAgent#prepareSummaryMessages), so the request differs from the canonical
+        // conversation and the compacted view must not be written back to state.
+        List<Msg> request = new ArrayList<>(history);
+        request.add(message("respond directly by summarizing the current situation"));
+        state.contextMutable().addAll(history);
+
+        ModelCallInput prepared =
+                prepare(
+                        builder(300, ContextTokenEstimator.approximate(), 0),
+                        new ModelCallInput(request, List.of(), null, primary),
+                        Purpose.SUMMARY);
+
+        assertEquals(1, summaryCalls.get());
+        assertEquals("SUMMARY", manifests.get(0).purpose());
+        assertEquals("passed", manifests.get(0).validation());
+        assertTrue(manifests.get(0).transforms().contains("history_compaction"));
+        assertTrue(manifests.get(0).estimatedInputTokens() <= manifests.get(0).inputLimit());
+        assertEquals(2, prepared.messages().size());
+        assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, prepared.messages().get(0).getName());
+        assertSame(request.get(request.size() - 1), prepared.messages().get(1));
+        assertEquals(history, state.contextMutable());
+    }
+
+    @Test
+    void zeroKeepMessagesStillKeepsTheNewestMessage() {
+        List<Msg> history = new ArrayList<>();
+        for (int i = 0; i < 10; i++) history.add(message("x".repeat(500)));
+        List<Msg> request = new ArrayList<>(history);
+        request.add(message("respond directly by summarizing the current situation"));
+        state.contextMutable().addAll(history);
+        HarnessContextBuilder zeroKeep =
+                new HarnessContextBuilder(
+                        new ContextPolicy(
+                                300, 1, 1, ContextTokenEstimator.approximate(), manifests::add),
+                        new CompactionMiddleware(
+                                null,
+                                summary,
+                                CompactionConfig.builder()
+                                        .triggerMessages(0)
+                                        .triggerTokens(0)
+                                        .keepTokens(0)
+                                        .keepMessages(0)
+                                        .flushBeforeCompact(false)
+                                        .truncateArgs(null)
+                                        .prune(null)
+                                        .build()),
+                        null);
+
+        ModelCallInput prepared =
+                prepare(
+                        zeroKeep,
+                        new ModelCallInput(request, List.of(), null, primary),
+                        Purpose.SUMMARY);
+
+        assertEquals(1, summaryCalls.get());
+        assertEquals("passed", manifests.get(0).validation());
+        assertEquals(2, prepared.messages().size());
+        assertSame(request.get(request.size() - 1), prepared.messages().get(1));
+    }
+
+    @Test
+    void summaryPurposeStillOffloadsLargeToolResults() throws IOException {
+        ToolResultEvictionMiddleware eviction =
+                new ToolResultEvictionMiddleware(
+                        new LocalFilesystem(
+                                tempDir, LocalFsMode.ROOTED, PathPolicy.empty(), 10, null),
+                        ToolResultEvictionConfig.builder()
+                                .maxResultChars(20)
+                                .previewChars(4)
+                                .build());
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(
+                        new ContextPolicy(
+                                4000, 1, 1, ContextTokenEstimator.approximate(), manifests::add),
+                        null,
+                        eviction);
+
+        prepare(builder, input(readHistory("a")), Purpose.SUMMARY);
+
+        assertEquals("passed", manifests.get(0).validation());
+        assertTrue(manifests.get(0).transforms().contains("tool_result_offload"));
+    }
+
+    @Test
+    void summaryPurposeIrreducibleHistoryStillRejects() {
+        List<Msg> history = List.of(image());
+        ModelCallInput request = input(history);
+
+        assertThrows(
+                ContextBudgetExceededException.class,
+                () ->
+                        prepare(
+                                builder(1000, ContextTokenEstimator.approximate(), 200),
+                                request,
+                                Purpose.SUMMARY));
+
+        assertEquals("budget_exceeded", manifests.get(0).validation());
     }
 
     @Test
@@ -370,6 +575,35 @@ class HarnessContextBudgetTest {
         assertTrue(manifests.get(0).estimatedInputTokens() <= 999);
     }
 
+    @Test
+    void learnedWindowReplacesTheUnknownWindowInputFallback() {
+        when(primary.getContextWindowSize()).thenReturn(0);
+        LearnedContextWindows windows = new LearnedContextWindows();
+        windows.recordOverflow(
+                primary, new IllegalStateException("maximum context length is 2000 tokens"));
+        ContextTokenEstimator estimator = ContextTokenEstimator.approximate();
+
+        HarnessContextBuilder unknown =
+                new HarnessContextBuilder(
+                        new ContextPolicy(0, 0, 0, estimator, manifests::add), null, null);
+        prepare(unknown, input(List.of(message("hello"))));
+
+        state.contextMutable().clear();
+        HarnessContextBuilder learned =
+                new HarnessContextBuilder(
+                        new ContextPolicy(0, 0, 0, estimator, manifests::add),
+                        null,
+                        null,
+                        ContextSources.empty(),
+                        ContextSelectionPolicy.defaults(),
+                        windows);
+        prepare(learned, input(List.of(message("hello"))));
+
+        assertEquals(64_000, manifests.get(0).inputLimit());
+        // 2000 - min(4096, 2000 / 8) - 2000 / 50
+        assertEquals(1_710, manifests.get(1).inputLimit());
+    }
+
     private HarnessContextBuilder builder(
             int cap, ContextTokenEstimator estimator, int keepTokens) {
         CompactionConfig config =
@@ -414,7 +648,12 @@ class HarnessContextBudgetTest {
     }
 
     private ModelCallInput prepare(HarnessContextBuilder builder, ModelCallInput input) {
-        return builder.prepare(agent, rc, input, "budget", Purpose.REASONING).block();
+        return prepare(builder, input, Purpose.REASONING);
+    }
+
+    private ModelCallInput prepare(
+            HarnessContextBuilder builder, ModelCallInput input, Purpose purpose) {
+        return builder.prepare(agent, rc, input, "budget", purpose).block();
     }
 
     private static boolean isSummary(Msg msg) {
@@ -458,6 +697,24 @@ class HarnessContextBudgetTest {
         }
         history.add(message("continue"));
         return history;
+    }
+
+    private static Msg todoCall(String id, String subject) {
+        return Msg.builder()
+                .role(MsgRole.ASSISTANT)
+                .content(
+                        ToolUseBlock.builder()
+                                .id(id)
+                                .name("todo_write")
+                                .input(
+                                        Map.of(
+                                                "todos",
+                                                List.of(
+                                                        Map.of(
+                                                                "content", subject, "status",
+                                                                "pending"))))
+                                .build())
+                .build();
     }
 
     private Msg todoReceipt(String subject) {

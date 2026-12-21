@@ -50,6 +50,7 @@ public class SandboxConnector {
 
     private static final Logger log = LoggerFactory.getLogger(SandboxConnector.class);
     private static final int MAX_ATTEMPTS = 6;
+    private static final int DEFAULT_BYTE_MAX_ATTEMPTS = 3;
     private static final long BASE_BACKOFF_MS = 500;
     private static final long MAX_BACKOFF_MS = 8000;
     private static final Set<Integer> RETRYABLE_STATUS = Set.of(500, 502, 503, 504);
@@ -67,6 +68,7 @@ public class SandboxConnector {
     private final Duration requestTimeout;
     private final Duration perAttemptTimeout;
     private final HttpClient httpClient;
+    private final HttpClient commandHttpClient;
     private final Supplier<String> podIpSupplier;
 
     private volatile String baseURL;
@@ -98,6 +100,11 @@ public class SandboxConnector {
         this.podIpSupplier = podIpSupplier;
         this.strategy =
                 createStrategy(connectionConfig, k8sHelper, sandboxId, namespace, podIpSupplier);
+        this.commandHttpClient =
+                HttpClient.newBuilder()
+                        .connectTimeout(Duration.ofSeconds(30))
+                        .followRedirects(HttpClient.Redirect.NEVER)
+                        .build();
         this.httpClient =
                 HttpClient.newBuilder()
                         .connectTimeout(Duration.ofSeconds(30))
@@ -124,6 +131,11 @@ public class SandboxConnector {
         this.requestTimeout = Duration.ofSeconds(180);
         this.perAttemptTimeout = Duration.ofSeconds(60);
         this.podIpSupplier = null;
+        this.commandHttpClient =
+                HttpClient.newBuilder()
+                        .connectTimeout(Duration.ofSeconds(30))
+                        .followRedirects(HttpClient.Redirect.NEVER)
+                        .build();
         this.httpClient =
                 HttpClient.newBuilder()
                         .connectTimeout(Duration.ofSeconds(30))
@@ -203,6 +215,11 @@ public class SandboxConnector {
         return sendRequest(method, endpoint, body, contentType, maxRetries, null);
     }
 
+    /** Returns the configured per-attempt transport timeout. */
+    public Duration getPerAttemptTimeout() {
+        return perAttemptTimeout;
+    }
+
     /**
      * Sends an HTTP request with retry logic and an exchange deadline shared by HTTP
      * attempts, backoff, and the full response body read.
@@ -225,13 +242,112 @@ public class SandboxConnector {
             int maxRetries,
             Duration exchangeTimeout)
             throws IOException, InterruptedException {
+        return sendRequest(method, endpoint, body, contentType, maxRetries, exchangeTimeout, null);
+    }
+
+    /**
+     * Sends a request with an explicit response-header timeout and a shared exchange deadline.
+     * Long-running commands may wait for headers until their command budget expires.
+     *
+     * @param method HTTP method
+     * @param endpoint path relative to base URL
+     * @param body request body, or null for GET
+     * @param contentType content type header
+     * @param maxRetries max attempts (0 = default)
+     * @param exchangeTimeout HTTP exchange budget; null uses the connector default
+     * @param attemptTimeout response-header timeout; null uses the connector default
+     * @return HTTP response
+     */
+    public HttpResponse<String> sendRequest(
+            String method,
+            String endpoint,
+            HttpRequest.BodyPublisher body,
+            String contentType,
+            int maxRetries,
+            Duration exchangeTimeout,
+            Duration attemptTimeout)
+            throws IOException, InterruptedException {
+        return sendWithRetry(
+                method,
+                endpoint,
+                body,
+                contentType,
+                maxRetries,
+                exchangeTimeout,
+                attemptTimeout,
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    /**
+     * Sends a request and returns the raw byte response (for file downloads).
+     *
+     * @param method HTTP method
+     * @param endpoint path
+     * @param body body or null
+     * @param contentType content type
+     * @return byte response
+     */
+    public HttpResponse<byte[]> sendRequestForBytes(
+            String method, String endpoint, HttpRequest.BodyPublisher body, String contentType)
+            throws IOException, InterruptedException {
+        return sendRequestForBytes(method, endpoint, body, contentType, null);
+    }
+
+    /**
+     * Sends a request and returns the raw byte response (for file downloads), bounded by a
+     * wall-clock exchange deadline that covers response headers and the full body read.
+     * Bodyless {@code GET} requests retry retryable HTTP statuses (500/502/503/504) and
+     * transport errors up to {@value #DEFAULT_BYTE_MAX_ATTEMPTS} attempts while the exchange
+     * deadline allows; other methods remain single-attempt.
+     *
+     * @param method HTTP method
+     * @param endpoint path relative to base URL
+     * @param body request body, or null for GET
+     * @param contentType content type header
+     * @param exchangeTimeout HTTP exchange budget; null uses the connector default
+     * @return byte response
+     */
+    public HttpResponse<byte[]> sendRequestForBytes(
+            String method,
+            String endpoint,
+            HttpRequest.BodyPublisher body,
+            String contentType,
+            Duration exchangeTimeout)
+            throws IOException, InterruptedException {
+        int maxRetries =
+                "GET".equalsIgnoreCase(method) && body == null ? DEFAULT_BYTE_MAX_ATTEMPTS : 1;
+        return sendWithRetry(
+                method,
+                endpoint,
+                body,
+                contentType,
+                maxRetries,
+                exchangeTimeout,
+                requestTimeout,
+                HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    private <T> HttpResponse<T> sendWithRetry(
+            String method,
+            String endpoint,
+            HttpRequest.BodyPublisher body,
+            String contentType,
+            int maxRetries,
+            Duration exchangeTimeout,
+            Duration attemptTimeout,
+            HttpResponse.BodyHandler<T> bodyHandler)
+            throws IOException, InterruptedException {
         long deadlineNanos = deadline(exchangeTimeout);
         ensureConnected();
         int limit = maxRetries > 0 ? maxRetries : MAX_ATTEMPTS;
         IOException lastException = null;
 
         for (int attempt = 0; attempt < limit; attempt++) {
-            HttpRequest.Builder reqBuilder = buildRequest(endpoint, contentType, perAttemptTimeout);
+            HttpRequest.Builder reqBuilder =
+                    buildRequest(
+                            endpoint,
+                            contentType,
+                            attemptTimeout != null ? attemptTimeout : perAttemptTimeout);
             if (body == null) {
                 reqBuilder.GET();
             } else {
@@ -239,10 +355,15 @@ public class SandboxConnector {
             }
 
             try {
-                HttpResponse<String> resp =
+                HttpClient client =
+                        "POST".equalsIgnoreCase(method) && "execute".equals(endpoint)
+                                ? commandHttpClient
+                                : httpClient;
+                HttpResponse<T> resp =
                         sendAwait(
+                                client,
                                 reqBuilder.build(),
-                                HttpResponse.BodyHandlers.ofString(),
+                                bodyHandler,
                                 remainingBudget(deadlineNanos, endpoint));
 
                 if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
@@ -286,53 +407,6 @@ public class SandboxConnector {
         throw new SandboxRequestException("Request failed after " + limit + " attempts");
     }
 
-    /**
-     * Sends a request and returns the raw byte response (for file downloads).
-     *
-     * @param method HTTP method
-     * @param endpoint path
-     * @param body body or null
-     * @param contentType content type
-     * @return byte response
-     */
-    public HttpResponse<byte[]> sendRequestForBytes(
-            String method, String endpoint, HttpRequest.BodyPublisher body, String contentType)
-            throws IOException, InterruptedException {
-        return sendRequestForBytes(method, endpoint, body, contentType, null);
-    }
-
-    /**
-     * Sends a request and returns the raw byte response (for file downloads), bounded by a
-     * wall-clock exchange deadline that covers response headers and the full body read.
-     *
-     * @param method HTTP method
-     * @param endpoint path relative to base URL
-     * @param body request body, or null for GET
-     * @param contentType content type header
-     * @param exchangeTimeout HTTP exchange budget; null uses the connector default
-     * @return byte response
-     */
-    public HttpResponse<byte[]> sendRequestForBytes(
-            String method,
-            String endpoint,
-            HttpRequest.BodyPublisher body,
-            String contentType,
-            Duration exchangeTimeout)
-            throws IOException, InterruptedException {
-        long deadlineNanos = deadline(exchangeTimeout);
-        ensureConnected();
-        HttpRequest.Builder reqBuilder = buildRequest(endpoint, contentType, requestTimeout);
-        if (body == null) {
-            reqBuilder.GET();
-        } else {
-            reqBuilder.method(method, body);
-        }
-        return sendAwait(
-                reqBuilder.build(),
-                HttpResponse.BodyHandlers.ofByteArray(),
-                remainingBudget(deadlineNanos, endpoint));
-    }
-
     /** Starts the exchange deadline from the given budget, or the connector default. */
     private static long deadline(Duration exchangeTimeout) {
         Duration budget = exchangeTimeout != null ? exchangeTimeout : DEFAULT_EXCHANGE_TIMEOUT;
@@ -360,9 +434,12 @@ public class SandboxConnector {
      * which closes the stalled exchange, and an {@link HttpTimeoutException} is thrown.
      */
     private <T> HttpResponse<T> sendAwait(
-            HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler, Duration budget)
+            HttpClient client,
+            HttpRequest request,
+            HttpResponse.BodyHandler<T> bodyHandler,
+            Duration budget)
             throws IOException, InterruptedException {
-        CompletableFuture<HttpResponse<T>> future = httpClient.sendAsync(request, bodyHandler);
+        CompletableFuture<HttpResponse<T>> future = client.sendAsync(request, bodyHandler);
         try {
             return future.get(budget.toMillis(), TimeUnit.MILLISECONDS);
         } catch (ExecutionException e) {

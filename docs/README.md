@@ -1,8 +1,8 @@
 # AgentScope Java documentation · Mintlify
 
 This directory is the complete Mintlify source for the AgentScope Java site. It includes
-v1 and v2 documentation in English and Chinese, the landing pages, SDK guides,
-Service, integrations, blog posts, and community pages. Java/Maven is not required
+legacy v1, stable 2.0 and dev documentation in English and Chinese, the landing pages, SDK guides,
+integrations, blog posts, and community pages. Java/Maven is not required
 to preview or publish the documentation.
 
 ## Local development
@@ -26,81 +26,87 @@ npm run validate
 npm run broken-links
 ```
 
-`npm run check` verifies all v1/v2 pages are reachable from navigation, every page
-has a title, local images/links/anchors exist, and redirects have valid targets.
+`npm run check` verifies all published versioned pages are reachable from navigation, every page
+has a title, local images/links/anchors exist, and redirects have valid targets. It follows
+`.mintignore`, as Mintlify does. Public navigation and links to excluded files fail validation.
+Keep this directory focused on user guides and reference documentation. Research and development
+plans, implementation/test progress, validation reports and data used solely for test acceptance
+belong outside the source repository, under `~/agentscope-3/docs`. Do not add them here as
+unpublished drafts or hide them with `.mintignore`.
 `npm run validate` also runs Mintlify's strict build validation. The GitHub Actions
 workflow runs these checks on documentation PRs and pushes to `main` or `Mintlify`.
 
-## Refresh Service screenshots
+## Documentation versions
 
-Agent and task management guides, including resource pages, share screenshots under `imgs/service/`. They are
-captured from the current React console with synthetic API fixtures; names, task
-results, channel status and credential metadata are examples, not a live deployment
-or an end-to-end execution result. Keep this distinction in each page's caption.
+Mintlify's native version selector is configured under
+`navigation.languages[].versions` in `docs.json`. Both languages offer:
 
-From the repository root, with Node.js 22 installed:
+| Selector | Source and scope | Page paths |
+| --- | --- | --- |
+| **dev** | Current development APIs and user guides | `dev/{en,zh}/` |
+| **2.1.0-beta2** (default) | Snapshot of dev, including Harness and Durable | `v2.1.0-beta2/{en,zh}/` |
+| **2.0.5** through **2.0.0** | Independent snapshots of the 2.0 guides. | `v2.0.0/` through `v2.0.5/` |
+| **v1** | Legacy documentation | `v1/{en,zh}/` |
 
-```bash
-cd agentscope-service/frontend
-npm ci
-npx playwright install chromium
-npm run docs:screenshots
-```
+The former 2.0 entry is hidden in the selector. Its pages remain available under `v2/` for existing links.
 
-The script starts Vite on `127.0.0.1:5188`, opens a fresh Chromium context, captures
-13 images of 12 pages at 1440 pixels wide (960 or 1120 pixels high, depending on
-the page), then stops both processes. Port 5188 must be available.
-It intercepts backend API calls with fixed documentation fixtures, so PostgreSQL,
-Java services, model credentials and an existing console login are unnecessary.
-It does not read or write your running Service database. Screenshot text retains
-the current console's English control labels; both documentation languages reuse
-the same images with translated explanations and alternative text.
+The `dev` version tracks the `main` branch. For documentation changes targeting
+`main`, edit the corresponding pages under `docs/dev/en/` and `docs/dev/zh/`.
+When a PR changes a feature, API, configuration, or user-visible behavior, include
+both language updates in that PR. For menu changes, edit the `dev` entry for
+each language in `docs.json`. Revise an existing release snapshot only when the
+request explicitly targets that version.
 
-Capture steps and readiness assertions live in
-`agentscope-service/frontend/scripts/docs/capture.mjs`; example API responses live
-beside it in `fixtures.mjs`. Update these when the UI or API changes. An unexpected
-API call, page exception or visible alert fails the capture. Images are staged in
-a temporary directory and copied to the documentation only after all captures
-succeed. Review every image for loading states, clipping and readable text before
-submitting it; never substitute screenshots containing real credentials or private
-work. Playwright/Chromium and platform font updates may change the rendered pixels.
+All versions use the same landing page in each language. Edit `snippets/home-en.mdx`
+and `snippets/home-zh.mdx` to change the homepage. Both templates link the Durable feature to the
+2.1.0-beta2 Durable overview in the selected language. Each version's `intro.md`
+supplies the links for its guides and source code. When adding a release, point
+these links at pages in that version and check the labels against their targets.
 
-After capture, run the documentation checks above and inspect the Chinese and
-English guides with `npm run dev` from `docs/`. Commit the PNG files with the
-corresponding guides and script changes; do not commit browser traces or caches.
+SDK/Harness, Integration and JEV are versioned. The dev **Durable** tab contains
+the execution, recovery and deployment guides in `dev/{en,zh}/docs/durable/`.
+In 2.0, JEV has its own tab. In dev, Harness → JEV opens the guide directory in
+`dev/{en,zh}/docs/harness/jev/index.md`. Link each JEV child page from its language's
+directory and list it in the hidden, searchable JEV guides group. Blog and Community
+remain shared under `v2/{en,zh}/blogs/` and `v2/{en,zh}/community/`; dev navigation
+omits articles about removed modules. Their content is not a release snapshot,
+but repository source links still use the appropriate release tag or commit.
+Exact-version snapshots include their own published Blog and Community pages.
+The site roots `/` and `/index.html` open `/v2.1.0-beta2/en/intro`. Each language's
+2.1.0-beta2 entry sets `default: true`.
+
+The legacy 2.0 guides describe the `v2.0.4` release. Its SDK quickstart
+uses Maven version `2.0.4`, and repository source links are pinned to the tag.
+Historical guides retain the modules and availability limitations documented at
+that tag, even when those modules are no longer part of the current source tree.
+Release-specific images and downloads are preserved under `v2/assets/`. Current
+dev pages use `imgs/` and `examples/`; refreshing them does not alter stable examples.
+
+For a new release, create a `v<full-version>/` directory with the English and Chinese
+published pages, including the editorial pages selected by its navigation. Copy the assets
+they use, keep internal links and translation links within the snapshot, and update install
+instructions and source links for that release. Preserve historical changelog entries.
+Add the full version to each language in `docs.json` and redirect the version and language
+roots to their landing pages. When promoting a new default, update both selectors and
+the site root redirect. Run the checks above before publishing.
+
+The checker discovers numbered releases and prereleases such as `v2.1.0-beta2` as well
+as `dev`, and checks that translations belong to the same version.
+
+See [Mintlify's version navigation reference](https://www.mintlify.com/docs/organize/navigation#versions)
+for the selector and default-version fields.
 
 ## Authoring
 
-### Service content and scenario standards
+### Analytics
 
-The primary Service journey is **self-host deployment → first Managed Agent →
-capability configuration → Session API application integration → collaboration
-and operations**. Managed Agents use the AgentScope HarnessAgent core. Explain
-whole-platform self-hosting separately from a self_hosted tool Worker and a Hosted
-Runtime Host. Existing deployments can skip installation. Preserve standalone
-External/Hosted onboarding while introducing them as collaboration extensions.
+`baidu-analytics.js` loads Baidu Tongji globally through Mintlify's custom JavaScript
+support, using site ID `9cc2f979c09fd25f67b57f89237e28a2`. It also records page changes
+through `mintlify:navigate` and the History API for older clients, since client-side
+navigation does not reload the script. Repeated notifications for the same URL are ignored.
+Keep this integration in the global script rather than copying it into individual pages.
 
-Use Session, Turn and Events as the sole application execution model for Agents,
-Teams and Workflows. Keep three Getting started pages: overview, deployment and
-first Managed Agent. Explain core concepts in the overview. Application credentials
-belong to Applications and grant explicit target resources. Do not reintroduce a
-separate Endpoint publication path. Write connected paragraphs explaining the
-meaning, reason and next action instead of terse lists of features or nouns.
-Keep one guide per user task: tool permissions belong with tools, Skills with
-Workspaces, budgets with sessions, and Webhooks with events. Console operations
-share one guide; SDK and runtime parameters stay in focused references. Avoid
-restoring separate overview/capability/execution pages for every Agent type. Moving a section must
-preserve its existing route/anchor and link to the new guide. Keep both languages
-and navigation aligned. Keep the five onboarding pages directly visible and group
-advanced topics in collapsible navigation. Document current limits instead of implying parity
-with a referenced hosted product.
-
-Service guides should explain the user goal, prerequisites, exact console or API
-steps, observable success criteria, failure recovery, and the next relevant guide.
-Reference pages should describe defaults, allowed values, configuration scope,
-when changes take effect, and limits that affect the documented operation. Check
-these against the current console, control plane, and runtime implementation.
-Avoid adding identical sections to every page when a precise cross-link suffices.
+### Content standards
 
 Write explanatory prose for readers learning the product. Each paragraph should
 develop one clear idea through complete sentences with explicit subjects,
@@ -115,46 +121,11 @@ the material's natural structure rather than forcing every section into the same
 template or requiring an example to carry every explanation. Apply this standard
 to both language versions and future edits.
 
-Scenario tutorials live in `v2/{en,zh}/service/cases/`; downloadable inputs live in
-`examples/service/`. Code and JSON inputs use a final `.txt` extension so Mintlify
-serves them as static downloads; guides specify the executable or JSON filename
-to use after saving. Each case must have fixed inputs, explicit acceptance criteria,
-and a distinction between expected output and observed execution. Keep both
-languages and the functional-guide links aligned. The use-case entry page organizes
-application patterns around triggers, API calls, delivery, and acceptance: in-product
-file generation, code repair, document verification, conversations, recurring work,
-and specialist services called by other Agents. Each pattern has its own detailed
-bilingual tutorial and fixed request data. Managed,
-External, Hosted, Team, and Workflow remain implementation choices. Distinguish
-industry evidence, expected fixture outputs, and actual AgentScope execution records.
-Retired team-oriented tutorial URLs redirect to the corresponding new case or the
-use-case index; do not restore those tutorials as a second scenario taxonomy.
-
-From `docs/`, validate the local code and JSON fixtures with Python 3 and JDK 17+:
-
-```bash
-python3 scripts/check-service-examples.py
-```
-
-The incident-repair Java fixture intentionally fails three of five acceptance checks.
-The checker compiles it in a temporary directory, verifies the baseline, applies a
-reference repair only in that copy, and checks the repaired result. It also checks
-six API request fixtures, source versions, the document-verification contradiction,
-conversation ownership data, and Bash syntax in all twelve case pages. It does not
-execute network commands or run models, GitHub, business APIs, or Service. Do not
-fix the published starting code or commit generated classes and logs.
-
-For an actual scenario walkthrough, record Service and SDK/provider versions,
-configuration choices, input data, Session/Turn and diagnostic Issue/Run IDs, artifacts, observed
-results, deviations, and cleanup. Include the idempotency/filtering or failure
-branch described by the case. Preserve logs from real execution; generated prose
-and fixture-based screenshots do not establish end-to-end success.
-
 ### Site conventions
 
 - `docs.json` is the single source of truth for navigation, versions, languages,
-  branding and redirects. Default navigation is English v2.
-- `v1/{en,zh}/` and `v2/{en,zh}/` contain the existing pages. `.md` files support
+  branding and redirects. Default navigation is English 2.1.0-beta2.
+- `v1/{en,zh}/`, `v2/{en,zh}/` and `dev/{en,zh}/` contain versioned pages. `.md` files support
   Mintlify's MDX components; keeping the extension preserves GitHub source links.
 - Keep English and Chinese documentation aligned. Add pages to the corresponding
   language/version/tab in `docs.json`.
@@ -165,7 +136,7 @@ and fixture-based screenshots do not establish end-to-end success.
 - Use fenced `mermaid` blocks for diagrams. MyST/Sphinx directives such as
   `:::{note}`, `{raw}` and `{mermaid}` are no longer supported.
 - Use root-relative internal links without file extensions, for example
-  `/v2/zh/service/quickstart`. Put images under `imgs/` and reference `/imgs/...`.
+  `/dev/zh/docs/quickstart` for dev. Put current images under `imgs/` and reference `/imgs/...`; preserve stable assets under their version.
 - Put literal Java generics, placeholders, and shell expressions in code spans or
   fenced code blocks so MDX does not interpret them as JSX or JavaScript.
 - Landing page styles and interactions are scoped in `style.css` and `landing.js`.
@@ -187,8 +158,8 @@ and fixture-based screenshots do not establish end-to-end success.
    | Branch | `Mintlify` to deploy this migration branch; `main` after merging |
    | Documentation directory | `docs` |
 
-4. Open the URL provided by **Overview** and verify both languages, both versions,
-   landing page interactions, Service pages, diagrams, and links. The hosted build
+4. Open the URL provided by **Overview** and verify both languages, all versions,
+   landing page interactions, diagrams, and links. The hosted build
    may expose configuration differences that local preview cannot verify.
 5. Add `java.agentscope.io` in **Custom domain setup** when ready to replace the
    existing site. Add the exact TXT verification records shown in the dashboard;
@@ -231,22 +202,3 @@ Official references:
 - https://www.mintlify.com/docs/deploy/github
 - https://www.mintlify.com/docs/organize/navigation
 - https://www.mintlify.com/docs/customize/custom-domain
-
-## Helm repository route
-
-`chickenlj/helm-charts` is the independent public repository for packaged Charts.
-Its Pages workflow serves `index.yaml`, immutable archives and versioned deployment
-examples at `https://chickenlj.github.io/helm-charts`. Run its `publish.yml` workflow
-with a Chart version to import the exact upstream GitHub Release asset; publication
-checks its SHA256 and preserves older index entries.
-
-`docs.json` redirects `/helm/index.yaml` to that index and `/helm` to its landing
-page, with temporary redirects (`permanent: false`). Archive URLs are absolute,
-so the intended alias only needs to redirect the index request. Production
-verification after merging found that `/helm` redirects but `/helm/index.yaml`
-returns 404, so installation guides use the verified direct Pages URL:
-`helm repo add agentscope https://chickenlj.github.io/helm-charts`. Do not announce
-the website alias until both `helm repo add` and a pinned `helm pull` pass against
-it. The local Mintlify redirect check alone does not establish production behavior.
-Do not assign `java.agentscope.io` as the standalone
-repository's Pages custom domain, which would replace the documentation site.

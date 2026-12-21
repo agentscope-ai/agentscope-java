@@ -15,17 +15,15 @@
  */
 package io.agentscope.extensions.model.dashscope;
 
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import java.io.IOException;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import org.junit.jupiter.api.AfterEach;
@@ -57,7 +55,12 @@ class DashScopeNonStreamingBlockingBehaviorTest {
         mockServer.enqueue(
                 new MockResponse()
                         .setResponseCode(200)
-                        .setBody("{\"request_id\":\"test\",\"output\":{\"choices\":[]}}")
+                        .setBody(
+                                """
+                                {"request_id":"test","output":{"choices":[
+                                  {"finish_reason":"stop","message":{"role":"assistant","content":"Hello"}}
+                                ]}}
+                                """)
                         .setHeader("Content-Type", "application/json"));
 
         DashScopeChatModel model =
@@ -72,21 +75,18 @@ class DashScopeNonStreamingBlockingBehaviorTest {
                                 .content(List.of(TextBlock.builder().text("Hello").build()))
                                 .build());
 
-        CountDownLatch latch = new CountDownLatch(1);
-        String currentThreadName = Thread.currentThread().getName();
-        AtomicReference<String> streamThreadName = new AtomicReference<>();
+        Thread caller = Thread.currentThread();
+        var callback = new CompletableFuture<Thread>();
         model.stream(messages, null, null)
                 .subscribe(
-                        response -> {
-                            streamThreadName.set(Thread.currentThread().getName());
-                            latch.countDown();
-                        },
-                        error -> latch.countDown());
-        latch.await(3, TimeUnit.SECONDS);
-        assertNotNull(streamThreadName.get());
-        assertNotEquals(
-                currentThreadName,
-                streamThreadName.get(),
-                "DashScopeChatModel should be NON-BLOCKING");
+                        response -> callback.complete(Thread.currentThread()),
+                        callback::completeExceptionally,
+                        () ->
+                                callback.completeExceptionally(
+                                        new AssertionError("No model response")));
+        assertNotSame(
+                caller,
+                callback.get(30, TimeUnit.SECONDS),
+                "DashScopeChatModel should deliver the response asynchronously");
     }
 }

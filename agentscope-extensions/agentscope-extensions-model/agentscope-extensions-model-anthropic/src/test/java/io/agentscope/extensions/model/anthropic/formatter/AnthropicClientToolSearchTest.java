@@ -52,11 +52,7 @@ class AnthropicClientToolSearchTest {
                 MessageCreateParams.builder()
                         .model("test")
                         .maxTokens(100)
-                        .addMessage(
-                                MessageParam.builder()
-                                        .role(MessageParam.Role.USER)
-                                        .content("test")
-                                        .build());
+                        .addMessage(MessageParam.ofUser("test"));
         AnthropicToolsHelper.applyTools(
                 builder,
                 List.of(search, order),
@@ -88,7 +84,7 @@ class AnthropicClientToolSearchTest {
         var blocks =
                 messages.get(0)
                         .content()
-                        .asBlockParams()
+                        .asContentBlockParams()
                         .get(0)
                         .asToolResult()
                         .content()
@@ -108,7 +104,7 @@ class AnthropicClientToolSearchTest {
                         .convert(List.of(ToolResultMessage.builder().content(generic).build()))
                         .get(0)
                         .content()
-                        .asBlockParams()
+                        .asContentBlockParams()
                         .get(0)
                         .asToolResult()
                         .content()

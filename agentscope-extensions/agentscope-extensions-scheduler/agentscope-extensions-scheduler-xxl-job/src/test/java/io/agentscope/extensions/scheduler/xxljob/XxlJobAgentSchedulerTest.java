@@ -17,17 +17,36 @@ package io.agentscope.extensions.scheduler.xxljob;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
+import com.xxl.job.core.context.XxlJobContext;
 import com.xxl.job.core.executor.XxlJobExecutor;
+import com.xxl.job.core.handler.IJobHandler;
+import io.agentscope.core.hook.Hook;
+import io.agentscope.core.hook.HookEvent;
+import io.agentscope.core.hook.PostReasoningEvent;
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolSchema;
+import io.agentscope.extensions.scheduler.BaseScheduleAgentTask;
 import io.agentscope.extensions.scheduler.ScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.AgentConfig;
 import io.agentscope.extensions.scheduler.config.DashScopeModelConfig;
+import io.agentscope.extensions.scheduler.config.ModelConfig;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -37,8 +56,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /** Unit tests for {@link XxlJobAgentScheduler}. */
 @Timeout(60)
@@ -634,6 +656,132 @@ class XxlJobAgentSchedulerTest {
 
             // Verify the task was not added to the scheduled tasks
             assertEquals(0, scheduler.getAllScheduleAgentTasks().size());
+            assertTrue(agentConfig.getHooks().isEmpty());
+        }
+    }
+
+    @Test
+    void testJobTriggerCountsExactlyOneExecution() throws Exception {
+        RuntimeAgentConfig agentConfig =
+                RuntimeAgentConfig.builder()
+                        .name("CountingAgent")
+                        .modelConfig(new FixedResponseModelConfig())
+                        .sysPrompt("Test prompt")
+                        .build();
+
+        BaseScheduleAgentTask task = (BaseScheduleAgentTask) scheduler.schedule(agentConfig);
+
+        IJobHandler handler = XxlJobExecutor.loadJobHandler("CountingAgent");
+        assertNotNull(handler, "schedule() should register the job handler with XXL-Job");
+
+        handler.execute();
+
+        // BaseScheduleAgentTask.run(...) already counts the execution, so a single trigger
+        // must leave the counter at 1 -- the same invariant the Quartz job relies on.
+        assertEquals(1L, task.getExecutionCount());
+    }
+
+    @Test
+    void testReusedRuntimeConfigDoesNotAccumulateLoggingHooks(@TempDir Path tempDir)
+            throws Exception {
+        String rewritten = "rewritten by caller";
+        AtomicInteger callerEvents = new AtomicInteger();
+        Hook callerHook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        if (event instanceof PostReasoningEvent reasoning) {
+                            callerEvents.incrementAndGet();
+                            reasoning.setReasoningMessage(
+                                    Msg.builder()
+                                            .role(MsgRole.ASSISTANT)
+                                            .content(TextBlock.builder().text(rewritten).build())
+                                            .build());
+                        }
+                        return Mono.just(event);
+                    }
+                };
+        String name = "SharedConfigLoggingAgent";
+        RuntimeAgentConfig config =
+                RuntimeAgentConfig.builder()
+                        .name(name)
+                        .modelConfig(new FixedResponseModelConfig())
+                        .sysPrompt("test")
+                        .hooks(List.of(callerHook))
+                        .build();
+        var otherScheduler = new XxlJobAgentScheduler(mockExecutor);
+        List<IJobHandler> handlers = new ArrayList<>();
+        try (MockedStatic<XxlJobExecutor> registry = Mockito.mockStatic(XxlJobExecutor.class)) {
+            // Capture the actual handlers without leaving entries in XXL-Job's static registry.
+            registry.when(() -> XxlJobExecutor.registryJobHandler(Mockito.eq(name), Mockito.any()))
+                    .thenAnswer(
+                            invocation -> {
+                                handlers.add(invocation.getArgument(1));
+                                return null;
+                            });
+            scheduler.schedule(config);
+            otherScheduler.schedule(config);
+            assertEquals(2, handlers.size());
+            assertNotSame(handlers.get(0), handlers.get(1));
+            Path firstLog = tempDir.resolve("first.log");
+            Path secondLog = tempDir.resolve("second.log");
+            runHandler(handlers.get(0), firstLog);
+            runHandler(handlers.get(1), secondLog);
+
+            for (Path log : List.of(firstLog, secondLog)) {
+                assertEquals(1, reasoningLogEntries(log, rewritten));
+                assertEquals(0, reasoningLogEntries(log, "ok"));
+            }
+            assertEquals(2, callerEvents.get());
+            assertEquals(List.of(callerHook), config.getHooks());
+        } finally {
+            scheduler.shutdown();
+            otherScheduler.shutdown();
+        }
+    }
+
+    private static void runHandler(IJobHandler handler, Path log) throws Exception {
+        XxlJobContext oldContext = XxlJobContext.getXxlJobContext();
+        XxlJobContext.setXxlJobContext(
+                new XxlJobContext(1, "test", 1, System.currentTimeMillis(), log.toString(), 0, 1));
+        try {
+            handler.execute();
+        } finally {
+            XxlJobContext.setXxlJobContext(oldContext);
+        }
+    }
+
+    private static long reasoningLogEntries(Path log, String text) throws Exception {
+        return Files.readAllLines(log).stream().filter(line -> line.endsWith("] " + text)).count();
+    }
+
+    /**
+     * A {@link ModelConfig} whose model answers with a canned text block, so that a scheduled
+     * task can complete without reaching a real provider.
+     */
+    private static final class FixedResponseModelConfig implements ModelConfig {
+
+        @Override
+        public String getModelName() {
+            return "test-model";
+        }
+
+        @Override
+        public Model createModel() {
+            return new Model() {
+                @Override
+                public Flux<ChatResponse> stream(
+                        List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                    ContentBlock block = TextBlock.builder().text("ok").build();
+                    return Flux.just(
+                            ChatResponse.builder().id("r1").content(List.of(block)).build());
+                }
+
+                @Override
+                public String getModelName() {
+                    return "test-model";
+                }
+            };
         }
     }
 }

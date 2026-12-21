@@ -37,6 +37,8 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,13 +48,18 @@ import org.slf4j.LoggerFactory;
  * <p>This class provides default implementations for all {@link AbstractFilesystem} methods by
  * delegating
  * to shell commands via {@link #execute}. File listing, grep, and glob use standard Unix
- * commands. Read uses server-side commands for paginated access. Write delegates content
- * transfer to {@link #uploadFiles}. Edit runs a static inline Python script inside the sandbox,
- * with {@code old}/{@code new} passed base64-encoded on the command line (that alphabet has no
- * shell metacharacters, so user content cannot break out of its argument) and the target file
- * itself never leaving the sandbox; it falls back to download via {@link #downloadFiles}, Java
- * replacement via {@link FilesystemUtils#stringReplacement(String, String, String, boolean)},
+ * commands. Read uses server-side commands for paginated access. Non-empty writes delegate
+ * content transfer to {@link #uploadFiles}. Edit runs a static inline Python script inside the
+ * sandbox, with {@code old}/{@code new} passed base64-encoded on the command line (that alphabet
+ * has no shell metacharacters, so user content cannot break out of its argument) and the target
+ * file itself never leaving the sandbox; it falls back to download via {@link #downloadFiles},
+ * Java replacement via {@link FilesystemUtils#stringReplacement(String, String, String, boolean)},
  * and re-upload via {@link #uploadFiles} when {@code python3} is unavailable.
+ * Exclusive writes require {@link #execute} to run a POSIX-compatible shell whose {@code set -C}
+ * prevents overwriting an existing file. Empty files use that exclusive placeholder directly;
+ * non-empty writes require {@link #uploadFiles} to replace it. A backend without the exclusive
+ * create guarantee must not back an atomic
+ * {@link io.agentscope.harness.agent.bus.WorkspaceMessageBus}.
  *
  * <p>Subclasses must implement:
  * <ul>
@@ -65,6 +72,18 @@ import org.slf4j.LoggerFactory;
 public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem {
 
     private static final Logger log = LoggerFactory.getLogger(BaseSandboxFilesystem.class);
+
+    // A shared filesystem proxy can serve several sandboxes with identical paths.
+    private record EditTarget(Object sandbox, String path) {}
+
+    // Shared across proxies, with entries only for paths currently being edited.
+    private static final Map<EditTarget, CountDownLatch> ACTIVE_EDITS = new ConcurrentHashMap<>();
+
+    record EditScope(Object sandbox, RuntimeContext context) {}
+
+    EditScope editScope(RuntimeContext context) {
+        return new EditScope(this, context);
+    }
 
     @Override
     public abstract String id();
@@ -162,7 +181,10 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         ? ReadResult.fail("File '" + filePath + "': file_not_found")
                         : ReadResult.fail(executeFailureMessage(result, "reading", filePath));
             }
-            String encoded = result.output() != null ? result.output().strip() : "";
+            // POSIX base64 wraps output at 76 columns with \n separators; keep only the
+            // base64 alphabet so the payload matches the single-line form the local and
+            // remote backends emit and decodes with the strict Base64 decoder (#3966).
+            String encoded = result.output() != null ? result.output().replaceAll("\\s+", "") : "";
             return ReadResult.success(new FileData(encoded, "base64"));
         }
 
@@ -210,22 +232,31 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         // contain double-quoted command substitution before the container shell sees them
         // (upstream #3850), while an unquoted substitution would word-split parents that
         // contain spaces. Compute the parent in Java and pass it as a single-quoted literal.
+        String parent = quotedParentDir(filePath);
+        String mkdirPrefix = parent != null ? "mkdir -p " + parent + " 2>&1 || exit 1; " : "";
         String checkCmd =
-                "if [ -e "
+                mkdirPrefix
+                        + "if (set -C; : > "
                         + escapedPath
-                        + " ]; then echo 'EXISTS'; exit 1; fi"
-                        + parentDirMkdir(filePath);
+                        + ") 2>/dev/null; then exit 0; fi; if [ -e "
+                        + escapedPath
+                        + " ] || [ -L "
+                        + escapedPath
+                        + " ]; then echo 'EXISTS'; else echo 'CREATE_FAILED'; fi; exit 1";
 
         ExecuteResponse checkResult = execute(runtimeContext, checkCmd, null);
-        if (checkResult.exitCode() != null && checkResult.exitCode() != 0) {
-            if (checkResult.output() != null && checkResult.output().contains("EXISTS")) {
-                return WriteResult.fail(
-                        "Cannot write to "
-                                + filePath
-                                + " because it already exists. Read and then make an"
-                                + " edit, or write to a new path.");
+        Integer exitCode = checkResult.exitCode();
+        if (exitCode == null || exitCode != 0) {
+            if (exitCode != null
+                    && checkResult.output() != null
+                    && checkResult.output().strip().equals("EXISTS")) {
+                return WriteResult.alreadyExists(filePath);
             }
-            return WriteResult.fail("Failed to write file '" + filePath + "'");
+            return WriteResult.fail(executeFailureMessage(checkResult, "writing", filePath));
+        }
+
+        if (content.isEmpty()) {
+            return WriteResult.ok(filePath);
         }
 
         List<FileUploadResponse> responses =
@@ -235,7 +266,12 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         if (responses.isEmpty() || !responses.get(0).isSuccess()) {
             String err =
                     responses.isEmpty() ? "upload returned no response" : responses.get(0).error();
-            return WriteResult.fail("Failed to write file '" + filePath + "': " + err);
+            WriteResult cleanup = delete(runtimeContext, filePath);
+            String error = "Failed to write file '" + filePath + "': " + err;
+            if (!cleanup.isSuccess()) {
+                error += "; failed to remove placeholder: " + cleanup.error();
+            }
+            return WriteResult.fail(error);
         }
 
         return WriteResult.ok(filePath);
@@ -268,8 +304,22 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 result({"error": "string_not_found"})
                 sys.exit(0)
             try:
-                with open(target, "rb") as f:
-                    text = f.read().decode("utf-8")
+                # Replace the symlink target, preserving the link itself.
+                real = os.path.realpath(target)
+                # Hold the descriptor through os.replace, until this process exits.
+                # A waiter may have opened the old inode before the preceding rename.
+                while True:
+                    locked = open(real, "r+b" if os.access(real, os.W_OK) else "rb")
+                    try:
+                        import fcntl
+                        fcntl.flock(locked, fcntl.LOCK_EX)
+                    except (ImportError, OSError) as e:
+                        result({"error": "lock_failed", "detail": str(e)})
+                        sys.exit(0)
+                    if os.path.samefile(locked.fileno(), real):
+                        break
+                    locked.close()
+                text = locked.read().decode("utf-8")
             except Exception as e:
                 result({"error": "read_failed", "detail": str(e)})
                 sys.exit(0)
@@ -292,14 +342,11 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 sys.exit(0)
             out = text.replace(old, new) if replace_all else text.replace(old, new, 1)
             out_bytes = out.encode("utf-8")
-            # realpath so os.replace writes through symlinks (replacing the link
-            # itself would break workspace symlinks) and stays on target's mount.
             # uuid4 keeps the temp name unique per edit even when concurrent edits
             # share a long-lived shell process (os.getpid() would not be unique).
             # A hard process kill before os.replace can leave this uniquely named sibling
             # behind; it is visible in directory listings and can enter a workspace snapshot.
             # Do not sweep by age here: a slow concurrent edit could still own such a file.
-            real = os.path.realpath(target)
             tmp_out = real + ".agentscope-edit-tmp-" + uuid.uuid4().hex
             try:
                 # Failure here (including a read-only directory that forbids creating
@@ -328,11 +375,6 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             """;
 
     private static final String EDIT_HEREDOC_DELIMITER = "__AGENTSCOPE_EDIT_PY__";
-
-    // Pre-encoded script for the single-line command form (no heredoc, no newlines in the
-    // shell command string). The base64 alphabet contains no shell metacharacters.
-    private static final String EDIT_SCRIPT_B64 =
-            Base64.getEncoder().encodeToString(EDIT_SCRIPT.getBytes(StandardCharsets.UTF_8));
 
     private static final String EDIT_RESULT_MARKER = "__RESULT__";
 
@@ -377,6 +419,10 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
      * rejected with a diagnostic instead of being transferred: {@code old}/{@code new} are edit
      * fragments, so an oversized request is a sign it should be split into several edits.
      *
+     * <p>Edits through proxies sharing a sandbox object serialize by path within the JVM,
+     * including transfer fallback. Native edits also use an advisory file lock across
+     * processes. If locking fails, the edit fails without an unlocked upload.
+     *
      * <p>Contract: the edit is performed through the resolved target ({@code realpath}), so
      * editing a symlink writes through to the file it points at and the symlink itself is
      * preserved. The native path writes only via a same-directory temp file + atomic rename,
@@ -420,6 +466,34 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                             + " KiB). Split the edit into smaller pieces.");
         }
 
+        // A transfer fallback spans multiple calls, so keep the slot until upload completes.
+        EditScope scope = editScope(runtimeContext);
+        EditTarget target = new EditTarget(scope.sandbox(), filePath);
+        CountDownLatch done = new CountDownLatch(1);
+        CountDownLatch pending;
+        while ((pending = ACTIVE_EDITS.putIfAbsent(target, done)) != null) {
+            try {
+                pending.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return EditResult.fail("Interrupted waiting to edit '" + filePath + "'");
+            }
+        }
+        try {
+            return executeEdit(scope.context(), filePath, oldString, newString, replaceAll, cmd);
+        } finally {
+            ACTIVE_EDITS.remove(target);
+            done.countDown();
+        }
+    }
+
+    private EditResult executeEdit(
+            RuntimeContext runtimeContext,
+            String filePath,
+            String oldString,
+            String newString,
+            boolean replaceAll,
+            String cmd) {
         ExecuteResponse execResult;
         try {
             execResult = execute(runtimeContext, cmd, null);
@@ -446,15 +520,9 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         if (isPythonMissing(execResult)) {
             return editViaTransfer(runtimeContext, filePath, oldString, newString, replaceAll);
         }
-        // No __RESULT__ marker: the native command may have failed before Python started
-        // (e.g. heredoc mangled by the transport layer, shell syntax error). Fall back to
-        // the transfer path, which uses the filesystem REST API and is independent of shell.
-        log.warn(
-                "[sandbox-fs] native edit returned no result marker (exit={}), falling back"
-                        + " to transfer: {}",
-                execResult.exitCode(),
-                output.length() > 200 ? output.substring(0, 200) + "..." : output);
-        return editViaTransfer(runtimeContext, filePath, oldString, newString, replaceAll);
+        // No __RESULT__ line and python3 did run: an execution-layer failure (timeout, transport,
+        // interpreter crash). Same convention as ls/read/grep/glob.
+        return EditResult.fail(executeFailureMessage(execResult, "editing", filePath));
     }
 
     /**
@@ -471,19 +539,20 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
 
     private static String nativeEditCommand(
             String filePath, String oldString, String newString, boolean replaceAll) {
-        // Single-line command: the script travels as base64 inside a double-quoted Python -c
-        // argument, avoiding heredoc and multi-line shell syntax entirely. This makes the
-        // command robust against transport layers that mangle newlines or split arguments.
-        return "python3 -c \"exec(__import__('base64').b64decode(b'"
-                + EDIT_SCRIPT_B64
-                + "').decode())\" "
+        return "python3 - "
                 + FilesystemUtils.shellQuote(filePath)
                 + " "
                 + FilesystemUtils.shellQuote(encodeBase64(oldString))
                 + " "
                 + FilesystemUtils.shellQuote(encodeBase64(newString))
                 + " "
-                + (replaceAll ? "true" : "false");
+                + (replaceAll ? "true" : "false")
+                + " <<'"
+                + EDIT_HEREDOC_DELIMITER
+                + "'\n"
+                + EDIT_SCRIPT
+                + EDIT_HEREDOC_DELIMITER
+                + "\n__ec=$?; exit $__ec";
     }
 
     private static String encodeBase64(String value) {
@@ -541,6 +610,9 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                             + oldString
                             + "' appears multiple times. Use replaceAll=true to replace all"
                             + " occurrences.");
+        }
+        if ("lock_failed".equals(error)) {
+            return EditResult.fail("Error locking file '" + filePath + "': " + parsed.detail());
         }
         if ("string_not_found".equals(error)) {
             return EditResult.fail("Error: String not found in file: '" + oldString + "'");
@@ -775,19 +847,6 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         ? result.output()
                         : "exit code " + result.exitCode();
         return "Error " + operation + " '" + target + "': " + detail;
-    }
-
-    /**
-     * Builds the {@code mkdir -p} segment for the parent directory of {@code filePath}, or an
-     * empty string when the file sits at the filesystem root or in the current directory and
-     * needs no parent creation.
-     */
-    private static String parentDirMkdir(String filePath) {
-        String parent = quotedParentDir(filePath);
-        if (parent == null) {
-            return "";
-        }
-        return "; mkdir -p " + parent + " 2>&1";
     }
 
     /**

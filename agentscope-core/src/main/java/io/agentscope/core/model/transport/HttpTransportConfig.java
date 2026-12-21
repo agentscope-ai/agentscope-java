@@ -50,9 +50,12 @@ public class HttpTransportConfig {
     private final Duration writeTimeout;
     private final int maxIdleConnections;
     private final Duration keepAliveDuration;
+    private final Duration http2PingInterval;
+    private final boolean retryOnConnectionFailure;
     private final boolean ignoreSsl;
     private final ProxyConfig proxyConfig;
     private final HttpVersion httpVersion;
+    private final int responsePrefetch;
 
     private HttpTransportConfig(Builder builder) {
         this.connectTimeout = builder.connectTimeout;
@@ -62,9 +65,12 @@ public class HttpTransportConfig {
         this.writeTimeout = builder.writeTimeout;
         this.maxIdleConnections = builder.maxIdleConnections;
         this.keepAliveDuration = builder.keepAliveDuration;
+        this.http2PingInterval = builder.http2PingInterval;
+        this.retryOnConnectionFailure = builder.retryOnConnectionFailure;
         this.ignoreSsl = builder.ignoreSsl;
         this.proxyConfig = builder.proxyConfig;
         this.httpVersion = builder.httpVersion;
+        this.responsePrefetch = builder.responsePrefetch;
     }
 
     /**
@@ -79,9 +85,9 @@ public class HttpTransportConfig {
     /**
      * Get the response timeout for streaming requests.
      *
-     * <p>For {@link JdkHttpTransport} streaming requests, this bounds the time from request start
-     * until the first emitted SSE/NDJSON chunk. {@link OkHttpTransport} does not consume this
-     * option; it relies on OkHttp's {@link #getReadTimeout()} for stream reads.
+     * <p>{@link ReactorNettyHttpTransport} and {@link JdkHttpTransport} bound the time from request
+     * start until the first emitted SSE/NDJSON chunk. {@link OkHttpTransport} uses {@link
+     * #getReadTimeout()} for stream reads.
      *
      * @return the response timeout duration
      */
@@ -92,9 +98,9 @@ public class HttpTransportConfig {
     /**
      * Get the stream idle timeout.
      *
-     * <p>For {@link JdkHttpTransport} streaming requests, this bounds the maximum wait between two
-     * consecutive emitted SSE/NDJSON chunks. {@link OkHttpTransport} does not consume this option;
-     * it relies on OkHttp's {@link #getReadTimeout()} for stream reads.
+     * <p>{@link ReactorNettyHttpTransport} and {@link JdkHttpTransport} bound the maximum wait
+     * between consecutive emitted SSE/NDJSON chunks. {@link OkHttpTransport} uses {@link
+     * #getReadTimeout()} for stream reads.
      *
      * @return the stream idle timeout duration
      */
@@ -105,10 +111,9 @@ public class HttpTransportConfig {
     /**
      * Get the read timeout.
      *
-     * <p>{@link OkHttpTransport} applies this as OkHttp's read timeout for both standard and
-     * streaming requests. {@link JdkHttpTransport} applies this to non-streaming requests only; JDK
-     * streaming requests use {@link #getResponseTimeout()} and {@link #getStreamIdleTimeout()}
-     * instead.
+     * <p>{@link ReactorNettyHttpTransport} and {@link OkHttpTransport} apply this between network
+     * reads, including streaming requests. {@link JdkHttpTransport} uses it for standard requests
+     * and uses {@link #getResponseTimeout()} and {@link #getStreamIdleTimeout()} for streams.
      *
      * @return the read timeout duration
      */
@@ -141,6 +146,16 @@ public class HttpTransportConfig {
      */
     public Duration getKeepAliveDuration() {
         return keepAliveDuration;
+    }
+
+    /** HTTP/2 connectivity check interval for OkHttp. Zero disables the check. */
+    public Duration getHttp2PingInterval() {
+        return http2PingInterval;
+    }
+
+    /** Whether the OkHttp client can recover and replay a request after connection failure. */
+    public boolean isRetryOnConnectionFailure() {
+        return retryOnConnectionFailure;
     }
 
     /**
@@ -176,6 +191,15 @@ public class HttpTransportConfig {
     }
 
     /**
+     * Maximum prefetched response chunks per subscription between blocking reads and delivery.
+     *
+     * @return the chunk prefetch (default 32)
+     */
+    public int getResponsePrefetch() {
+        return responsePrefetch;
+    }
+
+    /**
      * Create a new builder for HttpTransportConfig.
      *
      * @return a new Builder instance
@@ -204,9 +228,27 @@ public class HttpTransportConfig {
         private Duration writeTimeout = DEFAULT_WRITE_TIMEOUT;
         private int maxIdleConnections = 5;
         private Duration keepAliveDuration = Duration.ofMinutes(5);
+        private Duration http2PingInterval = Duration.ZERO;
+        private boolean retryOnConnectionFailure = true;
         private boolean ignoreSsl = false;
         private ProxyConfig proxyConfig = null;
         private HttpVersion httpVersion = null;
+        private int responsePrefetch = 32;
+
+        /**
+         * Bound read-ahead between stream I/O and response processing for JDK and OkHttp transports.
+         * This preserves chunk order and backpressure; it is not a byte or connection limit.
+         *
+         * @param responsePrefetch positive number of chunks (default 32)
+         * @return this builder
+         */
+        public Builder responsePrefetch(int responsePrefetch) {
+            if (responsePrefetch < 1) {
+                throw new IllegalArgumentException("responsePrefetch must be positive");
+            }
+            this.responsePrefetch = responsePrefetch;
+            return this;
+        }
 
         /**
          * Set the connect timeout.
@@ -295,6 +337,24 @@ public class HttpTransportConfig {
          */
         public Builder keepAliveDuration(Duration keepAliveDuration) {
             this.keepAliveDuration = keepAliveDuration;
+            return this;
+        }
+
+        /** Set the HTTP/2 connectivity check interval. Only OkHttp honors this setting. */
+        public Builder http2PingInterval(Duration interval) {
+            if (interval == null
+                    || interval.isNegative()
+                    || (!interval.isZero() && interval.toMillis() == 0)) {
+                throw new IllegalArgumentException(
+                        "http2PingInterval must be zero or at least 1 ms");
+            }
+            this.http2PingInterval = interval;
+            return this;
+        }
+
+        /** Configure OkHttp connection recovery. When disabled, POST bodies are single-use. */
+        public Builder retryOnConnectionFailure(boolean enabled) {
+            this.retryOnConnectionFailure = enabled;
             return this;
         }
 
