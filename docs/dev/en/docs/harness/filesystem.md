@@ -199,6 +199,8 @@ HarnessAgent agent = HarnessAgent.builder()
 
 #### Daytona sandbox
 
+> **Daytona maintenance mode:** The upstream [Daytona project](https://github.com/daytonaio/daytona) is no longer maintained. The AgentScope Daytona sandbox module remains available, but it will not receive further updates.
+
 ```java
 HarnessAgent agent = HarnessAgent.builder()
     .name("daytona-agent")
