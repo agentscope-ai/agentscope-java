@@ -28,6 +28,7 @@ import static org.mockito.Mockito.when;
 
 import com.openai.client.OpenAIClient;
 import com.openai.client.okhttp.OpenAIOkHttpClient;
+import com.openai.errors.OpenAIIoException;
 import com.openai.models.embeddings.CreateEmbeddingResponse;
 import com.openai.models.embeddings.Embedding;
 import com.openai.models.embeddings.EmbeddingCreateParams;
@@ -113,6 +114,7 @@ class OpenAITextEmbeddingLifecycleTest {
             verify(clientBuilder, times(1)).build();
             verify(clientBuilder).apiKey("test-key");
             verify(clientBuilder).baseUrl("http://127.0.0.1:1/v1");
+            verify(clientBuilder).maxRetries(0);
             verify(clientBuilder).putHeader("User-Agent", Version.getUserAgent());
             verify(embeddings, times(200)).create(any(EmbeddingCreateParams.class));
         }
@@ -163,7 +165,7 @@ class OpenAITextEmbeddingLifecycleTest {
     void retryReusesTheInitializedClient() {
         createModel(2);
         when(embeddings.create(any(EmbeddingCreateParams.class)))
-                .thenThrow(new IllegalStateException("temporary failure"))
+                .thenThrow(new OpenAIIoException("temporary failure"))
                 .thenReturn(response);
         try (MockedStatic<OpenAIOkHttpClient> mocked = mockClientBuilder()) {
             assertNotNull(model.embed(text).block(Duration.ofSeconds(10)));
