@@ -19,11 +19,13 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import io.agentscope.core.message.AudioBlock;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.VideoBlock;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
@@ -117,7 +119,7 @@ public final class CachingEmbeddingModel implements EmbeddingModel {
      * the model because the same URL can return different content over time.
      *
      * @param block the input to embed
-     * @return the cache key for text or inline image/data content, empty for other inputs
+     * @return the cache key for text or inline image, audio, video or data blocks, empty otherwise
      */
     public Optional<String> cacheKey(ContentBlock block) {
         Map<String, Object> content = new HashMap<>();
@@ -131,6 +133,21 @@ public final class CachingEmbeddingModel implements EmbeddingModel {
             content.put("data", source.getData());
             content.put("minPixels", image.getMinPixels());
             content.put("maxPixels", image.getMaxPixels());
+        } else if (block instanceof AudioBlock audio
+                && audio.getSource() instanceof Base64Source source) {
+            content.put("type", "audio");
+            content.put("mediaType", source.getMediaType());
+            content.put("data", source.getData());
+        } else if (block instanceof VideoBlock video
+                && video.getSource() instanceof Base64Source source) {
+            content.put("type", "video");
+            content.put("mediaType", source.getMediaType());
+            content.put("data", source.getData());
+            content.put("fps", video.getFps());
+            content.put("maxFrames", video.getMaxFrames());
+            content.put("minPixels", video.getMinPixels());
+            content.put("maxPixels", video.getMaxPixels());
+            content.put("totalPixels", video.getTotalPixels());
         } else if (block instanceof DataBlock data
                 && data.getSource() instanceof Base64Source source) {
             content.put("type", "data");

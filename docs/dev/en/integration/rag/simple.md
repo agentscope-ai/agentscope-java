@@ -101,7 +101,9 @@ SimpleKnowledge knowledge = SimpleKnowledge.builder()
     .build();
 ```
 
-The key includes the model implementation, name, dimensions, exact text or inline Base64 image/data content, and the configuration map. The built-in OpenAI, Ollama and DashScope models also include an endpoint fingerprint. Two servers hosting different weights under the same model name therefore use separate cache entries. URL references and other unsupported inputs go directly to the model.
+The key includes the model implementation, name, dimensions, exact text or inline Base64 content, and the configuration map. The built-in OpenAI, Ollama and DashScope models also include an endpoint fingerprint. Two servers hosting different weights under the same model name therefore use separate cache entries. URL references and other unsupported inputs go directly to the model.
+
+For models that accept `AudioBlock` or `VideoBlock`, the cache key includes the block type, MIME type and Base64 data. Video keys also include `fps`, `maxFrames`, `minPixels`, `maxPixels` and `totalPixels`. The wrapped model still determines which media it can embed.
 
 For deployments that share an endpoint, pass a stable identifier such as `Map.of("deployment", "search-v2")`. Include any other settings that affect the vector, such as a model revision. Keep credentials out of the map. Custom models can supply their own parameters through `EmbeddingCacheIdentity` or rely on the caller's map. The two sets of parameters are kept separate.
 

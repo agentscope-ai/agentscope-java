@@ -101,7 +101,9 @@ SimpleKnowledge knowledge = SimpleKnowledge.builder()
     .build();
 ```
 
-缓存键包含模型实现类、名称、维度、精确的文本或内嵌 Base64 图片及数据内容，以及传入的配置。内置的 OpenAI、Ollama 和 DashScope 模型还会自动加入服务端点的指纹。这样，即使两台服务器使用同一模型名称部署不同权重，也会分别缓存。URL 引用及其他不支持缓存的输入会直接交给原模型。
+缓存键包含模型实现类、名称、维度、精确的文本或内嵌 Base64 内容，以及传入的配置。内置的 OpenAI、Ollama 和 DashScope 模型还会自动加入服务端点的指纹。这样，即使两台服务器使用同一模型名称部署不同权重，也会分别缓存。URL 引用及其他不支持缓存的输入会直接交给原模型。
+
+如果模型支持 `AudioBlock` 或 `VideoBlock`，缓存键会包含块类型、MIME 类型和 Base64 数据。视频的缓存键还包含 `fps`、`maxFrames`、`minPixels`、`maxPixels` 和 `totalPixels`。可向量化的媒体类型仍由原模型决定。
 
 如果多个部署共用同一端点，请传入稳定的标识，例如 `Map.of("deployment", "search-v2")`。其他会影响向量的参数（如模型修订版本）也应一并传入。不要传入凭据。自定义模型可以通过 `EmbeddingCacheIdentity` 提供参数，也可以由调用方传入。缓存键会分别保留这两组参数。
 

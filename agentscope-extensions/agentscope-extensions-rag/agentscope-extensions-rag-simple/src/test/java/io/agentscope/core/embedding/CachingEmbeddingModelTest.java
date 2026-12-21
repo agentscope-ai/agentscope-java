@@ -36,12 +36,14 @@ import io.agentscope.core.embedding.dashscope.DashScopeMultiModalEmbedding;
 import io.agentscope.core.embedding.dashscope.DashScopeTextEmbedding;
 import io.agentscope.core.embedding.ollama.OllamaTextEmbedding;
 import io.agentscope.core.embedding.openai.OpenAITextEmbedding;
+import io.agentscope.core.message.AudioBlock;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.URLSource;
+import io.agentscope.core.message.VideoBlock;
 import io.agentscope.extensions.model.ollama.OllamaHttpClient;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -51,6 +53,7 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -293,6 +296,68 @@ class CachingEmbeddingModelTest {
         assertTrue(cached.cacheKey(url).isEmpty());
         cached.embed(url).block();
         cached.embed(url).block();
+        assertEquals(4, provider.calls.get());
+    }
+
+    @Test
+    void cachesInlineAudioAndVideoAcrossReopenedCaches() {
+        Base64Source audio = new Base64Source("audio/wav", "QQ==");
+        Base64Source video = new Base64Source("video/mp4", "Qg==");
+        var cached = model(provider, Map.of());
+        assertFalse(cached.embed(new AudioBlock(audio)).block().isCacheHit());
+        assertFalse(cached.embed(new VideoBlock(video)).block().isCacheHit());
+
+        var reopened = model(provider, Map.of());
+        assertTrue(reopened.embed(new AudioBlock(audio)).block().isCacheHit());
+        assertTrue(reopened.embed(new VideoBlock(video)).block().isCacheHit());
+        assertEquals(2, provider.calls.get());
+        assertNotEquals(
+                cached.cacheKey(new AudioBlock(audio)),
+                cached.cacheKey(DataBlock.builder().source(audio).build()));
+        assertNotEquals(
+                cached.cacheKey(new VideoBlock(video)),
+                cached.cacheKey(DataBlock.builder().source(video).build()));
+        assertNotEquals(
+                cached.cacheKey(new AudioBlock(audio)),
+                cached.cacheKey(new AudioBlock(new Base64Source("audio/mpeg", "QQ=="))));
+        assertNotEquals(
+                cached.cacheKey(new AudioBlock(audio)),
+                cached.cacheKey(new AudioBlock(new Base64Source("audio/wav", "Qg=="))));
+        assertNotEquals(
+                cached.cacheKey(new VideoBlock(video)),
+                cached.cacheKey(new VideoBlock(new Base64Source("video/webm", "Qg=="))));
+        assertNotEquals(
+                cached.cacheKey(new VideoBlock(video)),
+                cached.cacheKey(new VideoBlock(new Base64Source("video/mp4", "QQ=="))));
+    }
+
+    @Test
+    void separatesVideoSamplingSettings() {
+        var cached = model(provider, Map.of());
+        var source = new Base64Source("video/mp4", "QQ==");
+        var key = cached.cacheKey(new VideoBlock(source)).orElseThrow();
+        for (VideoBlock variant :
+                List.of(
+                        VideoBlock.builder().source(source).fps(1.0f).build(),
+                        VideoBlock.builder().source(source).maxFrames(16).build(),
+                        VideoBlock.builder().source(source).minPixels(1024).build(),
+                        VideoBlock.builder().source(source).maxPixels(4096).build(),
+                        VideoBlock.builder().source(source).totalPixels(8192).build())) {
+            assertNotEquals(key, cached.cacheKey(variant).orElseThrow());
+        }
+    }
+
+    @Test
+    void bypassesAudioAndVideoUrls() {
+        var cached = model(provider, Map.of());
+        for (ContentBlock block :
+                List.of(
+                        new AudioBlock(new URLSource("https://example.test/audio.wav")),
+                        new VideoBlock(new URLSource("https://example.test/video.mp4")))) {
+            assertTrue(cached.cacheKey(block).isEmpty());
+            cached.embed(block).block();
+            cached.embed(block).block();
+        }
         assertEquals(4, provider.calls.get());
     }
 
