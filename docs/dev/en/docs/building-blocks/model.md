@@ -661,3 +661,7 @@ Class<? extends io.agentscope.core.model.ChatModelBase> modelCls = cred.getChatM
 ```
 
 This design lets frontends discover every model available under a provider with just one credential — no hard-coded provider logic.
+
+## Estimate input tokens
+
+Use `long tokens = model.countTokens(messages, tools);` before sending a request. Pass an empty list to omit tools. The default uses the Harness heuristic, including hint text and a fixed media allowance. Provider tokenizers may override it. Use response usage for billing.

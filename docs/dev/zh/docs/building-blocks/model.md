@@ -651,3 +651,7 @@ Class<? extends io.agentscope.core.model.ChatModelBase> modelCls = cred.getChatM
 ```
 
 这种设计让前端只需一个 credential，就能发现该模型提供商下的可用模型 —— 无需任何硬编码的提供商逻辑。
+
+## 估算输入 Token 数
+
+发送请求前可调用 `long tokens = model.countTokens(messages, tools);`。不使用工具时传入空列表。默认采用与 Harness 相同的估算方式，计入提示文本并为媒体分配固定额度。模型可覆盖该方法。实际用量以响应为准。
