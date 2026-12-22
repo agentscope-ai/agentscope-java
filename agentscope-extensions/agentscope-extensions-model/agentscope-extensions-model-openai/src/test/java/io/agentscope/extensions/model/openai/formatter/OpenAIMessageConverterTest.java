@@ -38,6 +38,10 @@ import io.agentscope.core.message.URLSource;
 import io.agentscope.extensions.model.openai.dto.OpenAIContentPart;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIReasoningDetail;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +51,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -375,11 +380,16 @@ class OpenAIMessageConverterTest {
     }
 
     @Test
-    @DisplayName("Should handle AudioBlock with URLSource (converted to text reference)")
-    void testAudioBlockWithURLSource() {
+    @DisplayName("Should convert local wav AudioBlock URLSource to input_audio")
+    void testAudioBlockWithLocalWavUrlSource(@TempDir Path tempDir) throws Exception {
+        Path wav = tempDir.resolve("sample.wav");
+        byte[] bytes = "RIFF....WAVEfmt ".getBytes(StandardCharsets.UTF_8);
+        Files.write(wav, bytes);
+        String expected = Base64.getEncoder().encodeToString(bytes);
+
         AudioBlock audioBlock =
                 AudioBlock.builder()
-                        .source(URLSource.builder().url("http://example.com/audio.wav").build())
+                        .source(URLSource.builder().url(wav.toString()).build())
                         .build();
 
         Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(audioBlock)).build();
@@ -387,12 +397,102 @@ class OpenAIMessageConverterTest {
         OpenAIMessage result = converter.convertToMessage(msg, true);
 
         assertNotNull(result);
-        assertEquals("user", result.getRole());
         assertTrue(result.isMultimodal());
         List<OpenAIContentPart> content = result.getContentAsList();
-        assertNotNull(content);
-        // Should contain text reference since URL-based audio is not directly supported
-        assertTrue(!content.isEmpty());
+        assertEquals(1, content.size());
+        assertNotNull(content.get(0).getInputAudio());
+        assertEquals(expected, content.get(0).getInputAudio().getData());
+        assertEquals("wav", content.get(0).getInputAudio().getFormat());
+    }
+
+    @Test
+    @DisplayName("Should convert file:// mp3 AudioBlock URLSource to input_audio")
+    void testAudioBlockWithFileUriMp3UrlSource(@TempDir Path tempDir) throws Exception {
+        Path mp3 = tempDir.resolve("sample.mp3");
+        byte[] bytes = "ID3fake-mp3".getBytes(StandardCharsets.UTF_8);
+        Files.write(mp3, bytes);
+        String expected = Base64.getEncoder().encodeToString(bytes);
+
+        AudioBlock audioBlock =
+                AudioBlock.builder()
+                        .source(URLSource.builder().url(mp3.toUri().toString()).build())
+                        .build();
+
+        Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(audioBlock)).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, true);
+
+        List<OpenAIContentPart> content = result.getContentAsList();
+        assertEquals(1, content.size());
+        assertNotNull(content.get(0).getInputAudio());
+        assertEquals(expected, content.get(0).getInputAudio().getData());
+        assertEquals("mp3", content.get(0).getInputAudio().getFormat());
+    }
+
+    @Test
+    @DisplayName("Should keep text reference for unsupported AudioBlock URL formats")
+    void testAudioBlockWithUnsupportedUrlFormat(@TempDir Path tempDir) throws Exception {
+        Path flac = tempDir.resolve("sample.flac");
+        Files.writeString(flac, "fLaC");
+
+        AudioBlock audioBlock =
+                AudioBlock.builder()
+                        .source(URLSource.builder().url(flac.toString()).build())
+                        .build();
+
+        Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(audioBlock)).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, true);
+
+        List<OpenAIContentPart> content = result.getContentAsList();
+        assertEquals(1, content.size());
+        assertNull(content.get(0).getInputAudio());
+        assertTrue(content.get(0).getText().contains("Audio URL:"));
+        assertTrue(content.get(0).getText().contains(flac.toString()));
+    }
+
+    @Test
+    @DisplayName("Should keep text reference when AudioBlock URL cannot be read")
+    void testAudioBlockWithUnreadableUrlSource(@TempDir Path tempDir) {
+        Path missing = tempDir.resolve("missing.wav");
+
+        AudioBlock audioBlock =
+                AudioBlock.builder()
+                        .source(URLSource.builder().url(missing.toString()).build())
+                        .build();
+
+        Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(audioBlock)).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, true);
+
+        List<OpenAIContentPart> content = result.getContentAsList();
+        assertEquals(1, content.size());
+        assertNull(content.get(0).getInputAudio());
+        assertTrue(content.get(0).getText().contains("Audio URL:"));
+    }
+
+    @Test
+    @DisplayName("Should keep text reference for oversized AudioBlock URL payloads")
+    void testAudioBlockWithOversizedUrlSource(@TempDir Path tempDir) throws Exception {
+        Path oversized = tempDir.resolve("huge.wav");
+        try (java.io.RandomAccessFile file =
+                new java.io.RandomAccessFile(oversized.toFile(), "rw")) {
+            file.setLength(50L * 1024 * 1024 + 1);
+        }
+
+        AudioBlock audioBlock =
+                AudioBlock.builder()
+                        .source(URLSource.builder().url(oversized.toString()).build())
+                        .build();
+
+        Msg msg = Msg.builder().role(MsgRole.USER).content(List.of(audioBlock)).build();
+
+        OpenAIMessage result = converter.convertToMessage(msg, true);
+
+        List<OpenAIContentPart> content = result.getContentAsList();
+        assertEquals(1, content.size());
+        assertNull(content.get(0).getInputAudio());
+        assertTrue(content.get(0).getText().contains("Audio URL:"));
     }
 
     @Test
