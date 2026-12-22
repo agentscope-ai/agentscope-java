@@ -17,6 +17,7 @@ package io.agentscope.core.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -33,8 +34,11 @@ import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolSchema;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -150,7 +154,60 @@ class AbstractBaseFormatterTest {
         assertEquals("The returned data can be found at: https://example.com/asset.bin", text);
     }
 
-    private static final class TestFormatter extends AbstractBaseFormatter<Object, Object, Object> {
+    private Path offload(String id, String mime, String payload) {
+        var data = DataBlock.builder().id(id).source(new Base64Source(mime, payload)).build();
+        return Path.of(
+                formatter
+                        .toolResult(List.of(data))
+                        .substring("The returned data can be found at: ".length()));
+    }
+
+    @Test
+    void concurrentOffloadReusesOnlyMatchingMediaAndRecoversDeletedFiles() throws Exception {
+        var paths =
+                IntStream.range(0, 32)
+                        .parallel()
+                        .mapToObj(i -> offload("same", "image/png", "YQ=="))
+                        .distinct()
+                        .toList();
+        assertEquals(1, paths.size());
+        Path first = paths.get(0);
+        assertEquals("a", Files.readString(first));
+        assertNotEquals(first, offload("other", "image/png", "YQ=="));
+        assertNotEquals(first, offload("same", "image/jpeg", "YQ=="));
+        assertNotEquals(first, offload("same", "image/png", "Yg=="));
+        Files.delete(first);
+        Path next = offload("same", "image/png", "YQ==");
+        assertNotEquals(first, next);
+        assertEquals("a", Files.readString(next));
+    }
+
+    @Test
+    void cacheUsesTheOverridableWriterAndRetriesFailures() {
+        var custom =
+                new TestFormatter() {
+                    private int writes;
+
+                    @Override
+                    protected String saveBase64DataToTempFile(String type, String data)
+                            throws java.io.IOException {
+                        if (++writes == 1) throw new java.io.IOException("write failed");
+                        return super.saveBase64DataToTempFile(type, data);
+                    }
+                };
+        var block =
+                DataBlock.builder()
+                        .id("retry")
+                        .source(new Base64Source("audio/wav", "YQ=="))
+                        .build();
+        assertTrue(custom.toolResult(List.of(block)).contains("failed to save"));
+        String saved = custom.toolResult(List.of(block));
+        assertTrue(saved.endsWith(".wav"));
+        assertEquals(saved, custom.toolResult(List.of(block)));
+        assertEquals(2, custom.writes);
+    }
+
+    private static class TestFormatter extends AbstractBaseFormatter<Object, Object, Object> {
 
         @Override
         protected List<Object> doFormat(List<Msg> msgs) {

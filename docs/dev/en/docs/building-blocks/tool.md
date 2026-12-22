@@ -741,3 +741,7 @@ External tools contain schemas only. Execution suspends for the caller to execut
 `Toolkit.callTool` and `callTools` also read configuration from their explicit RuntimeContext. `getTool(name)` inspects the underlying registry; use `getTool(name, config)` for the request view. Activation groups live in the session's `ToolContextState`; streaming tool callbacks belong to each invocation.
 
 Repositories with user- or session-dependent visibility implement `io.agentscope.core.skill.repository.RuntimeContextSkillRepository` in Core. Both Core and Harness pass the current context to the repository. Dynamic Skill views are cached by content signature. Concurrent cache misses share one completed materialization; rebuilding an evicted view uses a fresh directory so active executions keep their files. Cache eviction bounds retained boxes, not disk usage: generated directories remain until JVM shutdown. Callers own cleanup of explicitly supplied working directories; do not remove resources while executions still reference them.
+
+## Temporary media references
+
+When a formatter converts inline tool media to a local file reference, the base formatter reuses files by block ID (when available), MIME type and SHA-256 of the base64 payload within a formatter instance. Treat the paths as read-only. Missing files are recreated on demand. Cache entries live with the formatter. Normal JVM shutdown removes the files on a best-effort basis. Abrupt termination can leave files behind.
