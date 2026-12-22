@@ -23,7 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -53,7 +53,7 @@ class RemoteFilesystemKeyShapeTest {
     private static final List<String> NS = List.of("shared");
 
     @Test
-    void aStoreThatNormalizesKeysNeedsOneScanPerListing() {
+    void aStoreThatNormalizesKeysListsOnlyTheStoredPrefix() {
         BaseStore store = spy(new NormalizingStore());
         RemoteFilesystem fs = new RemoteFilesystem(store, NS);
         fs.write(CTX, "/memory/a.md", "x");
@@ -62,8 +62,10 @@ class RemoteFilesystemKeyShapeTest {
 
         // The path is reported in the shape the store holds it.
         assertEquals(List.of("memory/a.md"), entries.stream().map(FileInfo::path).toList());
-        // Both stored shapes name the same item here, so the second prefix is never asked for.
-        verify(store, times(1)).listKeys(anyList(), anyString(), anyInt(), anyInt());
+        // A second page checks for the end of the same prefix, not the other key shape.
+        verify(store).listKeys(eq(NS), eq("memory/"), anyInt(), eq(0));
+        verify(store).listKeys(eq(NS), eq("memory/"), anyInt(), eq(1));
+        verify(store, never()).listKeys(anyList(), eq("/memory/"), anyInt(), anyInt());
         assertEquals(
                 List.of("memory/a.md"),
                 fs.glob(CTX, "*.md", "/").matches().stream().map(FileInfo::path).toList());
@@ -79,7 +81,9 @@ class RemoteFilesystemKeyShapeTest {
         fs.write(CTX, "/memory/a.md", "x");
 
         assertEquals(1, fs.ls(CTX, "/memory").entries().size());
-        verify(store, times(2)).listKeys(anyList(), anyString(), anyInt(), anyInt());
+        verify(store).listKeys(eq(NS), eq("/memory/"), anyInt(), eq(0));
+        verify(store).listKeys(eq(NS), eq("/memory/"), anyInt(), eq(1));
+        verify(store).listKeys(eq(NS), eq("memory/"), anyInt(), eq(0));
     }
 
     @Test

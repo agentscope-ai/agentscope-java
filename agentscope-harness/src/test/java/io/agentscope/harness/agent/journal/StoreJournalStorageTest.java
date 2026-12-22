@@ -52,43 +52,45 @@ class StoreJournalStorageTest {
             List.of("session", "__agentscope_session_log_v1__");
 
     @Test
-    void replaysCommittedSegmentsThroughKeyListingAndOneBatchRead() {
-        var store = spy(new InMemoryStore());
+    void replaysCommittedSegmentsAcrossShortKeyPagesWithOneBatchRead() {
+        var store =
+                spy(
+                        new InMemoryStore() {
+                            @Override
+                            public List<String> listKeys(
+                                    List<String> namespace, String prefix, int limit, int offset) {
+                                return super.listKeys(
+                                        namespace, prefix, Math.min(limit, 2), offset);
+                            }
+                        });
         var storage = new StoreJournalStorage(store, NAMESPACE);
         var journal = new AtomicThreadJournal(storage, "thread");
         var writer = journal.acquire("owner", Duration.ofMinutes(1));
-        var first =
-                new JournalEvent(
-                        JournalEvent.SCHEMA_VERSION,
-                        "one",
-                        1,
-                        1,
-                        "run/start",
-                        "run",
-                        "turn",
-                        true,
-                        "{}");
-        var second =
-                new JournalEvent(
-                        JournalEvent.SCHEMA_VERSION,
-                        "two",
-                        2,
-                        2,
-                        "run/end",
-                        "run",
-                        "turn",
-                        true,
-                        "{}");
-        journal.commit(writer, "one", 0, List.of(first));
-        journal.commit(writer, "two", 1, List.of(second));
+        var events = new ArrayList<JournalEvent>();
+        for (int seq = 1; seq <= 3; seq++) {
+            var event =
+                    new JournalEvent(
+                            JournalEvent.SCHEMA_VERSION,
+                            "event-" + seq,
+                            seq,
+                            seq,
+                            "run/step",
+                            "run",
+                            "turn",
+                            true,
+                            "{}");
+            journal.commit(writer, "commit-" + seq, seq - 1, List.of(event));
+            events.add(event);
+        }
         journal.release(writer);
         store.put(NAMESPACE, "thread/commits/unrelated.json", Map.of());
         clearInvocations(store);
 
-        assertEquals(
-                List.of(first, second),
-                new AtomicThreadJournal(storage, "thread").readAfter(0, 10));
-        verify(store).listKeys(JOURNAL_NAMESPACE, "thread/commits/", Integer.MAX_VALUE, 0);
+        assertEquals(events, new AtomicThreadJournal(storage, "thread").readAfter(0, 10));
+        for (int offset : List.of(0, 2, 3)) {
+            verify(store)
+                    .listKeys(eq(JOURNAL_NAMESPACE), eq("thread/commits/"), anyInt(), eq(offset));
+        }
         verify(store).getMany(eq(JOURNAL_NAMESPACE), anyList());
         verify(store, never()).search(anyList(), anyInt(), anyInt());
     }

@@ -105,6 +105,45 @@ class RemoteFilesystemBoundaryTest {
         assertEquals(KeyBatches.MAX_KEYS_PER_STATEMENT + 1, fs.ls(CTX, "/target").entries().size());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"move", "delete"})
+    void directoryMutationsFinishListingAfterShortPages(String operation) {
+        List<Integer> offsets = new ArrayList<>();
+        InMemoryStore store =
+                new InMemoryStore() {
+                    @Override
+                    public List<String> listKeys(
+                            List<String> namespace, String prefix, int limit, int offset) {
+                        if ("/src/".equals(prefix)) {
+                            offsets.add(offset);
+                        }
+                        return super.listKeys(namespace, prefix, Math.min(limit, 2), offset);
+                    }
+                };
+        var fs = new RemoteFilesystem(store, NS);
+        List<String> files = List.of("a", "b", "c");
+        for (String file : files) {
+            store.put(NS, "/src/" + file, Map.of("content", file));
+        }
+        store.put(NS, "/src-other/untouched", Map.of("content", "outside"));
+
+        boolean move = "move".equals(operation);
+        var result = move ? fs.move(CTX, "/src", "/dst") : fs.delete(CTX, "/src");
+
+        assertTrue(result.isSuccess(), result::error);
+        for (String file : files) {
+            assertNull(store.get(NS, "/src/" + file), "source " + file + " should be removed");
+            var destination = store.get(NS, "/dst/" + file);
+            if (move) {
+                assertEquals(Map.of("content", file), destination.value());
+            } else {
+                assertNull(destination);
+            }
+        }
+        assertEquals(Map.of("content", "outside"), store.get(NS, "/src-other/untouched").value());
+        assertEquals(List.of(0, 2, 3), offsets);
+    }
+
     static Stream<String> invalidPaths() {
         return Stream.of(
                 null,

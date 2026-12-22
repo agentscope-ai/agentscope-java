@@ -962,12 +962,13 @@ public class RemoteFilesystem implements AbstractFilesystem {
 
     private List<String> keysUnderPrefix(List<String> namespace, String prefix) {
         List<String> keys = new ArrayList<>();
-        for (int offset = 0; ; offset += LIST_PAGE_SIZE) {
+        for (int offset = 0; ; ) {
             List<String> page = store.listKeys(namespace, prefix, LIST_PAGE_SIZE, offset);
-            keys.addAll(page);
-            if (page.size() < LIST_PAGE_SIZE) {
+            if (page.isEmpty()) {
                 return keys;
             }
+            keys.addAll(page);
+            offset = Math.addExact(offset, page.size());
         }
     }
 

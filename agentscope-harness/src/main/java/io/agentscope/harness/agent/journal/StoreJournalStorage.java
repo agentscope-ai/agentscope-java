@@ -30,6 +30,8 @@ import java.util.TreeSet;
 
 /** Reuses the workspace's distributed store and resolved namespace, with a private runtime partition. */
 public final class StoreJournalStorage implements AtomicJournalStorage {
+    private static final int KEY_PAGE_SIZE = 1000;
+
     private final BaseStore store;
     private final List<String> namespace;
 
@@ -48,8 +50,12 @@ public final class StoreJournalStorage implements AtomicJournalStorage {
     public List<String> listPaths(String prefix) {
         var paths = new TreeSet<String>();
         if (store.supportsNativeKeyListing()) {
-            for (var key : store.listKeys(namespace, prefix, Integer.MAX_VALUE, 0))
-                if (key.startsWith(prefix)) paths.add(key);
+            for (int offset = 0; ; ) {
+                var page = store.listKeys(namespace, prefix, KEY_PAGE_SIZE, offset);
+                if (page.isEmpty()) break;
+                for (var key : page) if (key.startsWith(prefix)) paths.add(key);
+                offset = Math.addExact(offset, page.size());
+            }
         } else {
             // Keep the journal's page size when the store can only scan full rows.
             final int pageSize = 256;
