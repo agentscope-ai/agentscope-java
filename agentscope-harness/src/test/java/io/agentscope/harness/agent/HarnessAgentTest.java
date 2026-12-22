@@ -2415,6 +2415,7 @@ class HarnessAgentTest {
                     .writeUtf8WorkspaceRelative(
                             RuntimeContext.empty(), "MEMORY.md", "shared-memory");
 
+            assertFalse(Files.exists(workspace.resolve(".index")));
             assertTrue(
                     store.get(
                                     List.of("agents", "agent-a", "users", "_default", "root"),

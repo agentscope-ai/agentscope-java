@@ -54,7 +54,6 @@ HarnessAgent agent = HarnessAgent.builder()
 | `isolationScope(IsolationScope)` | Namespace isolation dimension (see [IsolationScope](#isolationscope--bucketing-across-users-and-replicas) below) | `USER` |
 | `anonymousUserId(String)` | Fallback identifier when `userId` is absent | `"_default"` |
 | `addSharedPrefix(String)` | Route additional workspace-relative prefixes to the KV (e.g. `"prompts/"`, `"configs/"`) | none |
-| `workspaceIndex(WorkspaceIndex)` | SQLite index to accelerate remote ls/glob/grep | none (falls back to full store scan) |
 
 #### Built-in routing rules
 
@@ -98,6 +97,15 @@ HarnessAgent agent = HarnessAgent.builder()
 This mode **does not provide shell** — on purpose: for shell, use mode 2 (sandbox) or 3 (local).
 
 #### Store queries and PostgreSQL prefix index
+
+Remote directory tools list keys from the shared store and process matching values in bounded
+batches. Remove calls to `workspaceIndex(...)` or `withIndex(...)`; these deprecated methods
+no longer attach a local index.
+
+Hybrid directory listings expose registered child mounts even when there is no local parent
+directory. A directory move or recursive delete must stay within one logical route, including
+all affected descendants. If a tree crosses a mount boundary, the operation fails before changing
+files. Durable workspace adapters retain historical mutation order when replaying receipts.
 
 `BaseStore.listKeys(namespace, prefix, limit, offset)` lists keys in one namespace.
 `getMany(namespace, keys)` returns existing items in the requested order. The default

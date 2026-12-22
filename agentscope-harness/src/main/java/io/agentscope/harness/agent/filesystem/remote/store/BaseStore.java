@@ -47,6 +47,16 @@ public interface BaseStore {
         return false;
     }
 
+    /** Preserves historical filesystem mutation order when persisted receipts depend on it. */
+    default boolean requiresLegacyFilesystemReplay() {
+        return false;
+    }
+
+    /** Whether the store strips leading slashes when addressing keys. */
+    default boolean normalizesKeys() {
+        return false;
+    }
+
     /**
      * Get a single item by namespace and key.
      *
@@ -109,6 +119,9 @@ public interface BaseStore {
 
     /**
      * Lists the keys of this namespace under a prefix in stable backend order.
+     *
+     * <p>The limit is an upper bound. When paging, advance the offset by the number of keys
+     * returned, even on a short page. Only an empty page signals the end of the listing.
      *
      * <p>Override this when the store can scan by key prefix (sorted set, composite primary key,
      * object-store listing). The default reads values from {@link #search} before filtering. It
