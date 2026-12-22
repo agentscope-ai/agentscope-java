@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -260,24 +261,85 @@ class CompositeFilesystemRoutingTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"local", "remote", "normalized"})
-    void rootGlobMatchesTheWorkspacePathNotTheRouteLocalPath(String kind) throws Exception {
+    void rootGlobKeepsRecursiveMatchesAcrossLocalAndMountedDirectories(String kind)
+            throws Exception {
         var fs =
                 new CompositeFilesystem(
                         backend(kind, "default"), Map.of("memory/", backend(kind, "memory")));
         assertTrue(fs.write(CTX, "notes/a.md", "a").isSuccess());
         assertTrue(fs.write(CTX, "memory/notes/b.md", "b").isSuccess());
-        for (String pattern : List.of("notes/*.md", "/notes/*.md")) {
+        assertTrue(fs.write(CTX, "src/notes/c.md", "c").isSuccess());
+        for (String pattern : List.of("notes/*.md", "/notes/*.md", "**/notes/*.md", "*.md")) {
             var result = fs.glob(CTX, pattern, "/");
             assertTrue(result.isSuccess(), result.error());
             assertEquals(
-                    List.of("notes/a.md"),
-                    result.matches().stream().map(fi -> fi.path().replaceFirst("^/", "")).toList());
+                    List.of("memory/notes/b.md", "notes/a.md", "src/notes/c.md"),
+                    result.matches().stream()
+                            .map(fi -> fi.path().replaceFirst("^/", ""))
+                            .sorted()
+                            .toList(),
+                    pattern);
         }
-        for (String pattern : List.of("**/notes/*.md", "*.md")) {
-            var result = fs.glob(CTX, pattern, "/");
-            assertTrue(result.isSuccess(), result.error());
-            assertEquals(2, result.matches().size(), pattern);
-        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"docs", "/docs/", "docs/./", "docs//", "C:/docs"})
+    void recursiveDeleteRejectsNestedMountBeforeChangingEitherBackend(String path)
+            throws Exception {
+        var ordinary = backend("local", "ordinary");
+        var mounted = backend("remote", "mounted");
+        var fs = new CompositeFilesystem(ordinary, Map.of("docs/private/", mounted));
+        assertTrue(fs.write(CTX, "docs/ordinary.md", "ordinary").isSuccess());
+        assertTrue(fs.write(CTX, "docs/private/mounted.md", "mounted").isSuccess());
+
+        assertFalse(fs.delete(CTX, path).isSuccess());
+        assertTrue(fs.exists(CTX, "docs/ordinary.md"));
+        assertTrue(fs.exists(CTX, "docs/private/mounted.md"));
+    }
+
+    @Test
+    void remoteDeletePreservesLiteralDotSegments() {
+        var ordinary = new RemoteFilesystem(new InMemoryStore(), List.of("ordinary"));
+        var mounted = new RemoteFilesystem(new InMemoryStore(), List.of("mounted"));
+        var fs = new CompositeFilesystem(ordinary, Map.of("docs/private/", mounted));
+        assertTrue(fs.write(CTX, "docs/./private/a.md", "literal").isSuccess());
+        assertTrue(fs.write(CTX, "docs/private/a.md", "mounted").isSuccess());
+
+        assertTrue(fs.delete(CTX, "docs/./private/a.md").isSuccess());
+        assertFalse(fs.exists(CTX, "docs/./private/a.md"));
+        assertTrue(fs.exists(CTX, "docs/private/a.md"));
+    }
+
+    @Test
+    void mutationChecksDriveAliasAfterStrippingParentMount() throws Exception {
+        var ordinary = backend("local", "ordinary");
+        var parent = backend("local", "parent");
+        var child = backend("remote", "child");
+        var fs =
+                new CompositeFilesystem(
+                        ordinary, Map.of("docs/", parent, "docs/section/private/", child));
+        assertTrue(fs.write(CTX, "docs/section/ordinary.md", "ordinary").isSuccess());
+        assertTrue(fs.write(CTX, "docs/section/private/mounted.md", "mounted").isSuccess());
+
+        assertFalse(fs.move(CTX, "docs/C:/section", "docs/archive").isSuccess());
+        assertFalse(fs.delete(CTX, "docs/C:/section").isSuccess());
+        assertTrue(fs.exists(CTX, "docs/section/ordinary.md"));
+        assertTrue(fs.exists(CTX, "docs/section/private/mounted.md"));
+    }
+
+    @Test
+    void overlayMoveCannotCopyAShadowedTemplateThroughALocalAlias() throws Exception {
+        var upper = backend("remote", "upper");
+        var lower = backend("local", "template");
+        var mounted = backend("remote", "mounted");
+        var fs =
+                new CompositeFilesystem(
+                        new OverlayFilesystem(upper, lower), Map.of("docs/private/", mounted));
+        assertTrue(lower.write(CTX, "docs/private/a.md", "template").isSuccess());
+        assertTrue(fs.write(CTX, "docs/private/a.md", "mounted").isSuccess());
+
+        assertFalse(fs.move(CTX, "docs/./private/a.md", "out.md").isSuccess());
+        assertFalse(upper.exists(CTX, "out.md"));
     }
 
     @ParameterizedTest
@@ -379,16 +441,64 @@ class CompositeFilesystemRoutingTest {
     }
 
     @Test
-    void rootGlobDoesNotQueryAnUnrelatedRoute() {
+    void scopedGlobFindsImplicitRecursiveMatchesInsideADescendantMount() {
         var fallback = new RemoteFilesystem(new InMemoryStore(), List.of("default"));
-        var route = mock(AbstractFilesystem.class);
-        when(route.glob(CTX, "notes/*.md", "/"))
-                .thenReturn(GlobResult.fail("unrelated route unavailable"));
-        var fs = new CompositeFilesystem(fallback, Map.of("memory/", route));
-        assertTrue(fallback.write(CTX, "notes/a.md", "a").isSuccess());
-        var result = fs.glob(CTX, "notes/*.md", "/");
+        var route = new RemoteFilesystem(new InMemoryStore(), List.of("mounted"));
+        var fs = new CompositeFilesystem(fallback, Map.of("docs/mounted/", route));
+        assertTrue(fs.write(CTX, "docs/mounted/nested/notes/a.md", "a").isSuccess());
+        var result = fs.glob(CTX, "notes/*.md", "/docs");
         assertTrue(result.isSuccess(), result.error());
-        verify(route, never()).glob(CTX, "notes/*.md", "/");
+        assertEquals(
+                List.of("docs/mounted/nested/notes/a.md"),
+                result.matches().stream().map(FileInfo::path).toList());
+    }
+
+    @Test
+    void scopedGlobMatchesAGlobstarSpanningTheMountBoundary() {
+        var fallback = new RemoteFilesystem(new InMemoryStore());
+        var mount = new RemoteFilesystem(new InMemoryStore());
+        var fs = new CompositeFilesystem(fallback, Map.of("docs/notes/", mount));
+        assertTrue(fs.write(CTX, "docs/notes/report.md", "a").isSuccess());
+
+        assertEquals(
+                List.of("docs/notes/report.md"),
+                fs.glob(CTX, "**/notes**.md", "/docs").matches().stream()
+                        .map(FileInfo::path)
+                        .toList());
+    }
+
+    @Test
+    void rootGlobKeepsBraceAlternativesAfterRemappingAnOverlappingLiteralMount() {
+        var fallback = new RemoteFilesystem(new InMemoryStore());
+        var mount = new RemoteFilesystem(new InMemoryStore());
+        var fs = new CompositeFilesystem(fallback, Map.of("{alpha/", mount));
+        assertTrue(fs.write(CTX, "{alpha/gamma/report.md", "a").isSuccess());
+
+        assertEquals(
+                List.of("{alpha/gamma/report.md"),
+                fs.glob(CTX, "**/{alpha/beta,gamma}/report.md", "/").matches().stream()
+                        .map(FileInfo::path)
+                        .toList());
+    }
+
+    @Test
+    void rootGlobCanUseABasenameOnlyMountedBackend() {
+        var fallback = new RemoteFilesystem(new InMemoryStore());
+        var mount = mock(AbstractFilesystem.class);
+        when(mount.glob(eq(CTX), anyString(), eq("/")))
+                .thenAnswer(
+                        call ->
+                                List.of("*.md", "**/*").contains(call.getArgument(1))
+                                        ? GlobResult.success(
+                                                List.of(
+                                                        FileInfo.ofFile("/notes/a.md", 1L, ""),
+                                                        FileInfo.ofFile("/other/b.md", 1L, "")))
+                                        : GlobResult.success(List.of()));
+        var fs = new CompositeFilesystem(fallback, Map.of("memory/", mount));
+
+        assertEquals(
+                List.of("memory/notes/a.md"),
+                fs.glob(CTX, "**/notes/*.md", "/").matches().stream().map(FileInfo::path).toList());
     }
 
     @Test
@@ -730,7 +840,7 @@ class CompositeFilesystemRoutingTest {
     }
 
     @Test
-    void scopedGlobDoesNotQueryMountsOutsideThePatternDirectory() {
+    void scopedGlobDoesNotQueryMountsOutsideTheRequestedPath() {
         var parent = new RemoteFilesystem(new InMemoryStore(), List.of("parent"));
         var relevant = new RemoteFilesystem(new InMemoryStore(), List.of("deep"));
         var unrelated = mock(AbstractFilesystem.class);
@@ -744,7 +854,7 @@ class CompositeFilesystemRoutingTest {
         assertTrue(fs.write(CTX, "scratch/deep/a.md", "a").isSuccess());
         assertEquals(
                 List.of("scratch/deep/a.md"),
-                fs.glob(CTX, "deep/*.md", "scratch/").matches().stream()
+                fs.glob(CTX, "*.md", "scratch/deep/").matches().stream()
                         .map(FileInfo::path)
                         .toList());
         verify(unrelated, never()).glob(any(), anyString(), anyString());

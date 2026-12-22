@@ -273,23 +273,22 @@ public class CompositeFilesystem implements AbstractFilesystem {
         return pattern;
     }
 
-    private static boolean routeMayMatchPattern(String pattern, String routePrefix) {
-        int literalEnd = 0;
-        for (int i = 0; i < pattern.length(); i++) {
-            char c = pattern.charAt(i);
-            if ("*?[{\\".indexOf(c) >= 0) {
-                break;
-            }
-            if (c == '/') {
-                literalEnd = i + 1;
-            }
+    private static String globPatternForMount(String pattern) {
+        String relativePattern = stripLeadingSlash(pattern);
+        if (relativePattern.startsWith("**/")) {
+            relativePattern = relativePattern.substring(3);
         }
-        String directory = pattern.substring(0, literalEnd);
-        String route = stripLeadingSlash(routePrefix);
-        if (!route.endsWith("/")) {
-            route += "/";
+        int slash = relativePattern.lastIndexOf('/');
+        String name = relativePattern.substring(slash + 1);
+        // A backend may only match basenames. Retain that prefilter when it cannot exclude
+        // a workspace match; the composite checks the full path after reattaching the mount.
+        if (name.isEmpty()
+                || name.contains("**")
+                || relativePattern.chars().anyMatch(c -> "[{\\".indexOf(c) >= 0)
+                || (slash >= 0 && "\\".equals(FileSystems.getDefault().getSeparator()))) {
+            return "**/*";
         }
-        return directory.isEmpty() || directory.startsWith(route) || route.startsWith(directory);
+        return slash < 0 ? pattern : name;
     }
 
     private String exactRoutePath(RouteEntry entry) {
@@ -322,24 +321,55 @@ public class CompositeFilesystem implements AbstractFilesystem {
         return scope.endsWith("/") ? scope : scope + "/";
     }
 
-    private static String comparableMovePath(String path) {
-        // Local backends can resolve these spellings to the same directory. Use the
-        // normalized path for the mount safety check only, preserving backend key semantics.
-        return java.util.Arrays.stream(path.replace('\\', '/').split("/"))
+    private static String comparableMutationPath(String path, boolean literalKeys) {
+        if (literalKeys) {
+            String key = stripLeadingSlash(path);
+            // Object keys retain interior separators and dot segments.
+            return key.endsWith("/") ? key.substring(0, key.length() - 1) : key;
+        }
+        String local = stripLeadingSlash(path.replace('\\', '/'));
+        if (local.length() >= 3
+                && Character.isLetter(local.charAt(0))
+                && local.charAt(1) == ':'
+                && local.charAt(2) == '/') {
+            local = local.substring(3);
+        }
+        // Compare local aliases without changing the path sent to the backend.
+        return java.util.Arrays.stream(local.split("/"))
                 .filter(part -> !part.isEmpty() && !".".equals(part))
                 .collect(java.util.stream.Collectors.joining("/"));
     }
 
-    private boolean moveTouchesAnotherRoute(String path, RouteResult route) {
-        String normalized = comparableMovePath(path);
-        if (!Objects.equals(route.routePrefix(), routeForPath(normalized).routePrefix())) {
+    private boolean mutationTouchesAnotherRoute(String path, RouteResult route, boolean deleting) {
+        AbstractFilesystem backend = route.backend();
+        // Delete can only change the upper layer. Move can also read a shared template.
+        while (deleting && backend instanceof OverlayFilesystem overlay) {
+            backend = overlay.getUpper();
+        }
+        boolean literalKeys = backend instanceof RemoteFilesystem;
+        String target = comparableRouteMutationPath(path, route, literalKeys);
+        if (!Objects.equals(route.routePrefix(), routeForPath(target).routePrefix())) {
             return true;
         }
-        String directory = normalized.isEmpty() ? "" : normalized + "/";
+        String directory = target.isEmpty() ? "" : target + "/";
         return sortedRoutes.stream()
                 .filter(entry -> !Objects.equals(entry.prefix(), route.routePrefix()))
-                .map(entry -> comparableMovePath(entry.prefix()))
-                .anyMatch(mount -> mount.startsWith(directory) || mount.equals(normalized));
+                .map(entry -> comparableMutationPath(entry.prefix(), literalKeys))
+                .anyMatch(mount -> mount.startsWith(directory) || mount.equals(target));
+    }
+
+    private static String comparableRouteMutationPath(
+            String path, RouteResult route, boolean literalKeys) {
+        if (!literalKeys && route.routePrefix() != null && route.matchesChildren()) {
+            // The backend resolves its own path, so aliases can start after the mount prefix.
+            String prefix = comparableMutationPath(route.routePrefix(), false);
+            String relative = comparableMutationPath(route.backendPath(), false);
+            if (relative.isEmpty()) {
+                return prefix;
+            }
+            return prefix.isEmpty() ? relative : prefix + "/" + relative;
+        }
+        return comparableMutationPath(path, literalKeys);
     }
 
     private List<RouteEntry> descendantRoutes(String path) {
@@ -485,9 +515,6 @@ public class CompositeFilesystem implements AbstractFilesystem {
             if (descendant) {
                 String relativeRoute =
                         stripLeadingSlash(route.routePrefix()).substring(directory.length());
-                if (!routeMayMatchPattern(effectivePattern, relativeRoute)) {
-                    continue;
-                }
                 if (!route.matchesChildren()) {
                     Path relativePath = Path.of(relativeRoute);
                     if ((matcher.matches(relativePath) || directMatcher.matches(relativePath))
@@ -496,10 +523,7 @@ public class CompositeFilesystem implements AbstractFilesystem {
                     }
                     continue;
                 }
-                routePattern = stripRouteFromPattern(pattern, relativeRoute);
-                if (routePattern.equals(pattern) && effectivePattern.contains("/")) {
-                    routePattern = "**/*";
-                }
+                routePattern = globPatternForMount(pattern);
             }
             GlobResult result = route.backend().glob(context, routePattern, route.backendPath());
             if (!result.isSuccess()) {
@@ -745,7 +769,7 @@ public class CompositeFilesystem implements AbstractFilesystem {
                 FileSystems.getDefault()
                         .getPathMatcher(
                                 "glob:"
-                                        + (legacyReplay || effectivePattern.contains("/")
+                                        + (legacyReplay || effectivePattern.startsWith("**")
                                                 ? effectivePattern
                                                 : "**/" + effectivePattern));
         // Java NIO's PathMatcher requires at least one separator for patterns like `**/*`, so
@@ -779,19 +803,10 @@ public class CompositeFilesystem implements AbstractFilesystem {
                 }
                 continue;
             }
-            if (!legacyReplay && !routeMayMatchPattern(effectivePattern, entry.prefix())) {
-                continue;
-            }
-            String routePattern = stripRouteFromPattern(pattern, entry.prefix());
-            String relativePattern =
-                    effectivePattern.startsWith("**/")
-                            ? effectivePattern.substring(3)
-                            : effectivePattern;
-            if (!legacyReplay && routePattern.equals(pattern) && relativePattern.contains("/")) {
-                // A wildcard may match the mount name, which is absent in the backend's paths.
-                // Match these candidates against the full workspace pattern after remapping.
-                routePattern = "**/*";
-            }
+            String routePattern =
+                    legacyReplay
+                            ? stripRouteFromPattern(pattern, entry.prefix())
+                            : globPatternForMount(pattern);
             GlobResult routeResult = entry.backend().glob(runtimeContext, routePattern, "/");
             if (!routeResult.isSuccess() && !legacyReplay) {
                 return routeResult;
@@ -887,6 +902,10 @@ public class CompositeFilesystem implements AbstractFilesystem {
     public WriteResult delete(RuntimeContext runtimeContext, String path) {
         AbstractFilesystem.validatePath(path);
         RouteResult route = routeForPath(path);
+        if (!route.backend().requiresLegacyFilesystemReplay()
+                && mutationTouchesAnotherRoute(path, route, true)) {
+            return WriteResult.fail("Cannot delete across routes: '" + path + "'");
+        }
         WriteResult result = route.backend().delete(runtimeContext, route.backendPath());
         if (result.isSuccess() && route.routePrefix() != null) {
             return WriteResult.ok(path);
@@ -905,8 +924,8 @@ public class CompositeFilesystem implements AbstractFilesystem {
                 srcRoute.backend().requiresLegacyFilesystemReplay()
                         || dstRoute.backend().requiresLegacyFilesystemReplay();
         if (!legacyReplay
-                && (moveTouchesAnotherRoute(fromPath, srcRoute)
-                        || moveTouchesAnotherRoute(toPath, dstRoute))) {
+                && (mutationTouchesAnotherRoute(fromPath, srcRoute, false)
+                        || mutationTouchesAnotherRoute(toPath, dstRoute, false))) {
             return WriteResult.fail(
                     "Cannot move across routes: '" + fromPath + "' to '" + toPath + "'");
         }

@@ -103,9 +103,9 @@ batches. Remove calls to `workspaceIndex(...)` or `withIndex(...)`; these deprec
 no longer attach a local index.
 
 Hybrid directory listings expose registered child mounts even when there is no local parent
-directory. A directory move must stay within one logical route, including all descendants
-at its source and destination. If either tree crosses a mount boundary, the move fails before
-changing files. Durable workspace adapters retain historical mutation order when replaying receipts.
+directory. A directory move or recursive delete must stay within one logical route, including
+all affected descendants. If a tree crosses a mount boundary, the operation fails before changing
+files. Durable workspace adapters retain historical mutation order when replaying receipts.
 
 `BaseStore.listKeys(namespace, prefix, limit, offset)` lists keys in one namespace.
 `getMany(namespace, keys)` returns existing items in the requested order. The default
