@@ -57,6 +57,15 @@ public interface AbstractFilesystem {
     }
 
     /**
+     * Effective storage namespace used by journal routing for this call, or {@code null} when the
+     * backend cannot report a stable namespace. Wrappers must forward to the filesystem backing
+     * {@link #journalStorage(RuntimeContext)}.
+     */
+    default List<String> storageNamespace(RuntimeContext context) {
+        return null;
+    }
+
+    /**
      * List all files in a directory with metadata.
      *
      * @param runtimeContext per-call agent runtime; {@link RuntimeContext#empty()} when none
