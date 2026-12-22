@@ -184,8 +184,9 @@ public class RemoteFilesystemSpec {
     }
 
     /**
-     * Sets the workspace index for accelerating remote filesystem reads (ls/glob/exists/grep).
-     * If not set, the remote filesystem falls back to full store scans.
+     * Sets the workspace index used to short-circuit {@code exists} checks. Enumeration
+     * ({@code ls}/{@code glob}/{@code grep}) always reads the store, which is authoritative.
+     * If not set, {@code exists} also reads the store.
      */
     public RemoteFilesystemSpec workspaceIndex(WorkspaceIndex index) {
         this.workspaceIndex = index;

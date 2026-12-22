@@ -53,7 +53,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `isolationScope(IsolationScope)` | 命名空间隔离维度（详见下文 [IsolationScope](#isolationscope--多用户与多副本怎么分桶)） | `USER` |
 | `anonymousUserId(String)` | `userId` 为空时使用的兜底标识 | `"_default"` |
 | `addSharedPrefix(String)` | 额外的工作区相对路径前缀也路由到 KV（例如 `"prompts/"` / `"configs/"`） | 无 |
-| `workspaceIndex(WorkspaceIndex)` | 加速远端 ls/glob/grep 的 SQLite 索引 | 不加索引，走全量扫描 |
+| `workspaceIndex(WorkspaceIndex)` | 用于短路 `exists` 的 SQLite 索引；枚举操作（ls/glob/grep）始终读取存储 | 不加索引，`exists` 直接读取存储 |
 
 #### 内置路由规则
 
