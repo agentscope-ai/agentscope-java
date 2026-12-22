@@ -52,8 +52,9 @@ en_link: /dev/en/integration/overview
 - Docker — 内置默认，无需额外依赖
 - [Kubernetes](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-kubernetes`
 - [AgentRun（阿里云）](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-agentrun`
-- [Daytona](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-daytona`
+- [Daytona](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-daytona`（维护模式）
 - [E2B](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-e2b`
+- [OpenSandbox](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-opensandbox`
 
 ## 记忆（Memory）
 

@@ -59,7 +59,7 @@ agent.call(msg, RuntimeContext.builder()
 
 ## 跨调用保留沙箱
 
-默认策略为 `SandboxReleasePolicy.DELETE`：每次框架管理的调用保存已配置的快照后销毁沙箱。Docker、Kubernetes、E2B 和 AgentRun 支持显式选择 `RETAIN`，跨调用复用仍在运行的远端实例。以 AgentRun 为例：
+默认策略为 `SandboxReleasePolicy.DELETE`：每次框架管理的调用保存已配置的快照后销毁沙箱。Docker、Kubernetes、E2B、AgentRun 和 OpenSandbox 支持显式选择 `RETAIN`，跨调用复用仍在运行的远端实例。以 AgentRun 为例：
 
 ```java
 AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
@@ -93,6 +93,8 @@ Docker 只根据 `SandboxState` 中记录的容器 ID 恢复，容器已停止�
 - 容器还在 + 工作区还在 → 直接接着用（最快）
 - 容器没了 → 拿快照重新起一个，恢复工作区
 - 没快照 → 按 `WorkspaceSpec` 全量初始化（冷启动）
+
+冷启动会重新注入宿主工作区投影（`AGENTS.md`、技能及其他配置的静态资产），即使内容 hash 没变。默认 `NoopSnapshotSpec` 不保留已删除容器内生成的文件；若要恢复这些运行时文件，需要配置持久化快照。
 
 快照存到哪里取决于你配的 `snapshotSpec`：
 
@@ -241,11 +243,14 @@ SandboxContext callCtx = SandboxContext.builder()
 |------|------|
 | **Docker** | 本地开发 / 单机 / 信任 shell |
 | **Kubernetes** | 自建 K8s 集群；完全基于 [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox)（SandboxClaim / WarmPool），工作区持久化靠 PVC（见下文） |
-| **Daytona** | 通用托管沙箱 HTTP API |
+| **Daytona** | 通用托管沙箱 HTTP API；维护模式（见下方说明） |
 | **E2B** | 通用托管沙箱 + 平台原生快照 |
-| **AgentRun** | 阿里云托管沙箱（函数计算 FC 3.0），实例级 NAS / OSS 动态挂载，中国大陆区域低延迟。在 Harness 里和 Docker / K8s / Daytona / E2B 等后端等价对待，模板配置 / RAM 权限 / NAS-first 等接入细节归在 integration 文档下 |
+| **OpenSandbox** | 自建或托管的沙箱服务 |
+| **AgentRun** | 阿里云托管沙箱（函数计算 FC 3.0），实例级 NAS / OSS 动态挂载，中国大陆区域低延迟。模板配置 / RAM 权限 / NAS-first 等接入细节归在 integration 文档下 |
 
 所有后端实现同一组接口，agent 代码、工具集、`AGENTS.md` 都不用变。
+
+> **Daytona 维护状态：** [Daytona 官方项目](https://github.com/daytonaio/daytona)已停止维护。AgentScope 的 Daytona sandbox 模块仍可使用，但后续不再接受更新。
 
 ## 运行时镜像约束
 
@@ -368,7 +373,7 @@ spec:
 
 宿主侧 `workspace/` 下的关键文件（`AGENTS.md`、`skills/`、`subagents/`、`knowledge/`）在每次沙箱启动时同步进去；按内容哈希增量，不变就跳过传输。
 
-需要把宿主的某个目录 bind 进沙箱（例如代码仓库），用 `BindMountEntry`（仅 Docker 支持；Kubernetes 后端的挂载在集群侧 `SandboxTemplate` 的 podTemplate 里声明，Daytona / E2B 等托管沙箱在云上跑，自然不能挂宿主目录）。
+需要把宿主的某个目录 bind 进沙箱（例如代码仓库），用 `BindMountEntry`（仅 Docker 支持；Kubernetes 后端的挂载在集群侧 `SandboxTemplate` 的 podTemplate 里声明，Daytona / E2B / OpenSandbox 等远端沙箱不能挂宿主目录）。
 
 Sandbox 内对文件的修改不会反向同步回宿主——你想取沙箱里的产物，让 agent 自己 `read_file`。
 
