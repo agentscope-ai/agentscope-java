@@ -203,6 +203,7 @@ AgentScope Java 2.0 从"构建一个智能体"的工具箱，迈向**面向生�
 - **消息模型** —— 文本 / 文件 / 图片 / 音视频 / 工具结果统一收敛到 `ContentBlock`，按 role 严格校验
 - **Middleware** —— `onAgent` / `onReasoning` / `onActing` / `onModelCall` / `onSystemPrompt` / `onAgentStateReady` 六阶段取代 v1 扁平 hook
 - **HITL 一等公民** —— 确认工具参数、审批敏感操作、交给外部系统执行，智能体在暂停点精确恢复
+- **可选会话话题观测** —— [Session Drift Meter](https://java.agentscope.io/dev/zh/docs/building-blocks/session-drift-meter) 通过 embedding 提供偏离度与连续性信号，分析结果不写回 agent 上下文
 
 完整架构概览请参阅[文档](https://java.agentscope.io/dev/zh/docs/index.html)。
 

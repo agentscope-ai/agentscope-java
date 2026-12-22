@@ -64,6 +64,7 @@
                       "dev/en/docs/building-blocks/agent",
                       "dev/en/docs/building-blocks/message-and-event",
                       "dev/en/docs/building-blocks/middleware",
+                      "dev/en/docs/building-blocks/session-drift-meter",
                       "dev/en/docs/building-blocks/model",
                       {
                         "group": "Permission",
@@ -3617,6 +3618,7 @@
                       "dev/zh/docs/building-blocks/agent",
                       "dev/zh/docs/building-blocks/message-and-event",
                       "dev/zh/docs/building-blocks/middleware",
+                      "dev/zh/docs/building-blocks/session-drift-meter",
                       "dev/zh/docs/building-blocks/model",
                       {
                         "group": "Permission",

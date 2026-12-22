@@ -78,6 +78,8 @@ ReActAgent agent =
 
 `middleware(...)`（单数）也可单独添加一个；`middlewares(...)` 接受 `List<? extends MiddlewareBase>`，未实现的位置自动跳过，不产生任何调用开销。
 
+需要可选的用户话题变化观测时，参见[会话话题漂移观测](/dev/zh/docs/building-blocks/session-drift-meter)。该扩展使用显式传入的 embedding 模型提供异步快照，不改写 agent 上下文。
+
 ## 内置 Middleware
 
 使用 `ReActAgent` 时，`agentscope-core` 提供以下 6 个内置中间件。
