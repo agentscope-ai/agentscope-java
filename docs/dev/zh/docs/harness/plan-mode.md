@@ -36,12 +36,13 @@ Builder 选项：
 
 也可以同时打开 `enableTaskList()`，让 plan 阶段里写的 todos 在每次推理前以小提示形式给 agent 看一遍。
 
-## 三个工具
+## 计划工具
 
 | 工具 | 作用 | 参数 |
 |------|------|------|
 | `plan_enter` | 进入 Plan Mode | 无 |
 | `plan_write` | 把计划写到当前计划文件（默认 `plans/PLAN.md`） | `content` |
+| `plan_read` | 在 Shell workspace profile 下读取已保存的计划，包括存放在内部路由中的计划 | 无 |
 | `plan_exit` | 退出 Plan Mode → 执行阶段；HITL 确认 | `rationale`（可选） |
 
 `plan_write` 是**专门为 Plan Mode 设计的写入入口**——避开了把通用 `write_file` 加入白名单的安全风险（后者会让模型在 plan 阶段写任意文件）。

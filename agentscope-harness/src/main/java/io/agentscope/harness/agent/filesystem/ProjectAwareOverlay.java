@@ -37,7 +37,7 @@ import java.util.Set;
 
 /**
  * Overlay variant that routes writes to the <em>project</em> directory for non-workspace paths,
- * while keeping workspace metadata (memory, sessions, skills, etc.) in the upper (workspace) layer.
+ * while keeping reserved workspace paths (memory, knowledge, skills, etc.) in the upper layer.
  *
  * <p>Produced exclusively by {@link io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec}
  * when {@code projectWritable(true)} is set. Other filesystem specs ({@code RemoteFilesystemSpec},
@@ -48,8 +48,8 @@ import java.util.Set;
  * scoping is configured, the caller's namespace prefix stripped, so the absolute and the relative
  * spelling of the same path behave identically in every operation. The workspace root and the
  * caller's namespace root both map to that root, not to the project view. An absolute path outside
- * the workspace root normally passes through unchanged and is never classified as workspace
- * metadata, unless it reaches the workspace through a link: the project view answers that one,
+ * the workspace root normally passes through unchanged and is never classified as a workspace
+ * path, unless it reaches the workspace through a link: the project view answers that one,
  * because it hides the subtree, so a sibling spelling reads nothing and no namespace error escapes.
  *
  * <p>Read operations check the workspace first, then the project <em>write</em> layer, then the

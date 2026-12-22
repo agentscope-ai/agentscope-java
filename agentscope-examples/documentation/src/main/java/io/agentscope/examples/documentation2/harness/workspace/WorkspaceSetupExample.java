@@ -20,6 +20,7 @@ import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.event.ToolCallStartEvent;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -34,8 +35,8 @@ import java.nio.file.Path;
  *       {@code PREFERENCES.md}.</li>
  *   <li><b>{@code AGENTS.md} injection</b> — the persona file is injected into the system
  *       prompt every reasoning step.</li>
- *   <li><b>Knowledge directory</b> — {@code KNOWLEDGE.md} is injected in full; other files
- *       under {@code knowledge/} are listed by path and read on demand.</li>
+ *   <li><b>Knowledge directory</b> — the agent reads {@code KNOWLEDGE.md} and other files under
+ *       {@code knowledge/} on demand.</li>
  *   <li><b>{@code additionalContextFile}</b> — custom files injected alongside the standard
  *       workspace content.</li>
  *   <li><b>Subagent spec files</b> — dropping a {@code .md} in {@code subagents/} makes it
@@ -98,7 +99,7 @@ public class WorkspaceSetupExample {
                 - Deployment: Kubernetes 1.29 on AWS EKS
                 """);
 
-        // knowledge/api-conventions.md — additional reference (listed but not injected)
+        // knowledge/api-conventions.md — additional reference for on-demand reading
         Files.writeString(
                 knowledgeDir.resolve("api-conventions.md"),
                 """
@@ -154,6 +155,7 @@ public class WorkspaceSetupExample {
                         .sysPrompt("You are the Phoenix project assistant.")
                         .model("dashscope:qwen-plus")
                         .workspace(workspace)
+                        .filesystem(new LocalFilesystemSpec().sharedLocalWorkspace(true))
                         .additionalContextFile("PREFERENCES.md")
                         .maxContextTokens(4000)
                         .build();

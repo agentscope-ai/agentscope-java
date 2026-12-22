@@ -86,7 +86,8 @@ class SandboxWorkspaceRootTest {
     }
 
     @Test
-    void registeredFileToolUsesCallSpecificRoot(@TempDir Path workspace) throws Exception {
+    void registeredFileToolPassesAbsolutePathsThroughInShellProfile(@TempDir Path workspace)
+            throws Exception {
         AbstractSandboxFilesystem fs = mock(AbstractSandboxFilesystem.class);
         when(fs.read(any(), anyString(), anyInt(), anyInt()))
                 .thenReturn(ReadResult.success(new FileData("example", "utf-8")));
@@ -112,8 +113,9 @@ class SandboxWorkspaceRootTest {
                                     .input(Map.of("path", "/restored/session/second.txt"))
                                     .build())
                     .block(Duration.ofSeconds(5));
-            verify(fs).read(same(first), eq("first.txt"), eq(0), eq(0));
-            verify(fs).read(same(second), eq("second.txt"), eq(0), eq(0));
+            // Shell-capable profile: the exact path reaches the same real sandbox the shell sees.
+            verify(fs).read(same(first), eq("/home/user/first.txt"), eq(0), eq(0));
+            verify(fs).read(same(second), eq("/restored/session/second.txt"), eq(0), eq(0));
         }
     }
 }

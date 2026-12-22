@@ -184,13 +184,13 @@ and reference data separately rather than appending all files to System.
 | AGENTS.md | System / `project_rules` | Not directly evicted; included in final budget |
 | Guidance and environment | System / `working_principles`, `environment` | Included in final budget |
 | MEMORY.md | USER reference / `HARNESS_CONTEXT`, kind=memory | May be truncated during preparation or omitted for final budget |
-| Knowledge entry and path index | USER reference / `HARNESS_CONTEXT`, kind=knowledge | May be omitted for final budget |
+| Knowledge entry and path index (virtual routed profile) | USER reference / `HARNESS_CONTEXT`, kind=knowledge | May be omitted for final budget |
 | additionalContextFile | USER reference / `HARNESS_CONTEXT`, kind=additional | Required, not arbitrarily evicted |
 
 maxContextTokens defaults to 8000 for workspace material preparation, not the final input cap.
 The final budget also includes System, history, state and tool schemas; unresolved overflow rejects
 the request. MEMORY.md is excluded when both memory tools and hooks are disabled.
-Knowledge loads the entry and index; other files are read on demand.
+The virtual routed profile loads the knowledge entry and index. The shell workspace profile reads all knowledge files on demand, including the entry.
 
 Write ordinary Markdown in AGENTS.md. Files are not automatically refreshed within a call;
 the next call reloads them. See [Context management](/dev/en/docs/harness/context)
@@ -198,7 +198,7 @@ for message examples, dynamic sources and budgeting.
 
 ### Two-layer reads (filesystem-first + local fallback)
 
-For every "file injected into the prompt" (`AGENTS.md` / `MEMORY.md` / `knowledge/KNOWLEDGE.md` / `additionalContextFile`), `WorkspaceManager.readWithOverride()` does a **two-layer read**:
+When `WorkspaceManager.readWithOverride()` loads a file for the prompt (for example, `AGENTS.md`, an `additionalContextFile`, or `knowledge/KNOWLEDGE.md` in the virtual routed profile), it does a **two-layer read**:
 
 ```
 1. Ask the configured AbstractFilesystem: do you have this relative path?
@@ -472,7 +472,7 @@ Share native history, task/file artifacts and sandbox metadata as appropriate ac
 
 ```
 knowledge/
-├── KNOWLEDGE.md         ← entry / overview, loaded as reference material
+├── KNOWLEDGE.md         ← entry / overview
 ├── api-reference.md
 ├── domain-terms.md
 └── ...
@@ -480,10 +480,9 @@ knowledge/
 
 At load time:
 
-- `KNOWLEDGE.md` and the sorted path listing of other files under `knowledge/` (any depth) are rendered as a request-only `HARNESS_CONTEXT` reference User message (`source="workspace:knowledge"`), normally placed right after the skill catalog and before the conversation; the agent reads detailed files on demand with `read_file` / `grep_files` / `glob_files`.
-- Workspace knowledge remains optional reference material outside durable history and is eligible for budget eviction when input space is tight.
+- **Virtual routed:** `KNOWLEDGE.md` and the sorted paths under `knowledge/` are rendered as an optional request-only `HARNESS_CONTEXT` reference message (`source="workspace:knowledge"`). The agent opens detailed files on demand with `read_file`, `grep_files`, or `glob_files`.
+- **Shell workspace:** the prompt points to `knowledge/KNOWLEDGE.md` and `knowledge/`. Neither the overview nor a directory listing is injected by default. The agent reads relevant files from the actual workspace when needed.
 
-This "details on disk, index in the prompt" pattern keeps token budget bounded even with a large knowledge base.
 
 ## Safety rules for writing to the workspace
 

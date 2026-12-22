@@ -100,9 +100,21 @@ public class AtPathExpansionMiddleware implements HarnessRuntimeMiddleware {
                     + " with file tools when complete content matters.";
 
     private final WorkspaceManager workspaceManager;
+    private final AbstractFilesystem filesystem;
 
     public AtPathExpansionMiddleware(WorkspaceManager workspaceManager) {
+        this(workspaceManager, null);
+    }
+
+    /**
+     * @param workspaceManager workspace services (used when no explicit filesystem is supplied)
+     * @param filesystem the agent-facing filesystem to resolve {@code @path} references against;
+     *     in the shell workspace profile this is the same real filesystem the shell sees
+     */
+    public AtPathExpansionMiddleware(
+            WorkspaceManager workspaceManager, AbstractFilesystem filesystem) {
         this.workspaceManager = workspaceManager;
+        this.filesystem = filesystem;
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -117,7 +129,7 @@ public class AtPathExpansionMiddleware implements HarnessRuntimeMiddleware {
             RuntimeContext ctx,
             AgentInput input,
             Function<AgentInput, Flux<AgentEvent>> next) {
-        AbstractFilesystem fs = workspaceManager.getFilesystem();
+        AbstractFilesystem fs = filesystem != null ? filesystem : workspaceManager.getFilesystem();
         if (!supportsExpansion(fs)) {
             return next.apply(input);
         }

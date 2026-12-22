@@ -37,12 +37,13 @@ Builder options:
 
 You can also call `enableTaskList()` so that todos created during the plan phase show up as a small reminder before each reasoning step.
 
-## The three tools
+## Plan tools
 
 | Tool | Purpose | Params |
 |------|---------|--------|
 | `plan_enter` | Enter Plan Mode | none |
 | `plan_write` | Write content to the current plan file (default `plans/PLAN.md`) | `content` |
+| `plan_read` | Read the saved plan in the shell workspace profile, even when it is stored on an internal route | none |
 | `plan_exit` | Exit Plan Mode → execution phase; HITL confirmation | `rationale` (optional) |
 
 `plan_write` is **a dedicated write entry for Plan Mode** — avoids the security risk of whitelisting the generic `write_file` (which would let the model write anywhere during plan).

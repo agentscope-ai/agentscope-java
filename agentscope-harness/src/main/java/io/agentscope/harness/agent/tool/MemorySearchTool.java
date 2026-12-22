@@ -73,9 +73,15 @@ public class MemorySearchTool {
     static final int BOUNDARY_RESERVE = 500;
 
     private final WorkspaceManager workspaceManager;
+    private final boolean suggestMemoryFile;
 
     public MemorySearchTool(WorkspaceManager workspaceManager) {
+        this(workspaceManager, true);
+    }
+
+    public MemorySearchTool(WorkspaceManager workspaceManager, boolean suggestMemoryFile) {
         this.workspaceManager = workspaceManager;
+        this.suggestMemoryFile = suggestMemoryFile;
     }
 
     public ToolResultBlock memorySearch(RuntimeContext runtimeContext, String query) {
@@ -93,7 +99,7 @@ public class MemorySearchTool {
             evictable = false,
             prunable = false,
             description =
-                    "Search through long-term memory files (MEMORY.md and memory/*.md) for"
+                    "Search through harness-managed long-term memory for"
                             + " relevant information. Use before answering questions about prior"
                             + " work, decisions, dates, people, preferences, or todos. Results are"
                             + " bounded (default 100 matches); narrow the query instead of raising"
@@ -198,8 +204,8 @@ public class MemorySearchTool {
         if (total == 0) {
             return "No matching memories found for: "
                     + query
-                    + ". Try matchMode=all or matchMode=any with shorter keywords, or read"
-                    + " MEMORY.md with memory_get.";
+                    + ". Try matchMode=all or matchMode=any with shorter keywords"
+                    + (suggestMemoryFile ? ", or read MEMORY.md with memory_get." : ".");
         }
 
         StringBuilder out = new StringBuilder();

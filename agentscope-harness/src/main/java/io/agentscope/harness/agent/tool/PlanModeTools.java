@@ -49,6 +49,7 @@ public final class PlanModeTools {
     public static final String PLAN_ENTER = "plan_enter";
 
     public static final String PLAN_WRITE = "plan_write";
+    public static final String PLAN_READ = "plan_read";
     public static final String PLAN_EXIT = "plan_exit";
 
     private PlanModeTools() {}
@@ -65,8 +66,13 @@ public final class PlanModeTools {
     /** {@code plan_enter}: enter read-only plan mode. */
     public static final class PlanEnterTool extends ToolBase {
         private final PlanModeManager manager;
+        private final boolean usePlanReader;
 
         public PlanEnterTool(PlanModeManager manager) {
+            this(manager, false);
+        }
+
+        public PlanEnterTool(PlanModeManager manager, boolean usePlanReader) {
             super(
                     ToolBase.builder()
                             .name(PLAN_ENTER)
@@ -81,6 +87,7 @@ public final class PlanModeTools {
                             .readOnly(false)
                             .concurrencySafe(false));
             this.manager = manager;
+            this.usePlanReader = usePlanReader;
         }
 
         @Override
@@ -90,13 +97,14 @@ public final class PlanModeTools {
                 return Mono.just(result(param, "Error: agent state unavailable."));
             }
             String path = manager.enter(state);
+            String destination = usePlanReader ? "" : " at \"" + path + "\"";
             return Mono.just(
                     result(
                             param,
                             "Entered PLAN mode (read-only). Investigate freely, then call"
-                                    + " plan_write to record your plan at \""
-                                    + path
-                                    + "\". When the plan is ready, call plan_exit to request"
+                                    + " plan_write to record your plan"
+                                    + destination
+                                    + ". When the plan is ready, call plan_exit to request"
                                     + " approval and begin executing."));
         }
     }
@@ -104,8 +112,13 @@ public final class PlanModeTools {
     /** {@code plan_write}: create / overwrite the plan markdown file. */
     public static final class PlanWriteTool extends ToolBase {
         private final PlanModeManager manager;
+        private final boolean usePlanReader;
 
         public PlanWriteTool(PlanModeManager manager) {
+            this(manager, false);
+        }
+
+        public PlanWriteTool(PlanModeManager manager, boolean usePlanReader) {
             super(
                     ToolBase.builder()
                             .name(PLAN_WRITE)
@@ -130,6 +143,7 @@ public final class PlanModeTools {
                             .readOnly(false)
                             .concurrencySafe(false));
             this.manager = manager;
+            this.usePlanReader = usePlanReader;
         }
 
         @Override
@@ -142,7 +156,42 @@ public final class PlanModeTools {
             String text = content == null ? "" : content.toString();
             RuntimeContext rc = param.getRuntimeContext();
             String path = manager.writePlan(rc, state, text);
-            return Mono.just(result(param, "Plan saved to \"" + path + "\"."));
+            return Mono.just(
+                    result(
+                            param,
+                            usePlanReader
+                                    ? "Plan saved. Use plan_read to review it."
+                                    : "Plan saved to \"" + path + "\"."));
+        }
+    }
+
+    /** {@code plan_read}: retrieve the plan without using the agent-facing filesystem. */
+    public static final class PlanReadTool extends ToolBase {
+        private final PlanModeManager manager;
+
+        public PlanReadTool(PlanModeManager manager) {
+            super(
+                    ToolBase.builder()
+                            .name(PLAN_READ)
+                            .description(
+                                    "Read the current plan. Content is not proof of" + " approval.")
+                            .inputSchema(Map.of("type", "object", "properties", Map.of()))
+                            .readOnly(true)
+                            .evictable(false));
+            this.manager = manager;
+        }
+
+        @Override
+        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+            AgentState state = stateOf(param);
+            if (state == null) {
+                return Mono.just(ToolResultBlock.error("Agent state unavailable."));
+            }
+            String plan = manager.readPlan(param.getRuntimeContext(), state);
+            return Mono.just(
+                    plan.isBlank()
+                            ? ToolResultBlock.error("No saved plan found.")
+                            : result(param, plan));
         }
     }
 

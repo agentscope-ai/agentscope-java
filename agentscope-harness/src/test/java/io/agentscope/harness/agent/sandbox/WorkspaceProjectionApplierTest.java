@@ -16,12 +16,14 @@
 package io.agentscope.harness.agent.sandbox;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceProjectionEntry;
 import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
@@ -44,6 +46,32 @@ class WorkspaceProjectionApplierTest {
         WorkspaceSpec spec = new WorkspaceSpec();
         spec.getEntries().clear();
         assertNull(WorkspaceProjectionApplier.build(spec));
+    }
+
+    @Test
+    void defaultDockerProjectionKeepsTemplateCopiesInTheWorkspace() throws Exception {
+        Path host = Files.createDirectory(tempDir.resolve("host"));
+        Files.writeString(host.resolve("AGENTS.md"), "project rules");
+        Files.writeString(host.resolve("MEMORY.md"), "runtime memory");
+        Files.createDirectory(host.resolve("skills"));
+        Files.writeString(host.resolve("skills/SKILL.md"), "skill template");
+        Files.createDirectory(host.resolve("knowledge"));
+        Files.writeString(host.resolve("knowledge/spec.md"), "reference material");
+        Files.createDirectory(host.resolve("plans"));
+        Files.writeString(host.resolve("plans/PLAN.md"), "runtime plan");
+
+        var spec = new DockerFilesystemSpec().toSandboxContext(host).getWorkspaceSpec();
+        var projection = WorkspaceProjectionApplier.build(spec);
+        Path projected = Files.createDirectory(tempDir.resolve("projected"));
+        WorkspaceArchiveExtractor.extractTarArchive(
+                projected, new ByteArrayInputStream(projection.tarBytes()));
+
+        assertEquals("project rules", Files.readString(projected.resolve("AGENTS.md")));
+        assertEquals("skill template", Files.readString(projected.resolve("skills/SKILL.md")));
+        assertEquals(
+                "reference material", Files.readString(projected.resolve("knowledge/spec.md")));
+        assertFalse(Files.exists(projected.resolve("MEMORY.md")));
+        assertFalse(Files.exists(projected.resolve("plans/PLAN.md")));
     }
 
     @Test

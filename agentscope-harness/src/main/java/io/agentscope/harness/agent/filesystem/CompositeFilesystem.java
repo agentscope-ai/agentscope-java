@@ -28,6 +28,7 @@ import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
+import java.io.File;
 import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
@@ -153,9 +154,9 @@ public class CompositeFilesystem implements AbstractFilesystem {
         // (the convention used by {@code WorkspaceManager.writeUtf8WorkspaceRelative}) and route
         // to the same store. The original {@code entry.prefix()} is preserved in the
         // {@link RouteResult} so path remapping output stays in the prefix's stored form.
-        String matchPath = stripLeadingSlash(path);
+        String matchPath = canonicalRoutePath(path);
         for (RouteEntry entry : sortedRoutes) {
-            String canonicalPrefix = stripLeadingSlash(entry.prefix());
+            String canonicalPrefix = canonicalRoutePath(entry.prefix());
             String prefixNoSlash =
                     canonicalPrefix.endsWith("/")
                             ? canonicalPrefix.substring(0, canonicalPrefix.length() - 1)
@@ -164,7 +165,9 @@ public class CompositeFilesystem implements AbstractFilesystem {
                 if (canonicalPrefix.endsWith("/")) {
                     return new RouteResult(entry.backend(), "/", entry.prefix());
                 }
-                String backendPath = path.startsWith("/") ? path : "/" + path;
+                // Use the canonicalized path: "./AGENTS.md" addresses the same single key as
+                // "AGENTS.md" on the route backend.
+                String backendPath = "/" + matchPath;
                 return new RouteResult(entry.backend(), backendPath, entry.prefix());
             }
             String normalizedPrefix =
@@ -178,15 +181,27 @@ public class CompositeFilesystem implements AbstractFilesystem {
         return new RouteResult(defaultBackend, path, null);
     }
 
-    private static String stripLeadingSlash(String s) {
-        if (s == null || s.isEmpty()) {
-            return s == null ? "" : s;
+    /** Normalizes the leading path syntax used for route matching. */
+    public static String canonicalRoutePath(String s) {
+        if (s == null) {
+            return "";
         }
-        int i = 0;
-        while (i < s.length() && s.charAt(i) == '/') {
-            i++;
+        String result = File.separatorChar == '\\' ? s.replace('\\', '/') : s;
+        while (true) {
+            int i = 0;
+            while (i < result.length() && result.charAt(i) == '/') {
+                i++;
+            }
+            if (i > 0) {
+                result = result.substring(i);
+            }
+            if (result.startsWith("./")) {
+                // "./AGENTS.md" must resolve to the same exact-file route as "AGENTS.md".
+                result = result.substring(2);
+                continue;
+            }
+            return result;
         }
-        return s.substring(i);
     }
 
     // ==================== Path remapping helpers ====================
@@ -240,7 +255,10 @@ public class CompositeFilesystem implements AbstractFilesystem {
 
         if ("/".equals(path) || ".".equals(path)) {
             List<FileInfo> results = new ArrayList<>();
-            LsResult defaultResult = defaultBackend.ls(runtimeContext, "/");
+            // "." is the workspace root; "/" is the backend's explicit virtual/container root.
+            // Do not collapse the two: a caller asking for "/" means the backend root.
+            String defaultRoot = ".".equals(path) ? "." : "/";
+            LsResult defaultResult = defaultBackend.ls(runtimeContext, defaultRoot);
             if (defaultResult.isSuccess() && defaultResult.entries() != null) {
                 results.addAll(defaultResult.entries());
             }

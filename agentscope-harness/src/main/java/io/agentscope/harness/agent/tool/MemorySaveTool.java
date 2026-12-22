@@ -43,9 +43,15 @@ import java.time.format.DateTimeFormatter;
 public class MemorySaveTool {
 
     private final WorkspaceManager workspaceManager;
+    private final boolean showPath;
 
     public MemorySaveTool(WorkspaceManager workspaceManager) {
+        this(workspaceManager, true);
+    }
+
+    public MemorySaveTool(WorkspaceManager workspaceManager, boolean showPath) {
         this.workspaceManager = workspaceManager;
+        this.showPath = showPath;
     }
 
     @Tool(
@@ -53,9 +59,9 @@ public class MemorySaveTool {
             description =
                     "Persist durable facts to long-term memory. Use whenever the user asks you to"
                         + " remember something, or when you observe a preference, decision,"
-                        + " constraint, or ongoing-work fact worth keeping across conversations. Do"
-                        + " NOT use write_file or edit_file on MEMORY.md — always use this tool"
-                        + " instead. Never save secrets, credentials, or transient status.")
+                        + " constraint, or ongoing-work fact worth keeping across conversations."
+                        + " Use this tool rather than workspace file tools to save memories. Never"
+                        + " save secrets, credentials, or transient status.")
     public ToolResultBlock memorySave(
             RuntimeContext runtimeContext,
             @ToolParam(
@@ -96,7 +102,7 @@ public class MemorySaveTool {
         if (count == 0) {
             count = 1;
         }
-        return ToolResultBlock.success(
-                "Saved " + count + " memor" + (count == 1 ? "y" : "ies") + " to MEMORY.md");
+        String message = "Saved " + count + " memor" + (count == 1 ? "y" : "ies");
+        return ToolResultBlock.success(showPath ? message + " to MEMORY.md" : message);
     }
 }

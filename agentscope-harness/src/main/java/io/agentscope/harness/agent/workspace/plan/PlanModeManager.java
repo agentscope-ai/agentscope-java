@@ -46,6 +46,11 @@ public final class PlanModeManager {
 
     public PlanModeManager(WorkspaceManager workspaceManager, String planDir) {
         this.workspaceManager = Objects.requireNonNull(workspaceManager, "workspaceManager");
+        this.planDir = normalizePlanDirectory(planDir);
+    }
+
+    /** Normalizes the configured workspace-relative directory for plan files. */
+    public static String normalizePlanDirectory(String planDir) {
         String dir = planDir == null || planDir.isBlank() ? DEFAULT_PLAN_DIR : planDir.trim();
         // Normalise: strip leading/trailing slashes.
         while (dir.startsWith("/")) {
@@ -54,7 +59,7 @@ public final class PlanModeManager {
         while (dir.endsWith("/")) {
             dir = dir.substring(0, dir.length() - 1);
         }
-        this.planDir = dir.isEmpty() ? DEFAULT_PLAN_DIR : dir;
+        return dir.isEmpty() ? DEFAULT_PLAN_DIR : dir;
     }
 
     public boolean isPlanActive(AgentState state) {
@@ -107,6 +112,13 @@ public final class PlanModeManager {
                 effective, path, content == null ? "" : content);
         state.getPlanModeContext().setCurrentPlanFile(path);
         return path;
+    }
+
+    /** Reads the current plan in the same runtime scope used when writing it. */
+    public String readPlan(RuntimeContext rc, AgentState state) {
+        String path = state.getPlanModeContext().getCurrentPlanFile();
+        RuntimeContext effective = rc != null ? rc : RuntimeContext.empty();
+        return workspaceManager.readWritableWorkspaceRelativeUtf8(effective, path);
     }
 
     private String defaultPlanFile() {

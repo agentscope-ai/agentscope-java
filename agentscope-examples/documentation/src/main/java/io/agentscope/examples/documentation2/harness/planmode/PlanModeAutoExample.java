@@ -48,7 +48,8 @@ import java.util.concurrent.atomic.AtomicReference;
  *       {@code plan_write} (write plan) → {@code plan_exit} (HITL approval) → build mode
  *       (execute the plan).</li>
  *   <li><b>plan_exit → build mode</b> — after approval, the agent is back in build mode with
- *       full write access and starts executing its plan.</li>
+ *       full write access and starts executing its plan. In the shell workspace profile,
+ *       {@code plan_read} retrieves the saved plan independently of the file tools.</li>
  *   <li><b>HITL approval</b> — {@code plan_exit} always asks for confirmation. The example
  *       listens for {@link RequireUserConfirmEvent}, auto-approves it, and resumes the agent by
  *       sending a follow-up message carrying the {@link ConfirmResult}s. Without this step the

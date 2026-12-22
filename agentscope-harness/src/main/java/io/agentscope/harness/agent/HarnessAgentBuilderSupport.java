@@ -319,6 +319,7 @@ final class HarnessAgentBuilderSupport {
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
         final var capturedRoutes = Map.copyOf(b.filesystemRoutes);
+        final var capturedFilesystemProfile = b.agentFilesystemProfile;
 
         final boolean capturedPendingToolRecovery = b.enablePendingToolRecovery;
         final Toolkit capturedParentToolkit =
@@ -395,6 +396,7 @@ final class HarnessAgentBuilderSupport {
             capturedAdditionalContextFiles.forEach(sub::additionalContextFile);
             if (capturedToolsConfig != null) sub.toolsConfig(capturedToolsConfig);
             capturedRoutes.forEach(sub::filesystemRoute);
+            sub.agentFilesystemProfile(capturedFilesystemProfile);
             if (capturedBackend == null && capturedRemoteSpec != null)
                 sub.filesystem(capturedRemoteSpec);
             if (capturedBackend == null && capturedSandboxSpec != null)
@@ -471,6 +473,7 @@ final class HarnessAgentBuilderSupport {
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
+        final var capturedFilesystemProfile = b.agentFilesystemProfile;
 
         final boolean capturedPendingToolRecovery =
                 decl.getEnablePendingToolRecovery() != null
@@ -576,6 +579,7 @@ final class HarnessAgentBuilderSupport {
             var childTools = childToolsConfig(capturedToolsConfig, decl.getTools());
             if (childTools != null) sub.toolsConfig(childTools);
             capturedRoutes.forEach(sub::filesystemRoute);
+            sub.agentFilesystemProfile(capturedFilesystemProfile);
             if (decl.getWorkspaceMode() == WorkspaceMode.SHARED && capturedSharedBackend != null) {
                 sub.abstractFilesystem(capturedSharedBackend);
             } else if (capturedSandboxSpec != null) {
