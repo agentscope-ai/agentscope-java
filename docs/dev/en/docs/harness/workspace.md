@@ -437,7 +437,7 @@ A JSON file at the workspace root, read once during `build()`:
 
 Behavior notes:
 
-- **MCP servers are registered into the toolkit once at build time**; the agent sees the tools they expose.
+- **MCP servers are registered once at build time.** If initial discovery finds an eligible tool, the toolkit lists tools again and applies the server's selection rules to that list. A non-empty `enableTools` selects remote names. Otherwise `defaultToolsEnabled` applies. `disableTools` always takes precedence. Changes after registration do not automatically update the toolkit.
 - **`allow` / `deny` are applied after every tool has been registered** — including Harness built-ins (`read_file` / `memory_search` / `agent_spawn` / …). **When you use `allow` to whitelist, list the built-ins you want to keep too**, otherwise they get filtered out alongside everything else.
 - `${ENV_VAR}` syntax substitutes environment variables; missing variables warn and substitute the empty string.
 - Don't want a file? Pass `builder.toolsConfig(ToolsConfig.builder()...)` directly, or fully disable reading with `disableToolsConfig()`.
