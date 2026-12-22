@@ -143,27 +143,7 @@ public class CosBaseStore implements BaseStore {
     public List<StoreItem> search(List<String> namespace, int limit, int offset) {
         String prefix = namespacePrefix(namespace);
         try {
-            List<String> dataKeys = new ArrayList<>();
-            String marker = null;
-            do {
-                ListObjectsRequest request = new ListObjectsRequest();
-                request.setBucketName(bucketName);
-                request.setPrefix(prefix);
-                request.setMaxKeys(1000);
-                if (marker != null) {
-                    request.setMarker(marker);
-                }
-                ObjectListing result = cosClient.listObjects(request);
-                for (COSObjectSummary summary : result.getObjectSummaries()) {
-                    String k = summary.getKey();
-                    if (k.endsWith(JSON_SUFFIX) && !k.endsWith(VERSION_SUFFIX)) {
-                        dataKeys.add(k);
-                    }
-                }
-                marker = result.isTruncated() ? result.getNextMarker() : null;
-            } while (marker != null);
-
-            Collections.sort(dataKeys);
+            List<String> dataKeys = listDataKeys(prefix);
 
             int start = Math.min(offset, dataKeys.size());
             int end = Math.min(start + limit, dataKeys.size());
@@ -171,8 +151,7 @@ public class CosBaseStore implements BaseStore {
 
             List<StoreItem> items = new ArrayList<>(page.size());
             for (String dataKey : page) {
-                String itemKey =
-                        dataKey.substring(prefix.length(), dataKey.length() - JSON_SUFFIX.length());
+                String itemKey = itemKey(prefix, dataKey);
                 String json = getString(dataKey);
                 if (json != null) {
                     Map<String, Object> val =
@@ -188,6 +167,30 @@ public class CosBaseStore implements BaseStore {
         } catch (Exception e) {
             throw new RuntimeException("Failed to search namespace", e);
         }
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String namespacePath = namespacePrefix(namespace);
+        String keyPrefix = prefix == null ? "" : prefix;
+        try {
+            return listDataKeys(namespacePath + keyPrefix).stream()
+                    .map(key -> itemKey(namespacePath, key))
+                    // The physical prefix may also match part of the .json suffix.
+                    .filter(key -> key.startsWith(keyPrefix))
+                    .skip(Math.max(0, offset))
+                    .limit(limit)
+                    .toList();
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to list namespace keys", e);
+        }
+    }
+
+    private static String itemKey(String namespacePath, String dataKey) {
+        return dataKey.substring(namespacePath.length(), dataKey.length() - JSON_SUFFIX.length());
     }
 
     @Override
@@ -278,7 +281,7 @@ public class CosBaseStore implements BaseStore {
         }
     }
 
-    private List<String> listAllKeys(String prefix) {
+    private List<String> listDataKeys(String prefix) {
         List<String> keys = new ArrayList<>();
         String marker = null;
         do {
@@ -291,10 +294,14 @@ public class CosBaseStore implements BaseStore {
             }
             ObjectListing result = cosClient.listObjects(request);
             for (COSObjectSummary summary : result.getObjectSummaries()) {
-                keys.add(summary.getKey());
+                String key = summary.getKey();
+                if (key.endsWith(JSON_SUFFIX)) {
+                    keys.add(key);
+                }
             }
             marker = result.isTruncated() ? result.getNextMarker() : null;
         } while (marker != null);
+        Collections.sort(keys);
         return keys;
     }
 
