@@ -49,6 +49,7 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -315,14 +316,88 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
         int first = Math.max(1, history.size() - config.getKeepMessages());
         for (int i = history.size() - 1; i >= first; i--) {
             Msg msg = history.get(i);
-            if (msg.getRole() == MsgRole.USER
-                    && !Boolean.TRUE.equals(msg.getMetadata().get(Msg.METADATA_SYNTHETIC))
-                    && !Boolean.TRUE.equals(msg.getMetadata().get("synthetic"))
-                    && !ConversationCompactor.SUMMARY_MSG_NAME.equals(msg.getName())) {
+            if (!frameworkNotice(msg) && userInput(msg)) {
                 return history.size() - i;
             }
         }
         return 1;
+    }
+
+    /** Background events use an unprefixed marker; other framework messages use the Msg key. */
+    private static boolean frameworkNotice(Msg msg) {
+        return Boolean.TRUE.equals(msg.getMetadata().get(Msg.METADATA_SYNTHETIC))
+                || Boolean.TRUE.equals(msg.getMetadata().get("synthetic"));
+    }
+
+    private static boolean userInput(Msg msg) {
+        return msg.getRole() == MsgRole.USER
+                && !ConversationCompactor.SUMMARY_MSG_NAME.equals(msg.getName());
+    }
+
+    /**
+     * Describes an approaching compaction for the request that opens a reply, or returns empty
+     * when {@link CompactionConfig#getWarningBufferRatio()} is {@code 0}, the reply is already
+     * under way, or the conversation is outside the buffer. A conversation that is still at its
+     * trigger after preparation could not be reduced, so announcing a later compaction would be
+     * wrong.
+     *
+     * @param history conversation before this preparation, ending with the new input
+     * @param tokenCount prepared conversation size, measured like the compaction trigger; read
+     *     only when a warning is possible
+     * @param conversationMessages prepared conversation message count
+     * @param conversationBudget the request's token allowance for the conversation
+     */
+    public Optional<String> warning(
+            List<Msg> history,
+            LongSupplier tokenCount,
+            int conversationMessages,
+            int conversationBudget) {
+        if (config.getWarningBufferRatio() == 0 || !opensReply(history)) return Optional.empty();
+        long conversationTokens = tokenCount.getAsLong();
+        int tokenTrigger = tokenTrigger(conversationBudget);
+        int messageTrigger = config.getTriggerMessages();
+        boolean countsMessages = messageTrigger > 0;
+        if (conversationTokens >= tokenTrigger
+                || (countsMessages && conversationMessages >= messageTrigger)) {
+            return Optional.empty();
+        }
+        if (conversationTokens < warningStart(tokenTrigger)
+                && !(countsMessages && conversationMessages >= warningStart(messageTrigger))) {
+            return Optional.empty();
+        }
+        return Optional.of(
+                "Context usage: about "
+                        + conversationTokens
+                        + " tokens in "
+                        + conversationMessages
+                        + " messages. Compaction runs at "
+                        + tokenTrigger
+                        + " tokens"
+                        + (countsMessages ? " or " + messageTrigger + " messages" : "")
+                        + " and replaces older messages with a summary.\n"
+                        + "If later work depends on exact details from earlier messages, restate"
+                        + " them in your reply or save them with an available tool now.\n"
+                        + "This is a framework notice, not a user request.");
+    }
+
+    /** Tool results and assistant output mean that the reply already started. */
+    private static boolean opensReply(List<Msg> history) {
+        for (int i = history.size() - 1; i >= 0; i--) {
+            if (!frameworkNotice(history.get(i))) return userInput(history.get(i));
+        }
+        return false;
+    }
+
+    private int warningStart(int trigger) {
+        return trigger - (int) (trigger * config.getWarningBufferRatio());
+    }
+
+    private int tokenTrigger(int conversationBudget) {
+        int trigger =
+                config.getTriggerTokens() > 0
+                        ? Math.min(config.getTriggerTokens(), conversationBudget)
+                        : conversationBudget;
+        return Math.max(1, trigger);
     }
 
     public static boolean isContextOverflowError(Throwable error) {
@@ -407,10 +482,6 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                             conversation.add(msg);
                         }
                     }
-                    int trigger =
-                            config.getTriggerTokens() > 0
-                                    ? Math.min(config.getTriggerTokens(), conversationBudget)
-                                    : conversationBudget;
                     int keep =
                             config.getKeepTokens() >= 0
                                     ? config.getKeepTokens()
@@ -424,7 +495,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                                             .getKeepTokensRatio())));
                     CompactionConfig effective =
                             config.withEffective(
-                                    Math.max(1, trigger),
+                                    tokenTrigger(conversationBudget),
                                     Math.min(keep, Math.max(0, conversationBudget / 2)));
                     Set<String> nonPrunable = nonPrunableToolNames(agent);
                     if (!nonPrunable.isEmpty()) {

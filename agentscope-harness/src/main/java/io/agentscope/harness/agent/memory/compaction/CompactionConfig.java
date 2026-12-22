@@ -197,6 +197,7 @@ public class CompactionConfig {
     private final PruneConfig pruneConfig;
     private final Model model;
     private final ConversationCompactionStrategy strategy;
+    private final double warningBufferRatio;
 
     private CompactionConfig(Builder b) {
         this.triggerMessages = b.triggerMessages;
@@ -213,6 +214,7 @@ public class CompactionConfig {
         this.pruneConfig = b.pruneConfig;
         this.model = b.model;
         this.strategy = b.strategy;
+        this.warningBufferRatio = b.warningBufferRatio;
     }
 
     /** Message count above which compaction is triggered (0 = disabled). */
@@ -301,6 +303,14 @@ public class CompactionConfig {
         return strategy;
     }
 
+    /**
+     * Fraction of each enabled trigger that forms the warning zone below it; {@code 0} disables
+     * the warning. See {@link Builder#warningBufferRatio(double)}.
+     */
+    public double getWarningBufferRatio() {
+        return warningBufferRatio;
+    }
+
     /** Optional summary model; null uses the agent's primary model. */
     public Model getModel() {
         return model;
@@ -327,6 +337,7 @@ public class CompactionConfig {
         b.pruneConfig = this.pruneConfig;
         b.model = this.model;
         b.strategy = this.strategy;
+        b.warningBufferRatio = this.warningBufferRatio;
         return b;
     }
 
@@ -380,6 +391,7 @@ public class CompactionConfig {
         private PruneConfig pruneConfig = PruneConfig.defaults();
         private Model model = null;
         private ConversationCompactionStrategy strategy;
+        private double warningBufferRatio = 0;
 
         /** Uses an optional policy before standard compaction; null preserves existing behavior. */
         public Builder strategy(ConversationCompactionStrategy strategy) {
@@ -490,6 +502,23 @@ public class CompactionConfig {
          */
         public Builder model(String modelId) {
             this.model = ModelRegistry.resolve(modelId);
+            return this;
+        }
+
+        /**
+         * Tells the agent that compaction is near, so it can restate or save details it still
+         * needs. A ratio of {@code 0.2} warns within the last 20% before an enabled message or
+         * token trigger. The notice is added only to the first model request of a reply and is
+         * never stored in the conversation. {@code 0} (default) disables it.
+         *
+         * @param ratio fraction of the trigger, from 0 inclusive to 1 exclusive
+         */
+        public Builder warningBufferRatio(double ratio) {
+            if (!(ratio >= 0 && ratio < 1)) {
+                throw new IllegalArgumentException(
+                        "warningBufferRatio must be at least 0 and less than 1");
+            }
+            this.warningBufferRatio = ratio;
             return this;
         }
 
