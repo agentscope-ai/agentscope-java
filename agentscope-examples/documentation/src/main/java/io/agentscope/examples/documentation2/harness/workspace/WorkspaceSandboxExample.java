@@ -22,14 +22,18 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.IsolationScope;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
+import io.agentscope.harness.agent.sandbox.snapshot.LocalSnapshotSpec;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
 
 /**
- * WorkspaceSandboxExample — Filesystem mode 2 (sandbox): files and commands run inside an
- * isolated Docker container. The host is untouched and the sandbox workspace survives across
- * calls.
+ * WorkspaceSandboxExample — Filesystem mode 2 (sandbox): agent file operations and commands run
+ * inside an isolated Docker container. The thread journal is stored on the host, and the sandbox
+ * workspace survives across calls.
  *
  * <p>What this example shows:
  * <ol>
@@ -40,7 +44,8 @@ import java.nio.file.Path;
  *   <li><b>Cross-call recovery</b> — files created in the sandbox by one call are visible in
  *       the next call for the same user.</li>
  *   <li><b>Host workspace projection</b> — {@code AGENTS.md}, {@code skills/}, etc. are synced
- *       from the host into the sandbox at each start, content-hash-gated.</li>
+ *       from the host into the sandbox; cold starts without a restored snapshot always
+ *       re-project, while preserved workspaces can skip unchanged content.</li>
  * </ol>
  *
  * <p><b>Prerequisites:</b>
@@ -78,7 +83,19 @@ public class WorkspaceSandboxExample {
         System.out.println("=".repeat(60) + "\n");
 
         Path workspace = Files.createTempDirectory("agentscope-sandbox-example");
+        Path snapshots = Files.createTempDirectory("agentscope-sandbox-snapshots");
+        try {
+            runExample(workspace, snapshots);
+        } finally {
+            try (var paths = Files.walk(snapshots)) {
+                for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.delete(path);
+                }
+            }
+        }
+    }
 
+    private static void runExample(Path workspace, Path snapshots) throws Exception {
         Files.writeString(
                 workspace.resolve("AGENTS.md"),
                 """
@@ -86,7 +103,6 @@ public class WorkspaceSandboxExample {
 
                 You are a coding assistant running inside a Docker sandbox.
                 All file operations and shell commands execute inside the container.
-                The host is untouched.
                 Keep answers concise (under two sentences).
                 """);
 
@@ -96,9 +112,12 @@ public class WorkspaceSandboxExample {
                         .sysPrompt("You are a coding assistant in a Docker sandbox.")
                         .model("dashscope:qwen-plus")
                         .workspace(workspace)
+                        .threadJournalStore(
+                                new WorkspaceThreadJournalStore(new LocalFilesystem(workspace)))
                         .filesystem(
                                 new DockerFilesystemSpec()
                                         .image("ubuntu:24.04")
+                                        .snapshotSpec(new LocalSnapshotSpec(snapshots.toString()))
                                         .isolationScope(IsolationScope.USER))
                         .build();
 

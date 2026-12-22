@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="526" viewBox="0 0 1200 526" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Durable Runtime in the application process</title>
+  <desc id="desc">The Session API submits work to the embedded DurableRuntime. The runtime saves progress through SessionBackend and invokes HarnessAgent through AgentScopeAdapter. Model serving and persistent storage are external in this example.</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="526" fill="#f9fbfc"/>
+
+  <!-- Application process -->
+  <rect x="16" y="16" width="1168" height="340" rx="18" class="group"/>
+  <text x="40" y="50" class="heading blue" style="text-anchor: start">Application process</text>
+  <text x="1160" y="50" class="note blue" style="text-anchor: end">Self-hosted application or managed agent instance</text>
+  <rect x="38" y="84" width="286" height="94" rx="12" class="panel"/>
+  <text x="181" y="116" class="title">Session API</text>
+  <text x="181" y="147" class="note blue">Requests and subscriptions</text>
+  <rect x="452" y="84" width="296" height="94" rx="12" class="accent"/>
+  <text x="600" y="116" class="title white">DurableRuntime</text>
+  <text x="600" y="147" class="note white">Accept and schedule Turns</text>
+  <rect x="876" y="84" width="286" height="94" rx="12" class="panel"/>
+  <text x="1019" y="116" class="title">AgentScopeAdapter</text>
+  <text x="1019" y="147" class="note blue">Bind agent, restore context</text>
+  <rect x="38" y="244" width="286" height="88" rx="12" class="panel"/>
+  <text x="181" y="273" class="title">SessionBackend</text>
+  <text x="181" y="304" class="note blue">Turns, leases, checkpoints</text>
+  <rect x="452" y="244" width="296" height="88" rx="12" class="worker"/>
+  <text x="600" y="273" class="title">Local tools</text>
+  <text x="600" y="304" class="note green">Registered functions</text>
+  <rect x="876" y="244" width="286" height="88" rx="12" class="panel"/>
+  <text x="1019" y="273" class="title">HarnessAgent</text>
+  <text x="1019" y="304" class="note blue">Reasoning and tool policy</text>
+  <path d="M326 110H450" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="388" y="93" class="label blue">Commands</text>
+  <path d="M450 153H326" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="388" y="170" class="label green">Events</text>
+  <path d="M750 131H874" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="812" y="113" class="label blue">Run Turn</text>
+  <path d="M600 180V210H181V242" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="392" y="227" class="label green">Save and restore progress</text>
+  <path d="M1019 180V242" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="1037" y="210" class="label blue" style="text-anchor: start">Invoke</text>
+  <path d="M874 288H750" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="812" y="270" class="label green">Tool call</text>
+
+  <!-- External dependencies -->
+  <rect x="38" y="421" width="478" height="88" rx="12" class="panel"/>
+  <text x="277" y="450" class="title">Persistent storage</text>
+  <text x="277" y="481" class="note blue">For example, shared PostgreSQL</text>
+  <rect x="684" y="421" width="478" height="88" rx="12" class="worker"/>
+  <text x="923" y="450" class="title">Model service</text>
+  <text x="923" y="481" class="note green">Model requests and responses</text>
+  <path d="M181 334V419" class="wire" stroke="#305e7e" marker-end="url(#blue)" marker-start="url(#blue)"/>
+  <text x="201" y="388" class="label blue" style="text-anchor: start">Read and write records</text>
+  <path d="M1019 334V419" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="1000" y="388" class="label green" style="text-anchor: end">Request inference</text>
+</svg>

@@ -17,8 +17,15 @@ package io.agentscope.extensions.mysql.store;
 
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,7 +49,7 @@ import org.slf4j.LoggerFactory;
  * </ul>
  *
  * <p>The fixed-shape SQL statements ({@link #getSelectSql}, {@link #getDeleteSql},
- * {@link #getSearchSql}) have safe defaults in this interface.
+ * {@link #getSearchExactSql}) have safe defaults in this interface.
  *
  * <p>All SQL templates use the {@code %s} placeholder for the table name so that callers can
  * customise it via {@code JdbcStore.Builder#tableName}.
@@ -61,6 +68,11 @@ public interface JdbcStoreDialect {
      * @return CREATE TABLE statement; must use {@code %s} for the table name
      */
     String getCreateTableSql();
+
+    /** Initializes the store table with the dialect's reference DDL by default. */
+    default void initializeSchema(Statement statement, String tableName) throws SQLException {
+        statement.executeUpdate(String.format(getCreateTableSql(), tableName));
+    }
 
     /**
      * Returns the SQL to insert-or-update an item, incrementing {@code version} on update.
@@ -116,17 +128,15 @@ public interface JdbcStoreDialect {
     }
 
     /**
-     * Returns the SQL to list items whose namespace_path matches a {@code LIKE} pattern.
+     * Legacy namespace-prefix search with an escaped LIKE pattern.
      *
-     * <p>Bind parameters in order: {@code (namespace_like_pattern, limit, offset)}. Projection
-     * must be {@code (item_key, value_json, version)} in that column order.
+     * <p>Bind parameters in order: {@code (like_pattern, limit, offset)}. Projection must be
+     * {@code (item_key, value_json, version)} in that column order.
      *
-     * <p>The default uses {@code ESCAPE '!'} (universal across MySQL, PostgreSQL, SQLite, H2 and
-     * avoids the backslash-vs-{@code standard_conforming_strings} pitfalls) and
-     * {@code ORDER BY item_key} to match {@link InMemoryStore}'s
-     * sort behavior. The {@code item_key} sort approximates the in-memory implementation's
-     * compound-key sort closely enough for paging.
+     * @deprecated {@link JdbcStore#search} uses {@link #getSearchExactSql} for exact namespace
+     *     isolation. Override that method to customize its SQL.
      */
+    @Deprecated
     default String getSearchSql() {
         return "SELECT item_key, value_json, version FROM %s"
                 + " WHERE namespace_path LIKE ? ESCAPE '!'"
@@ -134,12 +144,125 @@ public interface JdbcStoreDialect {
     }
 
     /**
-     * The escape character paired with {@link #getSearchSql}'s {@code ESCAPE} clause. Callers must
-     * use this when building the {@code LIKE} pattern to escape literal {@code %}, {@code _}, and
-     * the escape character itself.
+     * Lists one namespace. Bind parameters: {@code (namespace_path, limit, offset)}; projection:
+     * {@code (item_key, value_json, version)}. Orders by key like {@link InMemoryStore}.
      */
+    default String getSearchExactSql() {
+        return "SELECT item_key, value_json, version FROM %s"
+                + " WHERE namespace_path = ?"
+                + " ORDER BY item_key LIMIT ? OFFSET ?";
+    }
+
+    /** SQL template and address parameters; the store binds limit and offset last. */
+    record ListKeysQuery(String sql, List<Object> parameters) {
+        public ListKeysQuery(String sql, Object... parameters) {
+            this(sql, List.of(parameters));
+        }
+    }
+
+    /** Builds a keys-only page query on the connection that will execute it. */
+    default ListKeysQuery listKeysQuery(Connection connection, String namespace, String prefix)
+            throws SQLException {
+        return new ListKeysQuery(
+                "SELECT item_key FROM %s WHERE namespace_path = ?"
+                        + " AND item_key LIKE ? ESCAPE '"
+                        + getLikeEscapeChar()
+                        + "' ORDER BY item_key LIMIT ? OFFSET ?",
+                namespace,
+                listKeysPrefixParameter(prefix));
+    }
+
+    /** Escape character used by the dialect's LIKE pattern and SQL predicate. */
     default char getLikeEscapeChar() {
         return '!';
+    }
+
+    /** Reads the key projection of the listing query. */
+    default String listedKey(ResultSet row) throws SQLException {
+        return row.getString(1);
+    }
+
+    /** Escapes LIKE metacharacters before appending the prefix wildcard. */
+    default String listKeysPrefixParameter(String prefix) {
+        char escape = getLikeEscapeChar();
+        StringBuilder pattern = new StringBuilder(prefix.length() + 1);
+        for (char c : prefix.toCharArray()) {
+            if (c == escape || c == '%' || c == '_') {
+                pattern.append(escape);
+            }
+            pattern.append(c);
+        }
+        return pattern.append('%').toString();
+    }
+
+    /** SQL and args for a batch read; columns are a request index, value_json and version. */
+    record BatchSelect(String sql, List<String> parameters) {}
+
+    /**
+     * Whether the table's key type requires point reads to preserve parameter typing in a
+     * batch. Called lazily with the store's data source; the result is cached by the store.
+     */
+    default boolean requiresPointReadsForBatch(DataSource dataSource, String table) {
+        return false;
+    }
+
+    /**
+     * Joins requested keys using point-read matching, preserving aliases without depending on
+     * stored spelling or result transcoding. Custom projections must also override
+     * {@link #batchResultKey}.
+     */
+    default BatchSelect batchSelect(String table, String namespacePath, List<String> keys) {
+        List<String> parameters = new ArrayList<>(keys.size() + 1);
+        var seen = new HashSet<String>();
+        String keyParameter = batchKeyParameter();
+        var requests =
+                new StringBuilder("SELECT 0 AS request_index, ")
+                        .append(keyParameter)
+                        .append(" AS item_key");
+        parameters.add(keys.get(0));
+        seen.add(keys.get(0));
+        for (int i = 1; i < keys.size(); i++) {
+            if (seen.add(keys.get(i))) {
+                requests.append(" UNION ALL SELECT ").append(i).append(", ").append(keyParameter);
+                parameters.add(keys.get(i));
+            }
+        }
+        parameters.add(namespacePath);
+        return new BatchSelect(batchSql(table, requests.toString()), parameters);
+    }
+
+    /** SQL for the request join; the namespace parameter follows the requested keys. */
+    default String batchSql(String table, String requests) {
+        return "SELECT requested.request_index, item.value_json, item.version FROM "
+                + table
+                + " AS item JOIN ("
+                + requests
+                + ") AS requested ON item.item_key = requested.item_key"
+                + " WHERE item.namespace_path = ?";
+    }
+
+    /** Binds keys and the namespace in the order returned by {@link #batchSelect}. */
+    default void bindBatchParameters(PreparedStatement ps, List<String> parameters)
+            throws SQLException {
+        int index = 1;
+        for (String parameter : parameters) {
+            ps.setString(index++, parameter);
+        }
+    }
+
+    /** SQL expression for a requested key; engines may require an explicit parameter type. */
+    default String batchKeyParameter() {
+        return "?";
+    }
+
+    /** Resolves the first column returned by {@link #batchSelect} to a requested key. */
+    default String batchResultKey(ResultSet row, List<String> keys) throws SQLException {
+        return keys.get(row.getInt(1));
+    }
+
+    /** Reads the JSON payload, the second column of {@link #batchSelect}. */
+    default String batchResultJson(ResultSet row) throws SQLException {
+        return row.getString(2);
     }
 
     /**
@@ -162,7 +285,7 @@ public interface JdbcStoreDialect {
                     e);
         }
         if (productName == null || productName.isBlank()) {
-            return new PostgresJdbcStoreDialect();
+            return new PostgresJdbcStoreDialect(false);
         }
         return switch (productName) {
             case "PostgreSQL" -> new PostgresJdbcStoreDialect();
@@ -173,7 +296,7 @@ public interface JdbcStoreDialect {
                 LOG.warn(
                         "Unrecognised JDBC database product '{}'; defaulting to Postgres dialect",
                         productName);
-                yield new PostgresJdbcStoreDialect();
+                yield new PostgresJdbcStoreDialect(false);
             }
         };
     }
