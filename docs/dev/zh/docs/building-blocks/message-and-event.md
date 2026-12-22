@@ -487,3 +487,7 @@ agent.streamEvents(new UserMessage("user", "帮我修复这个 bug"))
 AgentEvent 是实时强类型事件，SessionEvent 是不可变的持久执行事实，不是一一对应的两个副本。标准运行时通过 `event.getExecution()` 暴露 agentId/sessionId/turnId/runId；其中 runId 对应原生日志的 executionRunId。子事件保留子执行身份。event.id、native seq 和公共 SSE cursor 仍独立，实时事件到达不代表已提交。
 
 逻辑 turn 可以包含多个恢复执行；AgentEndEvent 只说明本次调用结束。完整生命周期及用法见[会话操作、事件与恢复](/dev/zh/docs/harness/session-log)。
+
+## 对话历史中的助手提示
+
+OpenAI Chat 和 Anthropic Chat 格式化器将助手消息中的每个 `HintBlock` 与前后正文分开发送。原始历史保持不变，显式缓存断点只保留在最后一段。包含工具调用或结果的消息保持完整，以免打断工具交互。

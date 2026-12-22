@@ -31,6 +31,7 @@ import io.agentscope.core.message.Source;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.message.VideoBlock;
 import io.agentscope.core.model.GenerateOptions;
@@ -93,6 +94,48 @@ public abstract class AbstractBaseFormatter<TReq, TResp, TParams>
 
     protected abstract List<TReq> doFormat(List<Msg> msgs);
 
+    /** Project assistant hints as separate messages for chat protocols that support adjacent turns.
+     * Preserve the original message and attach its cache breakpoint only to the final segment.
+     */
+    protected static List<Msg> splitAssistantHints(List<Msg> messages) {
+        List<Msg> projected = null;
+        var iterator = messages.listIterator();
+        while (iterator.hasNext()) {
+            Msg message = iterator.next();
+            var blocks = message.getContent();
+            if (message.getRole() != MsgRole.ASSISTANT
+                    || blocks.size() < 2
+                    || !message.hasContentBlocks(HintBlock.class)
+                    // Keep tool exchanges atomic for providers requiring adjacent results.
+                    || message.hasContentBlocks(ToolUseBlock.class)
+                    || message.hasContentBlocks(ToolResultBlock.class)) {
+                if (projected != null) projected.add(message);
+                continue;
+            }
+            if (projected == null)
+                projected = new ArrayList<>(messages.subList(0, iterator.previousIndex()));
+            Msg prefix = withoutCacheBreakpoint(message);
+            int start = 0;
+            for (int i = 0; i < blocks.size(); i++) {
+                if (!(blocks.get(i) instanceof HintBlock)) continue;
+                if (i > start) projected.add(prefix.withContent(blocks.subList(start, i)));
+                Msg source = i == blocks.size() - 1 ? message : prefix;
+                projected.add(source.withContent(List.of(blocks.get(i))));
+                start = i + 1;
+            }
+            if (start < blocks.size())
+                projected.add(message.withContent(blocks.subList(start, blocks.size())));
+        }
+        return projected == null ? messages : projected;
+    }
+
+    private static Msg withoutCacheBreakpoint(Msg message) {
+        if (!Boolean.TRUE.equals(PromptCacheMetadata.directive(message))) return message;
+        var metadata = new HashMap<>(message.getMetadata());
+        metadata.put(MessageMetadataKeys.CACHE_CONTROL, false);
+        return message.withMetadata(metadata);
+    }
+
     /**
      * Project a batch onto protocols that carry one tool call ID per message. Keep canonical
      * history intact, including assistant messages containing provider-side tool blocks.
@@ -115,12 +158,7 @@ public abstract class AbstractBaseFormatter<TReq, TResp, TParams>
                 expanded = new ArrayList<>(messages.subList(0, iterator.previousIndex()));
             }
             // Keep the original cache boundary on the last result only.
-            Msg prefix = message;
-            if (Boolean.TRUE.equals(PromptCacheMetadata.directive(message))) {
-                var metadata = new HashMap<>(message.getMetadata());
-                metadata.put(MessageMetadataKeys.CACHE_CONTROL, false);
-                prefix = message.withMetadata(metadata);
-            }
+            Msg prefix = withoutCacheBreakpoint(message);
             for (int i = 0; i < results.size(); i++) {
                 Msg source = i == results.size() - 1 ? message : prefix;
                 expanded.add(source.withContent(List.of(results.get(i))));
