@@ -3237,7 +3237,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                     compactionConfig,
                                     learnedWindows,
                                     memoryEnabled,
-                                    memoryConfig.flushPrompt());
+                                    memoryConfig.flushPrompt(),
+                                    filesystem);
                     inner.middleware(compactionHook.overflowRecovery());
                 }
             }
