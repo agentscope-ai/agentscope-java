@@ -42,7 +42,6 @@
         <module>agentscope-extensions-mongodb</module>
         <module>agentscope-extensions-jdbc</module>
         <module>agentscope-extensions-durable-jdbc</module>
-        <module>agentscope-extensions-durable-http</module>
         <module>agentscope-extensions-durable-sandbox</module>
         <module>agentscope-extensions-durable-rocketmq</module>
         <module>agentscope-extensions-durable-objects</module>

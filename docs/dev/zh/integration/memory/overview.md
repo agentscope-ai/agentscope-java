@@ -9,7 +9,7 @@ en_link: /dev/en/integration/memory/overview
 | --- | --- | --- |
 | [Mem0](/dev/zh/integration/memory/mem0) | [Mem0](https://mem0.ai/) 平台 / 自托管 | 通用语义记忆，支持多租户隔离与自定义 metadata 过滤 |
 | [Bailian](/dev/zh/integration/memory/bailian) | 阿里云百炼记忆服务 | 云上托管，支持 rerank / judge / rewrite 等高级特性 |
-| [ReMe](/dev/zh/integration/memory/reme) | 自托管 ReMe 服务 | 工作区级别记忆，支持轨迹（trajectory）摘要 |
+| [ReMe](/dev/zh/integration/memory/reme) | 提供个人记忆 API 的自托管 ReMe 服务 | 工作区级别记忆，支持轨迹（trajectory）摘要 |
 
 三者都实现了同一个 `io.agentscope.core.memory.LongTermMemory` 接口，可通过 `ReActAgent.builder().longTermMemory(...)` 直接挂入 Agent，使用方式相同：
 
@@ -24,7 +24,7 @@ ReActAgent agent = ReActAgent.builder()
 
 ## 选型建议
 
-- **想要本地一把 `docker run` 跑起来 → Mem0** 或 **ReMe**
+- **希望在本地运行记忆服务 → Mem0** 或[提供所需接口的 ReMe](/dev/zh/integration/memory/reme#服务端兼容性)
 - **已经在阿里云百炼上有记忆库 → Bailian**
 - **需要 metadata 过滤（按业务维度切分） → Mem0**
 - **关注会话轨迹整体摘要 → ReMe**

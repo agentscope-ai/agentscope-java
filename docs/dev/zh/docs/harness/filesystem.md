@@ -53,7 +53,6 @@ HarnessAgent agent = HarnessAgent.builder()
 | `isolationScope(IsolationScope)` | 命名空间隔离维度（详见下文 [IsolationScope](#isolationscope--多用户与多副本怎么分桶)） | `USER` |
 | `anonymousUserId(String)` | `userId` 为空时使用的兜底标识 | `"_default"` |
 | `addSharedPrefix(String)` | 额外的工作区相对路径前缀也路由到 KV（例如 `"prompts/"` / `"configs/"`） | 无 |
-| `workspaceIndex(WorkspaceIndex)` | 加速远端 ls/glob/grep 的 SQLite 索引 | 不加索引，走全量扫描 |
 
 #### 内置路由规则
 
@@ -95,6 +94,61 @@ HarnessAgent agent = HarnessAgent.builder()
 - 用户 alice 的记忆在 KV 键 `agents/customer-service/users/alice/memory/...` 下。
 
 这种模式**不提供 shell**——故意的：要 shell 请用模式 2（沙箱）或 3（本机）。
+
+#### Store 查询与 PostgreSQL 前缀索引
+
+远端目录工具直接从共享 Store 列键，并分批读取匹配的文件值。请移除对
+`workspaceIndex(...)` 或 `withIndex(...)` 的调用；这两个已弃用的方法不再挂接本地索引。
+
+即使本地没有父目录，混合模式也会在目录列表里显示已挂载的子路径。移动或递归删除目录时，
+受影响的子路径必须在同一个逻辑路由内；如果任一子树跨越挂载边界，操作会在修改文件前失败。
+Durable 工作区适配器重放旧收据时仍保留原来的变更顺序。
+
+`BaseStore.listKeys(namespace, prefix, limit, offset)` 列出一个命名空间内的匹配键。
+`getMany(namespace, keys)` 按请求顺序返回存在的条目。默认列键通过 `search`
+读取文件值；遇到非空短页会继续，直到取够匹配项或遇到空页。列键的偏移量只计算前缀匹配项，
+不能直接用作 `search` 的偏移量。如果自定义 Store 的搜索偏移量会计入未返回的条目，
+需要自行实现列键。OSS 和 COS 直接按对象键的存储拼写匹配前缀，无需下载文件值，并沿用现有以斜杠分隔的
+命名空间布局和列举顺序。两者读完并排序所有匹配对象名后，才应用偏移量和条数限制。
+旧布局不声明按精确命名空间原生列键的能力。
+
+原先会搜索子命名空间的内置数据库 Store，现在只查询指定命名空间。覆盖过旧 `storeSearch`
+SQL 的自定义 JDBC 方言，如需定制精确命名空间查询，请改为覆盖 `storeSearchExact`；
+新方法接收的是命名空间原值，而非 `LIKE` 匹配模式。
+
+专用 JDBC 扩展（`agentscope-extensions-mysql`）应覆盖 `getSearchExactSql`，
+而非旧 `getSearchSql`；它同样接收命名空间原值。JDBC 批读沿用键列的相等比较规则，
+返回请求中的键拼写，并保留重复项。专用 `PostgresBaseStore` 也遵循该规则，包括存量键列使用
+大小写不敏感排序规则时。
+内置 SQL 方言在分页前按字面前缀匹配，保留键列的排序顺序。两个 MySQL JDBC 入口的
+`listKeys` 和 `getMany` 不会因连接字符集较窄而丢失键字符；单条读取沿用原有编码行为。
+
+MongoDB 的单条读取、批读、搜索、写入和删除统一使用 simple（二进制）排序规则比较地址。
+即使集合默认使用其他排序规则，大小写别名也不再匹配已有地址。
+存量非 simple 唯一索引仍可能拒绝别名插入；明确返回重复键错误时，原条目保持不变。
+即使旧版 CAS 改写过元数据中的地址拼写，读取仍以不可变地址为准。初始化需要 `listIndexes`；
+非 simple 集合还需要一个 simple 地址索引（`createIndex` 权限及额外空间和写入成本）。
+该辅助索引冲突时初始化失败；原命名空间/键索引沿用既有迁移策略。
+
+Redis 沿用 `[]` 与 `[""]` 共享地址的历史布局。列键每页只发一次有序集合范围请求，
+较大的偏移量仍需服务端遍历。若条目哈希被独立过期或淘汰，`getMany` 会跳过它。
+页面含有格式无效的索引成员时会明确报错；读取不会修复索引。
+
+专用 `PostgresBaseStore` 按前缀范围查询。存量表没有前缀索引时仍可打开，
+但数据库可能扫描更多记录。请使用实际的 schema 和表名，在事务外添加索引：
+
+```sql
+CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
+    ON agentscope_store (namespace_path, item_key COLLATE pg_catalog."C");
+```
+
+`initializeSchema(true)` 创建新存储表时会同时创建前缀索引。关闭初始化时，构造专用 Store 不会连接
+PostgreSQL，而在首次非空批读时检查键列类型。PostgreSQL 存储对 `varchar` 和 `text` 键使用批读，
+其他类型回退到逐条读，保留键列原有的比较规则。更改键列类型或切换到另一张表后，请重新创建 Store 实例。
+存量表的索引请通过显式迁移管理。
+PostgreSQL JDBC 方言（`PostgresDialect` 与 legacy 的 `PostgresJdbcStoreDialect`）的 JDBC 存储表
+使用相同的键范围条件和等价的表达式索引（`(namespace_path, (item_key::text) COLLATE pg_catalog."C")`），
+索引语句见 JDBC 集成文档。
 
 #### `BaseStore` 可用实现
 
@@ -198,6 +252,8 @@ HarnessAgent agent = HarnessAgent.builder()
 
 #### Daytona 沙箱
 
+> **Daytona 维护状态：** [Daytona 官方项目](https://github.com/daytonaio/daytona)已停止维护。AgentScope 的 Daytona sandbox 模块仍可使用，但后续不再接受更新。
+
 ```java
 HarnessAgent agent = HarnessAgent.builder()
     .name("daytona-agent")
@@ -236,8 +292,9 @@ HarnessAgent agent = HarnessAgent.builder()
 | 方法 | 说明 | 默认值 |
 |------|------|-------|
 | `isolationScope(IsolationScope)` | 隔离维度 | 后端默认（默认 `USER`） |
+| `releasePolicy(SandboxReleasePolicy)` | 调用结束后的释放策略（`DELETE` 每次调用后销毁；`RETAIN` 在 Docker、Kubernetes、E2B、AgentRun 上跨调用复用运行中实例） | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | 快照策略 | `NoopSnapshotSpec` |
-| `executionGuard(SandboxExecutionGuard)` | AGENT/GLOBAL scope 下的并发串行化守卫 | 无 |
+| `executionGuard(SandboxExecutionGuard)` | 共享隔离键的并发串行化守卫，包括同键 `RETAIN` 调用 | 无 |
 | `workspaceProjectionEnabled(boolean)` | 是否从宿主投影静态资产到沙箱 | `true` |
 | `workspaceProjectionRoots(List)` | 投影的根路径列表 | `AGENTS.md`, `skills`, `subagents`, `knowledge`, `.skills-cache` |
 
@@ -289,7 +346,7 @@ agent.call(Msg.user("npm run build"), rc).block();
 - `knowledge/`（知识库）
 - `.skills-cache/`（技能缓存）
 
-投影按内容 SHA-256 做增量比对，没变的文件跳过 hydrate。可通过 `workspaceProjectionRoots(List)` 自定义包含哪些路径，或用 `workspaceProjectionEnabled(false)` 完全关闭。
+投影按内容 SHA-256 比对；工作区保留时，投影未变可跳过 hydrate。新建且未从快照恢复的工作区始终重新注入投影，即使宿主文件没有变化。可通过 `workspaceProjectionRoots(List)` 自定义包含哪些路径，或用 `workspaceProjectionEnabled(false)` 完全关闭。
 
 ---
 
@@ -406,7 +463,7 @@ agent 可以读写 `/Users/alice/my-project` 和 `/Users/alice/.config` 下的�
 
 ### 沙箱模式下的并发行为
 
-`IsolationScope` 在沙箱模式下是**顺序复用**的共享，不是实时的实例共享。同一 scope key 的并发调用各自启动独立容器；每次调用结束时，最后写入的快照胜出。对 `AGENT` / `GLOBAL` 这种多用户共享 scope，如果需要串行化，使用 `executionGuard(SandboxExecutionGuard)` 做并发守卫。
+`IsolationScope` 在沙箱模式下是**顺序复用**的共享，不是实时的实例共享。同一 scope key 的并发调用各自启动独立容器；每次调用结束时，最后写入的快照胜出。只要并发调用可能共享同一个 scope key，就应使用 `executionGuard(SandboxExecutionGuard)`：同键 `RETAIN` 必须配置；`AGENT` / `GLOBAL` 的跨调用共享状态也通常需要配置。
 
 ### 示例：用 Scope 组合实现不同业务需求
 
@@ -487,6 +544,8 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 | 本机 | `OverlayFilesystem`：写落 workspace（上层），读先 workspace 后 project（下层）。开启 `projectWritable(true)` 后，非元数据写入路由到项目目录 |
 | 共享存储 | `CompositeFilesystem`：命中路由的路径走 KV overlay（远端上层 + 本地模板下层），其余走本地 |
 | 沙箱 | 所有文件操作转发到沙箱容器内 |
+
+同一 JVM 内，共用同一个沙箱对象的 `edit_file` 调用按路径串行编辑，包括传输回退。不同路径可并行。每次编辑都匹配最新内容。原生 Python 编辑还使用跨进程文件锁，加锁失败时直接报错，停止写入。传输回退和 Shell 命令不参与跨进程加锁。
 
 ### Shell 执行（execute）
 

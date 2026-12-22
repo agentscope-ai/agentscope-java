@@ -56,12 +56,14 @@
             <id>durable-standalone</id>
             <modules>
                 <module>../agentscope-extensions/agentscope-extensions-durable-jdbc</module>
-                <module>../agentscope-extensions/agentscope-extensions-durable-http</module>
                 <module>../agentscope-extensions/agentscope-extensions-durable-sandbox</module>
                 <module>../agentscope-extensions/agentscope-extensions-durable-rocketmq</module>
                 <module>../agentscope-extensions/agentscope-extensions-durable-objects</module>
                 <module>../agentscope-extensions/agentscope-extensions-durable-mcp</module>
+                <module>../agentscope-extensions/agentscope-spring-boot-starters/agentscope-durable-webflux-spring-boot-starter</module>
+                <module>../agentscope-extensions/agentscope-spring-boot-starters/agentscope-durable-webmvc-spring-boot-starter</module>
                 <module>../agentscope-examples/durable</module>
+                <module>../agentscope-examples/super-agent</module>
             </modules>
         </profile>
     </profiles>

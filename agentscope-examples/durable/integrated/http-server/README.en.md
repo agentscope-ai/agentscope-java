@@ -1,26 +1,20 @@
-# HTTP Server Spring Boot Web example
+# HTTP Server Spring Web MVC example
 
 [简体中文](README.md) · [Back to overview](../../README.en.md)
 
-This module is an independent, standard Spring Boot Web application. `HttpServerApplication` starts
-one Servlet application context. `HttpServerConfiguration` creates the `SessionBackend` and
-`DurableRuntime` with ordinary `@Bean` methods, and constructor injection supplies them to the
-controller. The application has no `SpringApplicationBuilder`, child context, dynamic bean
-registration, or scenario runner.
-
-The controller handles only parameters, authorization, and the Spring `SseEmitter` lifecycle.
-Durable Core's `SessionEventStream` owns paging, wakeups, cursor advancement, and expired-cursor
-resynchronization. Application code opens it through `session.streamEvents(...)` instead of
-operating `SessionEventClient` directly.
+This Spring Boot MVC application runs on Tomcat. `HttpServerConfiguration` creates the
+`SessionBackend` and `DurableRuntime`, then mounts the public API and its authorization policy
+with the `DurableWebMvc` bean from `agentscope-durable-webmvc-spring-boot-starter`.
+MVC writes SSE on an asynchronous Servlet task. Durable handles paging, cursor advancement and replay.
 
 ```mermaid
 flowchart LR
     B[Spring Boot] --> C[HttpServerConfiguration]
     C --> DB[SessionBackend Bean]
     DB --> R[DurableRuntime Bean]
-    R --> MVC[HttpServerController]
-    MVC --> API[POST /api]
-    MVC --> SSE[GET /events]
+    R --> W[DurableWebMvc]
+    W --> API[POST /api]
+    W --> SSE[GET /events]
 ```
 
 The host intentionally starts no Brain. It persists Sessions, Threads, Turns, and public events;
@@ -45,7 +39,7 @@ bash agentscope-examples/durable/integrated/http-server/run.sh
 Or build and start the application directly:
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -B -ntp -T1C \
   -pl :agentscope-durable-example-http-server -am package
 
 java -jar agentscope-examples/durable/integrated/http-server/target/agentscope-durable-example-http-server.jar
@@ -71,7 +65,7 @@ java -jar agentscope-examples/durable/integrated/http-server/target/agentscope-d
 ## Verification scenario
 
 ```sh
-mvn -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -T1C \
   -pl :agentscope-durable-example-http-server -am \
   -Dtest=HttpServerApplicationTest -Dsurefire.failIfNoSpecifiedTests=false \
   -Djacoco.skip=true test

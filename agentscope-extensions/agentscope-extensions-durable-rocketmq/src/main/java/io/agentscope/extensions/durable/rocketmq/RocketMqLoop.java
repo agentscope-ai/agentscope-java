@@ -29,11 +29,15 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
 import org.apache.rocketmq.client.apis.ClientConfiguration;
 import org.apache.rocketmq.client.apis.ClientServiceProvider;
 import org.apache.rocketmq.client.apis.consumer.ConsumeResult;
@@ -42,6 +46,7 @@ import org.apache.rocketmq.client.apis.message.Message;
 import org.apache.rocketmq.client.apis.message.MessageView;
 import org.apache.rocketmq.client.apis.producer.Producer;
 import org.apache.rocketmq.client.apis.producer.SendReceipt;
+import org.apache.rocketmq.client.java.message.MessageViewImpl;
 
 /** One LITE parent subscription and the publisher used by its adapter. */
 final class RocketMqLoop implements AutoCloseable {
@@ -68,15 +73,35 @@ final class RocketMqLoop implements AutoCloseable {
             String group,
             int cachedMessages,
             String route) {
+        return subscription(
+                provider,
+                configuration,
+                topic,
+                group,
+                cachedMessages,
+                cachedMessages * MAX_BYTES,
+                Math.min(8, cachedMessages),
+                route);
+    }
+
+    static Subscription subscription(
+            ClientServiceProvider provider,
+            ClientConfiguration configuration,
+            String topic,
+            String group,
+            int cachedMessages,
+            int cachedBytes,
+            int consumptionThreads,
+            String route) {
         return listener -> {
             var consumer =
                     provider.newLitePushConsumerBuilder()
                             .setClientConfiguration(configuration)
                             .bindTopic(topic)
                             .setConsumerGroup(group)
-                            .setConsumptionThreadCount(Math.min(4, cachedMessages))
+                            .setConsumptionThreadCount(consumptionThreads)
                             .setMaxCacheMessageCount(cachedMessages)
-                            .setMaxCacheMessageSizeInBytes(cachedMessages * MAX_BYTES)
+                            .setMaxCacheMessageSizeInBytes(cachedBytes)
                             .setEnableFifoConsumeAccelerator(true)
                             .setMessageListener(listener)
                             .build();
@@ -103,7 +128,6 @@ final class RocketMqLoop implements AutoCloseable {
     private final RocketMqRejections rejections;
     private final Object admission = new Object();
     private final Set<Thread> callbacks = ConcurrentHashMap.newKeySet();
-    private final Set<String> pendingHints = ConcurrentHashMap.newKeySet();
     private volatile Thread repairThread;
     private final ScheduledExecutorService repairs =
             Executors.newSingleThreadScheduledExecutor(
@@ -139,14 +163,15 @@ final class RocketMqLoop implements AutoCloseable {
         if (closed) throw new IllegalStateException("RocketMQ adapter closed");
     }
 
-    void send(String topic, String liteTopic, String key, Object body) {
+    SendReceipt send(String topic, String liteTopic, String key, Object body) {
         ensureOpen();
-        send(provider, producer, topic, liteTopic, key, body, objects);
+        return send(provider, producer, topic, liteTopic, key, body, objects);
     }
 
-    void sendAsync(String topic, String liteTopic, String key, Object body) {
+    CompletableFuture<SendReceipt> sendAsync(
+            String topic, String liteTopic, String key, Object body) {
         ensureOpen();
-        sendAsync(provider, producer, topic, liteTopic, key, body, objects)
+        return sendAsync(provider, producer, topic, liteTopic, key, body, objects)
                 .whenComplete(
                         (receipt, error) -> {
                             if (error != null && !closed) report(publicationFailure(error));
@@ -181,7 +206,7 @@ final class RocketMqLoop implements AutoCloseable {
         }
     }
 
-    static void send(
+    static SendReceipt send(
             ClientServiceProvider provider,
             Producer producer,
             String topic,
@@ -189,10 +214,10 @@ final class RocketMqLoop implements AutoCloseable {
             String key,
             Object body,
             ObjectStore objects) {
-        send(provider, producer, topic, liteTopic, key, body, objects, null);
+        return send(provider, producer, topic, liteTopic, key, body, objects, null);
     }
 
-    static void send(
+    static SendReceipt send(
             ClientServiceProvider provider,
             Producer producer,
             String topic,
@@ -202,7 +227,7 @@ final class RocketMqLoop implements AutoCloseable {
             ObjectStore objects,
             String tag) {
         try {
-            producer.send(message(provider, topic, liteTopic, key, body, objects, tag));
+            return producer.send(message(provider, topic, liteTopic, key, body, objects, tag));
         } catch (DurableException error) {
             throw error;
         } catch (Exception error) {
@@ -260,12 +285,44 @@ final class RocketMqLoop implements AutoCloseable {
                         try {
                             repair.run();
                         } catch (RuntimeException error) {
-                            report(error);
+                            if (!repairs.isShutdown()) report(error);
                         }
                     },
                     0,
                     interval.toMillis(),
                     TimeUnit.MILLISECONDS);
+    }
+
+    @Name("io.agentscope.DurableMqExecutionEnvelope")
+    @Enabled(false)
+    @StackTrace(false)
+    private static final class EnvelopeEvent extends Event {
+        private static final EventType TYPE = EventType.getEventType(EnvelopeEvent.class);
+        String topic;
+        String liteTopic;
+        String messageId;
+        long bornMillis;
+        long transportDeliveryMillis;
+        long decodeMillis;
+        int attempt;
+        String outcome = "retry";
+
+        static EnvelopeEvent receive(MessageView message) {
+            if (!TYPE.isEnabled()) return null;
+            var event = new EnvelopeEvent();
+            event.topic = message.getTopic();
+            event.liteTopic = message.getLiteTopic().orElse(null);
+            event.messageId = String.valueOf(message.getMessageId());
+            event.bornMillis = message.getBornTimestamp();
+            if (message instanceof MessageViewImpl delivered) {
+                event.transportDeliveryMillis =
+                        delivered.getTransportDeliveryTimestamp().orElse(0L);
+                event.decodeMillis = delivered.getDecodeTimestamp();
+            }
+            event.attempt = message.getDeliveryAttempt();
+            event.begin();
+            return event;
+        }
     }
 
     private ConsumeResult receive(MessageView message, BiConsumer<JsonNode, MessageView> receiver) {
@@ -274,10 +331,12 @@ final class RocketMqLoop implements AutoCloseable {
             inFlight++;
             callbacks.add(Thread.currentThread());
         }
+        var timing = EnvelopeEvent.receive(message);
         try {
             if (!incomingTopic.equals(message.getTopic()))
                 throw new IllegalArgumentException("Unexpected RocketMQ parent Topic");
             receiver.accept(payload(message), message);
+            if (timing != null) timing.outcome = "ack_requested";
             return ConsumeResult.SUCCESS;
         } catch (RuntimeException error) {
             if (!permanent(error)) {
@@ -302,6 +361,7 @@ final class RocketMqLoop implements AutoCloseable {
                 return ConsumeResult.FAILURE;
             }
         } finally {
+            if (timing != null) timing.commit();
             synchronized (admission) {
                 callbacks.remove(Thread.currentThread());
                 inFlight--;
@@ -344,21 +404,8 @@ final class RocketMqLoop implements AutoCloseable {
                                 || durable.code() == DurableException.Code.INCOMPATIBLE);
     }
 
-    void wake(String key, Runnable work) {
-        if (closed || pendingHints.size() >= 1024 || !pendingHints.add(key)) return;
-        try {
-            repairs.execute(
-                    () -> {
-                        pendingHints.remove(key);
-                        try {
-                            work.run();
-                        } catch (RuntimeException failure) {
-                            report(failure);
-                        }
-                    });
-        } catch (RejectedExecutionException closed) {
-            pendingHints.remove(key);
-        }
+    void stopRepair() {
+        repairs.shutdownNow();
     }
 
     void quiesce() {
@@ -403,7 +450,7 @@ final class RocketMqLoop implements AutoCloseable {
             closed = true;
             quiesce();
             started = consumer;
-            repairs.shutdownNow();
+            stopRepair();
         }
         if (callbacks.contains(Thread.currentThread()) || Thread.currentThread() == repairThread) {
             var closer = new Thread(() -> finishClose(started), "durable-rocketmq-close");

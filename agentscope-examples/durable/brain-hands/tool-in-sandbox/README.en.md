@@ -13,7 +13,7 @@ Select the SSE transport to run both processes over loopback HTTP. The script pr
 - **Hands**: its own `hands.db`, persistent `SandboxBindings`, `LocalSandboxClient` and
   `RocketMqWorker` or `SseHandsWorker` (which owns its built-in `WorkerRuntime`). It does not construct a Brain backend, agent or model.
 - `SandboxTool` shares only the frozen tool contract/constants/arguments: `sandbox.exec`, version
-  `v1`, route `hands`, target `{"operation":"sandbox.exec"}`. Hands verifies the business namespace,
+  `v1`, route `hands`, target `{"kind":"sandbox","operation":"sandbox.exec"}`. Hands verifies the business namespace,
   session, tool digest and exact command/timeout before admitting **every** command, including controls.
 - Resource binding is `(namespace, sessionId, v1, {})`, persisted in the Hands database. Preserve
   the original Hands directory and binding across restarts; attachment must reach the original
@@ -56,10 +56,10 @@ Requirements: Java 17+, Maven, POSIX `sh`, Python 3, and an already running Rock
 (default `localhost:8081`, not the NameServer address). Run from the repository root. Configure
 Broker ACLs and authentication for your deployment; this is not a production credential configuration.
 
-Both applications default to `mq-namespace=durable-sandbox`, separate from the echo tool scenario.
+Both applications default to `mq-namespace=durable-sandbox`, separate from the MCP tool scenario.
 Set `durable.brain-hands-tool-in-sandbox.receive-wait` to tune Brain's dispatch long poll
 for the Proxy. The default is `1s`.
-Provision the NORMAL Turn dispatch Topic and five LITE parent Topics using the [Durable LiteTopic setup](../../../../docs/dev/en/docs/harness/durable.md):
+Provision the NORMAL Turn dispatch Topic and five LITE parent Topics using the [Durable LiteTopic setup](../../../../docs/dev/en/docs/durable/index.md):
 
 - `durable-sandbox-turn-ready` (NORMAL)
 - `durable-sandbox-turn-signal`
@@ -124,7 +124,7 @@ Use direct JAR Spring arguments, environment variables or external YAML for addi
 for a different MQ namespace, configure both applications and provision its derived topics.
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -B -ntp -T1C \
   -pl :agentscope-durable-example-brain-hands-tool-in-sandbox -am test \
   -Dtest=SandboxToolExampleTest,SandboxRoundTripTest -Dsurefire.failIfNoSpecifiedTests=false
 ```

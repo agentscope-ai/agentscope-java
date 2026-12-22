@@ -22,7 +22,6 @@ import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.HintBlock;
 import io.agentscope.core.message.ImageBlock;
-import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -54,11 +53,26 @@ public class DashScopeMessageConverter {
     private final DashScopeMediaConverter mediaConverter;
     private final DashScopeToolsHelper toolsHelper;
     private final Function<List<ContentBlock>, String> toolResultConverter;
+    private final boolean preserveThinking;
 
     public DashScopeMessageConverter(Function<List<ContentBlock>, String> toolResultConverter) {
+        this(toolResultConverter, false);
+    }
+
+    /**
+     * Creates a converter with optional thinking replay.
+     *
+     * @param toolResultConverter converts tool result output blocks to text
+     * @param preserveThinking when true, assistant ThinkingBlocks are replayed as
+     *     {@code reasoning_content}; only enable for models officially documented to accept
+     *     thinking history (DashScope {@code preserve_thinking})
+     */
+    public DashScopeMessageConverter(
+            Function<List<ContentBlock>, String> toolResultConverter, boolean preserveThinking) {
         this.mediaConverter = new DashScopeMediaConverter();
         this.toolsHelper = new DashScopeToolsHelper();
         this.toolResultConverter = toolResultConverter;
+        this.preserveThinking = preserveThinking;
     }
 
     /**
@@ -82,7 +96,22 @@ public class DashScopeMessageConverter {
         // Apply cache_control from message metadata if manually marked
         applyCacheControlFromMetadata(msg, result);
 
+        if (preserveThinking && msg.getRole() == MsgRole.ASSISTANT) {
+            replayReasoningContent(msg, result);
+        }
+
         return result;
+    }
+
+    private void replayReasoningContent(Msg msg, DashScopeMessage result) {
+        String reasoning =
+                msg.getContentBlocks(ThinkingBlock.class).stream()
+                        .map(ThinkingBlock::getThinking)
+                        .filter(text -> text != null && !text.isEmpty())
+                        .collect(Collectors.joining());
+        if (!reasoning.isEmpty()) {
+            result.setReasoningContent(reasoning);
+        }
     }
 
     /**
@@ -338,11 +367,7 @@ public class DashScopeMessageConverter {
      * @param result the converted DashScope message
      */
     void applyCacheControlFromMetadata(Msg msg, DashScopeMessage result) {
-        if (msg.getMetadata() == null) {
-            return;
-        }
-        Object cacheFlag = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
-        if (Boolean.TRUE.equals(cacheFlag)) {
+        if (Boolean.TRUE.equals(DashScopeChatFormatter.cacheControlDirective(msg))) {
             DashScopeChatFormatter.setCacheControlOnContent(result);
         }
     }

@@ -2,6 +2,11 @@
 
 This directory contains examples demonstrating core features of AgentScope Java framework.
 
+## Managed Agents and Personal Agent
+
+- [Managed Agents](managed-agents/README.md) ([中文](managed-agents/README_zh.md)) runs the console, Gateway, Agent Service with embedded Durable, and Tool Worker through Docker Compose. The `managed-agents` Maven profile builds the services and Java SDK with this checkout.
+- [Personal Agent](personal-agent/README.md) ([中文](personal-agent/README_zh.md)) runs a local Java Harness with Durable or connects to Managed Agents. The TypeScript SDK, CLI and ACP share sessions in either mode. Managed sessions also work in Web Chat.
+
 ## Complete chat application
 
 [Session Chat](agents/agentscope-chat/README.md) ([中文](agents/agentscope-chat/README_zh.md)) is a standalone Web Chat for durable history, live events, SSE reconnection and checkpoint continuation. It runs with an offline demo model by default, with no API key or frontend build required.
@@ -25,10 +30,12 @@ execution. The quickstart uses an offline model and needs no API key:
 bash agentscope-examples/durable/integrated/quickstart/run.sh
 ```
 
-The [Super Agent example](durable/integrated/super-agent/README.en.md) ([中文](durable/integrated/super-agent/README.md)) follows order export issue #317 across a restart. A router delegates to four workers and reports the reviewed patch on the original issue.
+## Super Agent
+
+The [Super Agent example](super-agent/README.en.md) ([中文](super-agent/README.md)) follows customer service ticket **CS-0317** across a restart. A merchant reports a missing order in a CSV export. The router delegates to four workers and returns the verified row count and CSV header to the same ticket.
 
 ```bash
-bash agentscope-examples/durable/integrated/super-agent/run.sh
+bash agentscope-examples/super-agent/run.sh
 ```
 
 ## 🚀 Quick Start

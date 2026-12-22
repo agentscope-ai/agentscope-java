@@ -344,6 +344,8 @@ DashScopeChatModel model =
                 .build();
 ```
 
+设置 `preserveThinking(true)` 可在多轮对话中回放模型此前的思考过程：历史 每条 assistant 消息中非空的 `ThinkingBlock` 会按原顺序拼接，不额外添加分隔符，并通过 `reasoning_content` 字段回传，并在请求参数中设置 `preserve_thinking`。仅对官方文档声明支持接收思考历史的模型开启（如 `qwen4-max`、`qwen3.8-max`，这些模型在 API 侧默认要求完整回传思考内容）。回放的思考内容计入输入 Token 并计费。不要与 `thinking_display=summarized`（可通过 additional body params 设置）组合使用：加密思考密文不会被保留，回放摘要会违反 API 契约。默认不回放思考历史，也不显式下发 `preserve_thinking`，服务端默认值仍取决于具体模型；仅作用于默认的 `DashScopeChatFormatter`。
+
 </Tab>
 
 
@@ -510,6 +512,8 @@ DashScopeChatModel model =
 | Anthropic | `AnthropicChatFormatter` | `AnthropicMultiAgentFormatter` |
 | Gemini | `GeminiChatFormatter` | `GeminiMultiAgentFormatter` |
 | Ollama | `OllamaChatFormatter` | `OllamaMultiAgentFormatter` |
+
+一条 `ToolResultMessage` 可以包含多个 `ToolResultBlock`。OpenAI Chat Completions、DashScope 和 Ollama 的内置格式化器会在构造请求时逐项发送工具结果，保留每个结果与原调用的对应关系。上下文和检查点仍保留原来的消息结构。使用 OpenAI Chat Completions 时，请把完整消息列表传给 `OpenAIChatFormatter.format(...)`。直接调用 `OpenAIMessageConverter.convertToMessage(...)` 只能生成一条消息，传入多个结果时会抛出 `IllegalArgumentException`。
 
 如果提供商的载荷格式不属于以上几种，开发者可以实现 `Formatter<TReq, TResp, TParams>` 接口（位于 `io.agentscope.core.formatter`），并通过同一个 `formatter(...)` 字段传入。
 

@@ -37,6 +37,8 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -70,6 +72,18 @@ import org.slf4j.LoggerFactory;
 public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem {
 
     private static final Logger log = LoggerFactory.getLogger(BaseSandboxFilesystem.class);
+
+    // A shared filesystem proxy can serve several sandboxes with identical paths.
+    private record EditTarget(Object sandbox, String path) {}
+
+    // Shared across proxies, with entries only for paths currently being edited.
+    private static final Map<EditTarget, CountDownLatch> ACTIVE_EDITS = new ConcurrentHashMap<>();
+
+    record EditScope(Object sandbox, RuntimeContext context) {}
+
+    EditScope editScope(RuntimeContext context) {
+        return new EditScope(this, context);
+    }
 
     @Override
     public abstract String id();
@@ -290,8 +304,22 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 result({"error": "string_not_found"})
                 sys.exit(0)
             try:
-                with open(target, "rb") as f:
-                    text = f.read().decode("utf-8")
+                # Replace the symlink target, preserving the link itself.
+                real = os.path.realpath(target)
+                # Hold the descriptor through os.replace, until this process exits.
+                # A waiter may have opened the old inode before the preceding rename.
+                while True:
+                    locked = open(real, "r+b" if os.access(real, os.W_OK) else "rb")
+                    try:
+                        import fcntl
+                        fcntl.flock(locked, fcntl.LOCK_EX)
+                    except (ImportError, OSError) as e:
+                        result({"error": "lock_failed", "detail": str(e)})
+                        sys.exit(0)
+                    if os.path.samefile(locked.fileno(), real):
+                        break
+                    locked.close()
+                text = locked.read().decode("utf-8")
             except Exception as e:
                 result({"error": "read_failed", "detail": str(e)})
                 sys.exit(0)
@@ -314,14 +342,11 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 sys.exit(0)
             out = text.replace(old, new) if replace_all else text.replace(old, new, 1)
             out_bytes = out.encode("utf-8")
-            # realpath so os.replace writes through symlinks (replacing the link
-            # itself would break workspace symlinks) and stays on target's mount.
             # uuid4 keeps the temp name unique per edit even when concurrent edits
             # share a long-lived shell process (os.getpid() would not be unique).
             # A hard process kill before os.replace can leave this uniquely named sibling
             # behind; it is visible in directory listings and can enter a workspace snapshot.
             # Do not sweep by age here: a slow concurrent edit could still own such a file.
-            real = os.path.realpath(target)
             tmp_out = real + ".agentscope-edit-tmp-" + uuid.uuid4().hex
             try:
                 # Failure here (including a read-only directory that forbids creating
@@ -394,6 +419,10 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
      * rejected with a diagnostic instead of being transferred: {@code old}/{@code new} are edit
      * fragments, so an oversized request is a sign it should be split into several edits.
      *
+     * <p>Edits through proxies sharing a sandbox object serialize by path within the JVM,
+     * including transfer fallback. Native edits also use an advisory file lock across
+     * processes. If locking fails, the edit fails without an unlocked upload.
+     *
      * <p>Contract: the edit is performed through the resolved target ({@code realpath}), so
      * editing a symlink writes through to the file it points at and the symlink itself is
      * preserved. The native path writes only via a same-directory temp file + atomic rename,
@@ -437,6 +466,34 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                             + " KiB). Split the edit into smaller pieces.");
         }
 
+        // A transfer fallback spans multiple calls, so keep the slot until upload completes.
+        EditScope scope = editScope(runtimeContext);
+        EditTarget target = new EditTarget(scope.sandbox(), filePath);
+        CountDownLatch done = new CountDownLatch(1);
+        CountDownLatch pending;
+        while ((pending = ACTIVE_EDITS.putIfAbsent(target, done)) != null) {
+            try {
+                pending.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return EditResult.fail("Interrupted waiting to edit '" + filePath + "'");
+            }
+        }
+        try {
+            return executeEdit(scope.context(), filePath, oldString, newString, replaceAll, cmd);
+        } finally {
+            ACTIVE_EDITS.remove(target);
+            done.countDown();
+        }
+    }
+
+    private EditResult executeEdit(
+            RuntimeContext runtimeContext,
+            String filePath,
+            String oldString,
+            String newString,
+            boolean replaceAll,
+            String cmd) {
         ExecuteResponse execResult;
         try {
             execResult = execute(runtimeContext, cmd, null);
@@ -553,6 +610,9 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                             + oldString
                             + "' appears multiple times. Use replaceAll=true to replace all"
                             + " occurrences.");
+        }
+        if ("lock_failed".equals(error)) {
+            return EditResult.fail("Error locking file '" + filePath + "': " + parsed.detail());
         }
         if ("string_not_found".equals(error)) {
             return EditResult.fail("Error: String not found in file: '" + oldString + "'");

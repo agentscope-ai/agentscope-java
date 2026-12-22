@@ -10,9 +10,9 @@
   },
   "executionCommand": {
     "version": "durable.v1",
-    "commandId": "22a6b8e343b8329dea3b70fa0209faef8194cedbc07b2c0e100b7e54133af307",
+    "commandId": "38b1fcafb5b94d4be54e0a94206a8da0d8497a21efa494ca18b99c75329a5f14",
     "requestDigest": "3443a6cc808aae6c1279275aab3d9e5e38a5f26f09e511420dcf1b0155b411b5",
-    "kind": "QUERY",
+    "kind": "CANCEL",
     "request": {
       "executionId": "exec_849bf630a5ce46376717717d141ed2bc80c05ad250ca0a6a158726c7a8fd7d83",
       "turnId": "turn-1",
@@ -41,8 +41,7 @@
         },
         "threadId": "main"
       }
-    },
-    "afterSequence": 37
+    }
   },
   "executionBatch": {
     "version": "durable.v1",

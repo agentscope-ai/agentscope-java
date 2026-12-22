@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="534" viewBox="0 0 1200 534" role="img" aria-labelledby="title desc" lang="zh">
+  <title id="title">Managed Agents</title>
+  <desc id="desc">托管应用接收版本发布和业务请求。会话 API 调用进程内的 DurableRuntime，后者调度 Harness，保存 Turn 进度。Harness 使用授权工具。</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="534" fill="#f9fbfc"/>
+
+  <!-- Callers and tools -->
+  <rect x="16" y="78" width="216" height="88" rx="12" class="panel"/>
+  <text x="124" y="107" class="title">开发团队</text>
+  <text x="124" y="138" class="note blue">定义与制品</text>
+  <rect x="16" y="219" width="216" height="82" rx="12" class="panel"/>
+  <text x="124" y="245" class="title">业务应用</text>
+  <text x="124" y="276" class="note blue">工单 · 消息渠道</text>
+  <rect x="16" y="397" width="216" height="94" rx="12" class="worker"/>
+  <text x="124" y="429" class="title">工具与沙箱</text>
+  <text x="124" y="460" class="note green">按当前权限执行</text>
+
+  <!-- Platform capabilities -->
+  <rect x="354" y="16" width="830" height="502" rx="18" class="group"/>
+  <text x="375" y="48" class="heading blue" style="text-anchor: start">Managed Agents</text>
+  <text x="1160" y="48" class="note blue" style="text-anchor: end">托管应用进程</text>
+  <rect x="376" y="78" width="245" height="88" rx="12" class="panel"/>
+  <text x="498.5" y="107" class="title">Agent 版本库</text>
+  <text x="498.5" y="138" class="note blue">指令 · 模型 · 环境</text>
+  <rect x="646" y="78" width="245" height="88" rx="12" class="panel"/>
+  <text x="768.5" y="107" class="title">Tool / Skill / MCP</text>
+  <text x="768.5" y="138" class="note blue">工具目录 · 版本 · 路由</text>
+  <rect x="916" y="78" width="245" height="88" rx="12" class="panel"/>
+  <text x="1038.5" y="107" class="title">身份与权限</text>
+  <text x="1038.5" y="138" class="note blue">租户 · 成员 · 凭据</text>
+  <path d="M234 122H374" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="304" y="104" class="label blue">发布</text>
+  <path d="M498 168V217" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <path d="M768 168V217" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <path d="M1038 168V217" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <rect x="376" y="219" width="785" height="82" rx="12" class="panel"/>
+  <text x="768.5" y="245" class="title">平台会话 API</text>
+  <text x="768.5" y="276" class="note blue">会话目录 · 成员授权 · 版本选择 · 渠道映射</text>
+  <path d="M234 260H374" class="wire" stroke="#305e7e" marker-end="url(#blue)" marker-start="url(#blue)"/>
+  <text x="304" y="241" class="label blue">请求与事件</text>
+
+  <!-- In-process execution -->
+  <rect x="376" y="397" width="295" height="94" rx="12" class="worker"/>
+  <text x="523.5" y="429" class="title">Agent 执行实例</text>
+  <text x="523.5" y="460" class="note green">Harness + Adapter</text>
+  <rect x="866" y="397" width="295" height="94" rx="12" class="accent"/>
+  <text x="1013.5" y="429" class="title white">DurableRuntime</text>
+  <text x="1013.5" y="460" class="note white">内嵌调度 · 保存执行进度</text>
+  <path d="M1014 303V395" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="991" y="348" class="label green" style="text-anchor: end">提交与控制 Turn · 订阅进度</text>
+  <path d="M864 424H673" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="768" y="405" class="label green">调度 Turn</text>
+  <path d="M673 465H864" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="768" y="484" class="label blue">提交执行进度</text>
+  <path d="M374 444H234" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="304" y="426" class="label green">调用与结果</text>
+</svg>
