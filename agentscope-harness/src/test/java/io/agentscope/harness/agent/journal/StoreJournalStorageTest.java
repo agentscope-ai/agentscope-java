@@ -45,22 +45,36 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class StoreJournalStorageTest {
     private static final List<String> NAMESPACE = List.of("session");
     private static final List<String> JOURNAL_NAMESPACE =
             List.of("session", "__agentscope_session_log_v1__");
 
-    @Test
-    void replaysCommittedSegmentsAcrossShortKeyPagesWithOneBatchRead() {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void replaysCommittedSegmentsAcrossShortPagesWithOneBatchRead(boolean nativeListing) {
         var store =
                 spy(
                         new InMemoryStore() {
+                            @Override
+                            public boolean supportsNativeKeyListing() {
+                                return nativeListing;
+                            }
+
                             @Override
                             public List<String> listKeys(
                                     List<String> namespace, String prefix, int limit, int offset) {
                                 return super.listKeys(
                                         namespace, prefix, Math.min(limit, 2), offset);
+                            }
+
+                            @Override
+                            public List<StoreItem> search(
+                                    List<String> namespace, int limit, int offset) {
+                                return super.search(namespace, Math.min(limit, 2), offset);
                             }
                         });
         var storage = new StoreJournalStorage(store, NAMESPACE);
@@ -84,15 +98,24 @@ class StoreJournalStorageTest {
         }
         journal.release(writer);
         store.put(NAMESPACE, "thread/commits/unrelated.json", Map.of());
+        store.put(JOURNAL_NAMESPACE, "before-commits", Map.of());
         clearInvocations(store);
 
         assertEquals(events, new AtomicThreadJournal(storage, "thread").readAfter(0, 10));
-        for (int offset : List.of(0, 2, 3)) {
-            verify(store)
-                    .listKeys(eq(JOURNAL_NAMESPACE), eq("thread/commits/"), anyInt(), eq(offset));
+        if (nativeListing) {
+            for (int offset : List.of(0, 2, 3)) {
+                verify(store)
+                        .listKeys(
+                                eq(JOURNAL_NAMESPACE), eq("thread/commits/"), anyInt(), eq(offset));
+            }
+            verify(store, never()).search(anyList(), anyInt(), anyInt());
+        } else {
+            for (int offset : List.of(0, 2, 4, 5)) {
+                verify(store).search(JOURNAL_NAMESPACE, 256, offset);
+            }
+            verify(store, never()).listKeys(anyList(), eq("thread/commits/"), anyInt(), anyInt());
         }
         verify(store).getMany(eq(JOURNAL_NAMESPACE), anyList());
-        verify(store, never()).search(anyList(), anyInt(), anyInt());
     }
 
     @Test
@@ -127,7 +150,7 @@ class StoreJournalStorageTest {
                         .sorted()
                         .toList(),
                 new StoreJournalStorage(store, NAMESPACE).listPaths("commits/"));
-        assertEquals(List.of(0, 256, 512), offsets);
+        assertEquals(List.of(0, 256, 512, 620), offsets);
         verify(store, never()).listKeys(anyList(), eq("commits/"), anyInt(), anyInt());
     }
 

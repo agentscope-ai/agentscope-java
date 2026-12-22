@@ -59,10 +59,11 @@ public final class StoreJournalStorage implements AtomicJournalStorage {
         } else {
             // Keep the journal's page size when the store can only scan full rows.
             final int pageSize = 256;
-            for (int offset = 0; ; offset += pageSize) {
+            for (int offset = 0; ; ) {
                 var page = store.search(namespace, pageSize, offset);
+                if (page.isEmpty()) break;
                 for (var item : page) if (item.key().startsWith(prefix)) paths.add(item.key());
-                if (page.size() < pageSize) break;
+                offset = Math.addExact(offset, page.size());
             }
         }
         return List.copyOf(paths);
