@@ -67,6 +67,13 @@ public abstract class AbstractBaseSandbox implements Sandbox {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean startFailed = new AtomicBoolean(false);
     private boolean workspaceProbeFailed;
+    private boolean prepared;
+
+    /** Keep the allocation's failure-cleanup markers intact until first use. */
+    protected final void prepareAllocation() throws Exception {
+        doPrepareSandbox();
+        prepared = true;
+    }
 
     protected AbstractBaseSandbox(SandboxState state) {
         this.state = state;
@@ -100,7 +107,10 @@ public abstract class AbstractBaseSandbox implements Sandbox {
     public void start() throws Exception {
         startFailed.set(false);
         try {
-            doPrepareSandbox();
+            if (!prepared) {
+                doPrepareSandbox();
+            }
+            prepared = false;
         } catch (Exception e) {
             startFailed.set(true);
             running.set(false);
