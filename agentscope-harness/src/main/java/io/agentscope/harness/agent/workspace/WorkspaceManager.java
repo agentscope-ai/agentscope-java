@@ -155,13 +155,16 @@ public class WorkspaceManager implements AutoCloseable {
         this(workspace, filesystem, index, null);
     }
 
-    /** @deprecated Use {@link #withNamespace(Path, AbstractFilesystem, NamespaceFactory)}. */
+    /** @deprecated Use the constructor without an index. */
     @Deprecated(since = "2.1.0")
     public WorkspaceManager(
             Path workspace,
             AbstractFilesystem filesystem,
             WorkspaceIndex index,
             NamespaceFactory namespaceFactory) {
+        if (workspace == null && filesystem == null) {
+            throw new IllegalArgumentException("A workspace or filesystem is required");
+        }
         this.workspace = workspace;
         this.filesystem = filesystem;
         this.namespaceFactory = namespaceFactory;
@@ -194,6 +197,10 @@ public class WorkspaceManager implements AutoCloseable {
      * missing. Called once at HarnessAgent build time.
      */
     public void validate() {
+        if (workspace == null) {
+            // Remote scopes cannot be inspected without the caller's identity.
+            return;
+        }
         if (!Files.isDirectory(workspace)) {
             log.warn(
                     "Workspace directory does not exist: {}. "
@@ -219,6 +226,7 @@ public class WorkspaceManager implements AutoCloseable {
         }
     }
 
+    /** Returns the host workspace directory, or {@code null} for a remote-only workspace. */
     public Path getWorkspace() {
         return workspace;
     }
@@ -231,6 +239,9 @@ public class WorkspaceManager implements AutoCloseable {
      * identity (user/session) drives the namespace, not a shared mutable reference.
      */
     public Path resolveRuntimeDataPath(RuntimeContext rc, String relativePath) {
+        if (workspace == null) {
+            throw new IllegalStateException("Remote workspace has no host filesystem path");
+        }
         List<String> ns = namespaceOf(rc);
         return ns.isEmpty()
                 ? workspace.resolve(relativePath)
@@ -390,6 +401,9 @@ public class WorkspaceManager implements AutoCloseable {
         if (relativePath == null || relativePath.isBlank()) {
             return "";
         }
+        if (workspace == null) {
+            return readWithOverride(rc, requireSafeRelativePath(relativePath));
+        }
         String normalized = normalizeRelativePath(relativePath);
         if (normalized.isEmpty()) {
             return "";
@@ -411,11 +425,11 @@ public class WorkspaceManager implements AutoCloseable {
     }
 
     public Path getSkillsDir() {
-        return workspace.resolve(SKILLS_DIR);
+        return workspace == null ? null : workspace.resolve(SKILLS_DIR);
     }
 
     public Path getKnowledgeDir() {
-        return workspace.resolve(KNOWLEDGE_DIR);
+        return workspace == null ? null : workspace.resolve(KNOWLEDGE_DIR);
     }
 
     /** Lists all files under the knowledge directory tree (union of filesystem + local disk). */
@@ -434,7 +448,7 @@ public class WorkspaceManager implements AutoCloseable {
         }
 
         Path dir = getKnowledgeDir();
-        if (Files.isDirectory(dir)) {
+        if (dir != null && Files.isDirectory(dir)) {
             try (Stream<Path> walk = Files.walk(dir)) {
                 walk.filter(Files::isRegularFile)
                         .forEach(
@@ -453,7 +467,7 @@ public class WorkspaceManager implements AutoCloseable {
 
         List<Path> result = new ArrayList<>();
         for (String rel : relativePaths) {
-            result.add(workspace.resolve(rel));
+            result.add(workspace == null ? Path.of(rel) : workspace.resolve(rel));
         }
         return result;
     }
@@ -479,7 +493,7 @@ public class WorkspaceManager implements AutoCloseable {
      *
      * <p>A per-path {@link ReentrantLock} serialises concurrent callers so that the
      * read→merge→write cycle is atomic within this process. Across replicas the append is
-     * last-writer-wins; this method does not perform CAS.
+     * last-writer-wins in hybrid mode. A remote-only workspace uses backend CAS.
      */
     public void appendUtf8WorkspaceRelative(
             RuntimeContext rc, String relativePath, String content) {
@@ -488,6 +502,13 @@ public class WorkspaceManager implements AutoCloseable {
         }
         String normalized = requireSafeRelativePath(relativePath);
         if (normalized.isEmpty()) {
+            return;
+        }
+        if (workspace == null) {
+            WriteResult result = filesystem.appendText(rc, normalized, content);
+            if (!result.isSuccess()) {
+                throw new IllegalStateException(result.error());
+            }
             return;
         }
         ReentrantLock lock = pathLocks.computeIfAbsent(normalized, k -> new ReentrantLock());
@@ -839,8 +860,8 @@ public class WorkspaceManager implements AutoCloseable {
             }
         }
 
-        Path tasksDir = resolveRuntimeDataPath(rc, AGENTS_DIR + "/" + agentId + "/" + TASKS_DIR);
-        if (Files.isDirectory(tasksDir)) {
+        Path tasksDir = workspace == null ? null : resolveRuntimeDataPath(rc, tasksRelDir);
+        if (tasksDir != null && Files.isDirectory(tasksDir)) {
             try (Stream<Path> stream = Files.list(tasksDir)) {
                 stream.filter(Files::isRegularFile)
                         .filter(p -> p.getFileName().toString().endsWith(".json"))
@@ -1057,6 +1078,9 @@ public class WorkspaceManager implements AutoCloseable {
      * workspace-root copy. Per-identity data uses {@link #readNamespacedRuntimeData} instead.
      */
     private String readWithOverride(RuntimeContext rc, String relativePath) {
+        if (workspace == null) {
+            return readRemoteText(rc, relativePath);
+        }
         String fsContent = readTextThroughFilesystem(rc, relativePath);
         if (!fsContent.isEmpty()) {
             return fsContent;
@@ -1071,6 +1095,9 @@ public class WorkspaceManager implements AutoCloseable {
      * Contexts without a namespace keep the historical root read.
      */
     private String readNamespacedRuntimeData(RuntimeContext rc, String relativePath) {
+        if (workspace == null) {
+            return readRemoteText(rc, relativePath);
+        }
         String fsContent = readTextThroughFilesystem(rc, relativePath);
         if (!fsContent.isEmpty()) {
             return fsContent;
@@ -1124,6 +1151,22 @@ public class WorkspaceManager implements AutoCloseable {
         }
         String c = r.fileData().content();
         return c != null ? c : "";
+    }
+
+    private String readRemoteText(RuntimeContext rc, String path) {
+        return path.isEmpty() ? "" : remoteText(filesystem.read(rc, path, 0, 0), path);
+    }
+
+    private static String remoteText(ReadResult result, String path) {
+        if (result.isNotFound()) {
+            return "";
+        }
+        if (!result.isSuccess() || result.fileData() == null) {
+            throw new IllegalStateException(
+                    "Cannot read remote workspace file " + path + ": " + result.error());
+        }
+        String content = result.fileData().content();
+        return content == null ? "" : content;
     }
 
     private void appendLocalFile(String relativePath, String content) {
@@ -1329,7 +1372,10 @@ public class WorkspaceManager implements AutoCloseable {
         if (glob == null || !glob.isSuccess() || glob.matches() == null) {
             return false;
         }
-        String namespaced = toWorkspaceRelativeString(resolveRuntimeDataPath(rc, dst));
+        String namespaced =
+                workspace == null
+                        ? dst
+                        : toWorkspaceRelativeString(resolveRuntimeDataPath(rc, dst));
         return glob.matches().stream()
                 .anyMatch(
                         file -> {
@@ -1380,6 +1426,9 @@ public class WorkspaceManager implements AutoCloseable {
             }
         }
 
+        if (workspace == null) {
+            return new ArrayList<>(paths);
+        }
         if (Files.isRegularFile(resolveRuntimeDataPath(rc, MEMORY_MD))) {
             paths.add(MEMORY_MD);
         }

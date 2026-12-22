@@ -116,8 +116,11 @@ public class MemoryGetTool {
         // Containment on the spelled path, which differs from the relative spelling once a
         // namespace applies; readMemoryFileUtf8 below does the real isolation.
         Path workspace = workspaceManager.getWorkspace();
-        Path resolved = workspaceManager.resolveRuntimeDataPath(rc, path).normalize();
-        if (!resolved.startsWith(workspace)) {
+        if (workspace != null
+                && !workspaceManager
+                        .resolveRuntimeDataPath(rc, path)
+                        .normalize()
+                        .startsWith(workspace)) {
             return ToolResultBlock.error("path must be relative to the memory namespace: " + path)
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.PERMISSION_DENIED, scope));
         }

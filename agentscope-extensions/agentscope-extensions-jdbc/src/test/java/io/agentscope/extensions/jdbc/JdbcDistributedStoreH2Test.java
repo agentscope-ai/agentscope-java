@@ -17,11 +17,15 @@ package io.agentscope.extensions.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.state.State;
+import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.sandbox.SandboxExecutionGuard;
 import io.agentscope.harness.agent.sandbox.SandboxIsolationKey;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
@@ -79,6 +83,31 @@ class JdbcDistributedStoreH2Test {
         StoreItem item = baseStore.get(List.of("ns"), "k");
         assertNotNull(item);
         assertEquals(42, item.value().get("v"));
+    }
+
+    @Test
+    @DisplayName("The auto-wired JDBC BaseStore shares remote-only files across Harness instances")
+    void remoteOnlyUsesAutoWiredBaseStore() {
+        var context = RuntimeContext.builder().userId("alice").sessionId("thread").build();
+        try (var first = openRemoteHarness()) {
+            assertNull(first.getWorkspaceManager().getWorkspace());
+            first.getWorkspaceManager().writeUtf8WorkspaceRelative(context, "notes/a.md", "shared");
+        }
+        try (var second = openRemoteHarness()) {
+            assertNull(second.getWorkspaceManager().getWorkspace());
+            assertEquals(
+                    "shared",
+                    second.getWorkspaceManager()
+                            .readManagedWorkspaceFileUtf8(context, "notes/a.md"));
+        }
+    }
+
+    private HarnessAgent openRemoteHarness() {
+        return HarnessAgent.builder()
+                .agentId("jdbc-remote-only-test")
+                .distributedStore(distributedStore)
+                .filesystem(new RemoteFilesystemSpec().remoteOnly())
+                .build();
     }
 
     @Test

@@ -71,6 +71,78 @@ The framework automatically routes the following paths to the shared KV, each in
 
 Paths not in the table above fall through to a local `LocalFilesystem` (no shell).
 
+#### Run without a host workspace
+
+Use `remoteOnly()` when a replica must be able to continue a conversation without mounting a
+workspace. The example uses a shared PostgreSQL store:
+
+```java
+import io.agentscope.extensions.postgresql.store.PostgresBaseStore;
+
+// Initialize the shared table and its prefix index once during deployment.
+BaseStore store = PostgresBaseStore.builder(dataSource).build();
+try (HarnessAgent agent = HarnessAgent.builder()
+        .name("customer-service")
+        .agentId("customer-service")
+        .model(model)
+        .filesystem(new RemoteFilesystemSpec(store).remoteOnly())
+        .build()) {
+    // IDs come from the authenticated application and remain the same on each replica.
+    RuntimeContext context = RuntimeContext.builder()
+            .userId(tenantScopedUserId)
+            .sessionId(sessionId)
+            .build();
+    agent.call("Continue my conversation", context).block();
+}
+```
+
+Set an explicit, stable `agentId` and use the same store and isolation scope on each replica.
+`USER` (the default) requires a user ID and shares files across sessions of that user.
+`SESSION` requires both IDs and keeps files separate when two users use the same session ID.
+Import older session-scoped data explicitly when moving from hybrid mode.
+`AGENT` shares files within an agent; `GLOBAL` shares files across agents that use the same
+store. Neither requires a caller ID for workspace file access. Missing or blank required IDs
+are rejected. These settings govern file access; Thread journals still use their own identity.
+Supply trusted IDs and include the tenant in the user ID if it is not already globally unique.
+Use a shared adapter with atomic compare-and-set writes and native prefix listing within an
+exact namespace, such as PostgreSQL. Check the
+[store matrix](#available-basestore-implementations) below; an in-memory store cannot resume
+across processes.
+
+Do not pass `.workspace(...)`: the builder rejects a local workspace, and there is no local
+template fallback. Provision `AGENTS.md`, `knowledge/`, and `skills/` in the appropriate
+remote scope before the call, for example with
+`agent.workspaceFor(userId, sessionId).writeUtf8WorkspaceRelative(...)`. Import files that used
+to be local, such as `notes/a.md`, explicitly. Register build-time subagents with `.subagent(...)`
+and configure MCP servers and tool rules with `.toolsConfig(...)`.
+
+The built-in general-purpose subagent and declarations with `WorkspaceMode.SHARED` see
+the parent's workspace files. In `SESSION` scope this means the spawning parent's session,
+even though the child has its own Thread journal and task route. `ISOLATED` declarations
+continue to use their own remote workspace. In `SESSION` scope, a Gateway with a distributed
+registry records the parent session so it can reload the child's declaration after a restart.
+Both kinds of child resume their own journal. Re-expose older children from the parent to
+record that binding.
+
+With `disableDynamicSkills()`, ordinary repositories are still snapshotted at build time.
+In a remote-only `USER` or `SESSION` workspace, the workspace skill repository is loaded
+with the caller's identity at invocation time. Use `disableDefaultWorkspaceSkills()`
+to omit the default read-only source; an enabled `skill_manage` still supplies its writable source.
+
+Keep the default Thread journal to continue **committed conversations** without a local state
+store. If the journal is disabled, configure a shared `AgentStateStore`.
+Workspace file and memory writes commit separately from the journal. After a process exits,
+another replica can see an acknowledged file write even if it recovers an earlier journal
+checkpoint. Journal recovery does not restore a workspace snapshot or undo those writes.
+The working directory can be read-only. The JVM and dependencies may still need a separate
+writable temporary directory, configured with `-Djava.io.tmpdir` for JVM temporary files.
+
+The workspace provides file tools. Use a sandbox for shell execution. Local subagent tasks
+can be collected with `wait_async_results(task_ids=...)` or `wait_async_results(wait_all=true)`.
+For asynchronous tools or takeover of an active task, use the [Durable runtime](../durable/index)
+with its own execution and storage configuration. Remote-only Harness does not use the legacy
+inbox or Teams configuration.
+
 #### Example: multi-replica customer-service agent
 
 Three pods each running a `HarnessAgent`, sharing one Redis as the `BaseStore`:
@@ -581,7 +653,7 @@ For other execution backends, already-truncated content cannot be reconstructed 
 
 ### tools.json / MCP servers
 
-`tools.json` is read once from the workspace at `build()` time (through `WorkspaceManager`, supporting two-layer reads), registering MCP servers and applying allow/deny filters. **Behavior is the same across all three modes** — configuration is read at build time, unaffected by the runtime filesystem mode.
+`tools.json` is read once from a local or hybrid workspace at `build()` time, registering MCP servers and applying allow/deny filters. In a remote-only workspace, use `.toolsConfig(...)` at build time instead.
 
 Under shared-store mode, `tools.json` also follows the "remote upper, local template lower" overlay: modifying `tools.json` via an admin console requires **re-building the agent to take effect** (MCP server registration is a one-time operation).
 

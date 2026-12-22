@@ -23,9 +23,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
@@ -37,14 +39,20 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.harness.agent.DistributedStore;
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.context.ContextBudgetExceededException;
+import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -54,6 +62,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 
@@ -76,6 +86,11 @@ class MemoryConsolidatorCommitGateTest {
 
     private static void seedFile(
             InMemoryStore store, List<String> ns, String path, String content) {
+        seedFile(store, ns, path, content, Instant.now());
+    }
+
+    private static void seedFile(
+            InMemoryStore store, List<String> ns, String path, String content, Instant modifiedAt) {
         store.put(
                 ns,
                 path,
@@ -85,7 +100,7 @@ class MemoryConsolidatorCommitGateTest {
                         "encoding",
                         "utf-8",
                         "modified_at",
-                        Instant.now().toString()));
+                        modifiedAt.toString()));
     }
 
     private static ChatResponse textChunk(String text) {
@@ -928,6 +943,75 @@ class MemoryConsolidatorCommitGateTest {
                     "# Other user's memory",
                     other.value().get("content"),
                     "another identity's memory must stay untouched");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = IsolationScope.class,
+            names = {"USER", "SESSION"})
+    void remoteOnlyWatermarkDoesNotSuppressAnotherUsersLedger(IsolationScope scope) {
+        InMemoryStore store = new InMemoryStore();
+        DistributedStore distributed = mock(DistributedStore.class);
+        when(distributed.baseStore()).thenReturn(store);
+
+        RuntimeContext alice = RuntimeContext.builder().userId("alice").sessionId("thread").build();
+        RuntimeContext bob = RuntimeContext.builder().userId("bob").sessionId("thread").build();
+        Flux<ChatResponse> reply = Flux.just(textChunk("done"), finishChunk("stop"));
+        String aliceMemory = "# Curated\n- Alice fact";
+        String bobMemory = "# Curated\n- Bob fact";
+        ScriptedModel memoryModel =
+                new ScriptedModel(
+                        List.of(
+                                Flux.just(textChunk(aliceMemory), finishChunk("stop")),
+                                Flux.just(textChunk(bobMemory), finishChunk("stop"))));
+
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("remote")
+                        .agentId("remote")
+                        .filesystem(new RemoteFilesystemSpec().remoteOnly().isolationScope(scope))
+                        .distributedStore(distributed)
+                        .disableSubagents()
+                        .disableWebTools()
+                        .model(new ScriptedModel(List.of(reply, reply)))
+                        .memory(
+                                MemoryConfig.builder()
+                                        .model(memoryModel)
+                                        .flushTrigger(MemoryConfig.FlushTrigger.never())
+                                        .build())
+                        .build()) {
+            WorkspaceManager manager = agent.getWorkspaceManager();
+            String ledger = LocalDate.now() + ".md";
+            var filesystem = (CompositeFilesystem) manager.getFilesystem();
+            var memoryBackend = (RemoteFilesystem) filesystem.filesystemFor("memory/" + ledger);
+            // Both ledgers predate the first consolidation, independent of clock precision.
+            Instant modifiedAt = Instant.EPOCH.plusSeconds(1);
+            seedFile(
+                    store,
+                    memoryBackend.storageNamespace(alice),
+                    "/" + ledger,
+                    "- Alice fact",
+                    modifiedAt);
+            seedFile(
+                    store,
+                    memoryBackend.storageNamespace(bob),
+                    "/" + ledger,
+                    "- Bob fact",
+                    modifiedAt);
+
+            MemoryConsolidator workspaceState = new MemoryConsolidator(manager, null);
+            agent.call("hello", alice).block(Duration.ofSeconds(10));
+            assertTrue(MemoryBackgroundTasks.awaitQuiescence(5, TimeUnit.SECONDS));
+            assertEquals(aliceMemory, manager.readMemoryMd(alice));
+            assertTrue(workspaceState.readWatermark(alice).isAfter(modifiedAt));
+            assertEquals(Instant.EPOCH, workspaceState.readWatermark(bob));
+
+            agent.call("hello", bob).block(Duration.ofSeconds(10));
+            assertTrue(MemoryBackgroundTasks.awaitQuiescence(5, TimeUnit.SECONDS));
+            assertEquals(bobMemory, manager.readMemoryMd(bob));
+            assertTrue(workspaceState.readWatermark(bob).isAfter(modifiedAt));
+            assertNull(store.get(List.of("memory", "consolidation"), "watermark"));
         }
     }
 

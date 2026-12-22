@@ -1,0 +1,369 @@
+/*
+ * Copyright 2024-2026 the original author or authors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.agentscope.extensions.postgresql.store;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.endsWith;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
+
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.AtomicThreadJournal;
+import io.agentscope.core.journal.ThreadJournal;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
+import org.postgresql.ds.PGSimpleDataSource;
+import reactor.core.publisher.Flux;
+
+@EnabledIfEnvironmentVariable(named = "AGENTSCOPE_TEST_POSTGRES_URL", matches = ".+")
+class RemoteOnlyPostgresHarnessIntegrationTest {
+    private static final Duration WAIT = Duration.ofSeconds(30);
+    private static final String FIRST_REQUEST = "previous request from replica A";
+    private static final String FIRST_REPLY = "ok";
+    private static final String ORDINARY_FILE = "notes/a.md";
+    private static final String REMOTE_PERSONA = "persona-provisioned-in-postgres";
+    private static final String INTERRUPTED_REPLY = "reply from the interrupted round";
+    private static final Pattern JOURNAL_CUT =
+            Pattern.compile("(?m)^BEFORE_HEAD_CAS (\\d+) (\\d+)\\R");
+    // The recovery case is portable; the read-only cwd assertion uses POSIX permissions.
+    private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
+
+    @TempDir Path temp;
+    private String schema;
+
+    @BeforeEach
+    void createStore() {
+        schema = "remote_harness_" + UUID.randomUUID().toString().replace("-", "");
+        PostgresBaseStore.builder(dataSource()).schemaName(schema).initializeSchema(true).build();
+    }
+
+    @AfterEach
+    void dropStore() throws Exception {
+        try (var connection = dataSource().getConnection();
+                var statement = connection.createStatement()) {
+            statement.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+        }
+    }
+
+    @Test
+    void resumesConversationAndOrdinaryFilesFromNewProcess() throws Exception {
+        runReplica("write");
+        runReplica("resume");
+        runReplica("confirm-delete");
+    }
+
+    @Test
+    void acknowledgedFileWriteSurvivesDeathBeforeJournalHeadAdvances() throws Exception {
+        runReplica("write");
+        long visibleSeq = runReplica("crash");
+        runReplica("inspect-crash", Long.toString(visibleSeq));
+    }
+
+    private long runReplica(String stage, String... args) throws Exception {
+        Path cwd = Files.createDirectory(temp.resolve(stage));
+        Path forbidden = Files.writeString(cwd.resolve("not-a-directory"), "unchanged");
+        Path scratch = Files.createDirectory(temp.resolve(stage + "-tmp"));
+        Path log = temp.resolve(stage + ".log");
+        String javaName = WINDOWS ? "java.exe" : "java";
+        String java = Path.of(System.getProperty("java.home"), "bin", javaName).toString();
+        var command =
+                new ArrayList<>(
+                        List.of(
+                                java,
+                                "-Djava.io.tmpdir=" + scratch,
+                                "-Dagentscope.workspace=" + forbidden.resolve("workspace"),
+                                "-Dagentscope.state.home=" + forbidden.resolve("state"),
+                                "-cp",
+                                System.getProperty("java.class.path"),
+                                getClass().getName(),
+                                stage,
+                                schema));
+        command.addAll(List.of(args));
+        var originalPermissions = WINDOWS ? null : Files.getPosixFilePermissions(cwd);
+        long visibleSeq = -1;
+        if (!WINDOWS) {
+            Files.setPosixFilePermissions(cwd, PosixFilePermissions.fromString("r-x------"));
+        }
+        try {
+            var process =
+                    new ProcessBuilder(command)
+                            .directory(cwd.toFile())
+                            .redirectErrorStream(true)
+                            .redirectOutput(log.toFile())
+                            .start();
+            try {
+                if (stage.equals("crash")) {
+                    visibleSeq = killAtJournalCut(process, log);
+                } else {
+                    assertTrue(process.waitFor(60, TimeUnit.SECONDS), () -> readLog(log));
+                    assertEquals(0, process.exitValue(), () -> readLog(log));
+                }
+            } finally {
+                if (process.isAlive()) {
+                    process.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
+                }
+            }
+        } finally {
+            if (!WINDOWS) {
+                Files.setPosixFilePermissions(cwd, originalPermissions);
+            }
+        }
+        try (var entries = Files.list(cwd)) {
+            assertEquals(
+                    List.of(forbidden), entries.toList(), "no local files created by " + stage);
+        }
+        return visibleSeq;
+    }
+
+    private static long killAtJournalCut(Process process, Path log) throws Exception {
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        do {
+            var marker = JOURNAL_CUT.matcher(readLog(log));
+            if (marker.find()) {
+                long visible = Long.parseLong(marker.group(1));
+                long pending = Long.parseLong(marker.group(2));
+                assertTrue(visible > 0 && pending > visible);
+                assertTrue(process.isAlive(), () -> readLog(log));
+                assertTrue(process.destroyForcibly().waitFor(10, TimeUnit.SECONDS));
+                assertNotEquals(0, process.exitValue(), () -> readLog(log));
+                return visible;
+            }
+            assertTrue(process.isAlive(), () -> readLog(log));
+            Thread.sleep(25);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError(
+                "Replica did not reach the journal commit boundary: " + readLog(log));
+    }
+
+    private static String readLog(Path log) {
+        try {
+            return Files.readString(log);
+        } catch (Exception e) {
+            return e.toString();
+        }
+    }
+
+    private static PGSimpleDataSource dataSource() {
+        var dataSource = new PGSimpleDataSource();
+        dataSource.setUrl(System.getenv("AGENTSCOPE_TEST_POSTGRES_URL"));
+        return dataSource;
+    }
+
+    public static void main(String[] args) {
+        if (!WINDOWS) {
+            assertThrows(
+                    AccessDeniedException.class,
+                    () -> Files.writeString(Path.of("cwd-write-probe"), "must fail"));
+        }
+        String stage = args[0];
+        var postgres = PostgresBaseStore.builder(dataSource()).schemaName(args[1]).build();
+        var beforeResponse = new AtomicReference<Runnable>(() -> {});
+        var store = stage.equals("crash") ? pauseBeforeReplyCommit(postgres) : postgres;
+        var alice = RuntimeContext.builder().userId("alice").sessionId("thread").build();
+        var bob = RuntimeContext.builder().userId("bob").sessionId("thread").build();
+        try (var agent =
+                HarnessAgent.builder()
+                        .name("remote-replica")
+                        .agentId("remote-replica")
+                        .model(model(stage, beforeResponse))
+                        .disableWebTools()
+                        .enableLongTermMemory()
+                        .filesystem(new RemoteFilesystemSpec(store).remoteOnly())
+                        .build()) {
+            var workspace = agent.getWorkspaceManager();
+            var fs = workspace.getFilesystem();
+            assertNull(workspace.getWorkspace());
+            assertNull(agent.getStateStore());
+            switch (stage) {
+                case "write" -> {
+                    workspace.writeUtf8WorkspaceRelative(alice, "AGENTS.md", REMOTE_PERSONA);
+                    workspace.writeMemoryFileUtf8(alice, "memory/fact.md", "saved memory");
+                    assertTrue(fs.write(alice, ORDINARY_FILE, "shared note").isSuccess());
+                    agent.call(FIRST_REQUEST, alice).block(WAIT);
+                }
+                case "resume" -> {
+                    assertEquals(
+                            "shared note",
+                            fs.read(alice, "/notes/a.md", 0, 0).fileData().content());
+                    assertEquals(
+                            "saved memory", workspace.readMemoryFileUtf8(alice, "memory/fact.md"));
+                    assertTrue(fs.read(bob, ORDINARY_FILE, 0, 0).isNotFound());
+                    agent.call("continue on B", alice).block(WAIT);
+                    assertTrue(fs.delete(alice, ORDINARY_FILE).isSuccess());
+                }
+                case "crash" -> {
+                    beforeResponse.set(
+                            () -> {
+                                var edit =
+                                        fs.edit(
+                                                alice,
+                                                ORDINARY_FILE,
+                                                "shared note",
+                                                "new note",
+                                                false);
+                                assertTrue(edit.isSuccess(), edit::error);
+                            });
+                    agent.call("interrupted request", alice).block();
+                    throw new AssertionError("Expected the parent to kill this replica");
+                }
+                case "inspect-crash" -> {
+                    assertEquals(
+                            "new note", fs.read(alice, ORDINARY_FILE, 0, 0).fileData().content());
+                    var journal = agent.threadJournal(alice);
+                    long visibleSeq = Long.parseLong(args[2]);
+                    assertEquals(visibleSeq, journal.head().seq());
+                    var transcript = agent.threadTranscript(alice);
+                    assertEquals(visibleSeq, transcript.asOfSeq());
+                    var messages = transcript.messages().stream().map(Msg::getTextContent).toList();
+                    assertTrue(messages.contains(FIRST_REQUEST), messages::toString);
+                    assertTrue(messages.contains(FIRST_REPLY), messages::toString);
+                    assertFalse(messages.contains(INTERRUPTED_REPLY), messages::toString);
+                    int completedRuns = 0;
+                    for (var event : journal.scanMetadata(0, visibleSeq)) {
+                        if (event.type().equals("run/end")
+                                && "completed".equals(event.data().get("status"))) {
+                            completedRuns++;
+                        }
+                    }
+                    assertEquals(1, completedRuns);
+                }
+                case "confirm-delete" -> assertFalse(fs.exists(alice, ORDINARY_FILE));
+                default -> throw new IllegalArgumentException(stage);
+            }
+        }
+    }
+
+    private static PostgresBaseStore pauseBeforeReplyCommit(PostgresBaseStore postgres) {
+        var store = spy(postgres);
+        doAnswer(
+                        call -> {
+                            List<String> namespace = call.getArgument(0);
+                            String path = call.getArgument(1);
+                            var current = postgres.get(namespace, path);
+                            var next = decode(call.getArgument(2), ThreadJournal.Head.class);
+                            long visible =
+                                    current == null
+                                            ? 0
+                                            : decode(current.value(), ThreadJournal.Head.class)
+                                                    .seq();
+                            // The commit object is durable but invisible until the head points to
+                            // it.
+                            if (next.seq() > visible) {
+                                String commitPath =
+                                        path.substring(0, path.lastIndexOf('/') + 1)
+                                                + "commits/"
+                                                + next.commitId()
+                                                + ".json";
+                                var commit =
+                                        decode(
+                                                postgres.get(namespace, commitPath).value(),
+                                                AtomicThreadJournal.Commit.class);
+                                boolean containsReply =
+                                        commit.events().stream()
+                                                .anyMatch(
+                                                        event ->
+                                                                event.type()
+                                                                                .equals(
+                                                                                        "message/assistant")
+                                                                        && event.payloadJson()
+                                                                                .contains(
+                                                                                        INTERRUPTED_REPLY));
+                                if (containsReply) {
+                                    System.out.println(
+                                            "BEFORE_HEAD_CAS " + visible + " " + next.seq());
+                                    System.out.flush();
+                                    new CountDownLatch(1).await(60, TimeUnit.SECONDS);
+                                    throw new AssertionError("Parent did not kill the replica");
+                                }
+                            }
+                            return call.callRealMethod();
+                        })
+                .when(store)
+                .putIfVersion(anyList(), endsWith("/head.json"), anyMap(), anyLong());
+        return store;
+    }
+
+    private static <T> T decode(Map<String, Object> value, Class<T> type) {
+        byte[] json = Base64.getDecoder().decode((String) value.get("bytes"));
+        return JsonUtils.getJsonCodec().fromJson(new String(json, StandardCharsets.UTF_8), type);
+    }
+
+    private static Model model(String stage, AtomicReference<Runnable> beforeResponse) {
+        return new Model() {
+            @Override
+            public String getModelName() {
+                return "remote-workspace-test";
+            }
+
+            @Override
+            public Flux<ChatResponse> stream(
+                    List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                var prompt = messages.stream().map(Msg::getTextContent).toList().toString();
+                assertTrue(prompt.contains(REMOTE_PERSONA), prompt);
+                if (stage.equals("resume") || stage.equals("crash")) {
+                    assertTrue(prompt.contains(FIRST_REQUEST), prompt);
+                }
+                beforeResponse.get().run();
+                return Flux.just(
+                        ChatResponse.builder()
+                                .content(
+                                        List.of(
+                                                TextBlock.builder()
+                                                        .text(
+                                                                stage.equals("crash")
+                                                                        ? INTERRUPTED_REPLY
+                                                                        : FIRST_REPLY)
+                                                        .build()))
+                                .build());
+            }
+        };
+    }
+}

@@ -66,7 +66,10 @@ public class WaitAsyncResultsTool {
     private final LongSupplier currentTimeMillis;
     private final Sleeper sleeper;
     private final long pollIntervalMs;
-    private final ConcurrentHashMap<String, AtomicInteger> consecutiveEmptyWaitsBySession =
+
+    private record WaitScope(String sessionId, String userId) {}
+
+    private final ConcurrentHashMap<WaitScope, AtomicInteger> consecutiveEmptyWaitsBySession =
             new ConcurrentHashMap<>();
     private volatile BooleanSupplier externalWorkProbe;
 
@@ -74,6 +77,7 @@ public class WaitAsyncResultsTool {
         this(messageBus, null);
     }
 
+    /** Pass a null message bus to expose only task barriers. */
     public WaitAsyncResultsTool(MessageBus messageBus, TaskRepository taskRepository) {
         this(
                 messageBus,
@@ -151,19 +155,17 @@ public class WaitAsyncResultsTool {
             name = "wait_async_results",
             timeoutManaged = true,
             description =
-                    "Wait for background async tool, subagent, or teammate results. "
-                            + "Prefer barrier mode: task_ids waits until those specific tasks are "
-                            + "all terminal and returns their results in this tool output; "
-                            + "wait_all=true waits for the snapshot of currently running tasks "
-                            + "(tasks created while waiting are not added) and also returns their "
-                            + "results. "
-                            + "Without task_ids and without wait_all, this is legacy inbox-any "
-                            + "mode: returns when ANY inbox message arrives — not wait-all. For "
-                            + "must-collect-all groups use task_ids or wait_all=true. "
-                            + "Also covers AgentTeams teammate work via the external-work probe. "
-                            + "Max timeout is 120 seconds. "
-                            + "If you have already waited without results, use task_list or "
-                            + "task_output(block=false) to check status instead of waiting again.",
+                    "Wait for background async tool, subagent, or teammate results. Prefer barrier"
+                        + " mode: task_ids waits until those specific tasks are all terminal and"
+                        + " returns their results in this tool output; wait_all=true waits for the"
+                        + " snapshot of currently running tasks (tasks created while waiting are"
+                        + " not added) and also returns their results. With a configured inbox, no"
+                        + " task_ids or wait_all means legacy inbox-any mode: returns when ANY"
+                        + " inbox message arrives — not wait-all. For must-collect-all groups use"
+                        + " task_ids or wait_all=true. Also covers AgentTeams teammate work via the"
+                        + " external-work probe. Max timeout is 120 seconds. If you have already"
+                        + " waited without results, use task_list or task_output(block=false) to"
+                        + " check status instead of waiting again.",
             readOnly = true)
     public ToolResultBlock waitForResults(
             @ToolParam(
@@ -211,11 +213,17 @@ public class WaitAsyncResultsTool {
                     .withState(ToolResultState.ERROR);
         }
 
-        AtomicInteger emptyWaits =
-                consecutiveEmptyWaitsBySession.computeIfAbsent(
-                        sessionId, k -> new AtomicInteger(0));
         List<String> explicitTaskIds = parseTaskIds(taskIds);
-        if (!explicitTaskIds.isEmpty() || Boolean.TRUE.equals(waitAll)) {
+        boolean barrier = !explicitTaskIds.isEmpty() || Boolean.TRUE.equals(waitAll);
+        if (!barrier && messageBus == null) {
+            return ToolResultBlock.error(
+                    "No inbox is configured. Pass task_ids or wait_all=true to wait for tasks.");
+        }
+        WaitScope scope =
+                new WaitScope(sessionId, messageBus == null ? runtimeContext.getUserId() : null);
+        AtomicInteger emptyWaits =
+                consecutiveEmptyWaitsBySession.computeIfAbsent(scope, k -> new AtomicInteger());
+        if (barrier) {
             return waitForTaskBarrier(
                     timeoutSeconds, runtimeContext, sessionId, explicitTaskIds, emptyWaits);
         }
@@ -522,9 +530,11 @@ public class WaitAsyncResultsTool {
         if (emptyWaits.get() < MAX_CONSECUTIVE_EMPTY_WAITS) {
             return null;
         }
-        Boolean hasMessages =
-                messageBus.inboxHasMessages(runtimeContext.getUserId(), sessionId).block();
-        if (Boolean.TRUE.equals(hasMessages)) {
+        if (messageBus != null
+                && Boolean.TRUE.equals(
+                        messageBus
+                                .inboxHasMessages(runtimeContext.getUserId(), sessionId)
+                                .block())) {
             log.info(
                     "wait_async_results: budget was exhausted but inbox now has messages,"
                             + " resetting counter, session={}",

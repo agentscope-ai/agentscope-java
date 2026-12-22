@@ -220,12 +220,7 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
      * identical logic.
      */
     String timerKeyFor(RuntimeContext rc) {
-        return switch (isolationScope) {
-            case USER -> MemoryFlushMiddleware.blankToEmpty(rc != null ? rc.getUserId() : null);
-            case SESSION ->
-                    MemoryFlushMiddleware.blankToEmpty(rc != null ? rc.getSessionId() : null);
-            case AGENT, GLOBAL -> "";
-        };
+        return MemoryFlushMiddleware.timerKeyFor(rc, isolationScope, workspaceManager);
     }
 
     private Mono<Void> consolidateMemory(RuntimeContext rc) {
@@ -276,8 +271,10 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
             String toPath = WorkspaceConstants.MEMORY_DIR + "/archive/" + fileName;
             try {
                 String namespacedPath =
-                        workspaceManager.toWorkspaceRelativeString(
-                                workspaceManager.resolveRuntimeDataPath(rc, fromPath));
+                        workspaceManager.getWorkspace() == null
+                                ? fromPath
+                                : workspaceManager.toWorkspaceRelativeString(
+                                        workspaceManager.resolveRuntimeDataPath(rc, fromPath));
                 // Some backends glob recursively; do not widen the current namespace.
                 if (!listedPath.equals(fromPath) && !listedPath.equals(namespacedPath)) {
                     log.debug("Skipping daily ledger {}: unexpected memory listing path", fileName);

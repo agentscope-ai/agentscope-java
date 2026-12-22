@@ -118,7 +118,7 @@ class WorkspaceContextMiddlewareSandboxPromptTest {
                                 List.of(FileInfo.ofFile("knowledge/actions.md", 64, ""))));
         try (WorkspaceManager wm = new WorkspaceManager(workspace, fs)) {
             RuntimeContext rc = RuntimeContext.empty();
-            String knowledgeFileEntry = "- " + Path.of("knowledge", "actions.md");
+            String knowledgeFileEntry = "- knowledge/actions.md";
             String prompt =
                     WorkspacePromptTestSupport.render(
                             new WorkspaceContextMiddleware(wm, 1), rc, "BASE\n");
@@ -132,6 +132,26 @@ class WorkspaceContextMiddlewareSandboxPromptTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"knowledge/actions.md", "knowledge\\actions.md"})
+    void remoteKnowledgeCatalogUsesPortablePaths(String backendPath) {
+        WorkspaceManager wm = mock(WorkspaceManager.class);
+        var filesystem = mockSandboxFilesystem();
+        when(wm.getFilesystem()).thenReturn(filesystem);
+        when(wm.readAgentsMd(any())).thenReturn("");
+        when(wm.readMemoryMd(any())).thenReturn("");
+        when(wm.readKnowledgeMd(any())).thenReturn("");
+        Path file = mock(Path.class);
+        when(file.toString()).thenReturn(backendPath);
+        when(wm.listKnowledgeFiles(any())).thenReturn(List.of(file));
+        RuntimeContext rc = RuntimeContext.empty();
+
+        WorkspacePromptTestSupport.render(new WorkspaceContextMiddleware(wm), rc, "BASE\n");
+
+        assertTrue(knowledgeContent(rc).contains("- knowledge/actions.md"));
+        assertFalse(knowledgeContent(rc).contains("knowledge\\actions.md"));
+    }
+
     @Test
     void hostKnowledgeFallbackUsesTheSameCatalog(@TempDir Path workspace) throws Exception {
         Files.createDirectories(workspace.resolve("knowledge"));
@@ -139,7 +159,7 @@ class WorkspaceContextMiddlewareSandboxPromptTest {
         Files.writeString(workspace.resolve("knowledge/actions.md"), "Action details");
         try (WorkspaceManager wm = new WorkspaceManager(workspace, mockSandboxFilesystem())) {
             RuntimeContext rc = RuntimeContext.empty();
-            String knowledgeFileEntry = "- " + Path.of("knowledge", "actions.md");
+            String knowledgeFileEntry = "- knowledge/actions.md";
             String prompt =
                     WorkspacePromptTestSupport.render(
                             new WorkspaceContextMiddleware(wm), rc, "BASE\n");

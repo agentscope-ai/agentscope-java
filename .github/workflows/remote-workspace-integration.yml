@@ -1,0 +1,89 @@
+name: Remote workspace integration
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/remote-workspace-integration.yml'
+      - 'pom.xml'
+      - '.mvn/**'
+      - 'agentscope-dependencies-bom/pom.xml'
+      - 'agentscope-distribution/agentscope-bom/pom.xml'
+      - 'agentscope-extensions/pom.xml'
+      - 'agentscope-core/**'
+      - 'agentscope-harness/**'
+      - 'agentscope-extensions/agentscope-extensions-postgresql/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/remote-workspace-integration.yml'
+      - 'pom.xml'
+      - '.mvn/**'
+      - 'agentscope-dependencies-bom/pom.xml'
+      - 'agentscope-distribution/agentscope-bom/pom.xml'
+      - 'agentscope-extensions/pom.xml'
+      - 'agentscope-core/**'
+      - 'agentscope-harness/**'
+      - 'agentscope-extensions/agentscope-extensions-postgresql/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remote-workspace-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: agentscope-test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-ubuntu-latest-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-ubuntu-latest-
+      - name: Verify recovery in a read-only working directory
+        env:
+          AGENTSCOPE_TEST_POSTGRES_URL: "jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?user=postgres&password=agentscope-test"
+        run: |
+          test "$(id -u)" -ne 0
+          mvn -B -T1C -pl :agentscope-extensions-postgresql -am \
+            -Djacoco.skip=true -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dtest=RemoteOnlyPostgresHarnessIntegrationTest test
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          reports = Path("agentscope-extensions/agentscope-extensions-postgresql/target/surefire-reports")
+          report, = reports.glob("TEST-*.RemoteOnlyPostgresHarnessIntegrationTest.xml")
+          suite = ElementTree.parse(report).getroot()
+          required = {
+              "resumesConversationAndOrdinaryFilesFromNewProcess",
+              "acknowledgedFileWriteSurvivesDeathBeforeJournalHeadAdvances",
+          }
+          passed = {
+              case.attrib["name"] for case in suite.findall("testcase")
+              if not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))
+          }
+          if missing := required - passed:
+              raise SystemExit("Remote workspace integration cases did not pass: " + ", ".join(sorted(missing)))
+          PY

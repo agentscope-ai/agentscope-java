@@ -17,6 +17,9 @@ package io.agentscope.harness.agent.gateway;
 
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import java.util.Optional;
 
 /**
@@ -32,11 +35,44 @@ import java.util.Optional;
 @FunctionalInterface
 public interface SubagentMaterializer {
 
+    /** Trusted parent workspace identity for rebuilding a remote-only child. */
+    record WorkspaceOwner(String agentId, String userId, String sessionId) {}
+
+    static Optional<Agent> fromHarness(
+            HarnessAgent parent, String agentId, RuntimeContext parentRc) {
+        WorkspaceOwner owner = parentRc != null ? parentRc.get(WorkspaceOwner.class) : null;
+        if (owner != null && !parent.getNamespaceAgentId().equals(owner.agentId())) {
+            return Optional.empty();
+        }
+        if (owner == null && !acceptsLegacyContext(parent, parentRc)) {
+            return Optional.empty();
+        }
+        var manager = parent.getSubagentAgentManager(parentRc);
+        return manager == null ? Optional.empty() : manager.createAgentIfPresent(agentId, parentRc);
+    }
+
+    private static boolean acceptsLegacyContext(HarnessAgent parent, RuntimeContext context) {
+        var workspace = parent.getWorkspaceManager();
+        if (workspace != null
+                && workspace.getWorkspace() == null
+                && workspace.getFilesystem() instanceof CompositeFilesystem composite
+                && composite.getDefaultBackend() instanceof RemoteFilesystem remote) {
+            // Check admission without loading declarations or catching failures from a factory.
+            try {
+                remote.storageNamespace(context);
+            } catch (IllegalArgumentException invalidIdentity) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Materializes an agent of the given type.
      *
      * @param agentId the subagent type identifier
-     * @param parentRc a runtime context carrying at least the target session id
+     * @param parentRc the recorded parent workspace context when present, otherwise the child
+     *     session context
      * @return the rebuilt agent, or {@link Optional#empty()} if the type is unknown / not spawnable
      */
     Optional<Agent> materialize(String agentId, RuntimeContext parentRc);
