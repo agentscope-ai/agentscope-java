@@ -1093,6 +1093,11 @@ public class RemoteFilesystem implements AbstractFilesystem {
         return "/".equals(parent) ? "/" + name : parent + "/" + name;
     }
 
+    /** Returns the same backend path that move and delete use for a mount boundary check. */
+    public String normalizeMutationPath(String path) {
+        return normalizePath(path);
+    }
+
     private String normalizePath(String path) {
         if (path == null || path.isBlank() || (!usesLegacyKeys() && ".".equals(path))) {
             return "/";

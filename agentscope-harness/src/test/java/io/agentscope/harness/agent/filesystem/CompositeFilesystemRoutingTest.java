@@ -50,6 +50,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -308,6 +309,93 @@ class CompositeFilesystemRoutingTest {
         assertTrue(fs.delete(CTX, "docs/./private/a.md").isSuccess());
         assertFalse(fs.exists(CTX, "docs/./private/a.md"));
         assertTrue(fs.exists(CTX, "docs/private/a.md"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "move source, docs/section/private/",
+        "move destination, docs/section/private/",
+        "delete, docs/section/private/",
+        "move source, docs//section/private/",
+        "move destination, docs//section/private/",
+        "delete, docs//section/private/"
+    })
+    void normalizedRemoteMutationRejectsAliasOfDirectoryWithNestedMount(
+            String operation, String childMount) throws Exception {
+        var parent = backend("normalized", "parent");
+        var child = backend("remote", "child");
+        var fs =
+                new CompositeFilesystem(
+                        backend("remote", "default"), Map.of("docs/", parent, childMount, child));
+        String mountedFile = childMount + "mounted.md";
+        assertTrue(fs.write(CTX, "docs/section/ordinary.md", "ordinary").isSuccess());
+        assertTrue(fs.write(CTX, mountedFile, "mounted").isSuccess());
+        assertTrue(fs.write(CTX, "docs/archive/source.md", "source").isSuccess());
+        var result =
+                switch (operation) {
+                    case "move source" -> fs.move(CTX, "docs//section", "docs/archive");
+                    case "move destination" -> fs.move(CTX, "docs/archive", "docs//section");
+                    case "delete" -> fs.delete(CTX, "docs//section");
+                    default -> throw new AssertionError(operation);
+                };
+
+        assertFalse(result.isSuccess());
+        assertTrue(fs.exists(CTX, "docs/section/ordinary.md"));
+        assertTrue(fs.exists(CTX, mountedFile));
+        assertTrue(fs.exists(CTX, "docs/archive/source.md"));
+        assertFalse(fs.exists(CTX, "docs/archive/ordinary.md"));
+        assertFalse(fs.exists(CTX, "docs/section/source.md"));
+    }
+
+    @Test
+    void verbatimMountedRemoteMutatesDoubleSlashKeyWithoutTouchingNestedMount() throws Exception {
+        var parent = backend("remote", "parent");
+        var fs =
+                new CompositeFilesystem(
+                        backend("remote", "default"),
+                        Map.of(
+                                "docs/",
+                                parent,
+                                "docs/section/private/",
+                                backend("remote", "child")));
+        assertTrue(fs.write(CTX, "docs//section/alias.md", "literal key").isSuccess());
+        assertTrue(fs.write(CTX, "docs/section/private/mounted.md", "mounted").isSuccess());
+
+        assertTrue(fs.move(CTX, "docs//section", "docs/archive").isSuccess());
+        assertFalse(parent.exists(CTX, "//section/alias.md"));
+        assertTrue(fs.exists(CTX, "docs/archive/alias.md"));
+        assertTrue(fs.move(CTX, "docs/archive", "docs//section").isSuccess());
+        assertTrue(parent.exists(CTX, "//section/alias.md"));
+        assertTrue(fs.delete(CTX, "docs//section").isSuccess());
+        assertFalse(parent.exists(CTX, "//section/alias.md"));
+        assertTrue(fs.exists(CTX, "docs/section/private/mounted.md"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"remote", "normalized"})
+    void mountedRemoteRootIsAPointForDeleteAndMoveSourceButNotMoveDestination(String kind)
+            throws Exception {
+        var parent = backend(kind, "parent");
+        var fs =
+                new CompositeFilesystem(
+                        backend("remote", "default"),
+                        Map.of("docs/", parent, "docs/private/", backend("remote", "child")));
+        assertTrue(parent.write(CTX, "/", "root object").isSuccess());
+        assertTrue(parent.write(CTX, "/ordinary.md", "ordinary").isSuccess());
+        assertTrue(fs.write(CTX, "docs/private/mounted.md", "mounted").isSuccess());
+        assertTrue(fs.write(CTX, "docs/archive/private/source.md", "source").isSuccess());
+
+        assertFalse(fs.move(CTX, "docs/archive", "docs//").isSuccess());
+        assertTrue(fs.exists(CTX, "docs/archive/private/source.md"));
+        assertFalse(parent.exists(CTX, "/private/source.md"));
+        assertTrue(fs.move(CTX, "docs//", "docs/moved.md").isSuccess());
+        assertEquals("root object", fs.read(CTX, "docs/moved.md", 0, 0).fileData().content());
+        assertFalse(parent.read(CTX, "/", 0, 0).isSuccess());
+        assertTrue(parent.write(CTX, "/", "root object").isSuccess());
+        assertTrue(fs.delete(CTX, "docs//").isSuccess());
+        assertFalse(parent.read(CTX, "/", 0, 0).isSuccess());
+        assertTrue(parent.exists(CTX, "/ordinary.md"));
+        assertTrue(fs.exists(CTX, "docs/private/mounted.md"));
     }
 
     @Test
