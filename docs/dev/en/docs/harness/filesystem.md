@@ -539,7 +539,7 @@ Harness renders the visible repository skills as a request-only `<available_skil
 |------|----------------|
 | Local | Read directly from `workspace/skills/` on local disk; `<userId>/skills/` for per-user overrides |
 | Shared store | `skills/` routes to KV — checks remote first, falls back to local template. Admin edits take effect on the next reasoning turn across all replicas |
-| Sandbox | Host `skills/` are injected into the sandbox's `/workspace/skills/` via workspace projection at startup |
+| Sandbox | Skill metadata reads use the namespaced non-sandbox route; shared host `skills/` are projected into `/workspace/skills/` when the sandbox starts |
 
 The four-layer priority is unchanged (low → high): `projectGlobalSkillsDir` → `skillRepository` → `workspace/skills/` → `<userId>/skills/`.
 
@@ -551,7 +551,7 @@ All file tools call through the `AbstractFilesystem` interface, passing the curr
 |------|-------------------|
 | Local | `OverlayFilesystem`: writes land in workspace (upper); reads check workspace first, then project (lower). With `projectWritable(true)`, non-metadata writes are routed to the project directory |
 | Shared store | `CompositeFilesystem`: routed paths go through KV overlay (remote upper + local template lower); others go local |
-| Sandbox | All file operations forwarded into the sandbox container |
+| Sandbox | Framework metadata routes to a namespaced local/remote upper layer with a read-only workspace template lower layer; business file operations go to the sandbox primary |
 
 Within one JVM, `edit_file` calls sharing the same sandbox object and path run one at a time, including during transfer fallback. Different paths can proceed in parallel. Each edit matches the latest content. Native Python edits also take an advisory file lock across processes. If the lock is unavailable, the edit fails without uploading. Transfer fallback and shell commands do not share that cross-process lock.
 

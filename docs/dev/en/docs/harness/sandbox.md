@@ -35,6 +35,25 @@ agent.call(msg, RuntimeContext.builder()
 
 Same `userId` across `call()` → automatically reuses the same sandbox (or restores from snapshot). Different `userId` → separate sandbox. When `userId` is absent, falls back to `sessionId` as the isolation key.
 
+## Lazy initialization by default
+
+Sandbox create/resume, workspace projection, and startup are deferred until the first sandbox-backed business file operation or shell command in each call:
+
+```java
+.filesystem(new DockerFilesystemSpec()
+    .image("ubuntu:24.04"))
+```
+
+Calls that never reach the sandbox primary do not acquire a sandbox or an execution lease, and do not stop, snapshot, or update sandbox state at completion. Concurrent first accesses within the same call share one acquisition. Once initialized, the existing isolation scope, snapshot, and cleanup rules still apply, including cancellation and startup failures. Use `.lazyInitialization(false)` only when a deployment intentionally depends on call-start warmup.
+
+Harness separates framework metadata from the execution plane. `AGENTS.md`, `MEMORY.md`, `memory/`, `knowledge/`, `skills/`, `subagents/`, `plans/`, and the current agent's session/task paths use a namespaced non-sandbox backend: a local namespaced upper layer by default, or a remote upper layer when `distributedStore(...)` provides a `BaseStore`. Shared workspace templates remain the read-only lower layer. Business file paths that do not match these routes and shell execution continue to use the sandbox primary.
+
+Metadata paths are classified before deferred acquisition. Both relative paths and workspace-root absolute paths such as `/workspace/MEMORY.md` normalize without resolving the sandbox root. An absolute business path may resolve the restored sandbox root and therefore start the sandbox, as expected.
+
+The default `WorkspaceMessageBus` and `WorkspaceAsyncToolRegistry` use independent host control storage, so inbox and async-tool bookkeeping does not acquire the sandbox. Native journals also remain outside the sandbox lifecycle. Explicit `filesystemRoute(...)` entries override the framework metadata routes.
+
+The first sandbox-backed operation may be a business-file read, listing, upload/download, or shell command. Custom callers must pass the active call's `RuntimeContext`; an empty context cannot initialize a deferred sandbox. A completed call cannot acquire a sandbox later through a retained context.
+
 ## IsolationScope — who shares a sandbox
 
 All sandbox configuration lives on the `SandboxFilesystemSpec` (e.g. `DockerFilesystemSpec`). The key parameter is `isolationScope`:

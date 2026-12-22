@@ -111,6 +111,8 @@ class SandboxFilesystemIsolationScopeExampleTest {
 
         InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec();
         spec.isolationScope(IsolationScope.SESSION);
+        // These examples verify the scope lifecycle itself; force eager acquisition for each call.
+        spec.lazyInitialization(false);
         InMemorySandboxClient client = spec.getClient();
 
         HarnessAgent agent =
@@ -144,6 +146,7 @@ class SandboxFilesystemIsolationScopeExampleTest {
 
         InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec();
         spec.isolationScope(IsolationScope.SESSION);
+        spec.lazyInitialization(false);
         InMemorySandboxClient client = spec.getClient();
 
         HarnessAgent agent =
@@ -181,6 +184,7 @@ class SandboxFilesystemIsolationScopeExampleTest {
 
         InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec();
         spec.isolationScope(IsolationScope.USER);
+        spec.lazyInitialization(false);
         InMemorySandboxClient client = spec.getClient();
 
         HarnessAgent agent =
@@ -213,6 +217,7 @@ class SandboxFilesystemIsolationScopeExampleTest {
 
         InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec();
         spec.isolationScope(IsolationScope.USER);
+        spec.lazyInitialization(false);
         InMemorySandboxClient client = spec.getClient();
 
         HarnessAgent agent =
@@ -249,6 +254,7 @@ class SandboxFilesystemIsolationScopeExampleTest {
 
         InMemorySandboxFilesystemSpec spec = new InMemorySandboxFilesystemSpec();
         spec.isolationScope(IsolationScope.AGENT);
+        spec.lazyInitialization(false);
         InMemorySandboxClient client = spec.getClient();
 
         HarnessAgent agent =

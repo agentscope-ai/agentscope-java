@@ -50,6 +50,7 @@ public abstract class SandboxFilesystemSpec {
             List.of("AGENTS.md", "skills", "subagents", "knowledge", ".skills-cache");
 
     private IsolationScope isolationScope;
+    private boolean lazyInitialization = true;
     private SandboxReleasePolicy releasePolicy = SandboxReleasePolicy.DELETE;
     private SandboxSnapshotSpec snapshotSpecOverride;
     private SandboxExecutionGuard executionGuard;
@@ -83,6 +84,20 @@ public abstract class SandboxFilesystemSpec {
     public SandboxFilesystemSpec isolationScope(IsolationScope scope) {
         this.isolationScope = scope;
         return this;
+    }
+
+    /**
+     * Defers sandbox acquisition until the first sandbox filesystem operation in a call.
+     * Defaults to {@code true}. Framework metadata is routed away from the sandbox by Harness, so
+     * prompt, memory, skill, and task IO does not acquire it.
+     */
+    public SandboxFilesystemSpec lazyInitialization(boolean enabled) {
+        this.lazyInitialization = enabled;
+        return this;
+    }
+
+    public boolean isLazyInitialization() {
+        return lazyInitialization;
     }
 
     public IsolationScope getIsolationScope() {
@@ -145,6 +160,7 @@ public abstract class SandboxFilesystemSpec {
                 .snapshotSpec(snapshotSpecOverride != null ? snapshotSpecOverride : snapshotSpec())
                 .workspaceSpec(withProjection)
                 .isolationScope(isolationScope)
+                .lazyInitialization(lazyInitialization)
                 .releasePolicy(releasePolicy)
                 .build();
     }

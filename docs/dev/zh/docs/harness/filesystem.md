@@ -525,7 +525,7 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 |------|------------|
 | 本机 | 从 `workspace/skills/` 直接读本地磁盘；`<userId>/skills/` 做用户覆盖 |
 | 共享存储 | `skills/` 路由到 KV，先查远端再退回本地模板。管理台编辑技能后所有副本下次推理生效 |
-| 沙箱 | 宿主 `skills/` 在启动时通过 workspace projection 注入沙箱的 `/workspace/skills/` |
+| 沙箱 | 技能元数据读取走带 namespace 的非沙箱路由；共享宿主 `skills/` 在沙箱启动时投影到 `/workspace/skills/` |
 
 四层优先级不变（低 → 高）：`projectGlobalSkillsDir` → `skillRepository` → `workspace/skills/` → `<userId>/skills/`。
 
@@ -537,7 +537,7 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 |------|---------|
 | 本机 | `OverlayFilesystem`：写落 workspace（上层），读先 workspace 后 project（下层）。开启 `projectWritable(true)` 后，非元数据写入路由到项目目录 |
 | 共享存储 | `CompositeFilesystem`：命中路由的路径走 KV overlay（远端上层 + 本地模板下层），其余走本地 |
-| 沙箱 | 所有文件操作转发到沙箱容器内 |
+| 沙箱 | 框架元数据路由到 namespaced 本地/远端上层和只读 workspace 模板下层；业务文件操作走沙箱主后端 |
 
 同一 JVM 内，共用同一个沙箱对象的 `edit_file` 调用按路径串行编辑，包括传输回退。不同路径可并行。每次编辑都匹配最新内容。原生 Python 编辑还使用跨进程文件锁，加锁失败时直接报错，停止写入。传输回退和 Shell 命令不参与跨进程加锁。
 

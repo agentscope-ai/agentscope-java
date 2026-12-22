@@ -34,6 +34,7 @@ public final class SandboxContext {
     private final Sandbox externalSandbox;
     private final SandboxState externalSandboxState;
     private final IsolationScope isolationScope;
+    private final boolean lazyInitialization;
     private final SandboxReleasePolicy releasePolicy;
 
     private SandboxContext(Builder builder) {
@@ -44,6 +45,7 @@ public final class SandboxContext {
         this.externalSandbox = builder.externalSandbox;
         this.externalSandboxState = builder.externalSandboxState;
         this.isolationScope = builder.isolationScope;
+        this.lazyInitialization = builder.lazyInitialization;
         this.releasePolicy = builder.releasePolicy;
     }
 
@@ -84,6 +86,11 @@ public final class SandboxContext {
         return externalSandboxState;
     }
 
+    /** Whether to defer acquisition until the first sandbox filesystem access. */
+    public boolean isLazyInitialization() {
+        return lazyInitialization;
+    }
+
     public IsolationScope getIsolationScope() {
         return isolationScope;
     }
@@ -106,6 +113,7 @@ public final class SandboxContext {
         private Sandbox externalSandbox;
         private SandboxState externalSandboxState;
         private IsolationScope isolationScope;
+        private boolean lazyInitialization;
         private SandboxReleasePolicy releasePolicy = SandboxReleasePolicy.DELETE;
 
         private Builder() {}
@@ -149,6 +157,12 @@ public final class SandboxContext {
 
         public Builder isolationScope(IsolationScope isolationScope) {
             this.isolationScope = isolationScope;
+            return this;
+        }
+
+        /** Defaults to eager initialization for compatibility with existing callers. */
+        public Builder lazyInitialization(boolean enabled) {
+            this.lazyInitialization = enabled;
             return this;
         }
 
