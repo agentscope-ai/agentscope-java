@@ -132,74 +132,57 @@ public class WorkspaceManager implements AutoCloseable {
 
     private final Path workspace;
     private final AbstractFilesystem filesystem;
-
-    /** Best-effort local file index; may be {@code null} if SQLite is unavailable. */
-    private final WorkspaceIndex index;
-
     private final NamespaceFactory namespaceFactory;
-
-    /**
-     * {@code true} when this manager allocated its own {@link #index} (via the {@code (workspace,
-     * filesystem)} constructor) and is therefore responsible for closing it. When the index is
-     * supplied externally (e.g. by {@link io.agentscope.harness.agent.HarnessAgent}'s builder), the
-     * external owner manages its lifecycle and {@link #close()} here is a no-op.
-     */
-    private final boolean ownsIndex;
+    private final WorkspaceIndex legacyIndex;
 
     public WorkspaceManager(Path workspace) {
-        this(workspace, null, null, null, false);
+        this(workspace, null, null, null);
     }
 
     public WorkspaceManager(Path workspace, AbstractFilesystem filesystem) {
-        this(workspace, filesystem, WorkspaceIndex.open(workspace), null, true);
+        this(workspace, filesystem, null, null);
     }
 
+    /** Creates a workspace with an explicit host-side namespace resolver. */
+    public static WorkspaceManager withNamespace(
+            Path workspace, AbstractFilesystem filesystem, NamespaceFactory namespaceFactory) {
+        return new WorkspaceManager(workspace, filesystem, null, namespaceFactory);
+    }
+
+    /** @deprecated The caller's index is no longer used by workspace operations. */
+    @Deprecated(since = "2.1.0")
     public WorkspaceManager(Path workspace, AbstractFilesystem filesystem, WorkspaceIndex index) {
-        this(workspace, filesystem, index, null, false);
+        this(workspace, filesystem, index, null);
     }
 
+    /** @deprecated Use {@link #withNamespace(Path, AbstractFilesystem, NamespaceFactory)}. */
+    @Deprecated(since = "2.1.0")
     public WorkspaceManager(
             Path workspace,
             AbstractFilesystem filesystem,
             WorkspaceIndex index,
             NamespaceFactory namespaceFactory) {
-        this(workspace, filesystem, index, namespaceFactory, false);
-    }
-
-    private WorkspaceManager(
-            Path workspace,
-            AbstractFilesystem filesystem,
-            WorkspaceIndex index,
-            NamespaceFactory namespaceFactory,
-            boolean ownsIndex) {
         this.workspace = workspace;
         this.filesystem = filesystem;
-        this.index = index;
         this.namespaceFactory = namespaceFactory;
-        this.ownsIndex = ownsIndex;
+        this.legacyIndex = index;
     }
 
     /**
-     * Releases the SQLite-backed {@link WorkspaceIndex} when this manager owns it.
-     *
-     * <p>Required for tests that use {@code @TempDir} on Windows: the JDBC driver keeps a file
-     * handle on {@code .index/workspace.db}, and Windows refuses to delete the temp directory
-     * while the handle is open.
+     * No-op. The manager holds no resources of its own; {@link AutoCloseable} is retained so
+     * existing {@code try}-with-resources call sites keep compiling.
      */
     @Override
-    public void close() {
-        if (ownsIndex && index != null) {
-            index.close();
-        }
-    }
+    public void close() {}
 
     public NamespaceFactory getNamespaceFactory() {
         return namespaceFactory;
     }
 
-    /** Returns the best-effort workspace index; may be {@code null} when unavailable. */
+    /** @deprecated Returns only a caller-supplied index; the manager never creates or updates it. */
+    @Deprecated(since = "2.1.0")
     public WorkspaceIndex getIndex() {
-        return index;
+        return legacyIndex;
     }
 
     public AbstractFilesystem getFilesystem() {
@@ -770,9 +753,6 @@ public class WorkspaceManager implements AutoCloseable {
                                 ? filesystem.write(rc, rel, updated).isSuccess()
                                 : filesystem.edit(rc, rel, json, updated, false).isSuccess();
                 if (written) {
-                    if (index != null) {
-                        index.upsert(rel, updated.getBytes(StandardCharsets.UTF_8).length, null);
-                    }
                     return true;
                 }
             }
@@ -987,10 +967,6 @@ public class WorkspaceManager implements AutoCloseable {
         }
         filesystem.uploadFiles(
                 rc, List.of(Map.entry(normalized, content.getBytes(StandardCharsets.UTF_8))));
-        // Best-effort: record upload size in index (no local file to stat from)
-        if (index != null) {
-            index.upsert(normalized, content.getBytes(StandardCharsets.UTF_8).length, null);
-        }
     }
 
     // ==================== Skill self-learning helpers====================
@@ -1169,9 +1145,6 @@ public class WorkspaceManager implements AutoCloseable {
                     StandardCharsets.UTF_8,
                     java.nio.file.StandardOpenOption.CREATE,
                     java.nio.file.StandardOpenOption.APPEND);
-            if (index != null) {
-                index.upsertFromLocalFile(relativePath, local);
-            }
         } catch (IOException e) {
             log.warn("Failed to append {}: {}", local, e.getMessage());
         }
@@ -1208,9 +1181,6 @@ public class WorkspaceManager implements AutoCloseable {
                         StandardCopyOption.REPLACE_EXISTING);
             } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
                 Files.move(temp, local, StandardCopyOption.REPLACE_EXISTING);
-            }
-            if (index != null) {
-                index.upsertFromLocalFile(relativePath, local);
             }
         } catch (IOException e) {
             log.warn("Failed to write {}: {}", local, e.getMessage());

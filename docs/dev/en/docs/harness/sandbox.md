@@ -59,7 +59,7 @@ Distinct `SESSION` keys use separate slots, but concurrent calls with the same k
 
 ## Retaining a sandbox between calls
 
-`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Docker, Kubernetes, E2B, and AgentRun support explicitly selecting `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
+`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Docker, Kubernetes, E2B, AgentRun, and OpenSandbox support explicitly selecting `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
 
 ```java
 AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
@@ -244,11 +244,14 @@ Pass the same `externalSandbox` to each agent's `call()`, then `shutdown()` it y
 |---------|----------|
 | **Docker** | Local dev / single machine / trusted shell |
 | **Kubernetes** | Self-hosted K8s; fully based on [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) (SandboxClaim / WarmPool), workspace persistence via PVC (see below) |
-| **Daytona** | Generic managed sandbox HTTP API |
+| **Daytona** | Generic managed sandbox HTTP API; maintenance mode (see below) |
 | **E2B** | Generic managed sandbox + native platform snapshots |
+| **OpenSandbox** | Self-hosted or managed sandbox service |
 | **AgentRun** | Aliyun-managed sandbox (Function Compute FC 3.0); per-instance NAS / OSS auto-mount; mainland-China low latency. Treated as a regular `SandboxFilesystemSpec` — full setup details (templates, RAM permissions, NAS-first config) live in the integration docs |
 
 All stores implement the same interface; agent code, toolkit, and `AGENTS.md` don't change.
+
+> **Daytona maintenance mode:** The upstream [Daytona project](https://github.com/daytonaio/daytona) is no longer maintained. The AgentScope Daytona sandbox module remains available, but it will not receive further updates.
 
 ## Runtime image contract
 
@@ -347,7 +350,7 @@ One more reminder: the `SandboxState` identity layer is never optional — in mu
 
 Host-side key files under `workspace/` (`AGENTS.md`, `skills/`, `subagents/`, `knowledge/`) are synced into the sandbox at each start, content-hash-gated — unchanged content is skipped.
 
-To bind a host directory into the sandbox (e.g. a code repo), use `BindMountEntry` (Docker only; for Kubernetes, declare mounts in the cluster-side `SandboxTemplate` pod template instead; managed sandboxes like Daytona / E2B run in the cloud and can't mount your host paths).
+To bind a host directory into the sandbox (e.g. a code repo), use `BindMountEntry` (Docker only; for Kubernetes, declare mounts in the cluster-side `SandboxTemplate` pod template instead; remote sandboxes such as Daytona, E2B, and OpenSandbox cannot mount host paths).
 
 File changes inside the sandbox don't sync back to the host — to retrieve sandbox-produced artifacts, have the agent `read_file` them.
 
