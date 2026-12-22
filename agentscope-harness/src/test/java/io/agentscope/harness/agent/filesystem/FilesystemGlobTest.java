@@ -20,7 +20,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import java.nio.file.Files;
@@ -36,6 +38,39 @@ import org.junit.jupiter.api.io.TempDir;
 class FilesystemGlobTest {
 
     private static final RuntimeContext RT = RuntimeContext.empty();
+
+    @Test
+    void local_search_skipsHiddenSubdirectoriesButAllowsAnExplicitHiddenRoot(@TempDir Path tmp)
+            throws Exception {
+        for (String dir : List.of("src", ".github", ".github/.nested", ".agentscope-runtime")) {
+            Files.writeString(
+                    Files.createDirectories(tmp.resolve(dir)).resolve("example.txt"), "needle");
+        }
+        LocalFilesystem fs = new LocalFilesystem(tmp);
+
+        assertEquals(
+                List.of("src/example.txt"),
+                fs.grep(RT, "needle", ".", "*.txt").matches().stream()
+                        .map(GrepMatch::path)
+                        .toList());
+        assertEquals(
+                List.of("src/example.txt"),
+                fs.glob(RT, "**/*.txt", ".").matches().stream().map(FileInfo::path).toList());
+        assertEquals(
+                List.of(".github/example.txt"),
+                fs.grep(RT, "needle", ".github", "*.txt").matches().stream()
+                        .map(GrepMatch::path)
+                        .toList());
+        assertEquals(
+                List.of(".github/example.txt"),
+                fs.glob(RT, "**/*.txt", ".github").matches().stream().map(FileInfo::path).toList());
+        assertEquals(
+                List.of(".github/example.txt"),
+                fs.grep(RT, "needle", ".github/example.txt", "*.txt").matches().stream()
+                        .map(GrepMatch::path)
+                        .toList());
+        assertTrue(fs.grep(RT, "needle", ".agentscope-runtime", null).matches().isEmpty());
+    }
 
     @Test
     void local_glob_plainPattern_matchesFilesInSearchRootAndSubdirectories(@TempDir Path tmp)
