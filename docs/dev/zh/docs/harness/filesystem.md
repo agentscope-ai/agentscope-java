@@ -53,7 +53,6 @@ HarnessAgent agent = HarnessAgent.builder()
 | `isolationScope(IsolationScope)` | 命名空间隔离维度（详见下文 [IsolationScope](#isolationscope--多用户与多副本怎么分桶)） | `USER` |
 | `anonymousUserId(String)` | `userId` 为空时使用的兜底标识 | `"_default"` |
 | `addSharedPrefix(String)` | 额外的工作区相对路径前缀也路由到 KV（例如 `"prompts/"` / `"configs/"`） | 无 |
-| `workspaceIndex(WorkspaceIndex)` | 加速远端 ls/glob/grep 的 SQLite 索引 | 不加索引，走全量扫描 |
 
 #### 内置路由规则
 
@@ -97,6 +96,13 @@ HarnessAgent agent = HarnessAgent.builder()
 这种模式**不提供 shell**——故意的：要 shell 请用模式 2（沙箱）或 3（本机）。
 
 #### Store 查询与 PostgreSQL 前缀索引
+
+远端目录工具直接从共享 Store 列键，并分批读取匹配的文件值。请移除对
+`workspaceIndex(...)` 或 `withIndex(...)` 的调用；这两个已弃用的方法不再挂接本地索引。
+
+即使本地没有父目录，混合模式也会在目录列表里显示已挂载的子路径。移动目录时，源与目标及其子路径
+必须在同一个逻辑路由内；如果任一子树跨越挂载边界，移动会在修改文件前失败。
+Durable 工作区适配器重放旧收据时仍保留原来的变更顺序。
 
 `BaseStore.listKeys(namespace, prefix, limit, offset)` 列出一个命名空间内的匹配键。
 `getMany(namespace, keys)` 按请求顺序返回存在的条目。默认列键通过 `search`

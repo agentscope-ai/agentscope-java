@@ -18,8 +18,12 @@ package io.agentscope.harness.agent.journal;
 import io.agentscope.core.journal.AtomicJournalStorage;
 import io.agentscope.core.journal.JournalException;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
+import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
@@ -43,18 +47,37 @@ public final class StoreJournalStorage implements AtomicJournalStorage {
     @Override
     public List<String> listPaths(String prefix) {
         var paths = new TreeSet<String>();
-        final int pageSize = 256;
-        for (int offset = 0; ; offset += pageSize) {
-            var page = store.search(namespace, pageSize, offset);
-            for (var item : page) if (item.key().startsWith(prefix)) paths.add(item.key());
-            if (page.size() < pageSize) return List.copyOf(paths);
+        if (store.supportsNativeKeyListing()) {
+            for (var key : store.listKeys(namespace, prefix, Integer.MAX_VALUE, 0))
+                if (key.startsWith(prefix)) paths.add(key);
+        } else {
+            // Keep the journal's page size when the store can only scan full rows.
+            final int pageSize = 256;
+            for (int offset = 0; ; offset += pageSize) {
+                var page = store.search(namespace, pageSize, offset);
+                for (var item : page) if (item.key().startsWith(prefix)) paths.add(item.key());
+                if (page.size() < pageSize) break;
+            }
         }
+        return List.copyOf(paths);
     }
 
     @Override
     public Value read(String path) {
         var item = store.get(namespace, path);
-        if (item == null) return null;
+        return item == null ? null : decode(item);
+    }
+
+    @Override
+    public Map<String, Value> readAll(Collection<String> paths) {
+        var result = new HashMap<String, Value>();
+        for (var batch : KeyBatches.of(List.copyOf(paths))) {
+            for (var item : store.getMany(namespace, batch)) result.put(item.key(), decode(item));
+        }
+        return result;
+    }
+
+    private static Value decode(StoreItem item) {
         if (item.version() < 1)
             throw new JournalException("Workspace store returned an unversioned journal object");
         Object value = item.value().get("bytes");

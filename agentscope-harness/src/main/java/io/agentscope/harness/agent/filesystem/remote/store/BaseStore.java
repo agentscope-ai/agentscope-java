@@ -47,6 +47,16 @@ public interface BaseStore {
         return false;
     }
 
+    /** Preserves historical filesystem mutation order when persisted receipts depend on it. */
+    default boolean requiresLegacyFilesystemReplay() {
+        return false;
+    }
+
+    /** Whether the store strips leading slashes when addressing keys. */
+    default boolean normalizesKeys() {
+        return false;
+    }
+
     /**
      * Get a single item by namespace and key.
      *

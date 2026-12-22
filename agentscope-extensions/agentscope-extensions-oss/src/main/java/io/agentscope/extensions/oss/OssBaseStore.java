@@ -224,6 +224,11 @@ public class OssBaseStore implements BaseStore {
         }
     }
 
+    @Override
+    public boolean normalizesKeys() {
+        return true;
+    }
+
     // ---- internal helpers ----
 
     private String dataObjectKey(List<String> namespace, String key) {
