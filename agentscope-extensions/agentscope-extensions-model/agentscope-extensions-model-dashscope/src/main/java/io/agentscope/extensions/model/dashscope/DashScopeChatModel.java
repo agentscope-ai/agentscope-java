@@ -334,6 +334,7 @@ public class DashScopeChatModel extends ChatModelBase {
         // Merge options with defaultOptions (options takes precedence)
         GenerateOptions effectiveOptions = GenerateOptions.mergeOptions(options, defaultOptions);
         ToolChoice toolChoice = effectiveOptions.getToolChoice();
+        List<ToolSchema> effectiveTools = prepareToolsForToolChoice(tools, toolChoice, true);
 
         // Format messages using formatter
         List<DashScopeMessage> dashScopeMessages;
@@ -363,13 +364,13 @@ public class DashScopeChatModel extends ChatModelBase {
                             stream,
                             options,
                             defaultOptions,
-                            tools,
+                            effectiveTools,
                             toolChoice);
         } else if (formatter instanceof DashScopeMultiAgentFormatter multiAgentFormatter) {
             request = multiAgentFormatter.buildRequest(modelName, dashScopeMessages, stream);
             // Apply options and tools manually for multi-agent formatter
             multiAgentFormatter.applyOptions(request, options, defaultOptions);
-            multiAgentFormatter.applyTools(request, tools);
+            multiAgentFormatter.applyTools(request, effectiveTools);
             multiAgentFormatter.applyToolChoice(request, toolChoice);
         } else {
             throw new IllegalStateException(

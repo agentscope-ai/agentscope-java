@@ -134,10 +134,12 @@ public final class ToolSearchMiddleware implements MiddlewareBase {
                         if (mode == ToolSearchMode.FUNCTION || !loaded.contains(name))
                             visible.add(name);
                     }
-                    if (input.options() != null
-                            && input.options().getToolChoice()
-                                    instanceof ToolChoice.Specific specific) {
-                        visible.add(specific.toolName());
+                    if (input.options() != null && input.options().getToolChoice() != null) {
+                        ToolChoice choice = input.options().getToolChoice();
+                        if (choice instanceof ToolChoice.Specific specific) {
+                            visible.add(specific.toolName());
+                        }
+                        visible.addAll(choice.allowedTools());
                     }
                     List<ToolSchema> candidates =
                             input.tools().stream()

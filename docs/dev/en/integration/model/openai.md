@@ -46,6 +46,26 @@ AgentScope Core includes Reactor Netty as its default HTTP transport. OpenAI use
 
 Use `OpenAIChatModel.httpTransportDefaults()` as a starting point for `.httpTransportConfig(...)`. A zero PING interval disables PING. For `.proxy(...)`, HTTP proxies must support CONNECT tunnels. An explicitly supplied `.httpTransport(...)` takes precedence, and application-wide factory overrides apply when the builder uses the default.
 
+## Limit available functions
+
+Pass the full list of tool schemas in `tools`, and attach an `allowedTools` subset directly to `ToolChoice`:
+
+```java
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ToolChoice;
+import java.util.List;
+
+GenerateOptions options = GenerateOptions.builder()
+    .toolChoice(new ToolChoice.Auto(List.of("weather", "search")))
+    .build();
+
+var responses = model.stream(messages, tools, options);
+```
+
+Chat Completions (and other non-Responses providers) filter outgoing tool definitions to the selected subset while preserving their original schema order. Use `new ToolChoice.Required(List.of("weather", "search"))` to require a call from the subset; OpenAI-compatible providers (such as GLM, Kimi, and MiniMax) preserve their existing mode-downgrade rules while keeping the subset filter. Use `new ToolChoice.Specific("weather")` when forcing a single function on supported models.
+
+When a non-empty subset is configured, omit raw `tools` and `tool_choice` entries from `additionalBodyParams` to avoid conflicting fields. A null or empty subset adds no restriction. Unknown tool names or a `Specific` target outside the subset throw `IllegalArgumentException` before the request is sent.
+
 ## Tool parameter schemas
 
 Before tools are sent, `OpenAIChatFormatter` checks each tool's parameter schema: when it contains `$defs` / `definitions` blocks, resolvable local `$ref` references are inlined and the definition blocks are removed, because many OpenAI-compatible endpoints reject schemas that contain references. Schemas without definition blocks are sent unchanged. Schemas generated from Java classes (for example by Jackson or victools) commonly use `$defs`, so no manual preprocessing is needed.

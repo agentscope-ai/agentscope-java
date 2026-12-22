@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -31,6 +32,7 @@ import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelException;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.test.ModelTestUtils;
 import io.agentscope.core.model.transport.OkHttpTransport;
@@ -169,6 +171,105 @@ class DashScopeChatModelTest {
                 "An explicit stream=false must not be rewritten: " + body);
 
         mockServer.shutdown();
+    }
+
+    @Test
+    @DisplayName(
+            "Should filter allowedTools on DashScope single-agent and multi-agent wire requests and"
+                    + " reject unknown names before HTTP send")
+    void testAllowedToolsFilteringForChatAndMultiAgentFormatters() throws Exception {
+        String baseUrl = mockServer.url("/").toString().replaceAll("/$", "");
+        List<ToolSchema> tools =
+                List.of(
+                        ToolSchema.builder().name("weather").description("Weather").build(),
+                        ToolSchema.builder().name("search").description("Search").build());
+
+        // Single-agent formatter with default subset, per-call override, and unknown rejection.
+        DashScopeChatModel singleAgent =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .baseUrl(baseUrl)
+                        .modelName("qwen-plus")
+                        .stream(false)
+                        .defaultOptions(
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("search")))
+                                        .build())
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .build();
+
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody("{\"request_id\":\"req-1\",\"output\":{\"choices\":[]}}")
+                        .setHeader("Content-Type", "application/json"));
+        singleAgent.stream(testMessages(), tools, null).blockLast();
+        JsonNode defaultBody =
+                JsonUtils.getJsonCodec()
+                        .fromJson(mockServer.takeRequest().getBody().readUtf8(), JsonNode.class);
+        assertEquals(1, defaultBody.at("/parameters/tools").size());
+        assertEquals("search", defaultBody.at("/parameters/tools/0/function/name").asText());
+
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody("{\"request_id\":\"req-2\",\"output\":{\"choices\":[]}}")
+                        .setHeader("Content-Type", "application/json"));
+        singleAgent.stream(
+                        testMessages(),
+                        tools,
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                                .build())
+                .blockLast();
+        JsonNode overrideBody =
+                JsonUtils.getJsonCodec()
+                        .fromJson(mockServer.takeRequest().getBody().readUtf8(), JsonNode.class);
+        assertEquals(1, overrideBody.at("/parameters/tools").size());
+        assertEquals("weather", overrideBody.at("/parameters/tools/0/function/name").asText());
+
+        StepVerifier.create(
+                        Flux.defer(
+                                () ->
+                                        singleAgent.stream(
+                                                testMessages(),
+                                                tools,
+                                                GenerateOptions.builder()
+                                                        .toolChoice(
+                                                                new ToolChoice.Auto(
+                                                                        List.of("missing")))
+                                                        .build())))
+                .expectError(IllegalArgumentException.class)
+                .verify();
+        assertEquals(2, mockServer.getRequestCount());
+
+        // Multi-agent formatter branch in DashScopeChatModel.streamWithHttpClient.
+        DashScopeChatModel multiAgent =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .baseUrl(baseUrl)
+                        .modelName("qwen-plus")
+                        .stream(false)
+                        .formatter(new DashScopeMultiAgentFormatter())
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .build();
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody("{\"request_id\":\"req-3\",\"output\":{\"choices\":[]}}")
+                        .setHeader("Content-Type", "application/json"));
+        multiAgent.stream(
+                        testMessages(),
+                        tools,
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("search")))
+                                .build())
+                .blockLast();
+        JsonNode multiAgentBody =
+                JsonUtils.getJsonCodec()
+                        .fromJson(mockServer.takeRequest().getBody().readUtf8(), JsonNode.class);
+        assertEquals(1, multiAgentBody.at("/parameters/tools").size());
+        assertEquals("search", multiAgentBody.at("/parameters/tools/0/function/name").asText());
     }
 
     @Test

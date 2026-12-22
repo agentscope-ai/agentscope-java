@@ -243,6 +243,20 @@ class ToolSearchTest {
                                 .toolChoice(new ToolChoice.Specific("get_order"))
                                 .build());
         assertEquals(2, forced.size());
+
+        RuntimeContext freshCtx = context();
+        var whitelisted =
+                expose(
+                        middleware,
+                        toolkit,
+                        freshCtx,
+                        ToolSearchMode.FUNCTION,
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("get_order")))
+                                .build());
+        assertTrue(
+                whitelisted.stream().anyMatch(schema -> "get_order".equals(schema.getName())),
+                "Allowed tools on ToolChoice must stay visible for model validation");
     }
 
     @Test

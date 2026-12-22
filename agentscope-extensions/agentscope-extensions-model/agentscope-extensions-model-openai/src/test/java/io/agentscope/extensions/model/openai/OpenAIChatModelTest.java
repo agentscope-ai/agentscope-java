@@ -28,6 +28,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.HttpTransportConfig;
@@ -35,6 +36,7 @@ import io.agentscope.core.model.transport.HttpTransportFactory;
 import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import java.io.IOException;
 import java.time.Duration;
@@ -51,6 +53,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
 
 /**
@@ -344,6 +347,119 @@ class OpenAIChatModelTest {
                 .httpTransport(transport)
                 .strictJsonSchema(strictJsonSchema)
                 .build();
+    }
+
+    @Test
+    void toolSubsetUsesEffectiveOptionsAndRejectsUnknownNamesBeforeSending() throws Exception {
+        var tools =
+                List.of(
+                        ToolSchema.builder().name("a").description("first").build(),
+                        ToolSchema.builder().name("b").description("second").build());
+        var messages = List.of(Msg.builder().role(MsgRole.USER).textContent("Hello").build());
+        var received = new AtomicReference<List<String>>();
+        var formatter =
+                new OpenAIChatFormatter() {
+                    @Override
+                    public void applyTools(OpenAIRequest request, List<ToolSchema> schemas) {
+                        received.set(schemas.stream().map(ToolSchema::getName).toList());
+                        super.applyTools(request, schemas);
+                    }
+                };
+        var configured =
+                OpenAIChatModel.builder().apiKey("test-api-key").modelName("gpt-4").stream(false)
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .formatter(formatter)
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("b")))
+                                        .build())
+                        .build();
+        for (String name : List.of("b", "a")) {
+            enqueueCompletionResponse();
+            GenerateOptions options =
+                    name.equals("b")
+                            ? null
+                            : GenerateOptions.builder()
+                                    .toolChoice(new ToolChoice.Auto(List.of(name)))
+                                    .build();
+            StepVerifier.create(configured.stream(messages, tools, options))
+                    .expectNextCount(1)
+                    .verifyComplete();
+            assertEquals(List.of(name), received.getAndSet(null));
+            JsonNode body =
+                    JsonUtils.getJsonCodec()
+                            .fromJson(
+                                    mockServer.takeRequest().getBody().readUtf8(), JsonNode.class);
+            assertEquals(1, body.path("tools").size());
+            assertEquals(name, body.at("/tools/0/function/name").asText());
+            assertEquals("auto", body.path("tool_choice").asText());
+        }
+
+        // Per-call unrestricted ToolChoice replaces default allowedTools.
+        enqueueCompletionResponse();
+        StepVerifier.create(
+                        configured.stream(
+                                messages,
+                                tools,
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto())
+                                        .build()))
+                .expectNextCount(1)
+                .verifyComplete();
+        assertEquals(List.of("a", "b"), received.getAndSet(null));
+        mockServer.takeRequest();
+
+        var invalidSubset =
+                GenerateOptions.builder()
+                        .toolChoice(new ToolChoice.Required(List.of("missing")))
+                        .build();
+        StepVerifier.create(Flux.defer(() -> configured.stream(messages, tools, invalidSubset)))
+                .expectError(IllegalArgumentException.class)
+                .verify();
+
+        var invalidSpecific =
+                GenerateOptions.builder().toolChoice(new ToolChoice.Specific("missing")).build();
+        StepVerifier.create(Flux.defer(() -> configured.stream(messages, tools, invalidSpecific)))
+                .expectError(IllegalArgumentException.class)
+                .verify();
+
+        assertEquals(3, mockServer.getRequestCount());
+    }
+
+    @Test
+    void rejectsDefaultBodyOverridesBeforeSendingRestrictedCalls() {
+        var tools = List.of(ToolSchema.builder().name("a").description("first").build());
+        var messages = List.of(Msg.builder().role(MsgRole.USER).textContent("Hello").build());
+        var options =
+                GenerateOptions.builder().toolChoice(new ToolChoice.Auto(List.of("a"))).build();
+        for (String key : List.of("tools", "tool_choice")) {
+            var defaults =
+                    GenerateOptions.builder()
+                            .additionalBodyParam(
+                                    key,
+                                    key.equals("tools")
+                                            ? List.of(
+                                                    Map.of(
+                                                            "type",
+                                                            "function",
+                                                            "function",
+                                                            Map.of("name", "b")))
+                                            : "none")
+                            .build();
+            var configured =
+                    OpenAIChatModel.builder().apiKey("test-api-key").modelName("gpt-4").stream(
+                                    false)
+                            .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                            .generateOptions(defaults)
+                            .build();
+            StepVerifier.create(Flux.defer(() -> configured.stream(messages, tools, options)))
+                    .expectErrorMatches(
+                            error ->
+                                    error instanceof IllegalArgumentException
+                                            && error.getMessage().contains(key))
+                    .verify(Duration.ofSeconds(5));
+        }
+        assertEquals(0, mockServer.getRequestCount());
     }
 
     private void enqueueCompletionResponse() {

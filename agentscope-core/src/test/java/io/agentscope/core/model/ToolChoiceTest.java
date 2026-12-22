@@ -23,6 +23,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.util.JsonUtils;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 /** Tests for ToolChoice sealed interface and its implementations. */
@@ -152,5 +156,125 @@ class ToolChoiceTest {
     void testSpecificToolNameAccessor() {
         ToolChoice.Specific specific = new ToolChoice.Specific("generate_response");
         assertEquals("generate_response", specific.toolName());
+    }
+
+    @Test
+    void preservesSealedSubtypesAndLegacyJsonShape() {
+        assertEquals(4, ToolChoice.class.getPermittedSubclasses().length);
+        assertTrue(new ToolChoice.Auto().allowedTools().isEmpty());
+        assertTrue(new ToolChoice.None().allowedTools().isEmpty());
+        assertTrue(new ToolChoice.Required().allowedTools().isEmpty());
+        assertTrue(new ToolChoice.Specific("weather").allowedTools().isEmpty());
+
+        var codec = JsonUtils.getJsonCodec();
+        assertEquals("{}", codec.toJson(new ToolChoice.Auto()));
+        assertEquals("{}", codec.toJson(new ToolChoice.None()));
+        assertEquals("{}", codec.toJson(new ToolChoice.Required()));
+        assertEquals(
+                "{\"toolName\":\"weather\"}", codec.toJson(new ToolChoice.Specific("weather")));
+        assertEquals(
+                "{\"allowedTools\":[\"weather\"]}",
+                codec.toJson(new ToolChoice.Auto(List.of("weather"))));
+
+        // Legacy and subset JSON shapes must deserialize cleanly.
+        assertEquals(new ToolChoice.Auto(), codec.fromJson("{}", ToolChoice.Auto.class));
+        assertEquals(new ToolChoice.None(), codec.fromJson("{}", ToolChoice.None.class));
+        assertEquals(new ToolChoice.Required(), codec.fromJson("{}", ToolChoice.Required.class));
+        assertEquals(
+                new ToolChoice.Auto(),
+                codec.fromJson("{\"allowedTools\":null}", ToolChoice.Auto.class));
+        assertEquals(
+                new ToolChoice.Auto(List.of("weather")),
+                codec.fromJson("{\"allowedTools\":[\"weather\"]}", ToolChoice.Auto.class));
+        assertEquals(
+                new ToolChoice.Specific("weather"),
+                codec.fromJson("{\"toolName\":\"weather\"}", ToolChoice.Specific.class));
+        assertEquals(
+                new ToolChoice.Specific("weather", List.of("weather")),
+                codec.fromJson(
+                        "{\"toolName\":\"weather\",\"allowedTools\":[\"weather\"]}",
+                        ToolChoice.Specific.class));
+    }
+
+    @Test
+    void allowedToolsIsImmutableDeduplicatedAndPreservesOrder() {
+        var names = new ArrayList<>(List.of("b", "a", "b"));
+        var auto = new ToolChoice.Auto(names);
+        names.clear();
+        assertEquals(List.of("b", "a"), auto.allowedTools());
+        assertThrows(UnsupportedOperationException.class, () -> auto.allowedTools().clear());
+        assertEquals(new ToolChoice.Auto(), new ToolChoice.Auto(null));
+        assertEquals(new ToolChoice.Auto(), new ToolChoice.Auto(List.of()));
+        assertEquals(new ToolChoice.Required(), new ToolChoice.Required(null));
+        assertEquals(new ToolChoice.None(), new ToolChoice.None(null));
+        assertEquals(new ToolChoice.Specific("a"), new ToolChoice.Specific("a", null));
+    }
+
+    @Test
+    void rejectsNullOrBlankAllowedToolNames() {
+        assertThrows(IllegalArgumentException.class, () -> new ToolChoice.Auto(List.of(" ")));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ToolChoice.Required(Collections.singletonList(null)));
+        assertThrows(IllegalArgumentException.class, () -> new ToolChoice.None(List.of("")));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ToolChoice.Specific("a", Collections.singletonList(null)));
+    }
+
+    @Test
+    void validatesUnknownAndConflictingToolChoices() {
+        var available = List.of("b", "a");
+        ToolChoice.validateToolChoice(null, available);
+        ToolChoice.validateToolChoice(new ToolChoice.Auto(List.of("a")), available);
+        ToolChoice.validateToolChoice(new ToolChoice.None(List.of("a")), available);
+        ToolChoice.validateToolChoice(new ToolChoice.Specific("a", List.of("a", "b")), available);
+        // Legacy Specific without tool schemas is passed through.
+        ToolChoice.validateToolChoice(new ToolChoice.Specific("legacy_tool"), List.of());
+        ToolChoice.validateToolChoice(new ToolChoice.Specific("legacy_tool"), null);
+
+        var unknown =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () ->
+                                ToolChoice.validateToolChoice(
+                                        new ToolChoice.Auto(List.of("a", "x")), available));
+        assertTrue(unknown.getMessage().contains("'x'"));
+        assertTrue(unknown.getMessage().contains("[a, b]"));
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ToolChoice.validateToolChoice(new ToolChoice.Auto(List.of("a")), List.of()));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ToolChoice.validateToolChoice(new ToolChoice.None(List.of("x")), available));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ToolChoice.validateToolChoice(new ToolChoice.Specific("x"), available));
+
+        var conflict =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () ->
+                                ToolChoice.validateToolChoice(
+                                        new ToolChoice.Specific("b", List.of("a")), available));
+        assertTrue(conflict.getMessage().contains("'b'"));
+        assertTrue(conflict.getMessage().contains("[a]"));
+    }
+
+    @Test
+    void validateAndFilterToolsPreservesOriginalSchemaOrderOrRetainsAll() {
+        var schemas =
+                List.of(
+                        ToolSchema.builder().name("a").description("first").build(),
+                        ToolSchema.builder().name("b").description("second").build(),
+                        ToolSchema.builder().name("c").description("third").build());
+        var choice = new ToolChoice.Auto(List.of("c", "a"));
+
+        var filtered = ToolChoice.validateAndFilterTools(schemas, choice, true);
+        assertEquals(List.of("a", "c"), filtered.stream().map(ToolSchema::getName).toList());
+
+        var retained = ToolChoice.validateAndFilterTools(schemas, choice, false);
+        assertEquals(List.of("a", "b", "c"), retained.stream().map(ToolSchema::getName).toList());
     }
 }

@@ -714,6 +714,43 @@ class GeminiChatModelTest {
     }
 
     @Test
+    @DisplayName("Should filter Gemini tool declarations to allowedTools and reject unknown names")
+    void testAllowedToolsFiltersDeclarationsAndRejectsUnknown() {
+        ToolSchema weather = ModelTestUtils.createSimpleToolSchema("weather", "Weather tool");
+        ToolSchema search = ModelTestUtils.createSimpleToolSchema("search", "Search tool");
+        GeminiChatModel model = GeminiChatModel.builder().apiKey(mockApiKey).build();
+
+        GenerateContentConfig config =
+                model.buildGenerateContentConfig(
+                        List.of(weather, search),
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Required(List.of("search")))
+                                .build());
+
+        var declarations = config.tools().orElseThrow().get(0).functionDeclarations().orElseThrow();
+        assertEquals(1, declarations.size());
+        assertEquals("search", declarations.get(0).name().orElseThrow());
+        assertEquals(
+                FunctionCallingConfigMode.Known.ANY,
+                config.toolConfig()
+                        .orElseThrow()
+                        .functionCallingConfig()
+                        .orElseThrow()
+                        .mode()
+                        .orElseThrow()
+                        .knownEnum());
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        model.buildGenerateContentConfig(
+                                List.of(weather),
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("missing")))
+                                        .build()));
+    }
+
+    @Test
     @DisplayName("Should create model with default streaming enabled")
     void testDefaultStreamingEnabled() {
         GeminiChatModel model =

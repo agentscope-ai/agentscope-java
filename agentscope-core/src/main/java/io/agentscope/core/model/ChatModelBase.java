@@ -138,6 +138,23 @@ public abstract class ChatModelBase implements Model {
     }
 
     /**
+     * Validates {@code toolChoice} against {@code tools} and optionally filters {@code tools} to
+     * the configured {@link ToolChoice#allowedTools()} subset.
+     *
+     * @param tools available tool schemas for the call (may be null or empty)
+     * @param toolChoice requested tool choice (may be null)
+     * @param filterSchemas {@code true} to filter outgoing schemas to the allowed subset, {@code
+     *     false} to validate only and keep the full schema list unchanged
+     * @return the original or filtered list of tool schemas
+     * @throws IllegalArgumentException if any referenced tool name is unknown or conflicts with the
+     *     allowed subset
+     */
+    protected List<ToolSchema> prepareToolsForToolChoice(
+            List<ToolSchema> tools, ToolChoice toolChoice, boolean filterSchemas) {
+        return ToolChoice.validateAndFilterTools(tools, toolChoice, filterSchemas);
+    }
+
+    /**
      * Internal implementation for streaming chat completion responses.
      * Subclasses must implement their specific logic here.
      *

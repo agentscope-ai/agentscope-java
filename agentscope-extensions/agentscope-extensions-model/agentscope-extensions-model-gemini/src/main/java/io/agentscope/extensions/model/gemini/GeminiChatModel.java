@@ -34,6 +34,7 @@ import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelException;
 import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.extensions.model.gemini.formatter.GeminiChatFormatter;
@@ -292,18 +293,19 @@ public class GeminiChatModel extends ChatModelBase {
     GenerateContentConfig buildGenerateContentConfig(
             List<ToolSchema> tools, GenerateOptions options) {
         GenerateContentConfig.Builder configBuilder = GenerateContentConfig.builder();
+        GenerateOptions effectiveOptions = GenerateOptions.mergeOptions(options, defaultOptions);
+        ToolChoice toolChoice = effectiveOptions != null ? effectiveOptions.getToolChoice() : null;
+        List<ToolSchema> effectiveTools = prepareToolsForToolChoice(tools, toolChoice, true);
 
-        if (tools != null && !tools.isEmpty()) {
-            formatter.applyTools(configBuilder, tools);
-            GenerateOptions effectiveOptions =
-                    GenerateOptions.mergeOptions(options, defaultOptions);
-            if (effectiveOptions.getToolChoice() != null) {
-                formatter.applyToolChoice(configBuilder, effectiveOptions.getToolChoice());
+        if (effectiveTools != null && !effectiveTools.isEmpty()) {
+            formatter.applyTools(configBuilder, effectiveTools);
+            if (toolChoice != null) {
+                formatter.applyToolChoice(configBuilder, toolChoice);
             }
         }
 
         formatter.applyOptions(configBuilder, options, defaultOptions);
-        applyThinkingConfig(configBuilder, GenerateOptions.mergeOptions(options, defaultOptions));
+        applyThinkingConfig(configBuilder, effectiveOptions);
         return GeminiToolsHelper.mergeServerTools(configBuilder.build(), serverTools);
     }
 

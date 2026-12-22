@@ -42,6 +42,26 @@ OpenAIResponsesChatModel model = OpenAIResponsesChatModel.builder()
     .build();
 ```
 
+## Limit callable functions
+
+Pass all function schemas in `tools`. Responses keeps the complete tool list stable for prompt caching and translates `ToolChoice` subsets into native `allowed_tools`:
+
+```java
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ToolChoice;
+import java.util.List;
+
+GenerateOptions options = GenerateOptions.builder()
+    .toolChoice(new ToolChoice.Auto(List.of("weather", "search")))
+    .build();
+
+var responses = model.stream(messages, tools, options);
+```
+
+Use `new ToolChoice.Required(List.of("weather", "search"))` to require at least one tool call from the subset. `Auto` permits a direct answer, `None` always sends plain `"none"` (never wrapped in `allowed_tools`), and `Specific` sends the named function. Duplicate names in the subset are deduplicated while preserving order. Only function tool names are supported in the subset; server-side tools remain in the request.
+
+A null or empty subset adds no restriction. Unknown tool names or a `Specific` target outside the subset throw `IllegalArgumentException` before the request is sent.
+
 ## Server-side built-in tools
 
 OpenAI Official Documents: https://developers.openai.com/api/docs/guides/tools#available-tools

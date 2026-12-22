@@ -444,6 +444,129 @@ class AnthropicToolsHelperTest {
     }
 
     @Test
+    void testAllowedToolsFiltersClientSchemasAndRejectsUnknownNames() {
+        MessageCreateParams.Builder builder = createBuilder();
+        ToolSchema weather =
+                ToolSchema.builder()
+                        .name("weather")
+                        .description("Weather")
+                        .parameters(Map.of("type", "object"))
+                        .build();
+        ToolSchema search =
+                ToolSchema.builder()
+                        .name("search")
+                        .description("Search")
+                        .parameters(Map.of("type", "object"))
+                        .build();
+
+        GenerateOptions options =
+                GenerateOptions.builder()
+                        .toolChoice(new ToolChoice.Auto(List.of("search")))
+                        .build();
+        AnthropicToolsHelper.applyTools(builder, List.of(weather, search), options);
+
+        MessageCreateParams params = builder.build();
+        assertEquals(1, params.tools().orElseThrow().size());
+        assertEquals("search", params.tools().orElseThrow().get(0).asTool().name());
+        assertTrue(params.toolChoice().orElseThrow().isAuto());
+
+        GenerateOptions invalid =
+                GenerateOptions.builder()
+                        .toolChoice(new ToolChoice.Auto(List.of("missing")))
+                        .build();
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> AnthropicToolsHelper.applyTools(createBuilder(), List.of(weather), invalid));
+    }
+
+    @Test
+    void testAllowedToolsWithServerToolsAndSpecificValidation() {
+        ToolSchema weather =
+                ToolSchema.builder()
+                        .name("weather")
+                        .description("Weather")
+                        .parameters(Map.of("type", "object"))
+                        .build();
+        ToolSchema search =
+                ToolSchema.builder()
+                        .name("search")
+                        .description("Search")
+                        .parameters(Map.of("type", "object"))
+                        .build();
+        AnthropicServerTool webSearch =
+                AnthropicServerTool.of(
+                        ToolUnion.ofWebSearchTool20250305(WebSearchTool20250305.builder().build()));
+
+        // Allowed client subset retains server tools alongside filtered client tools.
+        MessageCreateParams.Builder subsetBuilder = createBuilder();
+        AnthropicToolsHelper.applyTools(
+                subsetBuilder,
+                List.of(weather, search),
+                List.of(webSearch),
+                GenerateOptions.builder()
+                        .toolChoice(new ToolChoice.Auto(List.of("search")))
+                        .build(),
+                null);
+        MessageCreateParams subsetParams = subsetBuilder.build();
+        assertEquals(2, subsetParams.tools().orElseThrow().size());
+        assertTrue(subsetParams.tools().orElseThrow().get(0).isWebSearchTool20250305());
+        assertEquals("search", subsetParams.tools().orElseThrow().get(1).asTool().name());
+
+        // Server tool names are not valid in client allowedTools.
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        AnthropicToolsHelper.applyTools(
+                                createBuilder(),
+                                List.of(weather),
+                                List.of(webSearch),
+                                GenerateOptions.builder()
+                                        .toolChoice(
+                                                new ToolChoice.Auto(List.of(webSearch.getName())))
+                                        .build(),
+                                null));
+
+        // Unrestricted Specific targeting a server tool is accepted; unknown Specific is rejected.
+        MessageCreateParams.Builder serverSpecificBuilder = createBuilder();
+        AnthropicToolsHelper.applyTools(
+                serverSpecificBuilder,
+                List.of(weather),
+                List.of(webSearch),
+                GenerateOptions.builder()
+                        .toolChoice(new ToolChoice.Specific(webSearch.getName()))
+                        .build(),
+                null);
+        assertEquals(
+                webSearch.getName(),
+                serverSpecificBuilder.build().toolChoice().orElseThrow().asTool().name());
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        AnthropicToolsHelper.applyTools(
+                                createBuilder(),
+                                List.of(weather),
+                                List.of(webSearch),
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Specific("missing"))
+                                        .build(),
+                                null));
+
+        // Unknown allowedTools must fail fast even when clientTools is empty.
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        AnthropicToolsHelper.applyTools(
+                                createBuilder(),
+                                List.of(),
+                                List.of(),
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("missing")))
+                                        .build(),
+                                null));
+    }
+
+    @Test
     void testApplyToolChoiceSpecificWithParallelDisabled() {
         MessageCreateParams.Builder builder = createBuilder();
 

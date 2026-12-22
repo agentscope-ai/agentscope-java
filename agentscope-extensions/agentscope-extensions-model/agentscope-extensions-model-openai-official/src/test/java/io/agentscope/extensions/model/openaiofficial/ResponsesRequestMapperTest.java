@@ -269,6 +269,99 @@ class ResponsesRequestMapperTest {
             assertEquals("my_tool", params.toolChoice().orElseThrow().asFunction().nameOrThrow());
         }
 
+        @ParameterizedTest
+        @ValueSource(strings = {"auto", "required"})
+        void allowedToolsPreservesAllSchemasAndServerTools(String mode) throws Exception {
+            var schemas =
+                    List.of(
+                            ToolSchema.builder().name("a").description("first").build(),
+                            ToolSchema.builder().name("b").description("second").build(),
+                            ToolSchema.builder().name("c").description("third").build());
+            var serverTools =
+                    List.of(
+                            OpenAIServerTool.of(
+                                    Tool.ofWebSearch(
+                                            WebSearchTool.builder()
+                                                    .type(WebSearchTool.Type.WEB_SEARCH)
+                                                    .build())));
+            var names = List.of("c", "a", "c");
+            ToolChoice choice =
+                    mode.equals("auto")
+                            ? new ToolChoice.Auto(names)
+                            : new ToolChoice.Required(names);
+            var opts = GenerateOptions.builder().modelName(MODEL).toolChoice(choice).build();
+            var params = mapWithServerTools(opts, schemas, serverTools);
+
+            assertEquals(
+                    mapWithServerTools(baseOptions(), schemas, serverTools).tools(),
+                    params.tools());
+            var mapper = ObjectMappers.jsonMapper();
+            assertEquals(
+                    mapper.readTree(
+                            """
+                            {"type":"allowed_tools","mode":"%s","tools":[
+                              {"type":"function","name":"c"},{"type":"function","name":"a"}]}
+                            """
+                                    .formatted(mode)),
+                    mapper.valueToTree(params.toolChoice().orElseThrow()));
+        }
+
+        @Test
+        void subsetDoesNotWrapNoneOrSpecificAndValidatesConflicts() throws Exception {
+            var schemas =
+                    List.of(
+                            ToolSchema.builder().name("a").description("first").build(),
+                            ToolSchema.builder().name("b").description("second").build());
+            var disabled =
+                    GenerateOptions.builder()
+                            .modelName(MODEL)
+                            .toolChoice(new ToolChoice.None(List.of("a")))
+                            .build();
+            var forced =
+                    GenerateOptions.builder()
+                            .modelName(MODEL)
+                            .toolChoice(new ToolChoice.Specific("a", List.of("a")))
+                            .build();
+            var mapper = ObjectMappers.jsonMapper();
+            var disabledParams = mapWith(disabled, schemas, null);
+            assertEquals(2, disabledParams.tools().orElseThrow().size());
+            assertEquals(
+                    "\"none\"",
+                    mapper.writeValueAsString(disabledParams.toolChoice().orElseThrow()));
+            assertEquals(
+                    "a",
+                    mapWith(forced, schemas, null)
+                            .toolChoice()
+                            .orElseThrow()
+                            .asFunction()
+                            .nameOrThrow());
+
+            var unknownAllowed =
+                    GenerateOptions.builder()
+                            .modelName(MODEL)
+                            .toolChoice(new ToolChoice.Auto(List.of("missing")))
+                            .build();
+            assertThrows(
+                    IllegalArgumentException.class, () -> mapWith(unknownAllowed, schemas, null));
+
+            var unknownSpecific =
+                    GenerateOptions.builder()
+                            .modelName(MODEL)
+                            .toolChoice(new ToolChoice.Specific("missing"))
+                            .build();
+            assertThrows(
+                    IllegalArgumentException.class, () -> mapWith(unknownSpecific, schemas, null));
+
+            var conflictingSpecific =
+                    GenerateOptions.builder()
+                            .modelName(MODEL)
+                            .toolChoice(new ToolChoice.Specific("b", List.of("a")))
+                            .build();
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> mapWith(conflictingSpecific, schemas, null));
+        }
+
         @Test
         void reasoningContext() {
             GenerateOptions opts =
