@@ -55,6 +55,38 @@ HarnessAgent agent = HarnessAgent.builder()
 | `anonymousUserId(String)` | Fallback identifier when `userId` is absent | `"_default"` |
 | `addSharedPrefix(String)` | Route additional workspace-relative prefixes to the KV (e.g. `"prompts/"`, `"configs/"`) | none |
 | `workspaceIndex(WorkspaceIndex)` | SQLite index to accelerate remote ls/glob/grep | none (falls back to full store scan) |
+| `mode(LocalFsMode)` | Path resolution policy for the default backend | unset: `SANDBOXED` with `sharedLocalWorkspace(true)`, otherwise `UNRESTRICTED` |
+| `project(Path)` | Read-only lower layer for the default backend | none (single-layer backend) |
+| `addRoot(Path)` / `additionalRoots(Collection)` | Extra host directories allowed by absolute path under `ROOTED` | none |
+| `sharedLocalWorkspace(boolean)` | Default backend serves the workspace root without a per-user prefix | `false` |
+
+#### Default backend: path policy and project overlay
+
+Paths that no route in the table below matches are served by the default backend, a local
+`LocalFilesystem`. `mode`, `project` and `addRoot` configure it the same way they do in
+[mode 3](#path-resolution-policy-localfsmode), so a shared store no longer forces
+`UNRESTRICTED` resolution and a single layer:
+
+```java
+.filesystem(new RemoteFilesystemSpec()
+    .isolationScope(IsolationScope.USER)
+    .mode(LocalFsMode.ROOTED)                        // reject absolute paths outside the allow-list
+    .project(Paths.get("/srv/src/my-repo"))          // relative paths fall back to the source tree
+    .addRoot(Paths.get("/srv/knowledge")))           // extra allowed root
+```
+
+- `mode(LocalFsMode.ROOTED)` accepts an absolute path only when it falls under the workspace, the
+  `project` root, or an `addRoot` root; anything else raises a `SecurityException`. Under `ROOTED`
+  the namespace boundary is also enforced, so one user cannot address another user's directory
+  under the shared workspace root by absolute path.
+- `project(Path)` adds a read-only lower layer, so a workspace-relative path the model produces
+  (for example `some-repo/Foo.java`) resolves against the source tree when the workspace has no
+  such file. Writes always land in the workspace, giving copy-on-write semantics. A workspace
+  nested inside the project stays hidden from the lower layer.
+- Leaving all three unset keeps the previous behaviour exactly.
+
+Shared prefix routes (`memory/`, `skills/`, ...) are unaffected: they resolve through the store,
+not the host filesystem, so a `project` copy of `memory/` never shadows the stored one.
 
 #### Built-in routing rules
 
@@ -70,7 +102,8 @@ The framework automatically routes the following paths to the shared KV, each in
 | `agents/<agentId>/sessions/` | `sessions` |
 | `agents/<agentId>/tasks/` | `tasks` |
 
-Paths not in the table above fall through to a local `LocalFilesystem` (no shell).
+Paths not in the table above fall through to the default backend — a local `LocalFilesystem` (no
+shell), configurable via `mode` / `project` / `addRoot` as described above.
 
 #### Example: multi-replica customer-service agent
 
