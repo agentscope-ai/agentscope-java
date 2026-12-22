@@ -15,6 +15,8 @@
  */
 package io.agentscope.harness.agent.skill.runtime;
 
+import io.agentscope.core.agent.CapabilitySurface;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.skill.AgentSkill;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.harness.agent.skill.WorkspaceSkillRepository;
@@ -185,6 +187,39 @@ public final class MarketplaceStager {
             log.warn("Orphan GC under {} skipped: {}", scopeRoot, e.getMessage());
         }
         return roots;
+    }
+
+    /**
+     * Checks whether an absolute local path belongs to a skill staged for the current call.
+     * A directory may survive a grant change until garbage collection. Check both the active
+     * namespace and the filtered catalog, even when a derived context inherits a catalog.
+     * The filesystem must still check the physical location before reading.
+     *
+     * @param context current call with its filtered skill catalog
+     * @param workspace absolute local workspace root
+     * @param scope current user or session namespace before encoding
+     * @param path normalized absolute candidate
+     * @return whether the candidate is in a granted cache directory for this scope
+     */
+    public static boolean isGrantedCachePath(
+            RuntimeContext context, Path workspace, String scope, Path path) {
+        Path scopeRoot = workspace.resolve(CACHE_DIR).resolve(scopeSegment(scope));
+        if (!path.startsWith(scopeRoot)) {
+            return false;
+        }
+        CapabilitySurface surface = context.get(CapabilitySurface.class);
+        for (HarnessSkillEntry entry : SkillRuntime.catalogFor(context).all()) {
+            if (entry.filesRoot() == null) {
+                continue;
+            }
+            Path root = Path.of(entry.filesRoot()).normalize();
+            if (root.startsWith(scopeRoot)
+                    && path.startsWith(root)
+                    && (surface == null || surface.allowsSkill(entry.skill()))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Bound mapped identities while leaving room for a disambiguating digest. */

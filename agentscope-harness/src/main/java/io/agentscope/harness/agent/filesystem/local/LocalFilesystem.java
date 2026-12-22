@@ -30,6 +30,7 @@ import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import io.agentscope.harness.agent.skill.runtime.MarketplaceStager;
 import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.PathPolicy;
 import java.io.BufferedReader;
@@ -81,7 +82,8 @@ import org.slf4j.LoggerFactory;
  *
  * <p>In {@link LocalFsMode#ROOTED} mode an optional namespace boundary
  * ({@link #namespaceBoundary(boolean)}) further confines every key resolving under the root to
- * the caller's own namespace, compared on the physical (symlink-resolved) location.
+ * the caller's own namespace, compared on the physical (symlink-resolved) location. A call may
+ * also read the staged directories of its granted skills under the matching cache scope.
  *
  * <p>Guarding is a path model: symbolic links and junctions are resolved before comparing, but a
  * hard link is a second directory entry for the same file, so it reads as an ordinary file
@@ -346,7 +348,7 @@ public class LocalFilesystem implements AbstractFilesystem {
     public Optional<FileInfo> stat(RuntimeContext runtimeContext, String path) {
         Path resolved;
         try {
-            resolved = resolvePath(runtimeContext, path);
+            resolved = resolveReadPath(runtimeContext, path);
         } catch (SecurityException invisible) {
             return Optional.empty();
         }
@@ -368,7 +370,7 @@ public class LocalFilesystem implements AbstractFilesystem {
 
     @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
-        Path dirPath = resolvePath(runtimeContext, path);
+        Path dirPath = resolveReadPath(runtimeContext, path);
         if (isWalkClosed(runtimeContext, dirPath)) {
             return LsResult.success(List.of());
         }
@@ -416,7 +418,7 @@ public class LocalFilesystem implements AbstractFilesystem {
 
     @Override
     public ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit) {
-        Path resolved = resolvePath(runtimeContext, filePath);
+        Path resolved = resolveReadPath(runtimeContext, filePath);
         if (isHiddenFromCaller(resolved)) {
             return ReadResult.fail("File '" + filePath + "' not found");
         }
@@ -546,7 +548,7 @@ public class LocalFilesystem implements AbstractFilesystem {
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
         Path basePath;
         try {
-            basePath = resolvePath(runtimeContext, path != null ? path : ".");
+            basePath = resolveReadPath(runtimeContext, path != null ? path : ".");
         } catch (SecurityException e) {
             return GrepResult.success(List.of());
         }
@@ -576,7 +578,7 @@ public class LocalFilesystem implements AbstractFilesystem {
         if ("/".equals(path) || path == null) {
             searchPath = hasNamespace(runtimeContext) ? resolvePath(runtimeContext, ".") : cwd;
         } else {
-            searchPath = resolvePath(runtimeContext, path);
+            searchPath = resolveReadPath(runtimeContext, path);
         }
 
         if (!Files.exists(searchPath) || !Files.isDirectory(searchPath)) {
@@ -679,7 +681,7 @@ public class LocalFilesystem implements AbstractFilesystem {
         List<FileDownloadResponse> responses = new ArrayList<>();
         for (String filePath : paths) {
             try {
-                Path resolved = resolvePath(runtimeContext, filePath);
+                Path resolved = resolveReadPath(runtimeContext, filePath);
                 if (isHiddenFromCaller(resolved) || !Files.exists(resolved)) {
                     responses.add(FileDownloadResponse.fail(filePath, "file_not_found"));
                     continue;
@@ -770,7 +772,7 @@ public class LocalFilesystem implements AbstractFilesystem {
             return false;
         }
         try {
-            Path resolved = resolvePath(runtimeContext, path);
+            Path resolved = resolveReadPath(runtimeContext, path);
             return !isHiddenFromCaller(resolved) && Files.exists(resolved);
         } catch (SecurityException e) {
             return false;
@@ -864,6 +866,8 @@ public class LocalFilesystem implements AbstractFilesystem {
         /** Physical root of the caller's own namespace, or {@code null} without isolation. */
         private final Path namespaceRoot;
 
+        private final boolean skillWalk;
+
         /** Physical root of this layer, compared against to tell its own content from the rest. */
         private final Path layerRoot;
 
@@ -872,6 +876,7 @@ public class LocalFilesystem implements AbstractFilesystem {
             this.physical = guardedSubtrees.isEmpty() ? null : realPath(this.spelled);
             this.layerRoot = namespaceBoundary ? physicalCwd() : null;
             this.namespaceRoot = ownNamespaceRoot(runtimeContext);
+            this.skillWalk = isGrantedSkillPath(runtimeContext, spelled);
         }
 
         /**
@@ -883,9 +888,8 @@ public class LocalFilesystem implements AbstractFilesystem {
                 return false;
             }
             Path absolute = entry.toAbsolutePath().normalize();
-            if (escapesOwnNamespace(absolute)) {
-                // A junction, a link or a bind mount is not a symbolic link, so it passes the
-                // link flag below; its position is what says it left the caller's namespace.
+            // A cache walk must stay inside its granted tree, even through a link or junction.
+            if (skillWalk ? !isDirectCacheEntry(absolute) : escapesOwnNamespace(absolute)) {
                 return true;
             }
             if (guardedSubtrees.isEmpty()) {
@@ -1059,11 +1063,62 @@ public class LocalFilesystem implements AbstractFilesystem {
         return guardedSubtrees.stream().anyMatch(root -> root.bound() == bound);
     }
 
-    protected Path resolvePath(RuntimeContext rc, String key) {
+    /**
+     * A staged skill already has an isolation key. Only the directories advertised to this
+     * call may be read outside the usual namespace, and only at their actual disk location.
+     */
+    private Path resolveReadPath(RuntimeContext rc, String key) {
+        Path staged = grantedSkillPath(rc, key);
+        if (staged == null) {
+            return resolvePath(rc, key);
+        }
+        if (!isDirectCacheEntry(staged)) {
+            throw new SecurityException("Skill cache path resolves through a link: " + key);
+        }
+        return staged;
+    }
+
+    private Path grantedSkillPath(RuntimeContext rc, String key) {
+        if (key == null || !key.contains(MarketplaceStager.CACHE_DIR)) {
+            return null;
+        }
+        Path path = cwd.resolve(key.replace('\\', '/')).normalize();
+        if (!isGrantedSkillPath(rc, path)) {
+            return null;
+        }
+        rejectReservedPath(key);
+        AbstractFilesystem.validatePath(key);
+        return path;
+    }
+
+    private boolean isGrantedSkillPath(RuntimeContext rc, Path path) {
+        if (mode != LocalFsMode.ROOTED
+                || rc == null
+                || namespaceFactory == null
+                || !path.startsWith(cwd.resolve(MarketplaceStager.CACHE_DIR))) {
+            return false;
+        }
+        List<String> namespace = storageNamespace(rc);
+        return namespace.size() == 1
+                && MarketplaceStager.isGrantedCachePath(rc, cwd, namespace.get(0), path);
+    }
+
+    private boolean isDirectCacheEntry(Path path) {
+        return physicalCwd().resolve(cwd.relativize(path)).equals(realPath(path));
+    }
+
+    private static void rejectReservedPath(String key) {
         if (key != null
                 && java.util.Arrays.stream(key.replace('\\', '/').split("/"))
                         .anyMatch(".agentscope-runtime"::equalsIgnoreCase))
             throw new SecurityException("Session journal is reserved for the runtime");
+    }
+
+    protected Path resolvePath(RuntimeContext rc, String key) {
+        rejectReservedPath(key);
+        if (grantedSkillPath(rc, key) != null) {
+            throw new SecurityException("Staged skill files are read-only: " + key);
+        }
         // A blank key is the caller's own root, not the shared workspace root it used to reach.
         String effectiveKey = applyNamespacePrefix(rc, (key == null || key.isBlank()) ? "." : key);
         if (effectiveKey == null || effectiveKey.isBlank()) {
