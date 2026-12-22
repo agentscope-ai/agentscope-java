@@ -400,6 +400,13 @@ public class CompositeFilesystem implements AbstractFilesystem {
             }
             return prefix.isEmpty() ? relative : prefix + "/" + relative;
         }
+        if (route.routePrefix() == null
+                && mutation == Mutation.MOVE_DESTINATION
+                && backend instanceof RemoteFilesystem remote
+                && "/".equals(remote.normalizeMutationPath(route.backendPath()))) {
+            // A default remote root alias can receive descendants from the source.
+            return "";
+        }
         return workspacePath;
     }
 

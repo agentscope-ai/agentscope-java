@@ -398,6 +398,24 @@ class CompositeFilesystemRoutingTest {
         assertTrue(fs.exists(CTX, "docs/private/mounted.md"));
     }
 
+    @ParameterizedTest
+    @CsvSource({"remote, .", "remote, /", "normalized, .", "normalized, /"})
+    void defaultRemoteRejectsMoveIntoRootWithNestedMount(String kind, String destination)
+            throws Exception {
+        var primary = backend(kind, "primary");
+        var mounted = backend("remote", "mounted");
+        var fs = new CompositeFilesystem(primary, Map.of("docs/", mounted));
+        assertTrue(primary.write(CTX, "/docs/note.md", "before").isSuccess());
+        assertTrue(fs.write(CTX, "/src/docs/note.md", "after").isSuccess());
+
+        var result = fs.move(CTX, "/src", destination);
+
+        assertFalse(result.isSuccess());
+        assertEquals("after", fs.read(CTX, "/src/docs/note.md", 0, 0).fileData().content());
+        assertEquals("before", primary.read(CTX, "/docs/note.md", 0, 0).fileData().content());
+        assertFalse(fs.exists(CTX, "/docs/note.md"));
+    }
+
     @Test
     void mutationChecksDriveAliasAfterStrippingParentMount() throws Exception {
         var ordinary = backend("local", "ordinary");
