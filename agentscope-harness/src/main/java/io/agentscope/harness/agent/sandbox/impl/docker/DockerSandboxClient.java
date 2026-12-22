@@ -16,8 +16,10 @@
 package io.agentscope.harness.agent.sandbox.impl.docker;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.agentscope.harness.agent.sandbox.PrewarmableSandbox;
 import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxClient;
+import io.agentscope.harness.agent.sandbox.SandboxClientOptions;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxState;
@@ -37,7 +39,8 @@ import org.slf4j.LoggerFactory;
  * <p>Creates and manages Docker containers via the {@code docker} CLI. The Docker daemon must
  * be accessible from the host's {@code PATH}.
  */
-public class DockerSandboxClient implements SandboxClient<DockerSandboxClientOptions> {
+public class DockerSandboxClient
+        implements SandboxClient<DockerSandboxClientOptions>, PrewarmableSandbox.Provider {
 
     private static final Logger log = LoggerFactory.getLogger(DockerSandboxClient.class);
 
@@ -57,6 +60,15 @@ public class DockerSandboxClient implements SandboxClient<DockerSandboxClientOpt
      */
     public DockerSandboxClient(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
+    }
+
+    @Override
+    public boolean supportsPrewarm(SandboxClientOptions options) {
+        return options == null
+                || (options instanceof DockerSandboxClientOptions docker
+                        && docker.getAdditionalRunArgs().isEmpty()
+                        && docker.getExposedPorts().length == 0
+                        && docker.getEnvironment().isEmpty());
     }
 
     @Override
