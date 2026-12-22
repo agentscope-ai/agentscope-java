@@ -235,7 +235,7 @@ public class AbstractJdbcDialectBuilder {
         try (Connection conn = dataSource.getConnection()) {
             if (enableDurableTables && autoCreateTable && !conn.getAutoCommit())
                 conn.setAutoCommit(true);
-            createTablesIfNeeded(conn, ddlsByTable);
+            createTablesIfNeeded(conn, dialect, ddlsByTable);
             for (Map.Entry<String, List<String>> table : ddlsByTable.entrySet()) {
                 TableSchemaValidator.validate(conn, table.getKey(), table.getValue());
             }
@@ -251,17 +251,17 @@ public class AbstractJdbcDialectBuilder {
      * Executes every CREATE DDL on {@code conn}; a no-op unless {@code autoCreateTable} is set.
      *
      * @param conn the assembly connection
+     * @param dialect the assembled dialect
      * @param ddlsByTable each table's DDL statements, keyed by resolved table name
      */
-    private void createTablesIfNeeded(Connection conn, Map<String, List<String>> ddlsByTable) {
+    private void createTablesIfNeeded(
+            Connection conn, AbstractJdbcDialect dialect, Map<String, List<String>> ddlsByTable) {
         if (!this.autoCreateTable) {
             return;
         }
         try (Statement stmt = conn.createStatement()) {
-            for (List<String> ddls : ddlsByTable.values()) {
-                for (String ddl : ddls) {
-                    stmt.execute(ddl);
-                }
+            for (var table : ddlsByTable.entrySet()) {
+                dialect.executeTableDdls(stmt, table.getKey(), table.getValue());
             }
         } catch (SQLException e) {
             throw new IllegalStateException(

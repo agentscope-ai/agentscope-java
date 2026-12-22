@@ -63,6 +63,80 @@ public class MysqlDialect extends AbstractJdbcDialect {
     // ------------------------------------------------------------------
 
     @Override
+    public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
+        return new BoundSql(
+                "SELECT "
+                        + utf8Projection("item_key")
+                        + " FROM "
+                        + storeTableName()
+                        + " WHERE namespace_path = "
+                        + utf8Text("?")
+                        + " AND item_key LIKE "
+                        + utf8Text("?")
+                        + " COLLATE utf8mb4_bin ESCAPE '"
+                        + storeLikeEscapeChar()
+                        + "'"
+                        + " ORDER BY item_key LIMIT ? OFFSET ?",
+                utf8Bytes(namespacePath),
+                utf8Bytes(likePattern(keyPrefix)),
+                limit,
+                offset);
+    }
+
+    @Override
+    public String storeListedKey(ResultSet row) throws SQLException {
+        return readUtf8(row, 1);
+    }
+
+    @Override
+    public String storeBatchSql(String requests) {
+        return "SELECT requested.request_index, "
+                + utf8Projection("item.value_json")
+                + ", item.version FROM "
+                + storeTableName()
+                + " AS item JOIN ("
+                + requests
+                + ") AS requested ON item.item_key = "
+                + utf8ComparisonValue("requested.item_key")
+                + " WHERE item.namespace_path = "
+                + utf8ComparisonValue("?");
+    }
+
+    @Override
+    public Object storeBatchParameter(String value) {
+        return utf8Bytes(value);
+    }
+
+    @Override
+    public String storeBatchResultJson(ResultSet row) throws SQLException {
+        return readUtf8(row, 2);
+    }
+
+    private static byte[] utf8Bytes(String value) {
+        return value == null ? null : value.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static String utf8Text(String binaryExpression) {
+        return "CONVERT(CAST(" + binaryExpression + " AS BINARY) USING utf8mb4)";
+    }
+
+    private static String utf8ComparisonValue(String binaryExpression) {
+        // JSON_UNQUOTE makes the value coercible, so the indexed column's collation wins,
+        // including for legacy columns that are not utf8mb4_bin.
+        return "JSON_UNQUOTE(JSON_QUOTE(" + utf8Text(binaryExpression) + "))";
+    }
+
+    private static String utf8Projection(String column) {
+        return "CAST(CONVERT(" + column + " USING utf8mb4) AS BINARY)";
+    }
+
+    private static String readUtf8(ResultSet row, int column) throws SQLException {
+        // A binary projection bypasses character_set_results, even for a lossy connection.
+        byte[] bytes = row.getBytes(column);
+        return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    @Override
     public List<String> storeCreateTableDdls() {
         // Keep composite PK under InnoDB utf8mb4 3072-byte limit:
         // (512 + 255) * 4 = 3068 bytes. idx_namespace (512 * 4 = 2048 bytes) also fits.

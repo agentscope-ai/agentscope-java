@@ -40,6 +40,8 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -83,6 +85,7 @@ import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.memory.MemoryConfig;
@@ -693,6 +696,67 @@ class HarnessAgentTest {
         String resumed = joinAllText(model.inputs().get(2));
         assertTrue(resumed.contains("first private question"));
         assertFalse(resumed.contains("second private question"));
+    }
+
+    @Test
+    void capsContextImagesInTheCallingUsersWorkspace(@TempDir Path project) {
+        RecordingModel model = new RecordingModel();
+        var alice = RuntimeContext.builder().userId("alice").sessionId("vision").build();
+        var bob = RuntimeContext.builder().userId("bob").sessionId("vision").build();
+        var first =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(new ImageBlock(new Base64Source("image/png", "AQ==")))
+                        .build();
+        var second =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(new ImageBlock(new Base64Source("image/png", "Ag==")))
+                        .build();
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("image-cap")
+                        .sysPrompt("Use images.")
+                        .model(model)
+                        .workspace(workspace)
+                        .filesystem(
+                                new LocalFilesystemSpec()
+                                        .project(project)
+                                        .projectWritable(true)
+                                        .isolationScope(IsolationScope.USER))
+                        .journalEnabled(false)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .disableMemoryHooks()
+                        .disableSubagents()
+                        .compaction(CompactionConfig.builder().maxImages(1).build())
+                        .build()) {
+            agent.call(first, alice).block(Duration.ofSeconds(20));
+            agent.call(second, alice).block(Duration.ofSeconds(20));
+
+            var messages = model.inputs().get(1);
+            String reminder =
+                    messages.stream()
+                            .filter(msg -> first.getId().equals(msg.getId()))
+                            .findFirst()
+                            .orElseThrow()
+                            .getTextContent();
+            String prefix = "large_tool_results/context-images/";
+            assertTrue(reminder.contains(prefix));
+            String file =
+                    reminder.substring(reminder.indexOf(prefix), reminder.indexOf(".png") + 4);
+            assertTrue(
+                    messages.stream()
+                            .filter(msg -> second.getId().equals(msg.getId()))
+                            .flatMap(msg -> msg.getContent().stream())
+                            .anyMatch(ImageBlock.class::isInstance));
+            var filesystem = agent.getWorkspaceManager().getFilesystem();
+            var saved = filesystem.downloadFiles(alice, List.of(file)).get(0);
+            assertTrue(saved.isSuccess());
+            assertEquals(1, saved.content().length);
+            assertEquals((byte) 1, saved.content()[0]);
+            assertFalse(filesystem.downloadFiles(bob, List.of(file)).get(0).isSuccess());
+            assertFalse(Files.exists(project.resolve(file)));
+        }
     }
 
     @Test
@@ -2351,6 +2415,7 @@ class HarnessAgentTest {
                     .writeUtf8WorkspaceRelative(
                             RuntimeContext.empty(), "MEMORY.md", "shared-memory");
 
+            assertFalse(Files.exists(workspace.resolve(".index")));
             assertTrue(
                     store.get(
                                     List.of("agents", "agent-a", "users", "_default", "root"),
