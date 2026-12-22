@@ -66,6 +66,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -304,6 +305,36 @@ class ResponsesRequestMapperTest {
                             """
                                     .formatted(mode)),
                     mapper.valueToTree(params.toolChoice().orElseThrow()));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"auto", "required"})
+        void allowedToolsWithoutToolsOmitsToolChoiceAndRejectsServerToolsOnly(String mode) {
+            ToolChoice choice =
+                    mode.equals("auto")
+                            ? new ToolChoice.Auto(List.of("weather"))
+                            : new ToolChoice.Required(List.of("weather"));
+            var opts = GenerateOptions.builder().modelName(MODEL).toolChoice(choice).build();
+
+            // Tool-less auxiliary calls skip validation and omit tools/toolChoice.
+            for (List<ToolSchema> emptyTools : Arrays.asList(null, List.<ToolSchema>of())) {
+                var params = mapWith(opts, emptyTools, null);
+                assertTrue(params.tools().isEmpty());
+                assertTrue(params.toolChoice().isEmpty());
+            }
+
+            // Server-tools-only calls still reject client allowedTools instead of leaking/forcing
+            // server tools on the wire.
+            var serverTools =
+                    List.of(
+                            OpenAIServerTool.of(
+                                    Tool.ofWebSearch(
+                                            WebSearchTool.builder()
+                                                    .type(WebSearchTool.Type.WEB_SEARCH)
+                                                    .build())));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> mapWithServerTools(opts, List.of(), serverTools));
         }
 
         @Test

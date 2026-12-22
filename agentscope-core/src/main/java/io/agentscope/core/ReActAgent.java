@@ -5882,7 +5882,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
 
             List<Msg> messageList = prepareSummaryMessages();
-            GenerateOptions generateOptions = buildGenerateOptions();
+            // Summarization sends no tool schemas; explicitly force ToolChoice.None so neither
+            // agent-level nor model-level allowedTools whitelists fail validation against empty
+            // tools, matching Python's max-iterations finalization behavior.
+            GenerateOptions generateOptions =
+                    GenerateOptions.mergeOptions(
+                            GenerateOptions.builder().toolChoice(new ToolChoice.None()).build(),
+                            buildGenerateOptions());
             ReasoningContext context = new ReasoningContext(getName());
             Model summaryModel =
                     modelForCall(
@@ -5904,8 +5910,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         MessageUtils.prependSystemMessage(
                                                 preSummaryEvent.getInputMessages(),
                                                 preSummaryEvent.getSystemMessage());
-                                GenerateOptions effectiveOptions =
+                                GenerateOptions hookOptions =
                                         preSummaryEvent.getEffectiveGenerateOptions();
+                                GenerateOptions effectiveOptions =
+                                        (hookOptions != null && hookOptions.getToolChoice() != null)
+                                                ? hookOptions
+                                                : GenerateOptions.mergeOptions(
+                                                        hookOptions,
+                                                        GenerateOptions.builder()
+                                                                .toolChoice(new ToolChoice.None())
+                                                                .build());
 
                                 return summaryStream(
                                                 context,

@@ -748,6 +748,47 @@ class GeminiChatModelTest {
                                 GenerateOptions.builder()
                                         .toolChoice(new ToolChoice.Auto(List.of("missing")))
                                         .build()));
+
+        // Tool-less call without server tools skips allowedTools validation and omits
+        // tools/toolConfig.
+        GenerateContentConfig emptyNullConfig =
+                model.buildGenerateContentConfig(
+                        null,
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                                .build());
+        assertTrue(emptyNullConfig.tools().isEmpty());
+        assertTrue(emptyNullConfig.toolConfig().isEmpty());
+
+        GenerateContentConfig emptyListConfig =
+                model.buildGenerateContentConfig(
+                        List.of(),
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                                .build());
+        assertTrue(emptyListConfig.tools().isEmpty());
+        assertTrue(emptyListConfig.toolConfig().isEmpty());
+
+        // Server-tools-only call still rejects client allowedTools instead of leaking server tools.
+        GeminiChatModel serverToolModel =
+                GeminiChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .serverTools(
+                                List.of(
+                                        GeminiServerTool.of(
+                                                Tool.builder()
+                                                        .googleSearch(
+                                                                GoogleSearch.builder().build())
+                                                        .build())))
+                        .build();
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        serverToolModel.buildGenerateContentConfig(
+                                List.of(),
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                                        .build()));
     }
 
     @Test

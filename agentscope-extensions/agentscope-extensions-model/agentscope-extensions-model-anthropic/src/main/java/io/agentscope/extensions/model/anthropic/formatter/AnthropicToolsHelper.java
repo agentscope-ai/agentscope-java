@@ -134,6 +134,12 @@ public class AnthropicToolsHelper {
         ToolChoice toolChoice = options != null ? options.getToolChoice() : null;
         if (toolChoice != null) {
             if (!toolChoice.allowedTools().isEmpty()) {
+                if (clientTools.isEmpty() && !anthropicServerTools.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "Invalid tool name '"
+                                    + toolChoice.allowedTools().get(0)
+                                    + "' in toolChoice.allowedTools. Available tools: []");
+                }
                 clientTools = ToolChoice.validateAndFilterTools(clientTools, toolChoice, true);
             } else if (toolChoice instanceof ToolChoice.Specific) {
                 List<String> availableNames = new ArrayList<>();

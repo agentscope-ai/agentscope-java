@@ -250,7 +250,7 @@ public abstract class OpenAIBaseFormatter
                                 .filter(Objects::nonNull)
                                 .toList();
         ToolChoice.validateToolChoice(toolChoice, available);
-        if (!allowedTools.isEmpty()) {
+        if (!allowedTools.isEmpty() && currentTools != null && !currentTools.isEmpty()) {
             Set<String> allowed = new HashSet<>(allowedTools);
             request.setTools(
                     currentTools.stream()

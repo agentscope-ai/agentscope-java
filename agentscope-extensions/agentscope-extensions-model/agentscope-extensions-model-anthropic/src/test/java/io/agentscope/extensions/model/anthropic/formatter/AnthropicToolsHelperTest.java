@@ -552,18 +552,33 @@ class AnthropicToolsHelperTest {
                                         .build(),
                                 null));
 
-        // Unknown allowedTools must fail fast even when clientTools is empty.
+        // Server-tools-only calls still reject client allowedTools rather than leaking server
+        // tools.
         assertThrows(
                 IllegalArgumentException.class,
                 () ->
                         AnthropicToolsHelper.applyTools(
                                 createBuilder(),
                                 List.of(),
-                                List.of(),
+                                List.of(webSearch),
                                 GenerateOptions.builder()
-                                        .toolChoice(new ToolChoice.Auto(List.of("missing")))
+                                        .toolChoice(new ToolChoice.Auto(List.of("weather")))
                                         .build(),
                                 null));
+
+        // Tool-less calls skip allowedTools validation and omit tools/toolChoice (matching Python).
+        MessageCreateParams.Builder emptyToolsBuilder = createBuilder();
+        AnthropicToolsHelper.applyTools(
+                emptyToolsBuilder,
+                List.of(),
+                List.of(),
+                GenerateOptions.builder()
+                        .toolChoice(new ToolChoice.Auto(List.of("missing")))
+                        .build(),
+                null);
+        MessageCreateParams emptyToolsParams = emptyToolsBuilder.build();
+        assertTrue(emptyToolsParams.tools().isEmpty());
+        assertTrue(emptyToolsParams.toolChoice().isEmpty());
     }
 
     @Test

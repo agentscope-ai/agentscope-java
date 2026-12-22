@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -229,9 +230,13 @@ class ToolChoiceTest {
         ToolChoice.validateToolChoice(new ToolChoice.Auto(List.of("a")), available);
         ToolChoice.validateToolChoice(new ToolChoice.None(List.of("a")), available);
         ToolChoice.validateToolChoice(new ToolChoice.Specific("a", List.of("a", "b")), available);
-        // Legacy Specific without tool schemas is passed through.
+        // Calls without tool schemas skip available-tool membership checks (matching Python).
         ToolChoice.validateToolChoice(new ToolChoice.Specific("legacy_tool"), List.of());
         ToolChoice.validateToolChoice(new ToolChoice.Specific("legacy_tool"), null);
+        ToolChoice.validateToolChoice(new ToolChoice.Auto(List.of("a")), List.of());
+        ToolChoice.validateToolChoice(new ToolChoice.Auto(List.of("a")), null);
+        ToolChoice.validateToolChoice(new ToolChoice.Required(List.of("a")), List.of());
+        ToolChoice.validateToolChoice(new ToolChoice.None(List.of("a")), List.of());
 
         var unknown =
                 assertThrows(
@@ -242,9 +247,6 @@ class ToolChoiceTest {
         assertTrue(unknown.getMessage().contains("'x'"));
         assertTrue(unknown.getMessage().contains("[a, b]"));
 
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> ToolChoice.validateToolChoice(new ToolChoice.Auto(List.of("a")), List.of()));
         assertThrows(
                 IllegalArgumentException.class,
                 () -> ToolChoice.validateToolChoice(new ToolChoice.None(List.of("x")), available));
@@ -260,6 +262,13 @@ class ToolChoiceTest {
                                         new ToolChoice.Specific("b", List.of("a")), available));
         assertTrue(conflict.getMessage().contains("'b'"));
         assertTrue(conflict.getMessage().contains("[a]"));
+
+        // Self-contradictory Specific/allowedTools still fails even when availableTools is empty.
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        ToolChoice.validateToolChoice(
+                                new ToolChoice.Specific("b", List.of("a")), List.of()));
     }
 
     @Test
@@ -276,5 +285,8 @@ class ToolChoiceTest {
 
         var retained = ToolChoice.validateAndFilterTools(schemas, choice, false);
         assertEquals(List.of("a", "b", "c"), retained.stream().map(ToolSchema::getName).toList());
+
+        assertNull(ToolChoice.validateAndFilterTools(null, choice, true));
+        assertEquals(List.of(), ToolChoice.validateAndFilterTools(List.of(), choice, true));
     }
 }

@@ -22,11 +22,14 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.formatter.JsonSchema;
 import io.agentscope.core.formatter.ResponseFormat;
+import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
@@ -35,6 +38,11 @@ import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportFactory;
 import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.tool.ToolBase;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
@@ -53,7 +61,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 /**
@@ -935,5 +946,223 @@ class OpenAIChatModelTest {
                 currentThreadName,
                 streamThreadName.get(),
                 "OpenAIChatModel should be NON-BLOCKING");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName(
+            "ReActAgent maxIters summary should succeed when allowedTools is configured on agent or"
+                    + " model")
+    void testReActAgentMaxItersSummaryWithAllowedTools(boolean modelLevel) throws Exception {
+        String toolCallResponse =
+                """
+                {
+                    "id": "chatcmpl-tool-1",
+                    "object": "chat.completion",
+                    "created": 1677652280,
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_weather_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "weather",
+                                    "arguments": "{}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5,
+                        "total_tokens": 15
+                    }
+                }
+                """;
+        String summaryResponse =
+                """
+                {
+                    "id": "chatcmpl-summary-1",
+                    "object": "chat.completion",
+                    "created": 1677652281,
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Max-iters summary succeeded"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 20,
+                        "completion_tokens": 10,
+                        "total_tokens": 30
+                    }
+                }
+                """;
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(toolCallResponse)
+                        .setHeader("Content-Type", "application/json"));
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(summaryResponse)
+                        .setHeader("Content-Type", "application/json"));
+
+        ToolChoice allowedChoice = new ToolChoice.Auto(List.of("weather"));
+        OpenAIChatModel.Builder modelBuilder =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("gpt-4o").stream(false)
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""));
+        if (modelLevel) {
+            modelBuilder.generateOptions(
+                    GenerateOptions.builder().toolChoice(allowedChoice).build());
+        }
+        OpenAIChatModel model = modelBuilder.build();
+
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(simpleTool("weather", "Get weather", "Sunny 22C"));
+        toolkit.registerAgentTool(simpleTool("calculator", "Calculate", "42"));
+
+        ReActAgent.Builder agentBuilder =
+                ReActAgent.builder()
+                        .name("WeatherAgent")
+                        .sysPrompt("You are a helpful assistant.")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .maxIters(1);
+        if (!modelLevel) {
+            agentBuilder.generateOptions(
+                    GenerateOptions.builder().toolChoice(allowedChoice).build());
+        }
+
+        try (ReActAgent agent = agentBuilder.build()) {
+            Msg result =
+                    agent.call(
+                                    Msg.builder()
+                                            .role(MsgRole.USER)
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("Check weather")
+                                                                    .build()))
+                                            .build())
+                            .block(Duration.ofSeconds(10));
+
+            assertNotNull(result);
+            assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+            assertEquals("Max-iters summary succeeded", result.getTextContent());
+        }
+
+        RecordedRequest reasoningRequest = mockServer.takeRequest(5, TimeUnit.SECONDS);
+        RecordedRequest summaryRequest = mockServer.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull(reasoningRequest);
+        assertNotNull(summaryRequest);
+
+        JsonNode reasoningJson =
+                JsonUtils.getJsonCodec()
+                        .fromJson(reasoningRequest.getBody().readUtf8(), JsonNode.class);
+        assertEquals(1, reasoningJson.path("tools").size());
+        assertEquals(
+                "weather",
+                reasoningJson.path("tools").get(0).path("function").path("name").asText());
+
+        JsonNode summaryJson =
+                JsonUtils.getJsonCodec()
+                        .fromJson(summaryRequest.getBody().readUtf8(), JsonNode.class);
+        assertTrue(summaryJson.path("tools").isMissingNode() || summaryJson.path("tools").isNull());
+        assertTrue(
+                summaryJson.path("tool_choice").isMissingNode()
+                        || summaryJson.path("tool_choice").isNull());
+    }
+
+    @Test
+    @DisplayName("Tool-less auxiliary call should skip model-level allowedTools validation")
+    void testToolLessCallSkipsDefaultAllowedToolsValidation() throws Exception {
+        String responseJson =
+                """
+                {
+                    "id": "chatcmpl-aux-1",
+                    "object": "chat.completion",
+                    "created": 1677652280,
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Auxiliary response"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 5,
+                        "completion_tokens": 3,
+                        "total_tokens": 8
+                    }
+                }
+                """;
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(responseJson)
+                        .setHeader("Content-Type", "application/json"));
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(responseJson)
+                        .setHeader("Content-Type", "application/json"));
+
+        OpenAIChatModel model =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("gpt-4o").stream(false)
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                                        .build())
+                        .build();
+
+        List<Msg> messages =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(List.of(TextBlock.builder().text("Generate spec").build()))
+                                .build());
+
+        // Mirrors tool-less auxiliary callers such as SubagentSpecGenerator / ContextModelCalls.
+        assertNotNull(model.stream(messages, null, null).blockLast(Duration.ofSeconds(5)));
+        assertNotNull(model.stream(messages, List.of(), null).blockLast(Duration.ofSeconds(5)));
+
+        for (int i = 0; i < 2; i++) {
+            RecordedRequest request = mockServer.takeRequest(5, TimeUnit.SECONDS);
+            assertNotNull(request);
+            JsonNode json =
+                    JsonUtils.getJsonCodec().fromJson(request.getBody().readUtf8(), JsonNode.class);
+            assertTrue(json.path("tools").isMissingNode() || json.path("tools").isNull());
+            assertTrue(
+                    json.path("tool_choice").isMissingNode() || json.path("tool_choice").isNull());
+        }
+    }
+
+    private static ToolBase simpleTool(String name, String description, String output) {
+        return new ToolBase(
+                ToolBase.builder()
+                        .name(name)
+                        .description(description)
+                        .inputSchema(Map.of("type", "object"))
+                        .readOnly(true)) {
+            @Override
+            public Mono<PermissionDecision> checkPermissions(
+                    Map<String, Object> input, PermissionContextState context) {
+                return Mono.just(PermissionDecision.allow(name));
+            }
+
+            @Override
+            public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                return Mono.just(ToolResultBlock.text(output));
+            }
+        };
     }
 }

@@ -167,8 +167,18 @@ final class ResponsesRequestMapper {
                             .filter(Tool::isFunction)
                             .map(tool -> tool.asFunction().nameOrThrow())
                             .toList();
+            if (!choice.allowedTools().isEmpty()
+                    && availableFunctionNames.isEmpty()
+                    && !mergedTools.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Invalid tool name '"
+                                + choice.allowedTools().get(0)
+                                + "' in toolChoice.allowedTools. Available tools: []");
+            }
             ToolChoice.validateToolChoice(choice, availableFunctionNames);
-            mapToolChoice(builder, choice);
+            if (!mergedTools.isEmpty() || choice.allowedTools().isEmpty()) {
+                mapToolChoice(builder, choice);
+            }
         }
 
         return builder.build();

@@ -77,10 +77,14 @@ public sealed interface ToolChoice
      *
      * <p>Validation checks:
      * <ul>
-     *   <li>Every name in {@link #allowedTools()} must exist in {@code availableTools}.</li>
+     *   <li>When {@code availableTools} is non-empty, every name in {@link #allowedTools()} must
+     *       exist in {@code availableTools}.</li>
      *   <li>For {@link Specific}, {@link Specific#toolName()} must exist in {@link #allowedTools()}
      *       when a subset is configured, or in {@code availableTools} when {@code availableTools}
-     *       is non-empty. Legacy {@link Specific} calls without tool schemas are passed through.</li>
+     *       is non-empty.</li>
+     *   <li>When {@code availableTools} is null or empty (for example tool-less auxiliary model
+     *       calls), membership checks against {@code availableTools} are skipped while internal
+     *       {@link Specific}/{@link #allowedTools()} conflicts are still rejected.</li>
      * </ul>
      *
      * @param toolChoice the requested tool choice (null is a no-op)
@@ -99,7 +103,7 @@ public sealed interface ToolChoice
                                 .filter(Objects::nonNull)
                                 .collect(Collectors.toSet());
         List<String> allowed = toolChoice.allowedTools();
-        if (!allowed.isEmpty()) {
+        if (!allowed.isEmpty() && !available.isEmpty()) {
             for (String name : allowed) {
                 if (!available.contains(name)) {
                     throw new IllegalArgumentException(

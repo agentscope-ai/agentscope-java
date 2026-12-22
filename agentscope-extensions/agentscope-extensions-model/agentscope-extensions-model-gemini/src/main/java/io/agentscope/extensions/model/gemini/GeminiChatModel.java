@@ -295,6 +295,15 @@ public class GeminiChatModel extends ChatModelBase {
         GenerateContentConfig.Builder configBuilder = GenerateContentConfig.builder();
         GenerateOptions effectiveOptions = GenerateOptions.mergeOptions(options, defaultOptions);
         ToolChoice toolChoice = effectiveOptions != null ? effectiveOptions.getToolChoice() : null;
+        if (toolChoice != null
+                && !toolChoice.allowedTools().isEmpty()
+                && (tools == null || tools.isEmpty())
+                && !serverTools.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Invalid tool name '"
+                            + toolChoice.allowedTools().get(0)
+                            + "' in toolChoice.allowedTools. Available tools: []");
+        }
         List<ToolSchema> effectiveTools = prepareToolsForToolChoice(tools, toolChoice, true);
 
         if (effectiveTools != null && !effectiveTools.isEmpty()) {
