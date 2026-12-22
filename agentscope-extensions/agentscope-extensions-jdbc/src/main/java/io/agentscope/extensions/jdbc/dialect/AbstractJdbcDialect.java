@@ -177,6 +177,14 @@ public abstract class AbstractJdbcDialect
         return ddls;
     }
 
+    /** Executes one table's reference DDL, unless the vendor needs a specialized bootstrap. */
+    protected void executeTableDdls(Statement statement, String tableName, List<String> ddls)
+            throws SQLException {
+        for (String ddl : ddls) {
+            statement.execute(ddl);
+        }
+    }
+
     /**
      * Puts one domain's DDL, refusing a table name already claimed by another domain — a
      * collision would silently drop one domain's creation and validation.
