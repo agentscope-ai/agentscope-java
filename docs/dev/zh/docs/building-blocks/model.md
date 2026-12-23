@@ -611,25 +611,35 @@ import io.agentscope.core.classifier.ChoiceAnswer;
 import io.agentscope.core.classifier.ChoiceQuestion;
 import io.agentscope.core.classifier.ClassifierModel;
 import io.agentscope.core.classifier.ClassifierRequest;
+import io.agentscope.core.classifier.RefusalAnswer;
 import java.util.Map;
+import java.util.Optional;
 import reactor.core.publisher.Mono;
 
 class TicketRouting {
-    static Mono<String> topic(ClassifierModel classifier, String text) {
+    static Mono<Optional<String>> topic(ClassifierModel classifier, String text) {
         var topic = new ChoiceQuestion(
                 "Which queue should handle this ticket?",
                 Map.of("orders", "Shipping or returns", "support", "Technical help"));
         var request = new ClassifierRequest(
                 new ClassifierRequest.Text(text), Map.of("topic", topic));
         return classifier.classify(request)
-                .map(response -> response.answer("topic", ChoiceAnswer.class).choice());
+                .map(response -> {
+                    var answer = response.answer("topic");
+                    if (answer instanceof RefusalAnswer) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(((ChoiceAnswer) answer).choice());
+                });
     }
 }
 ```
 
+提供商拒绝回答某个问题时，分类器仍会返回这批问题的结果。示例在应用层用空的 `Optional` 表示该题未获答复。不受支持的问题和执行失败则通过 Reactor 错误信号报告。
+
 处理结构化输入时，用 `ClassifierRequest.Json` 替代 `Text`。还可以通过 `ClassifierRequest` 的第三个参数传入本次调用的选项。
 
-适配 Jev 或 OpenAI Decisions 等客户端时，将选项和可选描述转换成对应的问题格式。未提供指令时使用问题名。SDK 类型和提供商特有的限制都留在扩展模块中。用 `new ClassifierResponse(request, answers)` 按问题名匹配答案，每个问题对应一个类型和取值都符合要求的答案，不依赖返回顺序。保留提供商返回的置信度和概率分布；两者都缺失时使用 `new ChoiceAnswer(choice)`。如需支持其他结果类型，百炼或 OpenJudge 等扩展可以自行实现配套的 `ClassifierQuestion` 和 `ClassifierAnswer`。
+适配 Jev 或 OpenAI Decisions 等客户端时，将选项和可选描述转换成对应的问题格式。指令为 `null` 或空白时使用问题名。SDK 类型和提供商特有的限制都留在扩展模块中。用 `new ClassifierResponse(request, answers)` 按问题名匹配答案，每个问题必须有一个兼容的答案，或用 `RefusalAnswer` 明确表示拒答，不依赖返回顺序。保留提供商返回的置信度和概率分布；两者都缺失时使用 `new ChoiceAnswer(choice)`。扩展模块可以为边界框或自定义评分量表等提供商特有的格式定义配套的问答类型。
 
 ## 前端集成
 
