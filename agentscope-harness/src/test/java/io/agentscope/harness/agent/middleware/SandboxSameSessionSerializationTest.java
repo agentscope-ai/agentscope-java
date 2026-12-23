@@ -44,8 +44,10 @@ import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.io.InputStream;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -118,6 +120,49 @@ class SandboxSameSessionSerializationTest {
             RuntimeContext nested = RuntimeContext.builder(outer).build();
             child.acquireForCall(nested);
             child.releaseForCall(nested);
+        } finally {
+            parent.releaseForCall(outer);
+        }
+    }
+
+    @Test
+    @Timeout(5)
+    void siblingsContendForTheSameSlotButAncestorsCannotReenter() throws Exception {
+        SandboxExecutionGuard guard = SandboxExecutionGuard.inProcess(Duration.ofMillis(200));
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        SandboxLifecycleMiddleware parent = userMiddleware("parent", store, guard);
+        SandboxLifecycleMiddleware child = userMiddleware("child", store, guard);
+        RuntimeContext outer =
+                RuntimeContext.builder()
+                        .userId("user")
+                        .sessionId("outer")
+                        .put(
+                                SandboxContext.class,
+                                SandboxContext.builder()
+                                        .isolationScope(IsolationScope.USER)
+                                        .build())
+                        .build();
+        parent.acquireForCall(outer);
+        RuntimeContext first = RuntimeContext.builder(outer).sessionId("a").build();
+        RuntimeContext sibling = RuntimeContext.builder(outer).sessionId("b").build();
+        try {
+            child.acquireForCall(first);
+            try {
+                RuntimeContext nested = RuntimeContext.builder(first).build();
+                assertThrows(
+                        SandboxReentrantExecutionException.class,
+                        () -> parent.acquireForCall(nested));
+                CompletableFuture<Void> waiting =
+                        CompletableFuture.runAsync(() -> child.acquireForCall(sibling));
+                ExecutionException failure =
+                        assertThrows(
+                                ExecutionException.class, () -> waiting.get(2, TimeUnit.SECONDS));
+                assertInstanceOf(SandboxExecutionTimeoutException.class, failure.getCause());
+            } finally {
+                child.releaseForCall(first);
+            }
+            child.acquireForCall(sibling);
+            child.releaseForCall(sibling);
         } finally {
             parent.releaseForCall(outer);
         }

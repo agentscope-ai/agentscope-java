@@ -55,6 +55,8 @@ agent.call(msg, RuntimeContext.builder()
 
 不同的 `SESSION` 可以并行执行。默认情况下，同一 JVM 内共享同一隔离键的调用会串行执行。此规则适用于所有隔离范围，包括使用 `RETAIN` 的沙箱。
 
+同级调用共享同一个状态槽时会排队等待。嵌套调用通过同一个进程内执行保护器申请祖先调用仍持有的状态槽时，会立即抛出 `SandboxReentrantExecutionException`。
+
 **USER 降级逻辑：** 当 `IsolationScope.USER` 生效（不管是默认还是显式设置），但 `RuntimeContext.userId` 缺失时，框架自动降级为按 `sessionId` 隔离。不需要额外处理 userId 为空的情况——沙箱会优雅降级。
 
 ## 跨调用保留沙箱

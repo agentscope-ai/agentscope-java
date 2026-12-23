@@ -19,8 +19,6 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -235,30 +233,33 @@ public class SandboxManager {
         if (!(executionGuard instanceof InProcessSandboxExecutionGuard) || ctx == null) {
             return executionGuard.tryEnter(key);
         }
-        HeldKeys held = ctx.get(HeldKeys.class);
-        if (held == null) {
-            held = new HeldKeys();
-            ctx.put(HeldKeys.class, held);
-        }
-        if (held.keys.contains(key)) {
-            throw new SandboxReentrantExecutionException(key);
+        HeldSlot parent = ctx.get(HeldSlot.class);
+        for (HeldSlot slot = parent; slot != null; slot = slot.parent()) {
+            if (slot.guard() == executionGuard
+                    && slot.key().equals(key)
+                    && !slot.released().get()) {
+                throw new SandboxReentrantExecutionException(key);
+            }
         }
         SandboxLease acquired = executionGuard.tryEnter(key);
-        held.keys.add(key);
-        HeldKeys owner = held;
-        AtomicBoolean closed = new AtomicBoolean();
+        HeldSlot current = new HeldSlot(executionGuard, key, parent, new AtomicBoolean());
+        ctx.put(HeldSlot.class, current);
         return () -> {
-            if (closed.compareAndSet(false, true)) {
-                owner.keys.remove(key);
+            if (current.released().compareAndSet(false, true)) {
+                if (ctx.get(HeldSlot.class) == current) {
+                    ctx.put(HeldSlot.class, parent);
+                }
                 acquired.close();
             }
         };
     }
 
-    /** Copied by derived RuntimeContexts so nested calls can detect their parent's held slot. */
-    private static final class HeldKeys {
-        final Set<SandboxIsolationKey> keys = ConcurrentHashMap.newKeySet();
-    }
+    // Derived contexts inherit ancestors, but each sibling extends only its own chain.
+    private record HeldSlot(
+            SandboxExecutionGuard guard,
+            SandboxIsolationKey key,
+            HeldSlot parent,
+            AtomicBoolean released) {}
 
     /**
      * Keeps workspace continuity when a failed resume falls through to a fresh create: points

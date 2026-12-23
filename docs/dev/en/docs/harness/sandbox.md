@@ -55,6 +55,8 @@ All sandbox configuration lives on the `SandboxFilesystemSpec` (e.g. `DockerFile
 
 Distinct `SESSION` keys can run in parallel. By default, calls that share an isolation key run serially within one JVM. This applies to all isolation scopes, including sandboxes using `RETAIN`.
 
+Sibling calls wait for each other when they share a slot. A nested call that tries to acquire a slot held by an ancestor through the same in-process guard fails immediately with `SandboxReentrantExecutionException`.
+
 **USER-scope fallback:** when `IsolationScope.USER` is active (either explicitly or by default) but `RuntimeContext.userId` is absent, the framework automatically falls back to `SESSION` scope using `sessionId`. This means you don't need to guard against missing userId — the sandbox degrades gracefully.
 
 ## Retaining a sandbox between calls
