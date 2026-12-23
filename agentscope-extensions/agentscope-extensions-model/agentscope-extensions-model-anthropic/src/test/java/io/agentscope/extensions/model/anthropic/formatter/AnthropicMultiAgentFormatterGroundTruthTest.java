@@ -185,7 +185,7 @@ class AnthropicMultiAgentFormatterGroundTruthTest {
                                 .content(
                                         List.of(
                                                 ToolResultBlock.builder()
-                                                        .id("1")
+                                                        .id("2")
                                                         .name("get_capital")
                                                         .output(
                                                                 TextBlock.builder()
@@ -310,7 +310,7 @@ class AnthropicMultiAgentFormatterGroundTruthTest {
                     "content": [
                       {
                         "type": "tool_result",
-                        "tool_use_id": "1",
+                        "tool_use_id": "2",
                         "content": [
                           {
                             "type": "text",
@@ -514,5 +514,15 @@ class AnthropicMultiAgentFormatterGroundTruthTest {
 
         assertTrue(error.getMessage().contains("Failed to process DocumentBlock"));
         assertTrue(error.getCause().getMessage().contains("Anthropic file id"));
+    }
+
+    @Test
+    void staleResultDoesNotSatisfyADifferentCall() {
+        var history = List.of(msgsTools2.get(0), msgsTools.get(1), msgsConversation2.get(0));
+        var formatted = formatter.format(history);
+        var result = formatted.get(1).content().asContentBlockParams().get(0).asToolResult();
+        assertEquals("2", result.toolUseId());
+        assertTrue(result.isError().orElse(false));
+        assertEquals("1", history.get(1).getFirstContentBlock(ToolResultBlock.class).getId());
     }
 }

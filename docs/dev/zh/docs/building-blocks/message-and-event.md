@@ -487,3 +487,7 @@ agent.streamEvents(new UserMessage("user", "帮我修复这个 bug"))
 AgentEvent 是实时强类型事件，SessionEvent 是不可变的持久执行事实，不是一一对应的两个副本。标准运行时通过 `event.getExecution()` 暴露 agentId/sessionId/turnId/runId；其中 runId 对应原生日志的 executionRunId。子事件保留子执行身份。event.id、native seq 和公共 SSE cursor 仍独立，实时事件到达不代表已提交。
 
 逻辑 turn 可以包含多个恢复执行；AgentEndEvent 只说明本次调用结束。完整生命周期及用法见[会话操作、事件与恢复](/dev/zh/docs/harness/session-log)。
+
+## 中断后的工具历史
+
+新一轮消息开始时，如果上一批客户端工具调用缺少结果，基础格式化器会在请求中为缺失的 ID 补充中断结果，原始历史保持不变。出现客户端工具调用后，重复或无法匹配的客户端结果会被忽略。并行结果保留到达顺序，独立的结果片段和末尾待处理的调用保持原样。

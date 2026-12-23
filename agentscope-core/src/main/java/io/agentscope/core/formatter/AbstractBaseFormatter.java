@@ -76,7 +76,8 @@ public abstract class AbstractBaseFormatter<TReq, TResp, TParams>
      */
     @Override
     public List<TReq> format(List<Msg> msgs) {
-        return TracerRegistry.get().callFormat(this, msgs, () -> doFormat(msgs));
+        return TracerRegistry.get()
+                .callFormat(this, msgs, () -> doFormat(ToolHistory.normalize(msgs)));
     }
 
     /**
@@ -88,7 +89,8 @@ public abstract class AbstractBaseFormatter<TReq, TResp, TParams>
      */
     @Override
     public List<TReq> format(List<Msg> msgs, GenerateOptions options) {
-        return TracerRegistry.get().callFormat(this, msgs, () -> doFormat(msgs, options));
+        return TracerRegistry.get()
+                .callFormat(this, msgs, () -> doFormat(ToolHistory.normalize(msgs), options));
     }
 
     protected abstract List<TReq> doFormat(List<Msg> msgs);
