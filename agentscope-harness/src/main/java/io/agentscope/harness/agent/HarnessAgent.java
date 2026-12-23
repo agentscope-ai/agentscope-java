@@ -583,6 +583,10 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return delegate.getMaxIters();
     }
 
+    public int getMaxIncompleteTaskContinuations() {
+        return delegate.getMaxIncompleteTaskContinuations();
+    }
+
     public AgentStateStore getStateStore() {
         return delegate.getStateStore();
     }
@@ -1716,9 +1720,10 @@ public class HarnessAgent implements Agent, AutoCloseable {
          *   <tr><td rowspan="2">Execution</td>
          *       <td>{@code modelExecutionConfig}</td><td>{@code agent.getModelExecutionConfig()} if non-null</td></tr>
          *   <tr><td>{@code toolExecutionConfig}</td><td>{@code agent.getToolExecutionConfig()} if non-null</td></tr>
-         *   <tr><td rowspan="3">Behavior</td>
+         *   <tr><td rowspan="4">Behavior</td>
          *       <td>{@code toolExecutionContext}</td><td>{@code agent.getToolExecutionContext()} if non-null</td></tr>
          *   <tr><td>{@code enablePendingToolRecovery}</td><td>{@code agent.isPendingToolRecoveryEnabled()}</td></tr>
+         *   <tr><td>{@code maxIncompleteTaskContinuations}</td><td>{@code agent.getMaxIncompleteTaskContinuations()}</td></tr>
          *   <tr><td>{@code checkRunning}</td><td>{@code agent.isCheckRunning()}</td></tr>
          *   <tr><td>Permissions</td>
          *       <td>{@code permissionContext}</td><td>{@code agent.getPermissionContext()} if non-null
@@ -1856,6 +1861,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 b.toolExecutionContext(srcToolCtx);
             }
             b.enablePendingToolRecovery(agent.isPendingToolRecoveryEnabled());
+            b.maxIncompleteTaskContinuations(agent.getMaxIncompleteTaskContinuations());
             b.checkRunning(agent.isCheckRunning());
 
             // Permission context (same instance — carries rules registered on the source).
@@ -2111,6 +2117,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         public Builder enableTaskList(boolean enabled) {
             inner.enableTaskList(enabled);
+            return this;
+        }
+
+        /**
+         * Sets the maximum number of automatic incomplete-task continuation nudges per call
+         * ({@code 0} disables the guard).
+         */
+        public Builder maxIncompleteTaskContinuations(int maxContinuations) {
+            inner.maxIncompleteTaskContinuations(maxContinuations);
             return this;
         }
 

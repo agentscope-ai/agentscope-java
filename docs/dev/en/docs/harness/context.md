@@ -159,6 +159,8 @@ Enable Todo when the Agent should maintain its work list:
 agentBuilder.enableTaskList();
 ```
 
+For long multi-batch runs where a model may emit an interim progress update without tool calls while tasks are still `pending`, you can optionally enable bounded continuation nudges via `agentBuilder.maxIncompleteTaskContinuations(1)` (default `0`, not inherited by automatically constructed subagents) and call `ReActAgent.suppressIncompleteTaskContinuation(ctx)` from custom wrap-up middlewares or tools that intentionally stop a turn early.
+
 The `todo_write` tool updates `TaskContextState` and returns an immutable short receipt that records the revision and a digest of the arguments it accepted. Earlier receipts stay unchanged in conversation history so the model can reuse the request prefix. Harness uses the latest call and receipt while the revision is current and the call still hashes to the digest on its receipt. If the call is missing or its arguments no longer match that digest, if the receipt is missing or has lost its tracking metadata, or if the receipt is stale, Harness reconstructs `<TASK_STATE>` from state. Replacing only the receipt text, as eviction does, does not trigger a rebuild. Todo state survives conversation compaction.
 
 ### Optional task information
