@@ -27,7 +27,9 @@ import io.agentscope.core.tool.subagent.SubAgentConfig;
 import io.agentscope.core.tool.subagent.SubAgentProvider;
 import io.agentscope.core.tool.subagent.SubAgentTool;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -73,6 +75,9 @@ import reactor.core.publisher.Mono;
 public class Toolkit {
 
     private static final Logger logger = LoggerFactory.getLogger(Toolkit.class);
+
+    /** Marks the class names produced by CGLIB-style proxy generators. */
+    private static final String PROXY_CLASS_SEPARATOR = "$$";
 
     private final ToolGroupManager groupManager = new ToolGroupManager();
     private final ToolRegistry toolRegistry = new ToolRegistry();
@@ -188,10 +193,21 @@ public class Toolkit {
         }
 
         Class<?> clazz = toolObject.getClass();
-        Method[] methods = clazz.getDeclaredMethods();
+        Class<?> toolClass = resolveToolClass(clazz);
+        Method[] methods = toolClass.getDeclaredMethods();
 
         for (Method method : methods) {
             if (method.isAnnotationPresent(Tool.class)) {
+                if (toolClass != clazz && !isOverridable(method)) {
+                    // It would run on the proxy itself, whose inherited fields may never be set.
+                    logger.warn(
+                            "Skipping @Tool method {}#{}: private, static and final methods cannot"
+                                    + " be invoked through the proxy {}",
+                            toolClass.getName(),
+                            method.getName(),
+                            clazz.getName());
+                    continue;
+                }
                 Tool toolAnnotation = method.getAnnotation(Tool.class);
                 String toolName =
                         toolAnnotation.name().isEmpty() ? method.getName() : toolAnnotation.name();
@@ -202,6 +218,29 @@ public class Toolkit {
                 registerToolMethod(toolObject, method, groupName, extendedModel, toolPresets);
             }
         }
+    }
+
+    /**
+     * Finds the class that declares the {@code @Tool} methods of a tool object. Runtime-generated
+     * subclass proxies (Spring AOP and other CGLIB users) override methods without copying their
+     * annotations, so the tools are declared on the class they extend. Ordinary subclasses keep
+     * registering only their own methods.
+     */
+    private static Class<?> resolveToolClass(Class<?> clazz) {
+        Class<?> current = clazz;
+        while (current.getName().contains(PROXY_CLASS_SEPARATOR) && !declaresTool(current)) {
+            current = current.getSuperclass();
+        }
+        return current;
+    }
+
+    private static boolean declaresTool(Class<?> clazz) {
+        return Arrays.stream(clazz.getDeclaredMethods())
+                .anyMatch(method -> method.isAnnotationPresent(Tool.class));
+    }
+
+    private static boolean isOverridable(Method method) {
+        return (method.getModifiers() & (Modifier.PRIVATE | Modifier.STATIC | Modifier.FINAL)) == 0;
     }
 
     /**

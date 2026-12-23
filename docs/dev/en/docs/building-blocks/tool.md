@@ -110,6 +110,8 @@ Toolkit toolkit = new Toolkit();
 toolkit.registerTool(new SimpleTools());
 ```
 
+Spring beans wrapped in a class-based (CGLIB) proxy, for example by an AOP aspect, can be registered directly: the tools are read from the bean class and each call goes through the proxy, so the advice still applies. Their `@Tool` methods must not be `private`, `static` or `final`; such methods are skipped with a warning. A JDK interface proxy does not expose the bean class, so use class-based proxies for tool beans.
+
 Common `@Tool` attributes:
 
 | Attribute | Type | Description |
