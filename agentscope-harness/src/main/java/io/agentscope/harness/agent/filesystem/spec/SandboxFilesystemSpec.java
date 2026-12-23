@@ -59,12 +59,18 @@ public abstract class SandboxFilesystemSpec {
     private boolean workspaceProjectionEnabled = true;
     private List<String> workspaceProjectionRoots = DEFAULT_WORKSPACE_PROJECTION_ROOTS;
 
-    /** Keep blank, single-use sandboxes ready for new sessions. Disabled by default. */
+    /**
+     * Keep blank, single-use sandboxes ready for new sessions. Disabled by default.
+     *
+     * @param config limits for the pool owned by this agent
+     * @return this specification
+     */
     public SandboxFilesystemSpec prewarm(SandboxPrewarmConfig config) {
         prewarmConfig = Objects.requireNonNull(config);
         return this;
     }
 
+    /** @return the configured pool limits, disabled by default */
     public SandboxPrewarmConfig getPrewarmConfig() {
         return prewarmConfig;
     }

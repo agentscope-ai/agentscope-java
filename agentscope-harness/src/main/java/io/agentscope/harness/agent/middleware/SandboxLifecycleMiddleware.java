@@ -172,19 +172,31 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
         }
     }
 
+    /**
+     * Starts the pool after agent construction if the client supports prewarming.
+     * @param config pool limits
+     * @param defaults sandbox configuration used for blank allocations
+     */
     public void startPrewarming(SandboxPrewarmConfig config, SandboxContext defaults) {
         sandboxManager.startPrewarming(config, defaults);
     }
 
+    /** @return whether this middleware uses the asynchronous pool acquisition path */
     public boolean isPrewarming() {
         return sandboxManager.isPrewarming();
     }
 
+    /** Waits for pending builds and releases unused sandboxes when the agent closes. */
     public void closePrewarming() {
         sandboxManager.close();
     }
 
-    /** Acquire on a blocking scheduler and wait for pending allocations asynchronously. */
+    /**
+     * Acquire on a blocking scheduler and wait for pending allocations asynchronously.
+     *
+     * @param ctx invocation context
+     * @return the context after binding the sandbox, or the unchanged context if none is configured
+     */
     public Mono<RuntimeContext> acquireAsync(RuntimeContext ctx) {
         if (ctx.get(SandboxContext.class) == null) return Mono.just(ctx);
         return Mono.fromCallable(() -> prepare(ctx, ctx.get(SandboxContext.class)))
@@ -207,6 +219,11 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                 .doOnDiscard(RuntimeContext.class, this::releaseForCall);
     }
 
+    /**
+     * Releases the call’s sandbox and execution guard on a blocking scheduler.
+     * @param ctx the context returned by {@link #acquireAsync}
+     * @return a publisher that completes after release
+     */
     public Mono<Void> releaseAsync(RuntimeContext ctx) {
         return Mono.<Void>fromRunnable(() -> releaseForCall(ctx))
                 .subscribeOn(Schedulers.boundedElastic());

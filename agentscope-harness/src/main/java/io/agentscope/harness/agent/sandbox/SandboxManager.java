@@ -125,17 +125,24 @@ public class SandboxManager implements AutoCloseable {
         }
     }
 
-    /** Called once after the owning agent has been built. */
+    /**
+     * Called once after the owning agent has been built.
+     *
+     * @param config pool limits, with zero capacity disabling the pool
+     * @param defaults client and workspace settings for blank allocations
+     */
     public synchronized void startPrewarming(SandboxPrewarmConfig config, SandboxContext defaults) {
         if (pool == null && config.size() > 0 && SandboxPrewarmPool.supported(defaults)) {
             pool = new SandboxPrewarmPool(config, defaults);
         }
     }
 
+    /** @return whether this manager was configured with a supported prewarm pool */
     public boolean isPrewarming() {
         return pool != null;
     }
 
+    /** Waits for pending allocations and deletes unused sandboxes. Checked-out sandboxes remain owned by their callers. */
     @Override
     public void close() {
         if (pool != null) pool.close();
@@ -147,7 +154,13 @@ public class SandboxManager implements AutoCloseable {
         }
     }
 
-    /** Preserve the normal acquisition order, suspending only while waiting for a fresh slot. */
+    /**
+     * Preserve the normal acquisition order, suspending only while waiting for a fresh slot.
+     *
+     * @param context sandbox settings for this call
+     * @param runtime caller identity and session information
+     * @return the sandbox and its execution lease
+     */
     public Mono<SandboxAcquireResult> acquireAsync(SandboxContext context, RuntimeContext runtime) {
         return Mono.defer(
                         () -> {

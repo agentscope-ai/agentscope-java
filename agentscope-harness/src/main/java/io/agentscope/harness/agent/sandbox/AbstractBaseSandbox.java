@@ -69,7 +69,11 @@ public abstract class AbstractBaseSandbox implements Sandbox {
     private boolean workspaceProbeFailed;
     private boolean prepared;
 
-    /** Keep the allocation's failure-cleanup markers intact until first use. */
+    /**
+     * Keep the allocation's failure-cleanup markers intact until first use.
+     *
+     * @throws Exception if backend preparation fails
+     */
     protected final void prepareAllocation() throws Exception {
         doPrepareSandbox();
         prepared = true;

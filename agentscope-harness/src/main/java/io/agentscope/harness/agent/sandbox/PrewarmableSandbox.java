@@ -17,14 +17,28 @@ package io.agentscope.harness.agent.sandbox;
 
 /** A blank allocation that can be prepared before its session workspace is known. */
 public interface PrewarmableSandbox extends Sandbox {
-    /** Allocate the resource without initializing a workspace. */
+    /**
+     * Allocate the resource without initializing a workspace.
+     *
+     * @throws Exception if allocation fails
+     */
     void prewarm() throws Exception;
 
-    /** Verify the original allocation without recreating it or resetting its ownership. */
+    /**
+     * Verify the original allocation without recreating it or resetting its ownership.
+     *
+     * @return whether the allocation is still safe to assign
+     * @throws Exception if the backend cannot verify the allocation
+     */
     boolean isFresh() throws Exception;
 
     /** Only clients that explicitly support safe blank allocations participate. */
     interface Provider {
+        /**
+         * Checks whether the client can safely allocate a blank sandbox with these options.
+         * @param options client options, or null for client defaults
+         * @return true if the allocation can be prepared before a session is known
+         */
         boolean supportsPrewarm(SandboxClientOptions options);
     }
 }

@@ -18,8 +18,19 @@ package io.agentscope.harness.agent.sandbox;
 import java.time.Duration;
 import java.util.Objects;
 
-/** Per-manager idle capacity, background build limit and maximum checkout wait. */
+/**
+ * Per-manager idle capacity, background build limit and maximum checkout wait.
+ *
+ * @param size target idle capacity, zero to disable
+ * @param maxCreating maximum concurrent background allocations
+ * @param acquireTimeout maximum wait for a pending build, zero for immediate fallback
+ */
 public record SandboxPrewarmConfig(int size, int maxCreating, Duration acquireTimeout) {
+    /**
+     * Validates the pool limits.
+     * @throws IllegalArgumentException if size or timeout is negative or maxCreating is below one
+     * @throws NullPointerException if the timeout is null
+     */
     public SandboxPrewarmConfig {
         Objects.requireNonNull(acquireTimeout);
         if (size < 0 || maxCreating < 1 || acquireTimeout.isNegative()) {
@@ -27,6 +38,7 @@ public record SandboxPrewarmConfig(int size, int maxCreating, Duration acquireTi
         }
     }
 
+    /** @return a builder with prewarming disabled */
     public static Builder builder() {
         return new Builder();
     }
@@ -37,21 +49,37 @@ public record SandboxPrewarmConfig(int size, int maxCreating, Duration acquireTi
         private int maxCreating = 1;
         private Duration acquireTimeout = Duration.ofSeconds(2);
 
+        /**
+         * Sets the target number of idle sandboxes, including those being built.
+         * @param size idle capacity, zero by default
+         * @return this builder
+         */
         public Builder size(int size) {
             this.size = size;
             return this;
         }
 
+        /**
+         * Limits concurrent background allocations independently of on-demand creation.
+         * @param maxCreating positive concurrency limit, one by default
+         * @return this builder
+         */
         public Builder maxCreating(int maxCreating) {
             this.maxCreating = maxCreating;
             return this;
         }
 
+        /**
+         * Limits how long a request waits for a pending allocation before creating its own.
+         * @param acquireTimeout nonnegative wait, two seconds by default
+         * @return this builder
+         */
         public Builder acquireTimeout(Duration acquireTimeout) {
             this.acquireTimeout = acquireTimeout;
             return this;
         }
 
+        /** @return the validated pool configuration */
         public SandboxPrewarmConfig build() {
             return new SandboxPrewarmConfig(size, maxCreating, acquireTimeout);
         }
