@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 328">
+  <defs>
+    <linearGradient id="chip" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#ffffff"/><stop offset="1" stop-color="#eaf3ff"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="m1 0 4 3-4 3" fill="none" stroke="#5075ae" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <style>
+    text { font: 18px ui-monospace, Menlo, Consolas, monospace; fill: #203d67; text-anchor: middle; }
+    .node { fill: url(#chip); stroke: #83a3cf; }
+    .core { fill: #1855c9; stroke: #164ab3; }
+    .core-text { fill: #ffffff; }
+    .wire { fill: none; stroke: #6281b4; stroke-width: 1.4; marker-end: url(#arrow); }
+    .port { fill: #3e6ac1; stroke: #eff7ff; stroke-width: 2; }
+  </style>
+  <g class="wire">
+    <path d="M185 164h-37q-39 0-39-39V79"/>
+    <path d="M355 164h37q39 0 39-39V79"/>
+    <path d="M185 164h-37q-39 0-39 39v46"/>
+    <path d="M355 164h37q39 0 39 39v46"/>
+  </g>
+  <g>
+    <rect class="node" x="29" y="29" width="160" height="44" rx="7"/>
+    <text x="109" y="57">Plan tools</text>
+    <rect class="node" x="351" y="29" width="160" height="44" rx="7"/>
+    <text x="431" y="57">Subagents</text>
+    <rect class="node" x="29" y="255" width="160" height="44" rx="7"/>
+    <text x="109" y="283">Workspace</text>
+    <rect class="node" x="351" y="255" width="160" height="44" rx="7"/>
+    <text x="431" y="283">Skills</text>
+    <rect class="core" x="185" y="142" width="170" height="44" rx="22"/>
+    <text class="core-text" x="270" y="170">HarnessAgent</text>
+  </g>
+  <g class="port"><circle cx="185" cy="164" r="4"/><circle cx="355" cy="164" r="4"/></g>
+</svg>

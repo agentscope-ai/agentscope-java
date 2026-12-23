@@ -567,9 +567,9 @@ Files written in a sandbox are restored on the next call only from a snapshot.
 ### A background result does not show up
 
 1. Ask where the result is. `task_list` and `task_output` read the task records, and a `COMPLETED` task there means the work is done and waiting to be delivered.
-2. A finished result is attached to the parent's next reasoning step in the same session. If nobody sends another message, nothing triggers that step. Starting a turn without a request needs a `WakeupDispatcher` wired by the application, see [Subagent](/dev/en/docs/harness/subagent#what-the-application-has-to-provide).
+2. To wake an idle parent on completion, check the task’s `wake_on_completion` option, host callback permissions, `MessageBus` and `WakeupDispatcher`. The dispatcher skips the wakeup when the parent has already consumed the result. See [Subagents](/dev/en/docs/harness/subagent#sync-or-background).
 3. Check that the next request uses the same `agentId`, `sessionId` and file isolation directory as the one that started the task. Records are stored per parent agent and session.
-4. A task that stays `RUNNING` after the replica that ran it was restarted has lost its executor. It is marked `FAILED` after about ten minutes without a heartbeat and is not restarted. Work that must continue through restarts belongs in a [Durable Job](/dev/en/docs/durable/super-agent/jobs#detached-jobs).
+4. A task that stays `RUNNING` after the replica that ran it was restarted has lost its executor. It is marked `FAILED` after about ten minutes without a heartbeat and is not restarted. Work that must continue through restarts belongs in a [Durable Job](/dev/en/docs/durable/applications/super-agent).
 
 ## Related pages
 

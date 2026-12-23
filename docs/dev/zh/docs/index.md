@@ -63,7 +63,7 @@ AgentScope 通过模型扩展接入不同供应商，你可以按任务选择模
 | 了解一次请求内部发生了什么 | [Harness 架构](/dev/zh/docs/harness/architecture) |
 | 弄清什么存在哪里，重启后或换一个副本后哪些能继续 | [状态与恢复](/dev/zh/docs/harness/state) |
 | 查明模型为什么看不到之前的某个结果 | [模型输入与上下文管理](/dev/zh/docs/harness/context#一份很大的工具结果最后在哪里) |
-| 把工作委派给子 Agent，并收回后台结果 | [子 Agent](/dev/zh/docs/harness/subagent#一次委派的完整过程) |
+| 把工作委派给子 Agent，并收回后台结果 | [子 Agent](/dev/zh/docs/harness/subagent#一个最小例子) |
 | 运行多个副本、为同一会话的请求排序，以及排障 | [上生产](/dev/zh/docs/others/going-to-production) |
 | 把工作作为持久任务运行，支持排队、补充要求、交互和接管 | [Durable](/dev/zh/docs/durable/index)，它运行 `ReActAgent` 或 `HarnessAgent` |
 

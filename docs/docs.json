@@ -47,79 +47,54 @@
                 "tab": "Harness",
                 "groups": [
                   {
-                    "group": "Getting started",
+                    "group": "Harness documentation",
                     "pages": [
-                      "dev/en/docs/index",
-                      "dev/en/docs/quickstart",
-                      "dev/en/docs/harness/tutorial",
-                      "dev/en/docs/harness/architecture"
+                      "dev/en/docs/index"
                     ]
                   },
                   {
-                    "group": "Agent Loop",
+                    "group": "Quick Start",
+                    "pages": [
+                      "dev/en/docs/quickstart"
+                    ]
+                  },
+                  {
+                    "group": "Building Blocks",
                     "pages": [
                       "dev/en/docs/building-blocks/agent",
-                      "dev/en/docs/building-blocks/model",
                       "dev/en/docs/building-blocks/message-and-event",
-                      "dev/en/docs/building-blocks/tool",
                       "dev/en/docs/building-blocks/middleware",
+                      "dev/en/docs/building-blocks/model",
                       {
                         "group": "Permission",
                         "pages": [
                           "dev/en/docs/building-blocks/permission-system",
                           "dev/en/docs/building-blocks/capability-grant"
                         ]
-                      }
+                      },
+                      "dev/en/docs/building-blocks/tool",
+                      "dev/en/docs/building-blocks/context"
                     ]
                   },
                   {
-                    "group": "Context and memory",
+                    "group": "Harness",
                     "pages": [
-                      "dev/en/docs/building-blocks/context",
+                      "dev/en/docs/harness/architecture",
+                      "dev/en/docs/harness/tutorial",
                       "dev/en/docs/harness/context",
                       "dev/en/docs/harness/context-tutorial",
-                      "dev/en/docs/harness/memory"
-                    ]
-                  },
-                  {
-                    "group": "Workspace and execution environment",
-                    "pages": [
                       "dev/en/docs/harness/workspace",
+                      "dev/en/docs/harness/session-log",
+                      "dev/en/docs/harness/state",
+                      "dev/en/docs/harness/memory",
                       "dev/en/docs/harness/filesystem",
-                      "dev/en/docs/harness/sandbox"
-                    ]
-                  },
-                  {
-                    "group": "Skills and planning",
-                    "pages": [
+                      "dev/en/docs/harness/sandbox",
+                      "dev/en/docs/harness/subagent",
                       "dev/en/docs/harness/skill",
                       "dev/en/docs/harness/skill-tutorial",
-                      "dev/en/docs/harness/plan-mode"
-                    ]
-                  },
-                  {
-                    "group": "SubAgent",
-                    "pages": [
-                      "dev/en/docs/harness/subagent",
-                      "dev/en/docs/harness/subagent/define",
-                      "dev/en/docs/harness/subagent/background-tasks",
-                      "dev/en/docs/harness/subagent/reuse",
-                      "dev/en/docs/harness/subagent/remote",
-                      "dev/en/docs/harness/subagent/streaming"
-                    ]
-                  },
-                  {
-                    "group": "Sessions and state",
-                    "pages": [
-                      "dev/en/docs/harness/state",
-                      "dev/en/docs/harness/session-log"
-                    ]
-                  },
-                  {
-                    "group": "Applications and production",
-                    "pages": [
+                      "dev/en/docs/harness/plan-mode",
                       "dev/en/docs/harness/channel",
-                      "dev/en/docs/others/going-to-production"
+                      "dev/en/docs/harness/jev/index"
                     ]
                   },
                   {
@@ -168,82 +143,82 @@
                     "pages": [
                       "dev/en/docs/change-log",
                       "dev/en/docs/others/release-notes",
-                      "dev/en/docs/others/faq",
-                      "dev/en/docs/harness/jev/index"
+                      "dev/en/docs/others/going-to-production",
+                      "dev/en/docs/others/faq"
                     ]
                   }
                 ]
               },
               {
                 "tab": "Durable",
-                "groups": [
+                "pages": [
+                  "dev/en/docs/durable/index",
+                  "dev/en/docs/durable/quickstart",
                   {
-                    "group": "Getting started",
+                    "group": "Core features",
                     "pages": [
-                      "dev/en/docs/durable/index",
-                      "dev/en/docs/durable/quickstart",
-                      "dev/en/docs/durable/integrate",
-                      "dev/en/docs/durable/concepts"
+                      "dev/en/docs/durable/features/durable-execution",
+                      "dev/en/docs/durable/features/interruption-recovery",
+                      "dev/en/docs/durable/features/session-events",
+                      "dev/en/docs/durable/features/tool-execution",
+                      "dev/en/docs/durable/features/multi-client",
+                      "dev/en/docs/durable/features/context-compaction",
+                      "dev/en/docs/durable/features/quotas-and-usage"
                     ]
                   },
                   {
-                    "group": "Core concepts",
+                    "group": "Framework adapters",
                     "pages": [
-                      "dev/en/docs/durable/core/execution-model",
-                      "dev/en/docs/durable/core/public-api"
+                      "dev/en/docs/durable/adapters/agentscope",
+                      "dev/en/docs/durable/adapters/spring-ai",
+                      "dev/en/docs/durable/adapters/spring-ai-alibaba",
+                      "dev/en/docs/durable/adapters/langchain4j"
                     ]
                   },
                   {
-                    "group": "Task management",
+                    "group": "Production deployment",
                     "pages": [
-                      "dev/en/docs/durable/core/turn-controls",
-                      "dev/en/docs/durable/core/interactions",
-                      "dev/en/docs/durable/core/events"
+                      "dev/en/docs/durable/deployment/in-process",
+                      "dev/en/docs/durable/deployment/brain-and-hands",
+                      "dev/en/docs/durable/deployment/sse-and-mq"
                     ]
                   },
                   {
-                    "group": "Durable execution",
+                    "group": "Application scenarios",
                     "pages": [
-                      "dev/en/docs/durable/core/model-execution",
-                      "dev/en/docs/durable/core/async-tools",
-                      "dev/en/docs/durable/core/tool-bindings",
-                      "dev/en/docs/durable/core/checkpoints",
-                      "dev/en/docs/durable/core/retry"
+                      {
+                        "group": "Managed Agents",
+                        "pages": [
+                          "dev/en/docs/durable/applications/managed-agents",
+                          "dev/en/docs/durable/applications/managed-agents/quickstart",
+                        "dev/en/docs/durable/applications/managed-agents/resources",
+                          "dev/en/docs/durable/applications/managed-agents/sessions",
+                          "dev/en/docs/durable/applications/managed-agents/custom-service"
+                        ]
+                      },
+                      {
+                        "group": "Personal Agent",
+                        "pages": [
+                          "dev/en/docs/durable/applications/personal-agent",
+                          "dev/en/docs/durable/applications/personal-agent/local",
+                          "dev/en/docs/durable/applications/personal-agent/collaboration",
+                          "dev/en/docs/durable/applications/personal-agent/sdk",
+                          "dev/en/docs/durable/applications/personal-agent/build-client"
+                        ]
+                      },
+                      "dev/en/docs/durable/applications/super-agent"
                     ]
                   },
                   {
-                    "group": "Super Agent",
+                    "group": "How it works",
                     "pages": [
-                      "dev/en/docs/durable/super-agent/index",
-                      "dev/en/docs/durable/super-agent/tutorial",
-                      "dev/en/docs/durable/examples/support-ticket",
-                      "dev/en/docs/durable/super-agent/orchestration",
-                      "dev/en/docs/durable/super-agent/jobs",
-                      "dev/en/docs/durable/super-agent/remote-workers"
-                    ]
-                  },
-                  {
-                    "group": "Deployment architecture",
-                    "pages": [
-                      "dev/en/docs/durable/deployment",
-                      "dev/en/docs/durable/deploy/local",
-                      "dev/en/docs/durable/deploy/http",
-                      "dev/en/docs/durable/deploy/rocketmq",
-                      "dev/en/docs/durable/deploy/storage",
-                      "dev/en/docs/durable/deploy/embedding"
-                    ]
-                  },
-                  {
-                    "group": "Failure recovery",
-                    "pages": [
-                      "dev/en/docs/durable/recovery",
-                      "dev/en/docs/durable/failover"
-                    ]
-                  },
-                  {
-                    "group": "Examples and reference",
-                    "pages": [
-                      "dev/en/docs/durable/examples/catalog"
+                      "dev/en/docs/durable/internals/checkpoints",
+                      "dev/en/docs/durable/internals/commits-and-leases",
+                      "dev/en/docs/durable/internals/turn-scheduling",
+                      "dev/en/docs/durable/internals/model-recovery",
+                      "dev/en/docs/durable/internals/tool-recovery",
+                      "dev/en/docs/durable/internals/brain-and-hands",
+                      "dev/en/docs/durable/internals/rocketmq-routing"
                     ]
                   }
                 ]
@@ -323,6 +298,7 @@
                       "dev/en/integration/protocol/overview",
                       "dev/en/integration/protocol/a2a",
                       "dev/en/integration/protocol/agui",
+                      "dev/en/integration/protocol/a2ui",
                       "dev/en/integration/protocol/agent-protocol"
                     ]
                   },
@@ -435,79 +411,50 @@
                 "tab": "Harness",
                 "groups": [
                   {
-                    "group": "Getting started",
+                    "group": "Harness documentation",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/index",
-                      "v2.1.0-beta2/en/docs/quickstart",
-                      "v2.1.0-beta2/en/docs/harness/tutorial",
-                      "v2.1.0-beta2/en/docs/harness/architecture"
+                      "v2.1.0-beta2/en/docs/index"
                     ]
                   },
                   {
-                    "group": "Agent Loop",
+                    "group": "Quick Start",
+                    "pages": [
+                      "v2.1.0-beta2/en/docs/quickstart"
+                    ]
+                  },
+                  {
+                    "group": "Building Blocks",
                     "pages": [
                       "v2.1.0-beta2/en/docs/building-blocks/agent",
-                      "v2.1.0-beta2/en/docs/building-blocks/model",
                       "v2.1.0-beta2/en/docs/building-blocks/message-and-event",
-                      "v2.1.0-beta2/en/docs/building-blocks/tool",
                       "v2.1.0-beta2/en/docs/building-blocks/middleware",
+                      "v2.1.0-beta2/en/docs/building-blocks/model",
                       {
                         "group": "Permission",
                         "pages": [
                           "v2.1.0-beta2/en/docs/building-blocks/permission-system",
                           "v2.1.0-beta2/en/docs/building-blocks/capability-grant"
                         ]
-                      }
+                      },
+                      "v2.1.0-beta2/en/docs/building-blocks/tool",
+                      "v2.1.0-beta2/en/docs/building-blocks/context"
                     ]
                   },
                   {
-                    "group": "Context and memory",
+                    "group": "Harness",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/building-blocks/context",
+                      "v2.1.0-beta2/en/docs/harness/architecture",
                       "v2.1.0-beta2/en/docs/harness/context",
-                      "v2.1.0-beta2/en/docs/harness/context-tutorial",
-                      "v2.1.0-beta2/en/docs/harness/memory"
-                    ]
-                  },
-                  {
-                    "group": "Workspace and execution environment",
-                    "pages": [
                       "v2.1.0-beta2/en/docs/harness/workspace",
+                      "v2.1.0-beta2/en/docs/harness/session-log",
+                      "v2.1.0-beta2/en/docs/harness/memory",
                       "v2.1.0-beta2/en/docs/harness/filesystem",
-                      "v2.1.0-beta2/en/docs/harness/sandbox"
-                    ]
-                  },
-                  {
-                    "group": "Skills and planning",
-                    "pages": [
-                      "v2.1.0-beta2/en/docs/harness/skill",
-                      "v2.1.0-beta2/en/docs/harness/skill-tutorial",
-                      "v2.1.0-beta2/en/docs/harness/plan-mode"
-                    ]
-                  },
-                  {
-                    "group": "SubAgent",
-                    "pages": [
+                      "v2.1.0-beta2/en/docs/harness/sandbox",
                       "v2.1.0-beta2/en/docs/harness/subagent",
-                      "v2.1.0-beta2/en/docs/harness/subagent/define",
-                      "v2.1.0-beta2/en/docs/harness/subagent/background-tasks",
-                      "v2.1.0-beta2/en/docs/harness/subagent/reuse",
-                      "v2.1.0-beta2/en/docs/harness/subagent/remote",
-                      "v2.1.0-beta2/en/docs/harness/subagent/streaming"
-                    ]
-                  },
-                  {
-                    "group": "Sessions and state",
-                    "pages": [
-                      "v2.1.0-beta2/en/docs/harness/state",
-                      "v2.1.0-beta2/en/docs/harness/session-log"
-                    ]
-                  },
-                  {
-                    "group": "Applications and production",
-                    "pages": [
+                      "v2.1.0-beta2/en/docs/harness/skill",
+                      "v2.1.0-beta2/en/docs/harness/plan-mode",
                       "v2.1.0-beta2/en/docs/harness/channel",
-                      "v2.1.0-beta2/en/docs/others/going-to-production"
+                      "v2.1.0-beta2/en/docs/harness/jev/index"
                     ]
                   },
                   {
@@ -556,8 +503,8 @@
                     "pages": [
                       "v2.1.0-beta2/en/docs/change-log",
                       "v2.1.0-beta2/en/docs/others/release-notes",
-                      "v2.1.0-beta2/en/docs/others/faq",
-                      "v2.1.0-beta2/en/docs/harness/jev/index"
+                      "v2.1.0-beta2/en/docs/others/going-to-production",
+                      "v2.1.0-beta2/en/docs/others/faq"
                     ]
                   }
                 ]
@@ -569,42 +516,27 @@
                     "group": "Getting started",
                     "pages": [
                       "v2.1.0-beta2/en/docs/durable/index",
-                      "v2.1.0-beta2/en/docs/durable/quickstart",
-                      "v2.1.0-beta2/en/docs/durable/integrate",
-                      "v2.1.0-beta2/en/docs/durable/concepts"
+                      "v2.1.0-beta2/en/docs/durable/quickstart"
                     ]
                   },
                   {
-                    "group": "Core concepts",
+                    "group": "Core features",
                     "pages": [
                       "v2.1.0-beta2/en/docs/durable/core/execution-model",
-                      "v2.1.0-beta2/en/docs/durable/core/public-api"
-                    ]
-                  },
-                  {
-                    "group": "Task management",
-                    "pages": [
                       "v2.1.0-beta2/en/docs/durable/core/turn-controls",
                       "v2.1.0-beta2/en/docs/durable/core/interactions",
-                      "v2.1.0-beta2/en/docs/durable/core/events"
-                    ]
-                  },
-                  {
-                    "group": "Durable execution",
-                    "pages": [
-                      "v2.1.0-beta2/en/docs/durable/core/model-execution",
+                      "v2.1.0-beta2/en/docs/durable/core/events",
                       "v2.1.0-beta2/en/docs/durable/core/async-tools",
                       "v2.1.0-beta2/en/docs/durable/core/tool-bindings",
                       "v2.1.0-beta2/en/docs/durable/core/checkpoints",
+                      "v2.1.0-beta2/en/docs/durable/core/model-execution",
+                      "v2.1.0-beta2/en/docs/durable/core/public-api",
                       "v2.1.0-beta2/en/docs/durable/core/retry"
                     ]
                   },
                   {
                     "group": "Super Agent",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/durable/super-agent/index",
-                      "v2.1.0-beta2/en/docs/durable/super-agent/tutorial",
-                      "v2.1.0-beta2/en/docs/durable/examples/support-ticket",
                       "v2.1.0-beta2/en/docs/durable/super-agent/orchestration",
                       "v2.1.0-beta2/en/docs/durable/super-agent/jobs",
                       "v2.1.0-beta2/en/docs/durable/super-agent/remote-workers"
@@ -624,13 +556,13 @@
                   {
                     "group": "Failure recovery",
                     "pages": [
-                      "v2.1.0-beta2/en/docs/durable/recovery",
-                      "v2.1.0-beta2/en/docs/durable/failover"
+                      "v2.1.0-beta2/en/docs/durable/recovery"
                     ]
                   },
                   {
-                    "group": "Examples and reference",
+                    "group": "Example applications",
                     "pages": [
+                      "v2.1.0-beta2/en/docs/durable/examples/support-ticket",
                       "v2.1.0-beta2/en/docs/durable/examples/catalog"
                     ]
                   }
@@ -3672,79 +3604,54 @@
                 "tab": "Harness",
                 "groups": [
                   {
-                    "group": "入门",
+                    "group": "Harness 文档",
                     "pages": [
-                      "dev/zh/docs/index",
-                      "dev/zh/docs/quickstart",
-                      "dev/zh/docs/harness/tutorial",
-                      "dev/zh/docs/harness/architecture"
+                      "dev/zh/docs/index"
                     ]
                   },
                   {
-                    "group": "Agent Loop",
+                    "group": "快速开始",
+                    "pages": [
+                      "dev/zh/docs/quickstart"
+                    ]
+                  },
+                  {
+                    "group": "核心组件",
                     "pages": [
                       "dev/zh/docs/building-blocks/agent",
-                      "dev/zh/docs/building-blocks/model",
                       "dev/zh/docs/building-blocks/message-and-event",
-                      "dev/zh/docs/building-blocks/tool",
                       "dev/zh/docs/building-blocks/middleware",
+                      "dev/zh/docs/building-blocks/model",
                       {
                         "group": "Permission",
                         "pages": [
                           "dev/zh/docs/building-blocks/permission-system",
                           "dev/zh/docs/building-blocks/capability-grant"
                         ]
-                      }
+                      },
+                      "dev/zh/docs/building-blocks/tool",
+                      "dev/zh/docs/building-blocks/context"
                     ]
                   },
                   {
-                    "group": "上下文与记忆",
+                    "group": "Harness",
                     "pages": [
-                      "dev/zh/docs/building-blocks/context",
+                      "dev/zh/docs/harness/architecture",
+                      "dev/zh/docs/harness/tutorial",
                       "dev/zh/docs/harness/context",
                       "dev/zh/docs/harness/context-tutorial",
-                      "dev/zh/docs/harness/memory"
-                    ]
-                  },
-                  {
-                    "group": "工作区与执行环境",
-                    "pages": [
                       "dev/zh/docs/harness/workspace",
+                      "dev/zh/docs/harness/session-log",
+                      "dev/zh/docs/harness/state",
+                      "dev/zh/docs/harness/memory",
                       "dev/zh/docs/harness/filesystem",
-                      "dev/zh/docs/harness/sandbox"
-                    ]
-                  },
-                  {
-                    "group": "Skills 与规划",
-                    "pages": [
+                      "dev/zh/docs/harness/sandbox",
+                      "dev/zh/docs/harness/subagent",
                       "dev/zh/docs/harness/skill",
                       "dev/zh/docs/harness/skill-tutorial",
-                      "dev/zh/docs/harness/plan-mode"
-                    ]
-                  },
-                  {
-                    "group": "SubAgent",
-                    "pages": [
-                      "dev/zh/docs/harness/subagent",
-                      "dev/zh/docs/harness/subagent/define",
-                      "dev/zh/docs/harness/subagent/background-tasks",
-                      "dev/zh/docs/harness/subagent/reuse",
-                      "dev/zh/docs/harness/subagent/remote",
-                      "dev/zh/docs/harness/subagent/streaming"
-                    ]
-                  },
-                  {
-                    "group": "会话与状态",
-                    "pages": [
-                      "dev/zh/docs/harness/state",
-                      "dev/zh/docs/harness/session-log"
-                    ]
-                  },
-                  {
-                    "group": "应用与生产",
-                    "pages": [
+                      "dev/zh/docs/harness/plan-mode",
                       "dev/zh/docs/harness/channel",
-                      "dev/zh/docs/others/going-to-production"
+                      "dev/zh/docs/harness/jev/index"
                     ]
                   },
                   {
@@ -3793,82 +3700,82 @@
                     "pages": [
                       "dev/zh/docs/change-log",
                       "dev/zh/docs/others/release-notes",
-                      "dev/zh/docs/others/faq",
-                      "dev/zh/docs/harness/jev/index"
+                      "dev/zh/docs/others/going-to-production",
+                      "dev/zh/docs/others/faq"
                     ]
                   }
                 ]
               },
               {
                 "tab": "Durable",
-                "groups": [
+                "pages": [
+                  "dev/zh/docs/durable/index",
+                  "dev/zh/docs/durable/quickstart",
                   {
-                    "group": "入门",
+                    "group": "核心功能",
                     "pages": [
-                      "dev/zh/docs/durable/index",
-                      "dev/zh/docs/durable/quickstart",
-                      "dev/zh/docs/durable/integrate",
-                      "dev/zh/docs/durable/concepts"
+                      "dev/zh/docs/durable/features/durable-execution",
+                      "dev/zh/docs/durable/features/interruption-recovery",
+                      "dev/zh/docs/durable/features/session-events",
+                      "dev/zh/docs/durable/features/tool-execution",
+                      "dev/zh/docs/durable/features/multi-client",
+                      "dev/zh/docs/durable/features/context-compaction",
+                      "dev/zh/docs/durable/features/quotas-and-usage"
                     ]
                   },
                   {
-                    "group": "核心概念",
+                    "group": "框架适配",
                     "pages": [
-                      "dev/zh/docs/durable/core/execution-model",
-                      "dev/zh/docs/durable/core/public-api"
+                      "dev/zh/docs/durable/adapters/agentscope",
+                      "dev/zh/docs/durable/adapters/spring-ai",
+                      "dev/zh/docs/durable/adapters/spring-ai-alibaba",
+                      "dev/zh/docs/durable/adapters/langchain4j"
                     ]
                   },
                   {
-                    "group": "任务管理",
+                    "group": "生产部署架构",
                     "pages": [
-                      "dev/zh/docs/durable/core/turn-controls",
-                      "dev/zh/docs/durable/core/interactions",
-                      "dev/zh/docs/durable/core/events"
+                      "dev/zh/docs/durable/deployment/in-process",
+                      "dev/zh/docs/durable/deployment/brain-and-hands",
+                      "dev/zh/docs/durable/deployment/sse-and-mq"
                     ]
                   },
                   {
-                    "group": "持久执行",
+                    "group": "应用场景",
                     "pages": [
-                      "dev/zh/docs/durable/core/model-execution",
-                      "dev/zh/docs/durable/core/async-tools",
-                      "dev/zh/docs/durable/core/tool-bindings",
-                      "dev/zh/docs/durable/core/checkpoints",
-                      "dev/zh/docs/durable/core/retry"
+                      {
+                        "group": "Managed Agents",
+                        "pages": [
+                          "dev/zh/docs/durable/applications/managed-agents",
+                          "dev/zh/docs/durable/applications/managed-agents/quickstart",
+                        "dev/zh/docs/durable/applications/managed-agents/resources",
+                          "dev/zh/docs/durable/applications/managed-agents/sessions",
+                          "dev/zh/docs/durable/applications/managed-agents/custom-service"
+                        ]
+                      },
+                      {
+                        "group": "Personal Agent",
+                        "pages": [
+                          "dev/zh/docs/durable/applications/personal-agent",
+                          "dev/zh/docs/durable/applications/personal-agent/local",
+                          "dev/zh/docs/durable/applications/personal-agent/collaboration",
+                          "dev/zh/docs/durable/applications/personal-agent/sdk",
+                          "dev/zh/docs/durable/applications/personal-agent/build-client"
+                        ]
+                      },
+                      "dev/zh/docs/durable/applications/super-agent"
                     ]
                   },
                   {
-                    "group": "Super Agent",
+                    "group": "工作原理",
                     "pages": [
-                      "dev/zh/docs/durable/super-agent/index",
-                      "dev/zh/docs/durable/super-agent/tutorial",
-                      "dev/zh/docs/durable/examples/support-ticket",
-                      "dev/zh/docs/durable/super-agent/orchestration",
-                      "dev/zh/docs/durable/super-agent/jobs",
-                      "dev/zh/docs/durable/super-agent/remote-workers"
-                    ]
-                  },
-                  {
-                    "group": "部署架构",
-                    "pages": [
-                      "dev/zh/docs/durable/deployment",
-                      "dev/zh/docs/durable/deploy/local",
-                      "dev/zh/docs/durable/deploy/http",
-                      "dev/zh/docs/durable/deploy/rocketmq",
-                      "dev/zh/docs/durable/deploy/storage",
-                      "dev/zh/docs/durable/deploy/embedding"
-                    ]
-                  },
-                  {
-                    "group": "故障恢复",
-                    "pages": [
-                      "dev/zh/docs/durable/recovery",
-                      "dev/zh/docs/durable/failover"
-                    ]
-                  },
-                  {
-                    "group": "示例与参考",
-                    "pages": [
-                      "dev/zh/docs/durable/examples/catalog"
+                      "dev/zh/docs/durable/internals/checkpoints",
+                      "dev/zh/docs/durable/internals/commits-and-leases",
+                      "dev/zh/docs/durable/internals/turn-scheduling",
+                      "dev/zh/docs/durable/internals/model-recovery",
+                      "dev/zh/docs/durable/internals/tool-recovery",
+                      "dev/zh/docs/durable/internals/brain-and-hands",
+                      "dev/zh/docs/durable/internals/rocketmq-routing"
                     ]
                   }
                 ]
@@ -3948,6 +3855,7 @@
                       "dev/zh/integration/protocol/overview",
                       "dev/zh/integration/protocol/a2a",
                       "dev/zh/integration/protocol/agui",
+                      "dev/zh/integration/protocol/a2ui",
                       "dev/zh/integration/protocol/agent-protocol"
                     ]
                   },
@@ -4060,79 +3968,50 @@
                 "tab": "Harness",
                 "groups": [
                   {
-                    "group": "入门",
+                    "group": "Harness 文档",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/index",
-                      "v2.1.0-beta2/zh/docs/quickstart",
-                      "v2.1.0-beta2/zh/docs/harness/tutorial",
-                      "v2.1.0-beta2/zh/docs/harness/architecture"
+                      "v2.1.0-beta2/zh/docs/index"
                     ]
                   },
                   {
-                    "group": "Agent Loop",
+                    "group": "快速开始",
+                    "pages": [
+                      "v2.1.0-beta2/zh/docs/quickstart"
+                    ]
+                  },
+                  {
+                    "group": "核心组件",
                     "pages": [
                       "v2.1.0-beta2/zh/docs/building-blocks/agent",
-                      "v2.1.0-beta2/zh/docs/building-blocks/model",
                       "v2.1.0-beta2/zh/docs/building-blocks/message-and-event",
-                      "v2.1.0-beta2/zh/docs/building-blocks/tool",
                       "v2.1.0-beta2/zh/docs/building-blocks/middleware",
+                      "v2.1.0-beta2/zh/docs/building-blocks/model",
                       {
                         "group": "Permission",
                         "pages": [
                           "v2.1.0-beta2/zh/docs/building-blocks/permission-system",
                           "v2.1.0-beta2/zh/docs/building-blocks/capability-grant"
                         ]
-                      }
+                      },
+                      "v2.1.0-beta2/zh/docs/building-blocks/tool",
+                      "v2.1.0-beta2/zh/docs/building-blocks/context"
                     ]
                   },
                   {
-                    "group": "上下文与记忆",
+                    "group": "Harness",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/building-blocks/context",
+                      "v2.1.0-beta2/zh/docs/harness/architecture",
                       "v2.1.0-beta2/zh/docs/harness/context",
-                      "v2.1.0-beta2/zh/docs/harness/context-tutorial",
-                      "v2.1.0-beta2/zh/docs/harness/memory"
-                    ]
-                  },
-                  {
-                    "group": "工作区与执行环境",
-                    "pages": [
                       "v2.1.0-beta2/zh/docs/harness/workspace",
+                      "v2.1.0-beta2/zh/docs/harness/session-log",
+                      "v2.1.0-beta2/zh/docs/harness/memory",
                       "v2.1.0-beta2/zh/docs/harness/filesystem",
-                      "v2.1.0-beta2/zh/docs/harness/sandbox"
-                    ]
-                  },
-                  {
-                    "group": "Skills 与规划",
-                    "pages": [
-                      "v2.1.0-beta2/zh/docs/harness/skill",
-                      "v2.1.0-beta2/zh/docs/harness/skill-tutorial",
-                      "v2.1.0-beta2/zh/docs/harness/plan-mode"
-                    ]
-                  },
-                  {
-                    "group": "SubAgent",
-                    "pages": [
+                      "v2.1.0-beta2/zh/docs/harness/sandbox",
                       "v2.1.0-beta2/zh/docs/harness/subagent",
-                      "v2.1.0-beta2/zh/docs/harness/subagent/define",
-                      "v2.1.0-beta2/zh/docs/harness/subagent/background-tasks",
-                      "v2.1.0-beta2/zh/docs/harness/subagent/reuse",
-                      "v2.1.0-beta2/zh/docs/harness/subagent/remote",
-                      "v2.1.0-beta2/zh/docs/harness/subagent/streaming"
-                    ]
-                  },
-                  {
-                    "group": "会话与状态",
-                    "pages": [
-                      "v2.1.0-beta2/zh/docs/harness/state",
-                      "v2.1.0-beta2/zh/docs/harness/session-log"
-                    ]
-                  },
-                  {
-                    "group": "应用与生产",
-                    "pages": [
+                      "v2.1.0-beta2/zh/docs/harness/skill",
+                      "v2.1.0-beta2/zh/docs/harness/plan-mode",
                       "v2.1.0-beta2/zh/docs/harness/channel",
-                      "v2.1.0-beta2/zh/docs/others/going-to-production"
+                      "v2.1.0-beta2/zh/docs/harness/jev/index"
                     ]
                   },
                   {
@@ -4181,8 +4060,8 @@
                     "pages": [
                       "v2.1.0-beta2/zh/docs/change-log",
                       "v2.1.0-beta2/zh/docs/others/release-notes",
-                      "v2.1.0-beta2/zh/docs/others/faq",
-                      "v2.1.0-beta2/zh/docs/harness/jev/index"
+                      "v2.1.0-beta2/zh/docs/others/going-to-production",
+                      "v2.1.0-beta2/zh/docs/others/faq"
                     ]
                   }
                 ]
@@ -4194,42 +4073,27 @@
                     "group": "入门",
                     "pages": [
                       "v2.1.0-beta2/zh/docs/durable/index",
-                      "v2.1.0-beta2/zh/docs/durable/quickstart",
-                      "v2.1.0-beta2/zh/docs/durable/integrate",
-                      "v2.1.0-beta2/zh/docs/durable/concepts"
+                      "v2.1.0-beta2/zh/docs/durable/quickstart"
                     ]
                   },
                   {
-                    "group": "核心概念",
+                    "group": "核心功能",
                     "pages": [
                       "v2.1.0-beta2/zh/docs/durable/core/execution-model",
-                      "v2.1.0-beta2/zh/docs/durable/core/public-api"
-                    ]
-                  },
-                  {
-                    "group": "任务管理",
-                    "pages": [
                       "v2.1.0-beta2/zh/docs/durable/core/turn-controls",
                       "v2.1.0-beta2/zh/docs/durable/core/interactions",
-                      "v2.1.0-beta2/zh/docs/durable/core/events"
-                    ]
-                  },
-                  {
-                    "group": "持久执行",
-                    "pages": [
-                      "v2.1.0-beta2/zh/docs/durable/core/model-execution",
+                      "v2.1.0-beta2/zh/docs/durable/core/events",
                       "v2.1.0-beta2/zh/docs/durable/core/async-tools",
                       "v2.1.0-beta2/zh/docs/durable/core/tool-bindings",
                       "v2.1.0-beta2/zh/docs/durable/core/checkpoints",
+                      "v2.1.0-beta2/zh/docs/durable/core/model-execution",
+                      "v2.1.0-beta2/zh/docs/durable/core/public-api",
                       "v2.1.0-beta2/zh/docs/durable/core/retry"
                     ]
                   },
                   {
                     "group": "Super Agent",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/durable/super-agent/index",
-                      "v2.1.0-beta2/zh/docs/durable/super-agent/tutorial",
-                      "v2.1.0-beta2/zh/docs/durable/examples/support-ticket",
                       "v2.1.0-beta2/zh/docs/durable/super-agent/orchestration",
                       "v2.1.0-beta2/zh/docs/durable/super-agent/jobs",
                       "v2.1.0-beta2/zh/docs/durable/super-agent/remote-workers"
@@ -4249,13 +4113,13 @@
                   {
                     "group": "故障恢复",
                     "pages": [
-                      "v2.1.0-beta2/zh/docs/durable/recovery",
-                      "v2.1.0-beta2/zh/docs/durable/failover"
+                      "v2.1.0-beta2/zh/docs/durable/recovery"
                     ]
                   },
                   {
-                    "group": "示例与参考",
+                    "group": "示例应用",
                     "pages": [
+                      "v2.1.0-beta2/zh/docs/durable/examples/support-ticket",
                       "v2.1.0-beta2/zh/docs/durable/examples/catalog"
                     ]
                   }
@@ -7411,7 +7275,7 @@
     },
     {
       "source": "/dev/en/docs/harness/durable-deployment",
-      "destination": "/dev/en/docs/durable/deployment",
+      "destination": "/dev/en/docs/durable/deployment/in-process",
       "permanent": true
     },
     {
@@ -7431,7 +7295,7 @@
     },
     {
       "source": "/dev/zh/docs/harness/durable-deployment",
-      "destination": "/dev/zh/docs/durable/deployment",
+      "destination": "/dev/zh/docs/durable/deployment/in-process",
       "permanent": true
     },
     {
@@ -12168,6 +12032,236 @@
     {
       "source": "/v2/zh/blogs/best-practices/session-chat.html",
       "destination": "/dev/zh/blogs/best-practices/session-chat",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/execution-model",
+      "destination": "/dev/en/docs/durable/features/durable-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/interactions",
+      "destination": "/dev/en/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/retry",
+      "destination": "/dev/en/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/recovery",
+      "destination": "/dev/en/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/features/spring-ai",
+      "destination": "/dev/en/docs/durable/adapters/spring-ai",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/turn-controls",
+      "destination": "/dev/en/docs/durable/features/multi-client",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/events",
+      "destination": "/dev/en/docs/durable/features/session-events",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/model-execution",
+      "destination": "/dev/en/docs/durable/features/quotas-and-usage",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/async-tools",
+      "destination": "/dev/en/docs/durable/features/tool-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/tool-bindings",
+      "destination": "/dev/en/docs/durable/features/tool-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/public-api",
+      "destination": "/dev/en/docs/durable/applications/managed-agents",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/core/checkpoints",
+      "destination": "/dev/en/docs/durable/internals/checkpoints",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deploy/embedding",
+      "destination": "/dev/en/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deploy/local",
+      "destination": "/dev/en/docs/durable/features/durable-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deployment",
+      "destination": "/dev/en/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deploy/http",
+      "destination": "/dev/en/docs/durable/deployment/sse-and-mq#worker-initiated-sse",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deploy/rocketmq",
+      "destination": "/dev/en/docs/durable/deployment/sse-and-mq#rocketmq-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/deploy/storage",
+      "destination": "/dev/en/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/super-agent/orchestration",
+      "destination": "/dev/en/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/super-agent/jobs",
+      "destination": "/dev/en/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/super-agent/remote-workers",
+      "destination": "/dev/en/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/examples/support-ticket",
+      "destination": "/dev/en/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/en/docs/durable/examples/catalog",
+      "destination": "/dev/en/docs/durable/deployment/brain-and-hands",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/execution-model",
+      "destination": "/dev/zh/docs/durable/features/durable-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/interactions",
+      "destination": "/dev/zh/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/retry",
+      "destination": "/dev/zh/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/recovery",
+      "destination": "/dev/zh/docs/durable/features/interruption-recovery",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/features/spring-ai",
+      "destination": "/dev/zh/docs/durable/adapters/spring-ai",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/turn-controls",
+      "destination": "/dev/zh/docs/durable/features/multi-client",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/events",
+      "destination": "/dev/zh/docs/durable/features/session-events",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/model-execution",
+      "destination": "/dev/zh/docs/durable/features/quotas-and-usage",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/async-tools",
+      "destination": "/dev/zh/docs/durable/features/tool-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/tool-bindings",
+      "destination": "/dev/zh/docs/durable/features/tool-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/public-api",
+      "destination": "/dev/zh/docs/durable/applications/managed-agents",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/core/checkpoints",
+      "destination": "/dev/zh/docs/durable/internals/checkpoints",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deploy/embedding",
+      "destination": "/dev/zh/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deploy/local",
+      "destination": "/dev/zh/docs/durable/features/durable-execution",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deployment",
+      "destination": "/dev/zh/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deploy/http",
+      "destination": "/dev/zh/docs/durable/deployment/sse-and-mq#worker-主动连接的-sse",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deploy/rocketmq",
+      "destination": "/dev/zh/docs/durable/deployment/sse-and-mq#rocketmq-执行",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/deploy/storage",
+      "destination": "/dev/zh/docs/durable/deployment/in-process",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/super-agent/orchestration",
+      "destination": "/dev/zh/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/super-agent/jobs",
+      "destination": "/dev/zh/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/super-agent/remote-workers",
+      "destination": "/dev/zh/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/examples/support-ticket",
+      "destination": "/dev/zh/docs/durable/applications/super-agent",
+      "permanent": true
+    },
+    {
+      "source": "/dev/zh/docs/durable/examples/catalog",
+      "destination": "/dev/zh/docs/durable/deployment/brain-and-hands",
       "permanent": true
     }
   ]

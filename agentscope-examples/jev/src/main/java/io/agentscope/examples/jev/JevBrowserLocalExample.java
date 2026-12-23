@@ -44,28 +44,32 @@ import reactor.core.publisher.Mono;
 
 /** Explicit real Chromium opt-in. Scripted decisions by default; real backends require flags. */
 public final class JevBrowserLocalExample {
+    private static final String USAGE =
+            "--browser PATH [--vision] [--live-jev MODEL] or --browser PATH --live-qwen MODEL"
+                    + " ENDPOINT";
+
     private JevBrowserLocalExample() {}
 
     public static void main(String[] args) throws Exception {
-        if ((args.length != 2 && args.length != 4 && args.length != 5)
-                || !args[0].equals("--browser"))
-            throw new IllegalArgumentException(
-                    "--browser PATH [--live-jev MODEL | --live-qwen MODEL ENDPOINT]");
+        if (args.length < 2 || !args[0].equals("--browser"))
+            throw new IllegalArgumentException(USAGE);
+        boolean vision = args.length > 2 && args[2].equals("--vision");
+        int next = vision ? 3 : 2;
         Function<SystemOneRequest, Mono<SystemOneResult>> caller =
                 JevBrowserExample::syntheticAnswers;
-        if (args.length > 2) {
-            if (args.length == 4 && args[2].equals("--live-jev"))
+        if (args.length > next) {
+            if (args.length == next + 2 && args[next].equals("--live-jev"))
                 caller =
                         JevClient.builder()
                                         .apiKey(System.getenv("TYPESAFE_API_KEY"))
-                                        .model(args[3])
+                                        .model(args[next + 1])
                                         .timeout(Duration.ofSeconds(20))
                                         .retryPolicy(new JevRetryPolicy(0, Duration.ofMillis(1)))
                                         .build()
                                 ::systemOne;
-            else if (args.length == 5 && args[2].equals("--live-qwen"))
+            else if (!vision && args.length == 5 && args[2].equals("--live-qwen"))
                 caller = JevTraceBenchmark.qwenBackend(args[3], URI.create(args[4]));
-            else throw new IllegalArgumentException("explicit live backend required");
+            else throw new IllegalArgumentException(USAGE);
         }
         var backend = caller;
         var usage = new CopyOnWriteArrayList<Usage>();
@@ -125,6 +129,10 @@ public final class JevBrowserLocalExample {
                                         return delegate.observe();
                                     }
 
+                                    public Mono<Viewport> capture(Snapshot expected) {
+                                        return delegate.capture(expected);
+                                    }
+
                                     public Mono<Receipt> execute(Permit p, Snapshot s, Action a) {
                                         return delegate.execute(p, s, a)
                                                 .doOnNext(
@@ -142,14 +150,15 @@ public final class JevBrowserLocalExample {
                             },
                             JevBrowserExample::verify);
             long started = System.nanoTime();
-            var result = JevBrowserExample.run(source, measured, actions, closures);
+            var result = JevBrowserExample.run(source, measured, actions, closures, vision);
             double elapsed = (System.nanoTime() - started) / 1e6;
             if (result.browserActions() != 1 || result.closedSessions() != 1)
                 throw new IllegalStateException("real browser lifecycle failed: " + result);
             System.out.println(
                     "Real isolated browser and Agent; local read-only pages, scripted generation,"
                             + " judgment="
-                            + (args.length == 2 ? "offline" : args[2]));
+                            + (args.length == next ? "offline" : args[next])
+                            + (vision ? ", vision=true" : ""));
             System.out.println(result);
             System.out.println(
                     "elapsedMillis="

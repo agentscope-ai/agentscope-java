@@ -44,7 +44,7 @@ Files are separated by user and conversations by session. Two sessions of the sa
 
 ### When a call saves
 
-A call does not save only at the end. The journal is committed at each point where losing the record would make the next step unsafe: before a model request is sent, when its reply is complete, before a tool is dispatched and when its result is known. Events between those points, such as step markers, are buffered for up to one second and ride along with the next commit. [Harness architecture](/dev/en/docs/harness/architecture#follow-one-request) marks these points on the request flow.
+A call does not save only at the end. The journal is committed at each point where losing the record would make the next step unsafe: before a model request is sent, when its reply is complete, before a tool is dispatched and when its result is known. Events between those points, such as step markers, are buffered for up to one second and ride along with the next commit. [Harness architecture](/dev/en/docs/harness/architecture) marks these points on the request flow.
 
 A process that dies in the middle of a call therefore leaves a journal that ends at the last commit. What that allows is described under [Continue a call that did not finish](#continue-a-call-that-did-not-finish).
 

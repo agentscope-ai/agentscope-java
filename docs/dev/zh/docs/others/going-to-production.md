@@ -568,9 +568,9 @@ try (HarnessAgent agent = agentBuilder.build()) {
 ### 后台结果没有出现
 
 1. 先确认结果在哪里。`task_list` 和 `task_output` 读取任务记录，那里显示 `COMPLETED` 的任务说明工作已经完成，正在等待送达。
-2. 已完成的结果会附在父 Agent 在同一会话里的下一个推理步骤上。如果没有人再发消息，就没有东西触发这一步。在没有请求的情况下启动一轮执行，需要应用接好 `WakeupDispatcher`，见[子 Agent](/dev/zh/docs/harness/subagent#应用需要提供什么)。
+2. 要在任务完成后唤醒空闲的父会话，检查任务的 `wake_on_completion`、宿主的完成回调权限，以及 `MessageBus` 和 `WakeupDispatcher` 的配置。父会话已消费结果时会跳过唤醒，详见[子 Agent](/dev/zh/docs/harness/subagent#同步还是后台)。
 3. 检查下一次请求使用的 `agentId`、`sessionId` 和文件隔离目录，是否与启动任务的那次请求相同。记录按父 Agent 和会话保存。
-4. 运行任务的副本重启之后，仍然停在 `RUNNING` 的任务已经失去了执行者。它会在大约十分钟没有心跳后被标记为 `FAILED`，并且不会被重新启动。必须扛过重启继续进行的工作，应当放进 [Durable Job](/dev/zh/docs/durable/super-agent/jobs#独立运行的-job)。
+4. 运行任务的副本重启之后，仍然停在 `RUNNING` 的任务已经失去了执行者。它会在大约十分钟没有心跳后被标记为 `FAILED`，并且不会被重新启动。必须扛过重启继续进行的工作，应当放进 [Durable Job](/dev/zh/docs/durable/applications/super-agent)。
 
 ## 相关文档
 

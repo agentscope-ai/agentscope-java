@@ -60,6 +60,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class WorkerRuntimeTest {
     @TempDir Path directory;
@@ -201,8 +203,10 @@ class WorkerRuntimeTest {
         }
     }
 
-    @Test
-    void locallyAdmittedToolsRunInOrderWhenAWorkerSlotReturnsWithoutDiscovery() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void waitingOffersRunInOrderOrTransferToAReplacementOnHandoff(boolean handoff)
+            throws Exception {
         var provider = mock(Executor.class);
         when(provider.capabilities()).thenReturn(new Executor.Capabilities(true, true, true));
         var entered = new CountDownLatch(1);
@@ -244,13 +248,31 @@ class WorkerRuntimeTest {
                     assertTrue(worker.offer(result.get(1).received().key(), false));
                     assertTrue(worker.offer(result.get(1).received().key(), false));
                     assertTrue(worker.offer(result.get(2).received().key(), false));
+                    if (handoff) worker.quiesceForHandoff();
                 } finally {
                     resume.countDown();
                 }
                 assertTrue(worker.drain(Duration.ofSeconds(10)));
-                assertEquals(
-                        List.of(request.executionId(), second.executionId(), third.executionId()),
-                        ids);
+                if (handoff) {
+                    assertEquals(List.of(request.executionId()), ids);
+                    try (var replacement =
+                            WorkerRuntime.builder()
+                                    .executionStore(store)
+                                    .resolver(route -> provider)
+                                    .build()) {
+                        replacement.tick();
+                    }
+                    assertEquals(3, ids.size());
+                    assertTrue(ids.containsAll(List.of(second.executionId(), third.executionId())));
+                    assertEquals(ExecutionState.SUCCEEDED, store.query(second).state());
+                } else {
+                    assertEquals(
+                            List.of(
+                                    request.executionId(),
+                                    second.executionId(),
+                                    third.executionId()),
+                            ids);
+                }
                 assertEquals(ExecutionState.SUCCEEDED, store.query(third).state());
             }
         }
@@ -432,7 +454,14 @@ class WorkerRuntimeTest {
                             .executor("remote", provider)
                             .parallelism(1)
                             .recoveryParallelism(1)
-                            .leaseDuration(Duration.ofSeconds(4))
+                            // The active request holds this lease while the test walks the
+                            // cancellation path. #5050 saw a windows-latest -T1C run where
+                            // delayed renewals let the 4s lease expire before the competitor
+                            // claim assertion (elapsed 17.24s), so a peer could take the
+                            // request over. The renewal interval is observationLease/3
+                            // (observationLease caps at 6s), so 12s keeps the happy-path
+                            // cadence near-unchanged while tolerating >10s renewal delays.
+                            .leaseDuration(Duration.ofSeconds(12))
                             .pollInterval(Duration.ofMillis(10))
                             .build()) {
                 worker.localExecutor().startExecution(request);
@@ -536,6 +565,70 @@ class WorkerRuntimeTest {
     }
 
     @Test
+    void fixedRoutesAccumulateAndResolveAdmittedJobsAfterRestart() {
+        var file = directory.resolve("routes.db");
+        var second =
+                new ExecutionRequest(
+                        "two",
+                        request.thread(),
+                        request.turnId(),
+                        new ToolCall("call-2", "second", "job", DurableJson.value(Map.of())));
+        var third =
+                new ExecutionRequest(
+                        "three",
+                        request.thread(),
+                        request.turnId(),
+                        new ToolCall("call-3", "third", "job", DurableJson.value(Map.of())));
+        try (var records = JdbcRecordStore.sqlite(file)) {
+            var ledger = new TransactionalExecutionStore(records);
+            for (var item : List.of(request, second, third)) ledger.admit(item);
+        }
+        var one = mock(Executor.class);
+        var two = mock(Executor.class);
+        var three = mock(Executor.class);
+        for (var executor : List.of(one, two, three)) {
+            when(executor.capabilities()).thenReturn(new Executor.Capabilities(true, true, true));
+            when(executor.startExecution(any()))
+                    .thenReturn(
+                            new ExecutionResult(
+                                    ExecutionState.SUCCEEDED,
+                                    "done",
+                                    DurableJson.value("done"),
+                                    null));
+        }
+        try (var records = JdbcRecordStore.sqlite(file);
+                var worker =
+                        WorkerRuntime.builder()
+                                .recordStore(records)
+                                .executor("remote", one)
+                                .executor("second", two)
+                                .providers(Map.of("third", three))
+                                .build()) {
+            worker.tick();
+            verify(one).startExecution(request);
+            verify(two).startExecution(second);
+            verify(three).startExecution(third);
+        }
+    }
+
+    @Test
+    void conflictingRoutesFailWithoutChangingRegistrations() {
+        var provider = mock(Executor.class);
+        var fixed = WorkerRuntime.builder().executor("remote", provider);
+        assertThrows(IllegalArgumentException.class, () -> fixed.executor("remote", provider));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> fixed.providers(Map.of("other", provider, "remote", provider)));
+        fixed.executor("other", provider);
+        assertThrows(IllegalStateException.class, () -> fixed.resolver(r -> provider));
+        var dynamic = WorkerRuntime.builder().resolver(r -> provider);
+        assertThrows(IllegalStateException.class, () -> dynamic.resolver(r -> provider));
+        assertThrows(
+                IllegalStateException.class, () -> dynamic.providers(Map.of("remote", provider)));
+        assertThrows(IllegalStateException.class, () -> dynamic.executor("remote", provider));
+    }
+
+    @Test
     void terminalResultSurvivesRestartWithoutRetainingPreviewBytes() {
         try (var records = JdbcRecordStore.sqlite(directory.resolve("output-ledger.db"))) {
             var store = new TransactionalExecutionStore(records);
@@ -561,6 +654,35 @@ class WorkerRuntimeTest {
                 assertEquals(1, replacement.statistics(100).pendingPublications());
                 assertTrue(replacement.statistics(1).truncated());
             }
+        }
+    }
+
+    @Test
+    void identicalUnknownObservationsExhaustTheBudgetAcrossWorkerReplacement() throws Exception {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("same-unknown.db"))) {
+            var store = new TransactionalExecutionStore(records, "remote", 2);
+            var provider = mock(Executor.class);
+            var unknown = ExecutionResult.unknown("provider unreachable");
+            when(provider.capabilities()).thenReturn(new Executor.Capabilities(false, true, false));
+            when(provider.startExecution(request)).thenReturn(unknown);
+            when(provider.query(request, null)).thenReturn(unknown);
+            store.admit(request);
+            for (int i = 0; i < 2; i++) {
+                try (var worker =
+                        WorkerRuntime.builder()
+                                .executionStore(new TransactionalExecutionStore(records, "remote"))
+                                .executor("remote", provider)
+                                .pollInterval(Duration.ofMillis(1))
+                                .build()) {
+                    worker.tick();
+                }
+                Thread.sleep(10);
+            }
+            verify(provider).startExecution(request);
+            verify(provider).query(request, null);
+            assertTrue(store.query(request).error().contains("external reconciliation required"));
+            assertTrue(store.ready(1).isEmpty());
+            assertEquals(2, store.pendingEvents(store.keys(null, 1).get(0), 16).size());
         }
     }
 

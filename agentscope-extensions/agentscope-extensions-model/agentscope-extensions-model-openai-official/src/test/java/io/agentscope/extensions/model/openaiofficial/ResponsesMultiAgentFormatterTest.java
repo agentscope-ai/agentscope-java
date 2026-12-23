@@ -133,12 +133,12 @@ class ResponsesMultiAgentFormatterTest {
             return "";
         }
         EasyInputMessage msg = item.asEasyInputMessage();
-        EasyInputMessage.Content content = msg.content();
+        EasyInputMessage.Content content = msg.contentOrThrow();
         if (content.isResponseInputMessageContentList()) {
             StringBuilder sb = new StringBuilder();
             for (ResponseInputContent part : content.asResponseInputMessageContentList()) {
                 if (part.isInputText()) {
-                    sb.append(part.asInputText().text());
+                    sb.append(part.asInputText().textOrThrow());
                 }
             }
             return sb.toString();
@@ -150,7 +150,7 @@ class ResponsesMultiAgentFormatterTest {
         return items.stream()
                 .filter(ResponseInputItem::isEasyInputMessage)
                 .map(ResponseInputItem::asEasyInputMessage)
-                .filter(m -> m.role() == role)
+                .filter(m -> m.roleOrThrow() == role)
                 .count();
     }
 
@@ -158,8 +158,8 @@ class ResponsesMultiAgentFormatterTest {
         return items.stream()
                 .filter(ResponseInputItem::isEasyInputMessage)
                 .map(ResponseInputItem::asEasyInputMessage)
-                .filter(m -> m.content().isResponseInputMessageContentList())
-                .flatMap(m -> m.content().asResponseInputMessageContentList().stream())
+                .filter(m -> m.contentOrThrow().isResponseInputMessageContentList())
+                .flatMap(m -> m.contentOrThrow().asResponseInputMessageContentList().stream())
                 .filter(ResponseInputContent::isInputImage)
                 .count();
     }
@@ -175,7 +175,8 @@ class ResponsesMultiAgentFormatterTest {
                     formatter.formatHistory(List.of(system("You are helpful")));
             assertEquals(1, result.size());
             assertTrue(result.get(0).isEasyInputMessage());
-            assertEquals(EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().roleOrThrow());
             assertTrue(extractText(result.get(0)).contains("You are helpful"));
         }
 
@@ -186,8 +187,10 @@ class ResponsesMultiAgentFormatterTest {
                     formatter.formatHistory(
                             List.of(system("System prompt A"), system("System prompt B")));
             assertEquals(2, result.size());
-            assertEquals(EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().role());
-            assertEquals(EasyInputMessage.Role.SYSTEM, result.get(1).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().roleOrThrow());
+            assertEquals(
+                    EasyInputMessage.Role.SYSTEM, result.get(1).asEasyInputMessage().roleOrThrow());
             assertTrue(extractText(result.get(0)).contains("System prompt A"));
             assertTrue(extractText(result.get(1)).contains("System prompt B"));
         }
@@ -202,8 +205,10 @@ class ResponsesMultiAgentFormatterTest {
                                     user("Alice", text("Hello")),
                                     assistant("Bob", text("Hi there"))));
             assertEquals(2, result.size());
-            assertEquals(EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().role());
-            assertEquals(EasyInputMessage.Role.USER, result.get(1).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().roleOrThrow());
+            assertEquals(
+                    EasyInputMessage.Role.USER, result.get(1).asEasyInputMessage().roleOrThrow());
             String convText = extractText(result.get(1));
             assertTrue(convText.contains("<history>"));
             assertTrue(convText.contains("Hello"));
@@ -225,7 +230,8 @@ class ResponsesMultiAgentFormatterTest {
                                     assistant("Bob", text("Hi Alice!")),
                                     user("Alice", text("How are you?"))));
             assertEquals(1, result.size());
-            assertEquals(EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().roleOrThrow());
             String content = extractText(result.get(0));
             assertTrue(content.contains("# Conversation History"));
             assertTrue(content.contains("<history>"));
@@ -335,7 +341,8 @@ class ResponsesMultiAgentFormatterTest {
                     formatter.formatHistory(List.of(bypassUser(text("Direct message"))));
             assertEquals(1, result.size());
             assertTrue(result.get(0).isEasyInputMessage());
-            assertEquals(EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().roleOrThrow());
             assertTrue(extractText(result.get(0)).contains("Direct message"));
         }
 
@@ -347,7 +354,8 @@ class ResponsesMultiAgentFormatterTest {
             assertEquals(1, result.size());
             assertTrue(result.get(0).isEasyInputMessage());
             assertEquals(
-                    EasyInputMessage.Role.ASSISTANT, result.get(0).asEasyInputMessage().role());
+                    EasyInputMessage.Role.ASSISTANT,
+                    result.get(0).asEasyInputMessage().roleOrThrow());
             assertTrue(extractText(result.get(0)).contains("Assistant reply"));
         }
 
@@ -581,7 +589,8 @@ class ResponsesMultiAgentFormatterTest {
             assertNotNull(result);
             assertTrue(result.size() >= 3);
             assertTrue(result.get(0).isEasyInputMessage());
-            assertEquals(EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.SYSTEM, result.get(0).asEasyInputMessage().roleOrThrow());
             assertTrue(result.stream().anyMatch(ResponseInputItem::isFunctionCall));
             assertTrue(result.stream().anyMatch(ResponseInputItem::isFunctionCallOutput));
             assertEquals(2, countRole(result, EasyInputMessage.Role.USER));
@@ -631,7 +640,8 @@ class ResponsesMultiAgentFormatterTest {
                     formatter.formatHistory(List.of(assistant("Bob", text("Hello world"))));
             assertEquals(1, result.size());
             assertTrue(result.get(0).isEasyInputMessage());
-            assertEquals(EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().role());
+            assertEquals(
+                    EasyInputMessage.Role.USER, result.get(0).asEasyInputMessage().roleOrThrow());
             String content = extractText(result.get(0));
             assertTrue(content.contains("Hello world"));
             assertTrue(content.contains("<history>"));
@@ -721,7 +731,7 @@ class ResponsesMultiAgentFormatterTest {
             for (ResponseInputItem item : result) {
                 if (item.isEasyInputMessage()) {
                     EasyInputMessage m = item.asEasyInputMessage();
-                    if (m.role() == EasyInputMessage.Role.ASSISTANT
+                    if (m.roleOrThrow() == EasyInputMessage.Role.ASSISTANT
                             && extractText(item).contains("4")) {
                         assistantHasText4 = true;
                     }
@@ -779,17 +789,17 @@ class ResponsesMultiAgentFormatterTest {
             List<ResponseInputContent> parts =
                     result.get(0)
                             .asEasyInputMessage()
-                            .content()
+                            .contentOrThrow()
                             .asResponseInputMessageContentList();
             assertEquals(5, parts.size());
-            assertTrue(parts.get(0).asInputText().text().contains("Alice: before"));
+            assertTrue(parts.get(0).asInputText().textOrThrow().contains("Alice: before"));
             assertEquals(
                     "https://example.com/report.docx",
                     parts.get(1).asInputFile().fileUrl().orElseThrow());
-            assertTrue(parts.get(2).asInputText().text().contains("Alice: middle"));
+            assertTrue(parts.get(2).asInputText().textOrThrow().contains("Alice: middle"));
             assertEquals("file-123", parts.get(3).asInputFile().fileId().orElseThrow());
-            assertTrue(parts.get(4).asInputText().text().contains("Bob: after"));
-            assertTrue(parts.get(4).asInputText().text().contains("</history>"));
+            assertTrue(parts.get(4).asInputText().textOrThrow().contains("Bob: after"));
+            assertTrue(parts.get(4).asInputText().textOrThrow().contains("</history>"));
         }
 
         @Test
@@ -806,7 +816,7 @@ class ResponsesMultiAgentFormatterTest {
                             .formatHistory(List.of(assistant(document)))
                             .get(0)
                             .asEasyInputMessage()
-                            .content()
+                            .contentOrThrow()
                             .asResponseInputMessageContentList();
 
             assertEquals(1, parts.size());
@@ -814,7 +824,7 @@ class ResponsesMultiAgentFormatterTest {
             assertTrue(
                     parts.get(0)
                             .asInputText()
-                            .text()
+                            .textOrThrow()
                             .contains(
                                     "[document: report.pdf, application/pdf, provider file id:"
                                             + " file-123 (anthropic)]"));
@@ -835,13 +845,13 @@ class ResponsesMultiAgentFormatterTest {
                             .formatHistory(List.of(message))
                             .get(0)
                             .asEasyInputMessage()
-                            .content()
+                            .contentOrThrow()
                             .asResponseInputMessageContentList();
             List<ResponseInputContent> direct =
                     ResponsesRequestMapper.mapHistory(List.of(message))
                             .get(0)
                             .asEasyInputMessage()
-                            .content()
+                            .contentOrThrow()
                             .asResponseInputMessageContentList();
             assertEquals(direct.get(0).asInputFile(), merged.get(1).asInputFile());
         }
@@ -859,7 +869,7 @@ class ResponsesMultiAgentFormatterTest {
                             .formatHistory(List.of(message))
                             .get(0)
                             .asEasyInputMessage()
-                            .content()
+                            .contentOrThrow()
                             .asResponseInputMessageContentList();
             assertEquals(1, parts.size());
             assertEquals("report.csv", parts.get(0).asInputFile().filename().orElseThrow());

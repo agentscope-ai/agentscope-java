@@ -4,59 +4,46 @@ description: Four-layer skill composition, skill marketplaces, the self-learning
 zh_link: /dev/zh/docs/harness/skill
 ---
 
-A skill is a packaged capability: a directory with a `SKILL.md` (purpose + instructions the agent reads), optional reference docs, scripts, samples. Hand it to the agent and it will use it when relevant.
+Harness includes skill names and descriptions in the model's catalog. When the model selects a skill, it loads the instructions from `SKILL.md`. Reference files and scripts stay in the skill directory until needed, so each request can omit the full text of unrelated skills.
 
-New to skills? [Tutorial: your first skill](/dev/en/docs/harness/skill-tutorial) writes one from an empty directory and shows it being discovered and loaded.
+To create a skill from an empty directory, run its script and inspect the result, follow [Your first skill](/dev/en/docs/harness/skill-tutorial).
 
-Harness lets you install skills from two places:
+## Configure skill sources
 
-- **Skill marketplaces** — Git repo, Nacos, MySQL, classpath, custom stores
-- **Workspace** — `workspace/skills/` is shared by everyone; `<userId>/skills/` isolates per user
-
-Both sources are active simultaneously — no need to choose one. On top of that you can enable a **self-learning loop**: the agent drafts skills → review gate → background curator tidies up.
-
-A skill directory looks like:
-
-```
-code-reviewer/
-├── SKILL.md           # required — YAML frontmatter (name + description) + instructions for the agent
-├── references/        # optional — long-form docs the agent reads on demand
-│   └── style-guide.md
-└── scripts/           # optional — executable scripts the agent can shell out to
-    └── run-checks.sh
-```
-
-Save `SKILL.md` as UTF-8. A byte order mark (BOM) before the opening `---` is supported.
-
-SKILL.md format:
-
-```markdown
----
-name: code-reviewer
-description: Use when the user asks for code review, style feedback, or PR audits.
----
-
-# Code Reviewer
-
-Steps:
-1. Read `references/style-guide.md` for project conventions.
-2. Run `scripts/run-checks.sh <target-path>` and summarize the output.
-```
-
-## A quick example
-
-Plug in your team's skill repo and the agent can use it immediately:
+Set a project directory, register a repository, or use both on the `HarnessAgent` builder.
 
 ```java
-HarnessAgent agent = HarnessAgent.builder()
-        .name("assistant")
-        .model(model)
-        .workspace(workspace)
-        .skillRepository(new GitSkillRepository("https://github.com/your-org/team-skills.git"))
-        .build();
+builder.projectGlobalSkillsDir(Path.of("shared-skills"))
+       .skillRepository(new GitSkillRepository("https://github.com/your-org/team-skills.git"));
 ```
 
-During reasoning, the agent sees skills from the repo and calls `load_skill_through_path` for whichever one it needs.
+## Conflict resolution
+
+All four sources can yield a same-named skill. Priority from low to high:
+
+| Priority | Source | How to configure |
+|----------|--------|------------------|
+| 1 (lowest) | Project-global dir | `projectGlobalSkillsDir(Path)`, e.g. `~/.agentscope/skills/` |
+| 2 | Marketplaces | `skillRepository(...)`; later registrations win |
+| 3 | Workspace shared | `workspace/skills/` |
+| 4 (highest) | Per-user | `<userId>/skills/` |
+
+Non-conflicting skills from lower layers still show up; they're only shadowed on name collision.
+
+Example: the team Git has a generic `code-reviewer`; the project's `workspace/skills/code-reviewer/` overrides it for this codebase; Alice's `<alice>/skills/code-reviewer/` overrides that for Alice only — other users still see the project version.
+
+## Common builder options
+
+| Method | Notes |
+|--------|-------|
+| `skillRepository(repo)` | Append a marketplace; callable multiple times |
+| `skillRepositories(list)` | Replace all marketplaces at once |
+| `projectGlobalSkillsDir(path)` | Enable the project-global dir; skipped if missing |
+| `disableDynamicSkills()` | Turn off "re-merge before each reasoning"; merge once at build |
+
+Subagents inherit the parent's marketplaces and project-global dir automatically.
+
+When to use `disableDynamicSkills()`: one-shot tasks; or slow marketplace stores you don't want to refetch per turn. Usually don't touch it.
 
 ## Marketplace stores
 
@@ -182,34 +169,6 @@ This requires the caller to pass `userId="alice"` in `RuntimeContext`.
 - **Sandbox (sandbox filesystem)** — the host-side user directory is hydrated into the container's `/workspace` via workspace projection at sandbox start, so the agent reads the same copy inside the sandbox.
 
 Whichever mode you run, `<userId>/skills/` overrides the shared version at the same priority. For the per-mode isolation keys, physical representation, and the role of `userId`, see [Filesystem](/dev/en/docs/harness/filesystem#how-multi-user-isolation-works).
-
-## Conflict resolution
-
-All four sources can yield a same-named skill. Priority from low to high:
-
-| Priority | Source | How to configure |
-|----------|--------|------------------|
-| 1 (lowest) | Project-global dir | `projectGlobalSkillsDir(Path)`, e.g. `~/.agentscope/skills/` |
-| 2 | Marketplaces | `skillRepository(...)`; later registrations win |
-| 3 | Workspace shared | `workspace/skills/` |
-| 4 (highest) | Per-user | `<userId>/skills/` |
-
-Non-conflicting skills from lower layers still show up; they're only shadowed on name collision.
-
-Example: the team Git has a generic `code-reviewer`; the project's `workspace/skills/code-reviewer/` overrides it for this codebase; Alice's `<alice>/skills/code-reviewer/` overrides that for Alice only — other users still see the project version.
-
-## Common builder options
-
-| Method | Notes |
-|--------|-------|
-| `skillRepository(repo)` | Append a marketplace; callable multiple times |
-| `skillRepositories(list)` | Replace all marketplaces at once |
-| `projectGlobalSkillsDir(path)` | Enable the project-global dir; skipped if missing |
-| `disableDynamicSkills()` | Turn off "re-merge before each reasoning"; merge once at build |
-
-Subagents inherit the parent's marketplaces and project-global dir automatically.
-
-When to use `disableDynamicSkills()`: one-shot tasks; or slow marketplace stores you don't want to refetch per turn. Usually don't touch it.
 
 ## Self-learning loop (optional)
 
@@ -368,7 +327,7 @@ At sandbox `start()`, harness tars the workspace's "static assets" and hydrates 
 AGENTS.md  skills/  subagents/  knowledge/  .skills-cache/
 ```
 
-So `workspace/skills/` (including `<userId>/skills/`) and the `.skills-cache/` produced by step 1 are hydrated together. The projection computes one overall SHA-256 over all included files; if it matches the previous run, hydration is skipped — so repeated `call()`s don't re-transfer identical files, and content only re-enters on change.
+So `workspace/skills/` (including `<userId>/skills/`) and the `.skills-cache/` produced by step 1 are hydrated together. The projection computes one overall SHA-256 over all included files; a preserved workspace can skip hydration when it matches the previous run. A fresh workspace without a restored snapshot always receives the projection, even when the hash is unchanged, so skill scripts are available after container recreation with the default `NoopSnapshotSpec`.
 
 Tunables (on `DockerFilesystemSpec` / `KubernetesFilesystemSpec` / other sandbox specs):
 

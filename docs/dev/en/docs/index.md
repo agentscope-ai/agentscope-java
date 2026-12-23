@@ -63,7 +63,7 @@ Choose the entry point closest to your current needs, then add capabilities as t
 | Understand what happens inside one request | [Harness architecture](/dev/en/docs/harness/architecture) |
 | Know what is stored where, and what continues after a restart or on another replica | [State and recovery](/dev/en/docs/harness/state) |
 | Find out why the model no longer sees an earlier result | [Model input and context management](/dev/en/docs/harness/context#where-one-large-tool-result-ends-up) |
-| Delegate work to subagents and collect background results | [Subagent](/dev/en/docs/harness/subagent#one-delegation-from-start-to-finish) |
+| Delegate work to subagents and collect background results | [Subagent](/dev/en/docs/harness/subagent#a-minimal-example) |
 | Run several replicas, order requests for one session, and troubleshoot | [Going to production](/dev/en/docs/others/going-to-production) |
 | Run work as a persistent task with queues, guidance, interactions and takeover | [Durable](/dev/en/docs/durable/index), which runs a `ReActAgent` or a `HarnessAgent` |
 

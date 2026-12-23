@@ -26,6 +26,8 @@ public class QuickstartExampleProperties {
     private String namespace = "demo";
     private String sessionId = "conversation";
     private String requestId = "request-1";
+    private String turnId;
+    private boolean startRuntime = true;
     private Duration timeout = Duration.ofSeconds(15);
 
     public Path getDataDirectory() {
@@ -58,6 +60,22 @@ public class QuickstartExampleProperties {
 
     public void setRequestId(String requestId) {
         this.requestId = requestId;
+    }
+
+    public String getTurnId() {
+        return turnId;
+    }
+
+    public void setTurnId(String turnId) {
+        this.turnId = turnId;
+    }
+
+    public boolean isStartRuntime() {
+        return startRuntime;
+    }
+
+    public void setStartRuntime(boolean startRuntime) {
+        this.startRuntime = startRuntime;
     }
 
     public Duration getTimeout() {
