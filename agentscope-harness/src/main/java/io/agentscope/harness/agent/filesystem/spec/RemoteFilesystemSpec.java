@@ -83,6 +83,7 @@ public class RemoteFilesystemSpec {
     private IsolationScope isolationScope = IsolationScope.USER;
     private boolean sharedLocalWorkspace = false;
     private boolean remoteOnly;
+    private boolean keepGlobalJournal;
 
     private static final String DEFAULT_REMOTE_SEGMENT = "__workspace_files_v1__";
     private static final String ROOT_SEGMENT = "root";
@@ -119,7 +120,18 @@ public class RemoteFilesystemSpec {
         snapshot.isolationScope = isolationScope;
         snapshot.sharedLocalWorkspace = sharedLocalWorkspace;
         snapshot.remoteOnly = remoteOnly;
+        snapshot.keepGlobalJournal = keepGlobalJournal;
         return snapshot;
+    }
+
+    /** Gives an isolated child of a global workspace its own files without relocating its journal. */
+    public RemoteFilesystemSpec forIsolatedRemoteChild() {
+        if (!remoteOnly || isolationScope != IsolationScope.GLOBAL) {
+            return this;
+        }
+        RemoteFilesystemSpec child = snapshot().isolationScope(IsolationScope.AGENT);
+        child.keepGlobalJournal = true;
+        return child;
     }
 
     /**
@@ -383,20 +395,28 @@ public class RemoteFilesystemSpec {
             Predicate<RuntimeContext> filesAdmission) {
         Map<String, AbstractFilesystem> routes = new LinkedHashMap<>();
         Map<String, String> builtIns = builtInRoutes(agentId);
-        String sessionsPath = agentRoute(agentId, SESSION_SEGMENT);
-        String tasksPath = agentRoute(agentId, "tasks");
         RemoteFilesystem root = remoteForRoute(ROOT_SEGMENT, filesNamespace, filesAdmission);
+        RemoteFilesystem sessions =
+                keepGlobalJournal
+                        ? remoteForRoute(SESSION_SEGMENT, rc -> List.of("global"), rc -> true)
+                        : remoteForRoute(SESSION_SEGMENT, agentId);
+        // The composite strips the agent prefix before looking up a task file.
+        RemoteFilesystem tasks =
+                isolationScope == IsolationScope.GLOBAL
+                        ? remoteForRoute(
+                                "tasks", rc -> List.of("global", "agents", agentId), rc -> true)
+                        : remoteForRoute("tasks", agentId);
         builtIns.forEach(
                 (prefix, segment) ->
                         routes.put(
                                 prefix,
-                                ROOT_SEGMENT.equals(segment)
-                                        ? root
-                                        : prefix.equals(sessionsPath) || prefix.equals(tasksPath)
-                                                ? remoteForRoute(segment, agentId)
-                                                : remoteForRoute(
-                                                        segment, filesNamespace, filesAdmission)));
-        AbstractFilesystem sessions = routes.get(sessionsPath);
+                                switch (segment) {
+                                    case ROOT_SEGMENT -> root;
+                                    case SESSION_SEGMENT -> sessions;
+                                    case "tasks" -> tasks;
+                                    default ->
+                                            remoteForRoute(segment, filesNamespace, filesAdmission);
+                                }));
         Set<String> segments = new LinkedHashSet<>(builtIns.values());
         segments.addAll(ROOT_FILES);
         segments.add(DEFAULT_REMOTE_SEGMENT);

@@ -158,7 +158,7 @@ final class HarnessAgentBuilderSupport {
     //  Filesystem
     // -----------------------------------------------------------------
 
-    // An isolated SESSION child also needs the parent identity to reload its declaration.
+    // An isolated SESSION or GLOBAL child also needs the parent identity to reload its declaration.
     record SharedRemoteWorkspace(String agentId, RuntimeContext context, boolean sharedFiles) {
         io.agentscope.harness.agent.gateway.SubagentMaterializer.WorkspaceOwner owner() {
             return new io.agentscope.harness.agent.gateway.SubagentMaterializer.WorkspaceOwner(
@@ -484,9 +484,10 @@ final class HarnessAgentBuilderSupport {
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = captureRemoteFilesystemSpec(b);
         final String remoteParentId = remoteParentAgentId(b);
-        final boolean capturedRemoteSessionScope =
+        final boolean needsRemoteParentBinding =
                 remoteParentId != null
-                        && capturedRemoteSpec.getIsolationScope() == IsolationScope.SESSION;
+                        && (capturedRemoteSpec.getIsolationScope() == IsolationScope.SESSION
+                                || capturedRemoteSpec.getIsolationScope() == IsolationScope.GLOBAL);
         final boolean capturedPendingToolRecovery = b.enablePendingToolRecovery;
         final Toolkit capturedParentToolkit =
                 b.toolkit != null ? b.toolkit.copy() : HarnessAgent.Builder.newDefaultToolkit();
@@ -599,8 +600,11 @@ final class HarnessAgentBuilderSupport {
             } else if (capturedSandboxSpec != null) {
                 sub.filesystem(capturedSandboxSpec);
             } else if (capturedRemoteSpec != null) {
-                sub.filesystem(capturedRemoteSpec);
-                if (remoteParentId != null && (sharedFiles || capturedRemoteSessionScope)) {
+                sub.filesystem(
+                        sharedFiles
+                                ? capturedRemoteSpec
+                                : capturedRemoteSpec.forIsolatedRemoteChild());
+                if (remoteParentId != null && (sharedFiles || needsRemoteParentBinding)) {
                     sub.sharedRemoteWorkspace =
                             new SharedRemoteWorkspace(remoteParentId, parentRc, sharedFiles);
                 }
@@ -952,10 +956,13 @@ final class HarnessAgentBuilderSupport {
                 "WorkspaceManager must be non-null when resolving the default TaskRepository;"
                     + " HarnessAgent.build() always constructs one. Pass an explicit"
                     + " .taskRepository(...) if you need a non-workspace-backed implementation.");
-        String taskAgentId =
-                b.agentId != null && !b.agentId.isBlank()
-                        ? b.agentId
-                        : (b.name != null && !b.name.isBlank() ? b.name : "ReActAgent");
+        String taskAgentId = remoteParentAgentId(b);
+        if (taskAgentId == null) {
+            taskAgentId =
+                    b.agentId != null && !b.agentId.isBlank()
+                            ? b.agentId
+                            : (b.name != null && !b.name.isBlank() ? b.name : "ReActAgent");
+        }
         return new WorkspaceTaskRepository(wsManager, taskAgentId, resolvePeriodicGate(b));
     }
 

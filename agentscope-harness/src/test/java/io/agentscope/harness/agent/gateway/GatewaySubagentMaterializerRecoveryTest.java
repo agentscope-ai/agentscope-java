@@ -17,6 +17,8 @@ package io.agentscope.harness.agent.gateway;
 
 import static io.agentscope.core.message.ToolResultState.SUCCESS;
 import static io.agentscope.harness.agent.tool.ToolResultAssertions.assertText;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -32,6 +34,7 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -50,6 +53,7 @@ import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.middleware.DynamicSubagentsMiddleware;
 import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.tool.AgentSpawnTool;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
@@ -299,6 +303,57 @@ class GatewaySubagentMaterializerRecoveryTest {
                 files.read(childContext, "notes/child.md", 0, 0).fileData().content());
         assertFalse(files.exists(childContext, "notes/parent.md"));
         assertFalse(files.exists(alice, "notes/child.md"));
+    }
+
+    @Test
+    void isolatedGlobalChildRecoversFromItsOriginatingParentAndKeepsItsJournalAddress()
+            throws Exception {
+        var rc = parentContext("alice");
+        var parent = buildGlobalOwner("global-owner");
+        var live = parent.gateway();
+        live.setSubagentRegistry(new StoreBackedSubagentRegistry(baseStore));
+        var record = spawnExposure(parent, rc);
+        var original = assertInstanceOf(HarnessAgent.class, recover(live, record.subagentId()));
+        var childContext = context("alice", record.sessionId());
+        var journalKey =
+                new ThreadKey("alice", original.getNamespaceAgentId(), record.sessionId(), "main");
+        String marker = journalKey.storagePath() + "/marker";
+        byte[] payload = {1, 2, 3};
+        var before =
+                new RemoteFilesystem(baseStore, List.of("global", "sessions"))
+                        .journalStorage(childContext);
+        assertTrue(before.compareAndSet(marker, 0, payload));
+
+        var cold =
+                GatewayBootstrap.builder()
+                        .agent("other", buildGlobalOwner("other-global-owner"))
+                        .agent("owner", buildGlobalOwner("global-owner"))
+                        .distributedStore(store)
+                        .build()
+                        .gateway();
+        var restored = assertInstanceOf(HarnessAgent.class, recover(cold, record.subagentId()));
+        var after = restored.getWorkspaceManager().getFilesystem().journalStorage(childContext);
+        var stored = after.read(marker);
+        assertAll(
+                () -> assertEquals("global-owner", record.parentAgentId()),
+                () -> assertEquals(original.getNamespaceAgentId(), restored.getNamespaceAgentId()),
+                () -> assertArrayEquals(payload, stored != null ? stored.bytes() : null));
+    }
+
+    private HarnessAgent buildGlobalOwner(String name) {
+        return own(
+                remoteOwnerBuilder(name, model)
+                        .filesystem(
+                                new RemoteFilesystemSpec(baseStore)
+                                        .remoteOnly()
+                                        .isolationScope(IsolationScope.GLOBAL))
+                        .subagent(
+                                SubagentDeclaration.builder()
+                                        .name("worker")
+                                        .description("Isolated worker")
+                                        .workspaceMode(WorkspaceMode.ISOLATED)
+                                        .build())
+                        .build());
     }
 
     @ParameterizedTest

@@ -37,6 +37,8 @@ import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.WorkspaceMode;
+import io.agentscope.harness.agent.subagent.task.BackgroundTask;
+import io.agentscope.harness.agent.subagent.task.TaskRecord;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -165,6 +167,43 @@ class RemoteOnlyWorkspaceTest {
         assertEquals(otherAgent, other.exists(alice, file));
     }
 
+    @Test
+    void globalAgentsWithTheSameSessionKeepSeparateTaskRecords() {
+        var store = new InMemoryStore();
+        var spec =
+                new RemoteFilesystemSpec(store).remoteOnly().isolationScope(IsolationScope.GLOBAL);
+        var rc = context("alice");
+        String session = rc.getSessionId();
+        try (var a =
+                        builder(store, new ArrayList<>())
+                                .agentId(" agent-a ")
+                                .filesystem(spec)
+                                .build();
+                var b =
+                        builder(store, new ArrayList<>())
+                                .agentId("agent-b")
+                                .filesystem(spec)
+                                .build()) {
+            var workspaceA = a.getWorkspaceManager();
+            var workspaceB = b.getWorkspaceManager();
+            workspaceA.writeTaskRecord(
+                    rc, "agent-a", session, new TaskRecord("a", "worker", "agent-a", session, "a"));
+            workspaceB.writeTaskRecord(
+                    rc, "agent-b", session, new TaskRecord("b", "worker", "agent-b", session, "b"));
+
+            assertEquals(
+                    List.of("a"),
+                    a.getTaskRepository().listTasks(rc, session, null).stream()
+                            .map(BackgroundTask::getTaskId)
+                            .toList());
+            assertEquals(
+                    List.of("b"),
+                    b.getTaskRepository().listTasks(rc, session, null).stream()
+                            .map(BackgroundTask::getTaskId)
+                            .toList());
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({
         "USER, , thread",
@@ -252,6 +291,40 @@ class RemoteOnlyWorkspaceTest {
                             .isSuccess());
             assertTrue(same.getWorkspaceManager().getFilesystem().exists(context, "notes/child"));
             assertFalse(other.getWorkspaceManager().getFilesystem().exists(context, "notes/child"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"ISOLATED, false", "SHARED, true"})
+    void declaredChildHonorsItsWorkspaceModeWhenParentUsesGlobal(
+            WorkspaceMode mode, boolean shared) {
+        var store = new InMemoryStore();
+        var rc = context("alice");
+        var declaration =
+                SubagentDeclaration.builder()
+                        .name("worker")
+                        .description("Worker")
+                        .workspaceMode(mode)
+                        .build();
+        try (var parent =
+                        builder(store, new ArrayList<>())
+                                .filesystem(
+                                        new RemoteFilesystemSpec(store)
+                                                .remoteOnly()
+                                                .isolationScope(IsolationScope.GLOBAL))
+                                .subagent(declaration)
+                                .build();
+                var child =
+                        (HarnessAgent)
+                                parent.getSubagentAgentManager(rc)
+                                        .createAgentIfPresent("worker", rc)
+                                        .orElseThrow()) {
+            var parentFs = parent.getWorkspaceManager().getFilesystem();
+            var childFs = child.getWorkspaceManager().getFilesystem();
+            assertTrue(parentFs.write(rc, "notes/parent.md", "parent").isSuccess());
+            assertEquals(shared, childFs.exists(rc, "notes/parent.md"));
+            assertTrue(childFs.write(rc, "notes/child.md", "child").isSuccess());
+            assertEquals(shared, parentFs.exists(rc, "notes/child.md"));
         }
     }
 

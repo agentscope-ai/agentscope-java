@@ -99,7 +99,8 @@ try (HarnessAgent agent = HarnessAgent.builder()
 同一用户的不同会话共享文件。`SESSION` 要求用户 ID 和会话 ID；不同用户使用相同会话 ID 也不共享文件。
 从混合模式切换时，需要显式导入旧的会话级数据。`AGENT` 在同一 Agent 内共享文件，`GLOBAL` 在使用
 同一存储的 Agent 之间共享文件；这两种范围访问工作区文件时不要求调用方 ID。缺失或空白的必填 ID 会被拒绝。
-这些设置控制文件访问，Thread 日志仍使用自己的身份标识。应用必须传入可信 ID；如果用户 ID 并非全局唯一，
+这些设置控制文件访问，Thread 日志仍使用自己的身份标识，任务记录按 Agent 分开。纯远端模式不会导入
+旧 Hybrid `GLOBAL` 共享命名空间中的任务记录。应用必须传入可信 ID；如果用户 ID 并非全局唯一，
 请在其中包含租户信息。存储必须支持原子比较并写入，以及在单个指定命名空间内原生按前缀列键，
 例如 PostgreSQL。参见下方[存储支持矩阵](#basestore-可用实现)；内存存储无法跨进程接续会话。
 
@@ -111,7 +112,8 @@ try (HarnessAgent agent = HarnessAgent.builder()
 
 内置通用子 Agent 和声明为 `WorkspaceMode.SHARED` 的子 Agent 共享父 Agent 的工作区文件。
 在 `SESSION` 模式下，共享的是发起调用的父会话；子 Agent 的 Thread 日志和任务路由仍独立。
-`ISOLATED` 子 Agent 继续使用自己的远端工作区。在 `SESSION` 模式下，Gateway 使用分布式注册表记录父会话，
+`ISOLATED` 子 Agent 继续使用自己的远端工作区。如果父 Agent 使用 `GLOBAL`，独立子 Agent 的工作区文件使用
+`AGENT` 范围。在 `SESSION` 和 `GLOBAL` 模式下，Gateway 使用分布式注册表记录父 Agent，
 以便重启后从父工作区重新读取子 Agent 的声明。两种子 Agent 都接续自己的日志。更早暴露的子 Agent
 需由父 Agent 重新暴露以记录此绑定。
 
