@@ -16,6 +16,8 @@
 package io.agentscope.core.classifier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -29,6 +31,7 @@ import reactor.test.StepVerifier;
 
 class ClassifierModelTest {
 
+    private static final ClassifierRequest.Text TEXT = new ClassifierRequest.Text("Hello");
     private static final ChoiceQuestion TOPIC =
             new ChoiceQuestion(
                     "Select a topic", Map.of("orders", "Order status", "other", "Other"));
@@ -200,5 +203,106 @@ class ClassifierModelTest {
                                                 "other",
                                                 0.8,
                                                 Map.of("other", 0.8, "unknown", 0.2)))));
+    }
+
+    @Test
+    void emitsOneResponseWhenAnIndividualQuestionIsDeclined() {
+        var request =
+                new ClassifierRequest(
+                        TEXT,
+                        Map.of("topic", TOPIC, "quality", new ScoreQuestion("Rate the reply")));
+        var topic = new ChoiceAnswer("orders");
+        ClassifierModel classifier =
+                input ->
+                        Mono.fromSupplier(
+                                () ->
+                                        new ClassifierResponse(
+                                                input,
+                                                Map.of(
+                                                        "topic",
+                                                        topic,
+                                                        "quality",
+                                                        new RefusalAnswer())));
+
+        StepVerifier.create(classifier.classify(request))
+                .assertNext(
+                        response -> {
+                            assertEquals(topic, response.answer("topic", ChoiceAnswer.class));
+                            assertInstanceOf(RefusalAnswer.class, response.answer("quality"));
+                            assertEquals(
+                                    new RefusalAnswer(),
+                                    response.answer("quality", RefusalAnswer.class));
+                            assertThrows(
+                                    ClassCastException.class,
+                                    () -> response.answer("quality", ScoreAnswer.class));
+                            assertThrows(
+                                    IllegalArgumentException.class,
+                                    () -> response.answer("unknown"));
+                        })
+                .verifyComplete();
+    }
+
+    @Test
+    void refusalDoesNotRelaxNameChecksOrValidationOfOtherAnswers() {
+        var request = new ClassifierRequest(TEXT, Map.of("topic", TOPIC, "other", TOPIC));
+        var refusal = new RefusalAnswer();
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ClassifierResponse(request, Map.of("topic", refusal)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ClassifierResponse(request, Map.of("topic", refusal, "extra", refusal)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        new ClassifierResponse(
+                                request,
+                                Map.of("topic", refusal, "other", new ChoiceAnswer("invalid"))));
+        var response = new ClassifierResponse(request, Map.of("topic", refusal, "other", refusal));
+        assertEquals(refusal, response.answer("topic"));
+        assertEquals(refusal, response.answer("other"));
+    }
+
+    @Test
+    void providerFailuresAndUnsupportedQuestionsSignalErrors() {
+        var request = new ClassifierRequest(TEXT, Map.of("topic", TOPIC));
+        for (var expected :
+                List.of(
+                        new IllegalStateException("Provider unavailable"),
+                        new UnsupportedOperationException("Unsupported question"))) {
+            ClassifierModel classifier = input -> Mono.error(expected);
+            StepVerifier.create(classifier.classify(request))
+                    .verifyErrorMatches(error -> error == expected);
+        }
+    }
+
+    @Test
+    void requestKeepsValueSemanticsAndConcreteAccessors() {
+        Map<String, ChoiceQuestion> questions = Map.of("topic", TOPIC);
+        Map<String, String> options = Map.of("locale", "en");
+        var request = new ClassifierRequest(TEXT, questions, options);
+        var same = new ClassifierRequest(new ClassifierRequest.Text("Hello"), questions, options);
+        Map<String, ClassifierQuestion> returnedQuestions = request.questions();
+        Map<String, Object> returnedOptions = request.options();
+
+        assertEquals(questions, returnedQuestions);
+        assertEquals(options, returnedOptions);
+        assertEquals(same, request);
+        assertEquals(same.hashCode(), request.hashCode());
+        assertNotEquals(null, request);
+        assertNotEquals(
+                new ClassifierRequest(new ClassifierRequest.Text("Different"), questions, options),
+                request);
+        assertNotEquals(
+                new ClassifierRequest(TEXT, Map.of("anotherTopic", TOPIC), options), request);
+        assertNotEquals(new ClassifierRequest(TEXT, questions, Map.of("locale", "fr")), request);
+        assertEquals(
+                new ClassifierRequest(TEXT, questions, Map.of()),
+                new ClassifierRequest(TEXT, questions));
+        assertEquals(
+                "ClassifierRequest[state=Text[value=Hello], questions="
+                        + questions
+                        + ", options={locale=en}]",
+                request.toString());
     }
 }
