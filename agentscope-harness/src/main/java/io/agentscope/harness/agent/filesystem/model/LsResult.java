@@ -24,6 +24,7 @@ import java.util.List;
  * @param entries list of file info entries on success, {@code null} on failure
  */
 public record LsResult(String error, List<FileInfo> entries) {
+    private static final String NOT_FOUND = "Path does not exist: ";
 
     public static LsResult success(List<FileInfo> entries) {
         return new LsResult(null, entries);
@@ -31,6 +32,14 @@ public record LsResult(String error, List<FileInfo> entries) {
 
     public static LsResult fail(String error) {
         return new LsResult(error, null);
+    }
+
+    public static LsResult notFound(String path) {
+        return fail(NOT_FOUND + path);
+    }
+
+    public boolean isNotFound() {
+        return error != null && error.startsWith(NOT_FOUND);
     }
 
     public boolean isSuccess() {

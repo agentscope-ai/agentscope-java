@@ -16,7 +16,7 @@
 package io.agentscope.harness.agent.filesystem;
 
 import io.agentscope.core.agent.RuntimeContext;
-import io.agentscope.core.session.AtomicSessionStorage;
+import io.agentscope.core.journal.AtomicJournalStorage;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
@@ -28,6 +28,7 @@ import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * Filesystem wrapper that substitutes a fixed {@link RuntimeContext} on every delegated call,
@@ -41,6 +42,16 @@ import java.util.Objects;
  */
 public final class BakedContextFilesystem implements AbstractFilesystem {
 
+    @Override
+    public boolean requiresLegacyFilesystemReplay() {
+        return delegate.requiresLegacyFilesystemReplay();
+    }
+
+    @Override
+    public <T> T readSnapshot(Supplier<T> read) {
+        return delegate.readSnapshot(read);
+    }
+
     private final AbstractFilesystem delegate;
     private final RuntimeContext bakedRc;
 
@@ -50,8 +61,8 @@ public final class BakedContextFilesystem implements AbstractFilesystem {
     }
 
     @Override
-    public AtomicSessionStorage sessionStorage(RuntimeContext runtimeContext) {
-        return delegate.sessionStorage(bakedRc);
+    public AtomicJournalStorage journalStorage(RuntimeContext runtimeContext) {
+        return delegate.journalStorage(bakedRc);
     }
 
     @Override
@@ -67,6 +78,11 @@ public final class BakedContextFilesystem implements AbstractFilesystem {
     @Override
     public WriteResult write(RuntimeContext runtimeContext, String filePath, String content) {
         return delegate.write(bakedRc, filePath, content);
+    }
+
+    @Override
+    public WriteResult appendText(RuntimeContext runtimeContext, String filePath, String content) {
+        return delegate.appendText(bakedRc, filePath, content);
     }
 
     @Override

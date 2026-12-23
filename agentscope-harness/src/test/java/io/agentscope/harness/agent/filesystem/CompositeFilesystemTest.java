@@ -17,18 +17,26 @@ package io.agentscope.harness.agent.filesystem;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.AtomicJournalStorage;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.model.GrepMatch;
+import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -48,6 +56,79 @@ class CompositeFilesystemTest {
     private static final RuntimeContext CTX = RuntimeContext.empty();
 
     @TempDir Path tmp;
+
+    @Test
+    void explicitJournalBackendDoesNotChangeFileRouting() {
+        var local = mock(AbstractFilesystem.class);
+        var sessions = mock(AbstractFilesystem.class);
+        var storage = mock(AtomicJournalStorage.class);
+        when(sessions.journalStorage(CTX)).thenReturn(storage);
+        var composite = new CompositeFilesystem(local, Map.of("agents/", local), sessions);
+        assertSame(storage, composite.journalStorage(CTX));
+        assertSame(local, composite.filesystemFor("agents/test"));
+    }
+
+    @Test
+    void legacyConstructorPreservesJournalBackendSelection() {
+        var local = mock(AbstractFilesystem.class);
+        var routed = mock(AbstractFilesystem.class);
+        var localStorage = mock(AtomicJournalStorage.class);
+        var routedStorage = mock(AtomicJournalStorage.class);
+        when(local.journalStorage(CTX)).thenReturn(localStorage);
+        when(routed.journalStorage(CTX)).thenReturn(routedStorage);
+        assertSame(localStorage, new CompositeFilesystem(local, Map.of()).journalStorage(CTX));
+        assertSame(
+                routedStorage,
+                new CompositeFilesystem(local, Map.of("agents/", routed)).journalStorage(CTX));
+    }
+
+    @Test
+    void unsupportedJournalBackendDoesNotFallBackToLocal() {
+        var local = mock(AbstractFilesystem.class);
+        var sessions = mock(AbstractFilesystem.class);
+        when(sessions.journalStorage(CTX))
+                .thenThrow(new UnsupportedOperationException("unsupported"));
+        var composite = new CompositeFilesystem(local, Map.of(), sessions);
+        assertThrows(UnsupportedOperationException.class, () -> composite.journalStorage(CTX));
+        verifyNoInteractions(local);
+    }
+
+    @Test
+    void anExactFileRouteSearchesAFileStoredWorkspaceRelative() {
+        var defaultBackend = mock(AbstractFilesystem.class);
+        when(defaultBackend.grep(any(), any(), any(), any()))
+                .thenReturn(GrepResult.success(List.of()));
+        var remote = new RemoteFilesystem(new InMemoryStore(), List.of("shared"));
+        var composite = new CompositeFilesystem(defaultBackend, Map.of("AGENTS.md", remote));
+
+        // Seeded the way WorkspaceManager writes it: no leading slash.
+        assertTrue(remote.write(CTX, "AGENTS.md", "hello NEEDLE").isSuccess());
+
+        assertEquals(
+                List.of("AGENTS.md"),
+                composite.grep(CTX, "NEEDLE", "/", null).matches().stream()
+                        .map(GrepMatch::path)
+                        .toList());
+    }
+
+    @Test
+    void listingARoutedDirectoryRebuildsPathsForAStoreThatDropsTheLeadingSlash() {
+        var defaultBackend = mock(AbstractFilesystem.class);
+        var remote = new RemoteFilesystem(new NormalizingStore(), List.of("shared"));
+        var composite = new CompositeFilesystem(defaultBackend, Map.of("skills/", remote));
+
+        assertTrue(composite.write(CTX, "/skills/foo.md", "x").isSuccess());
+        // The back end reports the key as stored, without the leading slash.
+        assertTrue(
+                remote.ls(CTX, "/").entries().stream().anyMatch(fi -> "foo.md".equals(fi.path())));
+
+        assertEquals(
+                List.of("skills/foo.md"),
+                composite.ls(CTX, "/skills").entries().stream()
+                        .map(FileInfo::path)
+                        .sorted()
+                        .collect(Collectors.toList()));
+    }
 
     @Test
     void uploadFiles_propagatesBackendFailure() {

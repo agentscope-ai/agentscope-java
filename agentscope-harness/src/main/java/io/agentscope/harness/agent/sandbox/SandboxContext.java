@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.sandbox;
 
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
+import java.util.Objects;
 
 /**
  * Immutable configuration for sandbox behavior.
@@ -33,6 +34,7 @@ public final class SandboxContext {
     private final Sandbox externalSandbox;
     private final SandboxState externalSandboxState;
     private final IsolationScope isolationScope;
+    private final SandboxReleasePolicy releasePolicy;
 
     private SandboxContext(Builder builder) {
         this.client = builder.client;
@@ -42,6 +44,7 @@ public final class SandboxContext {
         this.externalSandbox = builder.externalSandbox;
         this.externalSandboxState = builder.externalSandboxState;
         this.isolationScope = builder.isolationScope;
+        this.releasePolicy = builder.releasePolicy;
     }
 
     public SandboxClient<?> getClient() {
@@ -60,16 +63,34 @@ public final class SandboxContext {
         return snapshotSpec;
     }
 
+    /**
+     * A caller-managed sandbox that bypasses client acquisition entirely. Note: it
+     * projects by its own state's spec — a workspaceSpec carried on this context is
+     * ignored for it, including any grant narrowing (the middleware logs a warning when
+     * it detects this combination).
+     */
     public Sandbox getExternalSandbox() {
         return externalSandbox;
     }
 
+    /**
+     * A caller-supplied state resumed without the per-call spec overwrite that state
+     * resumes normally apply. Since the grant-managed marker on a projection entry is
+     * per-call runtime intent (never serialized), a spec round-tripped through JSON
+     * resumes unmanaged: overlay semantics, no revocation. Grant-narrowing callers
+     * should prefer the regular state-store path.
+     */
     public SandboxState getExternalSandboxState() {
         return externalSandboxState;
     }
 
     public IsolationScope getIsolationScope() {
         return isolationScope;
+    }
+
+    /** Returns the release policy for SDK-managed sandboxes. */
+    public SandboxReleasePolicy getReleasePolicy() {
+        return releasePolicy;
     }
 
     public static Builder builder() {
@@ -85,6 +106,7 @@ public final class SandboxContext {
         private Sandbox externalSandbox;
         private SandboxState externalSandboxState;
         private IsolationScope isolationScope;
+        private SandboxReleasePolicy releasePolicy = SandboxReleasePolicy.DELETE;
 
         private Builder() {}
 
@@ -113,6 +135,13 @@ public final class SandboxContext {
             return this;
         }
 
+        /**
+         * Supplies state to resume directly, bypassing the harness execution guard. The caller
+         * must serialize access. With RETAIN and no resolvable isolation key, the harness does not
+         * save state: the caller must durably persist the updated sandbox state after each call,
+         * including its current instance id, and retain it for later resume or explicit deletion.
+         * Losing that record can leave a billed instance running until provider expiry.
+         */
         public Builder externalSandboxState(SandboxState externalSandboxState) {
             this.externalSandboxState = externalSandboxState;
             return this;
@@ -120,6 +149,12 @@ public final class SandboxContext {
 
         public Builder isolationScope(IsolationScope isolationScope) {
             this.isolationScope = isolationScope;
+            return this;
+        }
+
+        /** Sets the release policy; defaults to DELETE and must not be null. */
+        public Builder releasePolicy(SandboxReleasePolicy policy) {
+            this.releasePolicy = Objects.requireNonNull(policy, "releasePolicy must not be null");
             return this;
         }
 

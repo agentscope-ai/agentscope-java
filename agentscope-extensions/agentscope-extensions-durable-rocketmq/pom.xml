@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+<modelVersion>4.0.0</modelVersion>
+<parent><groupId>io.agentscope</groupId><artifactId>agentscope-extensions</artifactId><version>${revision}</version></parent>
+<artifactId>agentscope-extensions-durable-rocketmq</artifactId>
+<properties><rocketmq-client-java.version>5.2.2</rocketmq-client-java.version></properties>
+<dependencies>
+<dependency><groupId>io.agentscope</groupId><artifactId>agentscope-durable-runtime</artifactId><version>${revision}</version></dependency>
+<dependency><groupId>io.agentscope</groupId><artifactId>agentscope-durable-worker</artifactId><version>${revision}</version></dependency>
+<dependency><groupId>io.agentscope</groupId><artifactId>agentscope-extensions-durable-jdbc</artifactId><version>${revision}</version><scope>test</scope></dependency>
+<dependency><groupId>io.agentscope</groupId><artifactId>agentscope-durable-adapter-harness-agentscope</artifactId><version>${revision}</version><scope>test</scope></dependency>
+<dependency><groupId>org.apache.rocketmq</groupId><artifactId>rocketmq-client-java</artifactId><version>${rocketmq-client-java.version}</version><optional>true</optional></dependency>
+<dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><scope>test</scope></dependency>
+</dependencies>
+<!-- Package exactly one SDK, with the queue implementation rebuilt from the pinned source artifact. -->
+<build><plugins>
+    <plugin>
+        <groupId>org.jacoco</groupId>
+        <artifactId>jacoco-maven-plugin</artifactId>
+        <configuration><excludes>
+            <exclude>org/apache/rocketmq/**</exclude>
+            <exclude>META-INF/versions/**</exclude>
+        </excludes></configuration>
+    </plugin>
+    <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-dependency-plugin</artifactId>
+        <version>3.8.1</version>
+        <executions>
+            <execution>
+                <id>extract-rocketmq-sdk-source</id>
+                <phase>generate-sources</phase>
+                <goals><goal>unpack</goal></goals>
+                <configuration>
+                    <artifactItems><artifactItem>
+                        <groupId>org.apache.rocketmq</groupId><artifactId>rocketmq-client-java</artifactId>
+                        <version>${rocketmq-client-java.version}</version><classifier>sources</classifier>
+                        <includes>org/apache/rocketmq/client/java/impl/consumer/ProcessQueueImpl.java</includes>
+                        <outputDirectory>${project.build.directory}/rocketmq-sdk-source</outputDirectory>
+                        <overWrite>true</overWrite>
+                    </artifactItem></artifactItems>
+                </configuration>
+            </execution>
+            <execution>
+                <id>copy-rocketmq-sdk</id>
+                <phase>generate-resources</phase>
+                <goals><goal>copy</goal></goals>
+                <configuration>
+                    <artifactItems><artifactItem>
+                        <groupId>org.apache.rocketmq</groupId><artifactId>rocketmq-client-java</artifactId>
+                        <version>${rocketmq-client-java.version}</version>
+                        <outputDirectory>${project.build.directory}</outputDirectory>
+                        <destFileName>rocketmq-sdk.jar</destFileName>
+                    </artifactItem></artifactItems>
+                </configuration>
+            </execution>
+        </executions>
+    </plugin>
+    <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-antrun-plugin</artifactId>
+        <version>3.1.0</version>
+        <executions>
+            <execution>
+                <id>apply-rocketmq-sdk-patch</id>
+                <phase>generate-sources</phase>
+                <goals><goal>run</goal></goals>
+                <configuration><target>
+                    <exec executable="git" dir="${project.build.directory}/rocketmq-sdk-source" failonerror="true">
+                        <arg value="apply"/>
+                        <arg value="--no-index"/>
+                        <arg value="--whitespace=nowarn"/>
+                        <arg value="${project.basedir}/src/main/rocketmq-sdk/process-queue.patch"/>
+                    </exec>
+                </target></configuration>
+            </execution>
+            <execution>
+                <id>embed-rocketmq-sdk</id>
+                <phase>process-resources</phase>
+                <goals><goal>run</goal></goals>
+                <configuration><target>
+                    <unzip src="${project.build.directory}/rocketmq-sdk.jar" dest="${project.build.outputDirectory}">
+                        <patternset>
+                            <exclude name="org/apache/rocketmq/client/java/impl/consumer/ProcessQueueImpl*.class"/>
+                            <exclude name="META-INF/MANIFEST.MF"/>
+                            <exclude name="META-INF/maven/org.apache.rocketmq/**"/>
+                            <exclude name="META-INF/license/**"/>
+                        </patternset>
+                    </unzip>
+                    <!-- Case-insensitive filesystems cannot hold LICENSE and license/ together. -->
+                    <unzip src="${project.build.directory}/rocketmq-sdk.jar" dest="${project.build.outputDirectory}">
+                        <patternset><include name="META-INF/license/**"/></patternset>
+                        <globmapper from="META-INF/license/*" to="META-INF/rocketmq-licenses/*"/>
+                    </unzip>
+                </target></configuration>
+            </execution>
+        </executions>
+    </plugin>
+    <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>build-helper-maven-plugin</artifactId>
+        <version>3.6.1</version>
+        <executions><execution>
+            <id>compile-patched-rocketmq-sdk</id>
+            <phase>generate-sources</phase>
+            <goals><goal>add-source</goal></goals>
+            <configuration><sources><source>${project.build.directory}/rocketmq-sdk-source</source></sources></configuration>
+        </execution></executions>
+    </plugin>
+</plugins></build>
+<profiles>
+<profile>
+<id>skip-durable-windows-tests</id>
+<activation><property><name>skipDurableWindowsTests</name><value>true</value></property></activation>
+<properties><skipTests>true</skipTests></properties>
+</profile>
+</profiles>
+</project>

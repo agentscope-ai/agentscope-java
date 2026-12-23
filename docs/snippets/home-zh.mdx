@@ -1,0 +1,131 @@
+<div className="agentscope-landing as-showcase" lang="zh-CN">
+
+<section className="as-hero" aria-labelledby="home-title">
+<div className="as-shell">
+<div className="as-hero-copy">
+<h1 id="home-title">为长周期任务<br />构建可恢复的智能体。</h1>
+<p>AgentScope 让企业级智能体跨节点执行长周期任务，并在中断后从检查点恢复。</p>
+<div className="as-actions">
+<a className="as-button as-primary" href={quickStart}>开始构建<span aria-hidden="true">→</span></a>
+<a className="as-button" href={overview}>阅读文档</a>
+</div>
+</div>
+</div>
+<div className="as-hero-art">
+<div className="as-architecture" role="img" aria-label="Agent 应用通过 API 或 HTTP/SSE 接入 Durable。Durable 采用 Brain-Hands 架构，支持长时运行任务和异步工具。Durable 连接 Harness，由 Harness 管理上下文、子智能体、技能和任务规划。底层 Agent Loop 反复执行推理、行动和观察。">
+<span className="as-entry">Agent 应用</span>
+<span className="as-access">API · HTTP/SSE</span>
+<div className="as-layer as-durable"><strong>Durable</strong><span>长时运行任务 · 异步工具<br />Brain-Hands 架构</span></div>
+<div className="as-layer as-harness"><strong>Harness</strong><span>上下文 · 子智能体<br />技能 · 任务规划</span></div>
+<div className="as-layer as-loop"><strong>Agent Loop</strong><span>推理 → 行动 → 观察</span></div>
+</div>
+</div>
+</section>
+
+<section className="as-features" aria-labelledby="features-title">
+<div className="as-shell as-features-heading">
+<h2 id="features-title">智能体的三层架构</h2>
+</div>
+
+<section id="durable" className="as-feature" aria-labelledby="feature-3">
+<div className="as-shell as-feature-grid">
+<div className="as-feature-copy">
+<h3 id="feature-3">Durable</h3>
+<p>持久执行让任务在请求结束后继续运行，也能在需要时等待人工审批或工具结果。如果执行节点发生故障，其他节点可以从兼容的检查点恢复任务。应用始终可以用同一个任务 ID 查询进度。</p>
+<a className="as-button" href="/v2.1.0-beta2/zh/docs/durable/index">了解持久执行<span aria-hidden="true">→</span></a>
+</div>
+<div className="as-diagram">
+<img src="/imgs/home/durable-detail.svg#zh" alt="Brain 持久化任务状态并向 Hands 派发工具调用。Hands 执行异步工具，将执行结果送回 Brain。" width="480" height="300" loading="lazy" />
+</div>
+</div>
+</section>
+
+<section id="harness" className="as-feature" aria-labelledby="feature-2">
+<div className="as-shell as-feature-grid">
+<div className="as-feature-copy">
+<h3 id="feature-2">Harness</h3>
+<p>Harness 为每一步选取相关上下文，帮助智能体拆解任务、跟踪进度。智能体可以按需加载 Skills 复用已有流程，并把独立任务交给专门的子智能体。</p>
+<a className="as-button" href={harness}>了解 Harness 架构<span aria-hidden="true">→</span></a>
+</div>
+<div className="as-diagram">
+<img src="/imgs/home/harness-detail.svg#zh" alt="上下文、任务规划和技能通过 Harness 支持推理循环，Harness 将子任务分派给子智能体。" width="480" height="300" loading="lazy" />
+</div>
+</div>
+</section>
+
+<section id="agent-loop" className="as-feature" aria-labelledby="feature-1">
+<div className="as-shell as-feature-grid">
+<div className="as-feature-copy">
+<h3 id="feature-1">Agent Loop</h3>
+<p>智能体先推理，按需调用工具，再观察执行结果。每一步的结果都帮助它判断是继续调用工具、调整做法，还是给出答案。</p>
+<a className="as-button" href={agentLoop}>了解推理循环<span aria-hidden="true">→</span></a>
+</div>
+<div className="as-diagram">
+<img src="/imgs/home/agent-loop-detail.svg#zh" alt="推理、行动、观察构成循环。模型发起工具调用，读取执行结果，再据此作出下一次判断。" width="480" height="300" loading="lazy" />
+</div>
+</div>
+</section>
+
+</section>
+
+<div className="as-shell as-resources">
+
+<div className="hs-adoption">
+
+<div className="hs-adoption__eyebrow">
+ <span className="hs-adoption__eyebrow-dot"></span>生产环境验证 · Battle-tested in Production
+</div>
+
+<div className="hs-adoption__stats">
+
+<div className="hs-stat">
+ <span className="hs-stat__val">阿里巴巴集团</span> <span className="hs-stat__label">已在集团内十余条核心业务线的生产环境中使用</span>
+</div>
+
+<div className="hs-stat">
+ <span className="hs-stat__val">开源社区</span> <span className="hs-stat__label">开源与阿里云公有云用户覆盖 10+ 行业的头部企业</span>
+</div>
+
+</div>
+
+<div className="hs-adoption__row">
+ <span className="hs-adoption__row-label">阿里巴巴集团</span>
+<div className="hs-marquee">
+
+<div className="hs-marquee__track">
+ <span className="hs-marquee__group"> <span className="hs-tag">飞猪</span><span className="hs-tag">淘宝闪购</span><span className="hs-tag">虎鲸文娱</span><span className="hs-tag">AIDC</span><span className="hs-tag">阿里控股</span><span className="hs-tag">淘天交易</span><span className="hs-tag">淘天手淘</span><span className="hs-tag">1688</span><span className="hs-tag">千问 APP</span><span className="hs-tag">高德</span><span className="hs-tag">阿里云</span><span className="hs-tag">蚂蚁国际</span><span className="hs-tag">蚂蚁全球支付</span><span className="hs-tag hs-tag--more">…</span> </span> <span className="hs-marquee__group" aria-hidden="true"> <span className="hs-tag">飞猪</span><span className="hs-tag">淘宝闪购</span><span className="hs-tag">虎鲸文娱</span><span className="hs-tag">AIDC</span><span className="hs-tag">阿里控股</span><span className="hs-tag">淘天交易</span><span className="hs-tag">淘天手淘</span><span className="hs-tag">1688</span><span className="hs-tag">千问 APP</span><span className="hs-tag">高德</span><span className="hs-tag">阿里云</span><span className="hs-tag">蚂蚁国际</span><span className="hs-tag">蚂蚁全球支付</span><span className="hs-tag hs-tag--more">…</span> </span>
+</div>
+
+</div>
+
+</div>
+
+<div className="hs-adoption__row">
+ <span className="hs-adoption__row-label">开源 · 公有云</span>
+<div className="hs-marquee hs-marquee--reverse">
+
+<div className="hs-marquee__track">
+ <span className="hs-marquee__group"> <span className="hs-tag">金融</span><span className="hs-tag">交通物流</span><span className="hs-tag">消费零售</span><span className="hs-tag">制造</span><span className="hs-tag">能源</span><span className="hs-tag">医疗</span><span className="hs-tag">教育政媒</span><span className="hs-tag">互联网</span><span className="hs-tag">SaaS</span><span className="hs-tag">咨询</span><span className="hs-tag hs-tag--more">等行业头部企业</span> </span> <span className="hs-marquee__group" aria-hidden="true"> <span className="hs-tag">金融</span><span className="hs-tag">交通物流</span><span className="hs-tag">消费零售</span><span className="hs-tag">制造</span><span className="hs-tag">能源</span><span className="hs-tag">医疗</span><span className="hs-tag">教育政媒</span><span className="hs-tag">互联网</span><span className="hs-tag">SaaS</span><span className="hs-tag">咨询</span><span className="hs-tag hs-tag--more">等行业头部企业</span> </span>
+</div>
+
+</div>
+
+</div>
+
+</div>
+
+<section className="hs-home-faq" aria-labelledby="faq-title">
+<h2 id="faq-title">开始前，你可能想了解</h2>
+<div><details className="hs-faq-item"><summary>什么时候需要 Harness？</summary><p>如果任务只需模型推理和少量工具调用，可以直接使用 Agent Loop。当智能体需要跟踪计划、使用共享工作区，或把子任务交给其他智能体时，可以接入 Harness。</p></details>
+<details className="hs-faq-item"><summary>等待工具结果时，执行节点重启了怎么办？</summary><p>Durable 向 Hands 派发工具调用时，会把执行 ID 和检查点一起保存。兼容节点接手后，可以通过原执行 ID 继续等待结果。如果结果已经保存，就能直接用它继续推理。</p></details>
+<details className="hs-faq-item"><summary>可以先在本地开发，再分布式部署吗？</summary><p>本地开发可以使用 SQLite。部署到多个节点时，Brain 实例共享 PostgreSQL 数据库，Hands 则可以部署在工具需要访问的网络中。</p></details></div>
+</section>
+
+<div className="as-release">
+<span>{release}</span>
+<a href={integration}>集成指南 <span aria-hidden="true">→</span></a>
+<a href={source}>GitHub 源码 <span aria-hidden="true">↗</span></a>
+</div>
+
+</div>
+</div>

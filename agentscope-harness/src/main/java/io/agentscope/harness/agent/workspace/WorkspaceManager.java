@@ -34,6 +34,7 @@ import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
@@ -50,6 +51,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -59,6 +61,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -120,76 +123,66 @@ public class WorkspaceManager implements AutoCloseable {
      */
     private final Map<String, ReentrantLock> pathLocks = new ConcurrentHashMap<>();
 
+    /**
+     * Set of root-level memory paths already warned as un-namespaced leftovers. Prevents log spam
+     * since memory is read on every call. Note: scoped to this manager instance, so a new instance
+     * re-emits the warnings.
+     */
+    private final Set<String> warnedLegacyRootCopies = ConcurrentHashMap.newKeySet();
+
     private final Path workspace;
     private final AbstractFilesystem filesystem;
-
-    /** Best-effort local file index; may be {@code null} if SQLite is unavailable. */
-    private final WorkspaceIndex index;
-
     private final NamespaceFactory namespaceFactory;
-
-    /**
-     * {@code true} when this manager allocated its own {@link #index} (via the {@code (workspace,
-     * filesystem)} constructor) and is therefore responsible for closing it. When the index is
-     * supplied externally (e.g. by {@link io.agentscope.harness.agent.HarnessAgent}'s builder), the
-     * external owner manages its lifecycle and {@link #close()} here is a no-op.
-     */
-    private final boolean ownsIndex;
+    private final WorkspaceIndex legacyIndex;
 
     public WorkspaceManager(Path workspace) {
-        this(workspace, null, null, null, false);
+        this(workspace, null, null, null);
     }
 
     public WorkspaceManager(Path workspace, AbstractFilesystem filesystem) {
-        this(workspace, filesystem, WorkspaceIndex.open(workspace), null, true);
+        this(workspace, filesystem, null, null);
     }
 
+    /** Creates a workspace with an explicit host-side namespace resolver. */
+    public static WorkspaceManager withNamespace(
+            Path workspace, AbstractFilesystem filesystem, NamespaceFactory namespaceFactory) {
+        return new WorkspaceManager(workspace, filesystem, null, namespaceFactory);
+    }
+
+    /** @deprecated The caller's index is no longer used by workspace operations. */
+    @Deprecated(since = "2.1.0")
     public WorkspaceManager(Path workspace, AbstractFilesystem filesystem, WorkspaceIndex index) {
-        this(workspace, filesystem, index, null, false);
+        this(workspace, filesystem, index, null);
     }
 
+    /** @deprecated Use {@link #withNamespace(Path, AbstractFilesystem, NamespaceFactory)}. */
+    @Deprecated(since = "2.1.0")
     public WorkspaceManager(
             Path workspace,
             AbstractFilesystem filesystem,
             WorkspaceIndex index,
             NamespaceFactory namespaceFactory) {
-        this(workspace, filesystem, index, namespaceFactory, false);
-    }
-
-    private WorkspaceManager(
-            Path workspace,
-            AbstractFilesystem filesystem,
-            WorkspaceIndex index,
-            NamespaceFactory namespaceFactory,
-            boolean ownsIndex) {
         this.workspace = workspace;
         this.filesystem = filesystem;
-        this.index = index;
         this.namespaceFactory = namespaceFactory;
-        this.ownsIndex = ownsIndex;
+        this.legacyIndex = index;
     }
 
     /**
-     * Releases the SQLite-backed {@link WorkspaceIndex} when this manager owns it.
-     *
-     * <p>Required for tests that use {@code @TempDir} on Windows: the JDBC driver keeps a file
-     * handle on {@code .index/workspace.db}, and Windows refuses to delete the temp directory
-     * while the handle is open.
+     * No-op. The manager holds no resources of its own; {@link AutoCloseable} is retained so
+     * existing {@code try}-with-resources call sites keep compiling.
      */
     @Override
-    public void close() {
-        if (ownsIndex && index != null) {
-            index.close();
-        }
-    }
+    public void close() {}
 
     public NamespaceFactory getNamespaceFactory() {
         return namespaceFactory;
     }
 
-    /** Returns the best-effort workspace index; may be {@code null} when unavailable. */
+    /** @deprecated Returns only a caller-supplied index; the manager never creates or updates it. */
+    @Deprecated(since = "2.1.0")
     public WorkspaceIndex getIndex() {
-        return index;
+        return legacyIndex;
     }
 
     public AbstractFilesystem getFilesystem() {
@@ -238,13 +231,22 @@ public class WorkspaceManager implements AutoCloseable {
      * identity (user/session) drives the namespace, not a shared mutable reference.
      */
     public Path resolveRuntimeDataPath(RuntimeContext rc, String relativePath) {
+        List<String> ns = namespaceOf(rc);
+        return ns.isEmpty()
+                ? workspace.resolve(relativePath)
+                : resolveInNamespace(ns, relativePath);
+    }
+
+    /** Namespace segments for this call; empty when nothing scopes the workspace. */
+    private List<String> namespaceOf(RuntimeContext rc) {
         if (namespaceFactory == null) {
-            return workspace.resolve(relativePath);
+            return List.of();
         }
         List<String> ns = namespaceFactory.getNamespace(rc != null ? rc : RuntimeContext.empty());
-        if (ns == null || ns.isEmpty()) {
-            return workspace.resolve(relativePath);
-        }
+        return ns == null ? List.of() : ns;
+    }
+
+    private Path resolveInNamespace(List<String> ns, String relativePath) {
         return workspace.resolve(String.join("/", ns)).resolve(relativePath);
     }
 
@@ -274,7 +276,7 @@ public class WorkspaceManager implements AutoCloseable {
      * persistent store when one is mounted for it (e.g. on the {@code memory/} prefix), the
      * host runtime-data namespace when that backend is the per-call sandbox proxy (memory
      * files are cross-call metadata written by the fire-and-forget flush after the sandbox
-     * may be gone, #3110), and the standard two-layer read otherwise.
+     * may be gone, #3110), and a namespace-anchored two-layer read otherwise.
      *
      * <p><b>Durability assumption:</b> host-side routing presumes the host workspace outlives
      * the process or is shared across replicas. A stateless multi-replica deployment with
@@ -295,7 +297,7 @@ public class WorkspaceManager implements AutoCloseable {
             }
             return readFileQuietly(hostPath);
         }
-        return readWithOverride(rc, normalized);
+        return readNamespacedRuntimeData(rc, normalized);
     }
 
     /**
@@ -379,6 +381,10 @@ public class WorkspaceManager implements AutoCloseable {
     /**
      * Reads a UTF-8 file under the workspace, using the two-layer pattern:
      * filesystem first, then local disk fallback.
+     *
+     * <p>Same namespace caveat as {@link #readWithOverride}: the fallback reads the workspace
+     * root, so this suits build-time configuration files ({@code additionalContextFiles},
+     * {@code tools.json}), not per-identity runtime data.
      */
     public String readManagedWorkspaceFileUtf8(RuntimeContext rc, String relativePath) {
         if (relativePath == null || relativePath.isBlank()) {
@@ -414,7 +420,7 @@ public class WorkspaceManager implements AutoCloseable {
 
     /** Lists all files under the knowledge directory tree (union of filesystem + local disk). */
     public List<Path> listKnowledgeFiles(RuntimeContext rc) {
-        Set<String> relativePaths = new LinkedHashSet<>();
+        Set<String> relativePaths = new TreeSet<>();
 
         if (filesystem != null) {
             GlobResult glob = filesystem.glob(rc, "*", KNOWLEDGE_DIR);
@@ -459,7 +465,7 @@ public class WorkspaceManager implements AutoCloseable {
     /**
      * Returns the legacy session file path (.json) without creating directories.
      *
-     * @deprecated Native session history is stored through SessionLogStore; use explicit migration
+     * @deprecated Native session history is stored through ThreadJournalStore; use explicit migration
      *     when importing old state files.
      */
     @Deprecated
@@ -591,7 +597,7 @@ public class WorkspaceManager implements AutoCloseable {
                 });
     }
 
-    private RemoteFilesystem taskRemoteFilesystem(String rel) {
+    private AbstractFilesystem taskFilesystem(String rel) {
         AbstractFilesystem fs = filesystem;
         while (fs != null) {
             if (fs instanceof CompositeFilesystem composite) {
@@ -601,10 +607,42 @@ public class WorkspaceManager implements AutoCloseable {
             } else if (fs instanceof OverlayFilesystem overlay) {
                 fs = overlay.upper();
             } else {
-                return fs instanceof RemoteFilesystem remote ? remote : null;
+                return fs;
             }
         }
         return null;
+    }
+
+    private RemoteFilesystem taskRemoteFilesystem(String rel) {
+        AbstractFilesystem fs = taskFilesystem(rel);
+        return fs instanceof RemoteFilesystem remote ? remote : null;
+    }
+
+    /**
+     * Resolves the storage namespace for local task-handle identity. Uses the actual task
+     * backend rather than the manager's host-path factory, which may have different anonymous
+     * user rules or may be ignored by a shared local backend.
+     *
+     * @param rc call identity
+     * @param agentId parent agent identifier
+     * @param sessionId parent session identifier
+     * @return an immutable namespace snapshot; empty for shared host task storage
+     */
+    public List<String> taskStorageNamespace(RuntimeContext rc, String agentId, String sessionId) {
+        AbstractFilesystem fs = taskFilesystem(taskRecordPath(agentId, sessionId));
+        if (fs == null || fs instanceof SandboxBackedFilesystem) {
+            return List.of();
+        }
+        RuntimeContext context = rc != null ? rc : RuntimeContext.empty();
+        if (fs instanceof RemoteFilesystem remote) {
+            return remote.storageNamespace(context);
+        }
+        if (fs instanceof LocalFilesystem local) {
+            return local.storageNamespace(context);
+        }
+        NamespaceFactory factory = namespaceFactory;
+        List<String> namespace = factory == null ? List.of() : factory.getNamespace(context);
+        return namespace == null ? List.of() : List.copyOf(namespace);
     }
 
     private void registerTaskScope(RuntimeContext rc, String agentId) {
@@ -715,9 +753,6 @@ public class WorkspaceManager implements AutoCloseable {
                                 ? filesystem.write(rc, rel, updated).isSuccess()
                                 : filesystem.edit(rc, rel, json, updated, false).isSuccess();
                 if (written) {
-                    if (index != null) {
-                        index.upsert(rel, updated.getBytes(StandardCharsets.UTF_8).length, null);
-                    }
                     return true;
                 }
             }
@@ -910,10 +945,11 @@ public class WorkspaceManager implements AutoCloseable {
         }
     }
 
+    /** Reads a workspace-relative file whose writes are namespaced, so its fallback stays there. */
     private String readWritableWorkspaceRelativeUtf8(RuntimeContext rc, String relativePath) {
         String normalized = requireSafeRelativePath(relativePath);
         if (normalized.isEmpty()) return "";
-        return readWithOverride(rc, normalized);
+        return readNamespacedRuntimeData(rc, normalized);
     }
 
     /** Overwrites a workspace-relative UTF-8 file. All writes go through the filesystem. */
@@ -931,10 +967,6 @@ public class WorkspaceManager implements AutoCloseable {
         }
         filesystem.uploadFiles(
                 rc, List.of(Map.entry(normalized, content.getBytes(StandardCharsets.UTF_8))));
-        // Best-effort: record upload size in index (no local file to stat from)
-        if (index != null) {
-            index.upsert(normalized, content.getBytes(StandardCharsets.UTF_8).length, null);
-        }
     }
 
     // ==================== Skill self-learning helpers====================
@@ -1021,8 +1053,8 @@ public class WorkspaceManager implements AutoCloseable {
     // ==================== Two-layer read/write helpers ====================
 
     /**
-     * Two-layer read: filesystem first (namespaced by {@link
-     * NamespaceFactory}), local disk fallback.
+     * Two-layer read for shared content: filesystem first (a per-caller copy wins), then the
+     * workspace-root copy. Per-identity data uses {@link #readNamespacedRuntimeData} instead.
      */
     private String readWithOverride(RuntimeContext rc, String relativePath) {
         String fsContent = readTextThroughFilesystem(rc, relativePath);
@@ -1030,6 +1062,44 @@ public class WorkspaceManager implements AutoCloseable {
             return fsContent;
         }
         return readFileQuietly(workspace.resolve(relativePath));
+    }
+
+    /**
+     * Two-layer read for per-identity runtime data: filesystem first, then the caller's namespace.
+     * The fallback never reads the workspace root — a copy there belongs to no identity, and a
+     * relative path such as {@code other-user/MEMORY.md} would name a sibling's directory.
+     * Contexts without a namespace keep the historical root read.
+     */
+    private String readNamespacedRuntimeData(RuntimeContext rc, String relativePath) {
+        String fsContent = readTextThroughFilesystem(rc, relativePath);
+        if (!fsContent.isEmpty()) {
+            return fsContent;
+        }
+        List<String> ns = namespaceOf(rc);
+        if (filesystem == null || ns.isEmpty()) {
+            // Nothing namespaces the write path either (see writeUtf8WorkspaceRelative), so
+            // the root copy is the caller's own.
+            return readFileQuietly(workspace.resolve(relativePath));
+        }
+        Path namespaced = resolveInNamespace(ns, relativePath);
+        String content = readFileQuietly(namespaced);
+        if (content.isEmpty()) {
+            warnWhenUnnamespacedRootCopyExists(relativePath, namespaced);
+        }
+        return content;
+    }
+
+    /** Reports a pre-namespace root copy once per path, so an operator knows to move it. */
+    private void warnWhenUnnamespacedRootCopyExists(String relPath, Path namespacedPath) {
+        if (Files.isRegularFile(workspace.resolve(relPath))
+                && warnedLegacyRootCopies.add(relPath)) {
+            log.warn(
+                    "Memory file {} exists at the workspace root but not in the caller's"
+                            + " namespace ({}); root copies are no longer served to identified"
+                            + " callers — move it into the namespace directory to keep it",
+                    relPath,
+                    namespacedPath);
+        }
     }
 
     private String readFileQuietly(Path path) {
@@ -1075,9 +1145,6 @@ public class WorkspaceManager implements AutoCloseable {
                     StandardCharsets.UTF_8,
                     java.nio.file.StandardOpenOption.CREATE,
                     java.nio.file.StandardOpenOption.APPEND);
-            if (index != null) {
-                index.upsertFromLocalFile(relativePath, local);
-            }
         } catch (IOException e) {
             log.warn("Failed to append {}: {}", local, e.getMessage());
         }
@@ -1115,9 +1182,6 @@ public class WorkspaceManager implements AutoCloseable {
             } catch (java.nio.file.AtomicMoveNotSupportedException ex) {
                 Files.move(temp, local, StandardCopyOption.REPLACE_EXISTING);
             }
-            if (index != null) {
-                index.upsertFromLocalFile(relativePath, local);
-            }
         } catch (IOException e) {
             log.warn("Failed to write {}: {}", local, e.getMessage());
             try {
@@ -1138,7 +1202,16 @@ public class WorkspaceManager implements AutoCloseable {
         return s;
     }
 
-    private static String requireSafeRelativePath(String relativePath) {
+    /**
+     * Normalizes a caller-supplied relative path: converts backslashes to slashes, strips
+     * leading whitespace/slashes, and rejects ".." segments.
+     *
+     * <p>Single source of truth: all read/write paths reuse this rule. Returns "" for null or
+     * blank input.
+     *
+     * @throws IllegalArgumentException if the path contains a ".." segment
+     */
+    public static String requireSafeRelativePath(String relativePath) {
         String normalized = normalizeRelativePath(relativePath);
         if (!normalized.isEmpty()) {
             AbstractFilesystem.validatePath(normalized);
@@ -1186,11 +1259,84 @@ public class WorkspaceManager implements AutoCloseable {
         List<FileInfo> out = new ArrayList<>();
         if (filesystem != null) {
             GlobResult glob = filesystem.glob(rc, "*.md", MEMORY_DIR);
-            if (glob.isSuccess() && glob.matches() != null) {
+            if (glob != null && glob.isSuccess() && glob.matches() != null) {
                 out.addAll(glob.matches());
             }
         }
         return out;
+    }
+
+    /**
+     * Moves a memory ledger within its authoritative backend. Sandbox-backed paths use the
+     * same host runtime-data namespace as memory reads, writes and listing; persistent
+     * filesystem routes retain their native move behavior. Moves between host and persistent
+     * backends are rejected rather than copying or deleting a potentially stale sandbox file.
+     */
+    public WriteResult moveMemoryFile(RuntimeContext rc, String fromRelative, String toRelative) {
+        String src = requireSafeRelativePath(fromRelative);
+        String dst = requireSafeRelativePath(toRelative);
+        if (!src.startsWith(MEMORY_DIR + "/") || !dst.startsWith(MEMORY_DIR + "/")) {
+            return WriteResult.fail("Memory moves require paths under memory/");
+        }
+        boolean hostSource = memoryFilesRouteToLiveSandbox(src);
+        boolean hostTarget = memoryFilesRouteToLiveSandbox(dst);
+        if (hostSource != hostTarget) {
+            return WriteResult.fail(
+                    "Cannot move memory files between host and filesystem backends");
+        }
+        if (!hostSource) {
+            return filesystem == null
+                    ? WriteResult.fail("No filesystem configured")
+                    : filesystem.move(rc, src, dst);
+        }
+        Path from = resolveRuntimeDataPath(rc, src);
+        Path to = resolveRuntimeDataPath(rc, dst);
+        if (!Files.exists(from)) {
+            return WriteResult.fail("Source does not exist: " + src);
+        }
+        try {
+            Files.createDirectories(to.getParent());
+            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+            return WriteResult.ok(dst);
+        } catch (IOException e) {
+            return WriteResult.fail(
+                    "Error moving '" + src + "' to '" + dst + "': " + e.getMessage());
+        }
+    }
+
+    /**
+     * After a failed daily archive move, checks whether another worker already moved the source.
+     * Both observations use the same runtime namespace and backend routing as the move.
+     */
+    public boolean isDailyMemoryFileArchived(RuntimeContext rc, LocalDate date) {
+        String name = date + ".md";
+        String src = MEMORY_DIR + "/" + name;
+        String archive = MEMORY_DIR + "/archive";
+        String dst = archive + "/" + name;
+        boolean host = memoryFilesRouteToLiveSandbox(src);
+        if (host != memoryFilesRouteToLiveSandbox(dst)) {
+            return false;
+        }
+        if (host) {
+            return Files.notExists(resolveRuntimeDataPath(rc, src))
+                    && Files.isRegularFile(resolveRuntimeDataPath(rc, dst));
+        }
+        if (filesystem == null || filesystem.exists(rc, src)) {
+            return false;
+        }
+        // exists() also returns true for directories; require the exact archived file instead.
+        GlobResult glob = filesystem.glob(rc, name, archive);
+        if (glob == null || !glob.isSuccess() || glob.matches() == null) {
+            return false;
+        }
+        String namespaced = toWorkspaceRelativeString(resolveRuntimeDataPath(rc, dst));
+        return glob.matches().stream()
+                .anyMatch(
+                        file -> {
+                            String path = normalizeRelativePath(file.path());
+                            return !file.isDirectory()
+                                    && (path.equals(dst) || path.equals(namespaced));
+                        });
     }
 
     /**

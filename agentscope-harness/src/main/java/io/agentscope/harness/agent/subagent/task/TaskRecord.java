@@ -46,6 +46,8 @@ public class TaskRecord {
     private TaskStatus status;
     private String result;
     private String errorMessage;
+    private Boolean wakeOnCompletion;
+    private Boolean completionCallbackSuppressed;
     private boolean cancelRequested;
     private Instant createdAt;
     private Instant lastCheckedAt;
@@ -160,6 +162,24 @@ public class TaskRecord {
 
     public void setErrorMessage(String errorMessage) {
         this.errorMessage = errorMessage;
+    }
+
+    /** The task's requested wakeup policy, or null to inherit the host's behavior. */
+    public Boolean getWakeOnCompletion() {
+        return wakeOnCompletion;
+    }
+
+    public void setWakeOnCompletion(Boolean wakeOnCompletion) {
+        this.wakeOnCompletion = wakeOnCompletion;
+    }
+
+    /** The submitting host's callback suppression, retained for remote task recovery. */
+    public Boolean getCompletionCallbackSuppressed() {
+        return completionCallbackSuppressed;
+    }
+
+    public void setCompletionCallbackSuppressed(Boolean completionCallbackSuppressed) {
+        this.completionCallbackSuppressed = completionCallbackSuppressed;
     }
 
     public boolean isCancelRequested() {

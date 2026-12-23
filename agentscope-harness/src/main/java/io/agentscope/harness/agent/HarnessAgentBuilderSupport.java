@@ -48,7 +48,6 @@ import io.agentscope.harness.agent.subagent.SubagentFactory;
 import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
-import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,6 +55,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -154,18 +154,11 @@ final class HarnessAgentBuilderSupport {
     // -----------------------------------------------------------------
 
     static AbstractFilesystem resolveFilesystem(
-            HarnessAgent.Builder b,
-            Path workspace,
-            String agentId,
-            WorkspaceIndex workspaceIndex,
-            NamespaceFactory nsFactory) {
+            HarnessAgent.Builder b, Path workspace, String agentId, NamespaceFactory nsFactory) {
         if (b.abstractFilesystem != null) {
             return b.abstractFilesystem;
         }
         if (b.remoteFilesystemSpec != null) {
-            if (workspaceIndex != null) {
-                b.remoteFilesystemSpec.workspaceIndex(workspaceIndex);
-            }
             return b.remoteFilesystemSpec.toFilesystem(workspace, agentId, nsFactory);
         }
         if (b.localFilesystemSpec != null) {
@@ -338,10 +331,11 @@ final class HarnessAgentBuilderSupport {
         final boolean capturedDisableFilesystemTools = b.disableFilesystemTools;
         final int capturedReadFileMaxChars = b.readFileMaxChars;
         final boolean capturedDisableShellTool = b.disableShellTool;
+        final boolean capturedDisableWebTools = b.disableWebTools;
+        final boolean capturedMemoryEnabled = b.enableLongTermMemory || b.memoryConfigured;
         final boolean capturedDisableMemoryTools = b.disableMemoryTools;
         final boolean capturedDisableMemoryHooks = b.disableMemoryHooks;
         final var capturedWebHttpClient = b.webHttpClient;
-        final boolean capturedDisableSessionPersistence = b.disableSessionPersistence;
         final boolean capturedDisableWorkspaceContext = b.disableWorkspaceContext;
         final boolean capturedPlanModeEnabled = b.planModeEnabled;
         final boolean capturedPlanModeAllowShell = b.planModeAllowShell;
@@ -351,6 +345,7 @@ final class HarnessAgentBuilderSupport {
         final ToolResultEvictionConfig capturedToolResultEvictionConfig =
                 b.toolResultEvictionConfig;
         final boolean capturedDisableToolResultEviction = b.disableToolResultEviction;
+        final boolean capturedDisableRepeatedFailureGuard = b.disableRepeatedFailureGuard;
         final boolean capturedAgentTracingLogEnabled = b.agentTracingLogEnabled;
         final List<String> capturedAdditionalContextFiles = List.copyOf(b.additionalContextFiles);
         final int capturedMaxContextTokens = b.maxContextTokens;
@@ -359,7 +354,7 @@ final class HarnessAgentBuilderSupport {
         // history by sessionId. Null in purely local default deployments — children then keep
         // their own local store, preserving legacy behaviour.
         final io.agentscope.core.state.AgentStateStore capturedStateStore = b.stateStoreOverride;
-        final var capturedSessionHistory = b.sessionHistoryConfigurer();
+        final var capturedJournal = b.journalConfigurer();
 
         return (RuntimeContext parentRc) -> {
             // general-purpose subagent shares the parent's workspace and is short-lived per spawn;
@@ -377,11 +372,14 @@ final class HarnessAgentBuilderSupport {
                             .asLeafSubagent()
                             .maxIters(capturedMaxIters)
                             .environmentMemory(capturedEnvMemory)
-                            .memory(capturedMemoryConfig)
                             .contextPolicy(capturedContextPolicy)
                             .enableAgentTracingLog(capturedAgentTracingLogEnabled)
                             .readFileMaxChars(capturedReadFileMaxChars)
                             .maxContextTokens(capturedMaxContextTokens);
+
+            // Long-term memory is opt-in: only pass the config when the parent opted in, because
+            // calling memory(...) itself enables the pipeline.
+            if (capturedMemoryEnabled) sub.memory(capturedMemoryConfig);
 
             if (capturedPermissions != null) sub.permissionContext(capturedPermissions);
             if (capturedDisableDefaultSkills) sub.disableDefaultWorkspaceSkills();
@@ -396,10 +394,11 @@ final class HarnessAgentBuilderSupport {
 
             if (capturedDisableFilesystemTools) sub.disableFilesystemTools();
             if (capturedDisableShellTool) sub.disableShellTool();
+            if (capturedDisableWebTools) sub.disableWebTools();
+            // Thread tools are independent of long-term memory; inherit their disable flag too.
             if (capturedDisableMemoryTools) sub.disableMemoryTools();
             if (capturedDisableMemoryHooks) sub.disableMemoryHooks();
             if (capturedWebHttpClient != null) sub.webHttpClient(capturedWebHttpClient);
-            if (capturedDisableSessionPersistence) sub.disableSessionPersistence();
             if (capturedDisableWorkspaceContext) sub.disableWorkspaceContext();
             configurePlanMode(
                     sub, capturedPlanModeEnabled, capturedPlanModeAllowShell, capturedPlanFileDir);
@@ -409,7 +408,7 @@ final class HarnessAgentBuilderSupport {
                 sub.projectGlobalSkillsDir(capturedProjectGlobalSkillsDir);
             }
             if (capturedBackend != null) sub.abstractFilesystem(capturedBackend);
-            capturedSessionHistory.accept(sub);
+            capturedJournal.accept(sub);
             if (capturedStateStore != null) sub.stateStore(capturedStateStore);
             if (capturedModelExec != null) sub.modelExecutionConfig(capturedModelExec);
             if (capturedToolExec != null) sub.toolExecutionConfig(capturedToolExec);
@@ -424,6 +423,7 @@ final class HarnessAgentBuilderSupport {
             } else if (capturedToolResultEvictionConfig != null) {
                 sub.toolResultEviction(capturedToolResultEvictionConfig);
             }
+            if (capturedDisableRepeatedFailureGuard) sub.disableRepeatedFailureGuard();
 
             sub.middlewares(capturedMiddlewares);
             sub.hooks(capturedHooks);
@@ -440,6 +440,22 @@ final class HarnessAgentBuilderSupport {
             SubagentDeclaration decl,
             Path mainWorkspace,
             SandboxBackedFilesystem sandboxFs) {
+        return buildDeclaredFactory(
+                b,
+                decl,
+                mainWorkspace,
+                sandboxFs,
+                b.journalConfigurer(),
+                Map.copyOf(b.filesystemRoutes));
+    }
+
+    private static SubagentFactory buildDeclaredFactory(
+            HarnessAgent.Builder b,
+            SubagentDeclaration decl,
+            Path mainWorkspace,
+            SandboxBackedFilesystem sandboxFs,
+            Consumer<HarnessAgent.Builder> capturedJournal,
+            Map<String, AbstractFilesystem> capturedRoutes) {
         final Model capturedModel = b.model;
         final var capturedToolsConfig = b.toolsConfigOverride;
         final var capturedSkillFilter = b.skillFilter;
@@ -447,7 +463,6 @@ final class HarnessAgentBuilderSupport {
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
-        final var capturedRoutes = Map.copyOf(b.filesystemRoutes);
 
         final boolean capturedPendingToolRecovery =
                 decl.getEnablePendingToolRecovery() != null
@@ -464,10 +479,11 @@ final class HarnessAgentBuilderSupport {
         final boolean capturedDisableFilesystemTools = b.disableFilesystemTools;
         final int capturedReadFileMaxChars = b.readFileMaxChars;
         final boolean capturedDisableShellTool = b.disableShellTool;
+        final boolean capturedDisableWebTools = b.disableWebTools;
+        final boolean capturedMemoryEnabled = b.enableLongTermMemory || b.memoryConfigured;
         final boolean capturedDisableMemoryTools = b.disableMemoryTools;
         final boolean capturedDisableMemoryHooks = b.disableMemoryHooks;
         final var capturedWebHttpClient = b.webHttpClient;
-        final boolean capturedDisableSessionPersistence = b.disableSessionPersistence;
         final boolean capturedPlanModeEnabled = b.planModeEnabled;
         final boolean capturedPlanModeAllowShell = b.planModeAllowShell;
         final String capturedPlanFileDir = b.planFileDir;
@@ -488,10 +504,10 @@ final class HarnessAgentBuilderSupport {
         final Path capturedProjectGlobalSkillsDir = b.projectGlobalSkillsDir;
         final CompactionConfig capturedCompactionConfig = b.compactionConfig;
         final boolean capturedDisableCompaction = b.disableCompaction;
+        final boolean capturedDisableRepeatedFailureGuard = b.disableRepeatedFailureGuard;
         // See buildGeneralPurposeFactory: propagate the parent's (distributed) state store so the
         // subagent's conversation survives cross-node re-materialization. Null in local defaults.
         final io.agentscope.core.state.AgentStateStore capturedStateStore = b.stateStoreOverride;
-        final var capturedSessionHistory = b.sessionHistoryConfigurer();
 
         return (RuntimeContext parentRc) -> {
             if (decl.isRemote()) {
@@ -527,9 +543,10 @@ final class HarnessAgentBuilderSupport {
                             .defaultSessionId(childSessionId)
                             .maxIters(decl.getSteps())
                             .asLeafSubagent()
-                            .memory(capturedMemoryConfig)
                             .contextPolicy(capturedContextPolicy)
                             .sysPrompt(buildSubagentSysPrompt(sysPromptBase));
+
+            if (capturedMemoryEnabled) sub.memory(capturedMemoryConfig);
 
             // Overlay declaration-specified temperature/topP on top of the parent's
             // GenerateOptions.
@@ -562,7 +579,7 @@ final class HarnessAgentBuilderSupport {
                 sub.filesystem(cloneLocalSpecForSubagent(capturedLocalFilesystemSpec));
             }
 
-            capturedSessionHistory.accept(sub);
+            capturedJournal.accept(sub);
             if (capturedStateStore != null) {
                 sub.stateStore(capturedStateStore);
             }
@@ -584,10 +601,11 @@ final class HarnessAgentBuilderSupport {
             sub.readFileMaxChars(capturedReadFileMaxChars);
             if (capturedDisableFilesystemTools) sub.disableFilesystemTools();
             if (capturedDisableShellTool) sub.disableShellTool();
+            if (capturedDisableWebTools) sub.disableWebTools();
+            if (capturedDisableRepeatedFailureGuard) sub.disableRepeatedFailureGuard();
             if (capturedDisableMemoryTools) sub.disableMemoryTools();
             if (capturedDisableMemoryHooks) sub.disableMemoryHooks();
             if (capturedWebHttpClient != null) sub.webHttpClient(capturedWebHttpClient);
-            if (capturedDisableSessionPersistence) sub.disableSessionPersistence();
             configurePlanMode(
                     sub, capturedPlanModeEnabled, capturedPlanModeAllowShell, capturedPlanFileDir);
 
@@ -824,8 +842,7 @@ final class HarnessAgentBuilderSupport {
         }
 
         AbstractFilesystem fs = wsManager.getFilesystem();
-        Function<SubagentDeclaration, SubagentFactory> factoryFn =
-                decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs);
+        var factoryFn = lateSubagentFactory(b, workspace, sandboxFs);
         return new SubagentsMiddleware(entries, repo, wsManager, fs, workspace, factoryFn);
     }
 
@@ -838,11 +855,18 @@ final class HarnessAgentBuilderSupport {
         TaskRepository repo = resolveTaskRepository(b, wsManager);
 
         AbstractFilesystem fs = wsManager.getFilesystem();
-        Function<SubagentDeclaration, SubagentFactory> factoryFn =
-                decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs);
+        var factoryFn = lateSubagentFactory(b, workspace, sandboxFs);
         DefaultAgentManager manager = new DefaultAgentManager(staticEntries, wsManager);
         return new DynamicSubagentsMiddleware(
                 staticEntries, fs, workspace, factoryFn, manager, b.externalSubagentTool, repo);
+    }
+
+    private static Function<SubagentDeclaration, SubagentFactory> lateSubagentFactory(
+            HarnessAgent.Builder b, Path workspace, SandboxBackedFilesystem sandboxFs) {
+        // Late declarations belong to the built parent, even when its builder is reused.
+        var journal = b.journalConfigurer();
+        var routes = Map.copyOf(b.filesystemRoutes);
+        return decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs, journal, routes);
     }
 
     private static TaskRepository resolveTaskRepository(

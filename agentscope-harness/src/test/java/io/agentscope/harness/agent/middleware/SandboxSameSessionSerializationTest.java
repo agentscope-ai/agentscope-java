@@ -72,14 +72,9 @@ class SandboxSameSessionSerializationTest {
     @Test
     @Timeout(5)
     void nestedCallOnSameUserSlotFailsPromptlyInsteadOfWaitingForItsParent() {
-        SandboxManager manager =
-                new SandboxManager(
-                        new FakeSandboxClient(),
-                        new SessionSandboxStateStore(new InMemoryAgentStateStore(), "agent"),
-                        "agent",
-                        SandboxExecutionGuard.inProcess());
         SandboxLifecycleMiddleware mw =
-                new SandboxLifecycleMiddleware(manager, new SandboxBackedFilesystem());
+                userMiddleware(
+                        "agent", new InMemoryAgentStateStore(), SandboxExecutionGuard.inProcess());
         SandboxContext sandboxContext =
                 SandboxContext.builder().isolationScope(IsolationScope.USER).build();
         RuntimeContext parent =
@@ -103,15 +98,48 @@ class SandboxSameSessionSerializationTest {
 
     @Test
     @Timeout(5)
-    void explicitNoopGuardAllowsNestedCall() {
-        SandboxManager manager =
+    void nestedUserCallOnAnotherAgentUsesItsOwnSlot() {
+        SandboxExecutionGuard guard = SandboxExecutionGuard.inProcess();
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        SandboxLifecycleMiddleware parent = userMiddleware("parent", store, guard);
+        SandboxLifecycleMiddleware child = userMiddleware("child", store, guard);
+        RuntimeContext outer =
+                RuntimeContext.builder()
+                        .userId("user")
+                        .sessionId("session")
+                        .put(
+                                SandboxContext.class,
+                                SandboxContext.builder()
+                                        .isolationScope(IsolationScope.USER)
+                                        .build())
+                        .build();
+        parent.acquireForCall(outer);
+        try {
+            RuntimeContext nested = RuntimeContext.builder(outer).build();
+            child.acquireForCall(nested);
+            child.releaseForCall(nested);
+        } finally {
+            parent.releaseForCall(outer);
+        }
+    }
+
+    private static SandboxLifecycleMiddleware userMiddleware(
+            String agent, InMemoryAgentStateStore store, SandboxExecutionGuard guard) {
+        return new SandboxLifecycleMiddleware(
                 new SandboxManager(
                         new FakeSandboxClient(),
-                        new SessionSandboxStateStore(new InMemoryAgentStateStore(), "agent"),
-                        "agent",
-                        SandboxExecutionGuard.noop());
+                        new SessionSandboxStateStore(store, agent),
+                        agent,
+                        guard),
+                new SandboxBackedFilesystem());
+    }
+
+    @Test
+    @Timeout(5)
+    void explicitNoopGuardAllowsNestedCall() {
         SandboxLifecycleMiddleware mw =
-                new SandboxLifecycleMiddleware(manager, new SandboxBackedFilesystem());
+                userMiddleware(
+                        "agent", new InMemoryAgentStateStore(), SandboxExecutionGuard.noop());
         SandboxContext sandboxContext =
                 SandboxContext.builder().isolationScope(IsolationScope.USER).build();
         RuntimeContext parent =

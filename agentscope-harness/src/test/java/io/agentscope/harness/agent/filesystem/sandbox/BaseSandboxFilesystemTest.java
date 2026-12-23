@@ -15,10 +15,15 @@
  */
 package io.agentscope.harness.agent.filesystem.sandbox;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
@@ -30,14 +35,22 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -68,6 +81,127 @@ class BaseSandboxFilesystemTest {
 
     @Nested
     class CannedResponseTests {
+
+        @Test
+        void truncatedFileReadsAndSearchesMustFail() {
+            var fs = new FixedResponseFilesystem(new ExecuteResponse("AQID", 0, true));
+            assertAll(
+                    () -> assertFalse(fs.ls(RT, "/workspace").isSuccess()),
+                    () ->
+                            assertTrue(
+                                    fs.glob(RT, "*.txt", "/workspace")
+                                            .error()
+                                            .contains("truncated")),
+                    () ->
+                            assertTrue(
+                                    fs.grep(RT, "needle", "/workspace", null)
+                                            .error()
+                                            .contains("truncated")),
+                    () -> assertFalse(fs.read(RT, "/workspace/a.txt", 0, 10).isSuccess()),
+                    () -> assertFalse(fs.read(RT, "/workspace/a.png", 0, 10).isSuccess()));
+        }
+
+        @Test
+        void searchPreservesConfirmedTimeout() {
+            var fs =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse("Command timed out", 124, false, true));
+
+            assertTrue(fs.glob(RT, "*.txt", "/workspace").error().contains("timed out"));
+            assertTrue(fs.grep(RT, "needle", "/workspace", null).error().contains("timed out"));
+        }
+
+        @Test
+        void readRejectsOrdinaryContentWithoutCompletionFrame() {
+            var fs = new FixedResponseFilesystem(new ExecuteResponse("first\nD\n", 0, false));
+
+            var result = fs.read(RT, "/workspace/file.txt", 0, 10);
+
+            assertFalse(result.isSuccess(), "ordinary D content is not proof of completion");
+            assertTrue(result.error().contains("could not complete reading"));
+        }
+
+        @Test
+        void readRejectsUnframedMissingAndEmptyMarkers() {
+            for (String output : List.of("M\n", "E\n")) {
+                var fs = new FixedResponseFilesystem(new ExecuteResponse(output, 0, false));
+                var result = fs.read(RT, "/workspace/file.txt", 0, 10);
+
+                assertFalse(result.isSuccess(), output);
+                assertTrue(result.error().contains("could not complete reading"));
+            }
+        }
+
+        @Test
+        void writeClaimsPathExclusivelyBeforeUpload() {
+            SuccessfulWriteFilesystem filesystem = new SuccessfulWriteFilesystem();
+
+            WriteResult result = filesystem.write(RT, "/workspace/claim", "owner");
+
+            assertTrue(result.isSuccess());
+            assertEquals("owner", filesystem.uploadedContent);
+        }
+
+        @Test
+        void writeFailsWhenExclusiveClaimAlreadyExists() {
+            FixedResponseFilesystem filesystem =
+                    new FixedResponseFilesystem(new ExecuteResponse("EXISTS", 1, false));
+
+            WriteResult result = filesystem.write(RT, "/workspace/claim", "owner");
+
+            assertFalse(result.isSuccess());
+            assertTrue(result.error().contains("already exists"));
+        }
+
+        @Test
+        void writeDoesNotTreatCommandErrorPathContainingExistsAsCollision() {
+            FixedResponseFilesystem filesystem =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse(
+                                    "mkdir: cannot create directory '/tmp/EXISTS-parent':"
+                                            + " Permission denied",
+                                    1,
+                                    false));
+
+            WriteResult result = filesystem.write(RT, "/tmp/EXISTS-parent/claim", "owner");
+
+            assertFalse(result.isSuccess());
+            assertFalse(result.error().contains("already exists"));
+        }
+
+        @Test
+        void writePreservesCreateFailureDiagnostic() {
+            FixedResponseFilesystem filesystem =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse("CREATE_FAILED: permission denied", 1, false));
+
+            WriteResult result = filesystem.write(RT, "/workspace/claim", "owner");
+
+            assertFalse(result.isSuccess());
+            assertTrue(result.error().contains("permission denied"));
+        }
+
+        @Test
+        void emptyWriteDoesNotAssumeUnknownCreateOutcomeSucceeded() {
+            FixedResponseFilesystem filesystem =
+                    new FixedResponseFilesystem(new ExecuteResponse("unknown state", null, false));
+
+            WriteResult result = filesystem.write(RT, "/workspace/claim", "");
+
+            assertFalse(result.isSuccess());
+            assertFalse(result.isAlreadyExists());
+        }
+
+        @Test
+        void writeReportsPlaceholderCleanupFailureAlongsideUploadFailure() {
+            FailedUploadCleanupFilesystem filesystem = new FailedUploadCleanupFilesystem();
+
+            WriteResult result = filesystem.write(RT, "/workspace/claim", "owner");
+
+            assertFalse(result.isSuccess());
+            assertTrue(result.error().contains("upload denied"));
+            assertTrue(result.error().contains("cleanup denied"));
+        }
 
         @Test
         void glob_recursivePattern_stripsDoubleStarPrefixBeforeFindName() {
@@ -254,6 +388,32 @@ class BaseSandboxFilesystemTest {
         }
 
         @Test
+        void read_binary_wrappedBase64Output_strippedToSingleLinePayload() {
+            // POSIX base64 wraps output at 76 columns with \n separators; the payload surfaced
+            // through FileData must be single-line so the strict Base64 decoder accepts it and
+            // it matches what the local/remote backends emit (#3966).
+            byte[] binary = new byte[80];
+            for (int i = 0; i < binary.length; i++) {
+                binary[i] = (byte) (i + 1);
+            }
+            String wrapped =
+                    java.util.Base64.getMimeEncoder(76, "\n".getBytes()).encodeToString(binary);
+            assertTrue(wrapped.contains("\n"), "fixture must actually wrap to exercise the bug");
+
+            ReadResult result =
+                    new FixedResponseFilesystem(new ExecuteResponse(wrapped + "\n", 0, false))
+                            .read(RT, "/workspace/logo.png", 0, 10);
+
+            assertTrue(result.isSuccess());
+            String content = result.fileData().content();
+            assertFalse(content.contains("\n"), "payload must be single-line");
+            assertArrayEquals(
+                    binary,
+                    java.util.Base64.getDecoder().decode(content),
+                    "payload must round-trip through the strict decoder");
+        }
+
+        @Test
         void grep_executeFailure_shouldFailInsteadOfEmptySuccess() {
             GrepResult result =
                     new FixedResponseFilesystem(sandboxRequestFailed())
@@ -425,6 +585,24 @@ class BaseSandboxFilesystemTest {
             assertTrue(result.error().contains("too large"));
             assertTrue(result.error().contains("Split the edit"));
             assertEquals(0, fs.executeCalls, "oversized arguments must not reach the sandbox");
+            assertTrue(fs.uploadedFiles.isEmpty());
+        }
+
+        @Test
+        void edit_lockFailureDoesNotRetryThroughUnlockedTransfer() {
+            EditSpyFilesystem fs = new EditSpyFilesystem();
+            fs.withExecuteResult(
+                    new ExecuteResponse(
+                            "__RESULT__{\"error\":\"lock_failed\",\"detail\":\"Operation not"
+                                    + " supported\"}",
+                            0,
+                            false));
+            EditResult result = fs.edit(RT, "/workspace/file", "old", "new", false);
+            assertFalse(result.isSuccess());
+            assertEquals(
+                    "Error locking file '/workspace/file': Operation not supported",
+                    result.error());
+            assertTrue(fs.downloadedPaths.isEmpty());
             assertTrue(fs.uploadedFiles.isEmpty());
         }
 
@@ -905,6 +1083,40 @@ class BaseSandboxFilesystemTest {
         }
 
         @Test
+        void edit_reopensTargetReplacedWhileWaitingForLock() throws Exception {
+            Path target = Files.writeString(tmpDir.resolve("shared"), "one two");
+            Path replacement = Files.writeString(tmpDir.resolve("new"), "1 two");
+            String lock =
+                    """
+                    import fcntl, sys
+                    with open(sys.argv[1], "r+b") as f:
+                        fcntl.flock(f, fcntl.LOCK_EX)
+                        print("locked", flush=True)
+                        sys.stdin.read()
+                    """;
+            Process holder =
+                    new ProcessBuilder("python3", "-c", lock, target.toString())
+                            .redirectErrorStream(true)
+                            .start();
+            var pool = Executors.newSingleThreadExecutor();
+            try {
+                assertEquals("locked", holder.inputReader().readLine());
+                var fs = new LocalShellSandboxFilesystem(true);
+                var edit = pool.submit(() -> fs.edit(RT, target.toString(), "two", "2", false));
+                assertThrows(TimeoutException.class, () -> edit.get(300, TimeUnit.MILLISECONDS));
+                // Both versions match "two". Reading the old inode would silently lose "1".
+                Files.move(replacement, target, StandardCopyOption.REPLACE_EXISTING);
+                holder.getOutputStream().close();
+                EditResult result = edit.get(5, TimeUnit.SECONDS);
+                assertTrue(result.isSuccess(), result.error());
+                assertEquals("1 2", Files.readString(target));
+            } finally {
+                holder.destroyForcibly();
+                pool.shutdownNow();
+            }
+        }
+
+        @Test
         void edit_simpleReplacement() throws IOException {
             Path file = tmpDir.resolve("test.txt");
             Files.writeString(file, "Hello World");
@@ -1221,9 +1433,477 @@ class BaseSandboxFilesystemTest {
         }
     }
 
+    @Nested
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    class LocalShellWriteIntegrationTests {
+
+        @TempDir Path tmpDir;
+
+        @Test
+        void lsIncludesHiddenFilesWithoutDotEntries() throws IOException {
+            Files.writeString(tmpDir.resolve(".hidden.txt"), "hidden");
+            Files.writeString(tmpDir.resolve("visible.txt"), "visible");
+            Files.createDirectory(tmpDir.resolve(".config"));
+            var result = new LocalShellSandboxFilesystem().ls(RT, tmpDir.toString());
+
+            assertTrue(result.isSuccess(), result.error());
+            assertEquals(
+                    Set.of(".hidden.txt", "visible.txt", ".config"),
+                    result.entries().stream()
+                            .map(info -> Path.of(info.path()).getFileName().toString())
+                            .collect(Collectors.toSet()));
+        }
+
+        @Test
+        void grepMissingDirectoryReportsCommandFailure() {
+            var fs = new LocalShellSandboxFilesystem();
+            var result = fs.grep(RT, "needle", tmpDir.resolve("missing").toString(), null);
+
+            assertFalse(result.isSuccess(), "an unreadable search root must not look empty");
+        }
+
+        @Test
+        void grepReportsMissingRootWhenExitCodeIsLost() {
+            var fs = localShellAsPlainText("");
+            String missing = tmpDir.resolve("missing").toString();
+
+            for (String glob : new String[] {null, "*.txt"}) {
+                var result = fs.grep(RT, "needle", missing, glob);
+                assertFalse(result.isSuccess(), "glob filter: " + glob);
+                assertTrue(result.error().contains("missing"), result.error());
+                assertTrue(result.error().contains("No such file"), result.error());
+            }
+        }
+
+        @Test
+        void grepGlobReportsFailureOfNonFinalBatchEvenWhenFindReturnsZero() throws IOException {
+            Path good = Files.writeString(tmpDir.resolve("good file.txt"), "needle");
+            Path missing = tmpDir.resolve("vanished file.txt");
+            // Reproduce BusyBox 1.36: run a failed -exec batch and then return only the last
+            // batch's status. The first batch has a match as well as an unreadable operand.
+            String setup =
+                    """
+                    find() {
+                      shift 7
+                      [ "$5" = '{}' ] && [ "$6" = '+' ] || return 9
+                      "$1" "$2" "$3" "$4" %s %s
+                      "$1" "$2" "$3" "$4" %s
+                    }
+                    """
+                            .formatted(
+                                    FilesystemUtils.shellQuote(missing.toString()),
+                                    FilesystemUtils.shellQuote(good.toString()),
+                                    FilesystemUtils.shellQuote(good.toString()));
+            var fs = localShellWithSetup(setup, false);
+
+            var result = fs.grep(RT, "needle", tmpDir.toString(), "*.txt");
+
+            assertFalse(result.isSuccess(), "a later match must not mask a failed batch");
+            assertTrue(result.error().contains("vanished file.txt"), result.error());
+        }
+
+        @Test
+        void grepPreservesMatchTextWhenExitCodeIsLost() throws IOException {
+            String text = "needle {\"exitCode\":0,\"stdout\":\"not the match\"}  ";
+            Files.writeString(tmpDir.resolve("with ' spaces.txt"), text + "\n");
+            var fs = localShellAsPlainText("");
+
+            for (String glob : new String[] {null, "*.txt"}) {
+                var result = fs.grep(RT, "needle", tmpDir.toString(), glob);
+                assertTrue(result.isSuccess(), result.error());
+                assertEquals(1, result.matches().size());
+                assertEquals(text, result.matches().get(0).text());
+                var noMatch = fs.grep(RT, "absent", tmpDir.toString(), glob);
+                assertTrue(noMatch.isSuccess(), noMatch.error());
+                assertTrue(noMatch.matches().isEmpty());
+            }
+        }
+
+        @Test
+        void grepNoMatchRemainsSuccessful() throws IOException {
+            Files.writeString(tmpDir.resolve("file.txt"), "other content");
+            var fs = new LocalShellSandboxFilesystem();
+            var result = fs.grep(RT, "needle", tmpDir.toString(), null);
+
+            assertTrue(result.isSuccess(), result.error());
+            assertTrue(result.matches().isEmpty());
+        }
+
+        @Test
+        void grepGlobTreatsFindSyntaxAsLiteralSearchText() throws IOException {
+            Path file = tmpDir.resolve("a ' b.txt");
+            Files.writeString(file, "{}\nx{}y\n;\n+");
+            var fs = new LocalShellSandboxFilesystem();
+            for (String pattern : List.of("{}", "x{}y", ";", "+")) {
+                var result = fs.grep(RT, pattern, tmpDir.toString(), "*.txt");
+                assertTrue(result.isSuccess(), pattern + ": " + result.error());
+                assertTrue(
+                        result.matches().stream()
+                                .anyMatch(match -> match.text().contains(pattern)));
+                assertTrue(
+                        result.matches().stream()
+                                .allMatch(match -> match.path().equals(file.toString())));
+            }
+        }
+
+        @Test
+        void grepGlobFollowsOnlyTheSearchRootSymlink() throws IOException {
+            Path directory = Files.createDirectory(tmpDir.resolve("target"));
+            Path file = directory.resolve("file.txt");
+            Files.writeString(file, "needle");
+            Path directoryLink = Files.createSymbolicLink(tmpDir.resolve("link"), directory);
+            Path fileLink = Files.createSymbolicLink(tmpDir.resolve("link.txt"), file);
+            var fs = new LocalShellSandboxFilesystem();
+            for (Path root : List.of(directoryLink, fileLink)) {
+                var result = fs.grep(RT, "needle", root.toString(), "*.txt");
+                assertTrue(result.isSuccess(), result.error());
+                assertEquals(1, result.matches().size(), root.toString());
+                assertEquals("needle", result.matches().get(0).text());
+            }
+            Files.createSymbolicLink(directory.resolve("nested-link.txt"), file);
+            assertEquals(1, fs.grep(RT, "needle", directory.toString(), "*.txt").matches().size());
+        }
+
+        @Test
+        void globMissingDirectoryReportsCommandFailure() {
+            var fs = new LocalShellSandboxFilesystem();
+            var result = fs.glob(RT, "*.txt", tmpDir.resolve("missing").toString());
+
+            assertFalse(result.isSuccess(), "find errors must survive the output pipeline");
+        }
+
+        @Test
+        void globReportsFindFailureWhenExitCodeIsLost() throws IOException {
+            Files.createFile(tmpDir.resolve("partial.txt"));
+            var fs =
+                    localShellAsPlainText(
+                            "find() { command find \"$@\"; "
+                                    + "printf 'find: permission denied\\n' >&2; return 1; }; ");
+
+            var result = fs.glob(RT, "*.txt", tmpDir.toString());
+
+            assertFalse(result.isSuccess(), "find diagnostics and partial paths are not results");
+            assertTrue(result.error().contains("permission denied"), result.error());
+        }
+
+        @Test
+        void globDoesNotListFindWarningsAsFiles() throws IOException {
+            Path file = Files.writeString(tmpDir.resolve("with ' spaces.txt"), "content");
+            Path first = Files.createFile(tmpDir.resolve("first.txt"));
+            var fs =
+                    localShellAsPlainText(
+                            "find() { printf 'find: warning\\n' >&2; command find \"$@\"; }; ");
+
+            var result = fs.glob(RT, "*.txt", tmpDir.toString());
+
+            assertTrue(result.isSuccess(), result.error());
+            assertEquals(
+                    List.of(first.toString(), file.toString()),
+                    result.matches().stream().map(FileInfo::path).toList());
+        }
+
+        @Test
+        void searchRejectsPartialOutputWithoutCompletion() {
+            var fs =
+                    new FixedResponseFilesystem(
+                            new ExecuteResponse("/workspace/partial.txt:1:needle\n", 0, false));
+
+            assertFalse(fs.glob(RT, "*.txt", "/workspace").isSuccess());
+            assertFalse(fs.grep(RT, "needle", "/workspace", null).isSuccess());
+        }
+
+        @Test
+        void readMarkerTextAsFileContent() throws IOException {
+            var file = tmpDir.resolve("file.txt");
+            var fs = localShellAsPlainText("");
+            var missing = fs.read(RT, file.toString(), 0, 1);
+            assertFalse(missing.isSuccess());
+            assertEquals("File '" + file + "' not found", missing.error());
+
+            var directory = Files.createDirectory(tmpDir.resolve("notes.txt"));
+            var notRegular = fs.read(RT, directory.toString(), 0, 1);
+            assertFalse(notRegular.isSuccess());
+            assertTrue(notRegular.error().contains("not a regular file"), notRegular.error());
+
+            Files.writeString(file, "");
+            var empty = fs.read(RT, file.toString(), 0, 1);
+            assertTrue(empty.isSuccess(), empty.error());
+            assertEquals(
+                    "System reminder: File exists but has empty contents",
+                    empty.fileData().content());
+
+            var lines = List.of("M", "E", "D");
+            Files.writeString(file, String.join("\n", lines));
+            for (int i = 0; i < lines.size(); i++) {
+                var line = fs.read(RT, file.toString(), i, 1);
+                assertTrue(line.isSuccess(), line.error());
+                assertEquals(lines.get(i), line.fileData().content());
+            }
+        }
+
+        @Test
+        void readDoesNotReturnPartialContentWhenExitCodeIsLost() throws IOException {
+            var file = tmpDir.resolve("file.txt");
+            Files.writeString(file, "actual content");
+            var fs = localShellAsPlainText("sed() { printf 'incomplete\\nD\\n'; return 1; }; ");
+
+            var result = fs.read(RT, file.toString(), 0, 1);
+
+            assertFalse(result.isSuccess());
+            assertTrue(result.error().contains("Error reading"));
+        }
+
+        @Test
+        void readRejectsPartialMarkerContentWhenShellExitsBeforeCompletion() throws IOException {
+            var file = Files.writeString(tmpDir.resolve("file.txt"), "actual content");
+            var fs = localShellAsPlainText("sed() { printf 'first\\nD\\n'; exit 1; }; ");
+
+            var result = fs.read(RT, file.toString(), 0, 10);
+
+            assertFalse(result.isSuccess(), "the shell exited without completing the read");
+            assertTrue(result.error().contains("could not complete reading"));
+        }
+
+        @Test
+        void readPreservesExecLikeJsonThroughAgentRunTextDecoder() throws IOException {
+            var file = tmpDir.resolve("file.json");
+            var fs =
+                    new LocalShellSandboxFilesystem() {
+                        @Override
+                        public ExecuteResponse execute(
+                                RuntimeContext context, String command, Integer timeoutSeconds) {
+                            var result = super.execute(context, command, timeoutSeconds);
+                            return decodeAgentRunText(result.output());
+                        }
+                    };
+            for (String text :
+                    List.of(
+                            "{\"exitCode\":0,\"stdout\":\"not the file\"}",
+                            "{\"exit_code\":7,\"output\":\"not the file\",\"stderr\":\"error\"}",
+                            "{\"result\":{\"exitCode\":0,\"stdout\":\"not the file\"}}")) {
+                Files.writeString(file, text + "\n");
+
+                var result = fs.read(RT, file.toString(), 0, 10);
+
+                assertTrue(result.isSuccess(), result.error());
+                assertEquals(text, result.fileData().content());
+            }
+        }
+
+        @Test
+        void readPreservesMarkerLinesAndWhitespace() throws IOException {
+            String text = "first\nD\nM\nE\nF\n\nlast  \n\n";
+            var file = Files.writeString(tmpDir.resolve("file.txt"), text);
+
+            var result = localShellAsPlainText("").read(RT, file.toString(), 0, 10);
+
+            assertTrue(result.isSuccess(), result.error());
+            assertEquals(text.substring(0, text.length() - 1), result.fileData().content());
+        }
+
+        @Test
+        void readBeyondLastLineIsDataRatherThanEmptyFile() throws IOException {
+            var file = Files.writeString(tmpDir.resolve("file.txt"), "one\n");
+
+            var result = localShellAsPlainText("").read(RT, file.toString(), 10, 1);
+
+            assertTrue(result.isSuccess(), result.error());
+            assertEquals("", result.fileData().content());
+        }
+
+        @Test
+        void readPreservesSedFailureDiagnosticWhenExitCodeIsLost() throws IOException {
+            var file = Files.writeString(tmpDir.resolve("file.txt"), "actual content");
+            var fs =
+                    localShellAsPlainText(
+                            "sed() { printf '%8192s\\n' 'partial file data'; "
+                                    + "printf 'sed: permission denied\\n' >&2; return 7; }; ");
+
+            var result = fs.read(RT, file.toString(), 0, 10);
+
+            assertFalse(result.isSuccess());
+            assertTrue(result.error().contains("permission denied"), result.error());
+            assertTrue(result.error().length() < 2048, "do not return a page of partial data");
+        }
+
+        @Test
+        void readRejectsMalformedCompletionFrames() throws IOException {
+            var file = Files.writeString(tmpDir.resolve("file.txt"), "first\nD\n");
+            for (String completion :
+                    List.of("D:", "D:invalid", "X:0", "M:0", "E:0", "D:0\nextra")) {
+                var fs =
+                        new LocalShellSandboxFilesystem() {
+                            @Override
+                            public ExecuteResponse execute(
+                                    RuntimeContext context,
+                                    String command,
+                                    Integer timeoutSeconds) {
+                                var result = super.execute(context, command, timeoutSeconds);
+                                String header =
+                                        result.output().substring(0, result.output().indexOf('\n'));
+                                int end = result.output().lastIndexOf("\n" + header);
+                                return new ExecuteResponse(
+                                        result.output().substring(0, end)
+                                                + "\n"
+                                                + header
+                                                + completion
+                                                + "\n",
+                                        0,
+                                        false);
+                            }
+                        };
+
+                var result = fs.read(RT, file.toString(), 0, 10);
+
+                assertFalse(result.isSuccess(), completion);
+                assertTrue(result.error().contains("could not complete reading"), completion);
+            }
+        }
+
+        @Test
+        void readPreservesTransportFailureEvenWithCompleteFrame() throws IOException {
+            var file = Files.writeString(tmpDir.resolve("file.txt"), "first\nD\n");
+            for (boolean truncated : List.of(true, false)) {
+                var fs =
+                        new LocalShellSandboxFilesystem() {
+                            @Override
+                            public ExecuteResponse execute(
+                                    RuntimeContext context,
+                                    String command,
+                                    Integer timeoutSeconds) {
+                                var result = super.execute(context, command, timeoutSeconds);
+                                return new ExecuteResponse(
+                                        result.output(), 0, truncated, !truncated);
+                            }
+                        };
+
+                var result = fs.read(RT, file.toString(), 0, 10);
+
+                assertFalse(result.isSuccess());
+                if (truncated) {
+                    assertTrue(result.error().contains("truncated"), result.error());
+                }
+            }
+        }
+
+        private LocalShellSandboxFilesystem localShellAsPlainText(String setup) {
+            // The AgentRun text response does not retain the command's exit code.
+            return localShellWithSetup(setup, true);
+        }
+
+        private LocalShellSandboxFilesystem localShellWithSetup(
+                String setup, boolean dropExitCode) {
+            return new LocalShellSandboxFilesystem() {
+                @Override
+                public ExecuteResponse execute(
+                        RuntimeContext context, String command, Integer timeoutSeconds) {
+                    var result = super.execute(context, setup + command, timeoutSeconds);
+                    return dropExitCode
+                            ? new ExecuteResponse(result.output(), 0, result.truncated())
+                            : result;
+                }
+            };
+        }
+
+        @Test
+        void readMaximumLimitReturnsRemainingLines() throws IOException {
+            var file = tmpDir.resolve("file.txt");
+            Files.writeString(file, "first\nsecond\nthird");
+            var fs = new LocalShellSandboxFilesystem();
+            var result = fs.read(RT, file.toString(), 1, Integer.MAX_VALUE);
+
+            assertTrue(result.isSuccess(), result.error());
+            assertEquals("second\nthird", result.fileData().content());
+        }
+
+        @Test
+        void writeUploadsOverExclusivePlaceholderAndRejectsSecondWrite() throws IOException {
+            LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
+            Path path = tmpDir.resolve("nested/claim.txt");
+
+            WriteResult first = fs.write(RT, path.toString(), "first");
+            WriteResult second = fs.write(RT, path.toString(), "second");
+
+            assertTrue(first.isSuccess());
+            assertFalse(second.isSuccess());
+            assertEquals("first", Files.readString(path));
+        }
+
+        @Test
+        void emptyWriteKeepsExclusivePlaceholderWithoutUploading() throws IOException {
+            LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem(true);
+            Path path = tmpDir.resolve("claim.marker");
+
+            WriteResult first = fs.write(RT, path.toString(), "");
+
+            assertTrue(first.isSuccess());
+            assertTrue(Files.exists(path));
+            assertEquals(0L, Files.size(path));
+            assertTrue(fs.write(RT, path.toString(), "").isAlreadyExists());
+        }
+
+        @Test
+        void writeFailureForNonWritableDirectoryIsNotReportedAsAlreadyExists() throws IOException {
+            LocalShellSandboxFilesystem fs = new LocalShellSandboxFilesystem();
+            Path directory = Files.createDirectory(tmpDir.resolve("read-only"));
+            Files.setPosixFilePermissions(
+                    directory,
+                    Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE));
+            Assumptions.assumeFalse(
+                    Files.isWritable(directory),
+                    "POSIX permissions are not enforced for this user");
+
+            try {
+                WriteResult result =
+                        fs.write(RT, directory.resolve("new-file").toString(), "content");
+
+                assertFalse(result.isSuccess());
+                assertFalse(result.error().contains("already exists"));
+            } finally {
+                Files.setPosixFilePermissions(
+                        directory,
+                        Set.of(
+                                PosixFilePermission.OWNER_READ,
+                                PosixFilePermission.OWNER_WRITE,
+                                PosixFilePermission.OWNER_EXECUTE));
+            }
+        }
+    }
+
     // ================================================================
     // Test helpers
     // ================================================================
+
+    /**
+     * Mirrors AgentRunMcpChannel.parseExecPayload without introducing a Harness dependency on
+     * the provider extension. Jackson accepts the first JSON object even with trailing text.
+     */
+    private static ExecuteResponse decodeAgentRunText(String text) {
+        String trimmed = text.strip();
+        int brace = trimmed.indexOf('{');
+        if (brace >= 0) {
+            try {
+                JsonNode node = new ObjectMapper().readTree(trimmed.substring(brace));
+                JsonNode nested = node.path("result");
+                JsonNode source = nested.isObject() ? nested : node;
+                if (source.has("exitCode") || source.has("exit_code")) {
+                    int exit =
+                            source.has("exitCode")
+                                    ? source.path("exitCode").asInt(0)
+                                    : source.path("exit_code").asInt(0);
+                    String stdout =
+                            source.has("stdout")
+                                    ? source.path("stdout").asText("")
+                                    : source.path("output").asText("");
+                    String stderr = source.path("stderr").asText("");
+                    return new ExecuteResponse(stdout + stderr, exit, false);
+                }
+            } catch (Exception ignored) {
+                // AgentRun falls back to plain text when the first brace is not valid JSON.
+            }
+        }
+        return new ExecuteResponse(text, 0, false);
+    }
 
     private static final class EditSpyFilesystem extends BaseSandboxFilesystem {
 
@@ -1311,10 +1991,15 @@ class BaseSandboxFilesystemTest {
                         0,
                         false);
             }
-            if (command.startsWith("find ") && command.contains("while IFS=")) {
+            if (command.contains(" -type f -name ") && command.contains("stat -c")) {
+                int start = command.indexOf("{agentscope-search-");
+                String tag = command.substring(start, command.indexOf('}', start) + 1);
                 return new ExecuteResponse(
-                        "/workspace/README.md\t1024\t1719300000\n"
-                                + "/workspace/docs/guide.md\t512\t1719300000\n",
+                        tag
+                                + "\nFILE:/workspace/README.md\t1024\t1719300000\n"
+                                + "FILE:/workspace/docs/guide.md\t512\t1719300000\n\n"
+                                + tag
+                                + "0\n",
                         0,
                         false);
             }
@@ -1325,6 +2010,64 @@ class BaseSandboxFilesystemTest {
         public List<FileUploadResponse> uploadFiles(
                 RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files) {
             return List.of();
+        }
+
+        @Override
+        public List<FileDownloadResponse> downloadFiles(
+                RuntimeContext runtimeContext, List<String> paths) {
+            return List.of();
+        }
+    }
+
+    private static final class SuccessfulWriteFilesystem extends BaseSandboxFilesystem {
+
+        private String uploadedContent;
+
+        @Override
+        public String id() {
+            return "successful-write";
+        }
+
+        @Override
+        public ExecuteResponse execute(
+                RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
+            return new ExecuteResponse("", 0, false);
+        }
+
+        @Override
+        public List<FileUploadResponse> uploadFiles(
+                RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files) {
+            Map.Entry<String, byte[]> file = files.get(0);
+            uploadedContent = new String(file.getValue(), StandardCharsets.UTF_8);
+            return List.of(FileUploadResponse.success(file.getKey()));
+        }
+
+        @Override
+        public List<FileDownloadResponse> downloadFiles(
+                RuntimeContext runtimeContext, List<String> paths) {
+            return List.of();
+        }
+    }
+
+    private static final class FailedUploadCleanupFilesystem extends BaseSandboxFilesystem {
+
+        @Override
+        public String id() {
+            return "failed-upload-cleanup";
+        }
+
+        @Override
+        public ExecuteResponse execute(
+                RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
+            return command.startsWith("mkdir -p ")
+                    ? new ExecuteResponse("", 0, false)
+                    : new ExecuteResponse("cleanup denied", 1, false);
+        }
+
+        @Override
+        public List<FileUploadResponse> uploadFiles(
+                RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files) {
+            return List.of(FileUploadResponse.fail(files.get(0).getKey(), "upload denied"));
         }
 
         @Override
@@ -1370,7 +2113,17 @@ class BaseSandboxFilesystemTest {
         }
     }
 
-    private static final class LocalShellSandboxFilesystem extends BaseSandboxFilesystem {
+    private static class LocalShellSandboxFilesystem extends BaseSandboxFilesystem {
+
+        private final boolean failUploads;
+
+        private LocalShellSandboxFilesystem() {
+            this(false);
+        }
+
+        private LocalShellSandboxFilesystem(boolean failUploads) {
+            this.failUploads = failUploads;
+        }
 
         @Override
         public String id() {
@@ -1395,6 +2148,9 @@ class BaseSandboxFilesystemTest {
         @Override
         public List<FileUploadResponse> uploadFiles(
                 RuntimeContext runtimeContext, List<Map.Entry<String, byte[]>> files) {
+            if (failUploads) {
+                return List.of(FileUploadResponse.fail(files.get(0).getKey(), "unexpected upload"));
+            }
             List<FileUploadResponse> results = new ArrayList<>();
             for (Map.Entry<String, byte[]> entry : files) {
                 try {
