@@ -115,7 +115,6 @@ CompactionConfig.builder()
     .triggerMessages(80)
     .truncateArgs(CompactionConfig.TruncateArgsConfig.builder()
         .maxArgLength(2000)
-        .truncationText("... [truncated] ...")
         .build())
     .build();
 ```

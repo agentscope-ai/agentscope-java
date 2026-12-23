@@ -76,6 +76,7 @@ import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
+import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
@@ -149,7 +150,6 @@ import io.agentscope.harness.agent.tools.McpServerRegistrationListener;
 import io.agentscope.harness.agent.tools.ToolFilter;
 import io.agentscope.harness.agent.tools.ToolsConfig;
 import io.agentscope.harness.agent.tools.ToolsConfigLoader;
-import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
 import io.agentscope.harness.agent.workspace.plan.PlanModeManager;
@@ -215,7 +215,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
     private final String namespaceAgentId;
     private final WorkspaceManager workspaceManager;
     private final BiFunction<String, String, WorkspaceManager> workspaceFactory;
-    private final WorkspaceIndex ownedWorkspaceIndex;
     private final SandboxContext defaultSandboxContext;
     private final CompactionMiddleware compactionHook;
     private final SandboxLifecycleMiddleware sandboxLifecycleMw;
@@ -252,7 +251,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
             String namespaceAgentId,
             WorkspaceManager workspaceManager,
             BiFunction<String, String, WorkspaceManager> workspaceFactory,
-            WorkspaceIndex ownedWorkspaceIndex,
             SandboxContext defaultSandboxContext,
             CompactionMiddleware compactionHook,
             SandboxLifecycleMiddleware sandboxLifecycleMw,
@@ -272,7 +270,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
         this.ownedMcpToolkit = ownedMcpToolkit;
         this.workspaceManager = workspaceManager;
         this.workspaceFactory = workspaceFactory;
-        this.ownedWorkspaceIndex = ownedWorkspaceIndex;
         this.defaultSandboxContext = defaultSandboxContext;
         this.compactionHook = compactionHook;
         this.sandboxLifecycleMw = sandboxLifecycleMw;
@@ -544,11 +541,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
         } finally {
             try {
-                if (ownedWorkspaceIndex != null) {
-                    ownedWorkspaceIndex.close();
-                }
-            } finally {
                 ownedMcpToolkit.closeMcpClients();
+            } finally {
                 delegate.close();
             }
         }
@@ -587,6 +581,10 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     public int getMaxIters() {
         return delegate.getMaxIters();
+    }
+
+    public int getMaxIncompleteTaskContinuations() {
+        return delegate.getMaxIncompleteTaskContinuations();
     }
 
     public AgentStateStore getStateStore() {
@@ -1459,14 +1457,32 @@ public class HarnessAgent implements Agent, AutoCloseable {
      */
     public static class Builder {
         private ThreadJournalStore threadJournalStore;
+        private SandboxJournalBinding inheritedSandboxJournal;
         private boolean journalEnabled = true;
 
-        java.util.function.Consumer<Builder> journalConfigurer() {
+        private record SandboxJournalBinding(
+                BaseStore store, String parentAgentId, IsolationScope isolationScope) {}
+
+        Consumer<Builder> journalConfigurer() {
             boolean enabled = journalEnabled;
             var store = threadJournalStore;
+            var sandboxJournal =
+                    enabled
+                                    && store == null
+                                    && sandboxFilesystemSpec != null
+                                    && distributedStore != null
+                            ? new SandboxJournalBinding(
+                                    distributedStore.baseStore(),
+                                    resolveAgentId(),
+                                    sandboxFilesystemSpec.getIsolationScope() != null
+                                            ? sandboxFilesystemSpec.getIsolationScope()
+                                            : IsolationScope.USER)
+                            : null;
             return child -> {
                 child.journalEnabled(enabled);
                 if (store != null) child.threadJournalStore(store);
+                // An isolated child builds its own sandbox and does not inherit DistributedStore.
+                child.inheritedSandboxJournal = sandboxJournal;
             };
         }
 
@@ -1704,9 +1720,10 @@ public class HarnessAgent implements Agent, AutoCloseable {
          *   <tr><td rowspan="2">Execution</td>
          *       <td>{@code modelExecutionConfig}</td><td>{@code agent.getModelExecutionConfig()} if non-null</td></tr>
          *   <tr><td>{@code toolExecutionConfig}</td><td>{@code agent.getToolExecutionConfig()} if non-null</td></tr>
-         *   <tr><td rowspan="3">Behavior</td>
+         *   <tr><td rowspan="4">Behavior</td>
          *       <td>{@code toolExecutionContext}</td><td>{@code agent.getToolExecutionContext()} if non-null</td></tr>
          *   <tr><td>{@code enablePendingToolRecovery}</td><td>{@code agent.isPendingToolRecoveryEnabled()}</td></tr>
+         *   <tr><td>{@code maxIncompleteTaskContinuations}</td><td>{@code agent.getMaxIncompleteTaskContinuations()}</td></tr>
          *   <tr><td>{@code checkRunning}</td><td>{@code agent.isCheckRunning()}</td></tr>
          *   <tr><td>Permissions</td>
          *       <td>{@code permissionContext}</td><td>{@code agent.getPermissionContext()} if non-null
@@ -1844,6 +1861,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 b.toolExecutionContext(srcToolCtx);
             }
             b.enablePendingToolRecovery(agent.isPendingToolRecoveryEnabled());
+            b.maxIncompleteTaskContinuations(agent.getMaxIncompleteTaskContinuations());
             b.checkRunning(agent.isCheckRunning());
 
             // Permission context (same instance — carries rules registered on the source).
@@ -2099,6 +2117,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         public Builder enableTaskList(boolean enabled) {
             inner.enableTaskList(enabled);
+            return this;
+        }
+
+        /**
+         * Sets the maximum number of automatic incomplete-task continuation nudges per call
+         * ({@code 0} disables the guard).
+         */
+        public Builder maxIncompleteTaskContinuations(int maxContinuations) {
+            inner.maxIncompleteTaskContinuations(maxContinuations);
             return this;
         }
 
@@ -2894,6 +2921,13 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
         }
 
+        private String resolveAgentId() {
+            String normalized = AgentBase.normalizeAgentId(agentId);
+            return normalized != null
+                    ? normalized
+                    : (name != null && !name.isBlank() ? name : "ReActAgent");
+        }
+
         private HarnessAgent buildInstance(ReActAgent.Builder inner) {
             // Shared by the compaction trigger and the final request compiler; learns from
             // provider overflow errors when a model reports no window.
@@ -2922,11 +2956,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // Validate before any component consumes the id (state dirs, filesystem namespaces,
             // message-bus wake-up keys). Note: the name fallback is not validated — name has
             // never been constrained, and validating it here would break existing users.
-            String normalizedAgentId = AgentBase.normalizeAgentId(agentId);
-            String resolvedAgentId =
-                    normalizedAgentId != null
-                            ? normalizedAgentId
-                            : (name != null && !name.isBlank() ? name : "ReActAgent");
+            String resolvedAgentId = resolveAgentId();
             // ---- DistributedStore auto-wiring ----
             // distributedStore provides storage components; filesystem mode is user's choice.
             // Priority: explicit builder methods > distributedStore > workspace defaults
@@ -3000,13 +3030,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                             + " (for example RedisAgentStateStore) via .stateStore(...) or use"
                             + " .distributedStore(...).");
             }
-            WorkspaceIndex workspaceIndex =
-                    remoteFilesystemSpec != null ? WorkspaceIndex.open(resolvedWorkspace) : null;
             if (!journalEnabled)
                 inner.actionObserver(new StateStoreActionObserver(effectiveSession));
             AbstractFilesystem filesystem =
                     HarnessAgentBuilderSupport.resolveFilesystem(
-                            this, resolvedWorkspace, resolvedAgentId, workspaceIndex, nsFactory);
+                            this, resolvedWorkspace, resolvedAgentId, nsFactory);
 
             // ---- Sandbox integration ----
             SandboxLifecycleMiddleware sandboxLifecycleMw = null;
@@ -3023,7 +3051,23 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                     + " parent already holds. Use USER/SESSION/AGENT isolation or"
                                     + " disableSubagents()");
                 }
-                capturedSandboxFs = new SandboxBackedFilesystem();
+                // The journal must remain available even after the sandbox has been released.
+                AbstractFilesystem journalFilesystem = null;
+                if (journalEnabled && threadJournalStore == null) {
+                    SandboxJournalBinding shared =
+                            distributedStore != null
+                                    ? new SandboxJournalBinding(
+                                            distributedStore.baseStore(), null, fsIsolationScope)
+                                    : inheritedSandboxJournal;
+                    journalFilesystem =
+                            shared != null
+                                    ? new RemoteFilesystemSpec(shared.store())
+                                            .isolationScope(shared.isolationScope())
+                                            .sandboxJournalFilesystem(
+                                                    resolvedAgentId, shared.parentAgentId())
+                                    : filesystem;
+                }
+                capturedSandboxFs = new SandboxBackedFilesystem(journalFilesystem);
                 filesystem =
                         filesystemRoutes.isEmpty()
                                 ? capturedSandboxFs
@@ -3058,12 +3102,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 filesystem = withFilesystemRoutes(filesystem, filesystemRoutes);
             }
             WorkspaceManager wsManager =
-                    new WorkspaceManager(resolvedWorkspace, filesystem, workspaceIndex, nsFactory);
+                    WorkspaceManager.withNamespace(resolvedWorkspace, filesystem, nsFactory);
             wsManager.validate();
+
+            ThreadJournalStore effectiveThreadJournalStore = threadJournalStore;
+            if (journalEnabled && effectiveThreadJournalStore == null) {
+                effectiveThreadJournalStore = new WorkspaceThreadJournalStore(wsManager);
+            }
 
             final AbstractFilesystem sharedFilesystemRef = filesystem;
             final Path capturedWorkspace = resolvedWorkspace;
-            final WorkspaceIndex capturedIndex = workspaceIndex;
             BiFunction<String, String, WorkspaceManager> workspaceFactoryFn =
                     (uid, sid) -> {
                         RuntimeContext bakedRc =
@@ -3073,7 +3121,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                         AbstractFilesystem ctxFs =
                                 new io.agentscope.harness.agent.filesystem.BakedContextFilesystem(
                                         sharedFilesystemRef, bakedRc);
-                        return new WorkspaceManager(capturedWorkspace, ctxFs, capturedIndex, ctxNs);
+                        return WorkspaceManager.withNamespace(capturedWorkspace, ctxFs, ctxNs);
                     };
 
             // ---- MessageBus / AsyncToolRegistry: workspace defaults ----
@@ -3137,10 +3185,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
             if (journalEnabled) {
                 inner.journalAgentId(resolvedAgentId);
-                inner.threadJournalStore(
-                        threadJournalStore != null
-                                ? threadJournalStore
-                                : new WorkspaceThreadJournalStore(wsManager));
+                inner.threadJournalStore(effectiveThreadJournalStore);
             }
             Model memoryModel = memoryConfig.model() != null ? memoryConfig.model() : model;
             if (memoryModel != null && !effectiveDisableMemoryHooks) {
@@ -3197,7 +3242,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                     compactionConfig,
                                     learnedWindows,
                                     memoryEnabled,
-                                    memoryConfig.flushPrompt());
+                                    memoryConfig.flushPrompt(),
+                                    filesystem);
                     inner.middleware(compactionHook.overflowRecovery());
                 }
             }
@@ -3309,11 +3355,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // Thread tools expose the native journal, not long-term memory; they stay available
             // unless explicitly opted out.
             if (journalEnabled && !disableMemoryTools) {
-                agentToolkit.registerTool(
-                        new ThreadHistoryTool(
-                                threadJournalStore != null
-                                        ? threadJournalStore
-                                        : new WorkspaceThreadJournalStore(wsManager)));
+                agentToolkit.registerTool(new ThreadHistoryTool(effectiveThreadJournalStore));
             }
             WorkspacePathNormalizer pathNormalizer;
             if (filesystem instanceof OverlayFilesystem ov
@@ -3338,9 +3380,14 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 pathNormalizer =
                         WorkspacePathNormalizer.of(resolvedWorkspace.toAbsolutePath().toString());
             }
+            CompactionConfig.TruncateArgsConfig activeTruncateArgs =
+                    !disableCompaction && compactionConfig != null
+                            ? compactionConfig.getTruncateArgsConfig()
+                            : null;
             if (!disableFilesystemTools) {
                 agentToolkit.registerTool(
-                        new FilesystemTool(filesystem, pathNormalizer, readFileMaxChars));
+                        new FilesystemTool(
+                                filesystem, pathNormalizer, readFileMaxChars, activeTruncateArgs));
             }
             if (artifactDeliveryEnabled) {
                 agentToolkit.registerTool(
@@ -3350,7 +3397,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             if (!disableShellTool
                     && FilesystemUtils.primaryBackend(filesystem)
                             instanceof AbstractSandboxFilesystem sandbox) {
-                agentToolkit.registerTool(new ShellExecuteTool(sandbox));
+                agentToolkit.registerTool(new ShellExecuteTool(sandbox, activeTruncateArgs));
             }
             if (!disableWebTools) {
                 if (webHttpClient != null) {
@@ -3580,7 +3627,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     resolvedAgentId,
                     wsManager,
                     workspaceFactoryFn,
-                    workspaceIndex,
                     defaultSandboxContext,
                     compactionHook,
                     sandboxLifecycleMw,

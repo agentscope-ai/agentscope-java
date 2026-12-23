@@ -36,6 +36,7 @@ import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonException;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.context.LearnedContextWindows;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
@@ -95,6 +96,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     private final LearnedContextWindows learnedWindows;
     private final boolean memoryEnabled;
     private final String flushPrompt;
+    private final AbstractFilesystem filesystem;
 
     public CompactionMiddleware(
             WorkspaceManager workspaceManager, Model model, CompactionConfig config) {
@@ -130,12 +132,28 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             LearnedContextWindows learnedWindows,
             boolean memoryEnabled,
             String flushPrompt) {
+        this(workspaceManager, model, config, learnedWindows, memoryEnabled, flushPrompt, null);
+    }
+
+    /**
+     * @param filesystem scoped workspace filesystem for image offload; {@code null} uses
+     *     pathless removal notices
+     */
+    public CompactionMiddleware(
+            WorkspaceManager workspaceManager,
+            Model model,
+            CompactionConfig config,
+            LearnedContextWindows learnedWindows,
+            boolean memoryEnabled,
+            String flushPrompt,
+            AbstractFilesystem filesystem) {
         this.workspaceManager = workspaceManager;
         this.model = model;
         this.config = config;
         this.learnedWindows = learnedWindows;
         this.memoryEnabled = memoryEnabled;
         this.flushPrompt = flushPrompt;
+        this.filesystem = filesystem;
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -266,12 +284,14 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             .triggerMessages(1)
                                                             .keepMessages(recoveryTailSize(before))
                                                             .keepTokens(0)
+                                                            .maxImages(config.getMaxImages())
                                                             .flushBeforeCompact(
                                                                     config.isFlushBeforeCompact())
                                                             .build(),
                                                     learnedWindows,
                                                     memoryEnabled,
-                                                    flushPrompt);
+                                                    flushPrompt,
+                                                    filesystem);
                                     return forced.prepareCandidate(
                                                     agent,
                                                     ctx,
@@ -422,14 +442,15 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             (conversationBudget
                                                                     * config
                                                                             .getKeepTokensRatio())));
-                    CompactionConfig effective =
+                    CompactionConfig budgeted =
                             config.withEffective(
                                     Math.max(1, trigger),
                                     Math.min(keep, Math.max(0, conversationBudget / 2)));
                     Set<String> nonPrunable = nonPrunableToolNames(agent);
-                    if (!nonPrunable.isEmpty()) {
-                        effective = effective.withPruneExclusions(nonPrunable);
-                    }
+                    CompactionConfig effective =
+                            nonPrunable.isEmpty()
+                                    ? budgeted
+                                    : budgeted.withPruneExclusions(nonPrunable);
                     // Dedicated compaction model when configured; otherwise the executing
                     // agent's per-call model (context pin or identity resolution, else its
                     // default), so the summary follows the model serving the conversation.
@@ -452,39 +473,58 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                     // Copies may retain message IDs. Only an unchanged view can become durable;
                     // matching IDs alone must not persist hook-edited content or metadata.
                     boolean canCommit = sameSerializedHistory(canonical, conversation);
-                    return compactor
-                            .compactIfNeeded(
-                                    rc,
-                                    conversation,
-                                    effective,
-                                    agent.getName(),
-                                    rc.getSessionId() == null ? "default" : rc.getSessionId())
-                            .onErrorResume(
-                                    error -> {
-                                        if (ExceptionUtils.containsInterruptedException(error)
-                                                || JournalException.causedBy(error))
-                                            return Mono.error(error);
-                                        log.warn(
-                                                "Compaction failed; final request budget validation"
-                                                        + " still applies",
-                                                error);
-                                        return Mono.just(Optional.empty());
-                                    })
-                            .map(
-                                    result -> {
-                                        if (result.isEmpty())
-                                            return new Candidate(input, canonical);
-                                        List<Msg> compacted = result.get();
-                                        List<Msg> messages = new ArrayList<>(prefix);
-                                        messages.addAll(compacted);
-                                        return new Candidate(
-                                                new ModelCallInput(
-                                                        List.copyOf(messages),
-                                                        input.tools(),
-                                                        input.options(),
-                                                        input.model()),
-                                                canCommit ? compacted : canonical);
-                                    });
+                    // Cap before the shared compactor decides what to preserve or summarize.
+                    return ContextImageOffloader.cap(
+                                    conversation, effective.getMaxImages(), filesystem, rc)
+                            .flatMap(
+                                    retained ->
+                                            compactor
+                                                    .compactIfNeeded(
+                                                            rc,
+                                                            retained,
+                                                            effective,
+                                                            agent.getName(),
+                                                            rc.getSessionId() == null
+                                                                    ? "default"
+                                                                    : rc.getSessionId())
+                                                    .onErrorResume(
+                                                            error -> {
+                                                                if (ExceptionUtils
+                                                                                .containsInterruptedException(
+                                                                                        error)
+                                                                        || JournalException
+                                                                                .causedBy(error))
+                                                                    return Mono.error(error);
+                                                                log.warn(
+                                                                        "Compaction failed; final"
+                                                                            + " request budget"
+                                                                            + " validation still"
+                                                                            + " applies",
+                                                                        error);
+                                                                return Mono.just(Optional.empty());
+                                                            })
+                                                    .map(
+                                                            result -> {
+                                                                if (result.isEmpty()
+                                                                        && retained == conversation)
+                                                                    return new Candidate(
+                                                                            input, canonical);
+                                                                List<Msg> compacted =
+                                                                        result.orElse(retained);
+                                                                List<Msg> messages =
+                                                                        new ArrayList<>(prefix);
+                                                                messages.addAll(compacted);
+                                                                return new Candidate(
+                                                                        new ModelCallInput(
+                                                                                List.copyOf(
+                                                                                        messages),
+                                                                                input.tools(),
+                                                                                input.options(),
+                                                                                input.model()),
+                                                                        canCommit
+                                                                                ? compacted
+                                                                                : canonical);
+                                                            }));
                 });
     }
 

@@ -82,7 +82,7 @@ Automatic takeover continues the original Turn. Select a historical checkpoint e
 
 Explicit recovery checks the checkpoint digest, version, settlement marker, and native tool results. Delegated child Threads with restricted authority reject public restore and fork operations.
 
-**Automatic takeover and explicit restore require different registrations.** An adapter registered with `.harness(...)` can continue interrupted Turns. For `restore`, `fork`, or `forkSession`, the runtime handling the request must also register `.checkpoints(...)` under the same Harness name. An API-only process can [register checkpoint handlers](/dev/en/docs/durable/applications/managed-agents) without constructing an Agent.
+**Automatic takeover and explicit restore require different registrations.** An adapter registered with `.harness(...)` can continue interrupted Turns. For `restore`, `fork`, or `forkSession`, the runtime handling the request must also register `.checkpoints(...)` under the same Harness name. An API-only process can [register checkpoint handlers](/dev/en/docs/durable/applications/managed-agents/custom-service) without constructing an Agent.
 
 Reuse `backend` and `adapter` from the [quickstart](/dev/en/docs/durable/quickstart), import `io.agentscope.durable.codec.agentscope.AgentScopeCheckpoints`, and replace runtime initialization with this version.
 

@@ -20,13 +20,13 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.skill.DynamicSkillMiddleware;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.scheduler.config.AgentConfig;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -95,13 +95,15 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
     private final RuntimeAgentConfig agentConfig;
     private final ScheduleConfig scheduleConfig;
     private final AgentScheduler scheduler;
+    private final List<Hook> taskHooks;
     private final AtomicBoolean cancelled;
     private final AtomicLong executionCount;
 
     /**
      * Constructor for BaseScheduleAgentTask.
      *
-     * @param agentConfig The runtime agent configuration containing model, toolkit, and hooks
+     * @param agentConfig The runtime agent configuration containing model, toolkit, hooks, and
+     *     skill repositories
      * @param scheduleConfig The schedule configuration defining timing and execution policies
      * @param scheduler The scheduler managing this task
      */
@@ -109,10 +111,27 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
             RuntimeAgentConfig agentConfig,
             ScheduleConfig scheduleConfig,
             AgentScheduler scheduler) {
+        this(agentConfig, scheduleConfig, scheduler, List.of());
+    }
+
+    /**
+     * Creates a task with backend hooks that are added to each execution's agent.
+     *
+     * @param agentConfig the caller's runtime agent configuration
+     * @param scheduleConfig the scheduling configuration
+     * @param scheduler the scheduler managing the task
+     * @param taskHooks backend hooks added after the caller's hooks
+     */
+    protected BaseScheduleAgentTask(
+            RuntimeAgentConfig agentConfig,
+            ScheduleConfig scheduleConfig,
+            AgentScheduler scheduler,
+            List<Hook> taskHooks) {
         this.id = UUID.randomUUID().toString();
         this.agentConfig = agentConfig;
         this.scheduleConfig = scheduleConfig;
         this.scheduler = scheduler;
+        this.taskHooks = List.copyOf(taskHooks);
         this.cancelled = new AtomicBoolean(false);
         this.executionCount = new AtomicLong(0);
     }
@@ -209,8 +228,9 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
     /**
      * Get the runtime agent configuration.
      *
-     * <p>Returns the {@link RuntimeAgentConfig} containing all configuration including
-     * runtime objects (Model, Toolkit, Hooks) used to create agent instances for this task.
+     * <p>Returns the {@link RuntimeAgentConfig} containing all configuration including runtime
+     * objects (Model, Toolkit, Hooks, Skill Repositories) used to create agent instances for this
+     * task.
      *
      * @return The RuntimeAgentConfig instance
      */
@@ -223,20 +243,19 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
      *
      * <p>This method is intended for internal use by the scheduler. It creates a new ReActAgent
      * instance with clean state for each execution, using the configuration from RuntimeAgentConfig.
-     * The agent is built with the configured model, toolkit (if provided), and hooks (if provided).
+     * The agent is built with the configured model, toolkit (if provided), hooks (if provided), and
+     * skill repositories.
      *
      * @return A new ReActAgent instance
-     * @throws IllegalArgumentException if name, sysPrompt, or model is missing
+     * @throws IllegalArgumentException if name or model is missing
      */
     private Agent createAgent() {
-        String name = Optional.ofNullable(this.agentConfig.getName()).orElse("");
-        String sysPrompt = Optional.ofNullable(this.agentConfig.getSysPrompt()).orElse("");
-
-        if (name.isEmpty() || sysPrompt.isEmpty()) {
-            throw new IllegalArgumentException(
-                    "Parameter configuration error: name or sysPrompt cannot be empty.");
+        String name = agentConfig.getName();
+        if (name == null || name.isEmpty()) {
+            throw new IllegalArgumentException("Agent name must not be null or empty");
         }
-        ReActAgent.Builder builder = ReActAgent.builder().name(name).sysPrompt(sysPrompt);
+        ReActAgent.Builder builder =
+                ReActAgent.builder().name(name).sysPrompt(agentConfig.getSysPrompt());
         Model model = this.agentConfig.getModel();
         if (model != null) {
             builder.model(this.agentConfig.getModel());
@@ -250,6 +269,10 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
         List<Hook> hooks = this.agentConfig.getHooks();
         if (hooks != null) {
             builder.hooks(hooks);
+        }
+        builder.hooks(taskHooks);
+        if (!agentConfig.getSkillRepositories().isEmpty()) {
+            builder.middleware(DynamicSkillMiddleware.toolOnly(agentConfig.getSkillRepositories()));
         }
 
         return builder.build();
