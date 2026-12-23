@@ -16,7 +16,6 @@
 package io.agentscope.harness.agent.filesystem;
 
 import io.agentscope.core.agent.RuntimeContext;
-import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -30,7 +29,6 @@ import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
-import io.agentscope.harness.agent.filesystem.sandbox.BaseSandboxFilesystem;
 import java.nio.file.FileSystems;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -41,7 +39,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -69,7 +66,14 @@ import java.util.function.Supplier;
  * fs.read(RuntimeContext.empty(), "/src/Main.java", 0, 100);      // → localFs.read(...)
  * }</pre>
  */
-public class CompositeFilesystem implements AbstractFilesystem {
+public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.View {
+
+    @Override
+    public boolean testGlobOrigin(
+            RuntimeContext rc, String path, Predicate<AbstractFilesystem> test) {
+        var route = routeForPath(path);
+        return WorkspaceGlob.testOrigin(route.backend(), rc, route.backendPath(), test);
+    }
 
     @Override
     public boolean requiresLegacyFilesystemReplay() {
@@ -275,8 +279,14 @@ public class CompositeFilesystem implements AbstractFilesystem {
         return pattern;
     }
 
+    private static String relativeMountPattern(String pattern) {
+        return WorkspaceGlob.replayMatching()
+                ? stripLeadingSlash(pattern)
+                : WorkspaceGlob.relativePattern(pattern);
+    }
+
     private static String globPatternForMount(String pattern) {
-        String relativePattern = WorkspaceGlob.relativePattern(pattern);
+        String relativePattern = relativeMountPattern(pattern);
         if (relativePattern.startsWith("**/")) {
             relativePattern = relativePattern.substring(3);
         }
@@ -532,14 +542,7 @@ public class CompositeFilesystem implements AbstractFilesystem {
     }
 
     private GlobResult scopedGlob(RuntimeContext context, String pattern, String path) {
-        String effectivePattern = WorkspaceGlob.relativePattern(pattern);
-        boolean replayMatching = WorkspaceGlob.replayMatching();
-        var matcher =
-                replayMatching
-                        ? WorkspaceGlob.replay(effectivePattern, true)
-                        : WorkspaceGlob.recursive(effectivePattern);
-        var localMatcher =
-                replayMatching ? matcher : WorkspaceGlob.localMount(effectivePattern, matcher);
+        var matcher = new WorkspaceGlob.MountMatcher(relativeMountPattern(pattern), true);
         String directory = scopeDirectory(path);
         RouteResult selected = routeForPath(path);
         List<FileInfo> matches = new ArrayList<>();
@@ -550,29 +553,16 @@ public class CompositeFilesystem implements AbstractFilesystem {
                 String relativeRoute =
                         stripLeadingSlash(route.routePrefix()).substring(directory.length());
                 if (!route.matchesChildren()) {
-                    if (matchesExactMount(
-                            context,
-                            route.backend(),
-                            route.backendPath(),
-                            relativeRoute,
-                            matcher,
-                            localMatcher)) {
+                    if (matcher.matches(
+                                    route.backend(), context, route.backendPath(), relativeRoute)
+                            && route.backend().exists(context, route.backendPath())) {
                         matches.add(FileInfo.ofFile(route.routePrefix(), 0L, ""));
                     }
                     continue;
                 }
                 routePattern = globPatternForMount(pattern);
             }
-            GlobResult result =
-                    OverlayFilesystem.globFiltered(
-                            route.backend(),
-                            context,
-                            routePattern,
-                            route.backendPath(),
-                            descendant
-                                    ? mountedGlobFilter(
-                                            route.routePrefix(), directory, matcher, localMatcher)
-                                    : null);
+            GlobResult result = route.backend().glob(context, routePattern, route.backendPath());
             if (!result.isSuccess()) {
                 return result;
             }
@@ -581,7 +571,15 @@ public class CompositeFilesystem implements AbstractFilesystem {
                         route.routePrefix() == null
                                 ? file
                                 : remapFileInfo(file, route.routePrefix(), route.matchesChildren());
-                if (isVisibleFrom(remapped.path(), route.routePrefix())) {
+                if (isVisibleFrom(remapped.path(), route.routePrefix())
+                        && (!descendant
+                                || matchesMounted(
+                                        matcher,
+                                        route.backend(),
+                                        context,
+                                        file,
+                                        remapped,
+                                        directory))) {
                     matches.add(remapped);
                 }
             }
@@ -590,39 +588,16 @@ public class CompositeFilesystem implements AbstractFilesystem {
         return GlobResult.success(matches);
     }
 
-    private static BiPredicate<AbstractFilesystem, FileInfo> mountedGlobFilter(
-            String routePrefix,
-            String directory,
-            Predicate<String> matcher,
-            Predicate<String> localMatcher) {
-        return (backend, file) -> {
-            String path = stripLeadingSlash(prependRoute(routePrefix, file.path(), true));
-            return path.startsWith(directory)
-                    && (usesLocalGlob(backend) ? localMatcher : matcher)
-                            .test(path.substring(directory.length()));
-        };
-    }
-
-    private static boolean matchesExactMount(
-            RuntimeContext rc,
+    private static boolean matchesMounted(
+            WorkspaceGlob.MountMatcher matcher,
             AbstractFilesystem backend,
-            String backendPath,
-            String workspacePath,
-            Predicate<String> matcher,
-            Predicate<String> localMatcher) {
-        if (matcher.test(workspacePath)) {
-            return backend.exists(rc, backendPath);
-        }
-        return localMatcher != matcher
-                && localMatcher.test(workspacePath)
-                && usesLocalGlob(OverlayFilesystem.visibleGlobOrigin(backend, rc, backendPath));
-    }
-
-    private static boolean usesLocalGlob(AbstractFilesystem backend) {
-        return backend instanceof LocalFilesystem
-                || (backend instanceof ProjectAwareOverlay overlay
-                        && overlay.getUpper() instanceof LocalFilesystem
-                        && overlay.getLower() instanceof LocalFilesystem);
+            RuntimeContext rc,
+            FileInfo file,
+            FileInfo remapped,
+            String directory) {
+        String key = stripLeadingSlash(remapped.path());
+        return key.startsWith(directory)
+                && matcher.matches(backend, rc, file.path(), key.substring(directory.length()));
     }
 
     // ==================== AbstractFilesystem ====================
@@ -848,19 +823,17 @@ public class CompositeFilesystem implements AbstractFilesystem {
             return defaultResult;
         }
         String effectivePattern = WorkspaceGlob.relativePattern(pattern);
-        boolean replayMatching = legacyReplay || WorkspaceGlob.replayMatching();
-        var matcher =
-                replayMatching
-                        ? WorkspaceGlob.replay(effectivePattern, !legacyReplay)
-                        : WorkspaceGlob.recursive(effectivePattern);
-        var localMatcher =
-                replayMatching ? matcher : WorkspaceGlob.localMount(effectivePattern, matcher);
+        var matcher = new WorkspaceGlob.MountMatcher(effectivePattern, !legacyReplay);
+        boolean replayMatching = WorkspaceGlob.replayMatching();
         if (defaultResult.isSuccess() && defaultResult.matches() != null) {
             for (FileInfo fi : defaultResult.matches()) {
                 if (isVisibleFrom(fi.path(), null)
-                        && (legacyReplay
-                                || !(defaultBackend instanceof BaseSandboxFilesystem)
-                                || matcher.test(stripLeadingSlash(fi.path())))) {
+                        && (replayMatching
+                                || matcher.acceptsDefault(
+                                        defaultBackend,
+                                        runtimeContext,
+                                        fi.path(),
+                                        stripLeadingSlash(fi.path())))) {
                     results.add(fi);
                 }
             }
@@ -872,13 +845,8 @@ public class CompositeFilesystem implements AbstractFilesystem {
                 String entryPath =
                         legacyReplay ? entry.prefix() : stripLeadingSlash(entry.prefix());
                 String exactPath = exactRoutePath(entry);
-                if (matchesExactMount(
-                        runtimeContext,
-                        entry.backend(),
-                        exactPath,
-                        entryPath,
-                        matcher,
-                        localMatcher)) {
+                if (matcher.matches(entry.backend(), runtimeContext, exactPath, entryPath)
+                        && entry.backend().exists(runtimeContext, exactPath)) {
                     results.add(FileInfo.ofFile(entry.prefix(), 0L, ""));
                 }
                 continue;
@@ -887,26 +855,30 @@ public class CompositeFilesystem implements AbstractFilesystem {
                     legacyReplay
                             ? stripRouteFromPattern(pattern, entry.prefix())
                             : globPatternForMount(pattern);
-            GlobResult routeResult =
-                    OverlayFilesystem.globFiltered(
-                            entry.backend(),
-                            runtimeContext,
-                            routePattern,
-                            "/",
-                            legacyReplay
-                                    ? null
-                                    : mountedGlobFilter(entry.prefix(), "", matcher, localMatcher));
+            GlobResult routeResult = entry.backend().glob(runtimeContext, routePattern, "/");
             if (!routeResult.isSuccess() && !legacyReplay) {
                 return routeResult;
             }
             if (routeResult.isSuccess() && routeResult.matches() != null) {
                 for (FileInfo fi : routeResult.matches()) {
                     FileInfo remapped = remapFileInfo(fi, entry.prefix(), true);
-                    if (isVisibleFrom(remapped.path(), entry.prefix())) {
+                    if (isVisibleFrom(remapped.path(), entry.prefix())
+                            && (replayMatching
+                                    || matchesMounted(
+                                            matcher,
+                                            entry.backend(),
+                                            runtimeContext,
+                                            fi,
+                                            remapped,
+                                            ""))) {
                         results.add(remapped);
                     }
                 }
             }
+        }
+        if (replayMatching && !legacyReplay) {
+            // A non-legacy child historically filtered its aggregate only after all route calls.
+            results.removeIf(file -> !matcher.matchesKey(stripLeadingSlash(file.path())));
         }
         results.sort(Comparator.comparing(FileInfo::path));
         return GlobResult.success(results);

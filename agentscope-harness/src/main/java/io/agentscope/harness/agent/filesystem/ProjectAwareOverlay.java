@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Overlay variant that routes writes to the <em>project</em> directory for non-workspace paths,
@@ -315,6 +316,16 @@ public class ProjectAwareOverlay extends OverlayFilesystem implements AbstractSa
         }
         String target = toWorkspaceRelativePath(runtimeContext, path);
         return viewFor(runtimeContext, target).grep(runtimeContext, pattern, target, glob);
+    }
+
+    @Override
+    public boolean testGlobOrigin(
+            RuntimeContext rc, String path, Predicate<AbstractFilesystem> test) {
+        if (linkedWorkspaceTarget(rc, path) != null) {
+            return test.test(projectFs);
+        }
+        String target = toWorkspaceRelativePath(rc, path);
+        return WorkspaceGlob.testOrigin(viewFor(rc, target), rc, target, test);
     }
 
     @Override

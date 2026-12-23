@@ -15,6 +15,9 @@
  */
 package io.agentscope.harness.agent.filesystem;
 
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.sandbox.BaseSandboxFilesystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
@@ -30,16 +33,23 @@ import java.util.regex.PatternSyntaxException;
 public final class WorkspaceGlob {
 
     private static final ThreadLocal<Boolean> REPLAY_MATCHING = new ThreadLocal<>();
-    private static final int LOCAL_CASE_FLAGS =
-            "\\".equals(FileSystems.getDefault().getSeparator())
-                    ? Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE
-                    : 0;
+    // Mount names are workspace keys, not host paths. Apply host case/Unicode rules
+    // to their slash-separated spelling without constructing a Path from the virtual prefix.
+    private static final int HOST_FLAGS = hostFlags();
+
+    private static int hostFlags() {
+        var fs = FileSystems.getDefault();
+        if ("\\".equals(fs.getSeparator())) {
+            return Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
+        }
+        return fs.getPathMatcher("glob:\u00e9").matches(Path.of("e\u0301")) ? Pattern.CANON_EQ : 0;
+    }
 
     private WorkspaceGlob() {}
 
     /** Searches the root and its descendants, including files directly in the root. */
     public static Predicate<String> recursive(String glob) {
-        return compileRecursive(glob, true, false, 0);
+        return compileRecursive(glob, true, false);
     }
 
     /** Matches a file name, accepting the optional recursive prefix used by grep. */
@@ -50,17 +60,57 @@ public final class WorkspaceGlob {
 
     /** Keeps host matching only where required by historical filesystem replay. */
     public static Predicate<String> replay(String glob, boolean recursive) {
-        return compileRecursive(glob, recursive, true, 0);
+        return compileRecursive(glob, recursive, true);
     }
 
-    static Predicate<String> localMount(String glob, Predicate<String> portable) {
-        return LOCAL_CASE_FLAGS == 0
-                ? portable
-                : compileRecursive(glob, true, false, LOCAL_CASE_FLAGS);
+    /** Transparent views translate the context and path before testing a result's origin. */
+    interface View {
+        boolean testGlobOrigin(RuntimeContext rc, String path, Predicate<AbstractFilesystem> test);
     }
 
-    static boolean hasNativeCaseFolding() {
-        return LOCAL_CASE_FLAGS != 0;
+    static boolean testOrigin(
+            AbstractFilesystem fs,
+            RuntimeContext rc,
+            String path,
+            Predicate<AbstractFilesystem> test) {
+        return fs instanceof View view ? view.testGlobOrigin(rc, path, test) : test.test(fs);
+    }
+
+    /** One matcher per search. Only host-origin results use the native path provider. */
+    static final class MountMatcher {
+        private final String glob;
+        private final boolean replay = replayMatching();
+        private final Predicate<String> matcher;
+        private Predicate<String> host;
+
+        MountMatcher(String glob, boolean recursive) {
+            this.glob = glob;
+            matcher = compileRecursive(glob, recursive, replay);
+        }
+
+        boolean matchesKey(String key) {
+            return matcher.test(key);
+        }
+
+        boolean matches(AbstractFilesystem fs, RuntimeContext rc, String path, String key) {
+            if (matcher.test(key)) {
+                return true;
+            }
+            if (replay || HOST_FLAGS == 0) {
+                return false;
+            }
+            if (host == null) {
+                host = compileRecursive(glob, true, false, HOST_FLAGS);
+            }
+            return host.test(key)
+                    && testOrigin(fs, rc, path, leaf -> leaf instanceof LocalFilesystem);
+        }
+
+        boolean acceptsDefault(AbstractFilesystem fs, RuntimeContext rc, String path, String key) {
+            // A shell's find -name can return extra candidates; other defaults already matched.
+            return matcher.test(key)
+                    || testOrigin(fs, rc, path, leaf -> !(leaf instanceof BaseSandboxFilesystem));
+        }
     }
 
     /** Removes the optional root marker, leaving any additional separators significant. */
@@ -83,6 +133,11 @@ public final class WorkspaceGlob {
         } finally {
             REPLAY_MATCHING.remove();
         }
+    }
+
+    private static Predicate<String> compileRecursive(
+            String glob, boolean recursive, boolean nativePaths) {
+        return compileRecursive(glob, recursive, nativePaths, 0);
     }
 
     private static Predicate<String> compileRecursive(

@@ -773,7 +773,7 @@ final class HarnessAgentBuilderSupport {
 
     private static RemoteFilesystemSpec captureRemoteFilesystemSpec(HarnessAgent.Builder parent) {
         var spec = parent.remoteFilesystemSpec;
-        return spec != null && spec.isRemoteOnly() ? spec.snapshot() : spec;
+        return spec == null ? null : spec.snapshot();
     }
 
     private static String remoteParentAgentId(HarnessAgent.Builder parent) {

@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.filesystem.remote;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.GrepListing;
 import io.agentscope.harness.agent.filesystem.WorkspaceGlob;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileData;
@@ -49,6 +50,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -66,7 +68,7 @@ import java.util.stream.Stream;
  *     () -> List.of("sessions", sessionIdSupplier.get(), "filesystem"));
  * }</pre>
  */
-public class RemoteFilesystem implements AbstractFilesystem {
+public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source {
 
     @Override
     public <T> T readSnapshot(Supplier<T> read) {
@@ -502,6 +504,21 @@ public class RemoteFilesystem implements AbstractFilesystem {
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        return grepListing(runtimeContext, pattern, path, glob, false).result();
+    }
+
+    @Override
+    public GrepListing grepWithListing(
+            RuntimeContext rc, String pattern, String path, String glob) {
+        return grepListing(rc, pattern, path, glob, true);
+    }
+
+    private GrepListing grepListing(
+            RuntimeContext runtimeContext,
+            String pattern,
+            String path,
+            String glob,
+            boolean indexKeys) {
         String normalizedPath = normalizePath(path);
 
         var globMatcher =
@@ -548,7 +565,27 @@ public class RemoteFilesystem implements AbstractFilesystem {
                         }
                     }
                 });
-        return GrepResult.success(matches);
+        GrepResult result = GrepResult.success(matches);
+        if (!indexKeys) {
+            return new GrepListing(result, file -> exists(runtimeContext, file));
+        }
+        // exists() includes virtual directories. Keep the unfiltered keys, not just grep hits.
+        var visible = new TreeSet<String>();
+        keys.forEach(key -> visible.add(canonicalKey(key)));
+        return new GrepListing(
+                result,
+                file -> {
+                    String key = normalizePath(file);
+                    if (!key.equals(normalizedPath) && relativeTo(key, normalizedPath) == null) {
+                        return exists(runtimeContext, file);
+                    }
+                    if (visible.contains(key)) {
+                        return true;
+                    }
+                    String prefix = key.equals("/") ? "/" : key + "/";
+                    String next = visible.ceiling(prefix);
+                    return next != null && next.startsWith(prefix);
+                });
     }
 
     @Override

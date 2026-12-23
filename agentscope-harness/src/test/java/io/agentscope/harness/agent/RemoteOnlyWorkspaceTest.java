@@ -58,6 +58,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 
 class RemoteOnlyWorkspaceTest {
@@ -261,6 +262,69 @@ class RemoteOnlyWorkspaceTest {
         }
     }
 
+    @Test
+    void hybridUserTasksKeepSingleSegmentKeysWhenSwitchingToRemoteOnly() {
+        var spec = new RemoteFilesystemSpec(new InMemoryStore());
+        var rc = context("alice");
+        // A valid hybrid session name, even though it looks like the encoded ID of "team/run".
+        String digestName = "~a3e54ec8bc9edceb441278f7b64c1682efe0f0ffa49b40b296cf93efec6e83b2";
+        try (var hybrid =
+                new WorkspaceManager(directory, spec.toFilesystem(directory, "remote", null))) {
+            for (String id : List.of("run:42", digestName, "team/run", "team\\run")) {
+                // Seed the remote layer so the hybrid overlay never probes a native Windows path.
+                assertTrue(
+                        hybrid.getFilesystem()
+                                .write(rc, "agents/remote/tasks/" + id + ".json", "{}")
+                                .isSuccess());
+                hybrid.writeTaskRecord(
+                        rc, "remote", id, new TaskRecord("old", "worker", "remote", id, null));
+            }
+        }
+
+        try (var remote =
+                new WorkspaceManager(
+                        null, spec.snapshot().remoteOnly().toFilesystem(null, "remote", null))) {
+            assertEquals(
+                    "run:42",
+                    remote.readTaskRecord(rc, "remote", "run:42", "old")
+                            .orElseThrow()
+                            .getParentSessionId());
+            for (String id : List.of("team/run", "team\\run")) {
+                assertTrue(remote.listTaskRecords(rc, "remote", id).isEmpty());
+                assertFalse(
+                        remote.failOrphanedTask(rc, "remote", id, "old", Instant.now(), "lost"));
+            }
+            var discovered = remote.listTaskRecordsForMaintenance("remote");
+            assertEquals(
+                    List.of("run:42", digestName),
+                    discovered.stream()
+                            .map(task -> task.record().getParentSessionId())
+                            .sorted()
+                            .toList());
+            assertTrue(
+                    remote.failOrphanedTask(rc, "remote", "run:42", "old", Instant.now(), "lost"));
+            assertTrue(remote.listTaskRecords(context("bob"), "remote", "run:42").isEmpty());
+
+            // A pre-release encoded JSON file has the same name as a valid hybrid session.
+            String ambiguous = "agents/remote/tasks/" + digestName + ".json";
+            String legacy = "{\"old\":{\"taskId\":\"old\",\"parentSessionId\":\"team/run\"}}";
+            remote.writeUtf8WorkspaceRelative(rc, ambiguous, legacy);
+            assertTrue(remote.listTaskRecords(rc, "remote", digestName).isEmpty());
+            remote.writeTaskRecord(
+                    rc,
+                    "remote",
+                    digestName,
+                    new TaskRecord("new", "worker", "remote", digestName, null));
+            assertEquals(legacy, remote.readManagedWorkspaceFileUtf8(rc, ambiguous));
+        }
+        try (var hybrid =
+                new WorkspaceManager(directory, spec.toFilesystem(directory, "remote", null))) {
+            assertEquals(
+                    TaskStatus.FAILED,
+                    hybrid.readTaskRecord(rc, "remote", "run:42", "old").orElseThrow().getStatus());
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(IsolationScope.class)
     void taskSessionIdsWithDifferentSeparatorsSurviveReloadAndMaintenance(IsolationScope scope) {
@@ -394,6 +458,35 @@ class RemoteOnlyWorkspaceTest {
         assertEquals(
                 "nested", current.read(context, "docs/private/file", 0, 0).fileData().content());
         assertEquals("root", current.read(context, "prompts", 0, 0).fileData().content());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"general-purpose", "worker"})
+    void hybridChildFactoriesKeepTheSpecFromParentBuild(String childName) {
+        var store = new InMemoryStore();
+        var spec = new RemoteFilesystemSpec(store);
+        var rc = context("alice");
+        var worker =
+                SubagentDeclaration.builder()
+                        .name("worker")
+                        .description("Shares the workspace")
+                        .workspaceMode(WorkspaceMode.SHARED)
+                        .build();
+        try (var parent =
+                builder(store, new ArrayList<>())
+                        .workspace(directory)
+                        .filesystem(spec)
+                        .subagent(worker)
+                        .build()) {
+            spec.remoteOnly();
+            try (var child =
+                    (HarnessAgent)
+                            parent.getSubagentAgentManager(rc)
+                                    .createAgentIfPresent(childName, rc)
+                                    .orElseThrow()) {
+                assertEquals(directory, child.getWorkspaceManager().getWorkspace());
+            }
+        }
     }
 
     @Test
