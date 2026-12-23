@@ -18,6 +18,7 @@ package io.agentscope.core.skill.repository;
 import io.agentscope.core.skill.AgentSkill;
 import io.agentscope.core.skill.util.SkillFileSystemHelper;
 import java.io.IOException;
+import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -28,11 +29,15 @@ import java.util.stream.StreamSupport;
 import org.eclipse.jgit.api.CloneCommand;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.LsRemoteCommand;
+import org.eclipse.jgit.api.TransportCommand;
 import org.eclipse.jgit.api.errors.InvalidRemoteException;
 import org.eclipse.jgit.api.errors.TransportException;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ProgressMonitor;
 import org.eclipse.jgit.lib.Ref;
+import org.eclipse.jgit.transport.CredentialItem;
+import org.eclipse.jgit.transport.CredentialsProvider;
+import org.eclipse.jgit.transport.URIish;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -61,13 +66,9 @@ import org.slf4j.LoggerFactory;
  *   <li>Automatic cleanup of temporary directories
  * </ul>
  *
- * <p><b>Authentication:</b> This implementation relies on system-level Git configuration for
- * authentication:
- *
- * <ul>
- *   <li>HTTPS: Uses credentials from ~/.gitconfig or credential helpers
- *   <li>SSH: Uses SSH keys from ~/.ssh/ and ssh-agent
- * </ul>
+ * <p><b>Authentication:</b> By default JGit handles authentication. For private HTTPS repositories,
+ * supply a repository-specific {@link CredentialsProvider}. Keep credentials out of the remote URL,
+ * which is used in logs and stored in the local clone.
  *
  * <p><b>Usage Examples:</b>
  *
@@ -103,6 +104,7 @@ public class GitSkillRepository implements AgentSkillRepository {
     private static final Logger logger = LoggerFactory.getLogger(GitSkillRepository.class);
 
     private final String remoteUrl;
+    private final CredentialsProvider credentialsProvider;
     private final String branch;
     private final Path localPath;
     private final String source;
@@ -243,10 +245,36 @@ public class GitSkillRepository implements AgentSkillRepository {
             String source,
             boolean autoSync,
             String skillsRoot) {
+        this(remoteUrl, branch, localPath, source, autoSync, skillsRoot, null);
+    }
+
+    /**
+     * Creates a repository with optional credentials for clone, remote ref checks and pull.
+     * The provider is owned by the caller and is only consulted for the configured remote URI.
+     *
+     * @param remoteUrl Git remote URL without embedded credentials
+     * @param branch branch to clone, or null for the remote default
+     * @param localPath checkout directory, or null for a temporary directory
+     * @param source custom source identifier, or null for the default
+     * @param autoSync whether to synchronize on read
+     * @param skillsRoot relative skills directory, or null for automatic detection
+     * @param credentialsProvider repository credentials, or null to keep JGit defaults
+     * @throws IllegalArgumentException if the remote URL or skills root is invalid
+     */
+    public GitSkillRepository(
+            String remoteUrl,
+            String branch,
+            Path localPath,
+            String source,
+            boolean autoSync,
+            String skillsRoot,
+            CredentialsProvider credentialsProvider) {
         if (remoteUrl == null || remoteUrl.trim().isEmpty()) {
             throw new IllegalArgumentException("Remote URL cannot be null or empty");
         }
         this.remoteUrl = remoteUrl.trim();
+        this.credentialsProvider =
+                credentialsProvider == null ? null : forRemote(this.remoteUrl, credentialsProvider);
         this.branch = branch;
         this.source = source;
         this.autoSync = autoSync;
@@ -410,6 +438,51 @@ public class GitSkillRepository implements AgentSkillRepository {
         // Fallback: return the last part after the last slash
         int lastSlash = normalized.lastIndexOf('/');
         return lastSlash != -1 ? normalized.substring(lastSlash + 1) : normalized;
+    }
+
+    // A reused checkout can point at a different remote. Never offer it this repository's token.
+    private static CredentialsProvider forRemote(String url, CredentialsProvider provider) {
+        URIish remote;
+        try {
+            remote = new URIish(url);
+        } catch (URISyntaxException e) {
+            throw new IllegalArgumentException("Invalid Git remote URL");
+        }
+        if (remote.getPass() != null
+                || (remote.getUser() != null
+                        && ("https".equalsIgnoreCase(remote.getScheme())
+                                || "http".equalsIgnoreCase(remote.getScheme())))) {
+            throw new IllegalArgumentException("Do not embed credentials in the remote URL");
+        }
+        return new CredentialsProvider() {
+            @Override
+            public boolean isInteractive() {
+                return provider.isInteractive();
+            }
+
+            @Override
+            public boolean supports(CredentialItem... items) {
+                return provider.supports(items);
+            }
+
+            @Override
+            public boolean get(URIish uri, CredentialItem... items) {
+                return remote.equals(uri) && provider.get(uri, items);
+            }
+
+            @Override
+            public void reset(URIish uri) {
+                if (remote.equals(uri)) {
+                    provider.reset(uri);
+                }
+            }
+        };
+    }
+
+    private void configureCredentials(TransportCommand<?, ?> command) {
+        if (credentialsProvider != null) {
+            command.setCredentialsProvider(credentialsProvider);
+        }
     }
 
     /**
@@ -576,6 +649,7 @@ public class GitSkillRepository implements AgentSkillRepository {
                             .setDirectory(localPath.toFile())
                             .setProgressMonitor(new LoggingProgressMonitor());
 
+            configureCredentials(cloneCommand);
             if (branch != null) {
                 cloneCommand.setBranch(branch);
                 logger.info("Using branch: {}", branch);
@@ -595,15 +669,8 @@ public class GitSkillRepository implements AgentSkillRepository {
                         "Repository authentication failed: "
                                 + remoteUrl
                                 + "\n\n"
-                                + "Hint: Please ensure Git credentials are configured in your"
-                                + " system:\n"
-                                + "  - HTTPS: Run 'git config --global credential.helper store' or"
-                                + " use GitHub CLI\n"
-                                + "  - SSH: Ensure SSH keys are added to ssh-agent and remote"
-                                + " repository\n\n"
-                                + "Verification: Run 'git clone "
-                                + remoteUrl
-                                + "' in terminal to test authentication",
+                                + "Check the credentials provider for this repository or the"
+                                + " default Git credentials.",
                         e);
             } else if (errorMsg.contains("not found")
                     || errorMsg.contains("repository not found")) {
@@ -669,7 +736,9 @@ public class GitSkillRepository implements AgentSkillRepository {
         logger.debug("Pulling updates from Git repository: {}", remoteUrl);
 
         try (Git git = Git.open(localPath.toFile())) {
-            git.pull().setProgressMonitor(new LoggingProgressMonitor()).call();
+            var pull = git.pull().setProgressMonitor(new LoggingProgressMonitor());
+            configureCredentials(pull);
+            pull.call();
 
             logger.info("Successfully pulled updates from: {}", remoteUrl);
             lastRemoteRef = resolveLocalHead();
@@ -722,6 +791,7 @@ public class GitSkillRepository implements AgentSkillRepository {
     private String resolveRemoteHead() {
         try {
             LsRemoteCommand command = Git.lsRemoteRepository().setRemote(remoteUrl).setHeads(true);
+            configureCredentials(command);
             Iterable<Ref> refs = command.call();
             Optional<Ref> target =
                     StreamSupport.stream(refs.spliterator(), false)
