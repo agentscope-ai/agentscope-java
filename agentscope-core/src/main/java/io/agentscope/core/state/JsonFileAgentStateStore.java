@@ -141,7 +141,6 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         Path sessionDir = getSessionDir(userId, sessionId);
         Path file = getListPath(sessionDir, key);
         Path hashFile = getHashPath(sessionDir, key);
-        String currentHash = ListHashUtil.computeHash(values);
 
         // The whole read-hash-count + append/rewrite sequence must run under the session lock:
         // two concurrent list saves would otherwise append the same tail twice, or interleave
@@ -152,6 +151,10 @@ public class JsonFileAgentStateStore implements AgentStateStore {
             ensureDirectoryExists(file.getParent());
             String storedHash = readHashFile(hashFile);
             long existingCount = countLines(file);
+            String currentHash = ListHashUtil.computeHash(values);
+            if (values.size() == existingCount && currentHash.equals(storedHash)) {
+                return;
+            }
             boolean needsFullRewrite =
                     ListHashUtil.needsFullRewrite(values, storedHash, (int) existingCount);
             if (needsFullRewrite) {

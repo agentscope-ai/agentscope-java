@@ -595,7 +595,9 @@ System.out.println(weather.temperature());   // "18°C"
 
 Structured output works alongside tools — the agent can call tools to gather information first, then emit the final result in the specified schema.
 
-When an [external-execution tool](#external-tool-execution) needs a result from the caller, a structured-output call can pause with `GenerateReason.TOOL_SUSPENDED`. This message contains the pending tool calls and has no structured data yet. Submit matching `ToolResultBlock`s through the next `call` or `streamEvents`, using the same session and output class or schema. Read `getStructuredData` after the agent produces its final answer; the pause itself does not trigger a fallback or repeat the model request.
+A structured-output call can pause for [user confirmation](#user-confirmation) (`GenerateReason.PERMISSION_ASKING`) or [external tool execution](#external-tool-execution) (`GenerateReason.TOOL_SUSPENDED`). The message contains pending tool calls without a structured answer. The pause does not trigger a fallback or repeat the model request.
+
+Resume with the same session and output class or schema. In the next `call` or `streamEvents`, send matching `ConfirmResult`s in message metadata or `ToolResultBlock`s in a tool message. Read `getStructuredData` once the agent produces its final answer.
 
 ### How it works
 
@@ -653,6 +655,125 @@ JsonNode schema = om.readTree("""
 
 Msg result = agent.call(List.of(new UserMessage("Analyze the sentiment of this review")), schema).block();
 ```
+
+### Get a handover or verdict for an SOP step
+
+Use `SopAgent.from(agent)` to call an existing `ReActAgent` from a standard operating procedure (SOP) step. Pass the input, a Java output class or `JsonNode` schema, and a `RuntimeContext` to `streamEvents`. This CLI example reads the executor's handover from the returned `Flux<AgentEvent>`. It checks for structured data because the agent can pause before producing a handover.
+
+```java
+import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.sop.Handover;
+import io.agentscope.core.sop.SopAgent;
+import io.agentscope.core.sop.SopInput;
+import java.util.List;
+
+SopAgent executor = SopAgent.from(agent);
+var input = new SopInput.Messages(List.of(new UserMessage("Draft a review checklist for the next step.")));
+executor.streamEvents(input, Handover.class, ctx)
+        .doOnNext(event -> {
+            if (event instanceof AgentResultEvent result
+                    && result.getResult().hasStructuredData()) {
+                Handover work = result.getResult().getStructuredData(Handover.class);
+                System.out.println(work.handover());
+            }
+        })
+        .blockLast();
+```
+
+For a verifier, request `Verdict.class` and read `verdict.passed()` and `verdict.message()`. The decision is required. The message defaults to an empty string.
+
+To resume, call `streamEvents` with the same user, session and output class or schema. Use the `replyId` from the event that paused the current round. Supply a nonempty list with matching tool call IDs.
+
+- For a `RequireUserConfirmEvent` named `request`, pass `new SopInput.Confirmations(request.getReplyId(), confirmResults)` for [user decisions](#user-confirmation). You can adjust the arguments but must keep the original tool name.
+- For a `RequireExternalExecutionEvent` named `request`, pass `new SopInput.ExternalResults(request.getReplyId(), executionResults)` for [external tool results](#external-tool-execution). If you supply a tool name, it must match the request. A suspension marker cannot serve as a result.
+
+Even if a later round reuses the tool name and call ID, the agent rejects replies with an earlier `replyId`. The current request stays pending, so you can still submit its matching reply.
+
+If the model returns invalid JSON in native structured output, the agent keeps completed tool results and retries answer generation. Interrupts and stop requests do not trigger this retry. If the final answer check throws after a tool succeeds, the agent saves the consumed reply and tool result before returning the error. Once saved, the same reply cannot be submitted again.
+
+To interrupt an active call in that session, pass `new SopInput.Interrupt()` and subscribe to the returned stream. This signals the original call without starting another turn.
+
+### Run one SOP step with a verifier
+
+A `SopStep` asks an executor for a handover and gives the verifier the original request and the submission. In this CLI example, `writer` and `reviewer` are existing `ReActAgent` instances. Each run needs its own `SopStepRunState`.
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.sop.SopAgent;
+import io.agentscope.core.sop.SopInput;
+import io.agentscope.core.sop.SopStep;
+import io.agentscope.core.sop.state.SopStepRunState;
+import java.util.List;
+
+var step = new SopStep("Summary", "Include the total and currency.",
+        SopAgent.from(writer), SopAgent.from(reviewer));
+var state = new SopStepRunState();
+var input = new SopInput.Messages(List.of(new UserMessage("Summarize sales of EUR 580.")));
+
+step.streamEvents(input, state, ctx)
+        .doOnNext(event -> System.out.println(event.getType()))
+        .blockLast();
+
+System.out.println(state.getPhase());
+System.out.println(state.getSubmission());
+System.out.println(state.getVerifications());
+```
+
+Calling `SopStep` directly runs at most one attempt per subscription. The stream forwards progress events and stores the agents' structured results in the step state. On approval, the phase becomes `COMPLETED` and the submission stays available. Omit the verifier to accept a structured handover automatically.
+
+On rejection, the phase returns to `PENDING`. The step clears the submission and keeps the feedback in `getVerifications()`. Calling the step again with the same state includes the last critique and the attempt number in the executor's instructions. The step does not retry on its own.
+
+### Run SOP steps in order
+
+Reuse the `Sop` definition and create a new `SopEngine` for each run. In this CLI example, `writer` and `reviewer` are separate `ReActAgent` instances. Each executes one step in the supplied `RuntimeContext` (`ctx`).
+
+```java
+import io.agentscope.core.event.CustomEvent;
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.sop.Sop;
+import io.agentscope.core.sop.SopAgent;
+import io.agentscope.core.sop.SopEngine;
+import io.agentscope.core.sop.SopInput;
+import io.agentscope.core.sop.SopStep;
+import java.util.List;
+
+var draft = new SopStep("Draft", "Summarize the sales figures.", SopAgent.from(writer));
+var edit = new SopStep("Edit", "Polish the summary for publication.", SopAgent.from(reviewer));
+var sop = new Sop("Sales report", List.of(draft, edit));
+var engine = new SopEngine(sop);
+
+engine.streamEvents(new SopInput.Messages(List.of(new UserMessage("Sales totaled EUR 580."))), ctx)
+        .doOnNext(event -> {
+            if (event instanceof CustomEvent signal) {
+                System.out.println(signal.getName() + " " + signal.getValue());
+            }
+        })
+        .blockLast();
+System.out.println(engine.phase());
+System.out.println(engine.state().steps().get(1).getSubmission());
+```
+
+The first step receives the original request. For each later step, the engine forwards only the preceding step's accepted submission. An agent reused across steps retains its own session history. The engine assigns a new `runId` to each `ReActAgent` invocation, including retries, while keeping the same user, session and thread.
+
+After a rejection, the engine **retries only the current step** and includes the latest feedback. The fifth `SopStep` constructor argument, `maxAttempts`, defaults to 3 including the first attempt. A final rejection sets the step to `FAILED` and stops the run. Exceptions propagate to the caller without triggering a retry.
+
+The example prints two kinds of `CustomEvent` that track **step progress**.
+
+- `SOP_STEP_STARTED` carries the step name (`step`) and the attempt number (`attempt`, starting at 1). Resuming a paused attempt keeps its number.
+- `SOP_STEP_ENDED` carries `step` and the updated `phase` in lowercase. For example, two consecutive rejections with `maxAttempts` set to 2 produce `pending` and then `failed`. The state already reflects that outcome when the event arrives.
+
+When a step needs user confirmation or an external tool result, it enters `AWAITING` and the stream ends. To **resume the step**, use the current request's `replyId` to construct a `SopInput.Confirmations` or `SopInput.ExternalResults` reply. Subscribe to `engine.streamEvents(reply, ctx)` with the same context. Only the waiting executor or verifier resumes. If the verifier paused, the executor's submission stays available.
+
+To abandon a waiting tool request, subscribe to `engine.streamEvents(new SopInput.Interrupt(), ctx)`. The step clears its submission and returns to `PENDING` without consuming an attempt. It stays idle until you subscribe to `engine.streamEvents(ctx)`. Use `new SopInput.Interrupt(replyId)` to target a specific request. This ID is required when the saved step predates request tracking.
+
+You can also interrupt a running step with `new SopInput.Interrupt()`. If you interrupt from the `SOP_STEP_STARTED` listener, the step stays idle and keeps its attempt number. Interrupting a queued call leaves other calls in the same session running. The engine stops before starting the next step. Interrupting cannot undo work that a tool has already performed.
+
+If middleware or the execution host pauses a step, subscribe to `engine.streamEvents(ctx)` to continue it. The pause does not count as a rejection. If middleware stopped a tool reply before the agent accepted it, the step stays in `AWAITING` and you can submit the same reply again.
+
+To save progress, read `engine.state()` when you receive `SOP_STEP_ENDED` and serialize it then. The engine rejects snapshots containing a step that is still `RUNNING`. If a connection drops while you submit a reply, check the saved request before retrying. A successful write can outlive the connection.
+
+To restore saved progress, pass the stored `SopRunState` to `new SopEngine(sop, restoredState)`. Keep the same steps in the same order and restore each agent's conversation separately. The engine skips completed steps. Use the original user, session and thread for the entire run, including after an interruption. Load older snapshots without an owner only from storage scoped to the original session.
 
 ## More capabilities
 
