@@ -92,6 +92,11 @@ public class DashScopeChatModel extends ChatModelBase {
         return true;
     }
 
+    @Override
+    public ToolChoice getDefaultToolChoice() {
+        return defaultOptions != null ? defaultOptions.getToolChoice() : null;
+    }
+
     /**
      * Creates a new DashScope chat model instance with automatic API type detection.
      *

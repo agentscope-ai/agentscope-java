@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -43,15 +44,19 @@ import io.agentscope.core.permission.PermissionDecision;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tool.search.ToolSearchMiddleware;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.extensions.model.openai.compat.glm.GLMFormatter;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -1144,6 +1149,173 @@ class OpenAIChatModelTest {
             assertTrue(
                     json.path("tool_choice").isMissingNode() || json.path("tool_choice").isNull());
         }
+    }
+
+    @Test
+    @DisplayName(
+            "GLM model-level Specific with ToolSearchMiddleware preserves downgrade and rejects"
+                    + " unknown tools")
+    void testGlmModelDefaultSpecificWithToolSearchMiddleware() throws Exception {
+        String toolCallResponse =
+                """
+                {
+                    "id": "chatcmpl-glm-1",
+                    "object": "chat.completion",
+                    "created": 1677652280,
+                    "model": "glm-5.2",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_weather_glm",
+                                "type": "function",
+                                "function": {
+                                    "name": "weather",
+                                    "arguments": "{}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                }
+                """;
+        String finalResponse =
+                """
+                {
+                    "id": "chatcmpl-glm-2",
+                    "object": "chat.completion",
+                    "created": 1677652281,
+                    "model": "glm-5.2",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "It is sunny"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 6, "total_tokens": 26}
+                }
+                """;
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(toolCallResponse)
+                        .setHeader("Content-Type", "application/json"));
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(finalResponse)
+                        .setHeader("Content-Type", "application/json"));
+
+        AtomicInteger weatherExecutions = new AtomicInteger();
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(
+                new ToolBase(
+                        ToolBase.builder()
+                                .name("weather")
+                                .description("Get weather")
+                                .inputSchema(Map.of("type", "object"))
+                                .readOnly(true)) {
+                    @Override
+                    public Mono<PermissionDecision> checkPermissions(
+                            Map<String, Object> input, PermissionContextState context) {
+                        return Mono.just(PermissionDecision.allow("weather"));
+                    }
+
+                    @Override
+                    public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                        weatherExecutions.incrementAndGet();
+                        return Mono.just(ToolResultBlock.text("Sunny 22C"));
+                    }
+                });
+        toolkit.registerAgentTool(simpleTool("other", "Other tool", "unused"));
+
+        OpenAIChatModel glmModel =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("glm-5.2").stream(false)
+                        .formatter(new GLMFormatter())
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Specific("weather"))
+                                        .build())
+                        .build();
+
+        ToolSearchMiddleware searchMiddleware = new ToolSearchMiddleware(toolkit);
+
+        try (ReActAgent agent =
+                ReActAgent.builder()
+                        .name("GlmSearchAgent")
+                        .sysPrompt("You are helpful.")
+                        .model(glmModel)
+                        .toolkit(toolkit)
+                        .middleware(searchMiddleware)
+                        .build()) {
+            Msg result =
+                    agent.call(
+                                    Msg.builder()
+                                            .role(MsgRole.USER)
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("Check weather")
+                                                                    .build()))
+                                            .build())
+                            .block(Duration.ofSeconds(10));
+            assertNotNull(result);
+            assertEquals("It is sunny", result.getTextContent());
+        }
+        assertEquals(1, weatherExecutions.get());
+
+        RecordedRequest firstRequest = mockServer.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull(firstRequest);
+        JsonNode firstJson =
+                JsonUtils.getJsonCodec()
+                        .fromJson(firstRequest.getBody().readUtf8(), JsonNode.class);
+        assertEquals("auto", firstJson.path("tool_choice").asText());
+        List<String> firstToolNames = new ArrayList<>();
+        firstJson
+                .path("tools")
+                .forEach(node -> firstToolNames.add(node.path("function").path("name").asText()));
+        assertTrue(firstToolNames.contains("weather"));
+        assertFalse(firstToolNames.contains("other"));
+
+        // Truly unknown model-level Specific target is still rejected before sending HTTP request.
+        int requestsBefore = mockServer.getRequestCount();
+        OpenAIChatModel unknownGlmModel =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("glm-5.2").stream(false)
+                        .formatter(new GLMFormatter())
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Specific("nonexistent"))
+                                        .build())
+                        .build();
+        try (ReActAgent unknownAgent =
+                ReActAgent.builder()
+                        .name("UnknownGlmAgent")
+                        .sysPrompt("You are helpful.")
+                        .model(unknownGlmModel)
+                        .toolkit(toolkit)
+                        .middleware(searchMiddleware)
+                        .build()) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            unknownAgent
+                                    .call(
+                                            Msg.builder()
+                                                    .role(MsgRole.USER)
+                                                    .content(
+                                                            List.of(
+                                                                    TextBlock.builder()
+                                                                            .text("Check")
+                                                                            .build()))
+                                                    .build())
+                                    .block(Duration.ofSeconds(10)));
+        }
+        assertEquals(requestsBefore, mockServer.getRequestCount());
     }
 
     private static ToolBase simpleTool(String name, String description, String output) {

@@ -551,4 +551,66 @@ class ToolSearchTest {
                 PermissionBehavior.DENY,
                 engine.checkPermission(write, Map.of()).block().getBehavior());
     }
+
+    @Test
+    void modelDefaultToolChoiceKeepsRegisteredTargetsVisibleAndLeavesUnknownHidden() {
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerSchema(schema("weather", "Check weather"));
+        toolkit.registerSchema(schema("other", "Other tool"));
+        var middleware = new ToolSearchMiddleware(toolkit);
+
+        List<ToolSchema> allSchemas = toolkit.getToolSchemas(List.of(), null, null);
+        assertEquals(3, allSchemas.size());
+
+        // Model-level Specific keeps registered target visible when per-call options leave
+        // toolChoice unset.
+        Model specificModel = mock(Model.class);
+        when(specificModel.getToolSearchMode()).thenReturn(ToolSearchMode.FUNCTION);
+        when(specificModel.getDefaultToolChoice()).thenReturn(new ToolChoice.Specific("weather"));
+        List<String> specificExposed = captureExposed(middleware, allSchemas, null, specificModel);
+        assertEquals(List.of("tool_search", "weather"), specificExposed);
+
+        // Model-level allowedTools keeps whitelisted registered tools visible.
+        Model allowedModel = mock(Model.class);
+        when(allowedModel.getToolSearchMode()).thenReturn(ToolSearchMode.FUNCTION);
+        when(allowedModel.getDefaultToolChoice())
+                .thenReturn(new ToolChoice.Auto(List.of("weather")));
+        List<String> allowedExposed = captureExposed(middleware, allSchemas, null, allowedModel);
+        assertEquals(List.of("tool_search", "weather"), allowedExposed);
+
+        // Truly unknown target in model default toolChoice is not fabricated into exposed tools.
+        Model unknownModel = mock(Model.class);
+        when(unknownModel.getToolSearchMode()).thenReturn(ToolSearchMode.FUNCTION);
+        when(unknownModel.getDefaultToolChoice()).thenReturn(new ToolChoice.Specific("missing"));
+        List<String> unknownExposed = captureExposed(middleware, allSchemas, null, unknownModel);
+        assertEquals(List.of("tool_search"), unknownExposed);
+
+        // Per-call unrestricted ToolChoice overrides model default so weather remains hidden.
+        List<String> overriddenExposed =
+                captureExposed(
+                        middleware,
+                        allSchemas,
+                        GenerateOptions.builder().toolChoice(new ToolChoice.Auto()).build(),
+                        specificModel);
+        assertEquals(List.of("tool_search"), overriddenExposed);
+    }
+
+    private static List<String> captureExposed(
+            ToolSearchMiddleware middleware,
+            List<ToolSchema> allSchemas,
+            GenerateOptions options,
+            Model model) {
+        List<String> exposed = new ArrayList<>();
+        middleware
+                .onModelCall(
+                        null,
+                        context(),
+                        new ModelCallInput(List.of(), allSchemas, options, model),
+                        input -> {
+                            input.tools().forEach(t -> exposed.add(t.getName()));
+                            return Flux.empty();
+                        })
+                .blockLast();
+        return exposed;
+    }
 }

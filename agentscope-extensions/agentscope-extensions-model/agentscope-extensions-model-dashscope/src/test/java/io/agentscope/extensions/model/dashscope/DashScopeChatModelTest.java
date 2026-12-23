@@ -25,10 +25,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelException;
@@ -37,6 +39,11 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.test.ModelTestUtils;
 import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.tool.ToolBase;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeParameters;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeRequest;
@@ -63,6 +70,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 /**
@@ -1882,6 +1890,132 @@ class DashScopeChatModelTest {
         assertTrue(
                 body.contains("\"parallel_tool_calls\":true"),
                 "Request body should contain parallel_tool_calls with true" + body);
+    }
+
+    static class WeatherAnswer {
+        public String city;
+    }
+
+    @Test
+    @DisplayName(
+            "DashScope thinking mode structured-output retry keeps allowedTools and excludes other"
+                    + " tools")
+    void testStructuredOutputRetryPreservesAllowedToolsInThinkingMode() throws Exception {
+        String plainTextResponse =
+                """
+                {
+                    "request_id": "req-so-1",
+                    "output": {
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "Sunny in Shanghai"
+                            }
+                        }]
+                    },
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+                }
+                """;
+        String structuredToolCallResponse =
+                """
+                {
+                    "request_id": "req-so-2",
+                    "output": {
+                        "choices": [{
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "call_so_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "generate_response",
+                                        "arguments": "{\\"response\\":{\\"city\\":\\"Shanghai\\"}}"
+                                    }
+                                }]
+                            }
+                        }]
+                    },
+                    "usage": {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30}
+                }
+                """;
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(plainTextResponse)
+                        .setHeader("Content-Type", "application/json"));
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(structuredToolCallResponse)
+                        .setHeader("Content-Type", "application/json"));
+
+        DashScopeChatModel model =
+                DashScopeChatModel.builder().apiKey("test-key").modelName("qwen-plus").stream(false)
+                        .enableThinking(true)
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .build();
+
+        Toolkit toolkit = new Toolkit();
+        for (String name : List.of("weather", "other")) {
+            toolkit.registerAgentTool(
+                    new ToolBase(
+                            ToolBase.builder()
+                                    .name(name)
+                                    .description(name + " tool")
+                                    .inputSchema(Map.of("type", "object"))
+                                    .readOnly(true)) {
+                        @Override
+                        public Mono<PermissionDecision> checkPermissions(
+                                Map<String, Object> input, PermissionContextState context) {
+                            return Mono.just(PermissionDecision.allow(name));
+                        }
+
+                        @Override
+                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                            return Mono.just(ToolResultBlock.text("ok"));
+                        }
+                    });
+        }
+
+        try (ReActAgent agent =
+                ReActAgent.builder()
+                        .name("DashScopeSoAgent")
+                        .sysPrompt("You are helpful.")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .toolChoice(
+                                                new ToolChoice.Auto(
+                                                        List.of("weather", "generate_response")))
+                                        .build())
+                        .build()) {
+            Msg result =
+                    agent.call(
+                                    Msg.builder()
+                                            .role(MsgRole.USER)
+                                            .content(TextBlock.builder().text("Weather?").build())
+                                            .build(),
+                                    WeatherAnswer.class)
+                            .block(Duration.ofSeconds(10));
+            assertNotNull(result);
+            assertEquals("Shanghai", result.getStructuredData(WeatherAnswer.class).city);
+        }
+
+        for (int round = 0; round < 2; round++) {
+            RecordedRequest recorded = mockServer.takeRequest(5, TimeUnit.SECONDS);
+            assertNotNull(recorded);
+            JsonNode json =
+                    JsonUtils.getJsonCodec()
+                            .fromJson(recorded.getBody().readUtf8(), JsonNode.class);
+            JsonNode params = json.path("parameters");
+            assertEquals("auto", params.path("tool_choice").asText());
+            List<String> toolNames = new ArrayList<>();
+            params.path("tools")
+                    .forEach(node -> toolNames.add(node.path("function").path("name").asText()));
+            assertEquals(List.of("weather", "generate_response"), toolNames);
+        }
     }
 
     /**

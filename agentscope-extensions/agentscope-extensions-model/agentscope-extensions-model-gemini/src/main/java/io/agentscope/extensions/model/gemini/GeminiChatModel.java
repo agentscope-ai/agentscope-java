@@ -96,6 +96,11 @@ public class GeminiChatModel extends ChatModelBase {
         return true;
     }
 
+    @Override
+    public ToolChoice getDefaultToolChoice() {
+        return defaultOptions != null ? defaultOptions.getToolChoice() : null;
+    }
+
     /**
      * Creates a new Gemini chat model instance.
      *

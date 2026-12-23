@@ -3653,17 +3653,45 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 // without calling it. Mutually exclusive with nativeResponseFormat
                                 // above: soForceToolChoiceCount is only set on the fallback path
                                 // (soTool != null), where nativeResponseFormat is always null.
-                                if (soForceToolChoiceCount > 0
-                                        && soTool != null
-                                        && getModel(rc).supportsToolChoiceSpecific()) {
-                                    options =
-                                            GenerateOptions.mergeOptions(
-                                                    GenerateOptions.builder()
-                                                            .toolChoice(
-                                                                    new ToolChoice.Specific(
-                                                                            STRUCTURED_OUTPUT_TOOL_NAME))
-                                                            .build(),
-                                                    options);
+                                if (soForceToolChoiceCount > 0 && soTool != null) {
+                                    Model reasoningModel = getModel(rc);
+                                    if (reasoningModel.supportsToolChoiceSpecific()) {
+                                        ToolChoice baseChoice =
+                                                options.getToolChoice() != null
+                                                        ? options.getToolChoice()
+                                                        : reasoningModel.getDefaultToolChoice();
+                                        List<String> allowedTools =
+                                                baseChoice != null
+                                                        ? baseChoice.allowedTools()
+                                                        : List.of();
+                                        ToolChoice forcedChoice;
+                                        if (allowedTools.isEmpty()) {
+                                            forcedChoice =
+                                                    new ToolChoice.Specific(
+                                                            STRUCTURED_OUTPUT_TOOL_NAME);
+                                        } else if (allowedTools.contains(
+                                                STRUCTURED_OUTPUT_TOOL_NAME)) {
+                                            forcedChoice =
+                                                    new ToolChoice.Specific(
+                                                            STRUCTURED_OUTPUT_TOOL_NAME,
+                                                            allowedTools);
+                                        } else {
+                                            List<String> retryAllowedTools =
+                                                    new ArrayList<>(allowedTools.size() + 1);
+                                            retryAllowedTools.addAll(allowedTools);
+                                            retryAllowedTools.add(STRUCTURED_OUTPUT_TOOL_NAME);
+                                            forcedChoice =
+                                                    new ToolChoice.Specific(
+                                                            STRUCTURED_OUTPUT_TOOL_NAME,
+                                                            retryAllowedTools);
+                                        }
+                                        options =
+                                                GenerateOptions.mergeOptions(
+                                                        GenerateOptions.builder()
+                                                                .toolChoice(forcedChoice)
+                                                                .build(),
+                                                        options);
+                                    }
                                 }
                                 List<Msg> modelInput =
                                         MessageUtils.prependSystemMessage(
@@ -6465,6 +6493,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             @Override
             public int getContextWindowSize() {
                 return activeModel.get().getContextWindowSize();
+            }
+
+            @Override
+            public ToolChoice getDefaultToolChoice() {
+                return activeModel.get().getDefaultToolChoice();
             }
         };
     }

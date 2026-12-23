@@ -118,6 +118,11 @@ public class OpenAIChatModel extends ChatModelBase {
     }
 
     @Override
+    public ToolChoice getDefaultToolChoice() {
+        return configuredOptions != null ? configuredOptions.getToolChoice() : null;
+    }
+
+    @Override
     protected Flux<ChatResponse> doStream(
             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
         var effective = GenerateOptions.mergeOptions(options, configuredOptions);

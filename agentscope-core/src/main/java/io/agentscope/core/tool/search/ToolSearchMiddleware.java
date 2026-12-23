@@ -134,8 +134,13 @@ public final class ToolSearchMiddleware implements MiddlewareBase {
                         if (mode == ToolSearchMode.FUNCTION || !loaded.contains(name))
                             visible.add(name);
                     }
-                    if (input.options() != null && input.options().getToolChoice() != null) {
-                        ToolChoice choice = input.options().getToolChoice();
+                    ToolChoice choice =
+                            input.options() != null && input.options().getToolChoice() != null
+                                    ? input.options().getToolChoice()
+                                    : (input.model() != null
+                                            ? input.model().getDefaultToolChoice()
+                                            : null);
+                    if (choice != null) {
                         if (choice instanceof ToolChoice.Specific specific) {
                             visible.add(specific.toolName());
                         }
