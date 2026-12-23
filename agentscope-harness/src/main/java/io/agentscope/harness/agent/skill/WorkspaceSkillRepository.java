@@ -64,8 +64,9 @@ import org.yaml.snakeyaml.Yaml;
  * <p>Manifest matches are ordered by normalized path. When multiple manifests declare the same
  * skill name, the last match wins consistently for lookup, resources, updates, and deletes,
  * matching the last-entry-wins merge used by {@code HarnessSkillMiddleware}. Roots selected by a
- * discovery are reused for subsequent operations within the same {@link RuntimeContext} until a
- * mutation invalidates that selection.
+ * discovery are reused by {@link #resourcesFor(String, RuntimeContext)} within the same {@link
+ * RuntimeContext} until a mutation invalidates that selection; mutation paths always resolve
+ * against the current filesystem.
  *
  * <p>Deletes are non-destructive: skill directories are moved under
  * {@code .archive/<name>-<ts>/} rather than removed, matching the curator's never-delete
@@ -279,18 +280,14 @@ public class WorkspaceSkillRepository
     }
 
     /**
-     * Resolves an existing skill to the directory containing its manifest. Returns empty when the
-     * current context cannot discover a skill with that name.
+     * Resolves an existing skill to the directory containing its manifest by scanning the current
+     * filesystem. Returns empty when the current context cannot discover a skill with that name.
+     * Mutation paths must use this fresh lookup instead of the read-side discovery cache.
      */
     private Optional<String> findExistingSkillRoot(String skillName, RuntimeContext ctx) {
         if (skillName == null || skillName.isBlank()) {
             return Optional.empty();
         }
-        SelectedRoots selected = ctx.get(discoveryCacheKey, SelectedRoots.class);
-        if (selected != null) {
-            return Optional.ofNullable(selected.byName.get(skillName));
-        }
-
         String selectedRoot = null;
         for (FileInfo fi : findManifestMatches(ctx)) {
             try {
@@ -307,6 +304,24 @@ public class WorkspaceSkillRepository
             }
         }
         return Optional.ofNullable(selectedRoot);
+    }
+
+    /**
+     * Resolves a skill root for read-side resource access. This is the only consumer of the
+     * per-context discovery cache; a cached miss falls back to a fresh scan.
+     */
+    private Optional<String> findResourceSkillRoot(String skillName, RuntimeContext ctx) {
+        if (skillName == null || skillName.isBlank()) {
+            return Optional.empty();
+        }
+        SelectedRoots selected = ctx.get(discoveryCacheKey, SelectedRoots.class);
+        if (selected != null) {
+            String cachedRoot = selected.byName.get(skillName);
+            if (cachedRoot != null) {
+                return Optional.of(cachedRoot);
+            }
+        }
+        return findExistingSkillRoot(skillName, ctx);
     }
 
     private static String manifestDirectory(String manifestPath) {
@@ -360,7 +375,7 @@ public class WorkspaceSkillRepository
         }
         RuntimeContext effectiveCtx = ctx != null ? ctx : RuntimeContext.empty();
         String skillRoot =
-                findExistingSkillRoot(skillName, effectiveCtx)
+                findResourceSkillRoot(skillName, effectiveCtx)
                         .orElseGet(() -> skillDirRelative(skillName));
         return new FilesystemSkillResources(filesystem, skillRoot, effectiveCtx);
     }
@@ -555,7 +570,8 @@ public class WorkspaceSkillRepository
 
     /**
      * Returns the relative skill root path for callers building sub-paths, including nested skills
-     * discovered in the supplied request context.
+     * discovered in the supplied request context. This always resolves against the current
+     * filesystem rather than reusing the read-side discovery cache.
      */
     public String resolveSkillRoot(String skillName, RuntimeContext context) {
         RuntimeContext ctx = context != null ? context : RuntimeContext.empty();

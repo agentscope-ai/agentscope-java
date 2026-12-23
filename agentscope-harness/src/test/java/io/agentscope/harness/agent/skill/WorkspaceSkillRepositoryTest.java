@@ -33,6 +33,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -305,6 +306,95 @@ class WorkspaceSkillRepositoryTest {
             assertTrue(Files.exists(first.resolve("SKILL.md")));
             assertEquals(Optional.of("from-a"), repo.resourcesFor("demo", ctx).read("marker.txt"));
             assertEquals("A description here.", repo.getSkill("demo", ctx).getDescription());
+        }
+
+        @Test
+        void saveFalseWithStaleEmptyContextPreservesSkillCreatedByAnotherContext()
+                throws IOException {
+            WorkspaceSkillRepository repo =
+                    new WorkspaceSkillRepository(fs, "skills", "test", true);
+            RuntimeContext staleContext = RuntimeContext.empty();
+            RuntimeContext writerContext = RuntimeContext.empty();
+
+            assertTrue(repo.getAllSkills(staleContext).isEmpty());
+
+            AgentSkill created =
+                    new AgentSkill(
+                            "demo",
+                            "Created by another context.",
+                            "# Created by B",
+                            Map.of("notes.txt", "resource-b"));
+            assertTrue(repo.save(List.of(created), false, writerContext));
+            String createdManifest = Files.readString(workspace.resolve("skills/demo/SKILL.md"));
+
+            AgentSkill staleWrite =
+                    new AgentSkill(
+                            "demo",
+                            "Stale context overwrite.",
+                            "# Stale overwrite",
+                            Map.of("notes.txt", "resource-a"));
+            assertFalse(repo.save(List.of(staleWrite), false, staleContext));
+
+            assertEquals(
+                    createdManifest, Files.readString(workspace.resolve("skills/demo/SKILL.md")));
+            assertEquals(
+                    "resource-b", Files.readString(workspace.resolve("skills/demo/notes.txt")));
+            assertEquals(
+                    "Created by another context.",
+                    repo.getSkill("demo", staleContext).getDescription());
+        }
+
+        @Test
+        void staleContextsResolveFreshRootsForAllReadAndMutationOperations() throws IOException {
+            Path first = workspace.resolve("skills/a/demo");
+            writeSkillAt("skills/a/demo", "A description here.", "# A");
+            writeResource("skills/a/demo/marker.txt", "from-a");
+            WorkspaceSkillRepository repo =
+                    new WorkspaceSkillRepository(fs, "skills", "test", true);
+
+            RuntimeContext readContext = RuntimeContext.empty();
+            RuntimeContext writeContext = RuntimeContext.empty();
+            RuntimeContext deleteFileContext = RuntimeContext.empty();
+            RuntimeContext deleteContext = RuntimeContext.empty();
+            RuntimeContext saveContext = RuntimeContext.empty();
+            for (RuntimeContext ctx :
+                    List.of(
+                            readContext,
+                            writeContext,
+                            deleteFileContext,
+                            deleteContext,
+                            saveContext)) {
+                assertEquals("A description here.", repo.getSkill("demo", ctx).getDescription());
+            }
+
+            Path last = workspace.resolve("skills/b/demo");
+            writeSkillAt("skills/b/demo", "B description here.", "# B");
+            writeResource("skills/b/demo/marker.txt", "from-b");
+
+            assertEquals("skills/b/demo", repo.resolveSkillRoot("demo", readContext));
+            assertTrue(repo.readSkillFile("demo", "SKILL.md", readContext).contains("# B"));
+
+            assertTrue(repo.writeSkillFile("demo", "note.txt", "target-b", writeContext));
+            assertTrue(Files.exists(last.resolve("note.txt")));
+            assertFalse(Files.exists(first.resolve("note.txt")));
+
+            assertTrue(repo.deleteSkillFile("demo", "marker.txt", deleteFileContext));
+            assertFalse(Files.exists(last.resolve("marker.txt")));
+            assertTrue(Files.exists(first.resolve("marker.txt")));
+
+            AgentSkill updated =
+                    new AgentSkill(
+                            "demo",
+                            "B updated description.",
+                            "# Updated B",
+                            Map.of("notes.txt", "updated-b"));
+            assertTrue(repo.save(List.of(updated), true, saveContext));
+            assertTrue(Files.readString(last.resolve("SKILL.md")).contains("# Updated B"));
+            assertTrue(Files.readString(first.resolve("SKILL.md")).contains("# A"));
+
+            assertTrue(repo.delete("demo", deleteContext));
+            assertFalse(Files.exists(last));
+            assertTrue(Files.exists(first.resolve("SKILL.md")));
         }
 
         @Test
