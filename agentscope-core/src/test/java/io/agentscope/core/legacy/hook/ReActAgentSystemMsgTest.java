@@ -21,27 +21,39 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentBase;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.HookEvent;
 import io.agentscope.core.hook.PreCallEvent;
 import io.agentscope.core.memory.InMemoryMemory;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.SystemMessage;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.middleware.AgentInput;
+import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -90,6 +102,235 @@ class ReActAgentSystemMsgTest {
                 .build();
     }
 
+    @Test
+    void requestInstructionsDoNotEnterHistoryOrReachNestedCalls() {
+        stubModelText("done");
+        List<String> childPrompts = new ArrayList<>();
+        ReActAgent child =
+                ReActAgent.builder()
+                        .name("child")
+                        .sysPrompt("child prompt")
+                        .model(mockModel)
+                        .hook(
+                                new Hook() {
+                                    @Override
+                                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                                        if (event instanceof PreCallEvent) {
+                                            childPrompts.add(
+                                                    event.getSystemMessage().getTextContent());
+                                        }
+                                        return Mono.just(event);
+                                    }
+                                })
+                        .build();
+        List<Msg> parentPrompts = new ArrayList<>();
+        ReActAgent parent =
+                ReActAgent.builder()
+                        .name("parent")
+                        .model(mockModel)
+                        .sysPrompt("parent prompt")
+                        .middleware(
+                                new MiddlewareBase() {
+                                    @Override
+                                    public Mono<String> onSystemPrompt(
+                                            Agent agent, RuntimeContext rc, String prompt) {
+                                        return Mono.just(prompt + " after middleware");
+                                    }
+
+                                    @Override
+                                    public Flux<AgentEvent> onAgent(
+                                            Agent agent,
+                                            RuntimeContext rc,
+                                            AgentInput input,
+                                            Function<AgentInput, Flux<AgentEvent>> next) {
+                                        return child.call(
+                                                        List.of(userMsg("middleware child input")))
+                                                .thenMany(next.apply(input));
+                                    }
+                                })
+                        .hook(
+                                new Hook() {
+                                    @Override
+                                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                                        if (event instanceof PreCallEvent preCall) {
+                                            parentPrompts.add(event.getSystemMessage());
+                                            return child.call(
+                                                            List.of(userMsg("child input")),
+                                                            preCall.getRuntimeContext())
+                                                    .thenReturn(event);
+                                        }
+                                        return Mono.just(event);
+                                    }
+                                })
+                        .build();
+        RuntimeContext context = RuntimeContext.empty();
+        SystemMessage instructions =
+                new SystemMessage(
+                        TextBlock.builder().text("First instruction").build(),
+                        TextBlock.builder().text("Second instruction").build());
+        parent.call(List.of(userMsg("first input")))
+                .contextWrite(ReActAgent.withRequestSystemMessage(instructions))
+                .contextWrite(c -> c.put(AgentBase.RUNTIME_CONTEXT_KEY, context))
+                .block(TIMEOUT);
+        parent.call(List.of(userMsg("second input"))).block(TIMEOUT);
+
+        assertEquals(
+                "parent prompt after middleware\nFirst instruction\nSecond instruction",
+                parentPrompts.get(0).getTextContent());
+        assertEquals("parent prompt after middleware", parentPrompts.get(1).getTextContent());
+        assertEquals(
+                List.of("child prompt", "child prompt", "child prompt", "child prompt"),
+                childPrompts);
+        assertNotNull(context.getAgentState());
+        assertEquals(
+                List.of("first input", "done", "second input", "done"),
+                parent.getAgentState().getContext().stream().map(Msg::getTextContent).toList());
+    }
+
+    @Test
+    void explicitParentContextDoesNotChangeImplicitMiddlewareChild() {
+        stubModelText("parent reply");
+        Model childModel = mock(Model.class);
+        when(childModel.getModelName()).thenReturn("child model");
+        when(childModel.stream(anyList(), any(), any()))
+                .thenReturn(
+                        Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("child reply")
+                                                                .build()))
+                                        .build()));
+        List<String> childPrompts = new ArrayList<>();
+        ReActAgent child =
+                ReActAgent.builder()
+                        .name("child")
+                        .model(childModel)
+                        .sysPrompt("child prompt")
+                        .hook(
+                                new Hook() {
+                                    @Override
+                                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                                        if (event instanceof PreCallEvent) {
+                                            childPrompts.add(
+                                                    event.getSystemMessage().getTextContent());
+                                        }
+                                        return Mono.just(event);
+                                    }
+                                })
+                        .build();
+        ReActAgent parent =
+                ReActAgent.builder()
+                        .name("parent")
+                        .model(mock(Model.class))
+                        .middleware(
+                                new MiddlewareBase() {
+                                    @Override
+                                    public Flux<AgentEvent> onAgent(
+                                            Agent agent,
+                                            RuntimeContext rc,
+                                            AgentInput input,
+                                            Function<AgentInput, Flux<AgentEvent>> next) {
+                                        return child.call(List.of(userMsg("child input")))
+                                                .thenMany(next.apply(input));
+                                    }
+                                })
+                        .build();
+        RuntimeContext explicit = RuntimeContext.empty();
+        explicit.put(Model.class, mockModel);
+        RuntimeContext ambient = RuntimeContext.empty();
+        parent.call(List.of(userMsg("parent input")), explicit)
+                .contextWrite(
+                        ReActAgent.withRequestSystemMessage(
+                                new SystemMessage("parent instructions")))
+                .contextWrite(c -> c.put(AgentBase.RUNTIME_CONTEXT_KEY, ambient))
+                .block(TIMEOUT);
+
+        assertEquals(List.of("child prompt"), childPrompts);
+        verify(childModel).stream(anyList(), any(), any());
+        verify(mockModel).stream(
+                argThat(
+                        messages ->
+                                messages.stream()
+                                        .filter(m -> m.getRole() == MsgRole.SYSTEM)
+                                        .map(Msg::getTextContent)
+                                        .toList()
+                                        .equals(List.of("parent instructions"))),
+                any(),
+                any());
+        assertNotNull(ambient.getAgentState());
+        assertEquals("child input", ambient.getAgentState().getContext().get(0).getTextContent());
+    }
+
+    @Test
+    void nestedCallsCannotReuseAnAncestorsInstructions() {
+        stubModelText("done");
+        RuntimeContext outer = RuntimeContext.empty();
+        RuntimeContext middle = RuntimeContext.empty();
+        ReActAgent leaf =
+                ReActAgent.builder().name("leaf").model(mockModel).sysPrompt("leaf prompt").build();
+        ReActAgent child =
+                wrappingAgent("child", leaf, RuntimeContext.builder(outer).build(), null);
+        ReActAgent parent =
+                wrappingAgent("parent", child, middle, new SystemMessage("middle instructions"));
+        parent.call(List.of(userMsg("parent")))
+                .contextWrite(
+                        ReActAgent.withRequestSystemMessage(
+                                new SystemMessage("outer instructions")))
+                .contextWrite(c -> c.put(AgentBase.RUNTIME_CONTEXT_KEY, outer))
+                .block(TIMEOUT);
+
+        verify(mockModel).stream(
+                argThat(messages -> messages.get(0).getTextContent().equals("leaf prompt")),
+                any(),
+                any());
+        verify(mockModel).stream(
+                argThat(messages -> messages.get(0).getTextContent().equals("middle instructions")),
+                any(),
+                any());
+        verify(mockModel).stream(
+                argThat(messages -> messages.get(0).getTextContent().equals("outer instructions")),
+                any(),
+                any());
+    }
+
+    private ReActAgent wrappingAgent(
+            String name,
+            ReActAgent child,
+            RuntimeContext childContext,
+            SystemMessage childInstructions) {
+        return ReActAgent.builder()
+                .name(name)
+                .model(mockModel)
+                .middleware(
+                        new MiddlewareBase() {
+                            @Override
+                            public Flux<AgentEvent> onAgent(
+                                    Agent agent,
+                                    RuntimeContext rc,
+                                    AgentInput input,
+                                    Function<AgentInput, Flux<AgentEvent>> next) {
+                                Mono<Msg> call =
+                                        child.call(List.of(userMsg("child")))
+                                                .contextWrite(
+                                                        c ->
+                                                                c.put(
+                                                                        AgentBase
+                                                                                .RUNTIME_CONTEXT_KEY,
+                                                                        childContext));
+                                if (childInstructions != null) {
+                                    call =
+                                            call.contextWrite(
+                                                    ReActAgent.withRequestSystemMessage(
+                                                            childInstructions));
+                                }
+                                return call.thenMany(next.apply(input));
+                            }
+                        })
+                .build();
+    }
+
     // =========================================================================
 
     @Nested
@@ -130,9 +371,10 @@ class ReActAgentSystemMsgTest {
                     "systemMsg should contain sysPrompt text");
         }
 
-        @Test
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
         @DisplayName("agent with empty sysPrompt seeds null systemMsg")
-        void emptySysPrompt_seedsNullSystemMsg() {
+        void emptySysPrompt_seedsNullSystemMsg(boolean emptyInstructionBlocks) {
             AtomicReference<Msg> capturedSysMsg =
                     new AtomicReference<>(
                             Msg.builder()
@@ -158,12 +400,18 @@ class ReActAgentSystemMsgTest {
                                     })
                             .build();
 
-            agent.call(List.of(userMsg("hello"))).block(TIMEOUT);
+            Mono<Msg> call = agent.call(List.of(userMsg("hello")));
+            if (emptyInstructionBlocks) {
+                call =
+                        call.contextWrite(
+                                ReActAgent.withRequestSystemMessage(new SystemMessage(List.of())));
+            }
+            call.block(TIMEOUT);
 
             // Without sysPrompt, the seed is null
             assertTrue(
-                    capturedSysMsg.get() == null || capturedSysMsg.get().getTextContent().isBlank(),
-                    "Expected null or blank systemMsg when sysPrompt is empty");
+                    capturedSysMsg.get() == null,
+                    "No system message when there are no instructions");
         }
     }
 
