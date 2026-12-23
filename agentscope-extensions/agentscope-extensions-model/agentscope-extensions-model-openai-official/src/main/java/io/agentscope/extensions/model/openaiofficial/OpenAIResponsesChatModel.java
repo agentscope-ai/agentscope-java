@@ -23,7 +23,6 @@ import com.openai.errors.OpenAIServiceException;
 import com.openai.models.responses.Response;
 import com.openai.models.responses.ResponseCreateParams;
 import com.openai.models.responses.ResponseInputItem;
-import com.openai.models.responses.ResponseStreamEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
@@ -163,37 +162,45 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
 
     private Flux<ChatResponse> buildNonStreamingFlux(
             ResponseCreateParams params, String modelName) {
-        return Flux.defer(
+        return ModelUtils.fromBlockingCallable(
                         () -> {
                             Instant start = Instant.now();
-                            try {
-                                Response response = client.responses().create(params);
-                                return Flux.just(
-                                        ResponsesResponseParser.parse(response, modelName, start));
-                            } catch (RuntimeException e) {
-                                return Flux.error(OpenAIErrorTranslator.translate(e, modelName));
-                            }
+                            Response response = client.responses().create(params);
+                            return Objects.requireNonNull(
+                                    ResponsesResponseParser.parse(response, modelName, start));
                         })
-                .subscribeOn(ModelSchedulers.requests());
+                .onErrorMap(
+                        RuntimeException.class, e -> OpenAIErrorTranslator.translate(e, modelName))
+                .flux();
     }
 
     private Flux<ChatResponse> buildStreamingFlux(ResponseCreateParams params, String modelName) {
         return Flux.defer(
                         () -> {
                             Instant start = Instant.now();
-                            StreamResponse<ResponseStreamEvent> streamResponse = null;
-                            try {
-                                streamResponse = client.responses().createStreaming(params);
-                                return ResponsesStreamingAssembler.assemble(
-                                        streamResponse, modelName, start);
-                            } catch (RuntimeException e) {
-                                if (streamResponse != null) {
-                                    ResponsesStreamingAssembler.closeQuietly(streamResponse);
-                                }
-                                return Flux.error(OpenAIErrorTranslator.translate(e, modelName));
-                            }
+                            return ModelUtils.fromBlockingCallable(
+                                            () -> client.responses().createStreaming(params),
+                                            ModelSchedulers.streams())
+                                    .onErrorMap(
+                                            RuntimeException.class,
+                                            e -> OpenAIErrorTranslator.translate(e, modelName))
+                                    .flatMapMany(
+                                            stream -> {
+                                                try {
+                                                    return ResponsesStreamingAssembler.assemble(
+                                                            stream, modelName, start);
+                                                } catch (RuntimeException e) {
+                                                    ResponsesStreamingAssembler.closeQuietly(
+                                                            stream);
+                                                    return Flux.error(
+                                                            OpenAIErrorTranslator.translate(
+                                                                    e, modelName));
+                                                }
+                                            })
+                                    .doOnDiscard(
+                                            StreamResponse.class,
+                                            ResponsesStreamingAssembler::closeQuietly);
                         })
-                .subscribeOn(ModelSchedulers.streams())
                 .publishOn(ModelSchedulers.responses(), 32);
     }
 

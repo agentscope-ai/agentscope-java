@@ -21,7 +21,6 @@ import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
-import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
@@ -38,6 +37,7 @@ import io.agentscope.extensions.model.ollama.formatter.OllamaMultiAgentFormatter
 import io.agentscope.extensions.model.ollama.options.OllamaOptions;
 import java.time.Instant;
 import java.util.List;
+import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -251,18 +251,14 @@ public class OllamaChatModel extends ChatModelBase {
                             });
         } else {
             responseFlux =
-                    Flux.defer(
+                    ModelUtils.fromBlockingCallable(
                                     () -> {
                                         Instant startTime = Instant.now();
-                                        try {
-                                            OllamaResponse response = httpClient.chat(request);
-                                            return Flux.just(
-                                                    formatter.parseResponse(response, startTime));
-                                        } catch (Exception e) {
-                                            return Flux.error(e);
-                                        }
+                                        OllamaResponse response = httpClient.chat(request);
+                                        return Objects.requireNonNull(
+                                                formatter.parseResponse(response, startTime));
                                     })
-                            .subscribeOn(ModelSchedulers.requests());
+                            .flux();
         }
 
         return responseFlux.transform(
