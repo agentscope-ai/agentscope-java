@@ -673,10 +673,8 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                                     f ->
                                             "- "
                                                     + (workspace == null
-                                                                    ? f
-                                                                    : workspace.relativize(f))
-                                                            .toString()
-                                                            .replace('\\', '/'))
+                                                            ? f.toString().replace('\\', '/')
+                                                            : workspace.relativize(f).toString()))
                             .collect(Collectors.joining("\n")));
             sb.append("\n");
         }
