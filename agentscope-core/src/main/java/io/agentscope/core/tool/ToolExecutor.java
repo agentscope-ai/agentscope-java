@@ -23,6 +23,7 @@ import io.agentscope.core.journal.JournalException;
 import io.agentscope.core.message.ToolErrorKind;
 import io.agentscope.core.message.ToolErrorMetadata;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.observation.ActionObservationException;
@@ -443,7 +444,13 @@ class ToolExecutor {
                                     toolCall,
                                     mergedInput,
                                     tool.isReturnDirect())
-                            .then(Mono.defer(() -> invokeTool(tool, executionParam))),
+                            .then(
+                                    Mono.defer(
+                                            () ->
+                                                    invokeTool(
+                                                            tool,
+                                                            executionParam,
+                                                            executionCallback))),
                     toolCall,
                     param.isPropagateErrors());
         }
@@ -471,7 +478,8 @@ class ToolExecutor {
                                                                 ToolCallParam.builder(
                                                                                 executionParam)
                                                                         .input(iv.input())
-                                                                        .build())));
+                                                                        .build(),
+                                                                executionCallback)));
         return applyResultErrorMapping(
                         Mono.defer(
                                 () ->
@@ -497,11 +505,26 @@ class ToolExecutor {
                                         : result);
     }
 
-    private Mono<ToolResultBlock> invokeTool(AgentTool tool, ToolCallParam param) {
+    private Mono<ToolResultBlock> invokeTool(
+            AgentTool tool, ToolCallParam param, ToolExecutionCallback callback) {
         if (config.getBeforeToolCall() != null) {
             config.getBeforeToolCall().accept(param);
         }
+        // Dispatch logging, interceptors and the final check may all have waited.
+        if (callback != null && callback.isInterrupted()) {
+            // The tool body was never entered. Its outcome is known, whereas
+            // interrupting an already dispatched tool requires reconciliation.
+            return interruptedBeforeInvocation(param.getToolUseBlock(), ToolResultState.ERROR);
+        }
         return tool.callAsync(param);
+    }
+
+    private static Mono<ToolResultBlock> interruptedBeforeInvocation(
+            ToolUseBlock call, ToolResultState state) {
+        return Mono.just(
+                ToolResultBlock.error(call.getId(), "Interrupted before tool invocation")
+                        .withIdAndName(call.getId(), call.getName())
+                        .withState(state));
     }
 
     /**
@@ -691,20 +714,27 @@ class ToolExecutor {
 
         Function<ToolUseBlock, Mono<ToolResultBlock>> execute =
                 toolCall ->
-                        executeWithInfrastructure(
-                                        toolCall,
-                                        executionConfig,
-                                        agent,
-                                        agentRuntimeContext,
-                                        requestConfig,
-                                        executionCallback)
-                                // Both hooks sit outside the retry wrapper inside
-                                // executeWithInfrastructure, so one logical invocation fires
-                                // onStart/onResult exactly once even across retries.
-                                .doOnSubscribe(
-                                        s -> {
-                                            if (executionCallback != null)
+                        Mono.defer(
+                                        () -> {
+                                            // Publish the start before subscribing to the dispatch
+                                            // journal.
+                                            // The listener may cancel or interrupt synchronously.
+                                            if (executionCallback != null) {
                                                 executionCallback.onStart(toolCall);
+                                                if (executionCallback.isInterrupted()) {
+                                                    // A batch error would cancel dispatched
+                                                    // siblings before they can record outcomes.
+                                                    return interruptedBeforeInvocation(
+                                                            toolCall, ToolResultState.INTERRUPTED);
+                                                }
+                                            }
+                                            return executeWithInfrastructure(
+                                                    toolCall,
+                                                    executionConfig,
+                                                    agent,
+                                                    agentRuntimeContext,
+                                                    requestConfig,
+                                                    executionCallback);
                                         })
                                 .doOnNext(
                                         result -> {

@@ -100,16 +100,21 @@ public final class MessageUtils {
      * @return the last matching message, or {@code null} if none exists
      */
     public static Msg lastMessageByRole(List<Msg> messages, MsgRole role) {
+        int index = lastMessageIndexByRole(messages, role);
+        return index < 0 ? null : messages.get(index);
+    }
+
+    private static int lastMessageIndexByRole(List<Msg> messages, MsgRole role) {
         if (messages == null || messages.isEmpty()) {
-            return null;
+            return -1;
         }
         for (int i = messages.size() - 1; i >= 0; i--) {
             Msg msg = messages.get(i);
             if (msg != null && msg.getRole() == role) {
-                return msg;
+                return i;
             }
         }
-        return null;
+        return -1;
     }
 
     /**
@@ -192,28 +197,34 @@ public final class MessageUtils {
         return false;
     }
 
+    // Tool IDs can repeat across rounds. Include the assistant message for inline results.
+    private static List<Msg> latestToolRound(List<Msg> messages) {
+        int index = lastMessageIndexByRole(messages, MsgRole.ASSISTANT);
+        return index < 0 ? List.of() : messages.subList(index, messages.size());
+    }
+
     /**
      * Returns the IDs of local tool calls in the last assistant message that do not yet have a
-     * matching tool result anywhere in the conversation. Server tools are executed by the provider
+     * matching tool result in this round. Server tools are executed by the provider
      * and must not enter local execution or pending-tool recovery.
      *
      * @param messages the conversation messages
      * @return the pending tool-call IDs
      */
     public static Set<String> pendingToolUseIds(List<Msg> messages) {
-        Msg lastAssistant = lastAssistantMessage(messages);
-        if (lastAssistant == null || !lastAssistant.hasContentBlocks(ToolUseBlock.class)) {
+        List<Msg> round = latestToolRound(messages);
+        if (round.isEmpty() || !round.get(0).hasContentBlocks(ToolUseBlock.class)) {
             return Set.of();
         }
 
         Set<String> existingResultIds =
-                messages.stream()
+                round.stream()
                         .filter(Objects::nonNull)
                         .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
                         .map(ToolResultBlock::getId)
                         .collect(Collectors.toSet());
 
-        return lastAssistant.getContentBlocks(ToolUseBlock.class).stream()
+        return round.get(0).getContentBlocks(ToolUseBlock.class).stream()
                 .filter(toolUse -> !toolUse.isServerTool())
                 .map(ToolUseBlock::getId)
                 .filter(id -> !existingResultIds.contains(id))
@@ -250,7 +261,7 @@ public final class MessageUtils {
     }
 
     /**
-     * Returns whether every supplied tool call has a DENIED result in the conversation.
+     * Returns whether every supplied tool call has a DENIED result in the latest tool round.
      *
      * @param messages the conversation messages
      * @param toolCalls the tool calls to inspect
@@ -263,7 +274,7 @@ public final class MessageUtils {
         Set<String> toolIds =
                 toolCalls.stream().map(ToolUseBlock::getId).collect(Collectors.toSet());
         Map<String, ToolResultState> resultStates = new HashMap<>();
-        for (Msg message : messages) {
+        for (Msg message : latestToolRound(messages)) {
             if (message == null) {
                 continue;
             }
