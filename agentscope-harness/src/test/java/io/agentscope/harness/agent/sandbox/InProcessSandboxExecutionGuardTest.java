@@ -51,6 +51,13 @@ class InProcessSandboxExecutionGuardTest {
     }
 
     @Test
+    void maximumWaiterLimitStillAllowsAnUncontendedLease() throws Exception {
+        var guard = new InProcessSandboxExecutionGuard(Duration.ofSeconds(1), Integer.MAX_VALUE);
+        guard.tryEnter(key("first")).close();
+        assertEquals(0, guard.trackedSlots());
+    }
+
+    @Test
     void defaultWaitIsBoundedAndUnboundedWaitRequiresExplicitNull() {
         assertEquals(
                 InProcessSandboxExecutionGuard.DEFAULT_WAIT_TIMEOUT,

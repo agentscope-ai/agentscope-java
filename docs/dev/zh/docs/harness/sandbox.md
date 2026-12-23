@@ -57,6 +57,8 @@ agent.call(msg, RuntimeContext.builder()
 
 同级调用共享同一个状态槽时会排队等待。嵌套调用通过同一个进程内执行保护器申请祖先调用仍持有的状态槽时，会立即抛出 `SandboxReentrantExecutionException`。
 
+默认的进程内执行保护器允许每个隔离键最多有 8 个调用排队。超出该限制的同键调用会收到 `SandboxExecutionQueueFullException`。当调用因某个键繁忙而等待时，Harness 可以使用数量受限的备用线程处理其他键的申请。
+
 **USER 降级逻辑：** 当 `IsolationScope.USER` 生效（不管是默认还是显式设置），但 `RuntimeContext.userId` 缺失时，框架自动降级为按 `sessionId` 隔离。不需要额外处理 userId 为空的情况——沙箱会优雅降级。
 
 ## 跨调用保留沙箱

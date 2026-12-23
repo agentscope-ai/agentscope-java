@@ -112,6 +112,7 @@ import io.agentscope.harness.agent.middleware.TeamsMiddleware;
 import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
 import io.agentscope.harness.agent.middleware.WorkspaceContextMiddleware;
 import io.agentscope.harness.agent.observation.StateStoreActionObserver;
+import io.agentscope.harness.agent.sandbox.InProcessSandboxExecutionGuard;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.sandbox.SandboxExecutionGuard;
 import io.agentscope.harness.agent.sandbox.SandboxManager;
@@ -164,7 +165,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -173,7 +177,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
 /**
@@ -1216,25 +1219,31 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     // ==================== Call/stream wrappers ====================
 
-    /**
-     * Dedicated scheduler for the blocking guard acquire, kept separate from {@link
-     * Schedulers#boundedElastic()} on purpose. The guard's {@code semaphore.acquire()} can park a
-     * thread for the entire duration of a same-slot peer call (issue #2800); if those long-parked
-     * waiters shared the pool that runs the holder's release, they could consume its whole thread
-     * cap and the release that frees the permit would queue behind them forever — a starvation
-     * deadlock. Releasing stays on {@code boundedElastic}, so it can always make progress and wake a
-     * waiter here. Daemon threads, shared JVM-wide like {@code boundedElastic}, so no disposal.
-     */
-    private static final Scheduler SANDBOX_ACQUIRE_SCHEDULER =
-            Schedulers.newBoundedElastic(
-                    Schedulers.DEFAULT_BOUNDED_ELASTIC_SIZE,
-                    Schedulers.DEFAULT_BOUNDED_ELASTIC_QUEUESIZE,
-                    "as-sandbox-acquire",
-                    60,
-                    true);
+    // Keep releases on boundedElastic. A parked guard can yield its worker to
+    // an independent session without creating a thread for every queued call.
+    private static final ForkJoinPool SANDBOX_ACQUIRE_POOL =
+            sandboxAcquirePool(Schedulers.DEFAULT_BOUNDED_ELASTIC_SIZE);
+
+    static ForkJoinPool sandboxAcquirePool(int parallelism) {
+        return new ForkJoinPool(
+                parallelism,
+                pool -> {
+                    var worker = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool);
+                    worker.setName("as-sandbox-acquire-" + worker.getPoolIndex());
+                    return worker;
+                },
+                null,
+                true,
+                parallelism,
+                parallelism + InProcessSandboxExecutionGuard.MAX_WAITERS_PER_KEY,
+                1,
+                null,
+                60,
+                TimeUnit.SECONDS);
+    }
 
     /**
-     * Acquires the sandbox for {@code effective} on {@link #SANDBOX_ACQUIRE_SCHEDULER}, returning
+     * Acquires the sandbox for {@code effective} on {@link #SANDBOX_ACQUIRE_POOL}, returning
      * the same context as the reactive resource. The guard's {@code semaphore.acquire()} can block
      * for the entire duration of a same-slot peer call (issue #2800), so it must never run on the
      * subscriber's thread — a shared event loop there would stall unrelated sessions. Used as the
@@ -1265,7 +1274,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     }
 
     /**
-     * Runs the (potentially blocking) {@code acquire} on {@link #SANDBOX_ACQUIRE_SCHEDULER} and
+     * Runs the (potentially blocking) {@code acquire} on {@link #SANDBOX_ACQUIRE_POOL} and
      * yields {@code ctx} as the reactive resource. Package-private so a test can inject an arbitrary
      * blocking action and assert it never runs on the subscriber's thread.
      */
@@ -1280,56 +1289,58 @@ public class HarnessAgent implements Agent, AutoCloseable {
      * never clean it up (issue #2800). Package-private so a test can assert the compensation fires
      * on cancel-during-acquire.
      *
-     * <p>{@code doOnDiscard} cannot cover this: a {@link Mono#fromCallable} value produced after
-     * cancellation is dropped without routing through the discard hook. Cancel and acquire land on
-     * different threads (the cancelling subscriber vs. {@link #SANDBOX_ACQUIRE_SCHEDULER}), so the
-     * two events are reconciled through a 2-bit state: bit 0 = acquire finished (permit taken,
-     * result bound), bit 1 = cancelled. Whichever side sets its bit <em>second</em> observes the
-     * other's bit already set and schedules the release exactly once, after acquire has finished
-     * binding its result. On the normal path the supplier completes rather than cancels, so bit 1
-     * is never set and cleanup flows through {@code usingWhen} as usual.
+     * <p>ForkJoinTask cancellation does not interrupt a parked worker. Wrap the
+     * acquire in a FutureTask to interrupt the wait. If a client ignores that
+     * interrupt, the second of completion and cancellation releases the binding.
      */
     static Mono<RuntimeContext> acquireOffThread(
             RuntimeContext ctx, Runnable acquire, Consumer<RuntimeContext> releaseOnCancel) {
-        AtomicInteger state = new AtomicInteger(0);
-        Runnable compensate =
-                () ->
-                        releaseOffThread(() -> releaseOnCancel.accept(ctx))
-                                .subscribe(
-                                        ignored -> {},
-                                        error ->
-                                                log.warn(
-                                                        "[harness] Failed to release sandbox after"
-                                                                + " cancelled acquire: {}",
-                                                        error.getMessage(),
-                                                        error));
-        return Mono.fromCallable(
-                        () -> {
-                            acquire.run();
-                            // Acquire done: publish bit 0. If a cancel already set bit 1 while we
-                            // were acquiring, this resource will never reach usingWhen — release
-                            // it.
-                            if ((state.getAndUpdate(v -> v | 0b01) & 0b10) != 0) {
-                                compensate.run();
-                            }
-                            return ctx;
-                        })
-                .subscribeOn(SANDBOX_ACQUIRE_SCHEDULER)
-                .doOnCancel(
-                        () -> {
-                            // Cancel: publish bit 1. If acquire already set bit 0, the resource is
-                            // now orphaned (usingWhen registered no cleanup for it) — release it.
-                            if ((state.getAndUpdate(v -> v | 0b10) & 0b01) != 0) {
-                                compensate.run();
-                            }
-                        });
+        return Mono.create(
+                sink -> {
+                    AtomicBoolean completedOrCancelled = new AtomicBoolean();
+                    Runnable compensate =
+                            () ->
+                                    releaseOffThread(() -> releaseOnCancel.accept(ctx))
+                                            .subscribe(
+                                                    ignored -> {},
+                                                    error ->
+                                                            log.warn(
+                                                                    "[harness] Failed to release"
+                                                                        + " sandbox after cancelled"
+                                                                        + " acquire",
+                                                                    error));
+                    var task =
+                            new FutureTask<Void>(
+                                    () -> {
+                                        try {
+                                            acquire.run();
+                                        } catch (Throwable error) {
+                                            sink.error(error);
+                                            return;
+                                        }
+                                        if (completedOrCancelled.getAndSet(true)) {
+                                            compensate.run();
+                                        } else {
+                                            sink.success(ctx);
+                                        }
+                                    },
+                                    null);
+                    sink.onCancel(
+                            () -> {
+                                task.cancel(true);
+                                if (completedOrCancelled.getAndSet(true)) {
+                                    compensate.run();
+                                }
+                            });
+                    SANDBOX_ACQUIRE_POOL.execute(task);
+                });
     }
 
     /**
      * Releases the sandbox on a boundedElastic thread. Persist + container stop + {@code
      * lease.close()} are all blocking, so like {@link #acquireSandboxOffThread} they must stay off
      * the subscriber's thread. Runs on {@code boundedElastic} rather than {@link
-     * #SANDBOX_ACQUIRE_SCHEDULER} so it can never be starved by the acquire waiters it must wake.
+     * #SANDBOX_ACQUIRE_POOL} so it can never be starved by the acquire waiters it must wake.
      * {@code usingWhen} invokes this on complete, error and cancel alike, so the guard lease is
      * always released.
      */

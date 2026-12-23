@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.sandbox;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -108,23 +109,39 @@ public final class InProcessSandboxExecutionGuard implements SandboxExecutionGua
                         key,
                         (k, existing) -> {
                             Slot s = existing != null ? existing : new Slot();
-                            if (s.refs >= maxWaitersPerKey + 1) {
+                            if (s.refs > maxWaitersPerKey) {
                                 throw new SandboxExecutionQueueFullException(key, maxWaitersPerKey);
                             }
                             s.refs++;
                             return s;
                         });
         try {
-            if (waitTimeout == null) {
-                slot.semaphore.acquire();
-            } else if (!slot.semaphore.tryAcquire(waitTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
-                // Timed out — drop the reference we just registered before surfacing the failure.
-                int waiting = Math.max(0, slot.semaphore.getQueueLength() - 1);
-                decrementRef(key);
-                throw new SandboxExecutionTimeoutException(key, waitTimeout, waiting);
+            // A zero-duration timed acquire respects FIFO order and interruption.
+            if (!slot.semaphore.tryAcquire(0, TimeUnit.NANOSECONDS)) {
+                ForkJoinPool.managedBlock(
+                        new ForkJoinPool.ManagedBlocker() {
+                            private boolean acquired;
+
+                            @Override
+                            public boolean isReleasable() {
+                                return acquired;
+                            }
+
+                            @Override
+                            public boolean block() throws InterruptedException {
+                                if (waitTimeout == null) {
+                                    slot.semaphore.acquire();
+                                } else if (!slot.semaphore.tryAcquire(
+                                        waitTimeout.toNanos(), TimeUnit.NANOSECONDS)) {
+                                    throw new SandboxExecutionTimeoutException(
+                                            key, waitTimeout, slot.semaphore.getQueueLength());
+                                }
+                                acquired = true;
+                                return true;
+                            }
+                        });
             }
-        } catch (InterruptedException e) {
-            // We never obtained the permit — drop the reference we just registered.
+        } catch (InterruptedException | RuntimeException e) {
             decrementRef(key);
             throw e;
         }

@@ -19,9 +19,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.sandbox.SandboxExecutionGuard;
+import io.agentscope.harness.agent.sandbox.SandboxIsolationKey;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -45,7 +49,64 @@ class HarnessAgentSandboxOffThreadTest {
 
     @Test
     @Timeout(10)
-    void acquireBlocksOnBoundedElasticAndSparesTheSubscriberThread() throws Exception {
+    void waitingForASlotDoesNotBlockAnIndependentSession() throws Exception {
+        var guard = SandboxExecutionGuard.inProcess(Duration.ofSeconds(5));
+        var session = RuntimeContext.builder().sessionId("busy").build();
+        var busy =
+                SandboxIsolationKey.resolve(IsolationScope.SESSION, session, "demo").orElseThrow();
+        var started = new CountDownLatch(1);
+        var pool = HarnessAgent.sandboxAcquirePool(1);
+        try {
+            Future<?> waiting;
+            try (var holder = guard.tryEnter(busy)) {
+                waiting =
+                        pool.submit(
+                                () -> {
+                                    started.countDown();
+                                    guard.tryEnter(busy).close();
+                                    return null;
+                                });
+                assertTrue(started.await(2, TimeUnit.SECONDS));
+                pool.submit(() -> {}).get(2, TimeUnit.SECONDS);
+                assertFalse(waiting.isDone());
+            }
+            waiting.get(2, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void cancellingAParkedAcquireInterruptsTheWorker() throws Exception {
+        var started = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var task =
+                HarnessAgent.acquireOffThread(
+                                RuntimeContext.empty(),
+                                () -> {
+                                    started.countDown();
+                                    try {
+                                        release.await();
+                                    } catch (InterruptedException expected) {
+                                        interrupted.countDown();
+                                        Thread.currentThread().interrupt();
+                                    }
+                                })
+                        .subscribe();
+        try {
+            assertTrue(started.await(2, TimeUnit.SECONDS));
+            task.dispose();
+            assertTrue(interrupted.await(2, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void acquireUsesDedicatedPoolAndSparesTheSubscriberThread() throws Exception {
         // A single-thread pool stands in for a shared event loop: if the acquire ran here and
         // blocked, the whole "event loop" would be wedged and unrelated work could not proceed.
         ExecutorService eventLoop =
@@ -71,7 +132,7 @@ class HarnessAgentSandboxOffThreadTest {
                                 }
                             });
 
-            // Subscribe from the "event loop" thread. subscribeOn(boundedElastic) must hand the
+            // Subscribe from the "event loop" thread. The acquire pool must take the
             // blocking work off, so submitting the subscribe returns promptly even while it blocks.
             eventLoop
                     .submit(() -> mono.subscribe(r -> onNext.countDown()))
