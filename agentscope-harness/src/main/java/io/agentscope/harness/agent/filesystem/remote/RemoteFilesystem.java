@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.filesystem.remote;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.WorkspaceGlob;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileData;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -36,13 +37,13 @@ import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileSystems;
-import java.nio.file.Path;
-import java.nio.file.PathMatcher;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -197,7 +198,7 @@ public class RemoteFilesystem implements AbstractFilesystem {
                 && namespace.equals(getNamespace(RuntimeContext.empty()))) {
             return;
         }
-        String key = scopeKey(namespace);
+        String key = taskScopeItemKey(namespace);
         store.put(
                 taskScopeNamespace(agentId),
                 key,
@@ -216,8 +217,10 @@ public class RemoteFilesystem implements AbstractFilesystem {
      */
     public List<RuntimeContext> taskMaintenanceContexts(String agentId) {
         List<RuntimeContext> contexts = new ArrayList<>();
+        Set<List<String>> visited = new LinkedHashSet<>();
         if (acceptsContext.test(RuntimeContext.empty())) {
             contexts.add(RuntimeContext.empty());
+            visited.add(getNamespace(RuntimeContext.empty()));
         }
         final int pageSize = 64;
         for (int offset = 0; ; offset += pageSize) {
@@ -230,8 +233,11 @@ public class RemoteFilesystem implements AbstractFilesystem {
                                 .sessionId((String) value.get("sessionId"))
                                 .build();
                 // Ignore entries from incompatible namespace factories/configurations.
-                if (acceptsContext.test(rc) && getNamespace(rc).equals(value.get("namespace"))) {
-                    contexts.add(rc);
+                if (acceptsContext.test(rc)) {
+                    List<String> namespace = getNamespace(rc);
+                    if (namespace.equals(value.get("namespace")) && visited.add(namespace)) {
+                        contexts.add(rc);
+                    }
                 }
             }
             if (page.size() < pageSize) {
@@ -256,6 +262,23 @@ public class RemoteFilesystem implements AbstractFilesystem {
                                         .withoutPadding()
                                         .encodeToString(segment.getBytes(StandardCharsets.UTF_8)))
                 .collect(java.util.stream.Collectors.joining("."));
+    }
+
+    private static String taskScopeItemKey(List<String> namespace) {
+        String key = scopeKey(namespace);
+        if (key.length() <= 255) {
+            return key;
+        }
+        try {
+            // Registry values already contain the full routing namespace and identity.
+            return "sha256:"
+                    + HexFormat.of()
+                            .formatHex(
+                                    MessageDigest.getInstance("SHA-256")
+                                            .digest(key.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 unavailable", impossible);
+        }
     }
 
     /**
@@ -481,15 +504,10 @@ public class RemoteFilesystem implements AbstractFilesystem {
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
         String normalizedPath = normalizePath(path);
 
-        PathMatcher globMatcher = null;
-        PathMatcher directGlobMatcher = null;
-        if (glob != null && !glob.isBlank()) {
-            globMatcher = FileSystems.getDefault().getPathMatcher("glob:" + glob);
-            // "**/" needs a separator to match, so a recursive glob never sees the top level;
-            // the second matcher covers those files.
-            String direct = glob.startsWith("**/") ? glob.substring(3) : glob;
-            directGlobMatcher = FileSystems.getDefault().getPathMatcher("glob:" + direct);
-        }
+        var globMatcher =
+                glob == null || glob.isBlank()
+                        ? null
+                        : WorkspaceGlob.basename(glob, usesLegacyKeys());
 
         // A path may name a file, a directory, or both; `path` is documented as
         // "directory or file", so the exact key is a candidate even when the prefix scan
@@ -507,8 +525,7 @@ public class RemoteFilesystem implements AbstractFilesystem {
             }
             if (globMatcher != null) {
                 String fileName = key.contains("/") ? key.substring(key.lastIndexOf('/') + 1) : key;
-                if (!globMatcher.matches(java.nio.file.Path.of(fileName))
-                        && !directGlobMatcher.matches(java.nio.file.Path.of(fileName))) {
+                if (!globMatcher.test(fileName)) {
                     continue;
                 }
             }
@@ -537,28 +554,12 @@ public class RemoteFilesystem implements AbstractFilesystem {
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
         String normalizedPath = normalizePath(path);
-        String effectivePattern = pattern.startsWith("/") ? pattern.substring(1) : pattern;
+        String effectivePattern = WorkspaceGlob.relativePattern(pattern);
 
-        PathMatcher matcher =
-                FileSystems.getDefault()
-                        .getPathMatcher(
-                                "glob:"
-                                        + (effectivePattern.startsWith("**")
-                                                ? effectivePattern
-                                                : "**/" + effectivePattern));
-        // Java NIO requires a path separator for patterns that start with "**/", so the
-        // recursive matcher does not match files located directly in the search root. Strip the
-        // recursive prefix for a second matcher that covers those root-level files.
-        String directPattern;
-        if (effectivePattern.startsWith("**/")) {
-            directPattern = effectivePattern.substring(3);
-        } else if (effectivePattern.equals("**")) {
-            directPattern = "*";
-        } else {
-            directPattern = effectivePattern;
-        }
-        PathMatcher directMatcher =
-                FileSystems.getDefault().getPathMatcher("glob:" + directPattern);
+        var matcher =
+                usesLegacyKeys() || WorkspaceGlob.replayMatching()
+                        ? WorkspaceGlob.replay(effectivePattern, true)
+                        : WorkspaceGlob.recursive(effectivePattern);
 
         List<String> matched = new ArrayList<>();
         for (String key : listAllKeys(runtimeContext, normalizedPath)) {
@@ -569,8 +570,7 @@ public class RemoteFilesystem implements AbstractFilesystem {
             if (relativePath == null || relativePath.isEmpty()) {
                 continue;
             }
-            if (matcher.matches(Path.of(relativePath))
-                    || directMatcher.matches(Path.of(relativePath))) {
+            if (matcher.test(relativePath)) {
                 matched.add(key);
             }
         }

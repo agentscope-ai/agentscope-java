@@ -33,6 +33,8 @@ import io.agentscope.harness.agent.filesystem.model.FileData;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.sandbox.Sandbox;
@@ -135,21 +137,55 @@ class WorkspaceContextMiddlewareSandboxPromptTest {
     @ParameterizedTest
     @ValueSource(strings = {"knowledge/actions.md", "knowledge\\actions.md"})
     void remoteKnowledgeCatalogUsesPortablePaths(String backendPath) {
-        WorkspaceManager wm = mock(WorkspaceManager.class);
         var filesystem = mockSandboxFilesystem();
-        when(wm.getFilesystem()).thenReturn(filesystem);
-        when(wm.readAgentsMd(any())).thenReturn("");
-        when(wm.readMemoryMd(any())).thenReturn("");
-        when(wm.readKnowledgeMd(any())).thenReturn("");
-        Path file = mock(Path.class);
-        when(file.toString()).thenReturn(backendPath);
-        when(wm.listKnowledgeFiles(any())).thenReturn(List.of(file));
+        when(filesystem.glob(any(), anyString(), anyString()))
+                .thenReturn(GlobResult.success(List.of(FileInfo.ofFile(backendPath, 64, ""))));
+        try (WorkspaceManager wm = new WorkspaceManager(null, filesystem)) {
+            RuntimeContext rc = RuntimeContext.empty();
+
+            WorkspacePromptTestSupport.render(new WorkspaceContextMiddleware(wm), rc, "BASE\n");
+
+            assertTrue(knowledgeContent(rc).contains("- knowledge/actions.md"));
+            assertFalse(knowledgeContent(rc).contains("knowledge\\actions.md"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void remoteKnowledgeCatalogPreservesStorageKeys(
+            boolean hostWorkspace, @TempDir Path workspace) {
         RuntimeContext rc = RuntimeContext.empty();
+        var remote = new RemoteFilesystem(new InMemoryStore(), List.of("knowledge"));
+        String key = "knowledge/team//runbook:api.md ";
+        assertTrue(remote.write(rc, key, "reference").isSuccess());
 
-        WorkspacePromptTestSupport.render(new WorkspaceContextMiddleware(wm), rc, "BASE\n");
+        try (WorkspaceManager wm = new WorkspaceManager(hostWorkspace ? workspace : null, remote)) {
+            WorkspacePromptTestSupport.render(new WorkspaceContextMiddleware(wm), rc, "BASE\n");
+            String listed =
+                    knowledgeContent(rc)
+                            .lines()
+                            .filter(line -> line.startsWith("- "))
+                            .findFirst()
+                            .orElseThrow()
+                            .substring(2);
+            assertTrue(key.equals(listed), () -> "Unexpected path: " + listed);
+            assertTrue(remote.read(rc, listed, 0, 10).isSuccess());
+        }
+    }
 
-        assertTrue(knowledgeContent(rc).contains("- knowledge/actions.md"));
-        assertFalse(knowledgeContent(rc).contains("knowledge\\actions.md"));
+    @Test
+    void legacyKnowledgeCatalogKeepsTheRecordedPathSpelling() {
+        var filesystem = mockSandboxFilesystem();
+        when(filesystem.requiresLegacyFilesystemReplay()).thenReturn(true);
+        when(filesystem.glob(any(), anyString(), anyString()))
+                .thenReturn(
+                        GlobResult.success(
+                                List.of(FileInfo.ofFile("/knowledge/team//actions.md", 64, ""))));
+        try (WorkspaceManager wm = new WorkspaceManager(null, filesystem)) {
+            RuntimeContext rc = RuntimeContext.empty();
+            WorkspacePromptTestSupport.render(new WorkspaceContextMiddleware(wm), rc, "BASE\n");
+            assertTrue(knowledgeContent(rc).contains("- knowledge/team/actions.md\n"));
+        }
     }
 
     @Test

@@ -432,16 +432,39 @@ public class WorkspaceManager implements AutoCloseable {
         return workspace == null ? null : workspace.resolve(KNOWLEDGE_DIR);
     }
 
-    /** Lists all files under the knowledge directory tree (union of filesystem + local disk). */
+    /**
+     * Lists knowledge files as host paths. Use {@link #listKnowledgeFileNames(RuntimeContext)}
+     * when the workspace contains files that may not be representable as host paths.
+     */
     public List<Path> listKnowledgeFiles(RuntimeContext rc) {
+        List<Path> result = new ArrayList<>();
+        for (String rel : collectKnowledgeFileNames(rc, true)) {
+            result.add(workspace == null ? Path.of(rel) : workspace.resolve(rel));
+        }
+        return result;
+    }
+
+    /** Lists workspace-relative knowledge file names from the filesystem and local disk. */
+    public List<String> listKnowledgeFileNames(RuntimeContext rc) {
+        return collectKnowledgeFileNames(rc, false);
+    }
+
+    private List<String> collectKnowledgeFileNames(RuntimeContext rc, boolean hostPaths) {
         Set<String> relativePaths = new TreeSet<>();
 
         if (filesystem != null) {
             GlobResult glob = filesystem.glob(rc, "*", KNOWLEDGE_DIR);
             if (glob.isSuccess() && glob.matches() != null) {
                 for (FileInfo fi : glob.matches()) {
-                    if (fi.path() != null && !fi.path().isBlank()) {
-                        relativePaths.add(normalizeRelativePath(fi.path().trim()));
+                    String name = fi.path();
+                    if (name != null && !name.isBlank()) {
+                        String relative = name.startsWith("/") ? name.substring(1) : name;
+                        // Portable backend results already inside knowledge/ are literal keys.
+                        // Keep the fallback for backends reporting native separators.
+                        relativePaths.add(
+                                !hostPaths && relative.startsWith(KNOWLEDGE_DIR + "/")
+                                        ? relative
+                                        : normalizeRelativePath(name.trim()));
                     }
                 }
             }
@@ -465,11 +488,7 @@ public class WorkspaceManager implements AutoCloseable {
             }
         }
 
-        List<Path> result = new ArrayList<>();
-        for (String rel : relativePaths) {
-            result.add(workspace == null ? Path.of(rel) : workspace.resolve(rel));
-        }
-        return result;
+        return List.copyOf(relativePaths);
     }
 
     public Path getSessionDir(RuntimeContext rc, String agentId) {

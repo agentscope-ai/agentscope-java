@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.filesystem;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -27,12 +28,14 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 
 /**
@@ -181,9 +184,13 @@ public class OverlayFilesystem implements AbstractFilesystem {
     }
 
     private static GlobResult globOrNothing(
-            AbstractFilesystem layer, RuntimeContext runtimeContext, String pattern, String path) {
+            AbstractFilesystem layer,
+            RuntimeContext runtimeContext,
+            String pattern,
+            String path,
+            BiPredicate<AbstractFilesystem, FileInfo> filter) {
         try {
-            return layer.glob(runtimeContext, pattern, path);
+            return globFiltered(layer, runtimeContext, pattern, path, filter);
         } catch (SecurityException invisible) {
             return GlobResult.success(List.of());
         }
@@ -251,6 +258,14 @@ public class OverlayFilesystem implements AbstractFilesystem {
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        return requiresLegacyFilesystemReplay()
+                ? WorkspaceGlob.withReplayMatcher(
+                        () -> grepLayers(runtimeContext, pattern, path, glob))
+                : grepLayers(runtimeContext, pattern, path, glob);
+    }
+
+    private GrepResult grepLayers(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
         GrepResult upperResult = grepOrNothing(upper, runtimeContext, pattern, path, glob);
         GrepResult lowerResult = grepOrNothing(lower, runtimeContext, pattern, path, glob);
 
@@ -274,8 +289,40 @@ public class OverlayFilesystem implements AbstractFilesystem {
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
-        GlobResult upperResult = globOrNothing(upper, runtimeContext, pattern, path);
-        GlobResult lowerResult = globOrNothing(lower, runtimeContext, pattern, path);
+        return requiresLegacyFilesystemReplay()
+                ? WorkspaceGlob.withReplayMatcher(
+                        () -> globLayers(runtimeContext, pattern, path, null))
+                : globLayers(runtimeContext, pattern, path, null);
+    }
+
+    // Apply a mount's path filter before merging so it can use the origin's case rules.
+    static GlobResult globFiltered(
+            AbstractFilesystem backend,
+            RuntimeContext runtimeContext,
+            String pattern,
+            String path,
+            BiPredicate<AbstractFilesystem, FileInfo> filter) {
+        // Custom overlays may override glob() to expose a different set of layers.
+        if (filter != null && isStandardOverlay(backend)) {
+            var overlay = (OverlayFilesystem) backend;
+            return overlay.globLayers(runtimeContext, pattern, path, filter);
+        }
+        GlobResult result = backend.glob(runtimeContext, pattern, path);
+        return filter == null || !result.isSuccess() || result.matches() == null
+                ? result
+                : GlobResult.success(
+                        result.matches().stream()
+                                .filter(file -> filter.test(backend, file))
+                                .toList());
+    }
+
+    private GlobResult globLayers(
+            RuntimeContext runtimeContext,
+            String pattern,
+            String path,
+            BiPredicate<AbstractFilesystem, FileInfo> filter) {
+        GlobResult upperResult = globOrNothing(upper, runtimeContext, pattern, path, filter);
+        GlobResult lowerResult = globOrNothing(lower, runtimeContext, pattern, path, filter);
 
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
             return lowerResult;
@@ -283,8 +330,31 @@ public class OverlayFilesystem implements AbstractFilesystem {
 
         Map<String, FileInfo> merged = new LinkedHashMap<>();
         if (lowerResult.isSuccess() && lowerResult.matches() != null) {
+            boolean mayDiffer =
+                    !WorkspaceGlob.replayMatching()
+                            && WorkspaceGlob.hasNativeCaseFolding()
+                            && !(upper instanceof LocalFilesystem);
+            var portable =
+                    mayDiffer
+                                    && filter == null
+                                    && upper instanceof RemoteFilesystem
+                                    && lower instanceof LocalFilesystem
+                            ? WorkspaceGlob.recursive(WorkspaceGlob.relativePattern(pattern))
+                            : null;
             for (FileInfo fi : lowerResult.matches()) {
-                merged.put(FilesystemUtils.entryKey(fi.path()), fi);
+                String key = FilesystemUtils.entryKey(fi.path());
+                boolean localOnlyMatch =
+                        mayDiffer
+                                && (filter != null
+                                        ? !filter.test(upper, fi)
+                                        : portable != null
+                                                && !portable.test(relativeGlobKey(key, path)));
+                // When native case folding yields an extra lower hit, retain the same shadowing
+                // as read(). Only this mismatched case needs a point lookup in the upper layer.
+                if (!localOnlyMatch
+                        || visibleGlobOrigin(upper, runtimeContext, fi.path()) == null) {
+                    merged.put(key, fi);
+                }
             }
         }
         if (upperResult.isSuccess() && upperResult.matches() != null) {
@@ -293,6 +363,33 @@ public class OverlayFilesystem implements AbstractFilesystem {
             }
         }
         return GlobResult.success(new ArrayList<>(merged.values()));
+    }
+
+    static AbstractFilesystem visibleGlobOrigin(
+            AbstractFilesystem backend, RuntimeContext rc, String path) {
+        if (isStandardOverlay(backend)) {
+            var overlay = (OverlayFilesystem) backend;
+            AbstractFilesystem upperOrigin = visibleGlobOrigin(overlay.upper, rc, path);
+            return upperOrigin != null ? upperOrigin : visibleGlobOrigin(overlay.lower, rc, path);
+        }
+        try {
+            return backend.exists(rc, path) ? backend : null;
+        } catch (SecurityException invisible) {
+            return null;
+        }
+    }
+
+    private static boolean isStandardOverlay(AbstractFilesystem backend) {
+        return backend.getClass() == OverlayFilesystem.class
+                || backend instanceof ShellAwareOverlay;
+    }
+
+    private static String relativeGlobKey(String key, String path) {
+        String directory = FilesystemUtils.entryKey(path);
+        String prefix = directory + "/";
+        return !directory.isEmpty() && key.startsWith(prefix)
+                ? key.substring(prefix.length())
+                : key;
     }
 
     @Override
