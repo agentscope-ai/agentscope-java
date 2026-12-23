@@ -21,6 +21,8 @@ import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import io.agentscope.harness.agent.journal.JdbcJournalKeys;
+import io.agentscope.harness.agent.journal.StoreJournalStorage;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -86,7 +88,7 @@ import org.slf4j.LoggerFactory;
  * primary-key conflict as a failed CAS. Both paths are atomic without additional locking, so the
  * store is safe to share among multiple JVMs writing to the same database.
  */
-public class PostgresBaseStore implements BaseStore {
+public class PostgresBaseStore implements BaseStore, StoreJournalStorage.BoundedKeys {
 
     private static final Logger LOG = LoggerFactory.getLogger(PostgresBaseStore.class);
 
@@ -208,6 +210,7 @@ public class PostgresBaseStore implements BaseStore {
     private final String qualifiedTableName;
     // The data source must keep resolving the store to the same relation and key type.
     private volatile Boolean batchSupported;
+    private final JdbcJournalKeys journalKeys;
 
     private final String selectSql;
     private final String upsertSql;
@@ -225,6 +228,7 @@ public class PostgresBaseStore implements BaseStore {
         this.schemaName = b.schemaName;
         this.tableName = b.tableName;
         this.qualifiedTableName = getQualifiedTableName(schemaName, tableName);
+        journalKeys = new JdbcJournalKeys(dataSource, qualifiedTableName);
         this.selectSql = String.format(SELECT_SQL, qualifiedTableName);
         this.upsertSql = String.format(UPSERT_SQL, qualifiedTableName);
         this.insertSql = String.format(INSERT_SQL, qualifiedTableName);
@@ -399,6 +403,16 @@ public class PostgresBaseStore implements BaseStore {
     @Override
     public boolean supportsAtomicJournalStorage() {
         return true;
+    }
+
+    @Override
+    public boolean hasJournalKey(List<String> namespace, String key) {
+        return journalKeys.exists(namespacePath(namespace), key);
+    }
+
+    @Override
+    public boolean fitsFlatJournalKey(String key) {
+        return journalKeys.fits(key);
     }
 
     @Override

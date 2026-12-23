@@ -27,6 +27,7 @@ import static org.mockito.Mockito.when;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import io.agentscope.harness.agent.journal.StoreJournalStorage;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -52,6 +53,27 @@ class LegacyPostgresJdbcStoreIntegrationTest {
 
     private static final List<String> NAMESPACE = List.of("ws");
     private static final String TABLE = "workspace_store";
+
+    @Test
+    void reopensOverlengthJournalKeysOnTheConfiguredTable() throws SQLException {
+        var ds = new PGSimpleDataSource();
+        ds.setUrl(System.getenv("AGENTSCOPE_TEST_POSTGRES_URL"));
+        String schema = "jdbc_test_" + UUID.randomUUID().toString().replace("-", "");
+        execute(ds, "CREATE SCHEMA " + schema);
+        ds.setCurrentSchema(schema);
+        try {
+            var journal = new StoreJournalStorage(open(ds, true), NAMESPACE);
+            String path = "agents/" + "a".repeat(300) + "/head.json";
+            assertTrue(journal.compareAndSet(path, 0, new byte[] {1}));
+            var rebuilt = new StoreJournalStorage(open(ds, false), NAMESPACE);
+            assertEquals(List.of(path), rebuilt.listPaths("agents/"));
+            assertEquals(1, rebuilt.readAll(List.of(path)).get(path).version());
+            assertTrue(rebuilt.compareAndSet(path, 1, new byte[] {2}));
+            assertEquals(2, journal.read(path).version());
+        } finally {
+            execute(ds, "DROP SCHEMA " + schema + " CASCADE");
+        }
+    }
 
     @Test
     void fixedWidthKeyBatchMatchesPointReads() throws SQLException {

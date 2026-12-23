@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.journal;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -29,6 +30,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import io.agentscope.core.journal.AtomicThreadJournal;
@@ -186,6 +188,65 @@ class StoreJournalStorageTest {
         assertArrayEquals(new byte[] {2}, values.get("a").bytes());
         assertArrayEquals(new byte[] {3}, values.get("b").bytes());
         assertTrue(storage.readAll(List.of()).isEmpty());
+    }
+
+    @Test
+    void boundedKeysPreserveRawRowsAndBatchOnlyTheRequestedCommitLeaves() {
+        class BoundedStore extends InMemoryStore implements StoreJournalStorage.BoundedKeys {
+            public boolean hasJournalKey(List<String> namespace, String key) {
+                return get(namespace, key) != null;
+            }
+
+            public boolean fitsFlatJournalKey(String key) {
+                return key.length() <= 255;
+            }
+        }
+        var store = spy(new BoundedStore());
+        String boundary = "a".repeat(254) + Character.toString(0x1F642);
+        store.put(JOURNAL_NAMESPACE, boundary, Map.of("bytes", "AQ=="));
+        String prefix = boundary + "/commits/";
+        String first = prefix + "a".repeat(64);
+        String second = prefix + "b".repeat(64);
+        var storage = new StoreJournalStorage(store, NAMESPACE);
+        assertTrue(storage.compareAndSet(first, 0, new byte[] {2}));
+        assertTrue(storage.compareAndSet(second, 0, new byte[] {3}));
+        assertTrue(storage.compareAndSet(boundary + "/blobs/other", 0, new byte[65537]));
+
+        var rebuilt = new StoreJournalStorage(store, NAMESPACE);
+        assertTrue(rebuilt.compareAndSet(boundary, 1, new byte[] {4}));
+        assertEquals(2, store.get(JOURNAL_NAMESPACE, boundary).version());
+        assertTrue(rebuilt.compareAndSet(first, 1, new byte[] {5}));
+        assertFalse(rebuilt.compareAndSet(first, 1, new byte[] {6}));
+        assertArrayEquals(new byte[] {5}, rebuilt.read(first).bytes());
+        assertEquals(4, rebuilt.listPaths(boundary).size());
+        clearInvocations(store);
+        assertEquals(List.of(first, second), rebuilt.listPaths(prefix));
+        verify(store, never()).search(anyList(), anyInt(), anyInt());
+        verify(store, never()).getMany(anyList(), anyList());
+        clearInvocations(store);
+        var values = rebuilt.readAll(List.of(first, second));
+        assertEquals(Set.of(first, second), values.keySet());
+        assertEquals(2, values.get(first).version());
+        assertArrayEquals(new byte[] {5}, values.get(first).bytes());
+        verify(store).getMany(JOURNAL_NAMESPACE, List.of(first, second));
+        verify(store, times(2)).getMany(anyList(), anyList());
+        verify(store, never()).search(anyList(), anyInt(), anyInt());
+        verify(store, never())
+                .listKeys(anyList(), org.mockito.ArgumentMatchers.anyString(), anyInt(), anyInt());
+    }
+
+    @Test
+    void unboundedStoreKeepsExistingLongKeysAndVersions() {
+        var store = new InMemoryStore();
+        String path = "agents/" + "x".repeat(300) + "/head.json";
+        store.put(JOURNAL_NAMESPACE, path, Map.of("bytes", "AQ=="));
+        var storage = new StoreJournalStorage(store, NAMESPACE);
+        assertEquals(List.of(path), storage.listPaths("agents/"));
+        assertArrayEquals(new byte[] {1}, storage.readAll(List.of(path)).get(path).bytes());
+        assertTrue(storage.compareAndSet(path, 1, new byte[] {2}));
+        assertFalse(storage.compareAndSet(path, 0, new byte[] {3}));
+        assertEquals(2, store.get(JOURNAL_NAMESPACE, path).version());
+        assertArrayEquals(new byte[] {2}, storage.read(path).bytes());
     }
 
     @Test

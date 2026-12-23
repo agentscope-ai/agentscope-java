@@ -20,6 +20,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import io.agentscope.harness.agent.journal.JdbcJournalKeys;
+import io.agentscope.harness.agent.journal.StoreJournalStorage.BoundedKeys;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -69,7 +71,7 @@ import org.slf4j.LoggerFactory;
  * primary-key violation as a failed CAS. Both paths are atomic without additional locking, so the
  * store is safe to share among multiple JVMs writing to the same database.
  */
-public class JdbcStore implements BaseStore {
+public class JdbcStore implements BaseStore, BoundedKeys {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcStore.class);
 
@@ -90,6 +92,7 @@ public class JdbcStore implements BaseStore {
     private final ObjectMapper objectMapper;
     private final String tableName;
     private volatile Boolean pointReadsForBatch;
+    private final JdbcJournalKeys journalKeys;
 
     // Pre-resolved SQL (table name substituted in once)
     private final String selectSql;
@@ -104,6 +107,7 @@ public class JdbcStore implements BaseStore {
         this.dialect = b.dialect != null ? b.dialect : JdbcStoreDialect.from(b.dataSource);
         this.objectMapper = b.objectMapper != null ? b.objectMapper : new ObjectMapper();
         this.tableName = b.tableName;
+        journalKeys = new JdbcJournalKeys(dataSource, tableName);
         this.selectSql = String.format(dialect.getSelectSql(), tableName);
         this.upsertSql = String.format(dialect.getUpsertSql(), tableName);
         this.insertSql = String.format(dialect.getInsertSql(), tableName);
@@ -175,6 +179,21 @@ public class JdbcStore implements BaseStore {
     @Override
     public boolean supportsAtomicJournalStorage() {
         return true;
+    }
+
+    @Override
+    public boolean usesBoundedJournalKeys() {
+        return !(dialect instanceof SqliteJdbcStoreDialect);
+    }
+
+    @Override
+    public boolean hasJournalKey(List<String> namespace, String key) {
+        return journalKeys.exists(namespacePath(namespace), key);
+    }
+
+    @Override
+    public boolean fitsFlatJournalKey(String key) {
+        return journalKeys.fits(key);
     }
 
     @Override
