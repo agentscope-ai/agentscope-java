@@ -615,6 +615,25 @@ ModelRegistry.registerFactory(
 // ReActAgent.builder().model("myprov:my-model-v1")...
 ```
 
+## Text to speech
+
+Add `agentscope-extensions-model-openai` for OpenAI or `agentscope-extensions-model-dashscope` for DashScope. Pass the complete text to `synthesize`. Each subscription starts a new request.
+
+```java
+import io.agentscope.core.model.tts.TTSModel;
+import io.agentscope.extensions.model.openai.OpenAITTSModel;
+
+TTSModel speech = new OpenAITTSModel(
+        System.getenv("OPENAI_API_KEY"), "gpt-4o-mini-tts", "alloy", true);
+var responses = speech.synthesize("Hello from AgentScope");
+```
+
+With `stream=true`, decode each non-null audio block's Base64 payload separately and play the bytes in order. The final response has `isLast() == true` and can contain usage without audio. With `stream=false`, the client buffers the entire recording and emits a single response. Usage is absent when the provider reports no counters.
+
+For Qwen or CosyVoice, construct `DashScopeTTSModel` or `DashScopeCosyVoiceTTSModel` with your regional base URL ending in `/api/v1`, API key, model name, voice and stream flag. Qwen returns 24 kHz PCM and CosyVoice returns MP3.
+
+These models accept a complete text input and report `supportsRealtime() == false`. The `connect()` and `push(text)` methods return an unsupported-operation error, and `close()` completes without opening a connection.
+
 ## Frontend integration
 
 ### What is ModelCard
