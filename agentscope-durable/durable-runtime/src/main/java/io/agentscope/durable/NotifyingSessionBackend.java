@@ -18,6 +18,7 @@ package io.agentscope.durable;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.ActiveTurnCancellation;
+import io.agentscope.durable.DurableTypes.CheckpointCandidate;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
 import io.agentscope.durable.DurableTypes.CheckpointView;
 import io.agentscope.durable.DurableTypes.CommandReceipt;
@@ -213,8 +214,28 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public ThreadView createThread(ThreadSpec specification) {
         var result = delegate.createThread(specification);
-        changed(specification.key());
+        changed(specification.key(), null);
         return result;
+    }
+
+    @Override
+    public DurableUsage usage(
+            SessionKey session,
+            String threadId,
+            String turnId,
+            String runId,
+            boolean includeTools) {
+        return delegate.usage(session, threadId, turnId, runId, includeTools);
+    }
+
+    @Override
+    public TurnTaskGraph taskGraph(ThreadKey key, String turnId) {
+        return delegate.taskGraph(key, turnId);
+    }
+
+    @Override
+    public ThreadState.Stored threadState(ThreadKey key, String name) {
+        return delegate.threadState(key, name);
     }
 
     @Override
@@ -237,7 +258,7 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public ThreadView closeThread(ThreadKey key) {
         var result = delegate.closeThread(key);
-        changed(key);
+        changed(key, null);
         return result;
     }
 
@@ -254,6 +275,11 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public HistoryPage history(ThreadKey key, String cursor, int limit) {
         return delegate.history(key, cursor, limit);
+    }
+
+    @Override
+    public List<Interaction> answerableInteractions(ThreadKey key, String turnId) {
+        return delegate.answerableInteractions(key, turnId);
     }
 
     @Override
@@ -461,6 +487,20 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public ClaimOutcome claimForExecution(
+            ThreadKey thread,
+            TurnDispatch dispatch,
+            String owner,
+            Duration duration,
+            DurableTypes.RecoveryPolicy policy,
+            HarnessAdapter.Features features) {
+        var result =
+                delegate.claimForExecution(thread, dispatch, owner, duration, policy, features);
+        if (result.lease() != null) changed(thread.session());
+        return result;
+    }
+
+    @Override
     public List<TurnDispatch> pendingDispatches(int limit) {
         return delegate.pendingDispatches(limit);
     }
@@ -631,13 +671,19 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public ExecutionResult awaitJob(ExecutionRequest waiter, String jobId, long timeoutMillis) {
         var result = delegate.awaitJob(waiter, jobId, timeoutMillis);
-        changed(waiter.thread());
+        changed(waiter.thread(), null);
         return result;
     }
 
     @Override
     public DelegationView cancelDelegation(ExecutionRequest parent, String childTurnId) {
         var result = delegate.cancelDelegation(parent, childTurnId);
+        if (result.cancelRequested() && result.child() != null) {
+            var child = result.child();
+            controlChanged(child.thread(), child.turnId());
+            notifyThreadResult(
+                    new ThreadResultDelivery(child.thread(), child.turnId(), parent.thread()));
+        }
         changed(parent.session());
         return result;
     }
@@ -684,6 +730,12 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public <T> T stageExecutionCancellation(
+            Lease lease, ExecutionRequest request, Function<RecordStore.Transaction, T> stage) {
+        return delegate.stageExecutionCancellation(lease, request, stage);
+    }
+
+    @Override
     public ExecutionUpdate acceptExecutionEvents(
             ThreadKey thread,
             Function<RecordStore.Transaction, List<ExecutionMessages.Event>> receive) {
@@ -701,7 +753,7 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public void acceptResult(Lease lease, String executionId, ExecutionResult result) {
         delegate.acceptResult(lease, executionId, result);
-        changed(lease.thread());
+        changed(lease.thread(), null);
     }
 
     @Override
@@ -725,7 +777,7 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public void rejectNativeToolReconciliation(Lease lease, String signalId) {
         delegate.rejectNativeToolReconciliation(lease, signalId);
-        changed(lease.thread());
+        changed(lease.thread(), null);
     }
 
     @Override
@@ -772,6 +824,11 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public EventPage eventsBefore(SessionKey session, String cursor, int limit) {
         return delegate.eventsBefore(session, cursor, limit);
+    }
+
+    @Override
+    public List<CheckpointCandidate> checkpointHistory(ThreadKey key, long after, int limit) {
+        return delegate.checkpointHistory(key, after, limit);
     }
 
     @Override

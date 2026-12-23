@@ -282,8 +282,8 @@ HarnessAgent agent = HarnessAgent.builder()
 ```
 
 - **How it loads**: when the sandbox starts, the framework tars the workspace's "static assets" (`AGENTS.md`, `skills/`, `subagents/`, `knowledge/`, plus other projection roots) and hydrates them into `/workspace` inside the container. `AGENTS.md` etc. still follow the two-layer read (sandbox first, host template fallback).
-- **Dedup & incremental**: projections are compared by content hash; unchanged → skip; changed files are rewritten incrementally with SHA-256.
-- **Runtime data**: `MEMORY.md`, `memory/`, `agents/<id>/...` all live inside the sandbox; sandbox snapshots preserve them — the next `call()` with the same `sessionId` restores `node_modules`, `pip install` results, and everything else.
+- **Projection reuse**: projections are compared by content hash; a preserved workspace can skip unchanged content. A fresh workspace without a restored snapshot always receives the current projection.
+- **Runtime data**: `MEMORY.md`, `memory/`, `agents/<id>/...` all live inside the sandbox. Configure a persistent snapshot such as `LocalSnapshotSpec` to restore these files, `node_modules`, and `pip install` results after container recreation. The default `NoopSnapshotSpec` does not preserve runtime files.
 - **Best practice**: keep code execution / shell out of the host. The host only carries the workspace "seed" (team-git-synced persona + shared skills + knowledge). This is the default mode for running untrusted code in production.
 
 **Mode 3 · Local + shell (default `LocalFilesystemSpec` or no `filesystem(...)`) — direct read / write**
@@ -480,8 +480,8 @@ knowledge/
 
 At load time:
 
-- The full `KNOWLEDGE.md` goes into `<domain_knowledge_context>`.
-- Other files under the same tree (any depth) only contribute their **path listing** to the prompt; the agent reads them on demand with `read_file` / `grep_files` / `glob_files`.
+- `KNOWLEDGE.md` and the sorted path listing of other files under `knowledge/` (any depth) are rendered as a request-only `HARNESS_CONTEXT` reference User message (`source="workspace:knowledge"`), normally placed right after the skill catalog and before the conversation; the agent reads detailed files on demand with `read_file` / `grep_files` / `glob_files`.
+- Workspace knowledge remains optional reference material outside durable history and is eligible for budget eviction when input space is tight.
 
 This "details on disk, index in the prompt" pattern keeps token budget bounded even with a large knowledge base.
 

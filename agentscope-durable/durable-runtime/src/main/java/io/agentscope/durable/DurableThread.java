@@ -17,6 +17,7 @@ package io.agentscope.durable;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableMessages.Input;
+import io.agentscope.durable.DurableTypes.CheckpointCandidate;
 import io.agentscope.durable.DurableTypes.CheckpointMetadata;
 import io.agentscope.durable.DurableTypes.CommandReceipt;
 import io.agentscope.durable.DurableTypes.CommitReceipt;
@@ -69,8 +70,21 @@ public final class DurableThread {
         return session.call(operation, values);
     }
 
+    /** Committed consumption across all Turns in this Thread. */
+    public DurableUsage usage() {
+        return DurableJson.convert(call("getUsage"), DurableUsage.class);
+    }
+
     public ThreadView view() {
         return DurableJson.convert(call("getThread"), ThreadView.class);
+    }
+
+    /** Latest committed application value for this Thread. */
+    public <T> ThreadState.Value<T> state(ThreadState<T> definition) {
+        return definition.read(
+                DurableJson.convert(
+                        call("getThreadState", "name", definition.name()),
+                        ThreadState.Stored.class));
     }
 
     public ThreadView close() {
@@ -187,6 +201,14 @@ public final class DurableThread {
                 DurableJson.convert(
                         call("checkpoints", "after", after, "limit", limit),
                         CheckpointMetadata[].class));
+    }
+
+    /** List historical positions with settlement and eligibility on the serving Runtime. */
+    public List<CheckpointCandidate> checkpointHistory(long after, int limit) {
+        return List.of(
+                DurableJson.convert(
+                        call("checkpointHistory", "after", after, "limit", limit),
+                        CheckpointCandidate[].class));
     }
 
     public CommitReceipt restore(long position, long expectedPosition, String requestId) {
