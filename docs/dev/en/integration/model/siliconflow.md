@@ -111,12 +111,3 @@ Model model = ModelRegistry.resolve(
 ```
 
 Context window sizes are resolved automatically via `ModelContextWindows` (which tolerates slash namespaces across known vendor tables, e.g., `deepseek-ai/DeepSeek-V4-Flash` → `1000000`, `Qwen/Qwen3-32B` → `131072`). Unknown models fall back to `0` unless overridden by `contextWindowSize`.
-
-## Scope and limitations
-
-This integration is intentionally minimal and additive inside `agentscope-extensions-model-openai`. The following are out of scope:
-
-- No standalone Maven module (`agentscope-extensions-model-siliconflow`), `SiliconFlowCredential`, or Spring Boot Starter.
-- No hardcoded model catalog or `/v1/models` discovery.
-- No automatic formatter switching by model-name prefix.
-- No dedicated `SiliconFlowMultiAgentFormatter`.

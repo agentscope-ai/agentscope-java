@@ -111,12 +111,3 @@ Model model = ModelRegistry.resolve(
 ```
 
 上下文窗口大小复用 `ModelContextWindows` 自动解析（自动容忍 `/` 命名空间并在已知厂商表中查找，例如 `deepseek-ai/DeepSeek-V4-Flash` → `1000000`、`Qwen/Qwen3-32B` → `131072`）。未知模型回退为 `0`，可通过 `contextWindowSize` 显式覆盖。
-
-## 范围与限制
-
-本集成为 `agentscope-extensions-model-openai` 内的最小纯增量适配，以下内容明确不在当前范围内：
-
-- 不新增独立 Maven 模块（`agentscope-extensions-model-siliconflow`）、`SiliconFlowCredential` 或 Spring Boot Starter。
-- 不内置静态模型目录，也不实现 `/v1/models` 模型发现。
-- 不按模型名前缀自动分发/切换 Formatter。
-- 暂不新增独立的 `SiliconFlowMultiAgentFormatter`。
