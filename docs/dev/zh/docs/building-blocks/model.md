@@ -605,6 +605,45 @@ ModelRegistry.registerFactory(
 // ReActAgent.builder().model("myprov:my-model-v1")...
 ```
 
+## 语音合成
+
+使用 OpenAI 时引入 `agentscope-extensions-model-openai`，使用 DashScope 时引入 `agentscope-extensions-model-dashscope`。将完整文本传给 `synthesize`，每次订阅都会发起一次新请求。
+
+```java
+import io.agentscope.core.model.tts.TTSModel;
+import io.agentscope.extensions.model.openai.OpenAITTSModel;
+
+TTSModel speech = new OpenAITTSModel(
+        System.getenv("OPENAI_API_KEY"), "gpt-4o-mini-tts", "alloy", true);
+var responses = speech.synthesize("Hello from AgentScope");
+```
+
+设置 `stream=true` 时，逐段解码非空音频块中的 Base64 数据，再按顺序播放。最后一条响应的 `isLast()` 为真，可能只含用量信息。设置 `stream=false` 时，客户端会缓存整段音频并一次返回。服务商未报告用量时，`usage()` 为空。
+
+使用通义千问或 CosyVoice 时，构造 `DashScopeTTSModel` 或 `DashScopeCosyVoiceTTSModel`，依次传入以 `/api/v1` 结尾的地域服务地址、API 密钥、模型名、音色和流式开关。通义千问返回 24 kHz PCM，CosyVoice 返回 MP3。
+
+这三个模型都需要一次传入完整文本，`supportsRealtime()` 返回 `false`。调用 `connect()` 或 `push(text)` 会返回不支持该操作的错误，`close()` 会直接完成。
+
+### 朗读流式回复
+
+把上面的语音模型注册为中间件，聊天模型仍负责生成文本。只有在允许将回复文本发送给语音服务商时，才启用此功能。
+
+```java
+import io.agentscope.core.ReActAgent;
+import io.agentscope.core.middleware.TTSMiddleware;
+
+var agent = ReActAgent.builder()
+        .name("narrator")
+        .model(chatModel)
+        .middleware(new TTSMiddleware(speech))
+        .build();
+var events = agent.streamEvents(messages);
+```
+
+中间件实时转发文本，遇到句末标点、长文本分段或文本块结束时，依次合成语音。按回复 ID 和音频块 ID 匹配 `DATA_BLOCK_START`、`DATA_BLOCK_DELTA` 和 `DATA_BLOCK_END` 事件。元数据中的 `textBlockId` 指向原始文本块。请分别解码每个 Base64 音频片段。排队的音频处理完毕后，才会转发最终结果和智能体结束事件。
+
+合成失败时，中间件会结束已打开的音频块，并发出只含标识符的 `TTSSynthesisFailedEvent`（名称为 `tts.failed` 的 `CUSTOM` 事件）。后续句子仍可朗读，智能体自身的错误会原样传递。对于支持实时会话的模型，并发调用时请分别使用独立实例。每段语音单独建立会话，完成、出错或取消时都会关闭。
+
 ## 前端集成
 
 ### 什么是 ModelCard
