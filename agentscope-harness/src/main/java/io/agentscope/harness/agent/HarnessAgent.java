@@ -364,6 +364,16 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return skillAuditLog.query(dayUtc, filter);
     }
 
+    /** Queries the caller's audit file in a USER- or SESSION-scoped remote workspace. */
+    public List<SkillAuditLog.Entry> queryAudit(
+            RuntimeContext ctx,
+            String dayUtc,
+            java.util.function.Predicate<SkillAuditLog.Entry> filter) {
+        return skillAuditLog == null
+                ? List.of()
+                : skillAuditLog.forContext(ctx).query(dayUtc, filter);
+    }
+
     /**
      * Force-run the skill curator immediately, bypassing the idle-and-interval gate. Returns
      * a {@code Mono} that emits {@code null} when the curator is not configured.
@@ -3024,6 +3034,13 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 fsIsolationScope = localFilesystemSpec.getIsolationScope();
             }
             PeriodicGate periodicGate;
+            // The same binding selects the parent's file namespace in resolveFilesystem().
+            var fileOwner =
+                    remoteOnly
+                                    && sharedRemoteWorkspace != null
+                                    && sharedRemoteWorkspace.sharedFiles()
+                            ? sharedRemoteWorkspace
+                            : null;
             if (remoteOnly && remoteFilesystemSpec.hasStore()) {
                 var coordinationNamespace =
                         fsIsolationScope == IsolationScope.GLOBAL
@@ -3032,7 +3049,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                         "coordination",
                                         "remote-workspace-periodic-v1",
                                         "agents",
-                                        resolvedAgentId);
+                                        fileOwner != null ? fileOwner.agentId() : resolvedAgentId);
                 periodicGate =
                         new StoreBackedPeriodicGate(
                                 remoteFilesystemSpec.store(), coordinationNamespace);
@@ -3251,7 +3268,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 effectiveFlushPrompt,
                                 memoryConfig.flushTrigger(),
                                 effectiveIsolationScope,
-                                periodicGate));
+                                periodicGate,
+                                fileOwner != null ? fileOwner.context() : null));
 
                 String effectiveConsolidationPrompt =
                         memoryConfig.consolidationPrompt() != null
@@ -3274,7 +3292,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 memoryConfig.dailyFileRetentionDays(),
                                 memoryConfig.consolidationMinGap(),
                                 effectiveIsolationScope,
-                                periodicGate));
+                                periodicGate,
+                                fileOwner != null ? fileOwner.context() : null));
             }
             CompactionMiddleware compactionHook = null;
             if (!disableCompaction && compactionConfig != null) {
@@ -3551,9 +3570,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                         new WorkspaceSkillRepository(
                                 filesystem, smConfig.draftsDir(), "workspace-drafts");
                 SkillUsageStore usageStore =
-                        distributedStore != null
-                                ? SkillUsageStore.baseStore(distributedStore.baseStore())
-                                : new SkillUsageStore(filesystem);
+                        remoteOnly
+                                ? SkillUsageStore.remoteWorkspace(filesystem)
+                                : distributedStore != null
+                                        ? SkillUsageStore.baseStore(distributedStore.baseStore())
+                                        : new SkillUsageStore(filesystem);
                 SkillAuditLog auditLog = new SkillAuditLog(filesystem, wsManager);
                 SkillManageTool skillManageTool =
                         new SkillManageTool(
@@ -3567,7 +3588,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 agentToolkit.registerAgentTool(new ProposeSkillTool(skillManageTool));
                 inner.middleware(
                         new io.agentscope.harness.agent.middleware.SkillUsageMiddleware(
-                                usageStore));
+                                usageStore, mainWritableRepo.getSource()));
 
                 pendingSkillPromoter =
                         new SkillPromoter(

@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.skill.curator;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.skill.curator.SkillUsageRecord.State;
@@ -59,6 +60,20 @@ public class SkillUsageStore {
     /** Creates a store backed by a distributed {@link BaseStore} (one key per skill). */
     public static SkillUsageStore baseStore(BaseStore store) {
         return new SkillUsageStore(new BaseStoreSkillUsageBackend(store));
+    }
+
+    /** Usage follows the remote skill files, including shared child workspace bindings. */
+    public static SkillUsageStore remoteWorkspace(AbstractFilesystem filesystem) {
+        return new SkillUsageStore(
+                new FilesystemSkillUsageBackend(filesystem, DEFAULT_RELATIVE_PATH, true));
+    }
+
+    /** Binds remote workspace I/O to the caller. Other backends retain their existing scope. */
+    public SkillUsageStore forContext(RuntimeContext context) {
+        if (backend instanceof FilesystemSkillUsageBackend files && files.remoteWorkspace()) {
+            return new SkillUsageStore(files.forContext(context));
+        }
+        return this;
     }
 
     SkillUsageStore(SkillUsageBackend backend) {

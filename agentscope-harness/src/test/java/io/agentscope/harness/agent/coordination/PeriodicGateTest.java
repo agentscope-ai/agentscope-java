@@ -16,10 +16,13 @@
 package io.agentscope.harness.agent.coordination;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -69,6 +72,29 @@ class PeriodicGateTest {
 
         assertTrue(gate.tryClaim("curator", gap));
         assertFalse(gate.tryClaim("curator", gap));
+    }
+
+    @Test
+    void storeBackedGateBoundsLongKeysAndKeepsShortKeysReadable() {
+        InMemoryStore store =
+                new InMemoryStore() {
+                    @Override
+                    public boolean putIfVersion(
+                            List<String> ns, String key, Map<String, Object> value, long version) {
+                        assertTrue(key.length() <= 255);
+                        return super.putIfVersion(ns, key, value, version);
+                    }
+                };
+        List<String> namespace = List.of("coordination", "periodic");
+        StoreBackedPeriodicGate gate = new StoreBackedPeriodicGate(store);
+        Duration gap = Duration.ofHours(1);
+        String shortKey = "s".repeat(255);
+        String longKey = shortKey + "a";
+        assertTrue(gate.tryClaim(shortKey, gap));
+        assertNotNull(store.get(namespace, shortKey));
+        assertTrue(gate.tryClaim(longKey, gap));
+        assertTrue(gate.tryClaim(shortKey + "b", gap));
+        assertFalse(new StoreBackedPeriodicGate(store).tryClaim(longKey, gap));
     }
 
     @Test

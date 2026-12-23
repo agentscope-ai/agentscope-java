@@ -86,6 +86,7 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
     private final Duration minGap;
     private final IsolationScope isolationScope;
     private final PeriodicGate periodicGate;
+    private final String boundTimerIdentity;
 
     public MemoryMaintenanceMiddleware(
             WorkspaceManager workspaceManager,
@@ -123,12 +124,36 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
             Duration minGap,
             IsolationScope isolationScope,
             PeriodicGate periodicGate) {
+        this(
+                workspaceManager,
+                consolidator,
+                dailyFileRetentionDays,
+                minGap,
+                isolationScope,
+                periodicGate,
+                null);
+    }
+
+    /** Uses the same file owner as the flush gate for a shared remote child. */
+    public MemoryMaintenanceMiddleware(
+            WorkspaceManager workspaceManager,
+            MemoryConsolidator consolidator,
+            int dailyFileRetentionDays,
+            Duration minGap,
+            IsolationScope isolationScope,
+            PeriodicGate periodicGate,
+            RuntimeContext fileOwner) {
         this.workspaceManager = workspaceManager;
         this.consolidator = consolidator;
         this.dailyFileRetentionDays = dailyFileRetentionDays;
         this.minGap = minGap != null ? minGap : DEFAULT_MIN_GAP;
         this.isolationScope = isolationScope != null ? isolationScope : IsolationScope.USER;
         this.periodicGate = periodicGate != null ? periodicGate : new LocalPeriodicGate();
+        this.boundTimerIdentity =
+                fileOwner == null
+                        ? null
+                        : MemoryFlushMiddleware.timerKeyFor(
+                                fileOwner, this.isolationScope, workspaceManager);
     }
 
     public MemoryMaintenanceMiddleware(
@@ -220,7 +245,9 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
      * identical logic.
      */
     String timerKeyFor(RuntimeContext rc) {
-        return MemoryFlushMiddleware.timerKeyFor(rc, isolationScope, workspaceManager);
+        return boundTimerIdentity != null
+                ? boundTimerIdentity
+                : MemoryFlushMiddleware.timerKeyFor(rc, isolationScope, workspaceManager);
     }
 
     private Mono<Void> consolidateMemory(RuntimeContext rc) {
