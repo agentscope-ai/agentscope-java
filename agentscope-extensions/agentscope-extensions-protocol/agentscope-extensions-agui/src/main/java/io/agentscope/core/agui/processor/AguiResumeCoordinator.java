@@ -182,6 +182,16 @@ final class AguiResumeCoordinator {
      */
     void trackPendingInterrupts(
             String threadId, String runId, AguiEvent event, boolean runErrorSeen) {
+        if (event instanceof AguiEvent.ToolCallResult result) {
+            // A later model error can end the run without RUN_FINISHED.
+            pendingInterruptsByThread.computeIfPresent(
+                    threadId,
+                    (id, pending) ->
+                            runId.equals(activeRunsByThread.get(id))
+                                    ? withoutCompletedTool(pending, result.toolCallId())
+                                    : pending);
+            return;
+        }
         if (!(event instanceof AguiEvent.RunFinished runFinished)) {
             return;
         }
@@ -198,6 +208,18 @@ final class AguiResumeCoordinator {
         } else if (!runErrorSeen) {
             pendingInterruptsByThread.remove(threadId);
         }
+    }
+
+    private Map<String, AguiEvent.Interrupt> withoutCompletedTool(
+            Map<String, AguiEvent.Interrupt> pending, String toolCallId) {
+        Map<String, AguiEvent.Interrupt> remaining = new LinkedHashMap<>(pending);
+        remaining
+                .values()
+                .removeIf(
+                        interrupt ->
+                                shouldPassResumeInterrupt(interrupt)
+                                        && toolCallId.equals(interrupt.toolCallId()));
+        return remaining.isEmpty() ? null : Map.copyOf(remaining);
     }
 
     /**

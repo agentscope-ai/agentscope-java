@@ -164,22 +164,42 @@ class AguiResumeCoordinatorTest {
     void trackDoesNotClearPendingInterruptsAfterRunError() {
         AguiResumeCoordinator coordinator = new AguiResumeCoordinator();
         track(coordinator, "run-1", interruptedFinished("run-1", interrupt("interrupt-1")), false);
-        track(coordinator, "run-2", new AguiEvent.RunFinished("thread-1", "run-2"), true);
+        AguiResume approval = new AguiResume("interrupt-1", "resolved", Map.of("approved", true));
+        assertFalse(coordinator.beginRun(resume("run-2", approval)).isError());
+        coordinator.trackPendingInterrupts(
+                "thread-1", "run-2", new AguiEvent.RunFinished("thread-1", "run-2"), true);
+        coordinator.finishRun("thread-1", "run-2");
 
-        AguiResumeCoordinator.ResumeContractResult result =
-                coordinator.validate(
-                        RunAgentInput.builder()
-                                .threadId("thread-1")
-                                .runId("run-3")
-                                .resume(
-                                        List.of(
-                                                new AguiResume(
-                                                        "interrupt-1",
-                                                        AguiResume.STATUS_RESOLVED,
-                                                        Map.of("approved", true))))
-                                .build());
+        assertFalse(coordinator.validate(resume("run-3", approval)).isError());
+        assertTrue(coordinator.validate(input("run-3")).isError());
+    }
 
-        assertFalse(result.isError());
+    @Test
+    void onlyCompletedToolCallsFromTheActiveRunStopRequiringResume() {
+        AguiResumeCoordinator coordinator = new AguiResumeCoordinator();
+        track(
+                coordinator,
+                "run-1",
+                interruptedFinished("run-1", interrupt("i1", "tool-1"), interrupt("i2", "tool-2")),
+                false);
+        AguiResume first = new AguiResume("i1", "resolved", Map.of("approved", true));
+        AguiResume second = new AguiResume("i2", "resolved", Map.of("approved", true));
+        assertFalse(coordinator.beginRun(resume("run-2", first, second)).isError());
+        coordinator.trackPendingInterrupts(
+                "thread-1",
+                "run-1",
+                new AguiEvent.ToolCallResult("thread-1", "run-1", "tool-2", "old", "tool", "m1"),
+                false);
+        coordinator.trackPendingInterrupts(
+                "thread-1",
+                "run-2",
+                new AguiEvent.ToolCallResult("thread-1", "run-2", "tool-1", "done", "tool", "m2"),
+                false);
+        coordinator.finishRun("thread-1", "run-2");
+
+        assertTrue(coordinator.validate(input("run-3")).isError());
+        assertTrue(coordinator.validate(resume("run-3", first, second)).isError());
+        assertFalse(coordinator.validate(resume("run-3", second)).isError());
     }
 
     @Test
@@ -294,5 +314,13 @@ class AguiResumeCoordinatorTest {
 
     private static RunAgentInput input(String runId) {
         return RunAgentInput.builder().threadId("thread-1").runId(runId).build();
+    }
+
+    private static RunAgentInput resume(String runId, AguiResume... resumes) {
+        return RunAgentInput.builder()
+                .threadId("thread-1")
+                .runId(runId)
+                .resume(List.of(resumes))
+                .build();
     }
 }

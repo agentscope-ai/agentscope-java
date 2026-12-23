@@ -388,6 +388,8 @@ AG-UI 前端可以在 `RunAgentInput.tools` 中传入工具 schema。adapter 将
 
 前端不需要在 `resume[]` 中回传 `metadata`；只需要发送 `interruptId`、`status` 和 `payload`。通过 Spring `AguiRequestProcessor` 入口时，AgentScope Java 会在服务端记录最近一次 `RUN_FINISHED.outcome.interrupts[]`，校验下一次 `resume[]` 是否覆盖所有 open interrupts，并把原始 interrupt 传给 adapter 做恢复转换。
 
+恢复执行的工具发出 `TOOL_CALL_RESULT` 后，对应的中断即已处理。如果随后模型调用失败并发出 `RUN_ERROR`，且所有工具都已返回结果，可以直接发送新的用户消息。如果还有未处理的中断，下一次 `resume[]` 只需包含这些中断。
+
 ## 示例项目
 
 完整示例见 [agentscope-examples/documentation](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/documentation)：
