@@ -13,11 +13,9 @@ import Home from "/snippets/home-zh.mdx";
 <Home
   quickStart="/dev/zh/docs/quickstart"
   overview="/dev/zh/docs/index"
-  durable="/dev/zh/docs/durable/index"
   harness="/dev/zh/docs/harness/architecture"
   agentLoop="/dev/zh/docs/building-blocks/agent#主循环"
   integration="/dev/zh/integration/overview"
-  durableLabel="了解持久执行"
   release="dev"
   source="https://github.com/agentscope-ai/agentscope-java"
 />

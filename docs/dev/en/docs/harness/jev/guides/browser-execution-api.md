@@ -62,6 +62,7 @@ Source.open must be a nonblocking factory returning a new exclusive session for 
 Session contract:
 
 - `observe()` returns an immutable Snapshot: scope, page version, URL, title, visible text, links with stable IDs, scroll state and truncation counts.
+- For vision, implement or forward `capture(expected)`. Return a `Viewport` with the screenshot and each authorized link's bounds as fractions of the image dimensions. Return `Mono.empty()` if the page changes during capture. Recheck the page version and link layout before dispatch.
 - `execute(permit, expected, action)` consumes a single-use Permit, atomically rechecks the page and target, then dispatches. STALE guarantees no dispatch. If dispatch occurred but the outcome is unknown, return UNKNOWN; do not retry as STALE.
 - `close()` immediately prevents further dispatch and returns a Mono for asynchronous cleanup. Make it idempotent; clean up on cancellation and error too.
 - Source.verifier independently returns Verification for the current page and business goal, binding goalDigest, pageVersion, passed and evidence. Never use JEV's DONE as its own proof.
@@ -70,9 +71,9 @@ Call `navigator.navigate(context, goal, source)` directly for a full Report with
 
 ## From recommendation to execution
 
-A request contains an operation Choice and an optional click_target Choice. Shared state includes all authorized visible candidates so both questions can see the targets. Offer only available operations; CLICK targets are authorized visible links plus none. Keep none even for one link because Choice requires at least two options. The limit is 128 links. Typing, selection, forms, uploads, downloads and purchases are unsupported.
+By default a request contains an operation Choice and an optional click_target Choice. Shared state includes all authorized visible candidates so both questions can see the targets. Offer only available operations; CLICK targets are authorized visible links plus none. Keep none even for one link because Choice requires at least two options. The limit is 128 links. Typing, selection, forms, uploads, downloads and purchases are unsupported.
 
-JevClient validates both answers before the selected option probabilities are compared with explicit thresholds. Low confidence or CLICK/none stops enforcement. Only a target matching the operation can execute. DONE and BLOCKED trigger another page-version check; DONE also requires independent verification and a final page recheck. VERIFIED requires correct binding, a pass and evidence.
+JevClient validates all answers before the selected option probabilities are compared with explicit thresholds. Low confidence or CLICK/none stops enforcement. Only a target matching the operation can execute. DONE and BLOCKED trigger another page-version check; DONE also requires independent verification and a final page recheck. VERIFIED requires correct binding, a pass and evidence.
 
 Record dispatch intent first, then the receipt, then observe the next page. Keep an APPLIED receipt if later observation fails. Dispatch errors, empty receipts or cancellation in flight leave UNKNOWN; never replay automatically. STALE allows a fresh observation and judgment, with two retries by default. Three consecutive non-WAIT actions without a version change stop the loop. WAIT consumes the step and time budgets.
 
@@ -84,9 +85,15 @@ Record dispatch intent first, then the receipt, then observe the next page. Keep
 
 UNVERIFIED, OBSERVED, UNKNOWN, TIMEOUT, STEP_LIMIT, STALE_LIMIT, NO_PROGRESS and errors do not establish completion. The tool does not generate the final answer. The Agent answers from tool evidence and can apply response review afterward.
 
+## Optional visual checks for clicks
+
+Vision is off by default. For a model that supports [Box questions](/dev/en/docs/harness/jev/guides/client#check-a-screenshot-and-locate-a-button), such as `jev-1.14.0`, register `new JevBrowserReadTool(navigator.withVision())`. This creates a separate navigator. **The configured judge receives the full viewport screenshot**, including any visible content outside the authorized links. Do not authorize sensitive pages or log screenshots. OFF and pages without authorized visible links skip capture. SHADOW can send screenshots but only records a recommendation.
+
+`state.viewport` references the image and `state.link_bounds` maps link IDs to their bounds. A click requires the operation, target, visibility probability (`target_visible`, Noul) and location confidence (`target_location`, Box) to meet the threshold. The predicted box center must fall inside exactly one authorized link matching `click_target`. The browser acts on the rechecked link ID. Failed capture, invalid answers or a stale page prevent dispatch of that proposal.
+
 ## Budgets, cancellation and telemetry
 
-Default limits: 8 decision steps, 2 stale retries, 3 steps without progress, 32,000 serialized state characters and an 8,000-character goal. All judgments, page operations and verification share one tool-call budget. Oversized state stops processing rather than treating truncated state as complete. The adapter provides viewport text and explicitly reports omitted candidates.
+The default limits are 8 decision steps, 2 stale retries, 3 steps without progress, 32,000 characters for serialized state and questions, and an 8,000-character goal. Screenshots are separate assets and do not count toward the character limit. All judgments, page operations and verification share one tool-call budget. Oversized state stops processing. The adapter provides viewport text and explicitly reports omitted candidates.
 
 Cancellation stops the subscription and further dispatch and closes the exclusive session. An already-dispatched action may have an unknown outcome; cancellation cannot undo it. The adapter listens for closure and rejects calls immediately after close instead of queuing them on a stopped worker. Observer failures do not change the tool result.
 
@@ -107,6 +114,8 @@ Each session creates an isolated headless context. All Playwright calls run on o
 
 Atomic DOM snapshots keep node identities in a JSHandle closure inaccessible to model-supplied selectors or scripts. Enumerate only authorized, enabled, non-form links visible in the viewport, excluding hidden/inert/aria-hidden links, downloads, new windows and inline click handlers. Before clicking or scrolling, the fixed script recomputes page and form guards, resolves the current node and checks for occlusion. Recalculate moved coordinates; never reuse model-generated coordinates.
 
+In vision mode Playwright masks inputs, text areas, selects, elements with a `contenteditable` attribute and iframes in the screenshot. Other regions may still contain sensitive information. It checks link positions before and after capture and again before dispatch. Moving a link requires a fresh observation even if the text stays the same.
+
 The page version includes document timing identity, URL, viewport, visible text, candidate identities and safe form properties. Form properties are local guards and never enter model state; password, hidden and file fields are excluded. Guards cover the visible page. Recreate the snapshot controller after navigation and retain UNKNOWN on ambiguous dispatch. Cross-frame navigation, shadow DOM, pop-ups and general interactive sites are unsupported.
 
 ## Runnable example
@@ -126,6 +135,6 @@ java -cp "$JEV_CP" io.agentscope.examples.jev.JevBrowserLocalExample \
   --browser "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 ```
 
-Append `--live-jev MODEL` or `--live-qwen MODEL ENDPOINT` and supply the corresponding environment credentials for live judgments. See [JevBrowserLocalExample](/examples/jev/source/JevBrowserLocalExample.java.txt) for full source and [Evaluate your Harness](/dev/en/docs/harness/jev/evaluation) for fixed action comparisons.
+Append `--vision` to capture a real screenshot and simulate the visual answers from local link bounds. For live visual judgments, append `--vision --live-jev jev-1.14.0` and set `TYPESAFE_API_KEY`. Text-only runs still accept `--live-jev MODEL` or `--live-qwen MODEL ENDPOINT` with the corresponding credentials. See [JevBrowserLocalExample](/examples/jev/source/JevBrowserLocalExample.java.txt) for full source and [Evaluate your Harness](/dev/en/docs/harness/jev/evaluation) for fixed action comparisons.
 
 The example starts a loopback HTTP site, opens the home page in a fresh browser context, clicks the warranty policy, checks the actual text and closes the page and server. Supply your own browser executable path.

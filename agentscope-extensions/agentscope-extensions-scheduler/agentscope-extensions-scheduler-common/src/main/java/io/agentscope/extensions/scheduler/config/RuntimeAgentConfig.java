@@ -17,7 +17,9 @@ package io.agentscope.extensions.scheduler.config;
 
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.tool.Toolkit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -25,13 +27,13 @@ import java.util.concurrent.CopyOnWriteArrayList;
 /**
  * Runtime Agent configuration that extends AgentConfig with non-serializable runtime objects.
  *
- * <p>This subclass adds runtime objects like Toolkit and Hooks that cannot be serialized.
- * Use this class when you need to configure agents with tools and lifecycle hooks in the
- * same JVM process.
+ * <p>This subclass adds runtime objects like Toolkit, Hooks, and skill repositories that cannot
+ * be serialized. Use this class when you need to configure agents with tools, lifecycle hooks,
+ * and skills in the same JVM process.
  *
  * <p><b>When to Use:</b>
  * <ul>
- *   <li><b>RuntimeAgentConfig</b> - When scheduling in the same JVM with toolkit/hooks</li>
+ *   <li><b>RuntimeAgentConfig</b> - When scheduling in the same JVM with toolkit/hooks/skills</li>
  *   <li><b>AgentConfig</b> - When persisting config or using distributed scheduling</li>
  * </ul>
  *
@@ -52,8 +54,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
  *     .name("MyAgent")
  *     .modelConfig(modelConfig)
  *     .sysPrompt("You are a helpful assistant.")
- *     .toolkit(toolkit)      // Runtime object
- *     .hooks(hooks)          // Runtime object
+ *     .toolkit(toolkit)                  // Runtime object
+ *     .hooks(hooks)                      // Runtime object
+ *     .skillRepository(skillRepository)  // Runtime object
  *     .build();
  *
  * // Schedule with runtime configuration
@@ -63,7 +66,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * <p><b>Design Notes:</b>
  * <ul>
  *   <li>Extends AgentConfig to inherit serializable configuration</li>
- *   <li>Adds toolkit and hooks as runtime-only properties</li>
+ *   <li>Adds toolkit, hooks, and skill repositories as runtime-only properties</li>
  *   <li>Not suitable for serialization or distributed scenarios</li>
  *   <li>Immutable after construction</li>
  * </ul>
@@ -77,12 +80,14 @@ public class RuntimeAgentConfig extends AgentConfig {
     private final Model model;
     private final Toolkit toolkit;
     private final List<Hook> hooks;
+    private final List<AgentSkillRepository> skillRepositories;
 
     private RuntimeAgentConfig(Builder builder) {
         super(builder);
         this.toolkit = builder.toolkit;
         this.hooks = new CopyOnWriteArrayList<>(builder.hooks != null ? builder.hooks : List.of());
         this.model = builder.model;
+        this.skillRepositories = List.copyOf(builder.skillRepositories);
     }
 
     /**
@@ -113,6 +118,15 @@ public class RuntimeAgentConfig extends AgentConfig {
     }
 
     /**
+     * Get the skill repositories in low-to-high priority order.
+     *
+     * @return An immutable snapshot of the skill repositories, never null but may be empty
+     */
+    public List<AgentSkillRepository> getSkillRepositories() {
+        return skillRepositories;
+    }
+
+    /**
      * Get the pre-created Model instance.
      *
      * <p>The model is automatically created from ModelConfig during the build process.
@@ -132,12 +146,13 @@ public class RuntimeAgentConfig extends AgentConfig {
         RuntimeAgentConfig that = (RuntimeAgentConfig) o;
         return Objects.equals(model, that.model)
                 && Objects.equals(toolkit, that.toolkit)
-                && Objects.equals(hooks, that.hooks);
+                && Objects.equals(hooks, that.hooks)
+                && Objects.equals(skillRepositories, that.skillRepositories);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), model, toolkit, hooks);
+        return Objects.hash(super.hashCode(), model, toolkit, hooks, skillRepositories);
     }
 
     @Override
@@ -157,6 +172,8 @@ public class RuntimeAgentConfig extends AgentConfig {
                 + toolkit
                 + ", hooks="
                 + hooks
+                + ", skillRepositories="
+                + skillRepositories.size()
                 + '}';
     }
 
@@ -170,6 +187,8 @@ public class RuntimeAgentConfig extends AgentConfig {
         private List<Hook> hooks;
 
         private Model model;
+
+        private final List<AgentSkillRepository> skillRepositories = new ArrayList<>();
 
         private Builder() {}
 
@@ -236,6 +255,37 @@ public class RuntimeAgentConfig extends AgentConfig {
          */
         public Builder hooks(List<Hook> hooks) {
             this.hooks = hooks;
+            return this;
+        }
+
+        /**
+         * Add a skill repository. Repositories are applied in low-to-high priority order.
+         *
+         * @param repo The skill repository to append; null is ignored
+         * @return This builder
+         */
+        public Builder skillRepository(AgentSkillRepository repo) {
+            if (repo != null) {
+                this.skillRepositories.add(repo);
+            }
+            return this;
+        }
+
+        /**
+         * Replace the skill repositories. Repositories are applied in low-to-high priority order.
+         *
+         * @param repos The skill repositories; null clears the list and null entries are ignored
+         * @return This builder
+         */
+        public Builder skillRepositories(List<AgentSkillRepository> repos) {
+            this.skillRepositories.clear();
+            if (repos != null) {
+                for (AgentSkillRepository repo : repos) {
+                    if (repo != null) {
+                        this.skillRepositories.add(repo);
+                    }
+                }
+            }
             return this;
         }
 

@@ -41,3 +41,7 @@ docs/_build
 **/coverage
 **/*.db
 **/*.tsbuildinfo
+**/.artifacts
+**/.saa
+agentscope-examples/managed-agents/**/dist
+agentscope-examples/personal-agent/**/dist
