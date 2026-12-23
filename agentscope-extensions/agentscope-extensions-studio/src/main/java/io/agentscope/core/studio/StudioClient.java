@@ -35,6 +35,7 @@ import okhttp3.Response;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 import reactor.util.retry.Retry;
 
 /**
@@ -231,6 +232,8 @@ public class StudioClient {
     private <T> Mono<T> executeWithRetry(Mono<T> operation) {
         return operation.retryWhen(
                 Retry.backoff(config.getMaxRetries(), Duration.ofMillis(100))
+                        // Retry resubscribes to the blocking HTTP operation on this scheduler.
+                        .scheduler(Schedulers.boundedElastic())
                         .maxBackoff(Duration.ofSeconds(5))
                         .filter(throwable -> throwable instanceof IOException)
                         .doBeforeRetry(
