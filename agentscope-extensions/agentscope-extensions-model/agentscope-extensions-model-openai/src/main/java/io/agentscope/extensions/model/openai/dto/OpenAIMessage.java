@@ -96,6 +96,16 @@ public class OpenAIMessage {
     @JsonProperty("refusal")
     private String refusal;
 
+    @JsonProperty(value = "audio", access = JsonProperty.Access.WRITE_ONLY)
+    private Audio audio;
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record Audio(String id, String data, String transcript) {}
+
+    public Audio getAudio() {
+        return audio;
+    }
+
     public OpenAIMessage() {}
 
     public String getRole() {
