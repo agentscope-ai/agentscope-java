@@ -3192,17 +3192,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 effectiveIsolationScope,
                                 periodicGate));
 
-                String effectiveConsolidationPrompt =
-                        memoryConfig.consolidationPrompt() != null
-                                ? memoryConfig.consolidationPrompt()
-                                : MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT;
                 MemoryConsolidator consolidator =
-                        new MemoryConsolidator(
-                                wsManager,
-                                memoryModel,
-                                effectiveConsolidationPrompt,
-                                memoryConfig.consolidationMaxTokens(),
-                                distributedStore != null ? distributedStore.baseStore() : null);
+                        new MemoryConsolidator(wsManager, memoryModel, memoryConfig);
                 inner.middleware(
                         new MemoryMaintenanceMiddleware(
                                 wsManager,

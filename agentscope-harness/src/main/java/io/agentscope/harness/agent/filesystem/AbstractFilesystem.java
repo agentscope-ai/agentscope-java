@@ -81,6 +81,11 @@ public interface AbstractFilesystem {
      */
     ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit);
 
+    /** Reads a complete workspace checkpoint from its writable layer, never a shared template. */
+    default ReadResult readStateFile(RuntimeContext runtimeContext, String filePath) {
+        return read(runtimeContext, filePath, 0, 0);
+    }
+
     /**
      * Write content to a new file, failing if the path already exists. Atomicity across concurrent
      * calls depends on the backend; callers that require exactly one concurrent create to succeed

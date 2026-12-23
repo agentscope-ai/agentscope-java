@@ -46,8 +46,7 @@ import java.util.Objects;
  * first eligible call immediately; its minimum gap applies only between subsequent runs and is
  * not an initial delay. {@link FlushTrigger#never()} disables only the per-call flush.
  *
- * <p>All fields have sensible defaults; {@link #defaults()} returns a config equivalent
- * to the harness's historical behavior so adopting this class is a no-op upgrade.
+ * <p>All fields have sensible defaults, including bounded consolidation recovery.
  */
 public final class MemoryConfig {
 
@@ -59,6 +58,60 @@ public final class MemoryConfig {
 
     /** Default retention before a daily ledger is archived. */
     public static final int DEFAULT_DAILY_FILE_RETENTION_DAYS = 90;
+
+    /**
+     * Bounds output-limit recovery independently of the curated memory's body target.
+     * Recovery makes at most three additional model calls, including any old-memory compression.
+     */
+    public static final class ConsolidationRecovery {
+
+        private static final ConsolidationRecovery DEFAULTS =
+                new ConsolidationRecovery(true, 8192, Duration.ofMinutes(10));
+        private static final ConsolidationRecovery DISABLED =
+                new ConsolidationRecovery(false, 8192, Duration.ofMinutes(10));
+
+        private final boolean enabled;
+        private final int maxOutputTokens;
+        private final Duration timeout;
+
+        private ConsolidationRecovery(boolean enabled, int maxOutputTokens, Duration timeout) {
+            this.enabled = enabled;
+            this.maxOutputTokens = maxOutputTokens;
+            this.timeout = timeout;
+        }
+
+        public static ConsolidationRecovery defaults() {
+            return DEFAULTS;
+        }
+
+        public static ConsolidationRecovery disabled() {
+            return DISABLED;
+        }
+
+        /** Enables recovery with an API output limit and a total recovery generation deadline. */
+        public static ConsolidationRecovery bounded(int maxOutputTokens, Duration timeout) {
+            if (maxOutputTokens <= 0 || maxOutputTokens > Integer.MAX_VALUE / 4) {
+                throw new IllegalArgumentException(
+                        "maxOutputTokens must be positive and at most " + Integer.MAX_VALUE / 4);
+            }
+            if (timeout == null || timeout.isNegative() || timeout.isZero()) {
+                throw new IllegalArgumentException("timeout must be positive and not null");
+            }
+            return new ConsolidationRecovery(true, maxOutputTokens, timeout);
+        }
+
+        public boolean enabled() {
+            return enabled;
+        }
+
+        public int maxOutputTokens() {
+            return maxOutputTokens;
+        }
+
+        public Duration timeout() {
+            return timeout;
+        }
+    }
 
     /** Strategy for the per-call flush hook. See {@link FlushTrigger}. */
     public enum FlushMode {
@@ -151,6 +204,7 @@ public final class MemoryConfig {
     private final Duration consolidationMinGap;
     private final int dailyFileRetentionDays;
     private final FlushTrigger flushTrigger;
+    private final ConsolidationRecovery consolidationRecovery;
 
     private MemoryConfig(Builder b) {
         this.model = b.model;
@@ -160,6 +214,7 @@ public final class MemoryConfig {
         this.consolidationMinGap = b.consolidationMinGap;
         this.dailyFileRetentionDays = b.dailyFileRetentionDays;
         this.flushTrigger = b.flushTrigger;
+        this.consolidationRecovery = b.consolidationRecovery;
     }
 
     /**
@@ -210,7 +265,11 @@ public final class MemoryConfig {
         return flushTrigger;
     }
 
-    /** Returns a config equivalent to the harness's historical defaults. */
+    public ConsolidationRecovery consolidationRecovery() {
+        return consolidationRecovery;
+    }
+
+    /** Returns the default memory pipeline configuration. */
     public static MemoryConfig defaults() {
         return new Builder().build();
     }
@@ -228,6 +287,7 @@ public final class MemoryConfig {
         private Duration consolidationMinGap = DEFAULT_CONSOLIDATION_MIN_GAP;
         private int dailyFileRetentionDays = DEFAULT_DAILY_FILE_RETENTION_DAYS;
         private FlushTrigger flushTrigger = FlushTrigger.always();
+        private ConsolidationRecovery consolidationRecovery = ConsolidationRecovery.defaults();
 
         /**
          * Sets a dedicated model for memory operations (flush + consolidation),
@@ -331,6 +391,15 @@ public final class MemoryConfig {
 
         public MemoryConfig build() {
             return new MemoryConfig(this);
+        }
+
+        /** Configures bounded recovery after consolidation output exceeds its limits. */
+        public Builder consolidationRecovery(ConsolidationRecovery consolidationRecovery) {
+            if (consolidationRecovery == null) {
+                throw new IllegalArgumentException("consolidationRecovery must not be null");
+            }
+            this.consolidationRecovery = consolidationRecovery;
+            return this;
         }
 
         private static int countOccurrences(String haystack, String needle) {

@@ -642,6 +642,12 @@ public class CompositeFilesystem implements AbstractFilesystem {
     }
 
     @Override
+    public ReadResult readStateFile(RuntimeContext runtimeContext, String filePath) {
+        RouteResult route = routeForPath(filePath);
+        return route.backend().readStateFile(runtimeContext, route.backendPath());
+    }
+
+    @Override
     public ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit) {
         RouteResult route = routeForPath(filePath);
         return route.backend().read(runtimeContext, route.backendPath(), offset, limit);

@@ -136,11 +136,15 @@ import io.agentscope.durable.codec.agentscope.DurableEventSchemas;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.memory.MemoryConsolidator;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -1199,6 +1203,117 @@ class AgentScopeAdapterTest {
                                 .sum());
             }
         }
+    }
+
+    @Test
+    void finalizationReplaysLocallyLimitedConsolidationAndItsSmallerRetry() throws Exception {
+        var primary = new ScriptedModel(false);
+        var requests = new CopyOnWriteArrayList<String>();
+        var finishedOversizedResponse = new AtomicBoolean();
+        var crashed = new AtomicBoolean();
+        String curated = "# Curated from the smaller batch";
+        Path work = directory.resolve("consolidation-workspace");
+        Path ledger = work.resolve("memory/2026-11-01.md");
+        Files.createDirectories(ledger.getParent());
+        Files.writeString(ledger, "x".repeat(80_000));
+        Model memory =
+                new Model() {
+                    public String getModelName() {
+                        return "consolidation-replay";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        requests.add(messages.get(1).getTextContent());
+                        return switch (requests.size()) {
+                            case 1 -> Flux.just(consolidationChunk("partial", "length"));
+                            case 2 ->
+                                    Flux.concat(
+                                                    Mono.just(
+                                                            consolidationChunk(
+                                                                    "x".repeat(32_769), null)),
+                                                    Mono.delay(Duration.ofMillis(200))
+                                                            .thenReturn(
+                                                                    consolidationChunk("", "stop")))
+                                            .doOnComplete(
+                                                    () -> finishedOversizedResponse.set(true));
+                            case 3 -> Flux.just(consolidationChunk(curated, "stop"));
+                            default ->
+                                    Flux.just(
+                                            consolidationChunk("# Incorrect wider batch", "stop"));
+                        };
+                    }
+                };
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                        binding -> {
+                            var workspace =
+                                    new WorkspaceManager(work, new LocalFilesystem(work), null) {
+                                        @Override
+                                        public void writeMemoryFileUtf8(
+                                                RuntimeContext context, String path, String text) {
+                                            if (crashed.compareAndSet(false, true)) {
+                                                binding.context().get(HarnessContext.class).stop();
+                                                throw new DurableException(
+                                                        DurableException.Code.FENCED,
+                                                        "Crash after the smaller model response");
+                                            }
+                                            super.writeMemoryFileUtf8(context, path, text);
+                                        }
+                                    };
+                            var consolidator = new MemoryConsolidator(workspace, memory, 20);
+                            return ReActAgent.builder()
+                                    .name("consolidation")
+                                    .model(primary)
+                                    .middleware(
+                                            new MiddlewareBase() {
+                                                public Set<ExtensionPoint> activePoints() {
+                                                    return Set.of(ExtensionPoint.ON_AGENT_FINISH);
+                                                }
+
+                                                public Mono<Void> onAgentFinish(
+                                                        Agent agent,
+                                                        RuntimeContext context,
+                                                        Msg result) {
+                                                    return consolidator.consolidate(context);
+                                                }
+                                            });
+                        },
+                        Map.of());
+        var thread = new ThreadKey(key, "main");
+        try (var backend = LocalBackend.open(directory.resolve("consolidation-replay"))) {
+            String turn;
+            try (var first = runtime(backend, adapter, null)) {
+                first.createSession(key, "agent").mainThread().view().definition();
+                turn = first.getSession(key).submit("input", "hello").turnId();
+                first.tick(thread);
+                assertTrue(crashed.get(), () -> String.valueOf(first.lastFailure(thread)));
+                assertFalse(backend.turn(thread, turn).status().terminal());
+                assertEquals(3, requests.size());
+                assertTrue(requests.get(2).length() < requests.get(1).length());
+                assertFalse(Files.exists(work.resolve("MEMORY.md")));
+            }
+            Thread.sleep(5);
+            try (var recovered = runtime(backend, adapter, null)) {
+                recovered.tick(thread);
+                assertNull(recovered.lastFailure(thread));
+                assertEquals(TurnStatus.SUCCEEDED, backend.turn(thread, turn).status());
+                assertEquals(1, primary.inputs.size());
+                assertEquals(3, requests.size(), "neither recovery request should be reissued");
+                assertTrue(finishedOversizedResponse.get());
+                assertEquals(curated, Files.readString(work.resolve("MEMORY.md")));
+                String progress = Files.readString(work.resolve("memory/.consolidation_state"));
+                int consumed = Integer.parseInt(progress.strip().split("\\t")[1]);
+                assertTrue(consumed > 0 && consumed < 15_000);
+            }
+        }
+    }
+
+    private static ChatResponse consolidationChunk(String text, String finishReason) {
+        return ChatResponse.builder()
+                .content(List.of(TextBlock.builder().text(text).build()))
+                .finishReason(finishReason)
+                .build();
     }
 
     @Test

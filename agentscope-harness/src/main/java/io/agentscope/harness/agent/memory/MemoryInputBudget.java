@@ -74,4 +74,29 @@ final class MemoryInputBudget {
                 content.length(),
                 keptChars);
     }
+
+    /** Raw UTF-16 end offset for a contiguous ledger slice; never adds omission markers. */
+    static int sliceEnd(String content, int start, int limit) {
+        int end = Math.min(content.length(), limit);
+        if (end < content.length()) {
+            if (end > start
+                    && Character.isHighSurrogate(content.charAt(end - 1))
+                    && Character.isLowSurrogate(content.charAt(end))) {
+                end--;
+            }
+            if (end > start && content.charAt(end - 1) == '\r' && content.charAt(end) == '\n') {
+                end--;
+            }
+            int newline = content.lastIndexOf('\n', end - 1);
+            if (newline >= start) {
+                // A heading alone leaves the model with nothing to merge on this pass.
+                int payload =
+                        content.startsWith("## ", start) ? content.indexOf('\n', start) + 1 : start;
+                if (payload <= newline && !content.substring(payload, newline + 1).isBlank()) {
+                    return newline + 1;
+                }
+            }
+        }
+        return end;
+    }
 }

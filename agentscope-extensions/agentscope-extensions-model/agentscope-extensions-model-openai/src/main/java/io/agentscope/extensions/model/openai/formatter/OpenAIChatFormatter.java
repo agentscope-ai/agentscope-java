@@ -274,6 +274,12 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
                 String key = entry.getKey();
                 Object value = entry.getValue();
 
+                if (value == null
+                        && ("max_tokens".equals(key) || "max_completion_tokens".equals(key))) {
+                    // A per-request output limit can mask a raw model default for these fields.
+                    continue;
+                }
+
                 switch (key) {
                     case "stop":
                         if (value instanceof List) {
