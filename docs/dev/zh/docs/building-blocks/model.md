@@ -518,6 +518,22 @@ DashScopeChatModel model =
 
 如果提供商的载荷格式不属于以上几种，开发者可以实现 `Formatter<TReq, TResp, TParams>` 接口（位于 `io.agentscope.core.formatter`），并通过同一个 `formatter(...)` 字段传入。
 
+### 在 OpenAI Chat Completions 中发送 PDF
+
+如果模型支持 PDF 输入，可以在用户消息中加入 `DocumentBlock`。标准的 `OpenAIChatFormatter` 会将文件内容放进 `file` 字段。传入原始 Base64 字符串即可，无需添加数据 URL 前缀。
+
+```java
+DocumentBlock pdf = DocumentBlock.builder()
+        .name("report.pdf")
+        .source(new Base64Source("application/pdf", base64Data))
+        .build();
+Msg message = Msg.builder().role(MsgRole.USER).content(pdf).build();
+```
+
+对于本地 PDF，可以使用 `new URLSource(path.toString())` 或 `new URLSource(path.toUri().toString())`。如果路径没有扩展名，可以用 `new URLSource(path.toString(), "application/pdf")` 指定类型。格式化器会自动读取文件，并将内容发给配置的模型服务。请只传入应用有权分享的文件路径。在 Reactor 非阻塞线程上，请传入 Base64，避免同步读取文件。
+
+每个 PDF 必须小于 50 MB，同一次请求中所有消息的文件解码后合计最多 50 MB。对于不支持的类型、远程 URL、缺少 `%PDF-` 文件头的本地文件、不可读或超限的文件，格式化器保留文本引用。引用可能包含来源路径或 URL。其他模型提供商的专用格式化器子类和工具返回值沿用原有行为。
+
 ### 自定义模型提供商
 
 接入自定义模型提供商的最小路径是：实现一个 `CredentialBase` 子类与一个 `ChatModelBase` 子类。

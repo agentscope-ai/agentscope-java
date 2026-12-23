@@ -53,7 +53,7 @@ import org.slf4j.LoggerFactory;
  * Converts AgentScope Msg objects to OpenAI DTO types (for HTTP API).
  *
  * <p>This class handles all message role conversions including system, user, assistant, and tool
- * messages. It supports multimodal content (text, images, audio) and tool calling functionality.
+ * messages. It supports multimodal content (text, images, audio, video and PDF) and tool calling.
  */
 public class OpenAIMessageConverter {
 
@@ -79,12 +79,16 @@ public class OpenAIMessageConverter {
      * Convert single Msg to OpenAI DTO Message.
      *
      * @param msg The message to convert
-     * @param hasMediaContent Whether the message contains media (images/audio)
+     * @param hasMediaContent Whether the message contains media
      * @return OpenAIMessage for OpenAI API
      * @throws IllegalArgumentException if the input contains multiple tool results. Use
      *     {@link OpenAIChatFormatter#format(List)} to emit one message per result.
      */
     public OpenAIMessage convertToMessage(Msg msg, boolean hasMediaContent) {
+        return convertToMessage(msg, hasMediaContent, new OpenAIPdfInput());
+    }
+
+    OpenAIMessage convertToMessage(Msg msg, boolean hasMediaContent, OpenAIPdfInput pdfs) {
         // Check if SYSTEM message contains tool result - treat as TOOL role
         OpenAIMessage result;
         if (msg.getRole() == MsgRole.SYSTEM && msg.hasContentBlocks(ToolResultBlock.class)) {
@@ -93,7 +97,7 @@ public class OpenAIMessageConverter {
             result =
                     switch (msg.getRole()) {
                         case SYSTEM -> convertSystemMessage(msg);
-                        case USER -> convertUserMessage(msg, hasMediaContent);
+                        case USER -> convertUserMessage(msg, hasMediaContent, pdfs);
                         case ASSISTANT -> convertAssistantMessage(msg);
                         case TOOL -> convertToolMessage(msg);
                     };
@@ -126,9 +130,11 @@ public class OpenAIMessageConverter {
      *
      * @param msg The user message
      * @param hasMediaContent Whether the message contains media
+     * @param pdfs Request-scoped PDF converter, or null to keep text references
      * @return OpenAIMessage
      */
-    private OpenAIMessage convertUserMessage(Msg msg, boolean hasMediaContent) {
+    private OpenAIMessage convertUserMessage(
+            Msg msg, boolean hasMediaContent, OpenAIPdfInput pdfs) {
         OpenAIMessage.Builder builder = OpenAIMessage.builder().role("user");
 
         if (msg.getName() != null) {
@@ -150,7 +156,7 @@ public class OpenAIMessageConverter {
         }
 
         // Multi-modal path: build ContentPart list
-        List<OpenAIContentPart> contentParts = convertContentBlocks(blocks);
+        List<OpenAIContentPart> contentParts = convertContentBlocks(blocks, pdfs);
 
         if (!contentParts.isEmpty()) {
             builder.content(contentParts);
@@ -166,9 +172,11 @@ public class OpenAIMessageConverter {
      * Convert content blocks to OpenAI content parts.
      *
      * @param blocks List of content blocks
+     * @param pdfs PDF converter for supported user messages, or null for other content
      * @return List of OpenAI content parts
      */
-    private List<OpenAIContentPart> convertContentBlocks(List<ContentBlock> blocks) {
+    private List<OpenAIContentPart> convertContentBlocks(
+            List<ContentBlock> blocks, OpenAIPdfInput pdfs) {
         List<OpenAIContentPart> contentParts = new ArrayList<>();
 
         for (ContentBlock block : blocks) {
@@ -301,11 +309,11 @@ public class OpenAIMessageConverter {
                                     "[Media - processing failed: " + errorMsg + "]"));
                 }
             } else if (block instanceof DocumentBlock db) {
-                log.warn(
-                        "DocumentBlock is not supported by OpenAI; sending a text reference"
-                                + " instead of '{}'",
-                        db.getName() != null ? db.getName() : db.getId());
-                contentParts.add(OpenAIContentPart.text(DocumentReferenceRenderer.render(db)));
+                OpenAIContentPart file = pdfs == null ? null : pdfs.convert(db);
+                contentParts.add(
+                        file != null
+                                ? file
+                                : OpenAIContentPart.text(DocumentReferenceRenderer.render(db)));
             } else if (block instanceof ToolUseBlock) {
                 log.warn("ToolUseBlock is not supported in user messages");
             } else if (block instanceof ToolResultBlock) {
@@ -479,7 +487,7 @@ public class OpenAIMessageConverter {
 
         // Check for multimodal content in tool result
         if (result != null && hasMediaContent(result.getOutput())) {
-            List<OpenAIContentPart> parts = convertContentBlocks(result.getOutput());
+            List<OpenAIContentPart> parts = convertContentBlocks(result.getOutput(), null);
             builder.content(parts);
         } else {
             // Use provided converter for text-only or fallback

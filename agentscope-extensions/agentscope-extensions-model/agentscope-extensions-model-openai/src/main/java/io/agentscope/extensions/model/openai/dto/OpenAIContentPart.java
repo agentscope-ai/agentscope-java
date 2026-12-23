@@ -27,6 +27,7 @@ import java.util.Map;
  * - "image_url" type with image_url field
  * - "video_url" type with video_url field
  * - "input_audio" type with input_audio field
+ * - "file" type with file field
  *
  * <p>Example text part:
  * <pre>{@code
@@ -46,7 +47,7 @@ import java.util.Map;
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public class OpenAIContentPart {
 
-    /** Content type: "text", "image_url", "video_url", or "input_audio". */
+    /** Content type: "text", "image_url", "video_url", "input_audio", or "file". */
     @JsonProperty("type")
     private String type;
 
@@ -65,6 +66,9 @@ public class OpenAIContentPart {
     /** Video URL object (for type="video_url"). */
     @JsonProperty("video_url")
     private OpenAIVideoUrl videoUrl;
+
+    @JsonProperty("file")
+    private Map<String, String> file;
 
     /** Cache control configuration for this content part. */
     @JsonProperty("cache_control")
@@ -111,6 +115,16 @@ public class OpenAIContentPart {
 
     public void setVideoUrl(OpenAIVideoUrl videoUrl) {
         this.videoUrl = videoUrl;
+    }
+
+    /** @return inline file fields, or null for other content types */
+    public Map<String, String> getFile() {
+        return file;
+    }
+
+    /** @param file the inline file fields, including filename and file_data */
+    public void setFile(Map<String, String> file) {
+        this.file = file;
     }
 
     /**
@@ -198,6 +212,20 @@ public class OpenAIContentPart {
         return part;
     }
 
+    /**
+     * Create an inline file content part.
+     *
+     * @param filename the file name without directory components
+     * @param dataUrl the Base64 data URL including its media type
+     * @return a new OpenAIContentPart
+     */
+    public static OpenAIContentPart file(String filename, String dataUrl) {
+        OpenAIContentPart part = new OpenAIContentPart();
+        part.setType("file");
+        part.setFile(Map.of("filename", filename, "file_data", dataUrl));
+        return part;
+    }
+
     public static Builder builder() {
         return new Builder();
     }
@@ -227,6 +255,17 @@ public class OpenAIContentPart {
 
         public Builder videoUrl(OpenAIVideoUrl videoUrl) {
             part.setVideoUrl(videoUrl);
+            return this;
+        }
+
+        /**
+         * Set the inline file fields.
+         *
+         * @param file the filename and file_data fields
+         * @return this builder
+         */
+        public Builder file(Map<String, String> file) {
+            part.setFile(file);
             return this;
         }
 
