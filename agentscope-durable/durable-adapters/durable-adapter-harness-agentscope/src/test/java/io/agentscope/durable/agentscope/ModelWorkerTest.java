@@ -367,7 +367,12 @@ class ModelWorkerTest {
     }
 
     @Test
-    @Timeout(10)
+    // The method busy-waits for a 500ms lease to expire and be recovered before the
+    // takeover assertions; under -T1C contention on ubuntu-latest that wait plus the
+    // surrounding SQLite transactions outlived the previous 10s deadline (CI run on head
+    // e256b1f819, 2026-12-20, elapsed 10.04s). 30s is the established deflake tier; the
+    // green path still finishes in seconds.
+    @Timeout(30)
     void liveLeaseRejectsDuplicateAndExpiredProviderIsUnknown() throws Exception {
         try (var records = JdbcRecordStore.sqlite(directory.resolve("leases.db"))) {
             var objects = new RecordObjectStore(records);
