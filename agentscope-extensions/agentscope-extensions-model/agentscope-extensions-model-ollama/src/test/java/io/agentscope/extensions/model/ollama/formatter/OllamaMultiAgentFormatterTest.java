@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.FileIdSource;
@@ -525,6 +526,80 @@ class OllamaMultiAgentFormatterTest {
             }
         }
         assertTrue(hasPromotedImageMessage, "Should contain a promoted image message");
+    }
+
+    @Test
+    void promotesAllImagesFromOneToolResultInOrder() {
+        ImageBlock first =
+                ImageBlock.builder().source(new Base64Source("image/png", "AQI=")).build();
+        ImageBlock second =
+                ImageBlock.builder().source(new Base64Source("image/png", "AwQ=")).build();
+        ToolResultBlock output =
+                ToolResultBlock.of(
+                        "call",
+                        "palette",
+                        List.of(
+                                TextBlock.builder().text("first").build(),
+                                first,
+                                TextBlock.builder().text("second").build(),
+                                second));
+        List<Msg> history =
+                List.of(Msg.builder().role(MsgRole.TOOL).name("palette").content(output).build());
+
+        List<OllamaMessage> messages = new OllamaMultiAgentFormatter(true).format(history);
+        assertEquals(
+                List.of("tool", "user"), messages.stream().map(OllamaMessage::getRole).toList());
+        assertEquals("call", messages.get(0).getToolCallId());
+        assertTrue(messages.get(0).getContent().startsWith("first\nsecond\n"));
+        assertEquals(List.of("AQI=", "AwQ="), messages.get(1).getImages());
+
+        List<OllamaMessage> disabled = new OllamaMultiAgentFormatter(false).format(history);
+        assertEquals(1, disabled.size());
+        assertEquals("first\nsecond", disabled.get(0).getContent());
+    }
+
+    @Test
+    void preservesLegacyTopLevelToolImagesWithATextualHint() {
+        TextBlock hint = TextBlock.builder().text("image can be found at: swatch.png").build();
+        ImageBlock top = new ImageBlock(new Base64Source("image/png", "AQI="));
+        ToolResultBlock textOnly = ToolResultBlock.of("call", "palette", List.of(hint));
+        for (List<ContentBlock> blocks :
+                List.of(List.<ContentBlock>of(hint, top), List.<ContentBlock>of(top, textOnly))) {
+            List<Msg> history =
+                    List.of(
+                            Msg.builder()
+                                    .role(MsgRole.TOOL)
+                                    .name("palette")
+                                    .content(blocks)
+                                    .build());
+            List<OllamaMessage> result = new OllamaMultiAgentFormatter(true).format(history);
+            assertEquals(
+                    List.of("tool", "user"), result.stream().map(OllamaMessage::getRole).toList());
+            assertEquals(List.of("AQI="), result.get(1).getImages());
+            assertTrue(result.get(1).getContent().contains("swatch.png"));
+            assertEquals(1, new OllamaMultiAgentFormatter(false).format(history).size());
+        }
+        List<Msg> onlyHint =
+                List.of(Msg.builder().role(MsgRole.TOOL).name("palette").content(hint).build());
+        assertEquals(1, new OllamaMultiAgentFormatter(true).format(onlyHint).size());
+    }
+
+    @Test
+    void preservesTabsInLegacyImageLabel() {
+        String label = "swatch\tlegend.png";
+        Msg tool =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .name("palette")
+                        .content(
+                                List.of(
+                                        TextBlock.builder()
+                                                .text("image can be found at: " + label)
+                                                .build(),
+                                        new ImageBlock(new Base64Source("image/png", "AQI="))))
+                        .build();
+        OllamaMessage promoted = new OllamaMultiAgentFormatter(true).format(List.of(tool)).get(1);
+        assertTrue(promoted.getContent().contains("The image from '" + label + "'"));
     }
 
     @Test
