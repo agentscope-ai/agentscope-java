@@ -163,6 +163,27 @@ class SandboxBackedFilesystemTest {
     }
 
     @Test
+    void executePreservesTruncationWhenCommandFails() {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        BaseFakeSandbox sandbox =
+                new BaseFakeSandbox(new ExecResult(0, "", "", false)) {
+                    @Override
+                    public ExecResult exec(
+                            RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
+                        throw new SandboxException.ExecException(
+                                new ExecResult(7, "partial output", "", true));
+                    }
+                };
+        filesystem.setSandbox(sandbox);
+
+        var result = filesystem.execute(RT, "large command", 30);
+
+        assertEquals(7, result.exitCode());
+        assertTrue(result.truncated());
+        assertTrue(result.output().contains("partial output"));
+    }
+
+    @Test
     void downloadFiles_decodesWrappedBase64Output() {
         byte[] expected = new byte[] {1, 2, 3, 4, 5, 6};
         SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
@@ -215,6 +236,27 @@ class SandboxBackedFilesystemTest {
     void downloadFiles_rejectsTruncatedExecOutput() {
         SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
         FakeSandbox sandbox = new FakeSandbox(new ExecResult(0, "partial", "", true));
+        filesystem.setSandbox(sandbox);
+
+        List<FileDownloadResponse> responses =
+                filesystem.downloadFiles(RT, List.of("/tmp/truncated.bin"));
+
+        assertTrue(!responses.get(0).isSuccess());
+        assertEquals("File download output was truncated by the sandbox", responses.get(0).error());
+    }
+
+    @Test
+    void downloadFiles_rejectsTruncatedFailedExecOutput() {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        BaseFakeSandbox sandbox =
+                new BaseFakeSandbox(new ExecResult(0, "", "", false)) {
+                    @Override
+                    public ExecResult exec(
+                            RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
+                        throw new SandboxException.ExecException(
+                                new ExecResult(7, "partial", "", true));
+                    }
+                };
         filesystem.setSandbox(sandbox);
 
         List<FileDownloadResponse> responses =
