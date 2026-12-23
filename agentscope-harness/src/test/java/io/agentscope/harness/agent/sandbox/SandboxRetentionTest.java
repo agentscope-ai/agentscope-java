@@ -44,6 +44,7 @@ import java.io.IOException;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 
@@ -125,6 +126,29 @@ class SandboxRetentionTest {
         verify(sandbox).shutdown();
     }
 
+    @ParameterizedTest
+    @EnumSource(SandboxReleasePolicy.class)
+    void persistedResumeReceivesCurrentCallOptions(SandboxReleasePolicy policy) throws Exception {
+        when(client.supportsRetention()).thenReturn(true);
+        when(store.load(any())).thenReturn(Optional.of("saved"));
+        SandboxState state = mock(SandboxState.class);
+        SandboxClientOptions options = mock(SandboxClientOptions.class);
+        when(client.deserializeState("saved", null)).thenReturn(state);
+        when(client.resume(state, options)).thenReturn(sandbox);
+        SandboxContext config =
+                SandboxContext.builder()
+                        .clientOptions(options)
+                        .isolationScope(IsolationScope.SESSION)
+                        .releasePolicy(policy)
+                        .build();
+
+        assertSame(sandbox, manager.acquire(config, runtime()).getSandbox());
+
+        verify(client).resume(state, options);
+        verify(client, never()).resume(state);
+        verify(client, never()).create(any(), any(), any());
+    }
+
     @Test
     void unsupportedBackendRejectedBeforeAcquire() throws Exception {
         when(client.supportsRetention()).thenCallRealMethod();
@@ -176,6 +200,7 @@ class SandboxRetentionTest {
         SandboxContext config =
                 SandboxContext.builder()
                         .externalSandboxState(state)
+                        .clientOptions(mock(SandboxClientOptions.class))
                         .releasePolicy(SandboxReleasePolicy.RETAIN)
                         .build();
         manager.release(manager.acquire(config, null));
@@ -184,6 +209,7 @@ class SandboxRetentionTest {
         verify(sandbox, never()).shutdown();
         verify(store, never()).load(any());
         verify(store, never()).save(any(), any());
+        verify(client, never()).resume(any(), any());
     }
 
     @Test
@@ -253,6 +279,50 @@ class SandboxRetentionTest {
                 () -> guarded.acquire(context(SandboxReleasePolicy.RETAIN), runtime()));
         verify(client, never()).create(any(), any(), any());
         verify(lease).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void noAllocationErrorOutsideResumeDoesNotCreateRetainedSandbox(boolean duringDeserialize)
+            throws Exception {
+        when(client.supportsRetention()).thenReturn(true);
+        var failure = new SandboxException.SandboxNotAllocatedException("not a resume result");
+        if (duringDeserialize) {
+            when(store.load(any())).thenReturn(Optional.of("saved"));
+            when(client.deserializeState("saved", null)).thenThrow(failure);
+        } else {
+            when(store.load(any())).thenThrow(failure);
+        }
+        SandboxLease lease = mock(SandboxLease.class);
+        SandboxManager guarded = new SandboxManager(client, store, "agent", key -> lease);
+
+        assertSame(
+                failure,
+                assertThrows(
+                        SandboxException.SandboxNotAllocatedException.class,
+                        () -> guarded.acquire(context(SandboxReleasePolicy.RETAIN), runtime())));
+        verify(client, never()).create(any(), any(), any());
+        verify(lease).close();
+    }
+
+    @Test
+    void unallocatedExplicitStateDoesNotCreateReplacement() throws Exception {
+        when(client.supportsRetention()).thenReturn(true);
+        SandboxState state = mock(SandboxState.class);
+        when(client.resume(state))
+                .thenThrow(new SandboxException.SandboxNotAllocatedException("no allocation"));
+        SandboxContext config =
+                SandboxContext.builder()
+                        .externalSandboxState(state)
+                        .releasePolicy(SandboxReleasePolicy.RETAIN)
+                        .build();
+
+        assertThrows(
+                SandboxException.SandboxConfigurationException.class,
+                () -> manager.acquire(config, null));
+        verify(client, never()).create(any(), any(), any());
+        verify(store, never()).load(any());
+        verify(store, never()).save(any(), any());
     }
 
     @Test

@@ -17,10 +17,19 @@ package io.agentscope.durable;
 
 import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.durable.store.ObjectStore.Reference;
+import io.agentscope.durable.store.RecordStore;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.zip.DataFormatException;
+import java.util.zip.Deflater;
+import java.util.zip.Inflater;
 
 /** Content-defined chunks let successive full-history journal entries share their stable bytes. */
 final class JournalContent {
@@ -34,10 +43,134 @@ final class JournalContent {
 
     record Root(Reference reference, int levels, int size, String digest) {}
 
-    static Root put(ObjectStore store, String scope, byte[] bytes) {
+    private static final String ID = "journal";
+    private final RecordStore records;
+
+    JournalContent(RecordStore records) {
+        this.records = records;
+    }
+
+    // Published only after the transaction commits. At most 2048 x 8 KiB per backend.
+    private final LinkedHashMap<Reference, byte[]> cache = new LinkedHashMap<>(64, 0.75f, true);
+
+    private synchronized byte[] cached(Reference ref) {
+        return cache.get(ref);
+    }
+
+    private synchronized void remember(Map<Reference, byte[]> verified) {
+        verified.forEach(
+                (ref, bytes) -> {
+                    cache.put(ref, bytes);
+                    if (cache.size() > 2048) cache.remove(cache.keySet().iterator().next());
+                });
+    }
+
+    private Reference stage(Map<Reference, byte[]> pending, String scope, byte[] bytes) {
+        var ref = ObjectStore.reference(ID, scope, bytes);
+        if (cached(ref) == null) pending.putIfAbsent(ref, bytes);
+        return ref;
+    }
+
+    private void flush(String scope, Map<Reference, byte[]> pending) {
+        if (pending.isEmpty()) return;
+        records.transaction(
+                "journal-chunks:" + scope,
+                tx -> {
+                    tx.prefetch(pending.keySet().stream().map(Reference::digest).toList());
+                    pending.forEach(
+                            (ref, bytes) -> {
+                                var existing = tx.get(ref.digest());
+                                if (existing == null)
+                                    tx.put(ref.digest(), DurableJson.value(encode(bytes)));
+                                else
+                                    ObjectStore.verify(
+                                            ID, ref, decode(existing.asText(), bytes.length));
+                            });
+                    return null;
+                });
+        remember(pending);
+    }
+
+    private byte[] load(String scope, List<Reference> refs) {
+        var available = new LinkedHashMap<Reference, byte[]>();
+        var missing = new java.util.LinkedHashSet<Reference>();
+        for (var ref : refs) {
+            var bytes = cached(ref);
+            if (bytes == null) missing.add(ref);
+            else available.put(ref, bytes);
+        }
+        if (!missing.isEmpty()) {
+            var loaded =
+                    records.snapshot(
+                            "journal-chunks:" + scope,
+                            tx -> {
+                                tx.prefetch(missing.stream().map(Reference::digest).toList());
+                                var verified = new LinkedHashMap<Reference, byte[]>();
+                                for (var ref : missing) {
+                                    var part = tx.get(ref.digest());
+                                    if (part == null)
+                                        throw new DurableException(
+                                                DurableException.Code.INVALID,
+                                                "Missing journal chunk");
+                                    verified.put(
+                                            ref,
+                                            ObjectStore.verify(
+                                                    ID,
+                                                    ref,
+                                                    decode(part.asText(), (int) ref.size())));
+                                }
+                                return verified;
+                            });
+            remember(loaded);
+            available.putAll(loaded);
+        }
+        var out = new ByteArrayOutputStream();
+        for (var ref : refs) out.writeBytes(available.get(ref));
+        return out.toByteArray();
+    }
+
+    // Keep incompressible objects raw. The marker is outside the Base64 alphabet.
+    private static String encode(byte[] chunk) {
+        if (chunk.length >= 256) {
+            var encoder = new Deflater(Deflater.BEST_SPEED);
+            try {
+                encoder.setInput(chunk);
+                encoder.finish();
+                byte[] compressed = new byte[chunk.length - 16];
+                int length = encoder.deflate(compressed);
+                if (encoder.finished())
+                    return "~"
+                            + Base64.getEncoder().encodeToString(Arrays.copyOf(compressed, length));
+            } finally {
+                encoder.end();
+            }
+        }
+        return Base64.getEncoder().encodeToString(chunk);
+    }
+
+    private static byte[] decode(String stored, int size) {
+        if (!stored.startsWith("~")) return Base64.getDecoder().decode(stored);
+        var decoder = new Inflater();
+        try {
+            decoder.setInput(Base64.getDecoder().decode(stored.substring(1)));
+            byte[] bytes = new byte[size];
+            if (decoder.inflate(bytes) == size && decoder.finished() && decoder.getRemaining() == 0)
+                return bytes;
+            throw new DurableException(
+                    DurableException.Code.INVALID, "Invalid compressed object size");
+        } catch (DataFormatException invalid) {
+            throw new DurableException(
+                    DurableException.Code.INVALID, "Invalid compressed object", invalid);
+        } finally {
+            decoder.end();
+        }
+    }
+
+    Root put(String scope, byte[] bytes) {
+        var pending = new LinkedHashMap<Reference, byte[]>();
         if (bytes.length > ObjectStore.MAX_BYTES)
             throw new IllegalArgumentException("Journal content too large");
-        byte[] layer = bytes;
+        byte[] layer = bytes.length <= MAX ? bytes.clone() : bytes;
         int levels = 0;
         if (layer.length > MAX) {
             var index = new ByteArrayOutputStream();
@@ -49,7 +182,7 @@ final class JournalContent {
                 if (length >= MAX
                         || (length >= MIN && (hash & 2047) == 0)
                         || i == layer.length - 1) {
-                    appendChunk(store, scope, layer, start, i + 1, index);
+                    appendChunk(pending, scope, layer, start, i + 1, index);
                     start = i + 1;
                     hash = 0;
                 }
@@ -66,24 +199,26 @@ final class JournalContent {
                 if (length == MAX_INDEX
                         || (length >= 4 * DESCRIPTOR && (layer[end - 1] & 7) == 0)
                         || end == layer.length) {
-                    appendChunk(store, scope, layer, start, end, index);
+                    appendChunk(pending, scope, layer, start, end, index);
                     start = end;
                 }
             }
             layer = index.toByteArray();
             levels++;
         }
-        return new Root(store.put(scope, layer), levels, bytes.length, ObjectStore.digest(bytes));
+        var top = stage(pending, scope, layer);
+        flush(scope, pending);
+        return new Root(top, levels, bytes.length, ObjectStore.digest(bytes));
     }
 
-    private static void appendChunk(
-            ObjectStore store,
+    private void appendChunk(
+            Map<Reference, byte[]> pending,
             String scope,
             byte[] layer,
             int start,
             int end,
             ByteArrayOutputStream index) {
-        var chunk = store.put(scope, Arrays.copyOfRange(layer, start, end));
+        var chunk = stage(pending, scope, Arrays.copyOfRange(layer, start, end));
         index.writeBytes(
                 ByteBuffer.allocate(DESCRIPTOR)
                         .putInt(end - start)
@@ -100,30 +235,34 @@ final class JournalContent {
         return table;
     }
 
-    static byte[] read(ObjectStore store, String scope, Root root) {
-        if (!root.reference().scope().equals(scope) || root.levels() < 0 || root.levels() > 8)
+    byte[] read(String scope, Root root) {
+        if (!ID.equals(root.reference().store())
+                || root.reference().size() > MAX
+                || !root.reference().scope().equals(scope)
+                || root.levels() < 0
+                || root.levels() > 8)
             throw new DurableException(DurableException.Code.INVALID, "Invalid journal index");
-        var expected = new Reference(store.id(), scope, root.digest(), root.size());
-        byte[] layer = store.read(root.reference());
+        var expected = new Reference(ID, scope, root.digest(), root.size());
+        byte[] layer = load(scope, List.of(root.reference()));
         for (int level = root.levels(); level > 0; level--) {
             if (layer.length % DESCRIPTOR != 0)
                 throw new DurableException(
                         DurableException.Code.INVALID, "Incomplete journal index");
             var index = ByteBuffer.wrap(layer);
-            var restored = new ByteArrayOutputStream();
+            var refs = new ArrayList<Reference>();
+            int restored = 0;
             while (index.hasRemaining()) {
                 int length = index.getInt();
-                if (length <= 0 || length > MAX || length > root.size() - restored.size())
+                if (length <= 0 || length > MAX || length > root.size() - restored)
                     throw new DurableException(
                             DurableException.Code.INVALID, "Invalid journal chunk size");
                 byte[] digest = new byte[32];
                 index.get(digest);
-                restored.writeBytes(
-                        store.read(
-                                new Reference(store.id(), scope, HEX.formatHex(digest), length)));
+                refs.add(new Reference(ID, scope, HEX.formatHex(digest), length));
+                restored += length;
             }
-            layer = restored.toByteArray();
+            layer = load(scope, refs);
         }
-        return ObjectStore.verify(store.id(), expected, layer);
+        return ObjectStore.verify(ID, expected, layer);
     }
 }

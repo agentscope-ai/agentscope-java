@@ -614,7 +614,7 @@ public class ThreadHistoryTool {
     }
 
     private static String normalizeUser(String user) {
-        return user == null || user.isEmpty() ? null : user;
+        return user == null || user.isBlank() ? null : user;
     }
 
     private static RuntimeContext context(RuntimeContext context) {

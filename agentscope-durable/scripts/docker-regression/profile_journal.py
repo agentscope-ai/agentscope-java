@@ -18,7 +18,7 @@ def profile(container, database, user, milestones, detail_turn=None):
     query = """
         SELECT record_key, part_key, octet_length(payload),
                CASE
-                 WHEN record_key LIKE 'object:%' THEN payload
+                 WHEN (record_key LIKE 'object:%' OR record_key LIKE 'journal-chunks:%') THEN payload
                  WHEN part_key LIKE 'event:%' THEN
                      json_build_object('turnId', payload::json ->> 'turnId')::text
                  WHEN json_typeof(payload::json -> 'inline') = 'object' THEN
@@ -32,7 +32,7 @@ def profile(container, database, user, milestones, detail_turn=None):
                END
           FROM durable_parts
          WHERE part_key LIKE '%:journal:%' OR part_key LIKE 'journal:%'
-            OR record_key LIKE 'object:%' OR part_key LIKE 'event:%'
+            OR (record_key LIKE 'object:%' OR record_key LIKE 'journal-chunks:%') OR part_key LIKE 'event:%'
          ORDER BY record_key, part_key
     """
     command = [
@@ -59,7 +59,15 @@ def profile(container, database, user, milestones, detail_turn=None):
         for row in process.stdout:
             record, part, length, payload = row.rstrip("\n").split("\t", 3)
             length = int(length)
-            if record.startswith("object:"):
+            if record.startswith("journal-chunks:"):
+                encoded = json.loads(payload)
+                data = (
+                    zlib.decompress(base64.b64decode(encoded[1:]))
+                    if encoded.startswith("~")
+                    else base64.b64decode(encoded)
+                )
+                object_parts[part][0] = (data, length)
+            elif record.startswith("object:"):
                 if part.startswith("chunk:"):
                     encoded = json.loads(payload)
                     data = (

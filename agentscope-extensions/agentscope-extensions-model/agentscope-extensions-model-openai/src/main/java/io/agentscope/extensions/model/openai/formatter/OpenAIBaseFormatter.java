@@ -16,7 +16,7 @@
 package io.agentscope.extensions.model.openai.formatter;
 
 import io.agentscope.core.formatter.AbstractBaseFormatter;
-import io.agentscope.core.message.MessageMetadataKeys;
+import io.agentscope.core.internal.PromptCacheMetadata;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
@@ -180,24 +180,26 @@ public abstract class OpenAIBaseFormatter
 
     static void setCacheControlOnContent(OpenAIMessage message) {
         OpenAIContentPart lastPart = getOrCreateLastContentPart(message);
-        if (lastPart == null) {
-            throw new IllegalStateException(
-                    "Cannot place cache_control on a message without a content part");
-        }
-        if (lastPart.getCacheControl() == null) {
+        if (lastPart != null && lastPart.getCacheControl() == null) {
             lastPart.setCacheControl(EPHEMERAL_CACHE_CONTROL);
         }
     }
 
     private static OpenAIContentPart getOrCreateLastContentPart(OpenAIMessage message) {
         Object content = message.getContent();
-        if (content instanceof String text) {
+        if (content instanceof String text && !text.isEmpty()) {
             OpenAIContentPart textPart = OpenAIContentPart.text(text);
             message.setContent(List.of(textPart));
             return textPart;
-        } else if (content instanceof List<?> parts) {
+        }
+        return lastCacheableContentPart(content);
+    }
+
+    private static OpenAIContentPart lastCacheableContentPart(Object content) {
+        if (content instanceof List<?> parts) {
             for (int i = parts.size() - 1; i >= 0; i--) {
-                if (parts.get(i) instanceof OpenAIContentPart part) {
+                if (parts.get(i) instanceof OpenAIContentPart part
+                        && (part.getText() == null || !part.getText().isEmpty())) {
                     return part;
                 }
             }
@@ -206,11 +208,7 @@ public abstract class OpenAIBaseFormatter
     }
 
     static Boolean cacheControlDirective(Msg msg) {
-        if (msg == null || msg.getMetadata() == null) {
-            return null;
-        }
-        Object directive = msg.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL);
-        return directive instanceof Boolean value ? value : null;
+        return PromptCacheMetadata.directive(msg);
     }
 
     static void applyAutomaticCacheControl(
@@ -237,13 +235,28 @@ public abstract class OpenAIBaseFormatter
         }
 
         LinkedHashSet<Integer> candidates = new LinkedHashSet<>();
-        int lastIndex = messages.size() - 1;
-        if (shouldAutoCache(cacheDirectives.get(lastIndex))) {
-            candidates.add(lastIndex);
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            OpenAIMessage message = messages.get(i);
+            if ("system".equals(message.getRole())) {
+                continue;
+            }
+            Boolean directive = cacheDirectives.get(i);
+            if (!hasCacheableContent(message)) {
+                continue;
+            }
+            if (Boolean.TRUE.equals(directive)) {
+                break;
+            }
+            if (shouldAutoCache(directive)) {
+                candidates.add(i);
+                break;
+            }
         }
         for (int i = 0; i < messages.size(); i++) {
-            if ("system".equals(messages.get(i).getRole())
-                    && shouldAutoCache(cacheDirectives.get(i))) {
+            OpenAIMessage message = messages.get(i);
+            if ("system".equals(message.getRole())
+                    && shouldAutoCache(cacheDirectives.get(i))
+                    && hasCacheableContent(message)) {
                 candidates.add(i);
             }
         }
@@ -255,6 +268,17 @@ public abstract class OpenAIBaseFormatter
             setCacheControlOnContent(messages.get(index));
             markerCount++;
         }
+    }
+
+    private static boolean hasCacheableContent(OpenAIMessage message) {
+        if (message == null) {
+            return false;
+        }
+        Object content = message.getContent();
+        if (content instanceof String text) {
+            return !text.isEmpty();
+        }
+        return lastCacheableContentPart(content) != null;
     }
 
     private static boolean shouldAutoCache(Boolean directive) {

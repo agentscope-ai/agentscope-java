@@ -57,6 +57,7 @@ final class InvocationRecords {
         public String id;
         public String model;
         public String purpose;
+        public boolean collecting;
         public int iteration;
         public long startedAt;
         public Long endedAt;
@@ -94,7 +95,6 @@ final class InvocationRecords {
     }
 
     private ModelCall requireModel(String runId, String id) {
-        require(runId);
         var value = tx.get(modelKey(runId, id));
         if (value == null) throw failure(DurableException.Code.NOT_FOUND, "Model call not found");
         var call = DurableJson.convert(value, ModelCall.class);
@@ -104,9 +104,17 @@ final class InvocationRecords {
     }
 
     ModelCallView modelCall(String runId, String id) {
+        var run = require(runId);
+        return view(requireModel(runId, id), run.view.status().terminal());
+    }
+
+    void addUsage(DurableUsage.Accumulator usage, String runId, String id, boolean terminal) {
         var call = requireModel(runId, id);
-        boolean lost =
-                call.status == ModelStatus.RUNNING && require(runId).view.status().terminal();
+        usage.model(view(call, terminal), call.collecting);
+    }
+
+    private ModelCallView view(ModelCall call, boolean terminal) {
+        boolean lost = call.status == ModelStatus.RUNNING && terminal;
         var requests =
                 call.requests.stream()
                         .map(
@@ -141,7 +149,7 @@ final class InvocationRecords {
         return new ModelCallView(
                 thread,
                 turn.id,
-                runId,
+                call.runId,
                 call.stepId,
                 call.id,
                 call.model,
@@ -184,6 +192,7 @@ final class InvocationRecords {
             call.id = id;
             call.model = data.required("model").asText();
             call.purpose = data.required("purpose").asText();
+            call.collecting = data.path("collecting").asBoolean();
             call.iteration = data.required("iteration").asInt();
             call.startedAt = data.required("startedAt").asLong();
             long index = ++run.modelCount;

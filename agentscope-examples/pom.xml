@@ -38,6 +38,7 @@
         <module>super-agent</module>
         <module>agents/agentscope-paw</module>
         <module>agents/agentscope-chat</module>
+        <module>personal-agent/local</module>
         <module>agents/agentscope-dataagent</module>
         <module>agents/agentscope-codingagent</module>
     </modules>
@@ -51,4 +52,12 @@
         <micronaut.version>4.10.13</micronaut.version>
     </properties>
 
+    <profiles>
+        <profile>
+            <id>managed-agents</id>
+            <modules>
+                <module>managed-agents</module>
+            </modules>
+        </profile>
+    </profiles>
 </project>

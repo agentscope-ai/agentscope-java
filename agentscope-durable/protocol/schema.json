@@ -296,6 +296,32 @@
         }
       }
     },
+    "checkpointCandidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metadata",
+        "settled",
+        "eligibility"
+      ],
+      "properties": {
+        "metadata": {
+          "$ref": "#/$defs/checkpointMetadata"
+        },
+        "settled": {
+          "type": "boolean"
+        },
+        "eligibility": {
+          "enum": [
+            "CANDIDATE",
+            "UNSETTLED",
+            "RESTRICTED",
+            "INCOMPATIBLE_BINDING",
+            "RESTORER_UNAVAILABLE"
+          ]
+        }
+      }
+    },
     "checkpointMetadata": {
       "type": "object",
       "additionalProperties": false,
@@ -348,6 +374,11 @@
         "origin"
       ],
       "properties": {
+        "parentCallId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
         "callId": {
           "type": "string",
           "minLength": 1,
@@ -889,6 +920,15 @@
         }
       }
     },
+    "harnessFeatures": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["supplementalInputs", "modelAccounting"],
+      "properties": {
+        "supplementalInputs": { "type": "boolean" },
+        "modelAccounting": { "type": "boolean" }
+      }
+    },
     "harnessCapabilities": {
       "type": "object",
       "additionalProperties": false,
@@ -921,6 +961,7 @@
         "externalTools": {
           "type": "boolean"
         },
+        "features": { "$ref": "#/$defs/harnessFeatures" },
         "inputContentTypes": {
           "type": "array",
           "items": {
@@ -1564,6 +1605,9 @@
                 "startedAt"
               ],
               "properties": {
+                "collecting": {
+                  "type": "boolean"
+                },
                 "modelCallId": {
                   "type": "string",
                   "minLength": 1,
@@ -2713,6 +2757,9 @@
                 "startedAt"
               ],
               "properties": {
+                "collecting": {
+                  "type": "boolean"
+                },
                 "modelCallId": {
                   "type": "string",
                   "minLength": 1,
@@ -3273,6 +3320,826 @@
         }
       }
     },
+    "toolPhase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "binding",
+        "phase",
+        "checkpoint",
+        "waiting",
+        "result"
+      ],
+      "properties": {
+        "executionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "binding": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "phase": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "checkpoint": {},
+        "waiting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/wait"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/toolResponse"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "threadState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "revision",
+        "value"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "value": {}
+      }
+    },
+    "stateWrite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "expectedRevision",
+        "value"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "value": {}
+      }
+    },
+    "phaseChanges": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tools",
+        "state"
+      ],
+      "properties": {
+        "tools": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/toolPhase"
+          }
+        },
+        "state": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/stateWrite"
+          }
+        }
+      }
+    },
+    "graphTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "callId",
+        "name",
+        "executionId",
+        "status",
+        "origin",
+        "applied",
+        "appliedAt",
+        "phase",
+        "waiting",
+        "child"
+      ],
+      "properties": {
+        "parentCallId": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "callId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "executionId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "REQUESTED",
+            "WAITING",
+            "DISPATCHED",
+            "RUNNING",
+            "SUCCEEDED",
+            "FAILED",
+            "CANCELLED",
+            "DENIED",
+            "UNKNOWN"
+          ]
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/runStepRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "appliedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/runStepRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "phase": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "waiting": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/wait"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "child": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/delegationLink"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "graphModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "origin",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "origin": {
+          "$ref": "#/$defs/runStepRef"
+        },
+        "status": {
+          "enum": [
+            "RUNNING",
+            "COMPLETED",
+            "FAILED",
+            "CANCELLED",
+            "LOST"
+          ]
+        }
+      }
+    },
+    "turnTaskGraph": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "turn",
+        "blockers",
+        "runs",
+        "steps",
+        "models",
+        "tools"
+      ],
+      "properties": {
+        "turn": {
+          "$ref": "#/$defs/turn"
+        },
+        "blockers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/turnBlocker"
+          }
+        },
+        "runs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/run"
+          }
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          }
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/graphModel"
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/graphTool"
+          }
+        }
+      }
+    },
+    "backend_threadStateRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "threadState"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "thread",
+            "name"
+          ],
+          "properties": {
+            "thread": {
+              "$ref": "#/$defs/thread"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        }
+      }
+    },
+    "backend_threadStateResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/threadState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "user_getThreadStateRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "getThreadState"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "session",
+            "threadId",
+            "name"
+          ],
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/session"
+            },
+            "threadId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        }
+      }
+    },
+    "user_getThreadStateResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/threadState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "usageTotals": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "calls",
+        "requests",
+        "retries",
+        "tokens",
+        "complete"
+      ],
+      "properties": {
+        "calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "requests": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tokens": {
+          "$ref": "#/$defs/tokenUsage"
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      }
+    },
+    "usageModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "model",
+        "purpose",
+        "usage"
+      ],
+      "properties": {
+        "provider": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "usage": {
+          "$ref": "#/$defs/usageTotals"
+        }
+      }
+    },
+    "usageTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "calls",
+        "reports",
+        "tokens"
+      ],
+      "properties": {
+        "calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reports": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tokens": {
+          "$ref": "#/$defs/tokenUsage"
+        }
+      }
+    },
+    "durableUsage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "models",
+        "tools"
+      ],
+      "properties": {
+        "total": {
+          "$ref": "#/$defs/usageTotals"
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/usageModel"
+          }
+        },
+        "tools": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/usageTool"
+          }
+        }
+      }
+    },
+    "backend_usageRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "usage"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "session",
+            "includeTools"
+          ],
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/session"
+            },
+            "threadId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "turnId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "runId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "includeTools": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "backend_usageResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "$ref": "#/$defs/durableUsage"
+        }
+      }
+    },
+    "user_getUsageRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "getUsage"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "session"
+          ],
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/session"
+            },
+            "threadId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "turnId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "runId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "dependentRequired": {
+            "turnId": [
+              "threadId"
+            ],
+            "runId": [
+              "turnId"
+            ]
+          }
+        }
+      }
+    },
+    "user_getUsageResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "$ref": "#/$defs/durableUsage"
+        }
+      }
+    },
+    "backend_taskGraphRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "taskGraph"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "thread",
+            "turnId"
+          ],
+          "properties": {
+            "thread": {
+              "$ref": "#/$defs/thread"
+            },
+            "turnId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        }
+      }
+    },
+    "backend_taskGraphResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "$ref": "#/$defs/turnTaskGraph"
+        }
+      }
+    },
+    "user_getTaskGraphRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "getTaskGraph"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "session",
+            "threadId",
+            "turnId"
+          ],
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/session"
+            },
+            "threadId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "turnId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        }
+      }
+    },
+    "user_getTaskGraphResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "$ref": "#/$defs/turnTaskGraph"
+        }
+      }
+    },
     "commit": {
       "type": "object",
       "additionalProperties": false,
@@ -3292,6 +4159,9 @@
         "steps"
       ],
       "properties": {
+        "changes": {
+          "$ref": "#/$defs/phaseChanges"
+        },
         "commitId": {
           "type": "string",
           "minLength": 1,
@@ -3450,6 +4320,17 @@
         "controlSequence"
       ],
       "properties": {
+        "toolPhases": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/toolPhase"
+          }
+        },
         "definition": {
           "$ref": "#/$defs/threadSpec"
         },
@@ -3864,6 +4745,17 @@
             },
             "thread": {
               "$ref": "#/$defs/thread"
+            },
+            "features": { "$ref": "#/$defs/harnessFeatures" },
+            "policy": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/recoveryPolicy"
+                }
+              ]
             }
           }
         }
@@ -4316,6 +5208,9 @@
               "minLength": 1,
               "maxLength": 256
             },
+            "lease": {
+              "$ref": "#/$defs/lease"
+            },
             "result": {
               "$ref": "#/$defs/executionResult"
             },
@@ -4749,6 +5644,9 @@
           "$ref": "#/$defs/backend_checkpointsRequest"
         },
         {
+          "$ref": "#/$defs/backend_checkpointHistoryRequest"
+        },
+        {
           "$ref": "#/$defs/backend_checkpointRequest"
         },
         {
@@ -4819,6 +5717,15 @@
         },
         {
           "$ref": "#/$defs/backend_threadRequest"
+        },
+        {
+          "$ref": "#/$defs/backend_usageRequest"
+        },
+        {
+          "$ref": "#/$defs/backend_taskGraphRequest"
+        },
+        {
+          "$ref": "#/$defs/backend_threadStateRequest"
         },
         {
           "$ref": "#/$defs/backend_threadsRequest"
@@ -6085,6 +6992,47 @@
         }
       }
     },
+    "backend_checkpointHistoryRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "checkpointHistory"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "thread",
+            "after",
+            "limit"
+          ],
+          "properties": {
+            "after": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "thread": {
+              "$ref": "#/$defs/thread"
+            }
+          }
+        }
+      }
+    },
     "backend_checkpointsResponse": {
       "type": "object",
       "additionalProperties": false,
@@ -6100,6 +7048,25 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/checkpointMetadata"
+          }
+        }
+      }
+    },
+    "backend_checkpointHistoryResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/checkpointCandidate"
           }
         }
       }
@@ -8848,6 +9815,9 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 256
+            },
+            "answerableOnly": {
+              "type": "boolean"
             }
           }
         }
@@ -9034,6 +10004,53 @@
         }
       }
     },
+    "user_checkpointHistoryRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "checkpointHistory"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "session",
+            "after",
+            "limit",
+            "threadId"
+          ],
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/session"
+            },
+            "after": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "threadId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        }
+      }
+    },
     "user_checkpointsResponse": {
       "type": "object",
       "additionalProperties": false,
@@ -9049,6 +10066,25 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/checkpointMetadata"
+          }
+        }
+      }
+    },
+    "user_checkpointHistoryResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/checkpointCandidate"
           }
         }
       }
@@ -9325,6 +10361,9 @@
           "$ref": "#/$defs/user_checkpointsRequest"
         },
         {
+          "$ref": "#/$defs/user_checkpointHistoryRequest"
+        },
+        {
           "$ref": "#/$defs/user_restoreRequest"
         },
         {
@@ -9350,6 +10389,15 @@
         },
         {
           "$ref": "#/$defs/user_getThreadRequest"
+        },
+        {
+          "$ref": "#/$defs/user_getUsageRequest"
+        },
+        {
+          "$ref": "#/$defs/user_getTaskGraphRequest"
+        },
+        {
+          "$ref": "#/$defs/user_getThreadStateRequest"
         },
         {
           "$ref": "#/$defs/user_listThreadsRequest"
@@ -9637,6 +10685,9 @@
             },
             "thread": {
               "$ref": "#/$defs/thread"
+            },
+            "answerableOnly": {
+              "type": "boolean"
             }
           }
         }
@@ -11494,6 +12545,24 @@
         "status"
       ],
       "properties": {
+        "usage": {
+          "$ref": "#/$defs/tokenUsage"
+        },
+        "phaseWait": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/wait"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "phase": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
         "callId": {
           "type": "string",
           "minLength": 1,

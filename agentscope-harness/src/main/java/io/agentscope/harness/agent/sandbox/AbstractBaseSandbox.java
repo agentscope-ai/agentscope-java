@@ -110,6 +110,7 @@ public abstract class AbstractBaseSandbox implements Sandbox {
         WorkspaceSpec spec = state.getWorkspaceSpec();
         SandboxSnapshot snapshot = state.getSnapshot();
         boolean restoredFromSnapshot = false;
+        boolean freshInitialization = false;
         boolean workspaceReadyBeforeStart = state.isWorkspaceRootReady();
         String projectionHashBeforeStart = state.getWorkspaceProjectionHash();
         workspaceProbeFailed = false;
@@ -137,6 +138,7 @@ public abstract class AbstractBaseSandbox implements Sandbox {
                     } else {
                         // Degrade to Branch D: no usable snapshot
                         log.warn("[sandbox] Branch B degraded to D: snapshot not restorable");
+                        freshInitialization = true;
                         doSetupWorkspace();
                         workspaceSpecApplier.applyWorkspaceSpec(spec, false);
                     }
@@ -156,6 +158,7 @@ public abstract class AbstractBaseSandbox implements Sandbox {
                 } else {
                     // Branch D: fresh initialization from full workspace spec
                     log.debug("[sandbox] Branch D: fresh workspace initialization");
+                    freshInitialization = true;
                     doSetupWorkspace();
                     workspaceSpecApplier.applyWorkspaceSpec(spec, false);
                 }
@@ -164,7 +167,7 @@ public abstract class AbstractBaseSandbox implements Sandbox {
             // archive can hold wider-era content no bookkeeping describes (persist-order
             // skew, concurrent last-write-wins, backend snapshot rebinding), so a managed
             // restore never hash-skips and always rebuilds the namespaces.
-            applyWorkspaceProjectionIfChanged(spec, restoredFromSnapshot);
+            applyWorkspaceProjectionIfChanged(spec, restoredFromSnapshot, freshInitialization);
             state.setWorkspaceRootReady(true);
             running.set(true);
         } catch (Exception e) {
@@ -516,20 +519,25 @@ public abstract class AbstractBaseSandbox implements Sandbox {
      *     untrusted events for managed projections — the archive can hold wider-era
      *     content that no bookkeeping describes — so a managed restore never skips and
      *     always rebuilds the namespaces, even with an intact manifest and unchanged hash
+     * @param freshInitialization whether the workspace was initialized without a snapshot;
+     *     a stored hash cannot prove that projected files exist in this workspace
      */
-    private void applyWorkspaceProjectionIfChanged(WorkspaceSpec spec, boolean force)
-            throws Exception {
+    private void applyWorkspaceProjectionIfChanged(
+            WorkspaceSpec spec, boolean force, boolean freshInitialization) throws Exception {
         WorkspaceProjectionApplier.ProjectionPayload payload =
                 WorkspaceProjectionApplier.build(spec);
         String currentHash = payload != null ? payload.hash() : null;
         String storedHash = state.getWorkspaceProjectionHash();
         boolean managed = WorkspaceProjectionApplier.isAuthorizationManaged(spec);
         List<String> manifest = state.getProjectedWorkspacePaths();
-        // Identical content: nothing to hydrate, nothing to revoke (for unmanaged specs
-        // this also restores the historic skip on snapshot restores). Managed specs
-        // without a manifest still fall through — their projected content is unaccounted
+        // A freshly initialized workspace must receive the projection even if its hash
+        // survived the previous workspace. Otherwise identical content needs no hydration
+        // or revocation (unmanaged specs also keep the historic skip on snapshot restores).
+        // Managed specs without a manifest still fall through — their content is unaccounted
         // and must be rebuilt, not skipped.
-        if (Objects.equals(currentHash, storedHash) && !(managed && (manifest == null || force))) {
+        if (!freshInitialization
+                && Objects.equals(currentHash, storedHash)
+                && !(managed && (manifest == null || force))) {
             log.debug("[sandbox] Workspace projection unchanged, skipping");
             return;
         }

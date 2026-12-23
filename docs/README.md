@@ -44,8 +44,8 @@ Mintlify's native version selector is configured under
 | Selector | Source and scope | Page paths |
 | --- | --- | --- |
 | **dev** | Current development APIs and user guides | `dev/{en,zh}/` |
-| **2.1.0-beta2** | Snapshot of dev, including Harness and Durable | `v2.1.0-beta2/{en,zh}/` |
-| **2.0.5** through **2.0.0** | Independent snapshots of the 2.0 guides. **2.0.5** is the default. | `v2.0.0/` through `v2.0.5/` |
+| **2.1.0-beta2** (default) | Snapshot of dev, including Harness and Durable | `v2.1.0-beta2/{en,zh}/` |
+| **2.0.5** through **2.0.0** | Independent snapshots of the 2.0 guides. | `v2.0.0/` through `v2.0.5/` |
 | **v1** | Legacy documentation | `v1/{en,zh}/` |
 
 The former 2.0 entry is hidden in the selector. Its pages remain available under `v2/` for existing links.
@@ -58,7 +58,8 @@ each language in `docs.json`. Revise an existing release snapshot only when the
 request explicitly targets that version.
 
 All versions use the same landing page in each language. Edit `snippets/home-en.mdx`
-and `snippets/home-zh.mdx` to change the homepage. Each version's `intro.md`
+and `snippets/home-zh.mdx` to change the homepage. Both templates link the Durable feature to the
+2.1.0-beta2 Durable overview in the selected language. Each version's `intro.md`
 supplies the links for its guides and source code. When adding a release, point
 these links at pages in that version and check the labels against their targets.
 
@@ -71,8 +72,8 @@ remain shared under `v2/{en,zh}/blogs/` and `v2/{en,zh}/community/`; dev navigat
 omits articles about removed modules. Their content is not a release snapshot,
 but repository source links still use the appropriate release tag or commit.
 Exact-version snapshots include their own published Blog and Community pages.
-The root redirect `/` opens `/v2.0.5/en/intro`; each language's 2.0.5 entry explicitly
-sets `default: true`.
+The site roots `/` and `/index.html` open `/v2.1.0-beta2/en/intro`. Each language's
+2.1.0-beta2 entry sets `default: true`.
 
 The legacy 2.0 guides describe the `v2.0.4` release. Its SDK quickstart
 uses Maven version `2.0.4`, and repository source links are pinned to the tag.
@@ -123,7 +124,7 @@ to both language versions and future edits.
 ### Site conventions
 
 - `docs.json` is the single source of truth for navigation, versions, languages,
-  branding and redirects. Default navigation is English 2.0.5, served from `v2.0.5/`.
+  branding and redirects. Default navigation is English 2.1.0-beta2.
 - `v1/{en,zh}/`, `v2/{en,zh}/` and `dev/{en,zh}/` contain versioned pages. `.md` files support
   Mintlify's MDX components; keeping the extension preserves GitHub source links.
 - Keep English and Chinese documentation aligned. Add pages to the corresponding

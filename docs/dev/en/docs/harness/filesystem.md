@@ -54,7 +54,6 @@ HarnessAgent agent = HarnessAgent.builder()
 | `isolationScope(IsolationScope)` | Namespace isolation dimension (see [IsolationScope](#isolationscope--bucketing-across-users-and-replicas) below) | `USER` |
 | `anonymousUserId(String)` | Fallback identifier when `userId` is absent | `"_default"` |
 | `addSharedPrefix(String)` | Route additional workspace-relative prefixes to the KV (e.g. `"prompts/"`, `"configs/"`) | none |
-| `workspaceIndex(WorkspaceIndex)` | SQLite index to accelerate remote ls/glob/grep | none (falls back to full store scan) |
 
 #### Built-in routing rules
 
@@ -96,6 +95,76 @@ HarnessAgent agent = HarnessAgent.builder()
 - Alice's memory lives under KV key `agents/customer-service/users/alice/memory/...`.
 
 This mode **does not provide shell** — on purpose: for shell, use mode 2 (sandbox) or 3 (local).
+
+#### Store queries and PostgreSQL prefix index
+
+Remote directory tools list keys from the shared store and process matching values in bounded
+batches. Remove calls to `workspaceIndex(...)` or `withIndex(...)`; these deprecated methods
+no longer attach a local index.
+
+Hybrid directory listings expose registered child mounts even when there is no local parent
+directory. A directory move or recursive delete must stay within one logical route, including
+all affected descendants. If a tree crosses a mount boundary, the operation fails before changing
+files. Durable workspace adapters retain historical mutation order when replaying receipts.
+
+`BaseStore.listKeys(namespace, prefix, limit, offset)` lists keys in one namespace.
+`getMany(namespace, keys)` returns existing items in the requested order. The default
+key listing reads values through `search` and continues through short pages until it has
+enough matches or receives an empty page. A key listing offset counts prefix matches, so it
+cannot be reused as a `search` offset. Custom stores whose search offsets count omitted
+entries must implement their own key listing.
+OSS and COS list object names directly without downloading values and keep their existing
+slash-delimited layout and listing order. Prefixes match the stored key spelling. They read
+and sort all matching object names before applying the requested offset and limit.
+That legacy layout does not advertise native listing
+scoped to an exact namespace.
+
+Built-in database stores that previously searched descendant namespaces now search the requested
+namespace. Custom JDBC dialects that override the old `storeSearch` SQL should override
+`storeSearchExact` to customize the new exact-namespace query. The new hook takes a literal
+namespace, not a `LIKE` pattern.
+
+For the dedicated JDBC extension (`agentscope-extensions-mysql`), override
+`getSearchExactSql` instead of the legacy `getSearchSql`; it also takes a literal namespace.
+JDBC batch reads preserve the key column's equality rules and return the requested
+key spelling, including repeated keys. This also applies to the dedicated `PostgresBaseStore`
+when the existing key column uses a case-insensitive collation.
+The built-in SQL dialects match literal key prefixes before pagination, preserving the
+column's sort order. On MySQL both JDBC stores bypass loss of key characters in narrower
+connection character sets for `listKeys` and `getMany`; point reads retain their existing
+encoding behavior.
+
+MongoDB uses simple (binary) collation for address comparisons in point reads, batch reads,
+searches, writes and deletes. Case aliases no longer match an existing address in a collection
+with a non-simple default collation. Existing non-simple unique indexes can still reject an
+alias insert. Reads use the immutable address even if an older CAS changed its spelling in
+the metadata. Initialization needs `listIndexes`; non-simple collections also need a simple
+address index (`createIndex`, extra storage and write cost). Conflicts on this auxiliary
+index fail initialization; migration of the original namespace/key index is unchanged.
+
+Redis retains its historical shared address for `[]` and `[""]`. Listing reads the sorted-set
+index in one range request per page. A deep offset still costs server-side traversal.
+If a hash is independently expired or evicted, `getMany` skips it. A page containing a
+malformed index member fails explicitly; reads do not repair the index.
+
+The dedicated `PostgresBaseStore` uses a prefix range query. An existing table can still
+open without the prefix index, but the database may scan more rows. Add the index using
+your actual schema and table name, outside a transaction:
+
+```sql
+CREATE INDEX CONCURRENTLY agentscope_store_key_prefix_idx
+    ON agentscope_store (namespace_path, item_key COLLATE pg_catalog."C");
+```
+
+`initializeSchema(true)` creates the prefix index when it creates a fresh store table.
+With initialization disabled, building the dedicated store does not connect to PostgreSQL;
+it checks the key column type on the first nonempty batch read. PostgreSQL stores batch
+`varchar` and `text` keys and use point reads for other types so matching follows the column's
+own equality rules. Rebuild the store after changing the key type or pointing it at a different table.
+Manage indexes on existing tables through explicit migrations. The PostgreSQL JDBC dialects
+(`PostgresDialect` and the legacy `PostgresJdbcStoreDialect`) use the same key range with an
+equivalent expression index (`(namespace_path, (item_key::text) COLLATE pg_catalog."C")`); see the
+JDBC guide for the index statement.
 
 #### Available `BaseStore` implementations
 
@@ -199,6 +268,8 @@ HarnessAgent agent = HarnessAgent.builder()
 
 #### Daytona sandbox
 
+> **Daytona maintenance mode:** The upstream [Daytona project](https://github.com/daytonaio/daytona) is no longer maintained. The AgentScope Daytona sandbox module remains available, but it will not receive further updates.
+
 ```java
 HarnessAgent agent = HarnessAgent.builder()
     .name("daytona-agent")
@@ -237,7 +308,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | Method | Description | Default |
 |--------|-------------|---------|
 | `isolationScope(IsolationScope)` | Isolation dimension | store-specific (defaults to `USER`) |
-| `releasePolicy(SandboxReleasePolicy)` | Post-call release policy (`DELETE` destroys after each call; `RETAIN` keeps live instances across calls on supported backends such as E2B and AgentRun) | `DELETE` |
+| `releasePolicy(SandboxReleasePolicy)` | Post-call release policy (`DELETE` destroys after each call; `RETAIN` keeps live instances across calls on Docker, Kubernetes, E2B, and AgentRun) | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | Snapshot strategy | `NoopSnapshotSpec` |
 | `executionGuard(SandboxExecutionGuard)` | Concurrency serialization guard for shared isolation keys, including same-key `RETAIN` calls | none |
 | `workspaceProjectionEnabled(boolean)` | Project static assets from host to sandbox | `true` |
@@ -291,7 +362,7 @@ When a sandbox starts, the framework tars the workspace's "static assets" and hy
 - `knowledge/` (knowledge base)
 - `.skills-cache/` (skill cache)
 
-Projection compares content by SHA-256; unchanged files skip hydration. Customize which paths are included via `workspaceProjectionRoots(List)`, or disable entirely with `workspaceProjectionEnabled(false)`.
+Projection compares content by SHA-256; a preserved workspace can skip hydration when the projection is unchanged. A fresh workspace without a restored snapshot always receives the projection, even when the host files have not changed. Customize which paths are included via `workspaceProjectionRoots(List)`, or disable entirely with `workspaceProjectionEnabled(false)`.
 
 ---
 
@@ -489,6 +560,8 @@ All file tools call through the `AbstractFilesystem` interface, passing the curr
 | Local | `OverlayFilesystem`: writes land in workspace (upper); reads check workspace first, then project (lower). With `projectWritable(true)`, non-metadata writes are routed to the project directory |
 | Shared store | `CompositeFilesystem`: routed paths go through KV overlay (remote upper + local template lower); others go local |
 | Sandbox | All file operations forwarded into the sandbox container |
+
+Within one JVM, `edit_file` calls sharing the same sandbox object and path run one at a time, including during transfer fallback. Different paths can proceed in parallel. Each edit matches the latest content. Native Python edits also take an advisory file lock across processes. If the lock is unavailable, the edit fails without uploading. Transfer fallback and shell commands do not share that cross-process lock.
 
 ### Shell execution (execute)
 

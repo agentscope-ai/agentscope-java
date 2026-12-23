@@ -119,17 +119,33 @@ final class SqliteJournalStorage implements AtomicJournalStorage {
     @Override
     public List<String> listPaths(String prefix) {
         if (!Files.exists(database)) return List.of();
-        try (var connection = connect();
-                var statement =
-                        connection.prepareStatement(
-                                "SELECT path FROM session_objects WHERE substr(path, 1, length(?))"
-                                        + " = ? ORDER BY path")) {
-            statement.setString(1, prefix);
-            statement.setString(2, prefix);
-            try (var result = statement.executeQuery()) {
-                var paths = new ArrayList<String>();
-                while (result.next()) paths.add(result.getString(1));
-                return List.copyOf(paths);
+        try (var connection = connect()) {
+            boolean indexedPrefix =
+                    prefix != null && prefix.endsWith("/") && prefix.indexOf('\0') < 0;
+            if (indexedPrefix) {
+                // BINARY ranges follow encoded bytes. In UTF-16LE, [a/, a0) also contains aį.
+                try (var statement = connection.createStatement();
+                        var result = statement.executeQuery("PRAGMA encoding")) {
+                    indexedPrefix = result.next() && "UTF-8".equals(result.getString(1));
+                }
+            }
+            // Both journal discovery callers use directory prefixes. In UTF-8, replacing the
+            // final '/' with '0' bounds every suffix without computing a Unicode successor.
+            String sql =
+                    indexedPrefix
+                            ? "SELECT path FROM session_objects WHERE path >= ? AND path < ? ORDER"
+                                    + " BY path"
+                            : "SELECT path FROM session_objects WHERE substr(path, 1, length(?))"
+                                    + " = ? ORDER BY path";
+            try (var statement = connection.prepareStatement(sql)) {
+                statement.setString(1, prefix);
+                statement.setString(
+                        2, indexedPrefix ? prefix.substring(0, prefix.length() - 1) + "0" : prefix);
+                try (var result = statement.executeQuery()) {
+                    var paths = new ArrayList<String>();
+                    while (result.next()) paths.add(result.getString(1));
+                    return List.copyOf(paths);
+                }
             }
         } catch (SQLException | IOException error) {
             throw new JournalException("Journal discovery failed: " + database, error);
