@@ -21,9 +21,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentExecutionPosition;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.journal.JournalException;
+import io.agentscope.core.message.HintBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.middleware.ModelCallInput;
@@ -49,6 +51,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
 import org.slf4j.Logger;
@@ -89,6 +92,8 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
      */
     private static final ObjectReader HISTORY_VALUES =
             new ObjectMapper().reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+
+    private static final String WARNING_CHECKED = "agentscope.compaction.warning_checked";
 
     private final WorkspaceManager workspaceManager;
     private final Model model;
@@ -154,6 +159,47 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
         this.memoryEnabled = memoryEnabled;
         this.flushPrompt = flushPrompt;
         this.filesystem = filesystem;
+    }
+
+    private int effectiveTrigger(int conversationBudget) {
+        return config.getTriggerTokens() > 0
+                ? Math.min(config.getTriggerTokens(), conversationBudget)
+                : conversationBudget;
+    }
+
+    /**
+     * Returns a request-only hint on the first reasoning request in the warning zone.
+     * Both the estimate and budget exclude fixed inputs such as tool schemas.
+     */
+    public Optional<HintBlock> preCompactionWarning(
+            RuntimeContext context,
+            int conversationBudget,
+            long conversationTokens,
+            BooleanSupplier canCompactManually) {
+        int buffer = config.getWarningBufferTokens();
+        if (buffer == 0) return Optional.empty();
+
+        // Consume the first check even below the warning zone. A later tool round must
+        // not introduce a warning, and a child run can inherit its parent's attributes.
+        String run = context.getRunId() == null ? "" : context.getRunId();
+        if (run.equals(context.get(WARNING_CHECKED))) return Optional.empty();
+        context.put(WARNING_CHECKED, run);
+        var position = context.get(AgentExecutionPosition.class);
+        if (position != null && position.reasoningIteration() > 0) return Optional.empty();
+
+        int trigger = effectiveTrigger(conversationBudget);
+        if (conversationTokens <= Math.max(0, trigger - buffer) || conversationTokens >= trigger) {
+            return Optional.empty();
+        }
+        String hint =
+                "Conversation context is near compaction (estimated "
+                        + conversationTokens
+                        + " tokens, threshold "
+                        + trigger
+                        + "). Preserve important details before continuing.";
+        if (canCompactManually.getAsBoolean())
+            hint += " Consider calling compact_context at a task boundary.";
+        return Optional.of(new HintBlock("harness:compaction_warning", hint, "system"));
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -427,10 +473,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                             conversation.add(msg);
                         }
                     }
-                    int trigger =
-                            config.getTriggerTokens() > 0
-                                    ? Math.min(config.getTriggerTokens(), conversationBudget)
-                                    : conversationBudget;
+                    int trigger = effectiveTrigger(conversationBudget);
                     int keep =
                             config.getKeepTokens() >= 0
                                     ? config.getKeepTokens()

@@ -66,6 +66,7 @@ public class MemoryCompactionExample {
                         .compaction(
                                 CompactionConfig.builder()
                                         .triggerMessages(6)
+                                        .warningBufferTokens(2000)
                                         .keepMessages(2)
                                         // keepTokens defaults to dynamic mode (-1), which the
                                         // middleware resolves from the model context window to a

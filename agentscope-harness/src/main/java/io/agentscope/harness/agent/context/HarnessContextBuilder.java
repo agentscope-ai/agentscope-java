@@ -19,6 +19,7 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.internal.PromptCacheMetadata;
+import io.agentscope.core.message.HintBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -30,8 +31,10 @@ import io.agentscope.core.middleware.ModelRequestPreparer;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.middleware.TaskContextProjection;
 import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.Task;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
 import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
 import java.nio.charset.StandardCharsets;
@@ -75,6 +78,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
      */
     private static final long FALLBACK_INPUT_TOKENS = 64_000;
 
+    private static final String COMPACTION_WARNING = "compaction_warning";
     private static final String SKILL_CATALOG = "skill_catalog";
     private static final String SESSION_STATE = "session_state";
     private static final String KNOWLEDGE_MATERIALS = "workspace_knowledge";
@@ -363,6 +367,25 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     candidate.history());
                     var estimate = policy.estimator().estimate(prepared);
                     long finalLimit = inputLimit(prepared);
+                    if (purpose == Purpose.REASONING && compaction != null) {
+                        var warning =
+                                compaction.preCompactionWarning(
+                                        rc,
+                                        conversationBudget,
+                                        estimate.tokens() - fixedTokens,
+                                        () -> canCompactManually(result, snapshot));
+                        if (warning.isPresent()) {
+                            ModelCallInput warned =
+                                    withWarning(prepared, warning.get(), candidate.history());
+                            var warnedEstimate = policy.estimator().estimate(warned);
+                            // A reminder must never turn a valid request into a budget failure.
+                            if (warnedEstimate.tokens() <= finalLimit) {
+                                prepared = warned;
+                                estimate = warnedEstimate;
+                                transforms.add(COMPACTION_WARNING);
+                            }
+                        }
+                    }
                     RuntimeException validationError = null;
                     String validation = "passed";
                     try {
@@ -457,6 +480,35 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                 });
     }
 
+    private static boolean canCompactManually(ModelCallInput input, ProjectionSnapshot snapshot) {
+        return input.tools().stream().anyMatch(tool -> "compact_context".equals(tool.getName()))
+                && (snapshot == null
+                        || snapshot.tasks().getTasks().stream()
+                                .noneMatch(task -> task.getState() == Task.State.IN_PROGRESS));
+    }
+
+    private static ModelCallInput withWarning(
+            ModelCallInput input, HintBlock hint, List<Msg> history) {
+        // USER messages accept text, not HintBlock. Render the hint as a transient projection
+        // just like inbox notifications, without appending it to the session history.
+        Msg warning =
+                Msg.builder()
+                        .id(hint.getId())
+                        .role(MsgRole.USER)
+                        .name(hint.getSource())
+                        .textContent(hint.getHint())
+                        .metadata(
+                                Map.of(
+                                        Msg.METADATA_SYNTHETIC, true,
+                                        Msg.METADATA_REMINDER_KIND, COMPACTION_WARNING,
+                                        ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY,
+                                                true))
+                        .build();
+        List<Msg> messages = new ArrayList<>(input.messages());
+        messages.add(warning);
+        return layout(copy(input, messages), history);
+    }
+
     private void observe(ContextManifest manifest) {
         try {
             policy.observer().accept(manifest);
@@ -485,12 +537,13 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             } else messages.add(msg);
         }
         messages.removeIf(
-                msg ->
-                        synthetic(msg)
-                                && MATERIAL_KINDS.contains(
-                                        String.valueOf(
-                                                msg.getMetadata()
-                                                        .get(Msg.METADATA_REMINDER_KIND))));
+                msg -> {
+                    if (!synthetic(msg)) return false;
+                    String kind = String.valueOf(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND));
+                    return MATERIAL_KINDS.contains(kind)
+                            || (COMPACTION_WARNING.equals(kind)
+                                    && msg.isRequestProjection(canonical));
+                });
         for (String kind : MATERIAL_KINDS) {
             String text =
                     ContextRenderer.render(
