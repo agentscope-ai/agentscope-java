@@ -32,6 +32,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.ThreadKey;
@@ -89,10 +90,12 @@ class GatewaySubagentMaterializerRecoveryTest {
                     .agentStateStore(new InMemoryAgentStateStore())
                     .build();
     private final List<HarnessAgent> createdAgents = new ArrayList<>();
+    private final List<ReActAgent> recoveredCustomAgents = new ArrayList<>();
 
     @AfterEach
     void closeAgentsAndVerifyNoModelRun() {
         createdAgents.forEach(HarnessAgent::close);
+        recoveredCustomAgents.forEach(ReActAgent::close);
         verify(model, never()).stream(anyList(), any(), any());
     }
 
@@ -305,54 +308,130 @@ class GatewaySubagentMaterializerRecoveryTest {
         assertFalse(files.exists(alice, "notes/child.md"));
     }
 
-    @Test
-    void isolatedGlobalChildRecoversFromItsOriginatingParentAndKeepsItsJournalAddress()
-            throws Exception {
+    @ParameterizedTest
+    @EnumSource(IsolationScope.class)
+    void isolatedRemoteChildRecoversFromItsOriginatingParentAndKeepsItsJournalAddress(
+            IsolationScope scope) throws Exception {
         var rc = parentContext("alice");
-        var parent = buildGlobalOwner("global-owner");
+        var parent = buildIsolatedRemoteOwner("remote-owner", scope);
         var live = parent.gateway();
         live.setSubagentRegistry(new StoreBackedSubagentRegistry(baseStore));
         var record = spawnExposure(parent, rc);
         var original = assertInstanceOf(HarnessAgent.class, recover(live, record.subagentId()));
         var childContext = context("alice", record.sessionId());
-        var journalKey =
-                new ThreadKey("alice", original.getNamespaceAgentId(), record.sessionId(), "main");
-        String marker = journalKey.storagePath() + "/marker";
         byte[] payload = {1, 2, 3};
-        var before =
-                new RemoteFilesystem(baseStore, List.of("global", "sessions"))
-                        .journalStorage(childContext);
+        String marker = journalMarker(original, childContext);
+        var before = original.getWorkspaceManager().getFilesystem().journalStorage(childContext);
         assertTrue(before.compareAndSet(marker, 0, payload));
+        if (scope == IsolationScope.GLOBAL) {
+            var global =
+                    new RemoteFilesystem(baseStore, List.of("global", "sessions"))
+                            .journalStorage(childContext);
+            assertArrayEquals(payload, global.read(marker).bytes());
+        }
 
         var cold =
                 GatewayBootstrap.builder()
-                        .agent("other", buildGlobalOwner("other-global-owner"))
-                        .agent("owner", buildGlobalOwner("global-owner"))
+                        .agent("other", buildIsolatedRemoteOwner("other-remote-owner", scope))
+                        .agent("owner", buildIsolatedRemoteOwner("remote-owner", scope))
                         .distributedStore(store)
                         .build()
                         .gateway();
         var restored = assertInstanceOf(HarnessAgent.class, recover(cold, record.subagentId()));
         var after = restored.getWorkspaceManager().getFilesystem().journalStorage(childContext);
-        var stored = after.read(marker);
+        var stored = after.read(journalMarker(restored, childContext));
         assertAll(
-                () -> assertEquals("global-owner", record.parentAgentId()),
+                () -> assertEquals("remote-owner", record.parentAgentId()),
+                () -> assertEquals(rc.getSessionId(), record.parentSessionId()),
+                () -> assertEquals(original.getDescription(), restored.getDescription()),
                 () -> assertEquals(original.getNamespaceAgentId(), restored.getNamespaceAgentId()),
+                () -> assertEquals(original.getDefaultSessionId(), restored.getDefaultSessionId()),
                 () -> assertArrayEquals(payload, stored != null ? stored.bytes() : null));
     }
 
-    private HarnessAgent buildGlobalOwner(String name) {
+    private static String journalMarker(HarnessAgent child, RuntimeContext context) {
+        return new ThreadKey(
+                                context.getUserId(),
+                                child.getNamespaceAgentId(),
+                                context.getSessionId(),
+                                "main")
+                        .storagePath()
+                + "/marker";
+    }
+
+    private HarnessAgent buildIsolatedRemoteOwner(String name, IsolationScope scope) {
         return own(
                 remoteOwnerBuilder(name, model)
                         .filesystem(
                                 new RemoteFilesystemSpec(baseStore)
                                         .remoteOnly()
-                                        .isolationScope(IsolationScope.GLOBAL))
+                                        .isolationScope(scope))
                         .subagent(
                                 SubagentDeclaration.builder()
                                         .name("worker")
-                                        .description("Isolated worker")
+                                        .description("Isolated worker of " + name)
                                         .workspaceMode(WorkspaceMode.ISOLATED)
                                         .build())
+                        .build());
+    }
+
+    @ParameterizedTest
+    @EnumSource(GatewayPath.class)
+    void remoteCustomFactoryExposureRecoversFromSpawningParent(GatewayPath path) throws Exception {
+        var parent = buildRemoteCustomFactoryOwner("remote-owner", new ArrayList<>());
+        var live = gateway(path, parent);
+        live.setSubagentRegistry(new StoreBackedSubagentRegistry(baseStore));
+        var rc = parentContext("alice");
+        var record = spawnExposure(parent, rc);
+        var original = assertInstanceOf(ReActAgent.class, recover(live, record.subagentId()));
+
+        List<RuntimeContext> otherContexts = new ArrayList<>();
+        List<RuntimeContext> ownerContexts = new ArrayList<>();
+        var cold =
+                GatewayBootstrap.builder()
+                        .agent("first-alias", buildRemoteCustomFactoryOwner("other", otherContexts))
+                        .agent(
+                                "owner-alias",
+                                buildRemoteCustomFactoryOwner("remote-owner", ownerContexts))
+                        .distributedStore(store)
+                        .build()
+                        .gateway();
+        var restored = assertInstanceOf(ReActAgent.class, recover(cold, record.subagentId()));
+        recoveredCustomAgents.add(restored);
+
+        assertAll(
+                () -> assertEquals(original.getName(), restored.getName()),
+                () -> assertEquals("remote-owner", record.parentAgentId()),
+                () -> assertEquals(rc.getSessionId(), record.parentSessionId()),
+                () -> assertEquals(rc.getUserId(), record.userId()),
+                () -> assertTrue(otherContexts.isEmpty(), "wrong factory must not run"),
+                () -> assertEquals(1, ownerContexts.size()));
+        assertEquals(rc.getSessionId(), ownerContexts.get(0).getSessionId());
+        assertEquals(rc.getUserId(), ownerContexts.get(0).getUserId());
+
+        register("legacy", "worker", context("alice", "legacy-child"));
+        var legacy = assertInstanceOf(ReActAgent.class, recover(cold, "legacy"));
+        recoveredCustomAgents.add(legacy);
+        assertEquals("other-worker", legacy.getName());
+        assertEquals("legacy-child", otherContexts.get(0).getSessionId());
+    }
+
+    private HarnessAgent buildRemoteCustomFactoryOwner(
+            String name, List<RuntimeContext> seenContexts) {
+        return own(
+                remoteOwnerBuilder(name, model)
+                        .subagentFactory(
+                                SubagentDeclaration.builder()
+                                        .name("worker")
+                                        .description("Custom worker")
+                                        .build(),
+                                rc -> {
+                                    seenContexts.add(rc);
+                                    return ReActAgent.builder()
+                                            .name(name + "-worker")
+                                            .model(model)
+                                            .build();
+                                })
                         .build());
     }
 
@@ -473,6 +552,8 @@ class GatewaySubagentMaterializerRecoveryTest {
         RuntimeContext anonymous = parentContext(null);
         SubagentRecord record = spawnExposure(owner, anonymous);
         assertNull(record.userId());
+        assertNull(record.parentAgentId());
+        assertNull(record.parentSessionId());
         assertSame(child, recover(live, record.subagentId()));
         assertEquals(1, seenContexts.size());
 

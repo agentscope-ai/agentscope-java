@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -39,13 +40,16 @@ import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.subagent.task.BackgroundTask;
 import io.agentscope.harness.agent.subagent.task.TaskRecord;
+import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -167,11 +171,13 @@ class RemoteOnlyWorkspaceTest {
         assertEquals(otherAgent, other.exists(alice, file));
     }
 
-    @Test
-    void globalAgentsWithTheSameSessionKeepSeparateTaskRecords() {
+    @ParameterizedTest
+    @EnumSource(
+            value = IsolationScope.class,
+            names = {"AGENT", "GLOBAL"})
+    void agentsWithTheSameUserAndSessionKeepSeparateTaskRecords(IsolationScope scope) {
         var store = new InMemoryStore();
-        var spec =
-                new RemoteFilesystemSpec(store).remoteOnly().isolationScope(IsolationScope.GLOBAL);
+        var spec = new RemoteFilesystemSpec(store).remoteOnly().isolationScope(scope);
         var rc = context("alice");
         String session = rc.getSessionId();
         try (var a =
@@ -201,6 +207,133 @@ class RemoteOnlyWorkspaceTest {
                     b.getTaskRepository().listTasks(rc, session, null).stream()
                             .map(BackgroundTask::getTaskId)
                             .toList());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = IsolationScope.class,
+            names = {"AGENT", "GLOBAL"})
+    void sharedFileScopesKeepSeparateTaskRecordsForEachUser(IsolationScope scope) {
+        var store = new InMemoryStore();
+        var spec = new RemoteFilesystemSpec(store).remoteOnly().isolationScope(scope);
+        var callers =
+                Map.of(
+                        "alice-task", context("alice"),
+                        "bob-task", context("bob"),
+                        "anonymous-task", context(null),
+                        "default-name-task", context("_default"));
+        try (var workspace = new WorkspaceManager(null, spec.toFilesystem(null, "remote", null))) {
+            callers.forEach(
+                    (taskId, rc) ->
+                            workspace.writeTaskRecord(
+                                    rc,
+                                    "remote",
+                                    rc.getSessionId(),
+                                    new TaskRecord(
+                                            taskId, "worker", "remote", rc.getSessionId(), null)));
+        }
+
+        try (var restored = builder(store, new ArrayList<>()).filesystem(spec).build()) {
+            var discovered = restored.getWorkspaceManager().listTaskRecordsForMaintenance("remote");
+            assertEquals(callers.size(), discovered.size());
+            callers.forEach(
+                    (taskId, rc) -> {
+                        assertEquals(
+                                List.of(taskId),
+                                restored
+                                        .getTaskRepository()
+                                        .listTasks(rc, rc.getSessionId(), null)
+                                        .stream()
+                                        .map(BackgroundTask::getTaskId)
+                                        .toList());
+                        assertEquals(
+                                List.of(taskId),
+                                discovered.stream()
+                                        .filter(
+                                                scoped ->
+                                                        Objects.equals(
+                                                                rc.getUserId(),
+                                                                scoped.context().getUserId()))
+                                        .map(scoped -> scoped.record().getTaskId())
+                                        .toList());
+                    });
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IsolationScope.class)
+    void taskSessionIdsWithDifferentSeparatorsSurviveReloadAndMaintenance(IsolationScope scope) {
+        var store = new InMemoryStore();
+        var spec = new RemoteFilesystemSpec(store).remoteOnly().isolationScope(scope);
+        var sessions =
+                Map.of(
+                        "backslash", "team\\run",
+                        "slash", "team/run",
+                        "encoded-looking", "~dGVhbVxydW4",
+                        "plain", "thread-1.2");
+        try (var workspace = new WorkspaceManager(null, spec.toFilesystem(null, "remote", null))) {
+            sessions.forEach(
+                    (taskId, sessionId) -> {
+                        var rc =
+                                RuntimeContext.builder()
+                                        .userId("alice")
+                                        .sessionId(sessionId)
+                                        .build();
+                        workspace.writeTaskRecord(
+                                rc,
+                                "remote",
+                                sessionId,
+                                new TaskRecord(taskId, "worker", "remote", sessionId, null));
+                    });
+        }
+
+        try (var restored = new WorkspaceManager(null, spec.toFilesystem(null, "remote", null))) {
+            var tasks = restored.listTaskRecordsForMaintenance("remote");
+            assertAll(
+                    () ->
+                            sessions.forEach(
+                                    (taskId, sessionId) -> {
+                                        var rc =
+                                                RuntimeContext.builder()
+                                                        .userId("alice")
+                                                        .sessionId(sessionId)
+                                                        .build();
+                                        assertEquals(
+                                                List.of(taskId),
+                                                restored
+                                                        .listTaskRecords(rc, "remote", sessionId)
+                                                        .stream()
+                                                        .map(TaskRecord::getTaskId)
+                                                        .toList(),
+                                                sessionId);
+                                    }),
+                    () -> {
+                        assertEquals(sessions.size(), tasks.size());
+                        for (var scoped : tasks) {
+                            var record = scoped.record();
+                            String sessionId = record.getParentSessionId();
+                            String taskId = record.getTaskId();
+                            assertEquals(sessions.get(taskId), sessionId);
+                            assertTrue(
+                                    restored.failOrphanedTask(
+                                            scoped.context(),
+                                            "remote",
+                                            sessionId,
+                                            taskId,
+                                            Instant.now(),
+                                            "executor lost"));
+                            assertEquals(
+                                    TaskStatus.FAILED,
+                                    restored.readTaskRecord(
+                                                    scoped.context(), "remote", sessionId, taskId)
+                                            .orElseThrow()
+                                            .getStatus());
+                        }
+                    });
+            var plain = RuntimeContext.builder().userId("alice").sessionId("thread-1.2").build();
+            assertTrue(
+                    restored.getFilesystem().exists(plain, "agents/remote/tasks/thread-1.2.json"));
         }
     }
 

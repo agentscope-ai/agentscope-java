@@ -632,9 +632,20 @@ public class AgentSpawnTool implements AutoCloseable {
                                         ? runtimeContext.get(
                                                 "outboundAddress", OutboundAddress.class)
                                         : null;
+                        // Use the tool's owning manager, not a per-call catalog or the child agent.
+                        var spawningWorkspace = agentManager.getWorkspaceManager();
                         SubagentGatewayBridge.ExposeResult er =
-                                exposureBridge.expose(
-                                        agentId, sessionId, agent, replyTo, runtimeContext);
+                                spawningWorkspace != null
+                                                && spawningWorkspace.getWorkspace() == null
+                                        ? exposureBridge.expose(
+                                                agentId,
+                                                sessionId,
+                                                agent,
+                                                replyTo,
+                                                runtimeContext,
+                                                spawningWorkspace)
+                                        : exposureBridge.expose(
+                                                agentId, sessionId, agent, replyTo, runtimeContext);
                         subagentId = er.subagentId();
                     }
                 } catch (RuntimeException | Error e) {

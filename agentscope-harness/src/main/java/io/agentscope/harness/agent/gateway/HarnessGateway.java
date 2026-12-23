@@ -31,6 +31,7 @@ import io.agentscope.harness.agent.gateway.channel.ChannelRuntimeContextRequest;
 import io.agentscope.harness.agent.gateway.channel.ChannelRuntimeContextResolver;
 import io.agentscope.harness.agent.gateway.channel.InboundMessage;
 import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
@@ -359,6 +360,69 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             Agent agent,
             OutboundAddress replyTo) {}
 
+    /** Returns the bridge used by Harness spawn tools to expose subagents through this gateway. */
+    public SubagentGatewayBridge gatewayBridge() {
+        return new SubagentGatewayBridge() {
+            @Override
+            public ExposeResult expose(
+                    String agentId, String sessionId, Agent agent, OutboundAddress replyTo) {
+                return expose(agentId, sessionId, agent, replyTo, null);
+            }
+
+            @Override
+            public ExposeResult expose(
+                    String agentId,
+                    String sessionId,
+                    Agent agent,
+                    OutboundAddress replyTo,
+                    RuntimeContext context) {
+                return expose(agentId, sessionId, agent, replyTo, context, null);
+            }
+
+            @Override
+            public ExposeResult expose(
+                    String agentId,
+                    String sessionId,
+                    Agent agent,
+                    OutboundAddress replyTo,
+                    RuntimeContext context,
+                    WorkspaceManager spawningWorkspace) {
+                String userId = context != null ? context.getUserId() : null;
+                HarnessAgent parent = remoteSpawningParent(spawningWorkspace);
+                var owner =
+                        parent != null
+                                ? new SubagentMaterializer.WorkspaceOwner(
+                                        parent.getNamespaceAgentId(),
+                                        userId,
+                                        context != null ? context.getSessionId() : null)
+                                : null;
+                return new ExposeResult(
+                        exposeSubagent(agentId, sessionId, agent, replyTo, userId, owner));
+            }
+
+            @Override
+            public boolean revokeBySessionId(String sessionId) {
+                return revokeSubagentsBySession(sessionId);
+            }
+        };
+    }
+
+    private HarnessAgent remoteSpawningParent(WorkspaceManager spawningWorkspace) {
+        if (spawningWorkspace == null || spawningWorkspace.getWorkspace() != null) {
+            return null;
+        }
+        HarnessAgent main = mainAgent.get();
+        if (main != null && main.getWorkspaceManager() == spawningWorkspace) {
+            return main;
+        }
+        for (HarnessAgent parent : agentRegistry.values()) {
+            if (parent.getWorkspaceManager() == spawningWorkspace) {
+                return parent;
+            }
+        }
+        return null;
+    }
+
     /**
      * Exposes a spawned subagent as a user-addressable entry point. Returns the assigned
      * subagentId.
@@ -381,18 +445,29 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      */
     public String exposeSubagent(
             String agentId, String sessionId, Agent agent, OutboundAddress replyTo, String userId) {
+        return exposeSubagent(agentId, sessionId, agent, replyTo, userId, null);
+    }
+
+    private String exposeSubagent(
+            String agentId,
+            String sessionId,
+            Agent agent,
+            OutboundAddress replyTo,
+            String userId,
+            SubagentMaterializer.WorkspaceOwner spawningOwner) {
         Objects.requireNonNull(agent, "agent");
-        var owner =
+        var childOwner =
                 agent instanceof HarnessAgent harness
                         ? harness.getSharedRemoteWorkspaceOwner()
                         : null;
-        if (owner != null && owner.userId() != null) {
-            if (userId != null && !owner.userId().equals(userId)) {
+        if (childOwner != null && childOwner.userId() != null) {
+            if (userId != null && !childOwner.userId().equals(userId)) {
                 throw new IllegalArgumentException(
                         "Exposed subagent user must match its parent workspace identity");
             }
-            userId = owner.userId();
+            userId = childOwner.userId();
         }
+        var owner = spawningOwner != null ? spawningOwner : childOwner;
         String subagentId = "sub-" + UUID.randomUUID().toString().substring(0, 8);
         exposedSessions.put(
                 subagentId,

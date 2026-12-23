@@ -89,7 +89,6 @@ import io.agentscope.harness.agent.gateway.HarnessGateway;
 import io.agentscope.harness.agent.gateway.SubagentGatewayBridge;
 import io.agentscope.harness.agent.gateway.SubagentMaterializer;
 import io.agentscope.harness.agent.gateway.channel.Channel;
-import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.MemoryConsolidator;
@@ -782,39 +781,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         HarnessGateway gw = HarnessGateway.create();
         gw.bindMainAgent(this);
 
-        SubagentGatewayBridge bridge =
-                new SubagentGatewayBridge() {
-                    @Override
-                    public ExposeResult expose(
-                            String agentId,
-                            String sessionId,
-                            Agent agent,
-                            OutboundAddress replyTo) {
-                        return expose(agentId, sessionId, agent, replyTo, null);
-                    }
-
-                    @Override
-                    public ExposeResult expose(
-                            String agentId,
-                            String sessionId,
-                            Agent agent,
-                            OutboundAddress replyTo,
-                            RuntimeContext context) {
-                        String subagentId =
-                                gw.exposeSubagent(
-                                        agentId,
-                                        sessionId,
-                                        agent,
-                                        replyTo,
-                                        context != null ? context.getUserId() : null);
-                        return new ExposeResult(subagentId);
-                    }
-
-                    @Override
-                    public boolean revokeBySessionId(String sessionId) {
-                        return gw.revokeSubagentsBySession(sessionId);
-                    }
-                };
+        SubagentGatewayBridge bridge = gw.gatewayBridge();
         io.agentscope.harness.agent.subagent.DefaultAgentManager agentManager = null;
         if (subagentMiddleware instanceof SubagentsMiddleware sm) {
             sm.setGatewayBridge(bridge);
@@ -2061,7 +2028,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         /**
          * Snapshot backend and sandbox metadata storage. An empty main Thread imports a compatible
-         * AgentScope 2.0 {@code agent_state} entry from this backend once.
+         * AgentScope 2.0 {@code agent_state} entry from this backend once in local or hybrid mode.
+         * A remote-only workspace uses its journal directly, or this backend when journaling is
+         * disabled.
          */
         public Builder stateStore(AgentStateStore stateStore) {
             this.stateStoreOverride = stateStore;
@@ -3009,7 +2978,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // distributedStore provides storage components; filesystem mode is user's choice.
             // Priority: explicit builder methods > distributedStore > workspace defaults
             if (distributedStore != null) {
-                if (stateStoreOverride == null) {
+                if (stateStoreOverride == null && !(remoteOnly && journalEnabled)) {
                     stateStoreOverride = distributedStore.agentStateStore();
                 }
                 if (remoteFilesystemSpec != null) {
@@ -3073,8 +3042,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 periodicGate = new LocalPeriodicGate();
             }
             NamespaceFactory nsFactory = fsIsolationScope.toNamespaceFactory();
-            // Keep the 2.0 state location available while a main Thread is empty. ReActAgent reads
-            // it once and commits the imported baseline into the Thread journal.
             if (remoteOnly
                     && (isLocalSession(effectiveSession)
                             || (!journalEnabled && effectiveSession == null))) {
@@ -3082,8 +3049,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
                         "Remote-only mode requires a shared AgentStateStore for snapshot mode;"
                                 + " local state stores are not supported");
             }
-            if (effectiveSession == null && !remoteOnly) {
+            if (remoteOnly && journalEnabled) {
+                // The journal already owns the full Thread identity. Do not read or mirror a
+                // legacy snapshot, which has a different identity and may have tighter ID limits.
+                effectiveSession = null;
+            } else if (effectiveSession == null && !remoteOnly) {
                 effectiveSession = new JsonFileAgentStateStore(defaultStateDir(resolvedAgentId));
+            } else if (remoteOnly || effectiveSession instanceof AgentScopedStateStore) {
+                // Rebind inherited stores even when fromAgent() changes the filesystem mode.
+                effectiveSession = AgentScopedStateStore.scope(effectiveSession, resolvedAgentId);
             }
             inner.stateStore(effectiveSession);
 

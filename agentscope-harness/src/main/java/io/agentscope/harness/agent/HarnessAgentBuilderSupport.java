@@ -158,7 +158,7 @@ final class HarnessAgentBuilderSupport {
     //  Filesystem
     // -----------------------------------------------------------------
 
-    // An isolated SESSION or GLOBAL child also needs the parent identity to reload its declaration.
+    // Cold recovery uses the parent identity even when the child does not share its files.
     record SharedRemoteWorkspace(String agentId, RuntimeContext context, boolean sharedFiles) {
         io.agentscope.harness.agent.gateway.SubagentMaterializer.WorkspaceOwner owner() {
             return new io.agentscope.harness.agent.gateway.SubagentMaterializer.WorkspaceOwner(
@@ -484,10 +484,6 @@ final class HarnessAgentBuilderSupport {
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = captureRemoteFilesystemSpec(b);
         final String remoteParentId = remoteParentAgentId(b);
-        final boolean needsRemoteParentBinding =
-                remoteParentId != null
-                        && (capturedRemoteSpec.getIsolationScope() == IsolationScope.SESSION
-                                || capturedRemoteSpec.getIsolationScope() == IsolationScope.GLOBAL);
         final boolean capturedPendingToolRecovery = b.enablePendingToolRecovery;
         final Toolkit capturedParentToolkit =
                 b.toolkit != null ? b.toolkit.copy() : HarnessAgent.Builder.newDefaultToolkit();
@@ -604,7 +600,7 @@ final class HarnessAgentBuilderSupport {
                         sharedFiles
                                 ? capturedRemoteSpec
                                 : capturedRemoteSpec.forIsolatedRemoteChild());
-                if (remoteParentId != null && (sharedFiles || needsRemoteParentBinding)) {
+                if (remoteParentId != null) {
                     sub.sharedRemoteWorkspace =
                             new SharedRemoteWorkspace(remoteParentId, parentRc, sharedFiles);
                 }

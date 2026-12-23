@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.gateway;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 
 /**
  * Bridge between {@link io.agentscope.harness.agent.tool.AgentSpawnTool} and the gateway layer.
@@ -63,6 +64,20 @@ public interface SubagentGatewayBridge {
             OutboundAddress replyTo,
             RuntimeContext context) {
         return expose(agentId, sessionId, agent, replyTo);
+    }
+
+    /**
+     * Exposes a subagent spawned by a remote-only Harness, using the spawn tool's own workspace
+     * to identify the parent even when a custom factory returned an unbound agent.
+     */
+    default ExposeResult expose(
+            String agentId,
+            String sessionId,
+            Agent agent,
+            OutboundAddress replyTo,
+            RuntimeContext context,
+            WorkspaceManager spawningWorkspace) {
+        return expose(agentId, sessionId, agent, replyTo, context);
     }
 
     /**

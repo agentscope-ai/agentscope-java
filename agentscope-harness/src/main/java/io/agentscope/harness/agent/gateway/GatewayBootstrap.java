@@ -16,13 +16,11 @@
 package io.agentscope.harness.agent.gateway;
 
 import io.agentscope.core.agent.Agent;
-import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.DistributedStore;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.gateway.channel.Channel;
 import io.agentscope.harness.agent.gateway.channel.ChannelConfig;
 import io.agentscope.harness.agent.gateway.channel.ChannelRuntimeContextResolver;
-import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
 import io.agentscope.harness.agent.gateway.channel.chatui.ChatUiChannel;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -133,35 +131,7 @@ public final class GatewayBootstrap {
      * the {@code expose_to_user} parameter on {@code agent_spawn}.
      */
     public SubagentGatewayBridge gatewayBridge() {
-        return new SubagentGatewayBridge() {
-            @Override
-            public ExposeResult expose(
-                    String agentId, String sessionId, Agent agent, OutboundAddress replyTo) {
-                return expose(agentId, sessionId, agent, replyTo, null);
-            }
-
-            @Override
-            public ExposeResult expose(
-                    String agentId,
-                    String sessionId,
-                    Agent agent,
-                    OutboundAddress replyTo,
-                    RuntimeContext context) {
-                String subagentId =
-                        gateway.exposeSubagent(
-                                agentId,
-                                sessionId,
-                                agent,
-                                replyTo,
-                                context != null ? context.getUserId() : null);
-                return new ExposeResult(subagentId);
-            }
-
-            @Override
-            public boolean revokeBySessionId(String sessionId) {
-                return gateway.revokeSubagentsBySession(sessionId);
-            }
-        };
+        return gateway.gatewayBridge();
     }
 
     /**

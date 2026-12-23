@@ -102,9 +102,9 @@ Set an explicit, stable `agentId` and use the same store and isolation scope on 
 Import older session-scoped data explicitly when moving from hybrid mode.
 `AGENT` shares files within an agent; `GLOBAL` shares files across agents that use the same
 store. Neither requires a caller ID for workspace file access. Missing or blank required IDs
-are rejected. These settings govern file access; Thread journals keep their own identity,
-and task records remain separate per agent. Remote-only mode does not import task records
-from the old shared Hybrid `GLOBAL` task namespace.
+are rejected. These settings govern file access; Thread journals, snapshots and task records
+remain separate by agent, user, and session. Remote-only mode does not import legacy snapshots
+or read task records from the old shared Hybrid `GLOBAL` task namespace.
 Supply trusted IDs and include the tenant in the user ID if it is not already globally unique.
 Use a shared adapter with atomic compare-and-set writes and native prefix listing within an
 exact namespace, such as PostgreSQL. Check the
@@ -118,13 +118,16 @@ remote scope before the call, for example with
 to be local, such as `notes/a.md`, explicitly. Register build-time subagents with `.subagent(...)`
 and configure MCP servers and tool rules with `.toolsConfig(...)`.
 
+Remote file search matches keys case-sensitively with `/` as the separator. For example,
+`glob_files` can find `knowledge/runbook:api.md` even on a Windows host.
+
 The built-in general-purpose subagent and declarations with `WorkspaceMode.SHARED` see
 the parent's workspace files. In `SESSION` scope this means the spawning parent's session,
 even though the child has its own Thread journal and task route. `ISOLATED` declarations
 continue to use their own remote workspace. If the parent uses `GLOBAL`, an `ISOLATED`
-child uses `AGENT` scope for its workspace files. In `SESSION` and `GLOBAL` scopes, a Gateway
-with a distributed registry records the parent so it can reload the child's declaration after a
-restart. Both kinds of child resume their own journal. Re-expose older children from the
+child uses `AGENT` scope for its workspace files. A Gateway with a distributed registry records
+the parent so it can reload the remote-only child's declaration after a restart.
+Both kinds of child resume their own journal. Re-expose older children from the
 parent to record that binding.
 
 With `disableDynamicSkills()`, ordinary repositories are still snapshotted at build time.

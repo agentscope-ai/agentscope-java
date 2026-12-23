@@ -144,7 +144,7 @@ public class RemoteFilesystemSpec {
     /**
      * Serves every workspace path from the remote store, without local files or template fallback.
      * USER requires a runtime user ID; SESSION additionally requires a session ID and scopes it
-     * within the user. AGENT and GLOBAL explicitly share files.
+     * within the user. AGENT and GLOBAL share files, but scope task records by agent and user.
      */
     public RemoteFilesystemSpec remoteOnly() {
         this.remoteOnly = true;
@@ -400,12 +400,7 @@ public class RemoteFilesystemSpec {
                 keepGlobalJournal
                         ? remoteForRoute(SESSION_SEGMENT, rc -> List.of("global"), rc -> true)
                         : remoteForRoute(SESSION_SEGMENT, agentId);
-        // The composite strips the agent prefix before looking up a task file.
-        RemoteFilesystem tasks =
-                isolationScope == IsolationScope.GLOBAL
-                        ? remoteForRoute(
-                                "tasks", rc -> List.of("global", "agents", agentId), rc -> true)
-                        : remoteForRoute("tasks", agentId);
+        RemoteFilesystem tasks = remoteOnlyTaskRoute(agentId);
         builtIns.forEach(
                 (prefix, segment) ->
                         routes.put(
@@ -436,6 +431,31 @@ public class RemoteFilesystemSpec {
                 routes,
                 sessions,
                 extraPrefixRoutes());
+    }
+
+    private RemoteFilesystem remoteOnlyTaskRoute(String agentId) {
+        if (isolationScope == IsolationScope.USER || isolationScope == IsolationScope.SESSION) {
+            return remoteForRoute("tasks", agentId);
+        }
+        // The composite strips the agent prefix before looking up a task file.
+        List<String> scope =
+                isolationScope == IsolationScope.GLOBAL
+                        ? List.of("global", "agents", agentId)
+                        : List.of("agents", agentId, "shared");
+        return remoteForRoute(
+                "tasks",
+                rc -> {
+                    String userId = rc == null ? null : rc.getUserId();
+                    List<String> namespace = new ArrayList<>(scope);
+                    if (userId == null || userId.isBlank()) {
+                        namespace.add("anonymous");
+                    } else {
+                        namespace.add("users");
+                        namespace.add(userId);
+                    }
+                    return namespace;
+                },
+                rc -> true);
     }
 
     private Set<String> extraPrefixRoutes() {

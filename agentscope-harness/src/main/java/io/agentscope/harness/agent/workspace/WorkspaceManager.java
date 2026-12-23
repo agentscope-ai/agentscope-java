@@ -49,12 +49,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -66,6 +69,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -110,6 +114,7 @@ public class WorkspaceManager implements AutoCloseable {
                     .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
     private static final TypeReference<Map<String, TaskRecord>> TASK_MAP_TYPE =
             new TypeReference<>() {};
+    private static final Pattern PORTABLE_TASK_SESSION_ID = Pattern.compile("[A-Za-z0-9._-]+");
 
     /**
      * Per-path locks for workspace-relative files to prevent concurrent read-modify-write races.
@@ -595,6 +600,8 @@ public class WorkspaceManager implements AutoCloseable {
     /**
      * Upserts a {@link TaskRecord} in {@code agents/<agentId>/tasks/<sessionId>.json}.
      *
+     * <p>Remote-only workspaces use a bounded file key for long or nonportable session IDs.
+     *
      * <p>Reads the existing map, merges or inserts the record keyed by {@code taskId}, then
      * writes the updated map back. Acquires a per-file {@link ReentrantLock} to prevent
      * concurrent read-modify-write races when multiple tasks share the same session file.
@@ -928,7 +935,26 @@ public class WorkspaceManager implements AutoCloseable {
     }
 
     private String taskRecordPath(String agentId, String sessionId) {
-        return AGENTS_DIR + "/" + agentId + "/" + TASKS_DIR + "/" + sessionId + ".json";
+        String segment = sessionId;
+        if (workspace == null
+                && sessionId != null
+                && (sessionId.length() > 240
+                        || !PORTABLE_TASK_SESSION_ID.matcher(sessionId).matches())) {
+            try {
+                // The original ID is in TaskRecord. The prefix cannot collide with literal IDs.
+                segment =
+                        "~"
+                                + HexFormat.of()
+                                        .formatHex(
+                                                MessageDigest.getInstance("SHA-256")
+                                                        .digest(
+                                                                sessionId.getBytes(
+                                                                        StandardCharsets.UTF_8)));
+            } catch (NoSuchAlgorithmException impossible) {
+                throw new IllegalStateException("SHA-256 unavailable", impossible);
+            }
+        }
+        return AGENTS_DIR + "/" + agentId + "/" + TASKS_DIR + "/" + segment + ".json";
     }
 
     /**

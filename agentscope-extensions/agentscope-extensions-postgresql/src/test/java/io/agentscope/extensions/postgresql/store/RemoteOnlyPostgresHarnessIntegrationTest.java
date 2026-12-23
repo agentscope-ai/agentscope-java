@@ -38,8 +38,13 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.extensions.postgresql.state.PostgresAgentStateStore;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.IsolationScope;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
+import io.agentscope.harness.agent.subagent.task.TaskRecord;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
@@ -60,6 +65,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.postgresql.ds.PGSimpleDataSource;
 import reactor.core.publisher.Flux;
 
@@ -105,6 +112,79 @@ class RemoteOnlyPostgresHarnessIntegrationTest {
         runReplica("write");
         long visibleSeq = runReplica("crash");
         runReplica("inspect-crash", Long.toString(visibleSeq));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void persistsWithLongSessionIdAndConfiguredSnapshotStore(boolean journalEnabled) {
+        var postgres = PostgresBaseStore.builder(dataSource()).schemaName(schema).build();
+        var snapshots = new PostgresAgentStateStore(dataSource(), schema, "snapshots", true);
+        var rc =
+                RuntimeContext.builder()
+                        .userId("alice")
+                        .sessionId("s".repeat(240))
+                        .threadId(journalEnabled ? "main" : "worker")
+                        .build();
+        // The journal backend is independent of the configured SQL snapshot backend.
+        var files = journalEnabled ? new InMemoryStore() : postgres;
+        try (var agent =
+                HarnessAgent.builder()
+                        .name("long-session")
+                        .agentId("long-session")
+                        .model(model("write", new AtomicReference<>(() -> {})))
+                        .journalEnabled(journalEnabled)
+                        .stateStore(snapshots)
+                        .filesystem(new RemoteFilesystemSpec(files).remoteOnly())
+                        .disableWebTools()
+                        .build()) {
+            agent.getWorkspaceManager().writeUtf8WorkspaceRelative(rc, "AGENTS.md", REMOTE_PERSONA);
+            agent.call(FIRST_REQUEST, rc).block(WAIT);
+            if (journalEnabled) {
+                assertNull(agent.getStateStore());
+                assertTrue(agent.threadJournal(rc).head().seq() > 0);
+            } else {
+                assertTrue(agent.getStateStore().exists(rc.getUserId(), rc.getSessionId()));
+                assertTrue(
+                        agent.getStateStore()
+                                .listSessionIds(rc.getUserId())
+                                .contains(rc.getSessionId()));
+                String taskSession = "s".repeat(189) + "/run";
+                var task =
+                        new TaskRecord("bounded-task", "worker", "long-session", taskSession, null);
+                var workspace = agent.getWorkspaceManager();
+                workspace.writeTaskRecord(rc, "long-session", taskSession, task);
+                assertTrue(
+                        workspace
+                                .readTaskRecord(rc, "long-session", taskSession, "bounded-task")
+                                .isPresent());
+            }
+        }
+    }
+
+    @Test
+    void maintainsTaskRecordsFromLongSessionNamespacesAfterRebuild() {
+        var postgres = PostgresBaseStore.builder(dataSource()).schemaName(schema).build();
+        var filesystem =
+                new RemoteFilesystemSpec(postgres)
+                        .remoteOnly()
+                        .isolationScope(IsolationScope.SESSION);
+        String session = "s".repeat(190) + "/run";
+        var rc = RuntimeContext.builder().userId("alice").sessionId(session).build();
+        try (var writer =
+                new WorkspaceManager(null, filesystem.toFilesystem(null, "remote", null))) {
+            writer.writeTaskRecord(
+                    rc,
+                    "remote",
+                    session,
+                    new TaskRecord("task", "worker", "remote", session, null));
+            assertTrue(writer.readTaskRecord(rc, "remote", session, "task").isPresent());
+        }
+        try (var reader =
+                new WorkspaceManager(null, filesystem.toFilesystem(null, "remote", null))) {
+            var task = reader.listTaskRecordsForMaintenance("remote").iterator().next();
+            assertEquals(session, task.context().getSessionId());
+            assertEquals("task", task.record().getTaskId());
+        }
     }
 
     private long runReplica(String stage, String... args) throws Exception {
