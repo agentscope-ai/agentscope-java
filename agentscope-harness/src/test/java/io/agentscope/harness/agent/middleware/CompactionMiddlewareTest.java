@@ -29,6 +29,8 @@ import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.agent.AgentRun;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.CompactionEndEvent;
+import io.agentscope.core.event.CompactionStartEvent;
 import io.agentscope.core.interruption.InterruptContext;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.ContentBlock;
@@ -363,6 +365,11 @@ class CompactionMiddlewareTest {
                                     nextCalls.incrementAndGet();
                                     return Flux.empty();
                                 }))
+                .expectNextMatches(CompactionStartEvent.class::isInstance)
+                .expectNextMatches(
+                        event ->
+                                event instanceof CompactionEndEvent end
+                                        && end.getOutcome() == CompactionEndEvent.Outcome.FAILED)
                 .verifyComplete();
 
         assertEquals(1, nextCalls.get());
@@ -392,6 +399,11 @@ class CompactionMiddlewareTest {
                                             next.messages().get(0).getTextContent());
                                     return Flux.empty();
                                 }))
+                .expectNextMatches(CompactionStartEvent.class::isInstance)
+                .expectNextMatches(
+                        event ->
+                                event instanceof CompactionEndEvent end
+                                        && end.getOutcome() == CompactionEndEvent.Outcome.FAILED)
                 .verifyComplete();
 
         assertEquals(1, nextCalls.get());
@@ -497,6 +509,11 @@ class CompactionMiddlewareTest {
                                     nextCalls.incrementAndGet();
                                     return Flux.empty();
                                 }))
+                .expectNextMatches(CompactionStartEvent.class::isInstance)
+                .expectNextMatches(
+                        event ->
+                                event instanceof CompactionEndEvent end
+                                        && end.getOutcome() == CompactionEndEvent.Outcome.FAILED)
                 .verifyComplete();
 
         assertEquals(1, nextCalls.get());
@@ -520,6 +537,8 @@ class CompactionMiddlewareTest {
                                             new InterruptedException(
                                                     "interrupted while reasoning"));
                                 }))
+                .expectNextMatches(CompactionStartEvent.class::isInstance)
+                .expectNextMatches(CompactionEndEvent.class::isInstance)
                 .expectError(InterruptedException.class)
                 .verify();
 
@@ -699,6 +718,11 @@ class CompactionMiddlewareTest {
                                     downstream.addAll(next.messages());
                                     return Flux.empty();
                                 }))
+                .expectNextMatches(CompactionStartEvent.class::isInstance)
+                .expectNextMatches(
+                        event ->
+                                event instanceof CompactionEndEvent end
+                                        && end.getOutcome() == CompactionEndEvent.Outcome.COMPACTED)
                 .verifyComplete();
 
         String rendered =

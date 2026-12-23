@@ -365,6 +365,25 @@ Events are grouped below; unless noted otherwise, every event also carries `getR
     |--------|------|-------------|
     | `getDeniedToolCalls()` | `List<ToolUseBlock>` | The denied tool calls |
 
+    **CompactionStartEvent** — emitted by the Harness `CompactionMiddleware` right before conversation compaction actually runs (after a threshold is crossed and a safe cutoff exists). Always followed by a matching `CompactionEndEvent`. Lets UIs show compaction progress instead of appearing frozen during the summarization call.
+
+    | Method | Type | Description |
+    |--------|------|-------------|
+    | `getTriggerReason()` | `TriggerReason` | Which threshold fired: `TOKEN_THRESHOLD` or `MESSAGE_THRESHOLD` |
+    | `getThresholdValue()` | `int` | Configured limit for the fired dimension (tokens or messages) |
+    | `getEstimatedTokens()` | `int` | Estimated conversation tokens at trigger time |
+    | `getMessageCount()` | `int` | Conversation message count at trigger time |
+
+    **CompactionEndEvent** — emitted when the compaction started by a `CompactionStartEvent` finishes or fails. When `outcome` is `FAILED`, counts and tokens equal the pre-compaction values and the agent continues with the original conversation.
+
+    | Method | Type | Description |
+    |--------|------|-------------|
+    | `getOutcome()` | `Outcome` | `COMPACTED` or `FAILED` |
+    | `getOriginalMessageCount()` | `int` | Conversation message count before compaction |
+    | `getCompactedMessageCount()` | `int` | Conversation message count after compaction |
+    | `getBeforeTokens()` | `int` | Estimated tokens before compaction |
+    | `getAfterTokens()` | `int` | Estimated tokens after compaction |
+
 </Accordion>
 
 

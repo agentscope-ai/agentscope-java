@@ -88,6 +88,10 @@ public enum AgentEventType {
 
     HINT_BLOCK("HINT_BLOCK"),
     ALL_TOOLS_DENIED("ALL_TOOLS_DENIED"),
+
+    COMPACTION_START("COMPACTION_START"),
+    COMPACTION_END("COMPACTION_END"),
+
     CUSTOM("CUSTOM");
 
     private final String value;
