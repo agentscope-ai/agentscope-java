@@ -1,0 +1,27 @@
+# Adapted for Java from agentscope-ai/agentscope@64e1ac65 (Apache-2.0).
+name: cosyvoice-v3-flash
+label: CosyVoice-v3-Flash
+status: active
+# Release date source: https://help.aliyun.com/zh/model-studio/newly-released-models
+release_date: 2025-11-17
+voice_cloning: true
+
+input_types:
+  - text/plain
+
+output_types:
+  - audio/mpeg
+
+voices:
+  # Source: https://help.aliyun.com/en/model-studio/cosyvoice-voice-list
+  - longanyang
+  - longanhuan
+  - longhuhu_v3
+  - longyingmu_v3
+  - longxiaochun_v3
+  - longxiaoxia_v3
+  - longlaotie_v3
+  - longshuo_v3
+  - longshu_v3
+
+parameter_overrides: {}
