@@ -104,7 +104,9 @@ Import older session-scoped data explicitly when moving from hybrid mode.
 store. Neither requires a caller ID for workspace file access. Missing or blank required IDs
 are rejected. These settings govern file access; Thread journals, snapshots and task records
 remain separate by agent, user, and session. Remote-only mode does not import legacy snapshots
-or read task records from the old shared Hybrid `GLOBAL` task namespace.
+or read task records from the old shared Hybrid `GLOBAL` task namespace. When moving `USER`
+tasks from hybrid, explicitly migrate records whose session IDs exceeded 240 characters or
+contained a path separator or control character.
 Supply trusted IDs and include the tenant in the user ID if it is not already globally unique.
 Use a shared adapter with atomic compare-and-set writes and native prefix listing within an
 exact namespace, such as PostgreSQL. Check the
@@ -118,8 +120,9 @@ remote scope before the call, for example with
 to be local, such as `notes/a.md`, explicitly. Register build-time subagents with `.subagent(...)`
 and configure MCP servers and tool rules with `.toolsConfig(...)`.
 
-Remote file search matches keys case-sensitively with `/` as the separator. For example,
-`glob_files` can find `knowledge/runbook:api.md` even on a Windows host.
+Remote file search matches keys case-sensitively with `/` as the separator. Pass a knowledge
+catalog entry to file tools or `additionalContextFile(...)` as listed, even on Windows:
+`knowledge/runbook:api.md` is a remote key, and a backslash in a key is a literal character.
 
 The built-in general-purpose subagent and declarations with `WorkspaceMode.SHARED` see
 the parent's workspace files. In `SESSION` scope this means the spawning parent's session,
@@ -134,9 +137,15 @@ With `disableDynamicSkills()`, ordinary repositories are still snapshotted at bu
 In a remote-only `USER` or `SESSION` workspace, the workspace skill repository is loaded
 with the caller's identity at invocation time. Use `disableDefaultWorkspaceSkills()`
 to omit the default read-only source; an enabled `skill_manage` still supplies its writable source.
+Skill usage and audit records follow the same workspace scope as the skill files. Switching
+to remote-only mode does not import usage counts from the hybrid store.
 
 Keep the default Thread journal to continue **committed conversations** without a local state
 store. If the journal is disabled, configure a shared `AgentStateStore`.
+Custom snapshot stores that can save and list the original session IDs need no changes.
+Stores that declare an ID limit via `requiresBoundedSessionId` can implement `NamedSessionStore`
+to save the original name atomically with the state. Without it, operations on IDs outside the
+declared limit fail before any data is written.
 Workspace file and memory writes commit separately from the journal. After a process exits,
 another replica can see an acknowledged file write even if it recovers an earlier journal
 checkpoint. Journal recovery does not restore a workspace snapshot or undo those writes.
@@ -207,6 +216,9 @@ For the dedicated JDBC extension (`agentscope-extensions-mysql`), override
 JDBC batch reads preserve the key column's equality rules and return the requested
 key spelling, including repeated keys. This also applies to the dedicated `PostgresBaseStore`
 when the existing key column uses a case-insensitive collation.
+SQL journals can store paths longer than `item_key` without changing the table. Once a journal
+has overflow records, older instances that only read flat keys cannot resume it. Stop those writers
+before widening `item_key` to avoid creating a second record for the same path.
 The built-in SQL dialects match literal key prefixes before pagination, preserving the
 column's sort order. On MySQL both JDBC stores bypass loss of key characters in narrower
 connection character sets for `listKeys` and `getMany`; point reads retain their existing

@@ -100,7 +100,8 @@ try (HarnessAgent agent = HarnessAgent.builder()
 从混合模式切换时，需要显式导入旧的会话级数据。`AGENT` 在同一 Agent 内共享文件，`GLOBAL` 在使用
 同一存储的 Agent 之间共享文件；这两种范围访问工作区文件时不要求调用方 ID。缺失或空白的必填 ID 会被拒绝。
 这些设置控制文件访问；Thread 日志、状态快照和任务记录仍按 Agent、用户和会话隔离。纯远端模式不会自动导入旧快照，
-也不会导入旧 Hybrid `GLOBAL` 共享命名空间中的任务记录。应用必须传入可信 ID；如果用户 ID 并非全局唯一，
+也不会导入旧 Hybrid `GLOBAL` 共享命名空间中的任务记录。从混合模式迁移 `USER` 任务时，
+会话 ID 超过 240 个字符或包含路径分隔符、控制字符的旧记录需要显式迁移。应用必须传入可信 ID；如果用户 ID 并非全局唯一，
 请在其中包含租户信息。存储必须支持原子比较并写入，以及在单个指定命名空间内原生按前缀列键，
 例如 PostgreSQL。参见下方[存储支持矩阵](#basestore-可用实现)；内存存储无法跨进程接续会话。
 
@@ -110,8 +111,9 @@ try (HarnessAgent agent = HarnessAgent.builder()
 落在本机的文件需要显式导入。构建时需要注册的子 Agent 通过 `.subagent(...)` 声明，MCP 服务和
 工具规则通过 `.toolsConfig(...)` 配置。
 
-远端文件搜索区分大小写，以 `/` 分隔路径。例如，即使宿主机是 Windows，
-`glob_files` 也能找到 `knowledge/runbook:api.md`。
+远端文件搜索区分大小写，以 `/` 分隔路径。将知识目录中的名称原样传给文件工具或
+`additionalContextFile(...)`，即使在 Windows 上也是如此：`knowledge/runbook:api.md`
+是远端键，键中的反斜杠是普通字符。
 
 内置通用子 Agent 和声明为 `WorkspaceMode.SHARED` 的子 Agent 共享父 Agent 的工作区文件。
 在 `SESSION` 模式下，共享的是发起调用的父会话；子 Agent 的 Thread 日志和任务路由仍独立。
@@ -123,8 +125,11 @@ try (HarnessAgent agent = HarnessAgent.builder()
 `disableDynamicSkills()` 仍会在构建时为普通仓库生成快照。全远程工作区采用 `USER` 或
 `SESSION` 隔离时，工作区 Skill 仓库在每次调用时按调用者身份读取。要省略默认工作区 Skill
 只读来源，请使用 `disableDefaultWorkspaceSkills()`；显式启用的 `skill_manage` 仍会提供可写来源。
+Skill 使用计数和审计记录与 Skill 文件共享同一工作区范围。切换到纯远端模式时，不会自动导入混合模式下的使用计数。
 
 保留默认 Thread 日志即可接续**已提交会话**，无需本机状态存储；关闭日志时请配置共享 `AgentStateStore`。
+能原样保存并列出会话 ID 的第三方快照存储无需改动。有长度限制的存储可用 `requiresBoundedSessionId` 声明限制，
+并实现 `NamedSessionStore`，将原始 ID 和状态原子写入。如果只声明限制而未实现这项能力，访问超限 ID 会直接报错，不会写入数据。
 工作区文件和记忆的写入独立于 Thread 日志提交。进程退出后，另一副本可能从较早的日志检查点恢复，
 同时读到已确认写入的新文件。恢复日志不会恢复整套工作区快照，也不会撤销这些写入。
 进程的当前工作目录可以是只读的。JVM 或依赖仍可能需要单独的可写临时目录；
@@ -184,6 +189,8 @@ SQL 的自定义 JDBC 方言，如需定制精确命名空间查询，请改为�
 而非旧 `getSearchSql`；它同样接收命名空间原值。JDBC 批读沿用键列的相等比较规则，
 返回请求中的键拼写，并保留重复项。专用 `PostgresBaseStore` 也遵循该规则，包括存量键列使用
 大小写不敏感排序规则时。
+SQL 日志无需改表即可保存超过 `item_key` 列宽的路径。一旦日志含有分段记录，只认识平铺键的旧实例就无法完整接续。
+扩宽 `item_key` 前先停掉这类写入实例，以免同一路径被重复创建。
 内置 SQL 方言在分页前按字面前缀匹配，保留键列的排序顺序。两个 MySQL JDBC 入口的
 `listKeys` 和 `getMany` 不会因连接字符集较窄而丢失键字符；单条读取沿用原有编码行为。
 
