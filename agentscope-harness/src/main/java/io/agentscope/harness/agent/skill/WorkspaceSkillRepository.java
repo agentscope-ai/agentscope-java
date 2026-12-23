@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.DumperOptions;
@@ -60,6 +61,12 @@ import org.yaml.snakeyaml.Yaml;
  * filesystem call passes the explicitly supplied {@link RuntimeContext}. Context-less operations
  * use the default namespace and never infer a user from another active agent call.
  *
+ * <p>Manifest matches are ordered by normalized path. When multiple manifests declare the same
+ * skill name, the last match wins consistently for lookup, resources, updates, and deletes,
+ * matching the last-entry-wins merge used by {@code HarnessSkillMiddleware}. Roots selected by a
+ * discovery are reused for subsequent operations within the same {@link RuntimeContext} until a
+ * mutation invalidates that selection.
+ *
  * <p>Deletes are non-destructive: skill directories are moved under
  * {@code .archive/<name>-<ts>/} rather than removed, matching the curator's never-delete
  * invariant.
@@ -73,6 +80,7 @@ public class WorkspaceSkillRepository
     private static final String SKILL_FILE = "SKILL.md";
     private static final String DEFAULT_SOURCE = "workspace";
     private static final String ARCHIVE_PREFIX = ".archive";
+    private static final AtomicLong CACHE_KEY_SEQUENCE = new AtomicLong();
 
     /**
      * Default maximum skill-directory depth. Unlimited preserves the repository's existing recursive
@@ -85,8 +93,21 @@ public class WorkspaceSkillRepository
 
     private final String source;
     private final int maxScanDepth;
+    private final String discoveryCacheKey =
+            WorkspaceSkillRepository.class.getName()
+                    + "#roots#"
+                    + CACHE_KEY_SEQUENCE.incrementAndGet();
 
     private volatile boolean writable;
+
+    /** Per-invocation roots selected during discovery, stored on the RuntimeContext only. */
+    private static final class SelectedRoots {
+        private final Map<String, String> byName;
+
+        private SelectedRoots(Map<String, String> byName) {
+            this.byName = Map.copyOf(byName);
+        }
+    }
 
     /**
      * Creates a read-only repository scoped to the default namespace; context-less operations
@@ -152,15 +173,25 @@ public class WorkspaceSkillRepository
 
     @Override
     public AgentSkill getSkill(String name) {
-        if (name == null || name.isEmpty()) {
+        return getSkill(name, RuntimeContext.empty());
+    }
+
+    /**
+     * Returns the selected skill for the supplied request context. When multiple manifests declare
+     * the same skill name, the last one in deterministic path order wins.
+     */
+    @Override
+    public AgentSkill getSkill(String name, RuntimeContext context) {
+        if (name == null || name.isBlank()) {
             return null;
         }
-        for (AgentSkill skill : getAllSkills()) {
+        AgentSkill selected = null;
+        for (AgentSkill skill : getAllSkills(context)) {
             if (name.equals(skill.getName())) {
-                return skill;
+                selected = skill;
             }
         }
-        return null;
+        return selected;
     }
 
     @Override
@@ -186,6 +217,7 @@ public class WorkspaceSkillRepository
         RuntimeContext ctx = context != null ? context : RuntimeContext.empty();
         List<FileInfo> matches = findManifestMatches(ctx);
         List<AgentSkill> skills = new ArrayList<>(matches.size());
+        Map<String, String> selectedRoots = new LinkedHashMap<>();
         for (FileInfo fi : matches) {
             String path = fi.path();
             try {
@@ -196,11 +228,14 @@ public class WorkspaceSkillRepository
                 // Resources are intentionally left null here; harness skill runtime resolves
                 // them lazily via resourcesFor(name, ctx) so per-call namespace switching is
                 // honored without preloading every byte.
-                skills.add(SkillUtil.createFrom(rr.fileData().content(), null, source));
+                AgentSkill skill = SkillUtil.createFrom(rr.fileData().content(), null, source);
+                skills.add(skill);
+                selectedRoots.put(skill.getName(), manifestDirectory(path));
             } catch (Exception e) {
                 log.warn("Failed to load skill from '{}': {}", path, e.getMessage());
             }
         }
+        ctx.put(discoveryCacheKey, SelectedRoots.class, new SelectedRoots(selectedRoots));
         return skills;
     }
 
@@ -251,6 +286,12 @@ public class WorkspaceSkillRepository
         if (skillName == null || skillName.isBlank()) {
             return Optional.empty();
         }
+        SelectedRoots selected = ctx.get(discoveryCacheKey, SelectedRoots.class);
+        if (selected != null) {
+            return Optional.ofNullable(selected.byName.get(skillName));
+        }
+
+        String selectedRoot = null;
         for (FileInfo fi : findManifestMatches(ctx)) {
             try {
                 ReadResult rr = filesystem.read(ctx, fi.path(), 0, 0);
@@ -259,15 +300,23 @@ public class WorkspaceSkillRepository
                 }
                 AgentSkill skill = SkillUtil.createFrom(rr.fileData().content(), null, source);
                 if (skillName.equals(skill.getName())) {
-                    String normalized = fi.path().replace('\\', '/');
-                    int slash = normalized.lastIndexOf('/');
-                    return Optional.of(slash < 0 ? "." : normalized.substring(0, slash));
+                    selectedRoot = manifestDirectory(fi.path());
                 }
             } catch (Exception e) {
                 log.debug("Failed to resolve skill root from '{}': {}", fi.path(), e.getMessage());
             }
         }
-        return Optional.empty();
+        return Optional.ofNullable(selectedRoot);
+    }
+
+    private static String manifestDirectory(String manifestPath) {
+        String normalized = manifestPath.replace('\\', '/');
+        int slash = normalized.lastIndexOf('/');
+        return slash < 0 ? "." : normalized.substring(0, slash);
+    }
+
+    private void invalidateDiscoveryCache(RuntimeContext ctx) {
+        ctx.put(discoveryCacheKey, SelectedRoots.class, null);
     }
 
     @Override
@@ -352,6 +401,7 @@ public class WorkspaceSkillRepository
                         skill,
                         ctx,
                         existingRoot.orElseGet(() -> skillDirRelative(skill.getName())));
+                invalidateDiscoveryCache(ctx);
             } catch (Exception e) {
                 log.warn("Failed to save skill '{}': {}", skill.getName(), e.getMessage());
                 allOk = false;
@@ -392,6 +442,7 @@ public class WorkspaceSkillRepository
                         moveResult.error());
                 return false;
             }
+            invalidateDiscoveryCache(ctx);
             return true;
         } catch (Exception e) {
             log.warn("Exception archiving skill '{}': {}", skillName, e.getMessage());
@@ -459,6 +510,7 @@ public class WorkspaceSkillRepository
                     List.of(
                             new AbstractMap.SimpleImmutableEntry<>(
                                     path, content.getBytes(StandardCharsets.UTF_8))));
+            invalidateDiscoveryCache(ctx);
             return true;
         } catch (Exception e) {
             log.warn("writeSkillFile({}, {}) failed: {}", skillName, relPath, e.getMessage());
@@ -486,6 +538,9 @@ public class WorkspaceSkillRepository
         String path = resolveSkillRoot(skillName, ctx) + "/" + relPath;
         try {
             WriteResult r = filesystem.delete(ctx, path);
+            if (r.isSuccess()) {
+                invalidateDiscoveryCache(ctx);
+            }
             return r.isSuccess();
         } catch (Exception e) {
             log.warn("deleteSkillFile({}, {}) failed: {}", skillName, relPath, e.getMessage());

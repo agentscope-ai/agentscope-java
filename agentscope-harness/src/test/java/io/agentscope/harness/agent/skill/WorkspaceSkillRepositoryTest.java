@@ -25,6 +25,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.skill.AgentSkill;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -266,6 +268,72 @@ class WorkspaceSkillRepositoryTest {
         }
 
         @Test
+        void duplicateSkillNamesUseTheLastManifestForLookupResourcesAndMutations()
+                throws IOException {
+            Path first = workspace.resolve("skills/a/demo");
+            Path last = workspace.resolve("skills/b/demo");
+            writeSkillAt("skills/a/demo", "A description here.", "# A");
+            writeSkillAt("skills/b/demo", "B description here.", "# B");
+            writeResource("skills/a/demo/marker.txt", "from-a");
+            writeResource("skills/b/demo/marker.txt", "from-b");
+
+            WorkspaceSkillRepository repo =
+                    new WorkspaceSkillRepository(fs, "skills", "test", true);
+            RuntimeContext ctx = RuntimeContext.empty();
+
+            assertEquals(
+                    List.of("A description here.", "B description here."),
+                    repo.getAllSkills(ctx).stream().map(AgentSkill::getDescription).toList());
+            assertEquals("B description here.", repo.getSkill("demo", ctx).getDescription());
+            assertEquals("B description here.", repo.getSkill("demo").getDescription());
+            assertEquals("skills/b/demo", repo.resolveSkillRoot("demo", ctx));
+            assertEquals(Optional.of("from-b"), repo.resourcesFor("demo", ctx).read("marker.txt"));
+
+            assertTrue(repo.writeSkillFile("demo", "note.txt", "target-b", ctx));
+            assertTrue(Files.exists(last.resolve("note.txt")));
+            assertFalse(Files.exists(first.resolve("note.txt")));
+            assertEquals(Optional.of("target-b"), repo.resourcesFor("demo", ctx).read("note.txt"));
+
+            AgentSkill updated =
+                    repo.getSkill("demo", ctx).toBuilder().skillContent("# Updated B").build();
+            assertTrue(repo.save(List.of(updated), true, ctx));
+            assertTrue(Files.readString(last.resolve("SKILL.md")).contains("# Updated B"));
+            assertFalse(Files.readString(first.resolve("SKILL.md")).contains("# Updated B"));
+
+            assertTrue(repo.delete("demo", ctx));
+            assertFalse(Files.exists(last));
+            assertTrue(Files.exists(first.resolve("SKILL.md")));
+            assertEquals(Optional.of("from-a"), repo.resourcesFor("demo", ctx).read("marker.txt"));
+            assertEquals("A description here.", repo.getSkill("demo", ctx).getDescription());
+        }
+
+        @Test
+        void resourcesForReusesSelectedRootsWithoutRescanningForEachSkill() throws IOException {
+            String[] names = {"alpha", "beta", "gamma", "delta"};
+            for (String name : names) {
+                writeSkillAt("skills/" + name, name + " description here.", "# " + name);
+            }
+            writeSkillAt("skills/category/nested", "Nested description here.", "# Nested");
+
+            CountingFilesystem countingFilesystem = new CountingFilesystem(workspace);
+            WorkspaceSkillRepository repo =
+                    new WorkspaceSkillRepository(countingFilesystem, "skills");
+            RuntimeContext ctx = RuntimeContext.empty();
+
+            List<AgentSkill> discovered = repo.getAllSkills(ctx);
+            assertEquals(5, discovered.size());
+            assertEquals(1, countingFilesystem.globCalls);
+            assertEquals(5, countingFilesystem.readCalls);
+
+            for (AgentSkill skill : discovered) {
+                assertNotNull(repo.resourcesFor(skill.getName(), ctx));
+            }
+
+            assertEquals(1, countingFilesystem.globCalls);
+            assertEquals(5, countingFilesystem.readCalls);
+        }
+
+        @Test
         void nestedSkillResolutionHonorsTheRuntimeContextNamespace() throws IOException {
             NamespaceFactory nsf =
                     rc -> {
@@ -291,6 +359,8 @@ class WorkspaceSkillRepositoryTest {
             RuntimeContext aliceCtx = RuntimeContext.builder().put("tenant", "alice").build();
             RuntimeContext bobCtx = RuntimeContext.builder().put("tenant", "bob").build();
 
+            assertEquals("Alice skill desc.", repo.getAllSkills(aliceCtx).get(0).getDescription());
+            assertEquals("Bob skill desc.", repo.getAllSkills(bobCtx).get(0).getDescription());
             assertEquals(
                     Optional.of("alice"),
                     repo.resourcesFor("shared-skill", aliceCtx).read("reference.txt"));
@@ -606,5 +676,27 @@ class WorkspaceSkillRepositoryTest {
         Path target = workspace.resolve(relativePath);
         Files.createDirectories(target.getParent());
         Files.writeString(target, content);
+    }
+
+    private static final class CountingFilesystem extends LocalFilesystem {
+        private int globCalls;
+        private int readCalls;
+
+        private CountingFilesystem(Path root) {
+            super(root);
+        }
+
+        @Override
+        public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
+            globCalls++;
+            return super.glob(runtimeContext, pattern, path);
+        }
+
+        @Override
+        public ReadResult read(
+                RuntimeContext runtimeContext, String filePath, int offset, int limit) {
+            readCalls++;
+            return super.read(runtimeContext, filePath, offset, limit);
+        }
     }
 }
