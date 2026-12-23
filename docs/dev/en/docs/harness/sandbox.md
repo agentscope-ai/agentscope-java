@@ -323,6 +323,8 @@ The agent-sandbox backend does not `kubectl exec` into the container; it talks t
 
 **The file-API base directory must match the workspace root** (recommended: `/workspace` for both). Harness transfers two kinds of content through `/upload` / `/download`: workspace snapshot tarballs (temp files under `.agentscope-tmp/` inside that directory), and single-file bytes for `write_file` / file downloads when the path lies under the base directory (Linux caps a single command-line argument at about 128 KiB; native file-API transfer has no such limit). The base directory is configured via `KubernetesSandboxClientOptions.fileApiBaseDir` (default `/workspace`); setting it blank falls back to base64-over-exec transfer.
 
+The commands Harness runs for itself through `/execute`, such as archiving and extracting the workspace, time out after 60 seconds by default. If snapshotting a large workspace exceeds that, raise it with `KubernetesFilesystemSpec.commandTimeoutSeconds(...)` (or `KubernetesSandboxClientOptions.setCommandTimeoutSeconds(...)`). Keep the value within the maximum execution timeout your runtime advertises: a larger one is rejected before the command is submitted. Shell commands issued by the agent keep their own timeout.
+
 > Note: the example runtime in the upstream agent-sandbox repo (`examples/python-runtime-sandbox`) runs commands via `shlex.split` + `subprocess.run` without a shell, and roots its file API at `/app` — it does **not** conform to this contract and should only be used as a reference for endpoint shapes. Upstream KEP-539.2 is standardizing the runtime interface (REST/gRPC spec + conformance tests); this contract can converge on the official spec once it lands.
 
 ### Why it works this way

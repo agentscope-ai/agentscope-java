@@ -66,6 +66,30 @@ public class Sandbox {
             K8sHelper k8sHelper,
             Duration requestTimeout,
             Duration perAttemptTimeout) {
+        this(
+                claimName,
+                sandboxId,
+                namespace,
+                connectionConfig,
+                k8sHelper,
+                requestTimeout,
+                perAttemptTimeout,
+                null);
+    }
+
+    /**
+     * @param commandTimeout default timeout for {@link CommandExecutor#run(String)}; null uses the
+     *     executor default
+     */
+    public Sandbox(
+            String claimName,
+            String sandboxId,
+            String namespace,
+            SandboxConnectionConfig connectionConfig,
+            K8sHelper k8sHelper,
+            Duration requestTimeout,
+            Duration perAttemptTimeout,
+            Duration commandTimeout) {
         this.claimName = claimName;
         this.sandboxId = sandboxId;
         this.namespace = namespace != null ? namespace : "default";
@@ -81,7 +105,7 @@ public class Sandbox {
                         this::getPodIp,
                         requestTimeout,
                         perAttemptTimeout);
-        this.commands = new CommandExecutor(connector);
+        this.commands = new CommandExecutor(connector, commandTimeout);
         this.files = new Filesystem(connector);
     }
 
