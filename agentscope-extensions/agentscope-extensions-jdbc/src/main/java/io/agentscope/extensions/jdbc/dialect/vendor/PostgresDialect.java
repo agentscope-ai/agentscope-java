@@ -48,6 +48,11 @@ import org.slf4j.LoggerFactory;
  */
 public class PostgresDialect extends AbstractJdbcDialect {
 
+    @Override
+    public String sessionStateNameJson() {
+        return "(state_data::json -> 'sessionId')::text";
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(PostgresDialect.class);
 
     // ------------------------------------------------------------------

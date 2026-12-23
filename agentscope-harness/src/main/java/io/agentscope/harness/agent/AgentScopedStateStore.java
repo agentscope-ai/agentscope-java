@@ -16,11 +16,14 @@
 package io.agentscope.harness.agent;
 
 import io.agentscope.core.state.AgentStateStore;
+import io.agentscope.core.state.NamedSessionStore;
 import io.agentscope.core.state.State;
 import io.agentscope.core.state.VersionedState;
+import io.agentscope.core.util.JsonUtils;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
@@ -31,15 +34,20 @@ import java.util.Set;
 /** Adapts the store's user/session buckets to agent/user/session buckets for remote workspaces. */
 final class AgentScopedStateStore implements AgentStateStore {
 
-    private static final String LONG_SESSION_PREFIX = "ra1s-";
-    private static final String SESSION_ID_ENTRY = "__remote_workspace_session_id";
-    // 255-character SQL slot minus the 26-character user bucket and separator.
-    private static final int DIRECT_SESSION_LIMIT = 228;
-
     private final AgentStateStore delegate;
     private final String agentId;
 
-    private record SessionIdentity(String sessionId) implements State {}
+    private record ListHeader(String sessionId) implements State {}
+
+    private record Entry(String sessionId, List<String> items) implements State {
+        static Entry single(String id, State value) {
+            return new Entry(id, List.of(JsonUtils.getJsonCodec().toJson(value)));
+        }
+
+        <T extends State> T value(Class<T> type) {
+            return JsonUtils.getJsonCodec().fromJson(items.get(0), type);
+        }
+    }
 
     private AgentScopedStateStore(AgentStateStore delegate, String agentId) {
         this.delegate = delegate;
@@ -57,16 +65,8 @@ final class AgentScopedStateStore implements AgentStateStore {
     }
 
     private String userBucket(String userId) {
-        String user = userId == null || userId.isBlank() ? "" : userId;
+        String user = userId == null || userId.isBlank() || "__anon__".equals(userId) ? "" : userId;
         return "ra1-" + encode(Arrays.copyOf(digest(agentId + "\n" + user), 16));
-    }
-
-    private static String sessionSlot(String sessionId) {
-        return sessionId != null
-                        && (sessionId.length() > DIRECT_SESSION_LIMIT
-                                || sessionId.startsWith(LONG_SESSION_PREFIX))
-                ? LONG_SESSION_PREFIX + encode(digest(sessionId))
-                : sessionId;
     }
 
     private static String encode(byte[] bytes) {
@@ -82,17 +82,30 @@ final class AgentScopedStateStore implements AgentStateStore {
         }
     }
 
-    private String writableSessionSlot(String userBucket, String sessionId) {
-        String slot = sessionSlot(sessionId);
-        if (slot != null
-                && slot.startsWith(LONG_SESSION_PREFIX)
-                && delegate.get(userBucket, slot, SESSION_ID_ENTRY, SessionIdentity.class)
-                        .isEmpty()) {
-            // Record the identity in the same physical session, independently of which Thread
-            // writes first. Session deletion removes both the state and this entry.
-            delegate.save(userBucket, slot, SESSION_ID_ENTRY, new SessionIdentity(sessionId));
+    private record Slot(String user, String session, boolean bounded) {
+        String key(String key, boolean list) {
+            if (!bounded) {
+                return key;
+            }
+            if (key == null || key.isBlank()) {
+                throw new IllegalArgumentException("State key must not be blank");
+            }
+            return (list ? "l-" : "s-") + encode(digest(key));
         }
-        return slot;
+    }
+
+    private Slot slot(String user, String session) {
+        String bucket = userBucket(user);
+        if (!delegate.requiresBoundedSessionId(bucket, session)) {
+            return new Slot(bucket, session, false);
+        }
+        if (!(delegate instanceof NamedSessionStore)) {
+            throw new IllegalArgumentException(
+                    "Session ID exceeds the store limit; "
+                            + "this store does not support named session records");
+        }
+        // This bucket contains the business records themselves, never a detached dictionary.
+        return new Slot(bucket + "-long", encode(digest(session)), true);
     }
 
     @Override
@@ -102,70 +115,117 @@ final class AgentScopedStateStore implements AgentStateStore {
 
     @Override
     public void save(String userId, String sessionId, String key, State value) {
-        String bucket = userBucket(userId);
-        delegate.save(bucket, writableSessionSlot(bucket, sessionId), key, value);
+        Slot s = slot(userId, sessionId);
+        delegate.save(
+                s.user,
+                s.session,
+                s.key(key, false),
+                s.bounded ? Entry.single(sessionId, value) : value);
     }
 
     @Override
     public void save(String userId, String sessionId, String key, List<? extends State> values) {
-        String bucket = userBucket(userId);
-        delegate.save(bucket, writableSessionSlot(bucket, sessionId), key, values);
+        Slot s = slot(userId, sessionId);
+        if (s.bounded && delegate instanceof NamedSessionStore.WithListHeader) {
+            var rows = new ArrayList<State>(values.size() + 1);
+            rows.add(new ListHeader(sessionId));
+            rows.addAll(values);
+            delegate.save(s.user, s.session, s.key(key, true), rows);
+        } else if (s.bounded) {
+            delegate.save(
+                    s.user,
+                    s.session,
+                    s.key(key, true),
+                    new Entry(
+                            sessionId,
+                            values.stream().map(JsonUtils.getJsonCodec()::toJson).toList()));
+        } else {
+            delegate.save(s.user, s.session, key, values);
+        }
     }
 
     @Override
     public long saveIfVersion(
             String userId, String sessionId, String key, State value, long expectedVersion) {
-        String bucket = userBucket(userId);
+        Slot s = slot(userId, sessionId);
         return delegate.saveIfVersion(
-                bucket, writableSessionSlot(bucket, sessionId), key, value, expectedVersion);
+                s.user,
+                s.session,
+                s.key(key, false),
+                s.bounded ? Entry.single(sessionId, value) : value,
+                expectedVersion);
     }
 
     @Override
     public <T extends State> Optional<T> get(
             String userId, String sessionId, String key, Class<T> type) {
-        return delegate.get(userBucket(userId), sessionSlot(sessionId), key, type);
+        Slot s = slot(userId, sessionId);
+        return s.bounded
+                ? delegate.get(s.user, s.session, s.key(key, false), Entry.class)
+                        .map(entry -> entry.value(type))
+                : delegate.get(s.user, s.session, key, type);
     }
 
     @Override
     public <T extends State> VersionedState<T> getVersioned(
             String userId, String sessionId, String key, Class<T> type) {
-        return delegate.getVersioned(userBucket(userId), sessionSlot(sessionId), key, type);
+        Slot s = slot(userId, sessionId);
+        if (!s.bounded) {
+            return delegate.getVersioned(s.user, s.session, key, type);
+        }
+        var result = delegate.getVersioned(s.user, s.session, s.key(key, false), Entry.class);
+        return new VersionedState<>(
+                result.isPresent() ? result.value().value(type) : null, result.version());
     }
 
     @Override
     public <T extends State> List<T> getList(
             String userId, String sessionId, String key, Class<T> itemType) {
-        return delegate.getList(userBucket(userId), sessionSlot(sessionId), key, itemType);
+        Slot s = slot(userId, sessionId);
+        if (!s.bounded) {
+            return delegate.getList(s.user, s.session, key, itemType);
+        }
+        if (delegate instanceof NamedSessionStore.WithListHeader lists) {
+            return lists.getList(s.user, s.session, s.key(key, true), itemType, true);
+        }
+        return delegate.get(s.user, s.session, s.key(key, true), Entry.class).stream()
+                .flatMap(entry -> entry.items.stream())
+                .map(item -> JsonUtils.getJsonCodec().fromJson(item, itemType))
+                .toList();
     }
 
     @Override
     public boolean exists(String userId, String sessionId) {
-        return delegate.exists(userBucket(userId), sessionSlot(sessionId));
+        Slot s = slot(userId, sessionId);
+        return s.bounded
+                ? ((NamedSessionStore) delegate).hasNamedState(s.user, s.session)
+                : delegate.exists(s.user, s.session);
     }
 
     @Override
     public void delete(String userId, String sessionId) {
-        delegate.delete(userBucket(userId), sessionSlot(sessionId));
+        Slot s = slot(userId, sessionId);
+        delegate.delete(s.user, s.session);
     }
 
     @Override
     public void delete(String userId, String sessionId, String key) {
-        delegate.delete(userBucket(userId), sessionSlot(sessionId), key);
+        Slot s = slot(userId, sessionId);
+        if (s.bounded) {
+            ((NamedSessionStore) delegate)
+                    .deleteStatePair(s.user, s.session, s.key(key, false), s.key(key, true));
+        } else {
+            delegate.delete(s.user, s.session, key);
+        }
     }
 
     @Override
     public Set<String> listSessionIds(String userId) {
         String bucket = userBucket(userId);
-        Set<String> sessions = new HashSet<>();
-        for (String slot : delegate.listSessionIds(bucket)) {
-            if (!slot.startsWith(LONG_SESSION_PREFIX)) {
-                sessions.add(slot);
-                continue;
-            }
-            delegate.get(bucket, slot, SESSION_ID_ENTRY, SessionIdentity.class)
-                    .map(SessionIdentity::sessionId)
-                    .filter(id -> slot.equals(sessionSlot(id)))
-                    .ifPresent(sessions::add);
+        Set<String> sessions = delegate.listSessionIds(bucket);
+        if (delegate instanceof NamedSessionStore named) {
+            sessions = new HashSet<>(sessions);
+            sessions.addAll(named.listSessionNames(bucket + "-long"));
         }
         return sessions;
     }

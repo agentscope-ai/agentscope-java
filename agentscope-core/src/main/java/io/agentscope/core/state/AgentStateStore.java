@@ -62,6 +62,11 @@ import java.util.Set;
  */
 public interface AgentStateStore {
 
+    /** Whether the native store cannot both address this session and list its original ID. */
+    default boolean requiresBoundedSessionId(String userId, String sessionId) {
+        return false;
+    }
+
     /**
      * Sentinel version for backends that do not support optimistic concurrency. Also returned by
      * {@link #saveIfVersion} when a CAS write conflicts (and nothing was written).

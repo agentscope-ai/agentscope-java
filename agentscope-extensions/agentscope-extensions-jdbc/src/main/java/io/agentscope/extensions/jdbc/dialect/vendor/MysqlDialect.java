@@ -45,6 +45,11 @@ import org.slf4j.LoggerFactory;
  */
 public class MysqlDialect extends AbstractJdbcDialect {
 
+    @Override
+    public String sessionStateNameJson() {
+        return "JSON_EXTRACT(state_data, '$.sessionId')";
+    }
+
     private static final Logger log = LoggerFactory.getLogger(MysqlDialect.class);
 
     /** MySQL {@code GET_LOCK} name limit (characters, ASCII lock names are 1 byte each). */
