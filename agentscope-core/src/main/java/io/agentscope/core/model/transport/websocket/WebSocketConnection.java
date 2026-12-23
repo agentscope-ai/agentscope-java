@@ -97,6 +97,11 @@ public interface WebSocketConnection<T> {
      */
     Mono<Void> send(T data);
 
+    /** Sends a binary frame on a connection that also exchanges text control messages. */
+    default Mono<Void> sendBinary(byte[] data) {
+        return Mono.error(new UnsupportedOperationException("Binary send is not supported"));
+    }
+
     /**
      * Receive message stream.
      *
