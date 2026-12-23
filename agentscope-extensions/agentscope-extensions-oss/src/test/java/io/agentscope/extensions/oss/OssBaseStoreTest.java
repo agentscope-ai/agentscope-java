@@ -22,13 +22,18 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.aliyun.oss.OSS;
+import com.aliyun.oss.model.ListObjectsV2Request;
+import com.aliyun.oss.model.ListObjectsV2Result;
 import com.aliyun.oss.model.OSSObject;
+import com.aliyun.oss.model.OSSObjectSummary;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
@@ -52,6 +57,51 @@ class OssBaseStoreTest {
                         .bucketName("test-bucket")
                         .keyPrefix("test/store/")
                         .build();
+    }
+
+    @Test
+    void listKeysPagesObjectNamesWithoutReadingValues() {
+        String prefix = "test/store/ns1/a.";
+        var first = mock(ListObjectsV2Result.class);
+        var second = mock(ListObjectsV2Result.class);
+        when(first.getObjectSummaries())
+                .thenReturn(
+                        List.of(
+                                summary(prefix + "-.json"),
+                                summary(prefix + "-.version"),
+                                summary(prefix + ".json"),
+                                summary(prefix + "json"),
+                                summary(prefix + "\uE000.json"),
+                                summary(prefix + "\uE001.json")));
+        when(first.isTruncated()).thenReturn(true);
+        when(first.getNextContinuationToken()).thenReturn("next");
+        when(second.getObjectSummaries())
+                .thenReturn(List.of(summary(prefix + "\uD83D\uDE00/x.json")));
+        when(mockOss.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(first, second);
+
+        // Java orders the supplementary character before U+E000, unlike the provider.
+        assertEquals(
+                List.of("a.", "a.\uD83D\uDE00/x", "a.\uE000"),
+                store.listKeys(List.of("ns1"), "a.", 3, 1));
+        verify(mockOss)
+                .listObjectsV2(
+                        argThat(
+                                (ListObjectsV2Request request) ->
+                                        prefix.equals(request.getPrefix())
+                                                && request.getContinuationToken() == null));
+        verify(mockOss)
+                .listObjectsV2(
+                        argThat(
+                                (ListObjectsV2Request request) ->
+                                        prefix.equals(request.getPrefix())
+                                                && "next".equals(request.getContinuationToken())));
+        verifyNoMoreInteractions(mockOss);
+    }
+
+    private static OSSObjectSummary summary(String key) {
+        var summary = new OSSObjectSummary();
+        summary.setKey(key);
+        return summary;
     }
 
     @Test

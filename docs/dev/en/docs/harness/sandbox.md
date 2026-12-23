@@ -59,7 +59,7 @@ Distinct `SESSION` keys use separate slots, but concurrent calls with the same k
 
 ## Retaining a sandbox between calls
 
-`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Docker, Kubernetes, E2B, and AgentRun support explicitly selecting `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
+`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Docker, Kubernetes, E2B, AgentRun, and OpenSandbox support explicitly selecting `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
 
 ```java
 AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
@@ -246,11 +246,14 @@ Pass the same `externalSandbox` to each agent's `call()`, then `shutdown()` it y
 |---------|----------|
 | **Docker** | Local dev / single machine / trusted shell |
 | **Kubernetes** | Self-hosted K8s; fully based on [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) (SandboxClaim / WarmPool), workspace persistence via PVC (see below) |
-| **Daytona** | Generic managed sandbox HTTP API |
+| **Daytona** | Generic managed sandbox HTTP API; maintenance mode (see below) |
 | **E2B** | Generic managed sandbox + native platform snapshots |
+| **OpenSandbox** | Self-hosted or managed sandbox service |
 | **AgentRun** | Aliyun-managed sandbox (Function Compute FC 3.0); per-instance NAS / OSS auto-mount; mainland-China low latency. Treated as a regular `SandboxFilesystemSpec` — full setup details (templates, RAM permissions, NAS-first config) live in the integration docs |
 
 All stores implement the same interface; agent code, toolkit, and `AGENTS.md` don't change.
+
+> **Daytona maintenance mode:** The upstream [Daytona project](https://github.com/daytonaio/daytona) is no longer maintained. The AgentScope Daytona sandbox module remains available, but it will not receive further updates.
 
 ## Runtime image contract
 
@@ -264,20 +267,50 @@ The image must provide:
 |----------|-------------|---------|
 | Shell | POSIX-compatible `sh` (`[ ]`, `&&`, pipes, redirection, heredocs) | every file tool, the `execute` tool |
 | Core utils | `mkdir` `dirname` `rm` `mv` `test` `printf` `sort` | individual file operations |
-| Text/search | `sed`, `grep` (with `-rHnF`, `--include`), `find` | `read_file` pagination, `grep_files`, `glob_files` |
+| Text/search | `sed`, `grep` (with `-rHnF`, `-e`, `--`), `find` (with `-H`, `-name`, `-exec ... {} +`) | `read_file` pagination, `grep_files`, `glob_files` |
 | Metadata | GNU-style `stat -c` (not BSD `stat -f`) | `list_files`, `glob_files` |
 | Archive/encoding | `tar`, `base64` (encode + `-d` decode) | snapshot persist/hydrate, file upload/download |
-| Interpreter | `python3` | `edit_file` (exact string replacement) |
+| Interpreter | Optional `python3`; otherwise edit downloads, replaces in Java, and re-uploads | `edit_file` (exact string replacement) |
 | Filesystem | writable workspace root (default `/workspace`) | everything |
 
-Images based on `ubuntu:24.04` or `debian` qualify out of the box (`python3` may need installing); `alpine` (BusyBox `stat` / `grep` behave differently) and distroless images do **not**.
+Ubuntu/Debian and Alpine BusyBox can provide these utilities. Glob-filtered searches use
+`find -H` rather than GNU-only `grep --include`, following a symlink at the search root but
+not links encountered below it. Check the actual image; distroless images generally lack
+the required shell and utilities.
 
 Quick conformance check (run inside the image; all must succeed):
 
 ```bash
-sh -c 'echo ok' && python3 --version && tar --version \
-  && printf x | base64 | base64 -d && stat -c %Y /tmp && grep -rHnF --include='*.txt' x /tmp; true
+set -eu
+probe=$(mktemp -d)
+trap 'rm -rf "$probe"' EXIT
+printf 'x\n' > "$probe/sample.txt"
+base64 "$probe/sample.txt" > "$probe/encoded"
+decoded=$(base64 -d "$probe/encoded")
+[ "$decoded" = x ]
+stat -c %Y "$probe"
+sed -n '1p' "$probe/sample.txt"
+grep -rHnF -e x -- "$probe/sample.txt"
+find -H "$probe" -type f -name '*.txt' -exec grep -HnF -e x -- {} +
+tar -cf "$probe/check.tar" -C "$probe" sample.txt
+tar -tf "$probe/check.tar"
 ```
+
+Sandbox file tools distinguish an empty search from a failed `grep` or `find` command.
+Text reads require a per-command completion frame, even when the backend returns only
+text without an exit code. An interrupted or incomplete read fails instead of returning
+partial content; JSON and marker-like file contents remain ordinary text. A missing path
+is distinct from a directory or other non-regular file. An empty file is also distinct
+from an empty page beyond the last line.
+`list_files` includes hidden entries, excluding `.` and `..`. If the execution backend
+truncates the output used by file reads, listings, or searches, those file operations fail
+explicitly; narrow the directory or read fewer lines before retrying. Plain `execute`
+continues to expose its output and truncation flag separately.
+Docker retains at most 512 KiB per output stream, measured in UTF-8 bytes, and continues
+draining output after the limit so a large response cannot block the command. The flag
+is set only when additional bytes are discarded, including when a command exits nonzero.
+Line offsets must be less than `Integer.MAX_VALUE`, since sandbox `sed` commands use
+one-based signed 32-bit addresses.
 
 ### Additional contract for Kubernetes (agent-sandbox)
 
@@ -349,7 +382,7 @@ One more reminder: the `SandboxState` identity layer is never optional — in mu
 
 Host-side key files under `workspace/` (`AGENTS.md`, `skills/`, `subagents/`, `knowledge/`) are synced into the sandbox at each start, content-hash-gated — unchanged content is skipped.
 
-To bind a host directory into the sandbox (e.g. a code repo), use `BindMountEntry` (Docker only; for Kubernetes, declare mounts in the cluster-side `SandboxTemplate` pod template instead; managed sandboxes like Daytona / E2B run in the cloud and can't mount your host paths).
+To bind a host directory into the sandbox (e.g. a code repo), use `BindMountEntry` (Docker only; for Kubernetes, declare mounts in the cluster-side `SandboxTemplate` pod template instead; remote sandboxes such as Daytona, E2B, and OpenSandbox cannot mount host paths).
 
 File changes inside the sandbox don't sync back to the host — to retrieve sandbox-produced artifacts, have the agent `read_file` them.
 

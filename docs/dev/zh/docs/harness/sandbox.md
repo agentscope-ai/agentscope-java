@@ -59,7 +59,7 @@ agent.call(msg, RuntimeContext.builder()
 
 ## 跨调用保留沙箱
 
-默认策略为 `SandboxReleasePolicy.DELETE`：每次框架管理的调用保存已配置的快照后销毁沙箱。Docker、Kubernetes、E2B 和 AgentRun 支持显式选择 `RETAIN`，跨调用复用仍在运行的远端实例。以 AgentRun 为例：
+默认策略为 `SandboxReleasePolicy.DELETE`：每次框架管理的调用保存已配置的快照后销毁沙箱。Docker、Kubernetes、E2B、AgentRun 和 OpenSandbox 支持显式选择 `RETAIN`，跨调用复用仍在运行的远端实例。以 AgentRun 为例：
 
 ```java
 AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
@@ -245,11 +245,14 @@ SandboxContext callCtx = SandboxContext.builder()
 |------|------|
 | **Docker** | 本地开发 / 单机 / 信任 shell |
 | **Kubernetes** | 自建 K8s 集群；完全基于 [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox)（SandboxClaim / WarmPool），工作区持久化靠 PVC（见下文） |
-| **Daytona** | 通用托管沙箱 HTTP API |
+| **Daytona** | 通用托管沙箱 HTTP API；维护模式（见下方说明） |
 | **E2B** | 通用托管沙箱 + 平台原生快照 |
-| **AgentRun** | 阿里云托管沙箱（函数计算 FC 3.0），实例级 NAS / OSS 动态挂载，中国大陆区域低延迟。在 Harness 里和 Docker / K8s / Daytona / E2B 等后端等价对待，模板配置 / RAM 权限 / NAS-first 等接入细节归在 integration 文档下 |
+| **OpenSandbox** | 自建或托管的沙箱服务 |
+| **AgentRun** | 阿里云托管沙箱（函数计算 FC 3.0），实例级 NAS / OSS 动态挂载，中国大陆区域低延迟。模板配置 / RAM 权限 / NAS-first 等接入细节归在 integration 文档下 |
 
 所有后端实现同一组接口，agent 代码、工具集、`AGENTS.md` 都不用变。
+
+> **Daytona 维护状态：** [Daytona 官方项目](https://github.com/daytonaio/daytona)已停止维护。AgentScope 的 Daytona sandbox 模块仍可使用，但后续不再接受更新。
 
 ## 运行时镜像约束
 
@@ -263,20 +266,44 @@ SandboxContext callCtx = SandboxContext.builder()
 |------|------|--------|
 | Shell | POSIX 兼容 `sh`（支持 `[ ]`、`&&`、管道、重定向、heredoc） | 所有文件工具、`execute` 工具 |
 | 核心工具 | `mkdir` `dirname` `rm` `mv` `test` `printf` `sort` | 各文件操作 |
-| 文本/查找 | `sed` `grep`（支持 `-rHnF` `--include`）`find` | `read_file` 分页、`grep_files`、`glob_files` |
+| 文本/查找 | `sed`、`grep`（支持 `-rHnF`、`-e`、`--`）、`find`（支持 `-H`、`-name`、`-exec ... {} +`） | `read_file` 分页、`grep_files`、`glob_files` |
 | 元数据 | GNU 风格 `stat -c`（非 BSD `stat -f`） | `list_files`、`glob_files` |
 | 归档/编码 | `tar`、`base64`（编码 + `-d` 解码） | 快照持久化/恢复、文件上传下载 |
-| 解释器 | `python3` | `edit_file`（精确字符串替换） |
+| 解释器 | 可选 `python3`；缺少时下载文件、在 Java 中替换并重新上传 | `edit_file`（精确字符串替换） |
 | 文件系统 | 工作区根目录（默认 `/workspace`）可写 | 全部 |
 
-以 `ubuntu:24.04`、`debian` 为基础的镜像天然满足（`python3` 可能需额外安装）；`alpine`（BusyBox `stat` / `grep` 行为不同）和 distroless 镜像**不满足**。
+Ubuntu/Debian 和 Alpine BusyBox 都可以提供这些工具。带 glob 过滤的搜索使用
+`find -H`，不依赖 GNU 专用的 `grep --include`；它会跟随搜索根路径本身的符号链接，
+但不会跟随遍历中遇到的符号链接。应检查实际镜像；distroless 镜像通常缺少所需的 shell 和工具。
 
 快速自检（在镜像内执行，全部成功即基本达标）：
 
 ```bash
-sh -c 'echo ok' && python3 --version && tar --version \
-  && printf x | base64 | base64 -d && stat -c %Y /tmp && grep -rHnF --include='*.txt' x /tmp; true
+set -eu
+probe=$(mktemp -d)
+trap 'rm -rf "$probe"' EXIT
+printf 'x\n' > "$probe/sample.txt"
+base64 "$probe/sample.txt" > "$probe/encoded"
+decoded=$(base64 -d "$probe/encoded")
+[ "$decoded" = x ]
+stat -c %Y "$probe"
+sed -n '1p' "$probe/sample.txt"
+grep -rHnF -e x -- "$probe/sample.txt"
+find -H "$probe" -type f -name '*.txt' -exec grep -HnF -e x -- {} +
+tar -cf "$probe/check.tar" -C "$probe" sample.txt
+tar -tf "$probe/check.tar"
 ```
+
+沙箱文件工具会区分搜索为空与 `grep`、`find` 命令失败。
+文本读取要求每次命令返回对应的完成帧，即使后端只返回文本、不提供退出码。
+读取被中断或输出不完整时会返回失败，而不是部分内容；JSON 和类似标记的文件内容仍作为普通文本。
+路径缺失与路径指向目录等非普通文件会分别报错；空文件与超出末行的空分页也会分别处理。`list_files` 包括隐藏项，
+但排除 `.` 和 `..`。执行后端截断了文件读取、目录列举或搜索所需的输出时，
+这些文件操作会明确返回失败；请缩小目录范围或减少读取行数后重试。
+普通 `execute` 仍分别提供输出和截断标记。
+Docker 每路输出最多保留 512 KiB，按 UTF-8 字节计量；达到上限后仍持续排空输出，
+避免大输出堵住命令。只有确实丢弃额外字节时才标记截断，命令以非零状态退出时也保留该标记。
+行偏移必须小于 `Integer.MAX_VALUE`，因为沙箱 `sed` 命令采用从 1 开始的有符号 32 位行地址。
 
 ### Kubernetes（agent-sandbox）附加约束
 
@@ -348,7 +375,7 @@ spec:
 
 宿主侧 `workspace/` 下的关键文件（`AGENTS.md`、`skills/`、`subagents/`、`knowledge/`）在每次沙箱启动时同步进去；按内容哈希增量，不变就跳过传输。
 
-需要把宿主的某个目录 bind 进沙箱（例如代码仓库），用 `BindMountEntry`（仅 Docker 支持；Kubernetes 后端的挂载在集群侧 `SandboxTemplate` 的 podTemplate 里声明，Daytona / E2B 等托管沙箱在云上跑，自然不能挂宿主目录）。
+需要把宿主的某个目录 bind 进沙箱（例如代码仓库），用 `BindMountEntry`（仅 Docker 支持；Kubernetes 后端的挂载在集群侧 `SandboxTemplate` 的 podTemplate 里声明，Daytona / E2B / OpenSandbox 等远端沙箱不能挂宿主目录）。
 
 Sandbox 内对文件的修改不会反向同步回宿主——你想取沙箱里的产物，让 agent 自己 `read_file`。
 

@@ -35,17 +35,93 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.AbstractMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class SandboxBackedFilesystemTest {
 
     private static final RuntimeContext RT = RuntimeContext.empty();
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false"})
+    void transferEditsShareTheSandboxAcrossBindingsAndProxies(
+            boolean separateProxy, boolean useFallbackBinding, @TempDir Path dir) throws Exception {
+        Path file = Files.writeString(dir.resolve("file"), "one two");
+        Path other = Files.writeString(dir.resolve("other"), "three");
+        CountDownLatch firstRead = new CountDownLatch(1);
+        CountDownLatch allowUpload = new CountDownLatch(1);
+        class TransferSandbox extends BaseFakeSandbox implements SandboxFileTransfer {
+            TransferSandbox() {
+                super(new ExecResult(127, "", "python3: not found", false));
+            }
+
+            @Override
+            public boolean supportsFileTransfer(String path) {
+                return path.startsWith("/workspace/");
+            }
+
+            @Override
+            public byte[] downloadFile(String path) throws Exception {
+                byte[] snapshot = Files.readAllBytes(dir.resolve(Path.of(path).getFileName()));
+                if (path.equals("/workspace/file") && firstRead.getCount() != 0) {
+                    firstRead.countDown();
+                    assertTrue(allowUpload.await(10, TimeUnit.SECONDS));
+                }
+                return snapshot;
+            }
+
+            @Override
+            public void uploadFile(String path, byte[] content) throws Exception {
+                Files.write(dir.resolve(Path.of(path).getFileName()), content);
+            }
+        }
+        var sandbox = new TransferSandbox();
+        var fs = new SandboxBackedFilesystem();
+        fs.setSandbox(sandbox);
+        var peer = separateProxy ? new SandboxBackedFilesystem() : fs;
+        var bound =
+                RuntimeContext.builder()
+                        .put(SandboxAcquireResult.class, SandboxAcquireResult.userManaged(sandbox))
+                        .build();
+        var firstContext = useFallbackBinding ? RT : bound;
+        var nextSandbox = new FakeSandbox(new ExecResult(0, "", "", false));
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var first =
+                    pool.submit(() -> fs.edit(firstContext, "/workspace/file", "one", "1", false));
+            assertTrue(firstRead.await(5, TimeUnit.SECONDS));
+            var second = pool.submit(() -> peer.edit(bound, "/workspace/file", "two", "2", false));
+            var independent =
+                    pool.submit(() -> fs.edit(bound, "/workspace/other", "three", "3", false));
+            assertTrue(independent.get(5, TimeUnit.SECONDS).isSuccess());
+            assertEquals("3", Files.readString(other));
+            assertThrows(TimeoutException.class, () -> second.get(200, TimeUnit.MILLISECONDS));
+            // A concurrent call can rebind the proxy while the first edit is in flight.
+            fs.setSandbox(nextSandbox);
+            allowUpload.countDown();
+            assertTrue(first.get(5, TimeUnit.SECONDS).isSuccess());
+            assertEquals(0, nextSandbox.hydrateCalls);
+            assertTrue(second.get(5, TimeUnit.SECONDS).isSuccess());
+            assertEquals("1 2", Files.readString(file));
+        } finally {
+            allowUpload.countDown();
+            pool.shutdownNow();
+        }
+    }
 
     @Test
     void releasedContextCannotFallBackToAnotherCallsSandbox() {
@@ -83,6 +159,27 @@ class SandboxBackedFilesystemTest {
 
         assertEquals(124, result.exitCode());
         assertTrue(result.timedOut());
+        assertTrue(result.output().contains("partial output"));
+    }
+
+    @Test
+    void executePreservesTruncationWhenCommandFails() {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        BaseFakeSandbox sandbox =
+                new BaseFakeSandbox(new ExecResult(0, "", "", false)) {
+                    @Override
+                    public ExecResult exec(
+                            RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
+                        throw new SandboxException.ExecException(
+                                new ExecResult(7, "partial output", "", true));
+                    }
+                };
+        filesystem.setSandbox(sandbox);
+
+        var result = filesystem.execute(RT, "large command", 30);
+
+        assertEquals(7, result.exitCode());
+        assertTrue(result.truncated());
         assertTrue(result.output().contains("partial output"));
     }
 
@@ -139,6 +236,27 @@ class SandboxBackedFilesystemTest {
     void downloadFiles_rejectsTruncatedExecOutput() {
         SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
         FakeSandbox sandbox = new FakeSandbox(new ExecResult(0, "partial", "", true));
+        filesystem.setSandbox(sandbox);
+
+        List<FileDownloadResponse> responses =
+                filesystem.downloadFiles(RT, List.of("/tmp/truncated.bin"));
+
+        assertTrue(!responses.get(0).isSuccess());
+        assertEquals("File download output was truncated by the sandbox", responses.get(0).error());
+    }
+
+    @Test
+    void downloadFiles_rejectsTruncatedFailedExecOutput() {
+        SandboxBackedFilesystem filesystem = new SandboxBackedFilesystem();
+        BaseFakeSandbox sandbox =
+                new BaseFakeSandbox(new ExecResult(0, "", "", false)) {
+                    @Override
+                    public ExecResult exec(
+                            RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
+                        throw new SandboxException.ExecException(
+                                new ExecResult(7, "partial", "", true));
+                    }
+                };
         filesystem.setSandbox(sandbox);
 
         List<FileDownloadResponse> responses =

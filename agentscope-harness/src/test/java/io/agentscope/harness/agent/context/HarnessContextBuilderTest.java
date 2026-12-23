@@ -172,7 +172,7 @@ class HarnessContextBuilderTest {
                                 "session_state",
                                 HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
                                 false,
-                                "AgentStateStore session id: session-a\nToday's date: Monday")));
+                                "Today's date: Monday")));
         HarnessContextBuilder builder =
                 new HarnessContextBuilder(ContextPolicy.defaults(), null, null);
         ModelCallInput base =
@@ -203,10 +203,10 @@ class HarnessContextBuilderTest {
         String volatileFirst = ((TextBlock) firstSystem.getContent().get(1)).getText();
         assertTrue(stableFirst.contains("Base prompt."));
         assertTrue(stableFirst.contains("Stable rules."));
-        assertFalse(stableFirst.contains("session-a"));
-        assertTrue(volatileFirst.contains("session-a"));
+        assertFalse(stableFirst.contains("Today's date: Monday"));
+        assertTrue(volatileFirst.contains("Today's date: Monday"));
 
-        // Changing session facts keeps the stable block byte-identical.
+        // Changing the date keeps the stable block byte-identical.
         WorkspaceContextMaterials.register(
                 context,
                 List.of(
@@ -215,7 +215,7 @@ class HarnessContextBuilderTest {
                                 "session_state",
                                 HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
                                 false,
-                                "AgentStateStore session id: session-b\nToday's date: Tuesday")));
+                                "Today's date: Tuesday")));
         ModelCallInput second =
                 builder.prepare(
                                 mock(Agent.class),
@@ -227,7 +227,9 @@ class HarnessContextBuilderTest {
         Msg secondSystem = second.messages().get(0);
         assertEquals(2, secondSystem.getContent().size());
         assertEquals(stableFirst, ((TextBlock) secondSystem.getContent().get(0)).getText());
-        assertTrue(((TextBlock) secondSystem.getContent().get(1)).getText().contains("session-b"));
+        String volatileSecond = ((TextBlock) secondSystem.getContent().get(1)).getText();
+        assertTrue(volatileSecond.contains("Today's date: Tuesday"));
+        assertFalse(volatileSecond.contains("Today's date: Monday"));
 
         // Recompiling without volatile state collapses back to one block and clears the marker.
         context.put(
