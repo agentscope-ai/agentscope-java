@@ -21,7 +21,7 @@ package io.agentscope.core.classifier;
  */
 public interface ClassifierQuestion {
 
-    /** The instruction to evaluate, or {@code null} to use the question name. */
+    /** The instruction to evaluate. Use the question name if it is {@code null} or blank. */
     String instructions();
 
     /** Whether this answer has the expected type and is valid for this question's criteria. */

@@ -27,6 +27,16 @@ import reactor.core.publisher.Mono;
 @FunctionalInterface
 public interface ClassifierModel {
 
-    /** Returns one response containing an answer for every question in the request. */
+    /**
+     * Evaluates the request and, on success, emits exactly one response and completes.
+     *
+     * <p>If a provider declines an individual question, return a {@link RefusalAnswer} for that
+     * name in the response. Do not signal an empty result or an error for an individual refusal.
+     * Unsupported questions and failures to execute the request are signaled with
+     * {@link Mono#error(Throwable)}.
+     *
+     * @param request the shared input, named questions, and options
+     * @return a publisher for the classification response
+     */
     Mono<ClassifierResponse> classify(ClassifierRequest request);
 }

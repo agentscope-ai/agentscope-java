@@ -18,6 +18,7 @@ package io.agentscope.core.classifier;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * A selected alternative with optional provider-reported confidence and probabilities.
@@ -27,20 +28,33 @@ import java.util.Map;
 public record ChoiceAnswer(String choice, Double confidence, Map<String, Double> probabilities)
         implements ClassifierAnswer {
 
+    /** Creates an answer and validates any reported confidence and probabilities. */
     public ChoiceAnswer {
+        Objects.requireNonNull(choice, "choice");
         if (choice.isBlank()) {
             throw new IllegalArgumentException("choice must not be blank");
         }
         if (confidence != null) {
             checkProbability(confidence);
         }
-        probabilities = Collections.unmodifiableMap(new LinkedHashMap<>(probabilities));
+        probabilities =
+                Collections.unmodifiableMap(
+                        new LinkedHashMap<>(
+                                Objects.requireNonNull(probabilities, "probabilities")));
+        probabilities.forEach(
+                (name, probability) -> {
+                    Objects.requireNonNull(name, "probability name");
+                    if (name.isBlank()) {
+                        throw new IllegalArgumentException("probability names must not be blank");
+                    }
+                    checkProbability(Objects.requireNonNull(probability, "probability"));
+                });
         if (!probabilities.isEmpty() && !probabilities.containsKey(choice)) {
             throw new IllegalArgumentException("probabilities must include the selected choice");
         }
-        probabilities.values().forEach(ChoiceAnswer::checkProbability);
     }
 
+    /** Creates an answer without reported confidence or probabilities. */
     public ChoiceAnswer(String choice) {
         this(choice, null, Map.of());
     }

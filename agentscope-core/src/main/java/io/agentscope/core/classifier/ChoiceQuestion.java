@@ -18,6 +18,7 @@ package io.agentscope.core.classifier;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Selects a single named alternative. Each criterion maps a choice to its description, which may
@@ -26,14 +27,22 @@ import java.util.Map;
 public record ChoiceQuestion(String instructions, Map<String, String> criteria)
         implements ClassifierQuestion {
 
+    /** Creates a question, treating blank instructions like missing instructions. */
     public ChoiceQuestion {
-        criteria = Collections.unmodifiableMap(new LinkedHashMap<>(criteria));
+        if (instructions != null && instructions.isBlank()) {
+            instructions = null;
+        }
+        criteria =
+                Collections.unmodifiableMap(
+                        new LinkedHashMap<>(Objects.requireNonNull(criteria, "criteria")));
         if (criteria.isEmpty()
-                || criteria.keySet().stream().anyMatch(name -> name == null || name.isBlank())) {
+                || criteria.keySet().stream()
+                        .anyMatch(name -> Objects.requireNonNull(name, "choice name").isBlank())) {
             throw new IllegalArgumentException("criteria must contain non-blank choice names");
         }
     }
 
+    /** {@inheritDoc} */
     @Override
     public boolean accepts(ClassifierAnswer answer) {
         return answer instanceof ChoiceAnswer selection

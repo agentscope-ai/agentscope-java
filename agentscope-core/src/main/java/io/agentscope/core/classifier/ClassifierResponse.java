@@ -25,24 +25,44 @@ public final class ClassifierResponse {
 
     private final Map<String, ClassifierAnswer> answers;
 
-    /** Rejects missing, unexpected or incompatible answers without retaining the input state. */
+    /**
+     * Creates a response without retaining the request. Every question must have a compatible
+     * answer or an explicit {@link RefusalAnswer}; missing and unexpected names are rejected.
+     */
     public ClassifierResponse(
             ClassifierRequest request, Map<String, ? extends ClassifierAnswer> answers) {
-        this.answers = Collections.unmodifiableMap(new LinkedHashMap<>(answers));
+        Objects.requireNonNull(request, "request");
+        this.answers =
+                Collections.unmodifiableMap(
+                        new LinkedHashMap<>(Objects.requireNonNull(answers, "answers")));
         if (!request.questions().keySet().equals(this.answers.keySet())) {
             throw new IllegalArgumentException("answer names must match the question names");
         }
         for (var entry : request.questions().entrySet()) {
             String name = entry.getKey();
             var answer = Objects.requireNonNull(this.answers.get(name), "answer");
-            if (!entry.getValue().accepts(answer)) {
+            if (!(answer instanceof RefusalAnswer) && !entry.getValue().accepts(answer)) {
                 throw new IllegalArgumentException("invalid answer for question: " + name);
             }
         }
     }
 
+    /** Returns the unmodifiable map of answers keyed by the original names. */
     public Map<String, ClassifierAnswer> answers() {
         return answers;
+    }
+
+    /**
+     * Retrieves a named answer, including a {@link RefusalAnswer} if the question was declined.
+     *
+     * @throws IllegalArgumentException if the question name is unknown
+     */
+    public ClassifierAnswer answer(String name) {
+        ClassifierAnswer answer = answers.get(Objects.requireNonNull(name, "name"));
+        if (answer == null) {
+            throw new IllegalArgumentException("unknown question: " + name);
+        }
+        return answer;
     }
 
     /**
@@ -52,10 +72,6 @@ public final class ClassifierResponse {
      * @throws ClassCastException if the answer is of a different type
      */
     public <T extends ClassifierAnswer> T answer(String name, Class<T> type) {
-        ClassifierAnswer answer = answers.get(name);
-        if (answer == null) {
-            throw new IllegalArgumentException("unknown question: " + name);
-        }
-        return type.cast(answer);
+        return Objects.requireNonNull(type, "type").cast(answer(name));
     }
 }
