@@ -33,6 +33,7 @@ import io.agentscope.extensions.model.dashscope.dto.DashScopeUsage;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -61,6 +62,7 @@ public class DashScopeResponseParser {
         try {
             List<ContentBlock> blocks = new ArrayList<>();
             String finishReason = null;
+            Map<String, Object> metadata = null;
 
             DashScopeOutput output = response.getOutput();
             if (output != null) {
@@ -92,6 +94,12 @@ public class DashScopeResponseParser {
                 // Fallback to output-level finish reason
                 if (finishReason == null) {
                     finishReason = output.getFinishReason();
+                }
+
+                // Expose object-typed search_info snapshots without failing on non-object values
+                if (output.getSearchInfo() instanceof Map<?, ?> searchInfo) {
+                    metadata = new HashMap<>();
+                    metadata.put(DashScopeOutput.SEARCH_INFO_METADATA_KEY, searchInfo);
                 }
             }
 
@@ -133,6 +141,7 @@ public class DashScopeResponseParser {
                     .id(response.getRequestId())
                     .content(blocks)
                     .usage(usage)
+                    .metadata(metadata)
                     .finishReason(finishReason)
                     .build();
         } catch (Exception e) {

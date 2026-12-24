@@ -406,6 +406,82 @@ A `ChatResponse` carries a list of content blocks (`TextBlock`, `ThinkingBlock`,
 
 In practice you usually call models indirectly via `ReActAgent`. For lightweight direct invocation, see `agentscope-examples/documentation/.../model/ModelRegistryExample.java`.
 
+#### DashScope web search sources
+
+Enable web search with `enableSearch(true)` and request search sources with `DashScopeSearchOptions.builder().enableSource(true).build()` passed through `additionalBodyParam("search_options", searchOptions)`:
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.extensions.model.dashscope.DashScopeChatModel;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeOutput;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeSearchOptions;
+import java.util.List;
+import java.util.Map;
+
+DashScopeSearchOptions searchOptions =
+        DashScopeSearchOptions.builder()
+                .enableSource(true)
+                .enableCitation(true)
+                .citationFormat("[ref_<number>]")
+                .build();
+
+DashScopeChatModel model =
+        DashScopeChatModel.builder()
+                .apiKey(System.getenv("DASHSCOPE_API_KEY"))
+                .modelName("qwen-plus")
+                .stream(true)
+                .enableSearch(true)
+                .defaultOptions(
+                        GenerateOptions.builder()
+                                .additionalBodyParam("search_options", searchOptions)
+                                .build())
+                .build();
+
+// Direct streaming call: inspect every chunk, because search_info may arrive
+// in a source-only first packet (with empty content) and is not repeated later.
+model.stream(
+                List.of(new UserMessage("Summarize recent news with citations.")),
+                List.of(),
+                GenerateOptions.builder().build())
+        .doOnNext(chunk -> {
+            Map<String, Object> metadata = chunk.getMetadata();
+            if (metadata != null
+                    && metadata.containsKey(DashScopeOutput.SEARCH_INFO_METADATA_KEY)) {
+                String url = findSourceUrlByIndex(metadata, 7); // for [ref_7]
+                System.out.println("Source [ref_7]: " + url);
+            }
+        })
+        .blockLast();
+
+@SuppressWarnings("unchecked")
+static String findSourceUrlByIndex(Map<String, Object> metadata, int citationIndex) {
+    Object raw = metadata.get(DashScopeOutput.SEARCH_INFO_METADATA_KEY);
+    if (!(raw instanceof Map<?, ?> searchInfo)) {
+        return null;
+    }
+    Object results = searchInfo.get("search_results");
+    if (!(results instanceof List<?> items)) {
+        return null;
+    }
+    for (Object item : items) {
+        if (item instanceof Map<?, ?> entry
+                && entry.get("index") instanceof Number num
+                && num.intValue() == citationIndex) {
+            return (String) entry.get("url");
+        }
+    }
+    return null;
+}
+```
+
+When using an agent, read the same `DashScopeOutput.SEARCH_INFO_METADATA_KEY` (`"dashscope.search_info"`) entry from the final assistant `Msg` metadata of the current turn (`msg.getMetadata()`). Within a single `DashScopeChatModel` streaming subscription, merging uses each incoming `search_info` object as the base so unrelated fields from replaced snapshots are not kept, while preserving earlier non-empty `search_results` and `extra_tool_info` lists when later packets omit them or send `null` or `[]`. Non-empty lists replace earlier values without appending arrays. When model retry is enabled, pre-content `search_info` frames of each HTTP attempt are held until its first content chunk or normal completion (timeout still resets on every incoming frame), so unreleased sources from a failed or cancelled attempt are discarded rather than leaking into the retried response. Source-only streams without text, thinking, or tool calls still follow the existing empty-response rule (no synthetic assistant message is emitted), and callers that invoke `formatter.parseResponse(...)` directly outside `DashScopeChatModel` receive each packet's raw `search_info`.
+
+- Match citation markers such as `[ref_7]` by each entry's numeric `index` field rather than array position.
+- Enabling search does not guarantee that the model performs a search or that DashScope returns `output.search_info`. Missing, `null`, or non-object `search_info` omits the metadata key. Empty objects such as `{}` or `{"search_results":[]}` are preserved as returned in non-streaming responses or when the current stream has no earlier non-empty results; once non-empty results exist in the stream, the streaming snapshot merge rule applies.
+- Returned `search_info` fields come from external web results. Validate URLs (for example, restrict allowed schemes) before rendering or following them.
+- Source metadata is never written back into subsequent prompts or inherited by later turns.
+
 ### Generating structured output
 
 The agent layer offers a convenience overload for binding the model output to a Java POJO via `ReActAgent.call(msgs, structuredOutputClass, runtimeContext)`:

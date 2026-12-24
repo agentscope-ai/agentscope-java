@@ -20,6 +20,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.accumulator.ToolCallsAccumulator;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.TextBlock;
@@ -37,6 +39,8 @@ import io.agentscope.extensions.model.dashscope.dto.DashScopeUsage;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.function.BiFunction;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -556,5 +560,201 @@ class DashScopeResponseParserTest {
         assertEquals(1, toolCalls.size(), "Fragment must merge into its parent tool call");
         assertEquals("call_abc", toolCalls.get(0).getId());
         assertEquals("get_weather", toolCalls.get(0).getName());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testParseResponseExposesStructuredSearchInfo() throws Exception {
+        String expectedSearchInfoJson =
+                """
+                {
+                  "search_results": [
+                    {
+                      "index": 7,
+                      "title": "A",
+                      "url": "https://example.org/a",
+                      "site_name": "Example",
+                      "icon": ""
+                    },
+                    {
+                      "index": 2,
+                      "title": "B",
+                      "url": "https://example.org/b"
+                    }
+                  ],
+                  "extra_tool_info": [
+                    {
+                      "tool": "sample",
+                      "result": "ok"
+                    }
+                  ],
+                  "extension": null,
+                  "unknown_field": {
+                    "nested_null": null
+                  }
+                }
+                """;
+        String json =
+                """
+                {
+                  "request_id": "r1",
+                  "output": {
+                    "choices": [
+                      {
+                        "message": {
+                          "role": "assistant",
+                          "content": "见[ref_7]"
+                        },
+                        "finish_reason": "stop"
+                      }
+                    ],
+                    "search_info": %s
+                  },
+                  "usage": {
+                    "input_tokens": 12,
+                    "output_tokens": 6
+                  }
+                }
+                """
+                        .formatted(expectedSearchInfoJson);
+
+        DashScopeResponse response =
+                JsonUtils.getJsonCodec().fromJson(json, DashScopeResponse.class);
+        ChatResponse chatResponse = parser.parseResponse(response, startTime);
+
+        assertEquals("r1", chatResponse.getId());
+        assertEquals("stop", chatResponse.getFinishReason());
+        assertEquals(1, chatResponse.getContent().size());
+        assertEquals("见[ref_7]", ((TextBlock) chatResponse.getContent().get(0)).getText());
+        assertNotNull(chatResponse.getUsage());
+        assertEquals(12, chatResponse.getUsage().getInputTokens());
+        assertEquals(6, chatResponse.getUsage().getOutputTokens());
+
+        assertNotNull(chatResponse.getMetadata(), "Expected dashscope.search_info metadata");
+        assertTrue(
+                chatResponse.getMetadata().containsKey("dashscope.search_info"),
+                "Expected dashscope.search_info key in response metadata");
+
+        Object rawSearchInfo = chatResponse.getMetadata().get("dashscope.search_info");
+        assertTrue(rawSearchInfo instanceof Map<?, ?>);
+        Map<String, Object> searchInfo = (Map<String, Object>) rawSearchInfo;
+        assertTrue(searchInfo.containsKey("extension"));
+        assertNull(searchInfo.get("extension"));
+
+        List<Map<String, Object>> results =
+                (List<Map<String, Object>>) searchInfo.get("search_results");
+        assertEquals(2, results.size());
+        assertEquals(7, results.get(0).get("index"));
+        assertTrue(results.get(0).get("index") instanceof Integer);
+        assertEquals(2, results.get(1).get("index"));
+        assertTrue(results.get(1).get("index") instanceof Integer);
+
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode expectedTree = mapper.readTree(expectedSearchInfoJson);
+        JsonNode actualTree = mapper.readTree(JsonUtils.getJsonCodec().toJson(rawSearchInfo));
+        assertEquals(expectedTree, actualTree);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testParseResponseDistinguishesEmptySearchInfoObjects() {
+        String emptyObjJson =
+                """
+                {
+                  "request_id": "r-empty-obj",
+                  "output": {
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "search_info": {}
+                  }
+                }
+                """;
+        ChatResponse emptyObjResp =
+                parser.parseResponse(
+                        JsonUtils.getJsonCodec().fromJson(emptyObjJson, DashScopeResponse.class),
+                        startTime);
+        assertNotNull(emptyObjResp.getMetadata());
+        assertTrue(
+                emptyObjResp.getMetadata().containsKey(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertEquals(
+                Map.of(), emptyObjResp.getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+
+        String emptyResultsJson =
+                """
+                {
+                  "request_id": "r-empty-results",
+                  "output": {
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "search_info": {"search_results": []}
+                  }
+                }
+                """;
+        ChatResponse emptyResultsResp =
+                parser.parseResponse(
+                        JsonUtils.getJsonCodec()
+                                .fromJson(emptyResultsJson, DashScopeResponse.class),
+                        startTime);
+        assertNotNull(emptyResultsResp.getMetadata());
+        assertTrue(
+                emptyResultsResp
+                        .getMetadata()
+                        .containsKey(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        Map<String, Object> searchInfo =
+                (Map<String, Object>)
+                        emptyResultsResp
+                                .getMetadata()
+                                .get(DashScopeOutput.SEARCH_INFO_METADATA_KEY);
+        assertEquals(List.of(), searchInfo.get("search_results"));
+    }
+
+    @Test
+    void testParseResponseOmitsMissingNullAndNonObjectSearchInfo() {
+        List<String> payloads =
+                List.of(
+                        "{\"request_id\":\"r-no-output\"}",
+                        "{\"request_id\":\"r-missing\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}}",
+                        "{\"request_id\":\"r-null\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],\"search_info\":null}}",
+                        "{\"request_id\":\"r-array\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],\"search_info\":[]}}",
+                        "{\"request_id\":\"r-string\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],\"search_info\":\"raw\"}}",
+                        "{\"request_id\":\"r-number\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],\"search_info\":42}}",
+                        "{\"request_id\":\"r-bool\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],\"search_info\":true}}");
+
+        for (String payload : payloads) {
+            DashScopeResponse response =
+                    JsonUtils.getJsonCodec().fromJson(payload, DashScopeResponse.class);
+            ChatResponse chatResponse = parser.parseResponse(response, startTime);
+            assertNull(chatResponse.getMetadata(), "Unexpected metadata for payload: " + payload);
+            if (!"r-no-output".equals(chatResponse.getId())) {
+                assertEquals(1, chatResponse.getContent().size());
+                assertEquals("ok", ((TextBlock) chatResponse.getContent().get(0)).getText());
+            }
+        }
+    }
+
+    static void assertSearchInfoDelegated(
+            BiFunction<DashScopeResponse, Instant, ChatResponse> parseFn) {
+        String validJson =
+                "{\"request_id\":\"r-valid\",\"output\":{\"choices\":[{\"message\":"
+                        + "{\"role\":\"assistant\",\"content\":\"见[ref_7]\"},\"finish_reason\":"
+                        + "\"stop\"}],\"search_info\":{\"search_results\":[{\"index\":7,"
+                        + "\"title\":\"A\",\"url\":\"https://example.org/a\"}],"
+                        + "\"extension\":null}}}";
+        ChatResponse valid =
+                parseFn.apply(
+                        JsonUtils.getJsonCodec().fromJson(validJson, DashScopeResponse.class),
+                        Instant.now());
+        assertNotNull(valid.getMetadata());
+        assertTrue(valid.getMetadata().containsKey(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertEquals("见[ref_7]", ((TextBlock) valid.getContent().get(0)).getText());
+
+        String malformedJson =
+                "{\"request_id\":\"r-bad\",\"output\":{\"choices\":[{\"message\":"
+                        + "{\"role\":\"assistant\",\"content\":\"ok\"}}],"
+                        + "\"search_info\":[\"not-an-object\"]}}";
+        ChatResponse malformed =
+                parseFn.apply(
+                        JsonUtils.getJsonCodec().fromJson(malformedJson, DashScopeResponse.class),
+                        Instant.now());
+        assertNull(malformed.getMetadata());
+        assertEquals("ok", ((TextBlock) malformed.getContent().get(0)).getText());
     }
 }

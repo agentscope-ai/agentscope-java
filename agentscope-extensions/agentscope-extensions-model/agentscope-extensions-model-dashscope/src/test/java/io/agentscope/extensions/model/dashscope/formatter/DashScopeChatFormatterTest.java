@@ -1296,4 +1296,9 @@ class DashScopeChatFormatterTest {
         assertEquals(1, multiModalMsg.getContentAsList().size());
         assertEquals("Answer", multiModalMsg.getContentAsList().get(0).getText());
     }
+
+    @Test
+    void testParseResponsePreservesSearchInfoObjectAndSkipsMalformedValues() {
+        DashScopeResponseParserTest.assertSearchInfoDelegated(formatter::parseResponse);
+    }
 }
