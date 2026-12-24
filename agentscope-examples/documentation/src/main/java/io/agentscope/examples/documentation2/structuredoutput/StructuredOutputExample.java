@@ -82,6 +82,18 @@ public class StructuredOutputExample {
         System.out.println("\n=== Example 4: Streaming Structured Output ===\n");
         runStreamProductAnalysisExample(agent);
 
+        System.out.println("\n=== Example 5: Direct model call ===\n");
+        var response =
+                agent.getModel()
+                        .generateStructuredOutput(
+                                List.of(
+                                        new UserMessage(
+                                                "Extract the contact: Alex, alex@example.com")),
+                                ContactInfo.class)
+                        .block();
+        System.out.println("Email: " + response.data().email);
+        System.out.println("Usage: " + response.rawResponse().getUsage());
+
         System.out.println("\n=== All examples completed ===");
     }
 

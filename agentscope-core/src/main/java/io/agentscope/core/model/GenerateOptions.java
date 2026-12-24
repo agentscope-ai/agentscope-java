@@ -47,11 +47,13 @@ public class GenerateOptions {
     private final Integer maxCompletionTokens;
     private final Double frequencyPenalty;
     private final Double presencePenalty;
+    private final Boolean enableThinking;
     private final Integer thinkingBudget;
     private final String reasoningEffort;
     private final Boolean includeThoughts;
     private final ExecutionConfig executionConfig;
     private final ToolChoice toolChoice;
+    private final boolean omitToolChoice;
     private final Integer topK;
     private final Long seed;
     private final Boolean cacheControl;
@@ -78,11 +80,13 @@ public class GenerateOptions {
         this.maxCompletionTokens = builder.maxCompletionTokens;
         this.frequencyPenalty = builder.frequencyPenalty;
         this.presencePenalty = builder.presencePenalty;
+        this.enableThinking = builder.enableThinking;
         this.thinkingBudget = builder.thinkingBudget;
         this.reasoningEffort = builder.reasoningEffort;
         this.includeThoughts = builder.includeThoughts;
         this.executionConfig = builder.executionConfig;
         this.toolChoice = builder.toolChoice;
+        this.omitToolChoice = builder.omitToolChoice;
         this.topK = builder.topK;
         this.seed = builder.seed;
         this.cacheControl = builder.cacheControl;
@@ -235,6 +239,11 @@ public class GenerateOptions {
      */
     public Double getPresencePenalty() {
         return presencePenalty;
+    }
+
+    /** Per-request thinking override for supporting providers, or null to keep the model default. */
+    public Boolean getEnableThinking() {
+        return enableThinking;
     }
 
     /**
@@ -486,6 +495,8 @@ public class GenerateOptions {
                 primary.presencePenalty != null
                         ? primary.presencePenalty
                         : fallback.presencePenalty);
+        builder.enableThinking(
+                primary.enableThinking != null ? primary.enableThinking : fallback.enableThinking);
         builder.thinkingBudget(
                 primary.thinkingBudget != null ? primary.thinkingBudget : fallback.thinkingBudget);
         builder.reasoningEffort(
@@ -498,7 +509,10 @@ public class GenerateOptions {
                         : fallback.includeThoughts);
         builder.executionConfig(
                 ExecutionConfig.mergeConfigs(primary.executionConfig, fallback.executionConfig));
-        builder.toolChoice(primary.toolChoice != null ? primary.toolChoice : fallback.toolChoice);
+        GenerateOptions choice =
+                primary.toolChoice != null || primary.omitToolChoice ? primary : fallback;
+        builder.toolChoice(choice.toolChoice);
+        builder.omitToolChoice = choice.omitToolChoice;
         builder.topK(primary.topK != null ? primary.topK : fallback.topK);
         builder.seed(primary.seed != null ? primary.seed : fallback.seed);
         builder.cacheControl(
@@ -522,6 +536,13 @@ public class GenerateOptions {
                 builder::additionalQueryParam);
 
         return builder.build();
+    }
+
+    /** For a prompt-only attempt null clears, rather than inherits, the default choice. */
+    GenerateOptions withToolChoice(ToolChoice choice) {
+        Builder override = builder().toolChoice(choice);
+        override.omitToolChoice = choice == null;
+        return mergeOptions(override.build(), this);
     }
 
     private static void mergeHeaders(
@@ -575,11 +596,13 @@ public class GenerateOptions {
         private Integer maxCompletionTokens;
         private Double frequencyPenalty;
         private Double presencePenalty;
+        private Boolean enableThinking;
         private Integer thinkingBudget;
         private String reasoningEffort;
         private Boolean includeThoughts;
         private ExecutionConfig executionConfig;
         private ToolChoice toolChoice;
+        private boolean omitToolChoice;
         private Integer topK;
         private Long seed;
         private Boolean cacheControl;
@@ -728,6 +751,12 @@ public class GenerateOptions {
          */
         public Builder presencePenalty(Double presencePenalty) {
             this.presencePenalty = presencePenalty;
+            return this;
+        }
+
+        /** Override thinking for this request on models supporting per-call thinking control. */
+        public Builder enableThinking(Boolean enableThinking) {
+            this.enableThinking = enableThinking;
             return this;
         }
 

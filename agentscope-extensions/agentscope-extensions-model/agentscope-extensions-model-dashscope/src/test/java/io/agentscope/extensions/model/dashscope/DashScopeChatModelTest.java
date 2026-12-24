@@ -31,6 +31,7 @@ import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelException;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.test.ModelTestUtils;
 import io.agentscope.core.model.transport.OkHttpTransport;
@@ -1188,6 +1189,174 @@ class DashScopeChatModelTest {
         assertTrue(request.getParameters().getEnableThinking());
         assertFalse(request.getParameters().getEnableSearch());
         assertEquals(100, request.getParameters().getThinkingBudget());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {200, 422})
+    void structuredOutputDisablesThinkingForOnlyTheNamedToolRetry(int namedStatus)
+            throws Exception {
+        record City(String city) {}
+        try (MockWebServer server = new MockWebServer()) {
+            server.start();
+            for (int i = 0; i < 3; i++) {
+                if (i == 1 && namedStatus == 422) {
+                    server.enqueue(
+                            new MockResponse()
+                                    .setResponseCode(422)
+                                    .setBody("unsupported tool_choice"));
+                    continue;
+                }
+                server.enqueue(
+                        new MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(
+                                        """
+                                        {"request_id":"test","output":{"choices":[{"message":{"role":"assistant",
+                                        "content":"{\\"city\\":\\"Paris\\"}"},"finish_reason":"stop"}]}}
+                                        """));
+            }
+            DashScopeChatModel model =
+                    DashScopeChatModel.builder().apiKey(mockApiKey).modelName("qwen-plus").stream(
+                                    false)
+                            .enableThinking(true)
+                            .preserveThinking(false)
+                            .defaultOptions(
+                                    GenerateOptions.builder()
+                                            .thinkingBudget(500)
+                                            .toolChoice(new ToolChoice.Specific("other"))
+                                            .build())
+                            .baseUrl(server.url("/").toString().replaceAll("/$", ""))
+                            .httpTransport(OkHttpTransport.builder().build())
+                            .build();
+            var result =
+                    model.generateStructuredOutput(testMessages(), City.class)
+                            .block(Duration.ofSeconds(15));
+            assertEquals("Paris", result.data().city());
+            assertEquals(3, server.getRequestCount());
+            for (int i = 0; i < 3; i++) {
+                var params = captureRequestBody(server).path("parameters");
+                assertEquals("false", params.path("preserve_thinking").asText());
+                if (i == 1) {
+                    assertFalse(params.path("enable_thinking").booleanValue());
+                    assertTrue(params.has("enable_thinking"));
+                    assertFalse(params.has("thinking_budget"));
+                    assertEquals(
+                            "generate_structured_output",
+                            params.at("/tool_choice/function/name").asText());
+                } else {
+                    assertTrue(params.path("enable_thinking").booleanValue());
+                    assertEquals(500, params.path("thinking_budget").asInt());
+                    if (i == 0) assertEquals("auto", params.path("tool_choice").asText());
+                    else assertFalse(params.has("tool_choice"));
+                }
+            }
+        }
+    }
+
+    @Test
+    void recognizesDirectAndWrappedToolChoiceErrorsWithoutMaskingOtherFailures() {
+        var model = DashScopeChatModel.builder().apiKey(mockApiKey).modelName("qwen-plus").build();
+        var direct =
+                new DashScopeHttpClient.DashScopeHttpException(
+                        "bad request", 400, "unsupported tool_choice");
+        var message =
+                new DashScopeHttpClient.DashScopeHttpException(
+                        "unsupported tool choice", 422, null);
+        assertTrue(model.isToolChoiceRejected(direct));
+        assertTrue(model.isToolChoiceRejected(new ModelException("wrapped", message)));
+        assertFalse(
+                model.isToolChoiceRejected(
+                        new DashScopeHttpClient.DashScopeHttpException("tool_choice", 429, null)));
+        assertFalse(
+                model.isToolChoiceRejected(
+                        new DashScopeHttpClient.DashScopeHttpException(
+                                "bad credentials", 400, null)));
+    }
+
+    @Test
+    void streamingToolRejectionFallsBackToThePrompt() throws Exception {
+        record City(String city) {}
+        for (int status : List.of(400, 422)) {
+            mockServer.enqueue(
+                    new MockResponse().setResponseCode(status).setBody("unsupported tool_choice"));
+        }
+        mockServer.enqueue(
+                new MockResponse()
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(
+                                """
+                                data: {"request_id":"test","output":{"choices":[{"message":{"role":"assistant","content":"{\\"city\\":\\"Paris\\"}"},"finish_reason":"stop"}]}}
+
+                                """));
+        var model =
+                DashScopeChatModel.builder().apiKey(mockApiKey).modelName("qwen-plus").stream(true)
+                        .enableThinking(false)
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .build();
+        assertEquals(
+                "Paris",
+                model.generateStructuredOutput(testMessages(), City.class)
+                        .block(Duration.ofSeconds(15))
+                        .data()
+                        .city());
+        assertEquals(3, mockServer.getRequestCount());
+        assertEquals(
+                "generate_structured_output",
+                captureRequestBody(mockServer)
+                        .at("/parameters/tool_choice/function/name")
+                        .asText());
+        assertEquals("auto", captureRequestBody(mockServer).at("/parameters/tool_choice").asText());
+        assertFalse(captureRequestBody(mockServer).path("parameters").has("tool_choice"));
+    }
+
+    @Test
+    void ordinaryCallKeepsDefaultToolChoiceWithoutLocalTools() throws Exception {
+        mockServer.enqueue(
+                new MockResponse()
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(
+                                "data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n"));
+        var ordinary =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen-plus")
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .defaultOptions(
+                                GenerateOptions.builder().toolChoice(new ToolChoice.Auto()).build())
+                        .build();
+        ordinary.stream(testMessages(), List.of(), null).blockLast(Duration.ofSeconds(15));
+        assertEquals("auto", captureRequestBody(mockServer).at("/parameters/tool_choice").asText());
+    }
+
+    @Test
+    void unsetThinkingCanStillBeDisabledWhenTheServerChoosesItsDefault() {
+        var model = DashScopeChatModel.builder().apiKey(mockApiKey).modelName("qwen-plus").build();
+        assertTrue(model.canDisableThinking(null));
+        assertTrue(model.supportsToolChoiceSpecific(null));
+        assertFalse(
+                model.canDisableThinking(GenerateOptions.builder().enableThinking(false).build()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void structuredOutputRespectsThinkingDefaultsAndOverrides(boolean thinking) {
+        var model =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen-plus")
+                        .nativeStructuredOutput(true)
+                        .enableThinking(!thinking)
+                        .defaultOptions(GenerateOptions.builder().enableThinking(thinking).build())
+                        .build();
+        var overrides = GenerateOptions.builder().enableThinking(!thinking).build();
+        assertEquals(!thinking, model.supportsNativeStructuredOutput());
+        assertEquals(!thinking, model.supportsNativeStructuredOutputWithTools());
+        assertEquals(thinking, model.canDisableThinking(null));
+        assertEquals(!thinking, model.supportsToolChoiceSpecific(null));
+        assertEquals(!thinking, model.canDisableThinking(overrides));
+        assertEquals(thinking, model.supportsToolChoiceSpecific(overrides));
     }
 
     @Test
