@@ -221,7 +221,9 @@ public class DashScopeHttpClient {
                 encryptionContext = encryptionResult.context;
             }
             final EncryptionContext finalEncryptionContext = encryptionContext;
-            log.debug("DashScope request to {}: {}", url, requestBody);
+            if (log.isDebugEnabled()) {
+                log.debug("DashScope request to {}: {}", url, summarizePayload(requestBody));
+            }
 
             HttpRequest httpRequest =
                     HttpRequest.builder()
@@ -241,7 +243,9 @@ public class DashScopeHttpClient {
             }
 
             String responseBody = httpResponse.getBody();
-            log.debug("DashScope response: {}", responseBody);
+            if (log.isDebugEnabled()) {
+                log.debug("DashScope response: {}", summarizePayload(responseBody));
+            }
 
             // Decrypt response if encryption is enabled
             if (finalEncryptionContext != null) {
@@ -299,7 +303,12 @@ public class DashScopeHttpClient {
                 encryptionContext = encryptionResult.context;
             }
             final EncryptionContext finalEncryptionContext = encryptionContext;
-            log.debug("DashScope streaming request to {}: {}", url, requestBody);
+            if (log.isDebugEnabled()) {
+                log.debug(
+                        "DashScope streaming request to {}: {}",
+                        url,
+                        summarizePayload(requestBody));
+            }
 
             HttpRequest httpRequest =
                     HttpRequest.builder()
@@ -326,9 +335,9 @@ public class DashScopeHttpClient {
                                                                     DashScopeResponse.class)));
                                 } catch (JsonException e) {
                                     log.warn(
-                                            "Failed to parse SSE data: {}. Error: {}",
-                                            data,
-                                            e.getMessage());
+                                            "Failed to parse SSE data ({}). Error: {}",
+                                            summarizePayload(data),
+                                            e.getClass().getSimpleName());
                                 }
                             })
                     .handle(
@@ -347,6 +356,15 @@ public class DashScopeHttpClient {
         } catch (JsonException e) {
             return Flux.error(new DashScopeHttpException("Failed to serialize request", e));
         }
+    }
+
+    static String summarizePayload(String payload) {
+        if (payload == null) {
+            return "length=0";
+        }
+        return payload.contains("encrypted_content")
+                ? "length=" + payload.length() + ", encryptedContent=redacted"
+                : "length=" + payload.length();
     }
 
     /**

@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.util.JsonUtils;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -46,6 +47,7 @@ class DashScopeMessageTest {
                         .toolCallId("test_tool_1")
                         .toolCalls(toolCalls)
                         .reasoningContent("Test reasoning content.")
+                        .encryptedContent("T+/builder==")
                         .build();
         assertEquals("user", message.getRole());
         assertEquals(SIMPLE_TEXT, message.getContent());
@@ -53,6 +55,7 @@ class DashScopeMessageTest {
         assertEquals("test_tool_1", message.getToolCallId());
         assertEquals(toolCalls, message.getToolCalls());
         assertEquals("Test reasoning content.", message.getReasoningContent());
+        assertEquals("T+/builder==", message.getEncryptedContent());
     }
 
     @Test
@@ -102,5 +105,42 @@ class DashScopeMessageTest {
         assertTrue(multimodalMessage.isMultimodal());
         assertFalse(DashScopeMessage.builder().content(SIMPLE_TEXT).build().isMultimodal());
         assertFalse(DashScopeMessage.builder().build().isMultimodal());
+    }
+
+    @Test
+    void testEncryptedContentJsonCases() {
+        var codec = JsonUtils.getJsonCodec();
+
+        DashScopeMessage withBoth =
+                codec.fromJson(
+                        "{\"role\":\"assistant\",\"reasoning_content\":\"S\","
+                                + "\"encrypted_content\":\"T+/1==\",\"content\":\"A\"}",
+                        DashScopeMessage.class);
+        String bothJson = codec.toJson(withBoth);
+        assertTrue(bothJson.contains("\"encrypted_content\":\"T+/1==\""), bothJson);
+
+        DashScopeMessage onlyEncrypted =
+                codec.fromJson(
+                        "{\"role\":\"assistant\",\"encrypted_content\":\"T+/2==\"}",
+                        DashScopeMessage.class);
+        String onlyJson = codec.toJson(onlyEncrypted);
+        assertTrue(onlyJson.contains("\"encrypted_content\":\"T+/2==\""), onlyJson);
+
+        DashScopeMessage missing =
+                codec.fromJson(
+                        "{\"role\":\"assistant\",\"content\":\"A\"}", DashScopeMessage.class);
+        assertFalse(codec.toJson(missing).contains("encrypted_content"));
+
+        DashScopeMessage nullValue =
+                codec.fromJson(
+                        "{\"role\":\"assistant\",\"encrypted_content\":null,\"content\":\"A\"}",
+                        DashScopeMessage.class);
+        assertFalse(codec.toJson(nullValue).contains("encrypted_content"));
+
+        DashScopeMessage emptyValue =
+                codec.fromJson(
+                        "{\"role\":\"assistant\",\"encrypted_content\":\"\",\"content\":\"A\"}",
+                        DashScopeMessage.class);
+        assertTrue(codec.toJson(emptyValue).contains("\"encrypted_content\":\"\""));
     }
 }

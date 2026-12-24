@@ -354,7 +354,43 @@ DashScopeChatModel model =
                 .build();
 ```
 
-Set `preserveThinking(true)` to replay the model's own thinking across turns: for each historical assistant message, non-empty `ThinkingBlock` values are concatenated in order without added separators and sent as `reasoning_content`, and `preserve_thinking` is added to the request parameters. Only enable it for models officially documented to accept thinking history (such as `qwen4-max` and `qwen3.8-max`, which expect complete thinking history by API default). Replayed thinking counts toward input tokens. Do not combine with `thinking_display=summarized` (settable through additional body params): encrypted thinking content is not retained, so replaying the summary would violate the API contract. By default, thinking history is not replayed and `preserve_thinking` is not sent, so the server-side default still depends on the model. Applies to the default `DashScopeChatFormatter`.
+Set `preserveThinking(true)` to replay the model's own thinking across turns: for each historical assistant message, non-empty `ThinkingBlock` values are concatenated in order without added separators and sent as `reasoning_content`, and `preserve_thinking` is added to the request parameters. Only enable it for models officially documented to accept thinking history (such as `qwen4-max` and `qwen3.8-max`, which expect complete thinking history by API default). Replayed thinking counts toward input tokens. By default, thinking history is not replayed and `preserve_thinking` is not sent, so the server-side default still depends on the model. Applies to the default `DashScopeChatFormatter` (or an explicit `new DashScopeChatFormatter(true)`).
+
+For `qwen4-max` in summarized thinking mode (`thinking_display="summarized"` via `additionalBodyParam`), DashScope returns the readable summary in `reasoning_content` and an opaque `encrypted_content` string:
+
+- **Where to read**: the summary stays in `ThinkingBlock.getThinking()`; the opaque ciphertext is stored verbatim in `ThinkingBlock.getMetadata()` under `"dashscope.encrypted_content"` (`DashScopeMessage.ENCRYPTED_CONTENT_METADATA_KEY`), even when `preserveThinking` is disabled or when ciphertext arrives in a standalone SSE frame without summary text. It is never placed in `TextBlock` or tool arguments.
+- **Persistence and sensitivity**: `"dashscope.encrypted_content"` is serialized together with messages when you persist conversation history. Treat it as sensitive opaque state: do not log, print, parse, trim, or re-encode it, and only reuse it within trusted sessions against the same server endpoint.
+- **When it is replayed**: `encrypted_content` is replayed verbatim on each matching historical assistant message only for single-agent `qwen4-max` requests using a replay-enabled `DashScopeChatFormatter`, with builder `preserveThinking(true)`, `enableThinking` not explicitly `false`, and final effective request parameters `enable_thinking=true`, `preserve_thinking=true`, and `thinking_display="summarized"`. Overriding `enable_thinking` or `preserve_thinking` to `false` (or a non-boolean value) via `additionalBodyParams`, omitting/changing `thinking_display`, passing an explicit `new DashScopeChatFormatter()`, using `DashScopeMultiAgentFormatter`, or calling other models disables automatic ciphertext replay. Existing messages that were saved without `"dashscope.encrypted_content"` cannot reconstruct the original encrypted thinking.
+
+```java
+import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.extensions.model.dashscope.DashScopeChatModel;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
+
+DashScopeChatModel qwen4 =
+        DashScopeChatModel.builder()
+                .apiKey(System.getenv("DASHSCOPE_API_KEY"))
+                .modelName("qwen4-max")
+                .stream(true)
+                .enableThinking(true)
+                .preserveThinking(true)
+                .defaultOptions(
+                        GenerateOptions.builder()
+                                .additionalBodyParam("thinking_display", "summarized")
+                                .build())
+                .build();
+
+// Reading summary and checking ciphertext presence without printing the ciphertext value:
+ThinkingBlock thinking = assistantMsg.getFirstContentBlock(ThinkingBlock.class);
+String summary = thinking != null ? thinking.getThinking() : "";
+boolean hasEncryptedState =
+        thinking != null
+                && thinking.getMetadata() != null
+                && thinking.getMetadata().get(DashScopeMessage.ENCRYPTED_CONTENT_METADATA_KEY)
+                        instanceof String s
+                && !s.isEmpty();
+```
 
 </Tab>
 

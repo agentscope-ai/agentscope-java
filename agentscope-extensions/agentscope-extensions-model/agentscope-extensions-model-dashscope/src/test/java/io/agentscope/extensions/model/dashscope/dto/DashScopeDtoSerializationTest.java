@@ -316,6 +316,74 @@ class DashScopeDtoSerializationTest {
     }
 
     @Test
+    void testDashScopeMessageEncryptedContentRoundTrip() {
+        String jsonWithBoth =
+                """
+                {
+                  "role": "assistant",
+                  "reasoning_content": "Summary",
+                  "encrypted_content": " T+/1== ",
+                  "content": [{"text": "Answer"}]
+                }
+                """;
+        DashScopeMessage both = jsonCodec.fromJson(jsonWithBoth, DashScopeMessage.class);
+        String serializedBoth = jsonCodec.toJson(both);
+        assertTrue(serializedBoth.contains("\"reasoning_content\":\"Summary\""), serializedBoth);
+        assertTrue(serializedBoth.contains("\"encrypted_content\":\" T+/1== \""), serializedBoth);
+
+        String jsonEncryptedOnly =
+                """
+                {
+                  "role": "assistant",
+                  "encrypted_content": "Only+/2=="
+                }
+                """;
+        DashScopeMessage encryptedOnly =
+                jsonCodec.fromJson(jsonEncryptedOnly, DashScopeMessage.class);
+        String serializedOnly = jsonCodec.toJson(encryptedOnly);
+        assertTrue(serializedOnly.contains("\"encrypted_content\":\"Only+/2==\""), serializedOnly);
+        assertFalse(serializedOnly.contains("reasoning_content"), serializedOnly);
+
+        String jsonMissing =
+                """
+                {
+                  "role": "assistant",
+                  "content": "Answer"
+                }
+                """;
+        String serializedMissing =
+                jsonCodec.toJson(jsonCodec.fromJson(jsonMissing, DashScopeMessage.class));
+        assertFalse(serializedMissing.contains("encrypted_content"), serializedMissing);
+
+        String jsonNull =
+                """
+                {
+                  "role": "assistant",
+                  "encrypted_content": null,
+                  "content": "Answer"
+                }
+                """;
+        String serializedNull =
+                jsonCodec.toJson(jsonCodec.fromJson(jsonNull, DashScopeMessage.class));
+        assertFalse(serializedNull.contains("encrypted_content"), serializedNull);
+    }
+
+    @Test
+    void testDashScopeMessageEmptyEncryptedContentPreservedInDto() {
+        String jsonEmpty =
+                """
+                {
+                  "role": "assistant",
+                  "encrypted_content": "",
+                  "content": "Answer"
+                }
+                """;
+        DashScopeMessage message = jsonCodec.fromJson(jsonEmpty, DashScopeMessage.class);
+        String serialized = jsonCodec.toJson(message);
+        assertTrue(serialized.contains("\"encrypted_content\":\"\""), serialized);
+    }
+
+    @Test
     void testDashScopeErrorResponse() throws Exception {
         String json =
                 """
