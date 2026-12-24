@@ -24,6 +24,9 @@ import java.util.Objects;
 public final class ClassifierResponse {
 
     private final Map<String, ClassifierAnswer> answers;
+    private final String model;
+    private final ClassifierUsage usage;
+    private final Map<String, Object> metadata;
 
     /**
      * Creates a response without retaining the request. Every question must have a compatible
@@ -31,7 +34,23 @@ public final class ClassifierResponse {
      */
     public ClassifierResponse(
             ClassifierRequest request, Map<String, ? extends ClassifierAnswer> answers) {
+        this(request, answers, null, null, Map.of());
+    }
+
+    /** Creates a response with optional model, usage and provider metadata. */
+    public ClassifierResponse(
+            ClassifierRequest request,
+            Map<String, ? extends ClassifierAnswer> answers,
+            String model,
+            ClassifierUsage usage,
+            Map<String, ?> metadata) {
         Objects.requireNonNull(request, "request");
+        if (model != null && model.isBlank()) {
+            throw new IllegalArgumentException("model must not be blank");
+        }
+        this.model = model;
+        this.usage = usage;
+        this.metadata = ClassifierUsage.snapshotMetadata(metadata);
         this.answers =
                 Collections.unmodifiableMap(
                         new LinkedHashMap<>(Objects.requireNonNull(answers, "answers")));
@@ -44,6 +63,79 @@ public final class ClassifierResponse {
             if (!(answer instanceof RefusalAnswer) && !entry.getValue().accepts(answer)) {
                 throw new IllegalArgumentException("invalid answer for question: " + name);
             }
+        }
+    }
+
+    /** Returns the provider model, or null if unreported. */
+    public String model() {
+        return model;
+    }
+
+    /** Returns the usage, or null if unreported. */
+    public ClassifierUsage usage() {
+        return usage;
+    }
+
+    /** Returns the unmodifiable provider metadata. */
+    public Map<String, Object> metadata() {
+        return metadata;
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public String toString() {
+        return "ClassifierResponse[answers="
+                + answers
+                + ", model="
+                + model
+                + ", usage="
+                + usage
+                + ", metadata="
+                + metadata
+                + "]";
+    }
+
+    /** Returns a builder for answers matching the request's question names. */
+    public static Builder builder(
+            ClassifierRequest request, Map<String, ? extends ClassifierAnswer> answers) {
+        return new Builder(request, answers);
+    }
+
+    /** Builds responses with optional provider metadata. */
+    public static final class Builder {
+        private final ClassifierRequest request;
+        private final Map<String, ? extends ClassifierAnswer> answers;
+        private String model;
+        private ClassifierUsage usage;
+        private Map<String, ?> metadata = Map.of();
+
+        private Builder(
+                ClassifierRequest request, Map<String, ? extends ClassifierAnswer> answers) {
+            this.request = request;
+            this.answers = answers;
+        }
+
+        /** Sets the provider model, or null if unreported. */
+        public Builder model(String model) {
+            this.model = model;
+            return this;
+        }
+
+        /** Sets the usage, or null if unreported. */
+        public Builder usage(ClassifierUsage usage) {
+            this.usage = usage;
+            return this;
+        }
+
+        /** Sets provider-specific response metadata. */
+        public Builder metadata(Map<String, ?> metadata) {
+            this.metadata = metadata;
+            return this;
+        }
+
+        /** Builds a response and validates answers against the request. */
+        public ClassifierResponse build() {
+            return new ClassifierResponse(request, answers, model, usage, metadata);
         }
     }
 
