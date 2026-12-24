@@ -114,6 +114,8 @@ Where snapshots land is decided by `snapshotSpec`:
 
 Host-side workspace files (`AGENTS.md` / `skills/` / `subagents/` / `knowledge/`) are synced into the sandbox at each start, content-hash-gated. So if you edit a script under `skills/`, the next `call()` has the new version inside the sandbox.
 
+**Single-node DataAgent example.** Set `dataagent.sandbox.snapshot-dir=snapshots` to store local archives in `snapshots/` under `dataagent.workspace`. Choose a private, persistent directory outside `shared/`. DataAgent keeps a sandbox across calls and saves its workspace on idle eviction or graceful shutdown. A new sandbox restores the archive for the same user and agent even when the Docker session ID changes. Leave the setting empty to disable snapshots (the default).
+
 ### Recovering a lost Kubernetes claim
 
 For an SDK-owned retained claim, use the existing state and snapshot APIs to recover its workspace:
