@@ -65,7 +65,7 @@ CredentialBase/
 
 ### 字符串 model id
 
-简单的非 Spring 应用可以使用 `dashscope:qwen-plus`、`openai:gpt-4.1-mini`、`deepseek:deepseek-v4-flash` 这样的字符串 id。引入对应模型扩展模块，设置模型提供商的标准环境变量，例如 `DASHSCOPE_API_KEY`、`OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`，然后直接把 id 传给 agent：
+简单的非 Spring 应用可以使用 `dashscope:qwen-plus`、`openai:gpt-4.1-mini`、`deepseek:deepseek-v4-flash`、`siliconflow:deepseek-ai/DeepSeek-V4-Flash`、`xai:grok-4.7` 这样的字符串 id。引入对应模型扩展模块，设置模型提供商的标准环境变量，例如 `DASHSCOPE_API_KEY`、`OPENAI_API_KEY`、`DEEPSEEK_API_KEY`、`SILICONFLOW_API_KEY` 或 `XAI_API_KEY`，然后直接把 id 传给 agent：
 
 ```java
 ReActAgent agent =
@@ -75,7 +75,7 @@ ReActAgent agent =
                 .build();
 ```
 
-扩展模块会通过 Java SPI 被自动发现。模型提供商会读取自己的标准环境变量，例如 `DASHSCOPE_API_KEY`、`OPENAI_API_KEY`、`GLM_API_KEY`、`DEEPSEEK_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`。Ollama 会在存在时读取 `OLLAMA_BASE_URL`，否则默认使用本地 Ollama endpoint。
+扩展模块会通过 Java SPI 被自动发现。模型提供商会读取自己的标准环境变量，例如 `DASHSCOPE_API_KEY`、`OPENAI_API_KEY`、`GLM_API_KEY`、`DEEPSEEK_API_KEY`、`SILICONFLOW_API_KEY`、`XAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`。Ollama 会在存在时读取 `OLLAMA_BASE_URL`，否则默认使用本地 Ollama endpoint。
 
 ### 显式 Model builder
 
@@ -271,6 +271,7 @@ Model model = ModelRegistry.resolve("openai:gpt-4.1-mini", context);
 | DashScope | `DashScopeChatModel` | Qwen 模型，多模态（视觉/音频/视频）、推理 |
 | Gemini | `GeminiChatModel` | Google Gemini 模型，支持多模态 |
 | Ollama | `OllamaChatModel` | 本地 LLM 托管，凭证可选 |
+| xAI | `OpenAIChatModel`（通过 `XAIModelProvider`） | Grok 模型，OpenAI 兼容 Chat Completions REST |
 
 模型提供商凭证类随对应模型扩展模块提供，例如 `OpenAICredential`、`OpenAIOfficialCredential`、`AnthropicCredential`、`DashScopeCredential`、`GeminiCredential`、`OllamaCredential`。OpenAI 兼容提供商的 `DeepSeekCredential`、`KimiCredential`、`XAICredential` 仍在 core 模块中可用。
 
@@ -603,6 +604,45 @@ ModelRegistry.registerFactory(
 // 之后即可：
 // ReActAgent.builder().model("myprov:my-model-v1")...
 ```
+
+## 分类模型
+
+用 `ClassifierModel` 可以针对同一份输入提出多个有名称的问题，无需生成聊天回复。核心模块只定义接口和数据类型，具体实现由应用或扩展模块提供。
+
+```java
+import io.agentscope.core.classifier.ChoiceAnswer;
+import io.agentscope.core.classifier.ChoiceQuestion;
+import io.agentscope.core.classifier.ClassifierModel;
+import io.agentscope.core.classifier.ClassifierRequest;
+import io.agentscope.core.classifier.RefusalAnswer;
+import java.util.Map;
+import java.util.Optional;
+import reactor.core.publisher.Mono;
+
+class TicketRouting {
+    static Mono<Optional<String>> topic(ClassifierModel classifier, String text) {
+        var topic = new ChoiceQuestion(
+                "Which queue should handle this ticket?",
+                Map.of("orders", "Shipping or returns", "support", "Technical help"));
+        var request = new ClassifierRequest(
+                new ClassifierRequest.Text(text), Map.of("topic", topic));
+        return classifier.classify(request)
+                .map(response -> {
+                    var answer = response.answer("topic");
+                    if (answer instanceof RefusalAnswer) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(((ChoiceAnswer) answer).choice());
+                });
+    }
+}
+```
+
+提供商拒绝回答某个问题时，分类器仍会返回这批问题的结果。示例在应用层用空的 `Optional` 表示该题未获答复。不受支持的问题和执行失败则通过 Reactor 错误信号报告。
+
+处理结构化输入时，用 `ClassifierRequest.Json` 替代 `Text`。还可以通过 `ClassifierRequest` 的第三个参数传入本次调用的选项。
+
+适配 Jev 或 OpenAI Decisions 等客户端时，将选项和可选描述转换成对应的问题格式。指令为 `null` 或空白时使用问题名。SDK 类型和提供商特有的限制都留在扩展模块中。用 `new ClassifierResponse(request, answers)` 按问题名匹配答案，每个问题必须有一个兼容的答案，或用 `RefusalAnswer` 明确表示拒答，不依赖返回顺序。保留提供商返回的置信度和概率分布；两者都缺失时使用 `new ChoiceAnswer(choice)`。扩展模块可以为边界框或自定义评分量表等提供商特有的格式定义配套的问答类型。
 
 ## 前端集成
 

@@ -124,6 +124,40 @@ class WorkspaceMessageBusTest {
         assertTrue(bus.backgroundCompletions("user", "session", 5).block().isEmpty());
     }
 
+    /**
+     * Regression guard for the deflake of #4936/#4950: a windows-latest -T1C run hit
+     * {@code JsonParseException: Unrecognized token 'System'} while a wakeup poll parsed a
+     * completion entry, crashing the whole polling path. One unreadable entry must not take
+     * the bus read path down, and readable entries in the same directory must still surface.
+     */
+    @Test
+    void corruptCompletionEntryIsSkippedAndReadableEntriesStillSurface() throws IOException {
+        bus.backgroundCompletion(
+                        "carol", "session", "agent", "good-id", Map.of("hint", "good"), true)
+                .block();
+        Path completionsDir = tempDir.resolve("bus/background");
+        try (var entries = Files.walk(completionsDir)) {
+            Path goodEntry =
+                    entries.filter(path -> path.toString().endsWith(".json"))
+                            .findFirst()
+                            .orElseThrow();
+            Files.writeString(goodEntry.resolveSibling("corrupt.json"), "System this is not json");
+        }
+
+        assertEquals(
+                "good",
+                assertDoesNotThrow(() -> bus.backgroundCompletions("carol", "session", 5).block())
+                        .get(0)
+                        .payload()
+                        .get("hint"));
+        assertTrue(assertDoesNotThrow(() -> bus.hasBackgroundWakeup("carol", "session").block()));
+        assertEquals(
+                List.of("carol"),
+                assertDoesNotThrow(() -> bus.backgroundWakeups().block()).stream()
+                        .map(MessageBus.BackgroundCompletion::userId)
+                        .toList());
+    }
+
     @Test
     void pushAndDrainInOrder() {
         bus.queuePush("q1", Map.of("seq", 1)).block();

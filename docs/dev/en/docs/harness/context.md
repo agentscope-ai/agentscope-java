@@ -159,6 +159,8 @@ Enable Todo when the Agent should maintain its work list:
 agentBuilder.enableTaskList();
 ```
 
+For long multi-batch runs where a model may emit an interim progress update without tool calls while tasks are still `pending`, you can optionally enable bounded continuation nudges via `agentBuilder.maxIncompleteTaskContinuations(1)` (default `0`, not inherited by automatically constructed subagents) and call `ReActAgent.suppressIncompleteTaskContinuation(ctx)` from custom wrap-up middlewares or tools that intentionally stop a turn early.
+
 The `todo_write` tool updates `TaskContextState` and returns an immutable short receipt that records the revision and a digest of the arguments it accepted. Earlier receipts stay unchanged in conversation history so the model can reuse the request prefix. Harness uses the latest call and receipt while the revision is current and the call still hashes to the digest on its receipt. If the call is missing or its arguments no longer match that digest, if the receipt is missing or has lost its tracking metadata, or if the receipt is stale, Harness reconstructs `<TASK_STATE>` from state. Replacing only the receipt text, as eviction does, does not trigger a rebuild. Todo state survives conversation compaction.
 
 ### Optional task information
@@ -247,6 +249,8 @@ These are the defaults: results exceeding 80,000 characters are eligible, and th
 Conversation compaction addresses repeated rounds of work. Its lightweight passes first truncate old tool arguments when configured and prune sufficiently large aggregates of older tool output. If the remaining history meets the message or token trigger, it summarizes a prefix and keeps a recent tail, preserving tool-call/result boundaries. The built-in summarizer keeps the latest user input verbatim before the retained tool steps even when those steps fill the configured tail.
 
 Tool-result pruning also shortens only text, keeping non-text blocks and retained text in their original order. Each result shares one head/tail text allowance and keeps its tool-call ID, tool name, metadata, state, and execution details. Pruning does not create a recovery file for each result; use Session Log to retrieve the original evidence when enabled. Retained media still counts toward the final request budget.
+
+For image-heavy sessions, set `CompactionConfig.builder().maxImages(4)` to keep the four newest images inline across messages and tool results. During request preparation, older inline Base64 images are saved under `large_tool_results/context-images/` in the scoped workspace and replaced with text pointing to their files. Images backed by URLs or provider IDs are not fetched; excess images of these types, or images on a middleware without a filesystem, are replaced by a notice without a path. If decoding or uploading any image fails, no image replacements are applied for that turn. Normal compaction still runs on the original messages when its threshold is reached. The default, `maxImages(0)`, leaves the count unlimited.
 
 Argument truncation preserves message IDs, timestamps, metadata and usage, as well as tool-call metadata and execution state. When formatting requests, raw argument JSON is regenerated from the truncated input. Provider server-tool calls are left unchanged because their provider-owned replay metadata may be authoritative.
 

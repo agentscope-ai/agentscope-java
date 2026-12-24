@@ -124,6 +124,8 @@ toolkit.registerTool(new SimpleTools());
 | `dangerousFiles` / `dangerousDirectories` | `String[]` | 追加自定义危险路径列表 |
 | `converter` | `Class<? extends ToolResultConverter>` | 自定义返回值到 `ToolResultBlock` 的转换器 |
 
+[CodingAgent 示例](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/agents/agentscope-codingagent/README_zh.md) 通过 `@Tool` 注册了自定义工具 `fetch_url`，默认使用 HTTP 抓取网页。要渲染依赖 JavaScript 的公开网页，请在启动示例前将 `CODING_MOLI_PATH` 设为 Moli 可执行文件的绝对路径。Moli 在会话沙箱外的应用主机上运行。
+
 ### 自定义 Tool（继承 `ToolBase`）
 
 需要自定义权限策略、外部执行或更复杂的 schema 时，继承 `ToolBase`：

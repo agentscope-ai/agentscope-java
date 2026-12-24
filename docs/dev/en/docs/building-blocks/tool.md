@@ -124,6 +124,8 @@ Common `@Tool` attributes:
 | `dangerousFiles` / `dangerousDirectories` | `String[]` | Append custom dangerous paths |
 | `converter` | `Class<? extends ToolResultConverter>` | Custom conversion of return values into `ToolResultBlock` |
 
+The [CodingAgent example](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/agents/agentscope-codingagent/README.md) registers `fetch_url` as a custom `@Tool`. It uses HTTP by default. To render public pages that rely on JavaScript, set `CODING_MOLI_PATH` to the absolute path of the Moli executable before starting the example. Moli runs on the application host, outside the session sandbox.
+
 ### Custom tools (extending `ToolBase`)
 
 When you need a custom permission policy, external execution, or a more complex schema, extend `ToolBase`:
