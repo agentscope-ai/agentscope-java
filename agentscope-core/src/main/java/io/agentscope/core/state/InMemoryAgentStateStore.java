@@ -22,6 +22,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 
 /**
  * In-memory implementation of the {@link AgentStateStore} interface.
@@ -53,8 +54,7 @@ public class InMemoryAgentStateStore implements AgentStateStore {
 
     @Override
     public void save(String userId, String sessionId, String key, State value) {
-        SessionData data = lookupOrCreate(userId, sessionId);
-        data.setSingleState(key, value);
+        updateSession(userId, sessionId, true, data -> data.setSingleState(key, value));
     }
 
     @Override
@@ -89,29 +89,24 @@ public class InMemoryAgentStateStore implements AgentStateStore {
     @Override
     public long saveIfVersion(
             String userId, String sessionId, String key, State value, long expectedVersion) {
-        if (expectedVersion == UNVERSIONED) {
-            // Write and version read in one synchronized section — save() plus a separate
-            // lookup could leak a concurrent writer's version when one instance is shared.
-            // Does not delegate to the overridable save() (mirrors JDBC #3220).
-            SessionData data = lookupOrCreate(userId, sessionId);
-            return data.setSingleStateReturningVersion(key, value);
-        }
-        SessionData data =
-                expectedVersion == 0L
-                        ? lookupOrCreate(userId, sessionId)
-                        : lookup(userId, sessionId);
-        if (data == null) {
-            // lookup skips session ID validation when the user has no bucket.
-            requireSessionId(sessionId);
-            return UNVERSIONED;
-        }
-        return data.casSingleState(key, value, expectedVersion);
+        boolean create = expectedVersion == UNVERSIONED || expectedVersion == 0L;
+        long[] version = {UNVERSIONED};
+        updateSession(
+                userId,
+                sessionId,
+                create,
+                data ->
+                        version[0] =
+                                expectedVersion == UNVERSIONED
+                                        ? data.setSingleStateReturningVersion(key, value)
+                                        : data.casSingleState(key, value, expectedVersion));
+        return version[0];
     }
 
     @Override
     public void save(String userId, String sessionId, String key, List<? extends State> values) {
-        SessionData data = lookupOrCreate(userId, sessionId);
-        data.setListState(key, values);
+        List<State> snapshot = List.copyOf(values);
+        updateSession(userId, sessionId, true, data -> data.setListState(key, snapshot));
     }
 
     @Override
@@ -167,9 +162,14 @@ public class InMemoryAgentStateStore implements AgentStateStore {
 
     @Override
     public void delete(String userId, String sessionId, String key) {
-        SessionData data = lookup(userId, sessionId);
-        if (data != null) {
-            data.removeSingleState(key);
+        Map<String, SessionData> userBucket = users.get(normalizeUser(userId));
+        if (userBucket != null) {
+            userBucket.computeIfPresent(
+                    requireSessionId(sessionId),
+                    (id, data) -> {
+                        data.removeSingleState(key);
+                        return data.isEmpty() ? null : data;
+                    });
         }
     }
 
@@ -192,9 +192,29 @@ public class InMemoryAgentStateStore implements AgentStateStore {
         users.clear();
     }
 
-    private SessionData lookupOrCreate(String userId, String sessionId) {
-        return users.computeIfAbsent(normalizeUser(userId), u -> new ConcurrentHashMap<>())
-                .computeIfAbsent(requireSessionId(sessionId), s -> new SessionData());
+    // Mutate under the same map key as deletion so a writer cannot retain a pruned session.
+    private void updateSession(
+            String userId, String sessionId, boolean create, Consumer<SessionData> update) {
+        String id = requireSessionId(sessionId);
+        String user = normalizeUser(userId);
+        Map<String, SessionData> userBucket =
+                create
+                        ? users.computeIfAbsent(user, u -> new ConcurrentHashMap<>())
+                        : users.get(user);
+        if (userBucket != null) {
+            userBucket.compute(
+                    id,
+                    (ignored, data) -> {
+                        if (data == null) {
+                            if (!create) {
+                                return null;
+                            }
+                            data = new SessionData();
+                        }
+                        update.accept(data);
+                        return data;
+                    });
+        }
     }
 
     private SessionData lookup(String userId, String sessionId) {
@@ -264,8 +284,12 @@ public class InMemoryAgentStateStore implements AgentStateStore {
             singleStates.remove(key);
         }
 
-        void setListState(String key, List<? extends State> values) {
-            listStates.put(key, List.copyOf(values));
+        boolean isEmpty() {
+            return singleStates.isEmpty() && listStates.isEmpty();
+        }
+
+        void setListState(String key, List<State> values) {
+            listStates.put(key, values);
         }
 
         List<? extends State> getListState(String key) {
