@@ -142,7 +142,7 @@ The agent installs the Core runtime loader on its own Toolkit or reuses an exist
 
 The task fails before reading any repository or calling the model if the loader is routed externally, belongs to any group (even an active one), or has a preset for either argument. A static `SkillHook`, a static `SkillBox` loader, or a custom tool with the same name (including one supplied by a Hook) also causes this failure. Remove conflicting registrations or rename the custom tool.
 
-A repository read failure is logged as a warning and skipped, so a task may still complete without a Skill prompt. Scheduled calls carry no caller user or session context, and all skills returned by a repository are visible by default. `SkillFilter`, `dynamicSkillsEnabled`, and `skillCodeExecutionEnabled` retain their `ReActAgent` defaults.
+A repository read failure is logged as a warning and skipped, so a task may still complete without a Skill prompt. Scheduled calls carry no caller user or session context. A context-scoped repository serves its request-bound catalog on every execution; a plain repository is served only through an explicit `SkillFilter.only(...)` selection, which the scheduler does not set, so serve scheduled skills from a context-scoped repository. `SkillFilter`, `dynamicSkillsEnabled`, and `skillCodeExecutionEnabled` retain their `ReActAgent` defaults.
 
 > **Note**: After registration, you need to configure the Agent's scheduling strategy (CRON expression, execution frequency, etc.) in the XXL-Job admin console. The Agent name `MyScheduledAgent` will be displayed as the JobHandler name in the console.
 

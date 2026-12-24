@@ -45,7 +45,6 @@ import io.agentscope.core.skill.AgentSkill;
 import io.agentscope.core.skill.DynamicSkillMiddleware;
 import io.agentscope.core.skill.SkillBox;
 import io.agentscope.core.skill.SkillHook;
-import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.RuntimeContextSkillRepository;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.Toolkit;
@@ -190,14 +189,16 @@ class BaseScheduleAgentTaskTest {
         CapturingModel model = new CapturingModel();
         ModelConfig modelConfig = mock(ModelConfig.class);
         when(modelConfig.createModel()).thenReturn(model);
-        AgentSkillRepository repository = mock(AgentSkillRepository.class);
+        // Plain repositories are served only by explicit selection; the context-scoped
+        // request-bound read is the serving path under the version contract.
+        RuntimeContextSkillRepository repository = mock(RuntimeContextSkillRepository.class);
         AgentSkill skill =
                 new AgentSkill(
                         "scheduled-skill",
                         "SCHEDULED_SKILL_MARKER",
                         "# Scheduled skill instructions",
                         null);
-        when(repository.getAllSkills()).thenReturn(List.of(skill));
+        when(repository.getAllSkills(any(RuntimeContext.class))).thenReturn(List.of(skill));
         RuntimeAgentConfig config =
                 RuntimeAgentConfig.builder()
                         .name("SkillAgent")
@@ -215,7 +216,7 @@ class BaseScheduleAgentTaskTest {
         assertNotNull(second);
         assertEquals("ok", first.getTextContent());
         assertEquals("ok", second.getTextContent());
-        verify(repository, atLeast(2)).getAllSkills();
+        verify(repository, atLeast(2)).getAllSkills(any(RuntimeContext.class));
         assertEquals(2, model.inputs.size());
         for (int i = 0; i < model.inputs.size(); i++) {
             assertTrue(
@@ -230,8 +231,10 @@ class BaseScheduleAgentTaskTest {
             CapturingModel model, Toolkit toolkit, List<Hook> hooks) {
         ModelConfig modelConfig = mock(ModelConfig.class);
         when(modelConfig.createModel()).thenReturn(model);
-        AgentSkillRepository repository = mock(AgentSkillRepository.class);
-        when(repository.getAllSkills())
+        // Plain repositories are served only by explicit selection; the context-scoped
+        // request-bound read is the serving path under the version contract.
+        RuntimeContextSkillRepository repository = mock(RuntimeContextSkillRepository.class);
+        when(repository.getAllSkills(any(RuntimeContext.class)))
                 .thenReturn(
                         List.of(
                                 new AgentSkill(
