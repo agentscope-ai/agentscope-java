@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -150,6 +151,10 @@ class WorkspaceContextMiddlewareMemoryPromptTest {
                 "the dropped middle must not reappear");
         assertTrue(memory.contains("memory truncated"));
         assertTrue(memory.startsWith("# Long-term memory"), "head structure is preserved");
+        var window = rc.get(WorkspaceContextMiddleware.MemoryWindow.class);
+        assertNotNull(window);
+        assertTrue(window.headChars() > 0);
+        assertTrue(window.tailChars() > 0);
         assertTrue(
                 memory.length() <= maxTokens * 4,
                 "the block stays within the char budget it was given");
@@ -160,7 +165,11 @@ class WorkspaceContextMiddlewareMemoryPromptTest {
         Files.writeString(workspace.resolve("MEMORY.md"), "# Memory\n\nprefers tabs\n");
         var wm = track(new WorkspaceManager(workspace));
         var rc = RuntimeContext.empty();
+        rc.put(
+                WorkspaceContextMiddleware.MemoryWindow.class,
+                new WorkspaceContextMiddleware.MemoryWindow(0, 4));
         new WorkspaceContextMiddleware(wm, 300).onSystemPrompt(null, rc, "BASE").block();
+        assertNull(rc.get(WorkspaceContextMiddleware.MemoryWindow.class));
 
         String memory =
                 rc.get(WorkspaceContextMaterials.class).items().stream()
@@ -177,16 +186,24 @@ class WorkspaceContextMiddlewareMemoryPromptTest {
     void budgetBelowNoticeLengthStillKeepsTheNewestTail() throws Exception {
         var wm = track(new WorkspaceManager(workspace));
         var mw = new WorkspaceContextMiddleware(wm, 8000);
-        var truncate =
-                WorkspaceContextMiddleware.class.getDeclaredMethod(
-                        "truncateToTokenBudget", String.class, int.class);
-        truncate.setAccessible(true);
-
+        var rc = RuntimeContext.empty();
         String text = "old-entry ".repeat(200) + "NEWEST";
-        String out = (String) truncate.invoke(mw, text, 4);
-
+        String out = mw.truncateToTokenBudget(rc, text, 4);
+        assertEquals(
+                new WorkspaceContextMiddleware.MemoryWindow(0, 16),
+                rc.get(WorkspaceContextMiddleware.MemoryWindow.class));
         assertEquals(16, out.length());
         assertTrue(out.endsWith("NEWEST"));
+    }
+
+    @Test
+    void tailProjectionDoesNotSplitSurrogatePairs() {
+        var mw = new WorkspaceContextMiddleware(track(new WorkspaceManager(workspace)));
+        var rc = RuntimeContext.empty();
+        assertEquals("abc", mw.truncateToTokenBudget(rc, "old😀abc", 1));
+        assertEquals(
+                new WorkspaceContextMiddleware.MemoryWindow(0, 3),
+                rc.get(WorkspaceContextMiddleware.MemoryWindow.class));
     }
 
     @Test

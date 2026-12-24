@@ -23,9 +23,9 @@ import java.util.Objects;
 
 /**
  * Unified configuration for the long-term memory pipeline (flush + consolidation +
- * maintenance). Pair with {@link CompactionConfig} for the in-context summarization pipeline.
+ * maintenance + optional retrieval). Pair with {@link CompactionConfig} for the in-context summarization pipeline.
  *
- * <p>The harness has three LLM-driven memory operations, each with its own prompt and
+ * <p>The harness has four LLM-driven memory operations, each with its own prompt and
  * triggering rules:
  *
  * <ol>
@@ -40,6 +40,8 @@ import java.util.Objects;
  *   <li><b>Compaction summary</b> — distills the conversation prefix into one summary
  *       message before reasoning. Prompt lives on {@link CompactionConfig#getSummaryPrompt()};
  *       configure via {@code .compaction(CompactionConfig...)} rather than here.</li>
+ *   <li><b>Retrieval</b> — optionally selects relevant memory excerpts for a single
+ *       reasoning request. See {@link #retrievalEnabled()}.</li>
  * </ol>
  *
  * <p>Flush and consolidation use independent throttle windows. A throttled policy allows the
@@ -145,6 +147,12 @@ public final class MemoryConfig {
     }
 
     private final Model model;
+    private final boolean retrievalEnabled;
+    private final Model retrievalModel;
+    private final int retrievalMaxFiles;
+    private final int retrievalMaxSelectedFiles;
+    private final int retrievalMaxFileChars;
+    private final int retrievalMaxDescriptorChars;
     private final String flushPrompt;
     private final String consolidationPrompt;
     private final int consolidationMaxTokens;
@@ -154,6 +162,12 @@ public final class MemoryConfig {
 
     private MemoryConfig(Builder b) {
         this.model = b.model;
+        this.retrievalEnabled = b.retrievalEnabled;
+        this.retrievalModel = b.retrievalModel;
+        this.retrievalMaxFiles = b.retrievalMaxFiles;
+        this.retrievalMaxSelectedFiles = b.retrievalMaxSelectedFiles;
+        this.retrievalMaxFileChars = b.retrievalMaxFileChars;
+        this.retrievalMaxDescriptorChars = b.retrievalMaxDescriptorChars;
         this.flushPrompt = b.flushPrompt;
         this.consolidationPrompt = b.consolidationPrompt;
         this.consolidationMaxTokens = b.consolidationMaxTokens;
@@ -163,11 +177,41 @@ public final class MemoryConfig {
     }
 
     /**
-     * Optional model override for memory operations (flush + consolidation).
+     * Model for flush and consolidation, and the fallback for retrieval.
      * {@code null} means use the agent's primary model.
      */
     public Model model() {
         return model;
+    }
+
+    /** Whether to select relevant memories asynchronously for each reply. */
+    public boolean retrievalEnabled() {
+        return retrievalEnabled;
+    }
+
+    /** Dedicated selector. Defaults to the memory model, then the current turn model. */
+    public Model retrievalModel() {
+        return retrievalModel;
+    }
+
+    /** Maximum manifest entries, starting with MEMORY.md and then newest ledgers. */
+    public int retrievalMaxFiles() {
+        return retrievalMaxFiles;
+    }
+
+    /** Maximum distinct files to recall, from 1 to 5. */
+    public int retrievalMaxSelectedFiles() {
+        return retrievalMaxSelectedFiles;
+    }
+
+    /** Maximum excerpt length per file in UTF-16 code units. */
+    public int retrievalMaxFileChars() {
+        return retrievalMaxFileChars;
+    }
+
+    /** Maximum descriptor length per manifest entry in UTF-16 code units. */
+    public int retrievalMaxDescriptorChars() {
+        return retrievalMaxDescriptorChars;
     }
 
     /**
@@ -222,6 +266,12 @@ public final class MemoryConfig {
     public static final class Builder {
 
         private Model model = null;
+        private boolean retrievalEnabled = false;
+        private Model retrievalModel = null;
+        private int retrievalMaxFiles = 30;
+        private int retrievalMaxSelectedFiles = 5;
+        private int retrievalMaxFileChars = 4000;
+        private int retrievalMaxDescriptorChars = 200;
         private String flushPrompt = null;
         private String consolidationPrompt = null;
         private int consolidationMaxTokens = DEFAULT_CONSOLIDATION_MAX_TOKENS;
@@ -248,6 +298,60 @@ public final class MemoryConfig {
          */
         public Builder model(String modelId) {
             this.model = ModelRegistry.resolve(modelId);
+            return this;
+        }
+
+        /** Whether to select relevant memories asynchronously for each reply. */
+        public Builder retrievalEnabled(boolean value) {
+            this.retrievalEnabled = value;
+            return this;
+        }
+
+        /** Dedicated selector. Defaults to the memory model, then the current turn model. */
+        public Builder retrievalModel(Model value) {
+            this.retrievalModel = value;
+            return this;
+        }
+
+        /** Resolves the selector through the same registry as {@link #model(String)}. */
+        public Builder retrievalModel(String modelId) {
+            return retrievalModel(ModelRegistry.resolve(modelId));
+        }
+
+        /** Maximum manifest entries, starting with MEMORY.md and then newest ledgers. */
+        public Builder retrievalMaxFiles(int value) {
+            if (value < 1) {
+                throw new IllegalArgumentException("retrievalMaxFiles must be positive");
+            }
+            this.retrievalMaxFiles = value;
+            return this;
+        }
+
+        /** Maximum distinct files to recall, from 1 to 5. */
+        public Builder retrievalMaxSelectedFiles(int value) {
+            if (value < 1 || value > 5) {
+                throw new IllegalArgumentException(
+                        "retrievalMaxSelectedFiles must be between 1 and 5");
+            }
+            this.retrievalMaxSelectedFiles = value;
+            return this;
+        }
+
+        /** Maximum excerpt length per file in UTF-16 code units. */
+        public Builder retrievalMaxFileChars(int value) {
+            if (value < 1) {
+                throw new IllegalArgumentException("retrievalMaxFileChars must be positive");
+            }
+            this.retrievalMaxFileChars = value;
+            return this;
+        }
+
+        /** Maximum descriptor length per manifest entry in UTF-16 code units. */
+        public Builder retrievalMaxDescriptorChars(int value) {
+            if (value < 1) {
+                throw new IllegalArgumentException("retrievalMaxDescriptorChars must be positive");
+            }
+            this.retrievalMaxDescriptorChars = value;
             return this;
         }
 

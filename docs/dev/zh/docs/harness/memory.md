@@ -19,17 +19,18 @@ en_link: /dev/en/docs/harness/memory
 
 **长期记忆默认关闭。** 不调用 `.enableLongTermMemory()`（或显式传入 `.memory(MemoryConfig)`）时，Harness 不注册任何 `memory_*` 工具、不跑 flush / consolidation，也不注入 `MEMORY.md`。原生 Thread 日志（`thread_search` / `thread_history` / `thread_list`）与这个开关无关，只要启用日志就照常可用。
 
-## 三处 LLM 调用的全景
+## 记忆相关的模型调用
 
-记忆管线里有 **三处独立的 LLM 调用**，每一处都有自己的 prompt 和触发时机。这是定制时最容易混淆的地方：
+记忆提取、合并和上下文压缩分别有自己的触发条件。还可以按需开启第四项操作，即异步检索。
 
 | # | 操作 | 写入目标 | Prompt 默认值 | 定制入口 |
 |---|------|----------|---------------|----------|
 | 1 | **Flush** —— 从对话窗口抽取长期事实 | `memory/YYYY-MM-DD.md`（追加） | `MemoryFlushManager.DEFAULT_FLUSH_PROMPT` | `MemoryConfig.builder().flushPrompt(...)` |
 | 2 | **Consolidation** —— 把每日流水账合并到 `MEMORY.md` | `MEMORY.md`（整体重写） | `MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT` | `MemoryConfig.builder().consolidationPrompt(...)` |
 | 3 | **Compaction summary** —— 把对话前缀蒸馏成一条摘要消息 | 注入到当前上下文 | `CompactionConfig.DEFAULT_SUMMARY_PROMPT` | `CompactionConfig.builder().summaryPrompt(...)` |
+| 4 | **Retrieval** —— 筛选相关记忆摘录 | 仅用于一次推理请求 | 内置文件筛选提示词 | `MemoryConfig.builder().retrievalEnabled(true)` |
 
-前两个是"沉淀长期记忆"，由 `MemoryConfig` 管；第三个是"压缩当下上下文"，由 `CompactionConfig` 管。三处 LLM 调用默认共享 agent 主模型，但 `MemoryConfig` 和 `CompactionConfig` 各自支持 `.model(...)` 覆盖，允许用更轻量的模型执行这些辅助操作。
+记忆提取、合并和检索使用 `MemoryConfig`，上下文压缩使用 `CompactionConfig`。两者都支持通过 `.model(...)` 指定模型。可用 `.retrievalModel(...)` 单独指定筛选模型。
 
 ## 两层记忆是怎么工作的
 
@@ -48,7 +49,7 @@ graph LR
 要点：
 
 - 第一层只追加，不去重；第二层周期性整体重写；**两层互不覆盖**。
-- 第二层永远是 LLM 注入提示的来源；第一层等待被合并。
+- 默认只注入第二层。开启异步检索后，尚未合并的每日记录也能参与本轮推理。
 - 原生 Thread 日志 已记录完整消息与执行事实；压缩只改变模型工作上下文，历史由 `thread_history` / `thread_search` 读取，不再重复落盘。
 
 ## Flush 的三个触发点
@@ -209,7 +210,27 @@ HarnessAgent.builder()
 
 `model(String)` 走 `ModelRegistry.resolve()`，也可以传 `Model` 实例。不设则 fallback 到 agent 主模型。
 
-### `MemoryConfig` 字段速查
+## 异步检索长期记忆
+
+开启后，Harness 可以在回复过程中并行筛选相关记忆。有用户文本且记忆文件有内容时，每轮最多增加一次模型调用。筛选模型会收到用户文本的末尾部分（最多 4,000 个 UTF-16 代码单元）、日期和文件描述，请选择适合处理这些数据的模型。筛选模型的输出上限为 512 个 token，建议使用能生成简短 JSON 的轻量模型。
+
+```java
+.memory(MemoryConfig.builder()
+    .retrievalEnabled(true)
+    .retrievalModel("openai:gpt-4.1-mini")
+    .retrievalMaxSelectedFiles(3)
+    .build())
+```
+
+Harness 在当前工作区的隔离范围内优先考虑 `MEMORY.md`，再按日期从新到旧列出每日记录。模型只能从清单中选择文件。每日记录取文件末尾，并标明记录日期和今天的日期。
+
+工作区上下文已包含完整的 `MEMORY.md` 时，Harness 会跳过该文件。如果工作区截断了文件，检索会从省略部分的开头提取内容，长度受 `retrievalMaxFileChars` 限制。如果工作区保留的文字与当前文件不再匹配，检索会从当前文件开头提取内容。
+
+筛选完成后的第一次推理可以收到这些参考资料，每轮最多注入一次。摘录不会写入对话历史，也不会参与压缩摘要或记忆提取。主回复无需等待检索。上下文预算不足、筛选失败或回复先结束时，可以跳过摘录。回复结束或关闭 Agent 时会取消未完成的检索。
+
+调用 `disableWorkspaceContext()`、`disableMemoryHooks()` 或 `disableMemoryTools()` 都会关闭自动检索。框架创建的通用子代理和声明式本地子代理都会继承这些开关，以及父代理的文件系统隔离范围。使用 `IsolationScope.SESSION` 时，同一用户的不同会话也会分别检索各自的记忆。单独关闭工作区上下文时，仍可手动调用记忆工具。
+
+## `MemoryConfig` 字段速查
 
 | 字段 | 默认 | 作用 |
 |------|------|------|
@@ -220,6 +241,12 @@ HarnessAgent.builder()
 | `consolidationMinGap` | `30 min` | 后台维护运行间隔；第一次符合条件的 call 立即放行 |
 | `dailyFileRetentionDays` | `90` | 多少天后把日流水账归档到 `memory/archive/` |
 | `flushTrigger` | `FlushTrigger.always()` | `ALWAYS` / `NEVER` / `THROTTLED(Duration)` |
+| `retrievalEnabled` | `false` | 开启异步筛选 |
+| `retrievalModel` | `null` | 筛选模型实例或模型 ID。未设置时，依次使用记忆模型、本轮主模型 |
+| `retrievalMaxFiles` | `30` | 候选文件数上限，包含 `MEMORY.md` |
+| `retrievalMaxSelectedFiles` | `5` | 去重后最多选取的文件数（1–5） |
+| `retrievalMaxFileChars` | `4_000` | 单个文件摘录的 UTF-16 代码单元上限 |
+| `retrievalMaxDescriptorChars` | `200` | 单个文件描述的 UTF-16 代码单元上限 |
 
 ## 大工具结果卸载
 

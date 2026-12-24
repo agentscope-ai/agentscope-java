@@ -32,6 +32,7 @@ import io.agentscope.core.middleware.TaskContextProjection;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.memory.MemoryRetrievalMiddleware;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
 import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
 import java.nio.charset.StandardCharsets;
@@ -53,6 +54,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+import reactor.util.context.ContextView;
 
 /** Single final request compiler. Instance is stateless and safe to share between sessions. */
 public final class HarnessContextBuilder implements ModelRequestPreparer {
@@ -164,7 +166,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                             RuntimeContext rc = context == null ? RuntimeContext.empty() : context;
                             String key = ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + callId;
                             rc.put(key, null);
-                            return Mono.defer(() -> compile(agent, rc, input, callId, purpose))
+                            return Mono.deferContextual(
+                                            view ->
+                                                    compile(
+                                                            agent, rc, input, callId, purpose,
+                                                            view))
                                     .doOnSuccess(ignored -> observe((ContextManifest) rc.get(key)))
                                     .doOnError(
                                             error -> {
@@ -205,7 +211,12 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     private Mono<ModelCallInput> compile(
-            Agent agent, RuntimeContext rc, ModelCallInput input, String callId, Purpose purpose) {
+            Agent agent,
+            RuntimeContext rc,
+            ModelCallInput input,
+            String callId,
+            Purpose purpose,
+            ContextView view) {
         AgentState state = RuntimeContext.resolveAgentState(rc, agent);
         List<Msg> original = state == null ? List.of() : List.copyOf(state.contextMutable());
         ProjectionSnapshot snapshot =
@@ -236,6 +247,16 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     throw new IllegalArgumentException(
                                             "Duplicate context source: " + item.sourceId());
                             }
+                            ContextItem recall = null;
+                            if (purpose == Purpose.REASONING) {
+                                recall =
+                                        MemoryRetrievalMiddleware.take(agent, view)
+                                                .filter(
+                                                        item ->
+                                                                !sourceIds.contains(
+                                                                        item.sourceId()))
+                                                .orElse(null);
+                            }
                             return compileSnapshot(
                                     agent,
                                     rc,
@@ -246,6 +267,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     snapshot,
                                     original,
                                     selected,
+                                    recall,
                                     new ArrayList<>(collected.transforms()));
                         });
     }
@@ -260,8 +282,10 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             ProjectionSnapshot snapshot,
             List<Msg> original,
             List<ContextItem> selected,
+            ContextItem recall,
             List<String> transforms) {
         List<Msg> history = original;
+        if (recall != null) selected.add(recall);
         if (purpose != Purpose.REASONING) {
             selected.removeIf(item -> item.placement() != ContextItem.Placement.SYSTEM);
         }
@@ -285,7 +309,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         }
         long limit = inputLimit(current);
         if (purpose == Purpose.REASONING) {
-            List<String> order = List.copyOf(selectionPolicy.omissionOrder(List.copyOf(selected)));
+            var order = new ArrayList<>(selectionPolicy.omissionOrder(List.copyOf(selected)));
+            // A policy written before retrieval may only name its own sources.
+            if (recall != null && !order.contains(recall.sourceId())) {
+                order.add(0, recall.sourceId());
+            }
             Map<String, ContextItem> byId = new LinkedHashMap<>();
             selected.forEach(item -> byId.put(item.sourceId(), item));
             Set<String> seen = new HashSet<>();

@@ -17,6 +17,7 @@ package io.agentscope.harness.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
@@ -36,15 +37,23 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionRule;
+import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
+import io.agentscope.harness.agent.example.support.InMemorySandboxFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
+import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
+import io.agentscope.harness.agent.memory.MemoryConfig;
+import io.agentscope.harness.agent.memory.MemoryRetrievalMiddleware;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.middleware.InboxMiddleware;
+import io.agentscope.harness.agent.middleware.WorkspaceContextMiddleware;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.TaskRunSpec;
 import io.agentscope.harness.agent.tool.WaitAsyncResultsTool;
@@ -718,6 +727,88 @@ class HarnessContextRegressionTest {
                 assertEquals(!disabled, requested.contains("thread_history"));
                 assertEquals(memory && !disabled, requested.contains("memory_search"));
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void localSubagentsInheritWorkspaceAndRetrievalSettings(boolean disabled) {
+        var builder =
+                HarnessAgent.builder()
+                        .model(new MockModel("ok"))
+                        .workspace(workspace)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .disableDefaultWorkspaceSkills()
+                        .memory(MemoryConfig.builder().retrievalEnabled(true).build());
+        if (disabled) builder.disableWorkspaceContext();
+        var declaration =
+                SubagentDeclaration.builder()
+                        .name("worker")
+                        .description("worker")
+                        .inlineAgentsBody("work")
+                        .build();
+        var general =
+                HarnessAgentBuilderSupport.buildGeneralPurposeFactory(builder, workspace, null);
+        var declared =
+                HarnessAgentBuilderSupport.buildDeclaredFactory(
+                        builder, declaration, workspace, null);
+        for (var factory : List.of(general, declared)) {
+            try (var child = (HarnessAgent) factory.create(RuntimeContext.empty())) {
+                var hooks = child.getDelegate().getMiddlewares();
+                assertEquals(
+                        !disabled,
+                        hooks.stream().anyMatch(WorkspaceContextMiddleware.class::isInstance));
+                assertEquals(
+                        !disabled,
+                        hooks.stream().anyMatch(MemoryRetrievalMiddleware.class::isInstance));
+                assertTrue(child.getToolkit().getToolNames().contains("memory_search"));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"general,false", "SHARED,false", "ISOLATED,false", "general,true", "SHARED,true"})
+    void subagentsKeepSessionScopedMemory(String mode, boolean sharedSandbox) {
+        var builder =
+                HarnessAgent.builder()
+                        .model(new MockModel("ok"))
+                        .workspace(workspace)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .journalEnabled(false)
+                        .disableDefaultWorkspaceSkills()
+                        .memory(MemoryConfig.builder().retrievalEnabled(true).build());
+        var sandbox = sharedSandbox ? new SandboxBackedFilesystem() : null;
+        if (sharedSandbox) {
+            builder.filesystem(
+                    new InMemorySandboxFilesystemSpec().isolationScope(IsolationScope.SESSION));
+        } else {
+            builder.filesystem(new LocalFilesystemSpec().isolationScope(IsolationScope.SESSION));
+        }
+        var factory =
+                mode.equals("general")
+                        ? HarnessAgentBuilderSupport.buildGeneralPurposeFactory(
+                                builder, workspace, sandbox)
+                        : HarnessAgentBuilderSupport.buildDeclaredFactory(
+                                builder,
+                                SubagentDeclaration.builder()
+                                        .name("worker")
+                                        .description("worker")
+                                        .workspaceMode(WorkspaceMode.valueOf(mode))
+                                        .inlineAgentsBody("work")
+                                        .build(),
+                                workspace,
+                                sandbox);
+        var first = RuntimeContext.builder().userId("alice").sessionId("first").build();
+        var second = RuntimeContext.builder().userId("alice").sessionId("second").build();
+        try (var child = (HarnessAgent) factory.create(first)) {
+            var memory = child.getWorkspaceManager();
+            if (sharedSandbox) assertSame(sandbox, memory.getFilesystem());
+            String path = "memory/2026-06-01.md";
+            memory.writeMemoryFileUtf8(first, path, "first only");
+            assertTrue(memory.listMemoryFilePaths(first).contains(path));
+            assertFalse(memory.listMemoryFilePaths(second).contains(path));
+            assertEquals("", memory.readMemoryFileUtf8(second, path));
         }
     }
 

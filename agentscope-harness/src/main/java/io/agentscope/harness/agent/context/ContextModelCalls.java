@@ -22,6 +22,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.middleware.ModelRequestPreparer;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import java.util.List;
 import java.util.UUID;
@@ -32,26 +33,41 @@ public final class ContextModelCalls {
     private ContextModelCalls() {}
 
     public static Flux<ChatResponse> auxiliary(Model model, List<Msg> messages) {
+        return auxiliary(model, messages, null, false);
+    }
+
+    public static Flux<ChatResponse> retrieval(
+            Model model, List<Msg> messages, GenerateOptions options) {
+        return auxiliary(model, messages, options, true);
+    }
+
+    private static Flux<ChatResponse> auxiliary(
+            Model model, List<Msg> messages, GenerateOptions options, boolean retrieval) {
         return Flux.deferContextual(
-                subscriber ->
-                        new HarnessContextBuilder(ContextPolicy.defaults(), null, null)
-                                .prepare(
-                                        null,
-                                        RuntimeContext.empty(),
-                                        new ModelCallInput(messages, List.of(), null, model),
-                                        UUID.randomUUID().toString(),
-                                        ModelRequestPreparer.Purpose.SUMMARY)
-                                .flatMapMany(
-                                        input ->
-                                                RecordedModels.wrap(
-                                                        input.model(),
-                                                        subscriber.getOrDefault(
-                                                                AgentBase.RUNTIME_CONTEXT_KEY,
-                                                                RuntimeContext.empty()),
-                                                        "SUMMARY")
-                                                        .stream(
-                                                                input.messages(),
-                                                                input.tools(),
-                                                                input.options())));
+                subscriber -> {
+                    var rc =
+                            subscriber.getOrDefault(
+                                    AgentBase.RUNTIME_CONTEXT_KEY, RuntimeContext.empty());
+                    return new HarnessContextBuilder(ContextPolicy.defaults(), null, null)
+                            .prepare(
+                                    null,
+                                    RuntimeContext.empty(),
+                                    new ModelCallInput(messages, List.of(), options, model),
+                                    UUID.randomUUID().toString(),
+                                    ModelRequestPreparer.Purpose.SUMMARY)
+                            .flatMapMany(
+                                    input -> {
+                                        Model recorded =
+                                                retrieval
+                                                        ? RecordedModels.wrapBackground(
+                                                                input.model(),
+                                                                rc,
+                                                                "MEMORY_RETRIEVAL")
+                                                        : RecordedModels.wrap(
+                                                                input.model(), rc, "SUMMARY");
+                                        return recorded.stream(
+                                                input.messages(), input.tools(), input.options());
+                                    });
+                });
     }
 }
