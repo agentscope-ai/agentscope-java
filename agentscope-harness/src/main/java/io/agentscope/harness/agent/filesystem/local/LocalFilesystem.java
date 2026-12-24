@@ -1331,6 +1331,16 @@ public class LocalFilesystem implements AbstractFilesystem {
             return key;
         }
         String prefix = String.join("/", ns);
+        // Marketplace-staged skills live under `.skills-cache/<scope>/...`, and the stager's
+        // scope segment is already this filesystem's namespace (#3426): re-prefixing would
+        // double it and make staged skill files unreachable through the file tools.
+        if (key.startsWith(
+                io.agentscope.harness.agent.skill.runtime.MarketplaceStager.CACHE_DIR
+                        + "/"
+                        + prefix
+                        + "/")) {
+            return key;
+        }
         return prefix + "/" + key;
     }
 
