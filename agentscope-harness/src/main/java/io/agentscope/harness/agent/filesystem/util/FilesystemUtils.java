@@ -271,6 +271,56 @@ public final class FilesystemUtils {
     }
 
     /**
+     * Resolves the innermost filesystem reachable through delegate-style wrappers. A wrapper that
+     * exposes a public {@code delegate()} accessor or a {@code delegate} field assignable to
+     * {@link AbstractFilesystem} is transparently followed, so capability checks (shell tool
+     * registration, normalizer and shell-policy wiring) classify the wrapped filesystem rather
+     * than the wrapper (#3671). Routing layers are unwrapped through {@link #primaryBackend},
+     * and overlays stay as-is (they already expose their upper layer's capabilities).
+     */
+    public static AbstractFilesystem unwrap(AbstractFilesystem filesystem) {
+        AbstractFilesystem current = filesystem;
+        java.util.Set<Integer> seen = new java.util.HashSet<>();
+        while (seen.add(System.identityHashCode(current))) {
+            AbstractFilesystem next = delegateOf(current);
+            if (next == null) {
+                AbstractFilesystem backend = primaryBackend(current);
+                if (backend == null || backend == current) {
+                    return current;
+                }
+                current = backend;
+                continue;
+            }
+            current = next;
+        }
+        return current;
+    }
+
+    /** Returns the wrapped filesystem, or {@code null} when this is not a delegating wrapper. */
+    private static AbstractFilesystem delegateOf(AbstractFilesystem fs) {
+        try {
+            java.lang.reflect.Method accessor = fs.getClass().getMethod("delegate");
+            if (AbstractFilesystem.class.isAssignableFrom(accessor.getReturnType())) {
+                return (AbstractFilesystem) accessor.invoke(fs);
+            }
+        } catch (NoSuchMethodException ignored) {
+            // fall through to the field convention
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return null;
+        }
+        try {
+            java.lang.reflect.Field field = fs.getClass().getDeclaredField("delegate");
+            if (AbstractFilesystem.class.isAssignableFrom(field.getType())) {
+                field.setAccessible(true);
+                return (AbstractFilesystem) field.get(fs);
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return null;
+        }
+        return null;
+    }
+
+    /**
      * Unwraps routing layers to the filesystem serving unrouted paths. Overlays are returned as-is:
      * one filesystem already exposing its upper layer's capabilities.
      */
