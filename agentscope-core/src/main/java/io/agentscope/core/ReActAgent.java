@@ -150,6 +150,7 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.ConcurrentSessionModificationException;
 import io.agentscope.core.state.ConflictPolicy;
+import io.agentscope.core.state.Task;
 import io.agentscope.core.state.ToolContextState;
 import io.agentscope.core.state.VersionedState;
 import io.agentscope.core.tool.AgentTool;
@@ -334,6 +335,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     private final Map<MiddlewareBase.ExtensionPoint, List<MiddlewareBase>> groupedMiddlewares;
 
     private final boolean enablePendingToolRecovery;
+    private final boolean taskListEnabled;
+    private final int maxIncompleteTaskContinuations;
 
     // ==================== Persistence ====================
 
@@ -408,6 +411,60 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
      */
     private static final String EVENT_SINK_KEY = "io.agentscope.core.ReActAgent.eventSink";
 
+    /**
+     * Call-scoped mutable latch shared between a {@link CallExecution}'s {@code rc} and any
+     * derived tool-execution {@link RuntimeContext} created via {@link
+     * #buildMergedRuntimeContext(RuntimeContext)}. Monotonic within a single call so a suppression
+     * raised by a tool or wrap-up middleware remains in effect for the rest of that call.
+     */
+    private static final class ContinuationSuppression {
+        private final AtomicBoolean suppressed = new AtomicBoolean();
+
+        void suppress() {
+            suppressed.set(true);
+        }
+
+        boolean isSuppressed() {
+            return suppressed.get();
+        }
+    }
+
+    /**
+     * Suppresses automatic incomplete-task continuation nudges for the remainder of the current
+     * agent call. Safe to invoke from middlewares ({@code onAgent}, {@code onReasoning}, {@code
+     * onModelCall}, {@code onActing}) and tools (including when tool execution runs against a
+     * derived {@link RuntimeContext} copy).
+     *
+     * @param ctx the active call's runtime context; ignored when {@code null}
+     */
+    public static void suppressIncompleteTaskContinuation(RuntimeContext ctx) {
+        if (ctx == null) {
+            return;
+        }
+        ContinuationSuppression latch = ctx.get(ContinuationSuppression.class);
+        if (latch != null) {
+            latch.suppress();
+        } else {
+            ContinuationSuppression created = new ContinuationSuppression();
+            created.suppress();
+            ctx.put(ContinuationSuppression.class, created);
+        }
+    }
+
+    private boolean isIncompleteTaskContinuationEnabled() {
+        return maxIncompleteTaskContinuations > 0
+                && (taskListEnabled || toolkit.getTool("todo_write") != null);
+    }
+
+    private static boolean isExecutedToolResult(ToolResultBlock result) {
+        if (result == null || result.getState() == ToolResultState.DENIED) {
+            return false;
+        }
+        Object errorKind = result.getMetadata().get(ToolErrorMetadata.METADATA_ERROR_KIND);
+        return !ToolErrorKind.NOT_FOUND.getValue().equals(errorKind)
+                && !ToolErrorKind.PERMISSION_DENIED.getValue().equals(errorKind);
+    }
+
     /** Synthetic reminder injected when looping back to reasoning for an empty final response. */
     private static final String EMPTY_RESPONSE_REMINDER_TEXT =
             "<system-reminder>Your previous reply had empty content - the full answer was written"
@@ -457,6 +514,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         this.validateStructuredOutput = builder.validateStructuredOutput;
         this.toolExecutionContext = builder.toolExecutionContext;
         this.enablePendingToolRecovery = builder.enablePendingToolRecovery;
+        this.taskListEnabled = builder.taskListEnabled;
+        this.maxIncompleteTaskContinuations = builder.maxIncompleteTaskContinuations;
         List<MiddlewareBase> mws = new ArrayList<>();
         mws.add(new GracefulShutdownMiddleware(shutdownManager));
         mws.addAll(builder.middlewares);
@@ -1232,6 +1291,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             ctx.put(CapabilitySurface.class, surface);
         }
 
+        if (isIncompleteTaskContinuationEnabled()) {
+            ContinuationSuppression latch = ctx.get(ContinuationSuppression.class);
+            if (latch == null) {
+                latch = new ContinuationSuppression();
+                ctx.put(ContinuationSuppression.class, latch);
+            }
+            scope.continuationSuppression = latch;
+        }
+
         scope.systemMsg = null;
         scope.interruption = control.interruption();
         return scope;
@@ -1657,6 +1725,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     turnId,
                                     control.runId());
                     effective.put(ExecutionIdentity.CONTEXT_KEY, identity);
+                    if (isIncompleteTaskContinuationEnabled()) {
+                        effective.put(ContinuationSuppression.class, new ContinuationSuppression());
+                    } else if (effective.get(ContinuationSuppression.class) != null) {
+                        effective.put(ContinuationSuppression.class, null);
+                    }
                     Flux<AgentEvent> events =
                             resolveModelAtEntry(
                                     effective,
@@ -2814,6 +2887,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 "Tool call completed. The result has been presented to the user as the final output"
                         + " of this turn.";
 
+        /** Per-call incomplete-task continuation latch and counters. */
+        ContinuationSuppression continuationSuppression;
+
+        volatile boolean toolsAllowedInRound;
+        volatile boolean actedInCall;
+        volatile int incompleteTaskContinuations;
+        volatile int consecutiveIncompleteTaskContinuations;
+
         /** Native structured-output format set on the per-call scope for native-path calls. */
         ResponseFormat nativeResponseFormat;
 
@@ -3672,6 +3753,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             InvocationRecorder recorder = InvocationRecorder.from(rc);
             if (recorder != null) recorder.step(iter);
             ReasoningContext context = new ReasoningContext(getName());
+            toolsAllowedInRound = false;
 
             return checkInterrupted()
                     .then(
@@ -3908,6 +3990,30 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     }
                                     if (eventMsg == null) {
                                         return Mono.empty();
+                                    }
+                                    IncompleteTaskSummary incompleteSummary =
+                                            incompleteTaskContinuationTarget(eventMsg, iter);
+                                    if (incompleteSummary != null) {
+                                        incompleteTaskContinuations++;
+                                        consecutiveIncompleteTaskContinuations++;
+                                        log.warn(
+                                                "Incomplete task list on text-only stop; nudging"
+                                                        + " continuation (model={}, iter={},"
+                                                        + " nudge={}/{}, inProgress={},"
+                                                        + " pending={})",
+                                                getModel(rc).getModelName(),
+                                                iter,
+                                                incompleteTaskContinuations,
+                                                maxIncompleteTaskContinuations,
+                                                incompleteSummary.inProgressCount(),
+                                                incompleteSummary.pendingCount());
+                                        state.contextMutable().add(eventMsg);
+                                        state.contextMutable()
+                                                .add(
+                                                        buildIncompleteTaskContinuationReminder(
+                                                                incompleteSummary));
+                                        return applied.then(checkInterrupted())
+                                                .thenReturn(new ReasoningStep(iter + 1, false));
                                     }
                                     // The gate consults before the terminal message lands, so a
                                     // replacement is what the session keeps. Native structured
@@ -4167,6 +4273,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 ModelCallInput mci,
                 boolean withToolEvents,
                 String replyId) {
+
+            if (withToolEvents) {
+                toolsAllowedInRound =
+                        mci.tools() != null
+                                && !mci.tools().isEmpty()
+                                && !(mci.options() != null
+                                        && mci.options().getToolChoice()
+                                                instanceof ToolChoice.None);
+            }
 
             ModelCallBlockLifecycle blockLifecycle = new ModelCallBlockLifecycle(replyId);
 
@@ -4957,6 +5072,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                                         new RequireExternalExecutionEvent(
                                                                                                 replyId,
                                                                                                 suspendedCalls));
+                                                                            } else if (results
+                                                                                    .stream()
+                                                                                    .map(
+                                                                                            Map
+                                                                                                            .Entry
+                                                                                                    ::getValue)
+                                                                                    .anyMatch(
+                                                                                            ReActAgent
+                                                                                                    ::isExecutedToolResult)) {
+                                                                                actedInCall = true;
+                                                                                consecutiveIncompleteTaskContinuations =
+                                                                                        0;
                                                                             }
                                                                             sink.complete();
                                                                         },
@@ -6210,6 +6337,95 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             && inlineResultIds.contains(toolCall.getId()));
         }
 
+        private record IncompleteTaskSummary(
+                long inProgressCount, long pendingCount, String activeSubject) {}
+
+        private IncompleteTaskSummary incompleteTaskContinuationTarget(Msg eventMsg, int iter) {
+            if (!isIncompleteTaskContinuationEnabled()) {
+                return null;
+            }
+            if (soTool != null || nativeResponseFormat != null) {
+                return null;
+            }
+            if (interruption.isInterrupted()) {
+                return null;
+            }
+            if (!toolsAllowedInRound) {
+                return null;
+            }
+            if (continuationSuppression != null && continuationSuppression.isSuppressed()) {
+                return null;
+            }
+            if (!actedInCall) {
+                return null;
+            }
+            if (iter + 1 >= maxIters) {
+                return null;
+            }
+            if (consecutiveIncompleteTaskContinuations >= 1
+                    || incompleteTaskContinuations >= maxIncompleteTaskContinuations) {
+                return null;
+            }
+            if (Boolean.TRUE.equals(eventMsg.getMetadata().get("openai.refusal"))) {
+                return null;
+            }
+            long inProgressCount = 0;
+            long pendingCount = 0;
+            boolean hasCompleted = false;
+            String activeSubject = null;
+            for (Task task : state.getTasksContext().snapshot().getTasks()) {
+                switch (task.getState()) {
+                    case PENDING -> pendingCount++;
+                    case IN_PROGRESS -> {
+                        inProgressCount++;
+                        if (activeSubject == null) {
+                            activeSubject = task.getSubject();
+                        }
+                    }
+                    case COMPLETED -> hasCompleted = true;
+                }
+            }
+            if (pendingCount > 0 && (inProgressCount > 0 || hasCompleted)) {
+                return new IncompleteTaskSummary(inProgressCount, pendingCount, activeSubject);
+            }
+            return null;
+        }
+
+        private static Msg buildIncompleteTaskContinuationReminder(IncompleteTaskSummary summary) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("<system-reminder>");
+            sb.append(
+                    "Your previous reply contained no tool calls, but the task list still has"
+                            + " unfinished work");
+            if (summary.activeSubject() != null && !summary.activeSubject().isBlank()) {
+                sb.append(" (in_progress: \"")
+                        .append(summary.activeSubject())
+                        .append("\", pending: ")
+                        .append(summary.pendingCount())
+                        .append(")");
+            } else {
+                sb.append(" (pending: ").append(summary.pendingCount()).append(")");
+            }
+            sb.append(
+                    ". If you only reported interim progress and still have remaining steps, call"
+                            + " the next tool(s) now to continue. If all work is genuinely"
+                            + " finished, or if you are blocked or waiting for user confirmation,"
+                            + " explain clearly in your final answer and stop — do not fabricate"
+                            + " tool outputs or bypass required user confirmations.");
+            sb.append("</system-reminder>");
+            return Msg.builder()
+                    .role(MsgRole.USER)
+                    .name("system")
+                    .content(TextBlock.builder().text(sb.toString()).build())
+                    .metadata(
+                            Map.of(
+                                    Msg.METADATA_SYNTHETIC,
+                                    true,
+                                    Msg.METADATA_REMINDER_KIND,
+                                    "incomplete_task_continuation"))
+                    .build();
+        }
+
         /**
          * Build the synthetic {@code system} reminder injected before looping back to reasoning
          * after an empty final response.
@@ -7176,6 +7392,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return enablePendingToolRecovery;
     }
 
+    /**
+     * Returns the maximum number of automatic incomplete-task continuation nudges allowed within a
+     * single call ({@code 0} when disabled).
+     */
+    public int getMaxIncompleteTaskContinuations() {
+        return maxIncompleteTaskContinuations;
+    }
+
     /** Returns the system prompt (alias for {@link #getSysPrompt()}). */
     public String getSystemPrompt() {
         return sysPrompt;
@@ -7260,6 +7484,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         private ToolExecutionContext toolExecutionContext;
         private boolean enablePendingToolRecovery = false;
+        private int maxIncompleteTaskContinuations = 0;
 
         // 2.0 core fields
         private PermissionContextState permissionContext;
@@ -7360,6 +7585,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             copy.taskRequirementsEnabled = this.taskRequirementsEnabled;
             copy.toolExecutionContext = this.toolExecutionContext;
             copy.enablePendingToolRecovery = this.enablePendingToolRecovery;
+            copy.maxIncompleteTaskContinuations = this.maxIncompleteTaskContinuations;
             copy.permissionContext = this.permissionContext;
             copy.flatMaxRetries = this.flatMaxRetries;
             copy.flatFallbackModel = this.flatFallbackModel;
@@ -7596,6 +7822,24 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         public Builder enableTaskList(boolean enabled) {
             this.taskListEnabled = enabled;
+            return this;
+        }
+
+        /**
+         * Sets the maximum number of automatic continuation nudges allowed within a single call
+         * when {@link #enableTaskList(boolean)} is active and the model stops with text only while
+         * unfinished tasks remain ({@code 0} disables the guard; consecutive nudges without an
+         * intervening tool execution are always capped at {@code 1}).
+         *
+         * @param maxContinuations maximum nudges per call ({@code >= 0})
+         * @return this builder for chaining
+         */
+        public Builder maxIncompleteTaskContinuations(int maxContinuations) {
+            if (maxContinuations < 0) {
+                throw new IllegalArgumentException(
+                        "maxIncompleteTaskContinuations must be >= 0, got: " + maxContinuations);
+            }
+            this.maxIncompleteTaskContinuations = maxContinuations;
             return this;
         }
 

@@ -15,11 +15,54 @@
  */
 package io.agentscope.extensions.mysql.store;
 
+import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+
 /**
  * SQLite dialect for {@link JdbcStore}. Requires SQLite 3.24 or newer for {@code ON CONFLICT
  * ... DO UPDATE} (UPSERT) support.
+ *
+ * <p>Key listings use the key range predicate on UTF-8 databases when the prefix has a safe upper
+ * bound, and keep the byte comparison fallback otherwise.
  */
 public class SqliteJdbcStoreDialect implements JdbcStoreDialect {
+
+    @Override
+    public ListKeysQuery listKeysQuery(Connection connection, String namespace, String prefix) {
+        String keyPrefix = prefix == null ? "" : prefix;
+        String select = "SELECT item_key FROM %s WHERE namespace_path = ?";
+        String page = " ORDER BY item_key LIMIT ? OFFSET ?";
+        if (keyPrefix.isEmpty()) {
+            return new ListKeysQuery(select + page, namespace);
+        }
+        String upper = KeyPrefixes.upperBound(keyPrefix);
+        if (upper != null && isUtf8(connection)) {
+            return new ListKeysQuery(
+                    select
+                            + " AND item_key COLLATE BINARY >= ? AND item_key COLLATE BINARY < ?"
+                            + page,
+                    namespace,
+                    keyPrefix,
+                    upper);
+        }
+        // SQLite LIKE folds ASCII case; the fallback compares bytes instead.
+        return new ListKeysQuery(
+                select + " AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1" + page,
+                namespace,
+                keyPrefix);
+    }
+
+    private static boolean isUtf8(Connection connection) {
+        try (Statement statement = connection.createStatement();
+                ResultSet row = statement.executeQuery("PRAGMA encoding")) {
+            return row.next() && "UTF-8".equals(row.getString(1));
+        } catch (SQLException e) {
+            return false;
+        }
+    }
 
     @Override
     public String getCreateTableSql() {

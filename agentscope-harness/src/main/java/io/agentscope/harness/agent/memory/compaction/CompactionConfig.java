@@ -187,6 +187,7 @@ public class CompactionConfig {
     private final int triggerTokens;
     private final int reserved;
     private final int keepMessages;
+    private final int maxImages;
     private final int keepTokens;
     private final int keepTokensMin;
     private final int keepTokensMax;
@@ -203,6 +204,7 @@ public class CompactionConfig {
         this.triggerTokens = b.triggerTokens;
         this.reserved = b.reserved;
         this.keepMessages = b.keepMessages;
+        this.maxImages = b.maxImages;
         this.keepTokens = b.keepTokens;
         this.keepTokensMin = b.keepTokensMin;
         this.keepTokensMax = b.keepTokensMax;
@@ -255,6 +257,11 @@ public class CompactionConfig {
      */
     public int getKeepTokens() {
         return keepTokens;
+    }
+
+    /** Maximum images retained inline in Harness conversation history; 0 means unlimited. */
+    public int getMaxImages() {
+        return maxImages;
     }
 
     public int getKeepTokensMin() {
@@ -317,6 +324,7 @@ public class CompactionConfig {
         b.triggerTokens = this.triggerTokens;
         b.reserved = this.reserved;
         b.keepMessages = this.keepMessages;
+        b.maxImages = this.maxImages;
         b.keepTokens = this.keepTokens;
         b.keepTokensMin = this.keepTokensMin;
         b.keepTokensMax = this.keepTokensMax;
@@ -370,6 +378,7 @@ public class CompactionConfig {
         private int triggerTokens = 0;
         private int reserved = 20_000;
         private int keepMessages = 20;
+        private int maxImages;
         private int keepTokens = -1;
         private int keepTokensMin = 2_000;
         private int keepTokensMax = 8_000;
@@ -415,6 +424,15 @@ public class CompactionConfig {
         /** Number of recent messages to keep verbatim after compaction. */
         public Builder keepMessages(int keepMessages) {
             this.keepMessages = keepMessages;
+            return this;
+        }
+
+        /** Caps retained images at this count; 0 leaves images unlimited (the default). */
+        public Builder maxImages(int maxImages) {
+            if (maxImages < 0) {
+                throw new IllegalArgumentException("maxImages must be non-negative");
+            }
+            this.maxImages = maxImages;
             return this;
         }
 
