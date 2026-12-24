@@ -88,7 +88,11 @@ public final class AtomicThreadJournal implements ThreadJournal {
     }
 
     private boolean sealed(String owner) {
-        return storage.read(sealPath(owner)) != null;
+        // This is the longest fixed-suffix address used by a writer. Check it
+        // before acquiring the head so the invocation cannot start with a partial journal.
+        String address = sealPath(owner);
+        storage.validateWriteAddress(address);
+        return storage.read(address) != null;
     }
 
     private void owned(Head head, Writer writer) {

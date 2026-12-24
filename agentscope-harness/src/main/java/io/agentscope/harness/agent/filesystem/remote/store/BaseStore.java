@@ -47,6 +47,9 @@ public interface BaseStore {
         return false;
     }
 
+    /** Checks an address against the backend's storage limits. An empty key checks the namespace. */
+    default void validateAddress(List<String> namespace, String key) {}
+
     /** Preserves historical filesystem mutation order when persisted receipts depend on it. */
     default boolean requiresLegacyFilesystemReplay() {
         return false;

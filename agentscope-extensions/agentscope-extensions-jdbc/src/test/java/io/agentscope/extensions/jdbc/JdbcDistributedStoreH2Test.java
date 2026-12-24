@@ -18,9 +18,11 @@ package io.agentscope.extensions.jdbc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.JournalException;
 import io.agentscope.core.state.State;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
@@ -32,6 +34,7 @@ import io.agentscope.harness.agent.sandbox.SandboxLease;
 import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotClient;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.io.ByteArrayInputStream;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -108,6 +111,31 @@ class JdbcDistributedStoreH2Test {
                 .distributedStore(distributedStore)
                 .filesystem(new RemoteFilesystemSpec().remoteOnly())
                 .build();
+    }
+
+    @Test
+    void boundedRemoteJournalRejectsBeforeAcquiringItsHead() throws Exception {
+        var ds = H2TestSupport.createDataSource("remote_only_journal_width");
+        var store = JdbcDistributedStore.create(ds);
+        try (var connection = ds.getConnection();
+                var statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE agentscope_store ALTER COLUMN item_key VARCHAR(255)");
+        }
+        var rc = RuntimeContext.builder().userId("u".repeat(36)).sessionId("s".repeat(36)).build();
+        try (var agent =
+                HarnessAgent.builder()
+                        .agentId("a".repeat(36))
+                        .distributedStore(store)
+                        .filesystem(new RemoteFilesystemSpec().remoteOnly())
+                        .build()) {
+            var thread = agent.threadJournal(rc);
+            var error =
+                    assertThrows(
+                            JournalException.class,
+                            () -> thread.acquire("writer", Duration.ofMinutes(1)));
+            assertTrue(error.getMessage().contains("item_key"), error::getMessage);
+            assertEquals(0, thread.head().epoch());
+        }
     }
 
     @Test

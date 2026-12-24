@@ -17,7 +17,6 @@ package io.agentscope.extensions.postgresql.state;
 
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.ListHashUtil;
-import io.agentscope.core.state.NamedSessionStore;
 import io.agentscope.core.state.State;
 import io.agentscope.core.state.VersionedState;
 import io.agentscope.core.util.JsonUtils;
@@ -56,7 +55,7 @@ import javax.sql.DataSource;
  *   <li>List state: each item stored in a separate row with item_index = 0, 1, 2, ...</li>
  * </ul>
  */
-public class PostgresAgentStateStore implements NamedSessionStore.WithListHeader {
+public class PostgresAgentStateStore implements AgentStateStore {
 
     private static final String DEFAULT_SCHEMA_NAME = "agentscope";
     private static final String DEFAULT_TABLE_NAME = "agentscope_sessions";
@@ -609,7 +608,7 @@ public class PostgresAgentStateStore implements NamedSessionStore.WithListHeader
 
     @Override
     public <T extends State> List<T> getList(
-            String userId, String sessionId, String key, Class<T> itemType, boolean skipHeader) {
+            String userId, String sessionId, String key, Class<T> itemType) {
         String slotId = slotId(userId, sessionId);
         validateSessionId(slotId);
         validateStateKey(key);
@@ -624,9 +623,6 @@ public class PostgresAgentStateStore implements NamedSessionStore.WithListHeader
             stmt.setString(2, key);
             try (ResultSet rs = stmt.executeQuery()) {
                 List<T> result = new ArrayList<>();
-                if (skipHeader && !rs.next()) {
-                    return result;
-                }
                 while (rs.next()) {
                     String json = rs.getString("state_data");
                     result.add(JsonUtils.getJsonCodec().fromJson(json, itemType));
@@ -635,59 +631,6 @@ public class PostgresAgentStateStore implements NamedSessionStore.WithListHeader
             }
         } catch (Exception e) {
             throw new RuntimeException("Failed to get list: " + key, e);
-        }
-    }
-
-    @Override
-    public boolean requiresBoundedSessionId(String userId, String sessionId) {
-        return slotId(userId, sessionId).length() > 255;
-    }
-
-    @Override
-    public Set<String> listSessionNames(String userId) {
-        String prefix = normalizeUser(userId) + ":";
-        String sql =
-                "SELECT DISTINCT session_id, (state_data::json -> 'sessionId')::text FROM "
-                        + getFullTableName()
-                        + " WHERE session_id LIKE ? ESCAPE '!' AND item_index = 0"
-                        + " AND state_key NOT LIKE '%:!_hash' ESCAPE '!'";
-        try (Connection conn = dataSource.getConnection();
-                PreparedStatement stmt = conn.prepareStatement(sql)) {
-            stmt.setString(
-                    1, prefix.replace("!", "!!").replace("_", "!_").replace("%", "!%") + "%");
-            try (ResultSet rs = stmt.executeQuery()) {
-                Set<String> names = new HashSet<>();
-                while (rs.next()) {
-                    names.add(JsonUtils.getJsonCodec().fromJson(rs.getString(2), String.class));
-                }
-                return names;
-            }
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to list named sessions", e);
-        }
-    }
-
-    @Override
-    public void deleteStatePair(String userId, String sessionId, String singleKey, String listKey) {
-        String slot = slotId(userId, sessionId);
-        String sql =
-                "DELETE FROM "
-                        + getFullTableName()
-                        + " WHERE session_id = ? AND state_key IN (?, ?, ?)";
-        try (Connection conn = dataSource.getConnection()) {
-            executeInWriteTransaction(
-                    conn,
-                    () -> {
-                        try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-                            stmt.setString(1, slot);
-                            stmt.setString(2, singleKey);
-                            stmt.setString(3, listKey);
-                            stmt.setString(4, listKey + HASH_KEY_SUFFIX);
-                            stmt.executeUpdate();
-                        }
-                    });
-        } catch (Exception e) {
-            throw new IllegalStateException("Failed to delete named state", e);
         }
     }
 

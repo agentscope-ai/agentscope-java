@@ -38,11 +38,6 @@ import java.util.Locale;
  */
 public class SqliteDialect extends AbstractJdbcDialect {
 
-    @Override
-    public String sessionStateNameJson() {
-        return "json_quote(json_extract(state_data, '$.sessionId'))";
-    }
-
     // ------------------------------------------------------------------
     //  StoreDialect
     // ------------------------------------------------------------------

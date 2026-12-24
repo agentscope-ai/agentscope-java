@@ -613,6 +613,66 @@ class RemoteOnlyWorkspaceTest {
 
     @ParameterizedTest
     @EnumSource(
+            value = WorkspaceMode.class,
+            names = {"SHARED", "ISOLATED"})
+    void rebuiltDeclaredChildReopensItsFilesAndCommittedThread(WorkspaceMode mode) {
+        var store = new InMemoryStore();
+        var parentContext = context("alice");
+        var childContext =
+                RuntimeContext.builder().userId("alice").sessionId("child-session").build();
+        var declaration =
+                SubagentDeclaration.builder()
+                        .name("worker")
+                        .description("Worker with a persistent thread")
+                        .workspaceMode(mode)
+                        .build();
+        java.util.function.Supplier<HarnessAgent> buildParent =
+                () ->
+                        builder(store, new ArrayList<>())
+                                .filesystem(
+                                        new RemoteFilesystemSpec(store)
+                                                .remoteOnly()
+                                                .isolationScope(IsolationScope.SESSION))
+                                .subagent(declaration)
+                                .build();
+        String file = "notes/worker.md";
+        try (var parent = buildParent.get();
+                var child =
+                        (HarnessAgent)
+                                parent.getSubagentAgentManager(parentContext)
+                                        .createAgentIfPresent("worker", parentContext)
+                                        .orElseThrow()) {
+            assertTrue(
+                    child.getWorkspaceManager()
+                            .getFilesystem()
+                            .write(childContext, file, "worker note")
+                            .isSuccess());
+            child.call("previous child turn", childContext).block(Duration.ofSeconds(15));
+        }
+        try (var parent = buildParent.get();
+                var child =
+                        (HarnessAgent)
+                                parent.getSubagentAgentManager(parentContext)
+                                        .createAgentIfPresent("worker", parentContext)
+                                        .orElseThrow()) {
+            assertEquals(
+                    "worker note",
+                    child.getWorkspaceManager()
+                            .getFilesystem()
+                            .read(childContext, file, 0, 0)
+                            .fileData()
+                            .content());
+            assertEquals(
+                    mode == WorkspaceMode.SHARED,
+                    parent.getWorkspaceManager().getFilesystem().exists(parentContext, file));
+            assertTrue(
+                    child.threadTranscript(childContext).messages().stream()
+                            .anyMatch(msg -> "previous child turn".equals(msg.getTextContent())));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(
             value = IsolationScope.class,
             names = {"USER", "SESSION"})
     void frozenSkillsStillLoadScopedWorkspaceSkillsWithoutCrossingTenants(IsolationScope scope) {
@@ -760,7 +820,7 @@ class RemoteOnlyWorkspaceTest {
     }
 
     @Test
-    void anExplicitHostWorkspaceOrMissingSnapshotStoreFailsAtBuildTime() {
+    void unsupportedRemoteOnlyConfigurationsFailAtBuildTime() {
         var store = new InMemoryStore();
         assertThrows(
                 IllegalStateException.class,
@@ -768,6 +828,15 @@ class RemoteOnlyWorkspaceTest {
         assertThrows(
                 IllegalStateException.class,
                 () -> builder(store, new ArrayList<>()).journalEnabled(false).build());
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        builder(store, new ArrayList<>())
+                                .stateStore(
+                                        org.mockito.Mockito.mock(
+                                                io.agentscope.core.state.AgentStateStore.class))
+                                .journalEnabled(false)
+                                .build());
         assertThrows(
                 IllegalStateException.class,
                 () ->
@@ -782,6 +851,37 @@ class RemoteOnlyWorkspaceTest {
                                         new WorkspaceThreadJournalStore(
                                                 new LocalFilesystem(directory)))
                                 .build());
+    }
+
+    @Test
+    void gatewayDoesNotExposeARemoteOnlyAgent() {
+        try (var agent = build(new InMemoryStore(), new ArrayList<>())) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> agent.gateway().exposeSubagent("worker", "thread", agent, null));
+        }
+    }
+
+    @Test
+    void gatewayCannotRebuildARemoteOnlyAgentFromAnOldHandle() {
+        try (var agent = build(new InMemoryStore(), new ArrayList<>())) {
+            var registry = new io.agentscope.harness.agent.gateway.InMemorySubagentRegistry();
+            registry.register(
+                    new io.agentscope.harness.agent.gateway.SubagentRecord(
+                            "old",
+                            "worker",
+                            "thread",
+                            "alice",
+                            null,
+                            java.time.Instant.now(),
+                            null));
+            var gateway = agent.gateway();
+            gateway.setSubagentRegistry(registry);
+            gateway.setSubagentMaterializer((id, context) -> java.util.Optional.of(agent));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> gateway.runSubagent("old", List.of()).block(Duration.ofSeconds(2)));
+        }
     }
 
     @Test

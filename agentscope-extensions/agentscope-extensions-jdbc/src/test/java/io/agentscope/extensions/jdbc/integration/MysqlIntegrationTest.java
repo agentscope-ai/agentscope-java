@@ -31,7 +31,6 @@ import io.agentscope.extensions.jdbc.skill.JdbcAgentSkillRepository;
 import io.agentscope.extensions.jdbc.store.JdbcStore;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
-import io.agentscope.harness.agent.journal.StoreJournalStorage;
 import io.agentscope.harness.agent.sandbox.SandboxIsolationKey;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
 import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotClient;
@@ -85,27 +84,6 @@ class MysqlIntegrationTest {
     }
 
     record TestState(String value) implements State {}
-
-    @Test
-    void fullWidthNamespaceCanUpdateFlatAndRebuildOverflow() throws Exception {
-        var ds = createDataSource();
-        var dialect = AbstractJdbcDialect.from(ds).build();
-        var store = JdbcStore.builder(ds).dialect(dialect).build();
-        String partition = "__agentscope_session_log_v1__";
-        String scope = UUID.randomUUID() + "n".repeat(512 - 36 - partition.length() - 2);
-        var ns = List.of(scope);
-        var flat = List.of(scope, partition);
-        store.put(flat, "head", Map.of("bytes", "AQ=="));
-        var journal = new StoreJournalStorage(store, ns);
-        assertTrue(journal.compareAndSet("head", 1, new byte[] {2}));
-        assertEquals(2, store.get(flat, "head").version());
-        String path = "agents/" + "x".repeat(300) + "/head.json";
-        assertTrue(journal.compareAndSet(path, 0, new byte[] {3}));
-        var rebuilt = new StoreJournalStorage(JdbcStore.builder(ds).dialect(dialect).build(), ns);
-        assertEquals(List.of(path), rebuilt.listPaths("agents/"));
-        assertEquals(1, rebuilt.readAll(List.of(path)).get(path).version());
-        assertFalse(rebuilt.compareAndSet(path, 0, new byte[] {4}));
-    }
 
     @ParameterizedTest(name = "server prepared: {0}")
     @ValueSource(booleans = {false, true})

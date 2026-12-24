@@ -175,36 +175,6 @@ public interface SessionStateDialect {
                 sessionId);
     }
 
-    /** Project only the JSON session name from an exclusively named-record namespace. */
-    default BoundSql sessionStateListNames(String prefixPattern) {
-        return new BoundSql(
-                "SELECT DISTINCT session_id, "
-                        + sessionStateNameJson()
-                        + " FROM "
-                        + sessionStateTableName()
-                        + " WHERE session_id LIKE ? ESCAPE '"
-                        + sessionStateLikeEscapeChar()
-                        + "' AND item_index = 0 AND state_key NOT LIKE '%:!_hash' ESCAPE '!'",
-                prefixPattern);
-    }
-
-    /** An SQL expression projecting a JSON string literal, or null if not supported. */
-    default String sessionStateNameJson() {
-        return null;
-    }
-
-    default BoundSql sessionStateDeletePair(
-            String slot, String singleKey, String listKey, String hashKey) {
-        return new BoundSql(
-                "DELETE FROM "
-                        + sessionStateTableName()
-                        + " WHERE session_id = ? AND state_key IN (?, ?, ?)",
-                slot,
-                singleKey,
-                listKey,
-                hashKey);
-    }
-
     /** List distinct session IDs matching a prefix pattern. */
     default BoundSql sessionStateListSessionIds(String prefixPattern) {
         return new BoundSql(

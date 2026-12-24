@@ -19,12 +19,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
-import io.agentscope.harness.agent.journal.StoreJournalStorage;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -43,19 +40,6 @@ import org.sqlite.SQLiteDataSource;
 class SqliteJdbcStoreTest {
 
     @TempDir Path tempDir;
-
-    @Test
-    void flatJournalNeedsOnlyTheLeafInsert() throws Exception {
-        openStore();
-        var database = dataSource();
-        DataSource counted = mock(DataSource.class);
-        when(counted.getConnection()).thenAnswer(unused -> database.getConnection());
-        var adapter = JdbcStore.builder(counted).dialect(new SqliteJdbcStoreDialect()).build();
-        var journal = new StoreJournalStorage(adapter, List.of("flat"));
-        verifyNoInteractions(counted);
-        assertTrue(journal.compareAndSet("agents/" + "a".repeat(300), 0, new byte[] {1}));
-        verify(counted).getConnection();
-    }
 
     @Test
     void listKeysAppliesLiteralCaseSensitivePrefixBeforePaging() {

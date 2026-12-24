@@ -87,8 +87,8 @@ import io.agentscope.harness.agent.filesystem.spec.SandboxFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.gateway.HarnessGateway;
 import io.agentscope.harness.agent.gateway.SubagentGatewayBridge;
-import io.agentscope.harness.agent.gateway.SubagentMaterializer;
 import io.agentscope.harness.agent.gateway.channel.Channel;
+import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.MemoryConsolidator;
@@ -245,7 +245,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     private final WorkspacePathNormalizer pathNormalizer;
     private final Predicate<RuntimeContext> workspaceIdentity;
-    private final SubagentMaterializer.WorkspaceOwner sharedRemoteWorkspaceOwner;
 
     /** Lazily created internal gateway for {@link #channel}. */
     private volatile HarnessGateway internalGateway;
@@ -269,14 +268,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
             DistributedStore distributedStore,
             WorkspacePathNormalizer pathNormalizer,
             Predicate<RuntimeContext> workspaceIdentity,
-            SubagentMaterializer.WorkspaceOwner sharedRemoteWorkspaceOwner,
             Toolkit ownedMcpToolkit) {
         this.delegate = delegate;
         this.namespaceAgentId = namespaceAgentId;
         this.ownedMcpToolkit = ownedMcpToolkit;
         this.workspaceManager = workspaceManager;
         this.workspaceIdentity = workspaceIdentity;
-        this.sharedRemoteWorkspaceOwner = sharedRemoteWorkspaceOwner;
         this.workspaceFactory = workspaceFactory;
         this.defaultSandboxContext = defaultSandboxContext;
         this.compactionHook = compactionHook;
@@ -318,6 +315,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
     /** Returns the workspace manager bound to this agent, or {@code null} if not configured. */
     public WorkspaceManager getWorkspaceManager() {
         return workspaceManager;
+    }
+
+    /** Whether this Harness runs without a host workspace. */
+    public boolean isRemoteOnly() {
+        return workspaceManager.getWorkspace() == null;
     }
 
     /**
@@ -601,6 +603,10 @@ public class HarnessAgent implements Agent, AutoCloseable {
         return delegate.getMaxIters();
     }
 
+    public int getMaxIncompleteTaskContinuations() {
+        return delegate.getMaxIncompleteTaskContinuations();
+    }
+
     public AgentStateStore getStateStore() {
         return delegate.getStateStore();
     }
@@ -688,11 +694,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
      */
     public String getNamespaceAgentId() {
         return namespaceAgentId;
-    }
-
-    /** The bound parent workspace identity used to recover an exposed remote-only child. */
-    public SubagentMaterializer.WorkspaceOwner getSharedRemoteWorkspaceOwner() {
-        return sharedRemoteWorkspaceOwner;
     }
 
     @Override
@@ -791,7 +792,39 @@ public class HarnessAgent implements Agent, AutoCloseable {
         HarnessGateway gw = HarnessGateway.create();
         gw.bindMainAgent(this);
 
-        SubagentGatewayBridge bridge = gw.gatewayBridge();
+        SubagentGatewayBridge bridge =
+                new SubagentGatewayBridge() {
+                    @Override
+                    public ExposeResult expose(
+                            String agentId,
+                            String sessionId,
+                            Agent agent,
+                            OutboundAddress replyTo) {
+                        return expose(agentId, sessionId, agent, replyTo, null);
+                    }
+
+                    @Override
+                    public ExposeResult expose(
+                            String agentId,
+                            String sessionId,
+                            Agent agent,
+                            OutboundAddress replyTo,
+                            RuntimeContext context) {
+                        String subagentId =
+                                gw.exposeSubagent(
+                                        agentId,
+                                        sessionId,
+                                        agent,
+                                        replyTo,
+                                        context != null ? context.getUserId() : null);
+                        return new ExposeResult(subagentId);
+                    }
+
+                    @Override
+                    public boolean revokeBySessionId(String sessionId) {
+                        return gw.revokeSubagentsBySession(sessionId);
+                    }
+                };
         io.agentscope.harness.agent.subagent.DefaultAgentManager agentManager = null;
         if (subagentMiddleware instanceof SubagentsMiddleware sm) {
             sm.setGatewayBridge(bridge);
@@ -804,9 +837,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
         // Wire exposed-subagent recovery: a materializer rebuilds the agent on any node, and a
         // durable registry (when a distributed store is present) makes the subagentId resolvable
         // beyond this process. Without these, exposure stays in-process (legacy behaviour).
-        if (agentManager != null) {
+        if (agentManager != null && !isRemoteOnly()) {
             gw.setSubagentMaterializer(
-                    (agentId, rc) -> SubagentMaterializer.fromHarness(this, agentId, rc));
+                    (agentId, rc) -> {
+                        DefaultAgentManager scoped = getSubagentAgentManager(rc);
+                        return scoped.createAgentIfPresent(agentId, rc);
+                    });
         }
         if (distributedStore != null) {
             gw.setSubagentRegistry(
@@ -1716,9 +1752,10 @@ public class HarnessAgent implements Agent, AutoCloseable {
          *   <tr><td rowspan="2">Execution</td>
          *       <td>{@code modelExecutionConfig}</td><td>{@code agent.getModelExecutionConfig()} if non-null</td></tr>
          *   <tr><td>{@code toolExecutionConfig}</td><td>{@code agent.getToolExecutionConfig()} if non-null</td></tr>
-         *   <tr><td rowspan="3">Behavior</td>
+         *   <tr><td rowspan="4">Behavior</td>
          *       <td>{@code toolExecutionContext}</td><td>{@code agent.getToolExecutionContext()} if non-null</td></tr>
          *   <tr><td>{@code enablePendingToolRecovery}</td><td>{@code agent.isPendingToolRecoveryEnabled()}</td></tr>
+         *   <tr><td>{@code maxIncompleteTaskContinuations}</td><td>{@code agent.getMaxIncompleteTaskContinuations()}</td></tr>
          *   <tr><td>{@code checkRunning}</td><td>{@code agent.isCheckRunning()}</td></tr>
          *   <tr><td>Permissions</td>
          *       <td>{@code permissionContext}</td><td>{@code agent.getPermissionContext()} if non-null
@@ -1856,6 +1893,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 b.toolExecutionContext(srcToolCtx);
             }
             b.enablePendingToolRecovery(agent.isPendingToolRecoveryEnabled());
+            b.maxIncompleteTaskContinuations(agent.getMaxIncompleteTaskContinuations());
             b.checkRunning(agent.isCheckRunning());
 
             // Permission context (same instance — carries rules registered on the source).
@@ -2039,8 +2077,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         /**
          * Snapshot backend and sandbox metadata storage. An empty main Thread imports a compatible
          * AgentScope 2.0 {@code agent_state} entry from this backend once in local or hybrid mode.
-         * A remote-only workspace uses its journal directly, or this backend when journaling is
-         * disabled.
+         * A remote-only workspace uses its journal directly and does not read this backend.
          */
         public Builder stateStore(AgentStateStore stateStore) {
             this.stateStoreOverride = stateStore;
@@ -2113,6 +2150,15 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
         public Builder enableTaskList(boolean enabled) {
             inner.enableTaskList(enabled);
+            return this;
+        }
+
+        /**
+         * Sets the maximum number of automatic incomplete-task continuation nudges per call
+         * ({@code 0} disables the guard).
+         */
+        public Builder maxIncompleteTaskContinuations(int maxContinuations) {
+            inner.maxIncompleteTaskContinuations(maxContinuations);
             return this;
         }
 
@@ -2956,7 +3002,10 @@ public class HarnessAgent implements Agent, AutoCloseable {
                         "Remote-only mode does not accept a local workspace, local skill directory,"
                             + " or custom filesystem route; provision files in the shared store");
             }
-            if (remoteOnly && journalEnabled && threadJournalStore != null) {
+            if (remoteOnly && !journalEnabled) {
+                throw new IllegalStateException("Remote-only mode requires the Thread journal");
+            }
+            if (remoteOnly && threadJournalStore != null) {
                 throw new IllegalStateException(
                         "Remote-only mode uses its shared workspace for the Thread journal");
             }
@@ -2988,7 +3037,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             // distributedStore provides storage components; filesystem mode is user's choice.
             // Priority: explicit builder methods > distributedStore > workspace defaults
             if (distributedStore != null) {
-                if (stateStoreOverride == null && !(remoteOnly && journalEnabled)) {
+                if (stateStoreOverride == null && !remoteOnly) {
                     stateStoreOverride = distributedStore.agentStateStore();
                 }
                 if (remoteFilesystemSpec != null) {
@@ -3059,22 +3108,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 periodicGate = new LocalPeriodicGate();
             }
             NamespaceFactory nsFactory = fsIsolationScope.toNamespaceFactory();
-            if (remoteOnly
-                    && (isLocalSession(effectiveSession)
-                            || (!journalEnabled && effectiveSession == null))) {
-                throw new IllegalStateException(
-                        "Remote-only mode requires a shared AgentStateStore for snapshot mode;"
-                                + " local state stores are not supported");
-            }
-            if (remoteOnly && journalEnabled) {
-                // The journal already owns the full Thread identity. Do not read or mirror a
-                // legacy snapshot, which has a different identity and may have tighter ID limits.
+            if (remoteOnly) {
+                // The workspace journal owns the Thread identity; do not mirror legacy snapshots.
                 effectiveSession = null;
-            } else if (effectiveSession == null && !remoteOnly) {
+            } else if (effectiveSession == null) {
                 effectiveSession = new JsonFileAgentStateStore(defaultStateDir(resolvedAgentId));
-            } else if (remoteOnly || effectiveSession instanceof AgentScopedStateStore) {
-                // Rebind inherited stores even when fromAgent() changes the filesystem mode.
-                effectiveSession = AgentScopedStateStore.scope(effectiveSession, resolvedAgentId);
             }
             inner.stateStore(effectiveSession);
 
@@ -3587,8 +3625,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 agentToolkit.registerAgentTool(skillManageTool);
                 agentToolkit.registerAgentTool(new ProposeSkillTool(skillManageTool));
                 inner.middleware(
-                        new io.agentscope.harness.agent.middleware.SkillUsageMiddleware(
-                                usageStore, mainWritableRepo.getSource()));
+                        remoteOnly
+                                ? new io.agentscope.harness.agent.middleware.SkillUsageMiddleware(
+                                        usageStore, mainWritableRepo.getSource())
+                                : new io.agentscope.harness.agent.middleware.SkillUsageMiddleware(
+                                        usageStore));
 
                 pendingSkillPromoter =
                         new SkillPromoter(
@@ -3723,7 +3764,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     distributedStore,
                     pathNormalizer,
                     remoteOnly ? remoteFilesystemSpec.runtimeIdentityPredicate() : rc -> true,
-                    sharedRemoteWorkspace != null ? sharedRemoteWorkspace.owner() : null,
                     agentToolkit);
         }
     }

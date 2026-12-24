@@ -33,11 +33,6 @@ import java.util.Locale;
  */
 public class H2Dialect extends AbstractJdbcDialect {
 
-    @Override
-    public String sessionStateNameJson() {
-        return "(state_data FORMAT JSON).\"sessionId\"";
-    }
-
     // ------------------------------------------------------------------
     //  StoreDialect
     // ------------------------------------------------------------------

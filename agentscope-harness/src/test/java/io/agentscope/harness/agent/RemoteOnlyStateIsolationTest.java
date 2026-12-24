@@ -32,21 +32,16 @@ import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
-import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
-import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Flux;
 
 class RemoteOnlyStateIsolationTest {
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void sharedStateStoreKeepsAgentConversationsSeparate(
-            boolean journalEnabled, @TempDir Path workspace) {
+    @Test
+    void journalKeepsAgentConversationsSeparate() {
         var store = mock(DistributedStore.class);
         when(store.agentStateStore())
                 .thenReturn(
@@ -72,41 +67,27 @@ class RemoteOnlyStateIsolationTest {
                     }
                 };
 
-        try (var agent = agent("agent-a", store, model, journalEnabled)) {
+        try (var agent = agent("agent-a", store, model)) {
             agent.call("conversation for A", rc).block(Duration.ofSeconds(15));
-            if (!journalEnabled) {
-                try (var derived =
-                        HarnessAgent.Builder.fromAgent(agent.getDelegate())
-                                .agentId("derived")
-                                .workspace(workspace)
-                                .journalEnabled(false)
-                                .disableWebTools()
-                                .build()) {
-                    derived.call("conversation for derived", rc).block(Duration.ofSeconds(15));
-                    assertFalse(prompt.get().contains("conversation for A"), prompt::get);
-                }
-            }
         }
-        try (var agent = agent("agent-b", store, model, journalEnabled)) {
+        try (var agent = agent("agent-b", store, model)) {
             agent.call("conversation for B", rc).block(Duration.ofSeconds(15));
             assertFalse(prompt.get().contains("conversation for A"), prompt::get);
         }
-        try (var replica = agent("agent-a", store, model, journalEnabled)) {
+        try (var replica = agent("agent-a", store, model)) {
             replica.call("continue A", rc).block(Duration.ofSeconds(15));
             assertTrue(prompt.get().contains("conversation for A"), prompt::get);
             assertFalse(prompt.get().contains("conversation for B"), prompt::get);
         }
     }
 
-    private static HarnessAgent agent(
-            String id, DistributedStore store, Model model, boolean journalEnabled) {
+    private static HarnessAgent agent(String id, DistributedStore store, Model model) {
         return HarnessAgent.builder()
                 .name(id)
                 .agentId(id)
                 .model(model)
                 .filesystem(new RemoteFilesystemSpec().remoteOnly())
                 .distributedStore(store)
-                .journalEnabled(journalEnabled)
                 .disableWebTools()
                 .build();
     }

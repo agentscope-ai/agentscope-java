@@ -158,15 +158,7 @@ final class HarnessAgentBuilderSupport {
     //  Filesystem
     // -----------------------------------------------------------------
 
-    // Cold recovery uses the parent identity even when the child does not share its files.
-    record SharedRemoteWorkspace(String agentId, RuntimeContext context, boolean sharedFiles) {
-        io.agentscope.harness.agent.gateway.SubagentMaterializer.WorkspaceOwner owner() {
-            return new io.agentscope.harness.agent.gateway.SubagentMaterializer.WorkspaceOwner(
-                    agentId,
-                    context != null ? context.getUserId() : null,
-                    context != null ? context.getSessionId() : null);
-        }
-    }
+    record SharedRemoteWorkspace(String agentId, RuntimeContext context, boolean sharedFiles) {}
 
     static AbstractFilesystem resolveFilesystem(
             HarnessAgent.Builder b, Path workspace, String agentId, NamespaceFactory nsFactory) {

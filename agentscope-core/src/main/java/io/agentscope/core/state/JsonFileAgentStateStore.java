@@ -78,7 +78,7 @@ import reactor.core.scheduler.Schedulers;
  * advisory and unreliable on network file systems such as NFS, so deployments that share sessions
  * across processes should use a database-backed {@link AgentStateStore} instead.
  */
-public class JsonFileAgentStateStore implements NamedSessionStore.WithListHeader {
+public class JsonFileAgentStateStore implements AgentStateStore {
 
     /** Sentinel directory for callers that pass {@code userId == null}. */
     private static final String ANON_USER = "__anon__";
@@ -150,17 +150,6 @@ public class JsonFileAgentStateStore implements NamedSessionStore.WithListHeader
         lock.lock();
         try {
             ensureDirectoryExists(file.getParent());
-            if (!values.isEmpty() && Files.notExists(file)) {
-                // Publish the first list (and any name header) only after its hash is ready.
-                writeHashFile(hashFile, currentHash);
-                try {
-                    rewriteEntireList(file, values);
-                } catch (IOException | RuntimeException e) {
-                    deleteQuietly(hashFile);
-                    throw e;
-                }
-                return;
-            }
             String storedHash = readHashFile(hashFile);
             long existingCount = countLines(file);
             boolean needsFullRewrite =
@@ -257,7 +246,7 @@ public class JsonFileAgentStateStore implements NamedSessionStore.WithListHeader
 
     @Override
     public <T extends State> List<T> getList(
-            String userId, String sessionId, String key, Class<T> itemType, boolean skipHeader) {
+            String userId, String sessionId, String key, Class<T> itemType) {
         Path sessionDir = getSessionDir(userId, sessionId);
         Path file = getListPath(sessionDir, key);
         ReentrantLock lock = lockFor(sessionDir);
@@ -270,9 +259,6 @@ public class JsonFileAgentStateStore implements NamedSessionStore.WithListHeader
                 List<T> result = new ArrayList<>();
                 try (BufferedReader reader =
                         Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-                    if (skipHeader) {
-                        reader.readLine();
-                    }
                     String line;
                     while ((line = reader.readLine()) != null) {
                         if (!line.isBlank()) {
@@ -326,72 +312,6 @@ public class JsonFileAgentStateStore implements NamedSessionStore.WithListHeader
             }
         } catch (IOException e) {
             throw new RuntimeException("Failed to delete state: " + key, e);
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    @Override
-    public boolean requiresBoundedSessionId(String userId, String sessionId) {
-        String segment = safeSegment(requireSessionId(sessionId));
-        return segment.length() > 255
-                || ".".equals(segment)
-                || "..".equals(segment)
-                || !sessionId.equals(decodeSegment(segment));
-    }
-
-    @Override
-    public Set<String> listSessionNames(String userId) {
-        Set<String> names = new HashSet<>();
-        for (String slot : listSessionIds(userId)) {
-            readSessionName(userId, slot).ifPresent(names::add);
-        }
-        return names;
-    }
-
-    @Override
-    public boolean hasNamedState(String userId, String sessionId) {
-        return readSessionName(userId, sessionId).isPresent();
-    }
-
-    private Optional<String> readSessionName(String userId, String slot) {
-        Path dir = getSessionDir(userId, slot);
-        ReentrantLock lock = lockFor(dir);
-        lock.lock();
-        try {
-            if (!Files.isDirectory(dir)) {
-                return Optional.empty();
-            }
-            try (var files = Files.list(dir)) {
-                var first =
-                        files.filter(
-                                        path -> {
-                                            String name = path.getFileName().toString();
-                                            return name.endsWith(".json")
-                                                    || name.endsWith(".jsonl");
-                                        })
-                                .findFirst();
-                if (first.isEmpty()) {
-                    return Optional.empty();
-                }
-                try (var input = Files.newInputStream(first.get())) {
-                    return Optional.of(ObjectKeySessionNames.readName(input));
-                }
-            }
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to read session name", e);
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    @Override
-    public void deleteStatePair(String userId, String sessionId, String singleKey, String listKey) {
-        ReentrantLock lock = lockFor(getSessionDir(userId, sessionId));
-        lock.lock();
-        try {
-            delete(userId, sessionId, singleKey);
-            delete(userId, sessionId, listKey);
         } finally {
             lock.unlock();
         }

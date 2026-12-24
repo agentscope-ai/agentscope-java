@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.filesystem.remote;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.AtomicJournalStorage;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.GrepListing;
 import io.agentscope.harness.agent.filesystem.WorkspaceGlob;
@@ -35,6 +36,7 @@ import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import io.agentscope.harness.agent.journal.StoreJournalStorage;
 import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
@@ -84,6 +86,7 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
     private final NamespaceFactory namespaceFactory;
     private final java.util.function.Predicate<RuntimeContext> acceptsContext;
     private final boolean legacyReplay;
+    private final boolean validateAddresses;
 
     /**
      * Creates a RemoteFilesystem with a {@link NamespaceFactory} that is called on every operation,
@@ -101,6 +104,15 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
             BaseStore store,
             NamespaceFactory namespaceFactory,
             java.util.function.Predicate<RuntimeContext> acceptsContext) {
+        this(store, namespaceFactory, acceptsContext, false);
+    }
+
+    /** Enables address checks for a workspace without a local fallback. */
+    public RemoteFilesystem(
+            BaseStore store,
+            NamespaceFactory namespaceFactory,
+            java.util.function.Predicate<RuntimeContext> acceptsContext,
+            boolean validateAddresses) {
         if (store == null) {
             throw new IllegalArgumentException("store must not be null");
         }
@@ -111,6 +123,7 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
         this.namespaceFactory = namespaceFactory;
         this.acceptsContext = java.util.Objects.requireNonNull(acceptsContext);
         this.legacyReplay = store.requiresLegacyFilesystemReplay();
+        this.validateAddresses = validateAddresses;
     }
 
     /**
@@ -154,8 +167,24 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
     }
 
     @Override
-    public io.agentscope.core.journal.AtomicJournalStorage journalStorage(RuntimeContext rc) {
-        return new io.agentscope.harness.agent.journal.StoreJournalStorage(store, getNamespace(rc));
+    public AtomicJournalStorage journalStorage(RuntimeContext rc) {
+        return new StoreJournalStorage(store, resolveNamespace(rc), validateAddresses);
+    }
+
+    /** Whether this route belongs to a remote-only workspace. */
+    public boolean isRemoteOnlyRoute() {
+        return validateAddresses;
+    }
+
+    private void put(List<String> namespace, String key, Map<String, Object> value) {
+        if (validateAddresses) store.validateAddress(namespace, key);
+        store.put(namespace, key, value);
+    }
+
+    private boolean putIfVersion(
+            List<String> namespace, String key, Map<String, Object> value, long version) {
+        if (validateAddresses) store.validateAddress(namespace, key);
+        return store.putIfVersion(namespace, key, value, version);
     }
 
     /** Whether this backend supports compare-and-swap file updates across nodes. */
@@ -200,8 +229,8 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
                 && namespace.equals(getNamespace(RuntimeContext.empty()))) {
             return;
         }
-        String key = taskScopeItemKey(namespace);
-        store.put(
+        String key = validateAddresses ? taskScopeItemKey(namespace) : scopeKey(namespace);
+        put(
                 taskScopeNamespace(agentId),
                 key,
                 Map.of(
@@ -236,10 +265,18 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
                                 .build();
                 // Ignore entries from incompatible namespace factories/configurations.
                 if (acceptsContext.test(rc)) {
-                    List<String> namespace = getNamespace(rc);
-                    if (namespace.equals(value.get("namespace")) && visited.add(namespace)) {
-                        contexts.add(rc);
+                    List<String> namespace = resolveNamespace(rc);
+                    if (!namespace.equals(value.get("namespace")) || visited.contains(namespace)) {
+                        continue;
                     }
+                    try {
+                        if (validateAddresses) store.validateAddress(namespace, "");
+                    } catch (IllegalArgumentException invalidScope) {
+                        // An old registration can exceed the current table's address limits.
+                        continue;
+                    }
+                    visited.add(namespace);
+                    contexts.add(rc);
                 }
             }
             if (page.size() < pageSize) {
@@ -294,6 +331,12 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
     }
 
     private List<String> getNamespace(RuntimeContext rc) {
+        var namespace = resolveNamespace(rc);
+        if (validateAddresses) store.validateAddress(namespace, "");
+        return namespace;
+    }
+
+    private List<String> resolveNamespace(RuntimeContext rc) {
         if (!acceptsContext.test(rc)) {
             throw new IllegalArgumentException(
                     "Remote workspace requires a valid runtime userId and, for SESSION scope,"
@@ -389,8 +432,7 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
         if (usesLegacyKeys()) {
             List<String> ns = getNamespace(runtimeContext);
             boolean written =
-                    store.putIfVersion(
-                            ns, filePath, fileDataToStoreValue(FileData.create(content)), 0L);
+                    putIfVersion(ns, filePath, fileDataToStoreValue(FileData.create(content)), 0L);
             return written ? WriteResult.ok(filePath) : WriteResult.alreadyExists(filePath);
         }
         AbstractFilesystem.validatePath(filePath);
@@ -401,8 +443,7 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
             return WriteResult.alreadyExists(filePath);
         }
         // Both caller spellings use the same key for atomic create-if-absent.
-        boolean written =
-                store.putIfVersion(ns, key, fileDataToStoreValue(FileData.create(content)), 0L);
+        boolean written = putIfVersion(ns, key, fileDataToStoreValue(FileData.create(content)), 0L);
         if (!written) {
             return WriteResult.alreadyExists(filePath);
         }
@@ -432,7 +473,7 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
                 }
                 updated = data.withContent(data.content() + content);
             }
-            if (store.putIfVersion(
+            if (putIfVersion(
                     ns,
                     existing == null ? canonical : existing.key(),
                     fileDataToStoreValue(updated),
@@ -483,7 +524,7 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
 
             FileData updated = fileData.withContent(newContent);
             boolean ok =
-                    store.putIfVersion(
+                    putIfVersion(
                             ns,
                             usesLegacyKeys() ? filePath : item.key(),
                             fileDataToStoreValue(updated),
@@ -635,7 +676,7 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
             for (Map.Entry<String, byte[]> entry : files) {
                 String path = entry.getKey();
                 FileData data = fileDataFromBytes(entry.getValue());
-                store.put(ns, path, fileDataToStoreValue(data));
+                put(ns, path, fileDataToStoreValue(data));
                 responses.add(FileUploadResponse.success(path));
             }
             return responses;
@@ -674,7 +715,7 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
             // rotation, WorkspaceManager.writeUtf8WorkspaceRelative).
             String key =
                     usesLegacyKeys() ? filePath : overwriteKey(canonicalKey(filePath), legacyOnly);
-            store.put(ns, key, fileDataToStoreValue(fileData));
+            put(ns, key, fileDataToStoreValue(fileData));
             responses.add(FileUploadResponse.success(filePath));
         }
         return responses;
@@ -803,7 +844,7 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
             // Each PUT/DELETE pair occupies two consecutive finalization receipt slots.
             for (StoreItem item : items) {
                 String key = legacyMutationPath(item.key());
-                store.put(ns, normTo + key.substring(normFrom.length()), item.value());
+                put(ns, normTo + key.substring(normFrom.length()), item.value());
                 store.delete(ns, key);
             }
             return WriteResult.ok(toPath);
@@ -830,7 +871,7 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
         Set<String> targets = new LinkedHashSet<>();
         for (Map.Entry<String, StoreItem> source : sources.entrySet()) {
             String targetKey = overwriteKey(destinations.get(source.getKey()), legacyOnly);
-            store.put(ns, targetKey, source.getValue().value());
+            put(ns, targetKey, source.getValue().value());
             targets.add(targetKey);
         }
         // Remove both source aliases, but keep any keys now used by the destination.

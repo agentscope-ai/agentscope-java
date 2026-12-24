@@ -37,7 +37,6 @@ import java.util.Map;
  * @param parentSessionId the parent session that exposed this subagent, or {@code null}
  * @param createdAt when the subagent was exposed
  * @param expiresAt optional expiry instant; {@code null} means no TTL
- * @param parentAgentId optional owner of the remote workspace used to materialize the child
  */
 public record SubagentRecord(
         String subagentId,
@@ -46,19 +45,7 @@ public record SubagentRecord(
         String userId,
         String parentSessionId,
         Instant createdAt,
-        Instant expiresAt,
-        String parentAgentId) {
-
-    public SubagentRecord(
-            String subagentId,
-            String agentId,
-            String sessionId,
-            String userId,
-            String parentSessionId,
-            Instant createdAt,
-            Instant expiresAt) {
-        this(subagentId, agentId, sessionId, userId, parentSessionId, createdAt, expiresAt, null);
-    }
+        Instant expiresAt) {
 
     /** Whether this record has a TTL that has already elapsed relative to {@code now}. */
     public boolean isExpired(Instant now) {
@@ -76,9 +63,6 @@ public record SubagentRecord(
         }
         if (parentSessionId != null) {
             m.put("parentSessionId", parentSessionId);
-        }
-        if (parentAgentId != null) {
-            m.put("parentAgentId", parentAgentId);
         }
         if (createdAt != null) {
             m.put("createdAt", createdAt.toEpochMilli());
@@ -101,8 +85,7 @@ public record SubagentRecord(
                 asString(m.get("userId")),
                 asString(m.get("parentSessionId")),
                 asInstant(m.get("createdAt")),
-                asInstant(m.get("expiresAt")),
-                asString(m.get("parentAgentId")));
+                asInstant(m.get("expiresAt")));
     }
 
     private static String asString(Object v) {

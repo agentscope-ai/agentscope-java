@@ -17,7 +17,6 @@ package io.agentscope.extensions.jdbc.state;
 
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.ListHashUtil;
-import io.agentscope.core.state.NamedSessionStore;
 import io.agentscope.core.state.State;
 import io.agentscope.core.state.VersionedState;
 import io.agentscope.core.util.JsonUtils;
@@ -46,7 +45,7 @@ import org.slf4j.LoggerFactory;
  *
  * @author shanhongyu
  */
-public class JdbcAgentStateStore implements NamedSessionStore.WithListHeader {
+public class JdbcAgentStateStore implements AgentStateStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcAgentStateStore.class);
 
@@ -317,7 +316,7 @@ public class JdbcAgentStateStore implements NamedSessionStore.WithListHeader {
 
     @Override
     public <T extends State> List<T> getList(
-            String userId, String sessionId, String key, Class<T> itemType, boolean skipHeader) {
+            String userId, String sessionId, String key, Class<T> itemType) {
         String slotId = slotId(userId, sessionId);
         validateSlotId(slotId);
         validateStateKey(key);
@@ -328,9 +327,6 @@ public class JdbcAgentStateStore implements NamedSessionStore.WithListHeader {
             bindParams(stmt, boundSql.params());
             try (ResultSet rs = stmt.executeQuery()) {
                 List<T> result = new ArrayList<>();
-                if (skipHeader && !rs.next()) {
-                    return result;
-                }
                 while (rs.next()) {
                     result.add(
                             JsonUtils.getJsonCodec()
@@ -341,55 +337,6 @@ public class JdbcAgentStateStore implements NamedSessionStore.WithListHeader {
         } catch (Exception e) {
             throw new RuntimeException("Failed to get list: " + key, e);
         }
-    }
-
-    @Override
-    public boolean requiresBoundedSessionId(String userId, String sessionId) {
-        boolean overflow = slotId(userId, sessionId).length() > 255;
-        if (overflow && dialect.sessionStateNameJson() == null) {
-            throw new IllegalArgumentException(
-                    "Session ID exceeds 255 characters and this JDBC dialect does not support named"
-                            + " sessions");
-        }
-        return overflow;
-    }
-
-    @Override
-    public Set<String> listSessionNames(String userId) {
-        if (dialect.sessionStateNameJson() == null) {
-            return Set.of();
-        }
-        BoundSql sql =
-                dialect.sessionStateListNames(likePrefixPattern(normalizeUser(userId) + ":"));
-        try (Connection conn = dataSource.getConnection();
-                PreparedStatement stmt = conn.prepareStatement(sql.sql())) {
-            bindParams(stmt, sql.params());
-            try (ResultSet rs = stmt.executeQuery()) {
-                Set<String> names = new HashSet<>();
-                while (rs.next()) {
-                    names.add(JsonUtils.getJsonCodec().fromJson(rs.getString(2), String.class));
-                }
-                return names;
-            }
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to list named sessions", e);
-        }
-    }
-
-    @Override
-    public void deleteStatePair(String userId, String sessionId, String singleKey, String listKey) {
-        String slot = slotId(userId, sessionId);
-        BoundSql sql =
-                dialect.sessionStateDeletePair(slot, singleKey, listKey, listKey + HASH_KEY_SUFFIX);
-        executeInWriteTransaction(
-                "Failed to delete named state",
-                conn -> {
-                    try (PreparedStatement stmt = conn.prepareStatement(sql.sql())) {
-                        bindParams(stmt, sql.params());
-                        stmt.executeUpdate();
-                    }
-                    return null;
-                });
     }
 
     @Override

@@ -206,7 +206,7 @@ public class AgentRunSandbox extends AbstractBaseSandbox {
         }
         ExecResult result = new ExecResult(r.exitCode, out, r.stderr, truncated);
         if (!result.ok()) {
-            throw new SandboxException.ExecException(r.exitCode, out, r.stderr);
+            throw new SandboxException.ExecException(result);
         }
         return result;
     }

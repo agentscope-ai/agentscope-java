@@ -18,10 +18,9 @@ package io.agentscope.extensions.mysql.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.JdbcStoreAddress;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
-import io.agentscope.harness.agent.journal.JdbcJournalKeys;
-import io.agentscope.harness.agent.journal.StoreJournalStorage.BoundedKeys;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -71,7 +70,7 @@ import org.slf4j.LoggerFactory;
  * primary-key violation as a failed CAS. Both paths are atomic without additional locking, so the
  * store is safe to share among multiple JVMs writing to the same database.
  */
-public class JdbcStore implements BaseStore, BoundedKeys {
+public class JdbcStore implements BaseStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcStore.class);
 
@@ -88,11 +87,11 @@ public class JdbcStore implements BaseStore, BoundedKeys {
     static final Pattern VALID_TABLE_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
     private final DataSource dataSource;
+    private final JdbcStoreAddress address;
     private final JdbcStoreDialect dialect;
     private final ObjectMapper objectMapper;
     private final String tableName;
     private volatile Boolean pointReadsForBatch;
-    private final JdbcJournalKeys journalKeys;
 
     // Pre-resolved SQL (table name substituted in once)
     private final String selectSql;
@@ -107,7 +106,7 @@ public class JdbcStore implements BaseStore, BoundedKeys {
         this.dialect = b.dialect != null ? b.dialect : JdbcStoreDialect.from(b.dataSource);
         this.objectMapper = b.objectMapper != null ? b.objectMapper : new ObjectMapper();
         this.tableName = b.tableName;
-        journalKeys = new JdbcJournalKeys(dataSource, tableName);
+        this.address = new JdbcStoreAddress(dataSource, tableName);
         this.selectSql = String.format(dialect.getSelectSql(), tableName);
         this.upsertSql = String.format(dialect.getUpsertSql(), tableName);
         this.insertSql = String.format(dialect.getInsertSql(), tableName);
@@ -177,23 +176,13 @@ public class JdbcStore implements BaseStore, BoundedKeys {
     }
 
     @Override
+    public void validateAddress(List<String> namespace, String key) {
+        address.validate(namespacePath(namespace), key);
+    }
+
+    @Override
     public boolean supportsAtomicJournalStorage() {
         return true;
-    }
-
-    @Override
-    public boolean usesBoundedJournalKeys() {
-        return !(dialect instanceof SqliteJdbcStoreDialect);
-    }
-
-    @Override
-    public boolean hasJournalKey(List<String> namespace, String key) {
-        return journalKeys.exists(namespacePath(namespace), key);
-    }
-
-    @Override
-    public boolean fitsFlatJournalKey(String key) {
-        return journalKeys.fits(key);
     }
 
     @Override

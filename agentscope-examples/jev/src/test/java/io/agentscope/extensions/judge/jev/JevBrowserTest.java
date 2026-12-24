@@ -17,6 +17,7 @@
 package io.agentscope.extensions.judge.jev;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -26,6 +27,7 @@ import io.agentscope.extensions.judge.jev.browser.JevBrowserNavigator;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserReadTool;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Action;
+import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Link;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Outcome;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Permit;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Receipt;
@@ -33,8 +35,10 @@ import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Scope;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Snapshot;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Source;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Verification;
+import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Viewport;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -43,13 +47,24 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 import reactor.test.StepVerifier;
 
 class JevBrowserTest {
+    static final BoxAnswer.Box WARRANTY = new BoxAnswer.Box(.1, .3, .4, .7);
+    static final Viewport VIEWPORT =
+            new Viewport(new ImageAsset("png", "aW1hZ2U="), Map.of("warranty", WARRANTY));
     final RuntimeContext ctx = RuntimeContext.builder().userId("u").sessionId("s").build();
     final List<JevExecution.Record> records = new CopyOnWriteArrayList<>();
+    final List<SystemOneRequest> judgments = new CopyOnWriteArrayList<>();
+
+    Mono<SystemOneResult> answer(SystemOneRequest request) {
+        judgments.add(request);
+        return JevBrowserExample.syntheticAnswers(request);
+    }
 
     JevBrowserNavigator navigator(
             Function<SystemOneRequest, Mono<SystemOneResult>> caller,
@@ -68,7 +83,11 @@ class JevBrowserTest {
 
     JevBrowserNavigator.Report run(
             Fake session, Function<SystemOneRequest, Mono<SystemOneResult>> caller) {
-        return navigator(caller)
+        return run(session, navigator(caller));
+    }
+
+    JevBrowserNavigator.Report run(Fake session, JevBrowserNavigator navigator) {
+        return navigator
                 .navigate(
                         ctx,
                         JevBrowserExample.GOAL,
@@ -84,6 +103,8 @@ class JevBrowserTest {
         boolean found, closed;
         Outcome outcome = Outcome.APPLIED;
         Function<Integer, Mono<Snapshot>> observe;
+        final List<Snapshot> captures = new CopyOnWriteArrayList<>();
+        Mono<Viewport> viewport;
 
         Fake(Scope scope) {
             this.scope = scope;
@@ -96,6 +117,11 @@ class JevBrowserTest {
 
         public Mono<Snapshot> observe() {
             return Mono.defer(() -> observe.apply(reads.incrementAndGet()));
+        }
+
+        public Mono<Viewport> capture(Snapshot expected) {
+            captures.add(expected);
+            return viewport == null ? JevBrowserSession.super.capture(expected) : viewport;
         }
 
         public Mono<Receipt> execute(Permit permit, Snapshot expected, Action action) {
@@ -136,6 +162,125 @@ class JevBrowserTest {
     }
 
     @Test
+    void visionOnlyCapturesPagesWithLinksAndLeavesOriginalNavigatorTextOnly() {
+        var nav = navigator(this::answer);
+        var f = fake();
+        f.viewport = Mono.just(VIEWPORT);
+        var report = run(f, nav.withVision());
+        assertEquals("VERIFIED", report.status());
+        assertEquals(1, f.actions.get());
+        assertEquals("warranty", report.steps().get(0).proposal().action().target());
+        assertEquals(List.of(JevBrowserExample.page(f.scope, false)), f.captures);
+        var request = judgments.get(0);
+        var state = (Map<?, ?>) request.state();
+        assertEquals(Map.of(state.get("viewport"), VIEWPORT.image()), request.assets());
+        assertEquals(VIEWPORT.linkBounds(), state.get("link_bounds"));
+        assertInstanceOf(NoulQuestion.class, request.questions().get("target_visible"));
+        assertInstanceOf(BoxQuestion.class, request.questions().get("target_location"));
+        assertTrue(judgments.get(1).assets().isEmpty());
+        assertEquals(Set.of("operation"), judgments.get(1).questions().keySet());
+
+        var plain = fake();
+        assertEquals("VERIFIED", run(plain, nav).status());
+        assertTrue(plain.captures.isEmpty());
+        assertTrue(judgments.get(2).assets().isEmpty());
+    }
+
+    static Mono<SystemOneResult> clickWith(SystemOneRequest request, String id, Answer answer) {
+        var result = JevBrowserExample.reply(request, "CLICK", "warranty", .99);
+        var answers = new HashMap<>(result.answers());
+        answers.put(id, answer);
+        return Mono.just(new SystemOneResult(result.model(), answers, result.usage()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"operation", "click_target", "target_visible", "target_location"})
+    void visualClickRequiresEachAnswerToMeetThreshold(String id) {
+        var f = fake();
+        f.viewport = Mono.just(VIEWPORT);
+        var nav =
+                navigator(
+                        q -> {
+                            var low = JevBrowserExample.reply(q, "CLICK", "warranty", .79);
+                            return clickWith(q, id, low.answers().get(id));
+                        });
+        assertEquals("ABSTAIN", run(f, nav.withVision()).status());
+        assertEquals(0, f.actions.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(doubles = {.1, .65, .8}) // Outside, overlapping, or uniquely on the other link.
+    void visualClickRequiresCenterToHitOnlyTheChosenLink(double center) {
+        var f = fake();
+        var page = JevBrowserExample.page(f.scope, false);
+        var other = new Link("other", "Other topic", "https://fixture.test/other");
+        var links = List.of(page.links().get(0), other);
+        var snapshot = new Snapshot(f.scope, "v1", page.url(), "", "", links, false, false, 0);
+        f.observe = n -> Mono.just(snapshot);
+        var bounds = Map.of("warranty", WARRANTY, "other", new BoxAnswer.Box(.1, .3, .6, .9));
+        f.viewport = Mono.just(new Viewport(VIEWPORT.image(), bounds));
+        var location = new BoxAnswer(new BoxAnswer.Box(.1, .3, center - .02, center + .02), .99);
+        var nav = navigator(q -> clickWith(q, "target_location", location));
+        assertEquals("ABSTAIN", run(f, nav.withVision()).status());
+        assertEquals(0, f.actions.get());
+    }
+
+    @Test
+    void staleCaptureReobservesBeforeJudging() {
+        var f = fake();
+        f.viewport = Mono.empty();
+        f.observe = n -> Mono.just(JevBrowserExample.page(f.scope, n > 1));
+        var report = run(f, navigator(JevBrowserExample::syntheticAnswers).withVision());
+        assertEquals("VERIFIED", report.status());
+        assertEquals(1, report.steps().size());
+        assertEquals("v2", report.steps().get(0).pageVersion());
+        assertEquals(0, f.actions.get());
+    }
+
+    @Test
+    void staleShadowCapturePreservesInitialObservation() {
+        var f = fake();
+        f.viewport = Mono.empty();
+        var nav = navigator(this::answer, JevExecution.Mode.SHADOW, Duration.ofSeconds(3));
+        var report = run(f, nav.withVision());
+        assertEquals("OBSERVED", report.status());
+        assertEquals(1, f.reads.get());
+        assertEquals(JevBrowserExample.page(f.scope, false), report.page());
+        assertTrue(judgments.isEmpty());
+        assertEquals(0, f.actions.get());
+    }
+
+    @Test
+    void unusableCaptureNeverFallsBackToText() {
+        assertCaptureFailure(fake(), "BROWSER_ERROR", 1);
+        var stale = fake();
+        stale.viewport = Mono.empty();
+        assertCaptureFailure(stale, "STALE_LIMIT", 3);
+        var unauthorized = fake();
+        unauthorized.viewport =
+                Mono.just(new Viewport(VIEWPORT.image(), Map.of("other", WARRANTY)));
+        assertCaptureFailure(unauthorized, "BROWSER_ERROR", 1);
+    }
+
+    @Test
+    void viewportRejectsInvalidLinkBounds() {
+        for (var box :
+                List.of(new BoxAnswer.Box(-.1, .2, .1, .4), new BoxAnswer.Box(.1, .2, .4, .4))) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> new Viewport(VIEWPORT.image(), Map.of("warranty", box)));
+        }
+    }
+
+    void assertCaptureFailure(Fake f, String status, int attempts) {
+        assertEquals(status, run(f, navigator(this::answer).withVision()).status());
+        assertEquals(attempts, f.captures.size());
+        assertTrue(judgments.isEmpty());
+        assertEquals(0, f.actions.get());
+        assertEquals(1, f.closes.get());
+    }
+
+    @Test
     void actualAgentExecutesOnceAndCloses() {
         var r = JevBrowserExample.runOffline();
         assertEquals(2, r.judgments());
@@ -168,21 +313,15 @@ class JevBrowserTest {
         assertEquals(1, closes.get());
     }
 
-    @Test
-    void toolOffAndShadowReturnIdenticalPageWithoutDispatch() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void toolOffAndShadowReturnIdenticalPageWithoutDispatch(boolean vision) {
         List<JevBrowserReadTool.Result> results = new ArrayList<>();
-        var calls = new AtomicInteger();
         for (var mode : List.of(JevExecution.Mode.OFF, JevExecution.Mode.SHADOW)) {
             var f = fake();
-            var tool =
-                    new JevBrowserReadTool(
-                            navigator(
-                                    r -> {
-                                        calls.incrementAndGet();
-                                        return JevBrowserExample.syntheticAnswers(r);
-                                    },
-                                    mode,
-                                    Duration.ofSeconds(3)));
+            f.viewport = Mono.just(VIEWPORT);
+            var nav = navigator(this::answer, mode, Duration.ofSeconds(3));
+            var tool = new JevBrowserReadTool(vision ? nav.withVision() : nav);
             var context =
                     RuntimeContext.builder()
                             .userId("u")
@@ -190,11 +329,13 @@ class JevBrowserTest {
                             .put(Source.class, new Source(q -> f, JevBrowserExample::verify))
                             .build();
             results.add(tool.read(JevBrowserExample.GOAL, context).block());
+            assertEquals(vision && mode == JevExecution.Mode.SHADOW ? 1 : 0, f.captures.size());
             assertEquals(0, f.actions.get());
             assertEquals(1, f.closes.get());
         }
         assertEquals(results.get(0), results.get(1));
-        assertEquals(1, calls.get());
+        assertEquals(1, judgments.size());
+        assertEquals(vision ? 1 : 0, judgments.get(0).assets().size());
     }
 
     @Test

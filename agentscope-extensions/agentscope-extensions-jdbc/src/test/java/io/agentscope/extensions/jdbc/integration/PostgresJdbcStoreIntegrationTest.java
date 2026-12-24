@@ -29,7 +29,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.store.JdbcStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
-import io.agentscope.harness.agent.journal.StoreJournalStorage;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -55,32 +54,6 @@ class PostgresJdbcStoreIntegrationTest {
 
     private static final List<String> NAMESPACE = List.of("ws");
     private static final String TABLE = "workspace_store";
-
-    @Test
-    void journalPreservesWideLegacyRowBesideAnOverflowRow() throws SQLException {
-        var ds = new PGSimpleDataSource();
-        ds.setUrl(System.getenv("AGENTSCOPE_TEST_POSTGRES_URL"));
-        String schema = "jdbc_test_" + UUID.randomUUID().toString().replace("-", "");
-        execute(ds, "CREATE SCHEMA " + schema);
-        ds.setCurrentSchema(schema);
-        try {
-            var store = open(ds, true);
-            var flat = List.of("ws", "__agentscope_session_log_v1__");
-            String legacy = "agents/" + "a".repeat(300) + "/head.json";
-            String overflow = "agents/" + "z".repeat(2048) + "/head.json";
-            store.put(flat, legacy, Map.of("bytes", "AQ=="));
-            assertTrue(
-                    new StoreJournalStorage(store, NAMESPACE)
-                            .compareAndSet(overflow, 0, new byte[] {2}));
-            var rebuilt = new StoreJournalStorage(open(ds, false), NAMESPACE);
-            assertEquals(List.of(legacy, overflow), rebuilt.listPaths("agents/"));
-            assertEquals(2, rebuilt.readAll(List.of(legacy, overflow)).size());
-            assertTrue(rebuilt.compareAndSet(legacy, 1, new byte[] {3}));
-            assertEquals(2, store.get(flat, legacy).version());
-        } finally {
-            execute(ds, "DROP SCHEMA " + schema + " CASCADE");
-        }
-    }
 
     @Test
     void fixedWidthKeyBatchMatchesPointReads() throws SQLException {

@@ -542,7 +542,7 @@ public class RemoteFilesystemSpec {
                     ns.add(routeSegment);
                     return ns;
                 };
-        return new RemoteFilesystem(store, extended, admission);
+        return new RemoteFilesystem(store, extended, admission, remoteOnly);
     }
 
     private static String routeSegmentFromPrefix(String normalizedPrefix) {

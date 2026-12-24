@@ -19,12 +19,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
 import io.agentscope.extensions.jdbc.dialect.table.StoreDialect;
-import io.agentscope.extensions.jdbc.dialect.vendor.SqliteDialect;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.JdbcStoreAddress;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
-import io.agentscope.harness.agent.journal.JdbcJournalKeys;
-import io.agentscope.harness.agent.journal.StoreJournalStorage.BoundedKeys;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -49,7 +47,7 @@ import org.slf4j.LoggerFactory;
  *
  * @author shanhongyu
  */
-public class JdbcStore implements BaseStore, BoundedKeys {
+public class JdbcStore implements BaseStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcStore.class);
 
@@ -57,15 +55,15 @@ public class JdbcStore implements BaseStore, BoundedKeys {
     private static final String NS_SEPARATOR = "";
 
     private final DataSource dataSource;
+    private final JdbcStoreAddress address;
     private final StoreDialect dialect;
     private final ObjectMapper objectMapper;
     private volatile Boolean pointReadsForBatch;
-    private final JdbcJournalKeys journalKeys;
 
     private JdbcStore(Builder b) {
         this.dataSource = b.dataSource;
         this.dialect = b.dialect;
-        journalKeys = new JdbcJournalKeys(dataSource, dialect.storeTableName());
+        this.address = new JdbcStoreAddress(dataSource, dialect.storeTableName());
         this.objectMapper = b.objectMapper != null ? b.objectMapper : new ObjectMapper();
     }
 
@@ -115,23 +113,13 @@ public class JdbcStore implements BaseStore, BoundedKeys {
     }
 
     @Override
+    public void validateAddress(List<String> namespace, String key) {
+        address.validate(namespacePath(namespace), key);
+    }
+
+    @Override
     public boolean supportsAtomicJournalStorage() {
         return true;
-    }
-
-    @Override
-    public boolean usesBoundedJournalKeys() {
-        return !(dialect instanceof SqliteDialect);
-    }
-
-    @Override
-    public boolean hasJournalKey(List<String> namespace, String key) {
-        return journalKeys.exists(namespacePath(namespace), key);
-    }
-
-    @Override
-    public boolean fitsFlatJournalKey(String key) {
-        return journalKeys.fits(key);
     }
 
     @Override
