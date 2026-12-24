@@ -284,6 +284,17 @@ class FilesystemEnumerationContractTest {
                     public ExecuteResponse execute(
                             RuntimeContext runtimeContext, String command, Integer timeoutSeconds) {
                         executedCommands.add(command);
+                        int searchTagStart = command.indexOf("{agentscope-search-");
+                        if (searchTagStart >= 0) {
+                            String tag =
+                                    command.substring(
+                                            searchTagStart,
+                                            command.indexOf('}', searchTagStart) + 1);
+                            return new ExecuteResponse(
+                                    tag + "\n./own.txt:1:" + OWN_MARKER + "\n\n" + tag + "0\n",
+                                    0,
+                                    false);
+                        }
                         return new ExecuteResponse("FILE:./own.txt\t3\t0\n", 0, false);
                     }
 
