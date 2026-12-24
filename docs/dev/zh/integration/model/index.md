@@ -12,6 +12,7 @@ en_link: /dev/en/integration/model/index
 - [Kimi](/dev/zh/integration/model/kimi)
 - [MiniMax](/dev/zh/integration/model/minimax)
 - [SiliconFlow](/dev/zh/integration/model/siliconflow)
+- [OpenRouter](/dev/zh/integration/model/openrouter)
 - [DashScope](/dev/zh/integration/model/dashscope)
 - [Gemini](/dev/zh/integration/model/gemini)
 - [Anthropic](/dev/zh/integration/model/anthropic)
