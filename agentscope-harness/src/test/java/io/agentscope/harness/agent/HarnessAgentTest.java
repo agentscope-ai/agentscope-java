@@ -1066,6 +1066,100 @@ class HarnessAgentTest {
     }
 
     @Test
+    void customKnowledgeFileReplacesOnlyTheEntryAndKeepsTheCatalog() throws IOException {
+        Path knowledge = Files.createDirectories(workspace.resolve("knowledge"));
+        Files.writeString(knowledge.resolve("KNOWLEDGE.md"), "Default entry body");
+        Files.writeString(knowledge.resolve("guide.md"), "Reference body");
+        Path handbook = Files.createDirectories(workspace.resolve("handbook"));
+        Files.writeString(handbook.resolve("overview.md"), "Shared entry body");
+        Files.writeString(handbook.resolve("sibling.md"), "Unrelated");
+        RecordingModel model = new RecordingModel();
+        RuntimeContext rc = RuntimeContext.builder().userId("alice").sessionId("docs").build();
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .model(model)
+                        .workspace(workspace)
+                        .filesystem(
+                                new RemoteFilesystemSpec(new InMemoryStore())
+                                        .isolationScope(IsolationScope.USER))
+                        .knowledgeFile("./handbook//overview.md")
+                        .disableSubagents()
+                        .build()) {
+            assertEquals("Shared entry body", agent.getWorkspaceManager().readKnowledgeMd(rc));
+            agent.getWorkspaceManager()
+                    .writeUtf8WorkspaceRelative(rc, "handbook/overview.md", "Custom entry body");
+            agent.call(userText("Find the guide"), rc).block(Duration.ofSeconds(20));
+            assertEquals(
+                    "Custom entry body", agent.workspaceFor("alice", "docs").readKnowledgeMd(rc));
+        }
+
+        String reference = model.inputs().get(0).get(1).getTextContent();
+        assertTrue(reference.contains("Custom entry body"));
+        assertTrue(reference.contains("guide.md"));
+        assertFalse(reference.contains("Default entry body"));
+        assertFalse(reference.contains("Reference body"));
+        assertFalse(reference.contains("sibling.md"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                " ",
+                "/tmp/spec.md",
+                "C:\\docs\\spec.md",
+                "../spec.md",
+                "dir\\..\\spec.md",
+                "dir/"
+            })
+    void rejectsInvalidKnowledgeFile(String path) {
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        HarnessAgent.builder()
+                                .model(stubModel("ok"))
+                                .workspace(workspace)
+                                .knowledgeFile(path)
+                                .build());
+    }
+
+    @Test
+    void onlySubagentsSharingTheWorkspaceInheritTheKnowledgeFile() throws IOException {
+        Files.writeString(workspace.resolve("overview.md"), "Team overview");
+        Path isolated = Files.createDirectories(workspace.resolve("private"));
+        Files.createDirectories(isolated.resolve("knowledge"));
+        Files.writeString(isolated.resolve("knowledge/KNOWLEDGE.md"), "Private overview");
+        var parent =
+                HarnessAgent.builder()
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .knowledgeFile("overview.md");
+        var general =
+                HarnessAgentBuilderSupport.buildGeneralPurposeFactory(parent, workspace, null);
+        try (var child = (HarnessAgent) general.create(RuntimeContext.empty())) {
+            assertEquals(
+                    "Team overview",
+                    child.getWorkspaceManager().readKnowledgeMd(RuntimeContext.empty()));
+        }
+        for (WorkspaceMode mode : List.of(WorkspaceMode.SHARED, WorkspaceMode.ISOLATED)) {
+            var declaration =
+                    SubagentDeclaration.builder()
+                            .name("worker")
+                            .description("worker")
+                            .workspace(isolated)
+                            .workspaceMode(mode)
+                            .build();
+            var factory =
+                    HarnessAgentBuilderSupport.buildDeclaredFactory(
+                            parent, declaration, workspace, null);
+            try (var child = (HarnessAgent) factory.create(RuntimeContext.empty())) {
+                assertEquals(
+                        mode == WorkspaceMode.SHARED ? "Team overview" : "Private overview",
+                        child.getWorkspaceManager().readKnowledgeMd(RuntimeContext.empty()));
+            }
+        }
+    }
+
+    @Test
     void workspaceKnowledgeIsIsolatedAcrossUsersAndRefreshesOnSessionResume() {
         InMemoryStore store = new InMemoryStore();
         RecordingModel model = new RecordingModel();

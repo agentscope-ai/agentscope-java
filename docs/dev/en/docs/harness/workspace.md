@@ -478,9 +478,19 @@ knowledge/
 └── ...
 ```
 
-At load time:
+If your workspace already has a handbook, select its overview directly.
 
-- `KNOWLEDGE.md` and the sorted path listing of other files under `knowledge/` (any depth) are rendered as a request-only `HARNESS_CONTEXT` reference User message (`source="workspace:knowledge"`), normally placed right after the skill catalog and before the conversation; the agent reads detailed files on demand with `read_file` / `grep_files` / `glob_files`.
+```java
+HarnessAgent agent = HarnessAgent.builder()
+        .model(model)
+        .workspace(workspace)
+        .knowledgeFile("handbook/overview.md")
+        .build();
+```
+
+Use a workspace-relative file path without `..` segments. The configured file replaces the default entry `knowledge/KNOWLEDGE.md`. If the file is missing, the overview is omitted. The catalog still lists files under `knowledge/`. Other files under `handbook/` stay out of the catalog.
+
+- The overview and the sorted path listing of files under `knowledge/` (any depth) are rendered as a request-only `HARNESS_CONTEXT` reference User message (`source="workspace:knowledge"`), normally placed right after the skill catalog and before the conversation; the agent reads detailed files on demand with `read_file` / `grep_files` / `glob_files`.
 - Workspace knowledge remains optional reference material outside durable history and is eligible for budget eviction when input space is tight.
 
 This "details on disk, index in the prompt" pattern keeps token budget bounded even with a large knowledge base.

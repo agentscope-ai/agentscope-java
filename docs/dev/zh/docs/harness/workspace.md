@@ -472,9 +472,19 @@ knowledge/
 └── ...
 ```
 
-加载时：
+如果工作区已有团队手册，可以直接指定手册的概览文件。
 
-- `KNOWLEDGE.md` 全文与 `knowledge/` 下其它文件（任意深度）按字典序排列后的路径清单会一起渲染成仅供本轮请求使用的 `HARNESS_CONTEXT` 参考 User 消息（`source="workspace:knowledge"`），通常位于技能目录之后、对话历史之前；细节文件由 agent 用 `read_file` / `grep_files` / `glob_files` 按需读取。
+```java
+HarnessAgent agent = HarnessAgent.builder()
+        .model(model)
+        .workspace(workspace)
+        .knowledgeFile("handbook/overview.md")
+        .build();
+```
+
+请使用工作区内的相对文件路径，路径中不能包含 `..` 段。指定的文件会替换默认入口 `knowledge/KNOWLEDGE.md`。如果找不到指定文件，本轮就省略概览。参考文件清单仍只列出 `knowledge/` 下的文件，`handbook/` 下的其他文件不会进入清单。
+
+- 概览正文与 `knowledge/` 下文件（任意深度）按字典序排列后的路径清单会一起渲染成仅供本轮请求使用的 `HARNESS_CONTEXT` 参考 User 消息（`source="workspace:knowledge"`），通常位于技能目录之后、对话历史之前；细节文件由 agent 用 `read_file` / `grep_files` / `glob_files` 按需读取。
 - 工作区知识仍属于持久历史之外的可选参考材料，输入预算紧张时按策略参与淘汰。
 
 这种"目录里全是细节，prompt 里只放索引"的模式，避免把整个知识库塞进 token 预算。

@@ -150,6 +150,7 @@ import io.agentscope.harness.agent.tools.McpServerRegistrationListener;
 import io.agentscope.harness.agent.tools.ToolFilter;
 import io.agentscope.harness.agent.tools.ToolsConfig;
 import io.agentscope.harness.agent.tools.ToolsConfigLoader;
+import io.agentscope.harness.agent.workspace.WorkspaceConstants;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import io.agentscope.harness.agent.workspace.WorkspacePathNormalizer;
 import io.agentscope.harness.agent.workspace.plan.PlanModeManager;
@@ -1587,6 +1588,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         Object externalSubagentTool;
         Function<String, Model> modelResolver;
         CapabilityResolver capabilityResolver;
+        String knowledgeFile = WorkspaceConstants.DEFAULT_KNOWLEDGE_FILE;
         final List<String> additionalContextFiles = new ArrayList<>();
         int maxContextTokens = 8000;
 
@@ -1763,7 +1765,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
          *       {@link #skillFilter(io.agentscope.core.skill.SkillFilter)},
          *       {@link #environment(String)}</li>
          *   <li>Plan mode: {@link #enablePlanMode()}, {@link #planFileDirectory(String)}</li>
-         *   <li>Context engineering: {@link #additionalContextFile(String)},
+         *   <li>Context engineering: {@link #knowledgeFile(String)}, {@link #additionalContextFile(String)},
          *       {@link #maxContextTokens(int)}, {@link #compaction(CompactionConfig)},
          *       {@link #toolResultEviction(ToolResultEvictionConfig)},
          *       {@link #toolsConfig(ToolsConfig)},
@@ -2536,6 +2538,19 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
 
         /**
+         * Selects the workspace-relative file loaded as knowledge reference material.
+         * Defaults to {@code knowledge/KNOWLEDGE.md}. The file catalog still lists
+         * {@code knowledge/}. A missing entry contributes no text.
+         *
+         * @param relativePath a non-blank relative file path without {@code ..} segments
+         * @return this builder
+         */
+        public Builder knowledgeFile(String relativePath) {
+            this.knowledgeFile = relativePath;
+            return this;
+        }
+
+        /**
          * Adds a custom context file (relative to workspace) loaded into the system prompt
          * alongside AGENTS.md, MEMORY.md, and KNOWLEDGE.md.
          */
@@ -3101,8 +3116,10 @@ public class HarnessAgent implements Agent, AutoCloseable {
             } else if (!filesystemRoutes.isEmpty()) {
                 filesystem = withFilesystemRoutes(filesystem, filesystemRoutes);
             }
+            final String capturedKnowledgeFile = knowledgeFile;
             WorkspaceManager wsManager =
-                    WorkspaceManager.withNamespace(resolvedWorkspace, filesystem, nsFactory);
+                    WorkspaceManager.withNamespace(
+                            resolvedWorkspace, filesystem, nsFactory, capturedKnowledgeFile);
             wsManager.validate();
 
             ThreadJournalStore effectiveThreadJournalStore = threadJournalStore;
@@ -3121,7 +3138,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
                         AbstractFilesystem ctxFs =
                                 new io.agentscope.harness.agent.filesystem.BakedContextFilesystem(
                                         sharedFilesystemRef, bakedRc);
-                        return WorkspaceManager.withNamespace(capturedWorkspace, ctxFs, ctxNs);
+                        return WorkspaceManager.withNamespace(
+                                capturedWorkspace, ctxFs, ctxNs, capturedKnowledgeFile);
                     };
 
             // ---- MessageBus / AsyncToolRegistry: workspace defaults ----

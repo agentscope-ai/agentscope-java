@@ -104,7 +104,7 @@ Harness 将当前日期（`session_state`）和子代理能力/状态目录合�
 | --- | --- | --- |
 | System | 合并后的指令、项目规则、当前日期和子代理能力/状态目录 | 项目编码约定、当前日期、可用子代理 |
 | 技能目录 | Harness 生成的临时 User 消息 `<available_skills>` | 本轮可见的技能 |
-| 工作区知识 | `knowledge/KNOWLEDGE.md` 与排序后的 `knowledge/` 文件清单 | 领域规范、参考资料索引 |
+| 工作区知识 | `knowledgeFile(...)`（默认为 `knowledge/KNOWLEDGE.md`）与排序后的 `knowledge/` 文件清单 | 领域规范、参考资料索引 |
 | 对话历史 | 用户输入、Assistant 消息、工具调用与结果；必要时包含历史摘要 | 用户报告的问题、已读代码、刚才的测试结果 |
 | 任务与计划 | 任务和计划状态投影，渲染在对话之后 | 当前待办、计划模式 |
 | 当前状态 | `ContextBlock.runtime`，渲染在对话之后 | 最新构建状态 |
