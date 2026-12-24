@@ -1,6 +1,6 @@
 # AgentScope Durable
 
-[Chinese usage guide](../docs/dev/zh/docs/harness/durable.md)
+[Chinese usage guide](../docs/dev/zh/docs/durable/index.md)
 
 **AgentScope Durable is an embeddable framework for running Agent tasks across
 client disconnects, application restarts, and execution-host replacement.** It gives
@@ -29,7 +29,7 @@ verification.
 
 ## Start here
 
-- Application integration: [Java usage guide](../docs/dev/en/docs/harness/durable.md).
+- Application integration: [Java usage guide](../docs/dev/en/docs/durable/index.md).
 - User operations, messages and events: [public interaction contract](protocol/public-interaction-contract.en.md).
 - Authoritative schema and shared fixtures: [protocol entry](protocol/README.md).
 - Host wiring and launch instructions: [Spring Boot examples](../agentscope-examples/durable/README.en.md).
@@ -75,6 +75,9 @@ Durable keeps three kinds of information connected: the Harness's private native
 state, durable execution facts, and public messages/events. A display snapshot can
 rebuild a UI; the native checkpoint and execution facts determine how work continues.
 Applications use the public API without interpreting private checkpoint formats.
+The AgentScope adapter advances the native recovery cursor when it commits a
+settled Turn, including cancellation and failure settlement. A replacement Brain
+loads the last complete state checkpoint and replays the journal entries after it.
 
 ### Session, Thread, Turn, and Run
 
@@ -166,9 +169,10 @@ var current = turn.status();
 var history = session.history(null, 100);
 ```
 
-For continuous observation, `session.observe(onSnapshot, onEvent)` delivers a
-consistent snapshot followed by events. The overload taking a saved cursor resumes
-replay, and expired cursors trigger snapshot resynchronization. HTTP hosts expose
+For continuous observation, use `subscribeEvents` with
+`EventStreamOptions.builder().fromSnapshot().build()` to receive a consistent snapshot
+and then follow its cursor. Use `after(savedCursor)` to resume replay. Expired cursors
+trigger snapshot resynchronization. HTTP hosts expose
 the same model through SSE and `Last-Event-ID`. Message IDs and attempt/revision
 rules let clients replace partial output rather than append replayed text twice.
 Closing the stream stops observation; it does not cancel the task.
@@ -178,6 +182,24 @@ Agent definitions and Executors, and start the Runtime. It discovers recoverable
 work, restores native state at supported boundaries, and continues the original
 Turn. Completed results remain available without another Agent invocation. Reading
 history alone does not start execution.
+
+Register per-tool policies with `AgentScopeAdapter.withNativeToolRecovery(policies, modelCheck)`.
+The first native dispatch records the policy and the admitted arguments. A replacement Brain
+uses that record even if its configuration changes. Use `NativeToolRecovery.Replay.SAFE` for
+reads or operations that tolerate duplicate execution. After a lost result the Brain runs the
+same call again. The default, `NEVER`, parks the Turn unless an optional model check can
+verify the outcome. Pass `null` to disable that check.
+
+A `NativeToolRecovery.ModelCheck` gives the model one read-only lookup tool. The application
+looks up the original operation in an independent system, validates its identity and arguments,
+and returns a terminal tool result and evidence reference. A missing record, inconsistent result
+or model-only assertion leaves the Turn waiting. An authorized host submits verified
+outcomes through `NativeToolReconciliation.submit(backend, threadKey, turnId)`.
+The Turn waits for evidence even after a cancellation request.
+
+The first scheduled owner persists its recovery policy for consecutive lease
+losses. PostgreSQL hosts bound idle transactions by the shortest lease they serve
+and respect shorter database limits.
 
 Recovery reuses committed native results and tool outcomes. An interrupted model
 request whose result was never committed may need another model invocation.
@@ -213,7 +235,8 @@ with task completion can be rejected because its state precondition no longer ho
 clients should re-read the Turn. Steer does not interrupt a model mid-token or undo
 an already dispatched tool. Active cancellation records intent and coordinates
 outstanding execution; a remote operation is only cancelled when its outcome is
-confirmed.
+confirmed. Once the backend accepts cancellation, it rejects subsequent invocation
+commits except cancellation settlement. Previously committed messages remain in history.
 
 Other controls cover context injection, withdrawal of unapplied input, interaction
 responses, and explicit pause/resume. Pause takes effect at a safe boundary; observe
@@ -272,11 +295,7 @@ checks that its controlled file effect happens once:
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 ```
 
-For separate Brain and Hands processes, start with the
-[RocketMQ echo example](../agentscope-examples/durable/brain-hands/echo-tool/README.en.md), then
-the [queued Sandbox example](../agentscope-examples/durable/brain-hands/tool-in-sandbox/README.en.md).
-Brain–Hands separation is optional; it does not require every tool to become a
-remote service.
+For separate Brain and Hands processes, start with the [SSE sandbox tests](../agentscope-examples/durable/brain-hands/sse-sandbox-tests/README.en.md). The [sandbox recovery example](../agentscope-examples/durable/brain-hands/tool-in-sandbox/README.en.md) covers recovery over RocketMQ or SSE. The [RocketMQ MCP example](../agentscope-examples/durable/brain-hands/mcp-tool/README.en.md) shows Hands proxying an Agent tool call to an independent MCP server.
 
 ### 4. Automatically claim unfinished work after a host fails
 
@@ -300,6 +319,17 @@ var host = DurableRuntime.builder()
         .build();
 host.start();
 ```
+
+PostgreSQL bounds idle record transactions by the configured lease and any shorter
+database timeout. Without a configured bound the store defaults to 30 seconds.
+This lets PostgreSQL release record locks after a disconnected host stops sending SQL.
+
+The AgentScope adapter supplies an `Idempotency-Key` for each model generation.
+After a crash with a request in flight, recovery can send a second HTTP request
+with the same key. A provider that implements idempotency can return the original
+generation. Providers that ignore the key can generate and bill twice. Completed
+journaled responses replay locally. Explicit per-request idempotency headers
+take precedence.
 
 Initialize the Backend schema during provisioning with
 `PostgresBackend.initializeSchema(dataSource)`, add the PostgreSQL driver, and point
@@ -371,8 +401,9 @@ recovery procedures aligned with the guarantees your application needs.
 
 | Directory | Responsibility |
 | --- | --- |
-| `durable-runtime` | Public APIs, scheduling/recovery, transactional state machine, messages and events |
-| `durable-worker` | Caller-side reliable delivery, Hands execution ledger, recovery and batching |
+| `durable-runtime` | Durable APIs, scheduling and recovery, caller-side command delivery, HTTP clients and framework-independent HTTP/SSE protocols |
+| `agentscope-durable-webmvc-spring-boot-starter` / `agentscope-durable-webflux-spring-boot-starter` | Mount selected Durable endpoints in Servlet or reactive Spring Boot hosts |
+| `durable-worker` | Hands execution ledger, recovery and batching, and the outbound SSE client |
 | `durable-adapters/durable-adapter-harness-agentscope` | Native ReActAgent/HarnessAgent adapter and checkpoint codec |
 | `agentscope-examples/durable` | Separate integrated/brain-hands host examples, not library runtime dependencies |
 
@@ -387,7 +418,6 @@ Infrastructure extensions all live in [`../agentscope-extensions`](../agentscope
 | Extension directory | Use |
 | --- | --- |
 | [durable-jdbc](../agentscope-extensions/agentscope-extensions-durable-jdbc) | SQLite and PostgreSQL backends |
-| [durable-http](../agentscope-extensions/agentscope-extensions-durable-http) | Public/internal HTTP clients, handlers and SSE |
 | [durable-sandbox](../agentscope-extensions/agentscope-extensions-durable-sandbox) | Sandbox bindings, detached operations, output and cleanup |
 | [durable-rocketmq](../agentscope-extensions/agentscope-extensions-durable-rocketmq) | Queued Brain–Hands execution and optional wakeups |
 | [durable-objects](../agentscope-extensions/agentscope-extensions-durable-objects) | S3/MinIO and OSS object stores |
@@ -405,21 +435,56 @@ Run from the repository root; launchers live alongside each scenario:
 bash agentscope-examples/durable/integrated/quickstart/run.sh
 bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
-bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
+bash agentscope-examples/durable/brain-hands/mcp-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
 `integrated` includes quickstart, API-only http-server and colocated tool-in-sandbox.
 The tool-in-sandbox launcher runs sequential `start` and `resume` JVMs, each colocating
-Brain and Hands. `brain-hands` includes echo-tool and tool-in-sandbox, with independent
-Brain/Hands processes communicating through MQ. Each module packages `${artifact}-brain.jar`
+Brain and Hands. `brain-hands` includes sse-sandbox-tests, mcp-tool and tool-in-sandbox, with independent
+Brain/Hands processes communicating over SSE/HTTP or RocketMQ. Each module packages `${artifact}-brain.jar`
 and `${artifact}-hands.jar` with separate Java main classes and runners, without a Java role
 argument or enum. Use `run.sh <brain|hands> <endpoint> [data-directory]` to select the JAR;
-there is no `worker` alias. Start Hands first, then Brain in another terminal.
+there is no `worker` alias. For RocketMQ, start Hands first, then Brain in another terminal.
 Offline fixtures need no model credentials. Local Sandbox requires POSIX shell and Python 3
 and runs with host permissions, not production isolation. Real queued runs also require
 RocketMQ 5, topics/groups and authorization. `--compile-only` checks packaging, not broker
 or end-to-end delivery; see each scenario README for infrastructure and configuration.
+
+## Docker recovery regressions
+
+Run the Docker fault regression from the repository root with Docker, Python 3, Maven and a JDK on PATH:
+
+```sh
+python3 agentscope-durable/scripts/docker-regression/run.py
+```
+
+The runner builds the current checkout and starts PostgreSQL, RocketMQ, independent Brain and
+Hands JVMs, and a counting model endpoint on isolated Docker networks. It disconnects receivers
+from the broker before ACK while retaining database and model connectivity. Separate scenarios kill
+the model requester and checkpoint writer. The tool recovery cases query a committed effect or reconcile an opaque effect against external evidence. The checks compare broker message IDs, provider executions, committed effects,
+terminal events and committed answers. The runner removes its containers,
+volumes and network on exit. The default image is `apache/rocketmq:5.5.0`. Set
+`ROCKETMQ_IMAGE` to use another LiteTopic-compatible RocketMQ image (5.5.0 or later)
+with `mqbroker`, `mqproxy` and `mqadmin`. The runner starts the proxy in cluster mode
+to support LiteTopic delivery.
+
+The paired-consumer comparison starts separate NameServer, Broker, Proxy and consumer JVMs,
+runs eight queues with the same consumer group, and verifies each Broker direct-memory limit
+from the running JVM before delivery.
+The normal fault suite sets the Broker JVM direct-memory limit to 1 GiB and checks the POP log
+for Netty allocation failures. In the two-Hands PostgreSQL fixture on RocketMQ 5.5.1, a
+128 MiB Broker direct-memory limit caused POP allocations to fail. The Proxy then
+timed out waiting for the Broker, and the clients reported receive deadlines. A Proxy pause
+can also produce this client error. Use the Broker POP log and Proxy response together to
+identify which path occurred.
+
+The comparison checks ordinary delivery, repeated receive deadlines during a Proxy pause, and redelivery
+to the surviving consumer after killing its peer before ACK.
+
+```sh
+python3 agentscope-durable/scripts/docker-regression/compare_consumers.py
+```
 
 ## Build and check
 
@@ -440,7 +505,7 @@ operations are not promised exactly-once execution.
 
 ## Usage and reference
 
-- [Java usage guide](../docs/dev/en/docs/harness/durable.md): reconnect, control tasks,
+- [Java usage guide](../docs/dev/en/docs/durable/index.md): reconnect, control tasks,
   configure independent Threads and diagnose recovery.
 - [Public interaction contract](protocol/public-interaction-contract.en.md): lifecycle,
   controls, messages and events.

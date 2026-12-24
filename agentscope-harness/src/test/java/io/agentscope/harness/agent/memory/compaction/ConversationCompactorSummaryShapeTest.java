@@ -473,6 +473,18 @@ class ConversationCompactorSummaryShapeTest {
         assertFalse(
                 withoutTail.contains("The messages that follow this summary"),
                 "no tail note when nothing is preserved");
+
+        String carriedWithTail =
+                text(ConversationCompactor.buildSummaryMessage("SUMMARY_TEXT", null, true, true));
+        assertTrue(carriedWithTail.contains("first user message following this summary"));
+        assertTrue(carriedWithTail.contains("already included in the summary above"));
+        assertTrue(carriedWithTail.contains("remaining messages that follow it"));
+
+        String carriedOnly =
+                text(ConversationCompactor.buildSummaryMessage("SUMMARY_TEXT", null, false, true));
+        assertTrue(carriedOnly.contains("user message that follows this summary"));
+        assertTrue(carriedOnly.contains("already included in the summary above"));
+        assertFalse(carriedOnly.contains("remaining messages that follow it"));
     }
 
     @Test

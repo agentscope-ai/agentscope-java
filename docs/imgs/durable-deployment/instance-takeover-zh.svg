@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="480" viewBox="0 0 1200 480" role="img" aria-labelledby="title desc" lang="zh">
+  <title id="title">客户端重连与应用实例接管</title>
+  <desc id="desc">客户端按事件游标补读进度。原应用实例退出后，兼容实例取得新租约，从共享后端恢复原 Turn，按原执行标识查询外部作业。</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .zone { fill: #ebf6f3; stroke: #75b3a9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="480" fill="#f9fbfc"/>
+
+  <!-- Client and external tool -->
+  <rect x="16" y="79" width="246" height="106" rx="12" class="panel"/>
+  <text x="139" y="117" class="title">重连的客户端</text>
+  <text x="139" y="148" class="note blue">会话标识 · 事件游标</text>
+  <rect x="16" y="342" width="246" height="104" rx="12" class="worker"/>
+  <text x="139" y="379" class="title">外部作业服务</text>
+  <text x="139" y="410" class="note green">跟踪原工具调用</text>
+
+  <!-- Application replicas -->
+  <rect x="420" y="16" width="360" height="448" rx="17" class="group"/>
+  <text x="600" y="49" class="heading blue">应用副本</text>
+  <rect x="440" y="79" width="320" height="106" rx="12" class="panel"/>
+  <text x="600" y="117" class="title">会话 API</text>
+  <text x="600" y="148" class="note blue">读取快照 · 订阅事件</text>
+  <rect x="440" y="218" width="320" height="92" rx="12" class="panel"/>
+  <text x="600" y="249" class="title">原实例 A · 已退出</text>
+  <text x="600" y="280" class="note blue">内嵌 DurableRuntime</text>
+  <rect x="440" y="342" width="320" height="104" rx="12" class="accent"/>
+  <text x="600" y="379" class="title white">接管实例 B</text>
+  <text x="600" y="410" class="note white">内嵌 DurableRuntime</text>
+
+  <!-- Shared durable records -->
+  <rect x="938" y="16" width="246" height="448" rx="17" class="zone"/>
+  <text x="1061" y="49" class="heading green">共享持久后端</text>
+  <rect x="954" y="79" width="214" height="106" rx="12" class="worker"/>
+  <text x="1061" y="117" class="title">会话事件</text>
+  <text x="1061" y="148" class="note green">已提交的进展</text>
+  <rect x="954" y="218" width="214" height="228" rx="12" class="worker"/>
+  <text x="1061" y="254" class="title">同一个 Turn</text>
+  <text x="1061" y="299" class="note green">租约 · 等待条件</text>
+  <text x="1061" y="345" class="note green">执行日志 · 检查点</text>
+  <text x="1061" y="391" class="note green">工具调用与结果</text>
+
+  <!-- Resume the event stream -->
+  <path d="M264 111H438" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="351" y="94" class="label blue">按游标续读</text>
+  <path d="M438 153H264" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="351" y="172" class="label green">进展与待办</text>
+  <path d="M762 132H952" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="857" y="112" class="label green">读取会话事件</text>
+
+  <!-- Claim the original Turn after the lease ends -->
+  <path d="M762 264H952" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="857" y="244" class="label blue">退出前提交</text>
+  <path d="M762 364H952" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="857" y="345" class="label blue">领取新租约</text>
+  <path d="M952 415H762" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="857" y="434" class="label green">恢复已存进度</text>
+  <path d="M438 364H264" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="351" y="345" class="label blue">按原标识查询</text>
+  <path d="M264 415H438" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="351" y="434" class="label green">状态与结果</text>
+</svg>

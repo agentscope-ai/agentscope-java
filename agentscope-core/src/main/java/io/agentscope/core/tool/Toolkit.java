@@ -382,20 +382,23 @@ public class Toolkit {
         }
     }
 
+    /** Route calls to this registered name through the external-tool suspension path.
+     * The policy follows the name across registration refreshes and is inherited by toolkit copies.
+     * The original tool supplies its schema, permissions and registration metadata.
+     */
+    public void routeExternally(String toolName) {
+        toolRegistry.routeExternally(toolName);
+    }
+
     /**
-     * Check if a tool is an external tool (requires execution outside the framework).
-     *
-     * <p>A tool is considered external when it extends {@link ToolBase} and reports
-     * {@code isExternalTool() == true} — for example {@link SchemaOnlyTool}, or any
-     * {@code @Tool(externalTool=true)} method. When this returns true, the framework will skip
-     * execution and surface the tool call to the user via {@code TOOL_SUSPENDED}.
+     * Check whether the tool is intrinsically external or routed externally by this Toolkit.
      *
      * @param toolName The name of the tool to check
      * @return true if the tool is an external tool, false otherwise
      */
     public boolean isExternalTool(String toolName) {
         AgentTool tool = getTool(toolName);
-        return tool instanceof ToolBase tb && tb.isExternalTool();
+        return toolRegistry.isExternal(tool);
     }
 
     /**
@@ -411,7 +414,7 @@ public class Toolkit {
      */
     public boolean isExternalTool(String toolName, ToolRequestConfig requestConfig) {
         AgentTool tool = getTool(toolName, requestConfig);
-        return tool instanceof ToolBase tb && tb.isExternalTool();
+        return toolRegistry.isExternal(tool);
     }
 
     /**
@@ -1245,6 +1248,18 @@ public class Toolkit {
         replaceAgentTool(metaTool);
 
         logger.info("Registered meta tool: reset_equipped_tools");
+    }
+
+    /**
+     * Checks whether a preset overrides a tool argument without exposing the preset value.
+     *
+     * @param toolName the registered tool name
+     * @param parameterName the argument name
+     * @return true if the registration has this preset, false for an unknown tool or absent key
+     */
+    public boolean hasToolPresetParameter(String toolName, String parameterName) {
+        RegisteredToolFunction registered = toolRegistry.getRegisteredTool(toolName);
+        return registered != null && registered.hasPresetParameter(parameterName);
     }
 
     /**

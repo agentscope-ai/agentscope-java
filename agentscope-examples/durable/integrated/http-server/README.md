@@ -1,24 +1,20 @@
-# HTTP Server Spring Boot Web 示例
+# HTTP Server Spring Web MVC 示例
 
 [English](README.en.md) · [返回总览](../../README.md)
 
-该模块是一个独立、标准的 Spring Boot Web 应用。`HttpServerApplication` 直接启动一个
-Servlet 应用上下文；`HttpServerConfiguration` 通过普通 `@Bean` 创建 `SessionBackend` 和
-`DurableRuntime`，Controller 使用构造器注入。应用中没有 `SpringApplicationBuilder`、子上下文、
-动态 Bean 注册或场景 Runner。
-
-Controller 只负责参数、授权和 Spring `SseEmitter` 生命周期。事件分页、wakeup、cursor 推进和
-过期重同步由 Durable Core 的 `SessionEventStream` 统一处理，应用通过
-`session.streamEvents(...)` 打开事件流，无需直接操作 `SessionEventClient`。
+该示例是运行在 Tomcat 上的 Spring Boot MVC 应用。`HttpServerConfiguration` 创建
+`SessionBackend` 和 `DurableRuntime`，并通过 `agentscope-durable-webmvc-spring-boot-starter`
+提供的 `DurableWebMvc` Bean 挂载公共 API 和授权策略。MVC 在 Servlet 异步任务中写出 SSE，
+Durable 负责分页、推进游标和重放事件。
 
 ```mermaid
 flowchart LR
     B[Spring Boot] --> C[HttpServerConfiguration]
     C --> DB[SessionBackend Bean]
     DB --> R[DurableRuntime Bean]
-    R --> MVC[HttpServerController]
-    MVC --> API[POST /api]
-    MVC --> SSE[GET /events]
+    R --> W[DurableWebMvc]
+    W --> API[POST /api]
+    W --> SSE[GET /events]
 ```
 
 该宿主刻意不启动 Brain：它负责持久化 Session、Thread、Turn 和公共事件，执行宿主可在其他
@@ -41,7 +37,7 @@ bash agentscope-examples/durable/integrated/http-server/run.sh
 也可以直接构建并启动：
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -B -ntp -T1C \
   -pl :agentscope-durable-example-http-server -am package
 
 java -jar agentscope-examples/durable/integrated/http-server/target/agentscope-durable-example-http-server.jar
@@ -67,7 +63,7 @@ java -jar agentscope-examples/durable/integrated/http-server/target/agentscope-d
 ## 验证场景
 
 ```sh
-mvn -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -T1C \
   -pl :agentscope-durable-example-http-server -am \
   -Dtest=HttpServerApplicationTest -Dsurefire.failIfNoSpecifiedTests=false \
   -Djacoco.skip=true test

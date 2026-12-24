@@ -32,19 +32,45 @@ public interface HarnessAdapter extends AutoCloseable {
         DELTA
     }
 
+    /** Guarantees required at command admission and when enforcing per-Turn settings. */
+    record Features(boolean supplementalInputs, boolean modelAccounting) {}
+
     record Capabilities(
             String stateVersion,
             RecoveryBoundary recoveryBoundary,
             EventDelivery eventDelivery,
             boolean externalTools,
-            List<String> inputContentTypes) {
+            List<String> inputContentTypes,
+            Features features) {
+        /** An adapter must opt in before the host accepts active inputs or model limits. */
+        public Capabilities(
+                String stateVersion,
+                RecoveryBoundary recoveryBoundary,
+                EventDelivery eventDelivery,
+                boolean externalTools,
+                List<String> inputContentTypes) {
+            this(
+                    stateVersion,
+                    recoveryBoundary,
+                    eventDelivery,
+                    externalTools,
+                    inputContentTypes,
+                    new Features(false, false));
+        }
+
         public Capabilities {
+            if (features == null) features = new Features(false, false);
             DurableJson.text(stateVersion, "stateVersion");
             inputContentTypes = List.copyOf(inputContentTypes);
         }
     }
 
     Capabilities capabilities();
+
+    /** Implementations must enforce or convey a frozen delegation policy before executing work. */
+    default boolean supportsDelegationPolicy() {
+        return false;
+    }
 
     /** Factory and native invocation turn off event loops; all authoritative writes use the context. */
     void execute(HarnessContext context) throws Exception;

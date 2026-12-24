@@ -22,13 +22,13 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
 /**
  * A typed question sent to a TypeSafe System One model.
  *
- * <p>Questions are intentionally closed-world: the caller declares the legal options or levels,
- * and the model returns a probability distribution over them.
+ * <p>Ask for a yes/no probability, a choice, a score, or a bounding box in an image.
  */
 @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.PROPERTY, property = "type")
 @JsonSubTypes({
     @JsonSubTypes.Type(value = NoulQuestion.class, name = "noul"),
     @JsonSubTypes.Type(value = ChoiceQuestion.class, name = "choice"),
-    @JsonSubTypes.Type(value = ScoreQuestion.class, name = "score")
+    @JsonSubTypes.Type(value = ScoreQuestion.class, name = "score"),
+    @JsonSubTypes.Type(value = BoxQuestion.class, name = "box")
 })
-public sealed interface Question permits NoulQuestion, ChoiceQuestion, ScoreQuestion {}
+public sealed interface Question permits NoulQuestion, ChoiceQuestion, ScoreQuestion, BoxQuestion {}

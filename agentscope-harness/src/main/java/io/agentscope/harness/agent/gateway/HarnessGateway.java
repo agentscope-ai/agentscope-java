@@ -15,12 +15,14 @@
  */
 package io.agentscope.harness.agent.gateway;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
@@ -353,6 +355,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             String subagentId,
             String agentId,
             String sessionId,
+            String userId,
             Agent agent,
             OutboundAddress replyTo) {}
 
@@ -368,14 +371,25 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      */
     public String exposeSubagent(
             String agentId, String sessionId, Agent agent, OutboundAddress replyTo) {
+        return exposeSubagent(agentId, sessionId, agent, replyTo, null);
+    }
+
+    /**
+     * Exposes a subagent with the trusted caller identity used for cold materialization.
+     *
+     * @param userId the parent invocation's user identity; null preserves anonymous exposure
+     */
+    public String exposeSubagent(
+            String agentId, String sessionId, Agent agent, OutboundAddress replyTo, String userId) {
         Objects.requireNonNull(agent, "agent");
         String subagentId = "sub-" + UUID.randomUUID().toString().substring(0, 8);
         exposedSessions.put(
-                subagentId, new ExposedSession(subagentId, agentId, sessionId, agent, replyTo));
+                subagentId,
+                new ExposedSession(subagentId, agentId, sessionId, userId, agent, replyTo));
         try {
             subagentRegistry.register(
                     new SubagentRecord(
-                            subagentId, agentId, sessionId, null, null, Instant.now(), null));
+                            subagentId, agentId, sessionId, userId, null, Instant.now(), null));
         } catch (RuntimeException e) {
             log.warn(
                     "Failed to persist exposed-subagent record {}: {}", subagentId, e.getMessage());
@@ -498,6 +512,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
                         record.subagentId(),
                         record.agentId(),
                         record.sessionId(),
+                        record.userId(),
                         agentOpt.get(),
                         null);
         exposedSessions.putIfAbsent(subagentId, rebuilt);
@@ -511,7 +526,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             return Mono.error(new IllegalArgumentException("Unknown subagentId: " + subagentId));
         }
 
-        RuntimeContext rtc = RuntimeContext.builder().sessionId(session.sessionId()).build();
+        RuntimeContext rtc = exposedRuntimeContext(session);
         String gateKey = "subagent:" + subagentId;
 
         return withGatedTurn(gateKey, () -> invokeExposedAgent(session.agent(), messages, rtc))
@@ -535,6 +550,21 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         return agent.call(messages);
     }
 
+    /**
+     * Builds the {@link RuntimeContext} for a turn addressed to an exposed subagent. Carries the
+     * subagent's session id together with the owning user id captured at exposure time, so the
+     * turn loads and stores state from the same {@code (userId, sessionId)} slot as the original
+     * run — mirroring the {@link #runWakeup(String, String)} contract. A blank user id preserves
+     * the legacy anonymous behavior.
+     */
+    private static RuntimeContext exposedRuntimeContext(ExposedSession session) {
+        RuntimeContext.Builder rtcBuilder = RuntimeContext.builder().sessionId(session.sessionId());
+        if (session.userId() != null && !session.userId().isBlank()) {
+            rtcBuilder.userId(session.userId());
+        }
+        return rtcBuilder.build();
+    }
+
     // -----------------------------------------------------------------
     //  Internal
     // -----------------------------------------------------------------
@@ -548,6 +578,19 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             return def;
         }
         return defaultAgentId != null ? agentRegistry.get(defaultAgentId) : null;
+    }
+
+    private HarnessAgent resolveWakeupAgent(String agentId) {
+        if (agentId == null || agentId.isBlank()) {
+            return resolveAgent(null);
+        }
+        // Persisted wakeup owners identify Harness namespaces, not gateway aliases.
+        for (HarnessAgent agent : agentRegistry.values()) {
+            if (agentId.equals(agent.getNamespaceAgentId())) {
+                return agent;
+            }
+        }
+        return null;
     }
 
     private static String resolveAgentId(HarnessAgent ha) {
@@ -566,7 +609,7 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
             return Flux.error(new IllegalArgumentException("Unknown subagentId: " + subagentId));
         }
 
-        RuntimeContext rtc = RuntimeContext.builder().sessionId(session.sessionId()).build();
+        RuntimeContext rtc = exposedRuntimeContext(session);
         String gateKey = "subagent:" + subagentId;
 
         return withGatedStream(gateKey, () -> streamExposedAgent(session.agent(), messages, rtc));
@@ -650,6 +693,9 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      * io.agentscope.harness.agent.middleware.InboxMiddleware} drains the inbox and injects the
      * pending results as context.
      *
+     * <p>This overload uses the default agent. Use {@link #runWakeup(String, String, String)} to
+     * resume a specific owning agent.
+     *
      * <p>When {@code userId} is non-blank it is set on the {@link RuntimeContext}, so the agent
      * loads state from the same {@code (userId, sessionId)} slot as the original user-driven run
      * — matching {@code runStream}. A blank or null user id preserves the legacy anonymous
@@ -661,12 +707,58 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      */
     @Override
     public Mono<Msg> runWakeup(String userId, String sessionId) {
+        return runWakeup(userId, sessionId, null);
+    }
+
+    /**
+     * Triggers a wakeup-driven run on the owning agent, preserving the user's session and route.
+     *
+     * <p>The owning Harness namespace id (the configured agent id, or the name when unset) is
+     * resolved even when the agent was registered under a different gateway alias. Nonblank owner
+     * ids must match a registered Harness namespace; gateway aliases are not used as wakeup owner
+     * identities. Missing or blank ids use the default agent. Unknown nonblank owners produce an
+     * error without running any agent.
+     *
+     * @param userId the owning user id carried by the wakeup entry; may be null or blank
+     * @param sessionId the session to wake up
+     * @param agentId the owning agent id; null or blank selects the default agent
+     * @return the agent's response, or {@link Mono#empty()} if the session is unknown or no default
+     *     agent is available for a missing owner
+     * @throws IllegalArgumentException emitted through the returned Mono when a nonblank owning
+     *     agent id cannot be resolved
+     */
+    @Override
+    public Mono<Msg> runWakeup(String userId, String sessionId, String agentId) {
+        return runWakeup(userId, sessionId, agentId, null);
+    }
+
+    @Override
+    public Mono<Msg> runBackgroundWakeup(String userId, String sessionId, MessageBus source) {
+        return runBackgroundWakeup(userId, sessionId, null, source);
+    }
+
+    @Override
+    public Mono<Msg> runBackgroundWakeup(
+            String userId, String sessionId, String agentId, MessageBus source) {
+        return runWakeup(userId, sessionId, agentId, source);
+    }
+
+    private Mono<Msg> runWakeup(
+            String userId, String sessionId, String agentId, MessageBus source) {
         String gateKey = resolveSessionGateKey(sessionId);
         if (gateKey == null) {
             log.debug("runWakeup: unknown sessionId={}, skipping", sessionId);
             return Mono.empty();
         }
-        HarnessAgent ha = resolveAgent(null);
+        HarnessAgent ha = resolveWakeupAgent(agentId);
+        if (ha == null && agentId != null && !agentId.isBlank()) {
+            return Mono.error(
+                    new IllegalArgumentException(
+                            "Unknown wakeup owner agentId: "
+                                    + agentId
+                                    + ", sessionId="
+                                    + sessionId));
+        }
         if (ha == null) {
             return Mono.empty();
         }
@@ -680,33 +772,42 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         }
         RuntimeContext rtc = rtcBuilder.build();
 
-        if (messageBus == null) {
-            return withGatedTurn(gateKey, () -> ha.call(List.of(), rtc));
-        }
-
+        Supplier<Mono<Msg>> run =
+                messageBus == null
+                        ? () -> ha.call(List.of(), rtc)
+                        : () ->
+                                ha.streamEvents(List.of(), rtc)
+                                        .doOnNext(event -> publishEventToSession(sessionId, event))
+                                        .filter(e -> e instanceof AgentResultEvent)
+                                        .cast(AgentResultEvent.class)
+                                        .map(AgentResultEvent::getResult)
+                                        .last();
         return withGatedTurn(
                 gateKey,
                 () ->
-                        ha.streamEvents(List.of(), rtc)
-                                .doOnNext(event -> publishEventToSession(sessionId, event))
-                                .filter(e -> e instanceof AgentResultEvent)
-                                .cast(AgentResultEvent.class)
-                                .map(AgentResultEvent::getResult)
-                                .last());
+                        source == null
+                                ? run.get()
+                                : source.hasBackgroundWakeup(userId, sessionId)
+                                        .flatMap(pending -> pending ? run.get() : Mono.empty()));
     }
 
     private void publishEventToSession(String sessionId, AgentEvent event) {
-        try {
-            Map<String, Object> payload =
-                    io.agentscope.core.util.JsonUtils.getJsonCodec()
-                            .convertValue(
-                                    event,
-                                    new com.fasterxml.jackson.core.type.TypeReference<
-                                            Map<String, Object>>() {});
-            messageBus.sessionPublishEvent(sessionId, payload).subscribe();
-        } catch (Exception e) {
-            log.debug("Failed to publish event to session {}: {}", sessionId, e.getMessage());
-        }
+        Mono.defer(
+                        () -> {
+                            Map<String, Object> payload =
+                                    JsonUtils.getJsonCodec()
+                                            .convertValue(event, new TypeReference<>() {});
+                            return messageBus.sessionPublishEvent(sessionId, payload);
+                        })
+                .subscribe(
+                        null,
+                        // Backend and serialization errors can echo the event payload.
+                        error ->
+                                log.warn(
+                                        "Failed to publish event {} to session {} ({})",
+                                        event.getId(),
+                                        sessionId,
+                                        error.getClass().getName()));
     }
 
     // ------------------------------------------------------------------

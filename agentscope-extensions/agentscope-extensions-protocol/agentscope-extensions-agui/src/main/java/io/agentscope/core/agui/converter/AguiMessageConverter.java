@@ -127,8 +127,9 @@ public class AguiMessageConverter {
      * error state.
      *
      * <p>Each generated AG-UI message receives a unique ID in the format
-     * {@code agui::sourceId-UUID}. An ID that already carries the prefix is reused, so repeated
-     * conversions do not append another marker.
+     * {@code agui::sourceId::uuid}, where {@code uuid} is a random UUID without hyphens. After the
+     * prefix, the source ID is everything before the last {@code ::}. An ID that already carries
+     * the prefix is reused, so repeated conversions do not append another marker.
      *
      * @param msg The AgentScope message to convert
      * @return The converted AG-UI messages, never empty
@@ -301,8 +302,9 @@ public class AguiMessageConverter {
      * Convert a list of AgentScope messages to AG-UI messages.
      *
      * <p>Each generated AG-UI message receives a unique ID in the format
-     * {@code agui::sourceId-UUID}. An ID that already carries the prefix is reused, so repeated
-     * conversions do not append another marker.
+     * {@code agui::sourceId::uuid}, where {@code uuid} is a random UUID without hyphens. After the
+     * prefix, the source ID is everything before the last {@code ::}. An ID that already carries
+     * the prefix is reused, so repeated conversions do not append another marker.
      *
      * <p>The output list may contain more messages than the input list because messages that mix
      * reasoning with other content or contain multiple tool results are expanded.
@@ -345,16 +347,22 @@ public class AguiMessageConverter {
                 contentBlocks.add(toContentBlock(input));
             }
             if (aguiMessage.isToolMessage() && aguiMessage.getToolCallId() != null) {
-                if (aguiMessage.getError() != null && !aguiMessage.getError().isBlank()) {
-                    contentBlocks.add(0, TextBlock.builder().text(aguiMessage.getError()).build());
+                String error = aguiMessage.getError();
+                if (error != null
+                        && !error.isBlank()
+                        && contentBlocks.stream()
+                                .noneMatch(
+                                        block ->
+                                                block instanceof TextBlock text
+                                                        && error.equals(text.getText()))) {
+                    contentBlocks.add(0, TextBlock.builder().text(error).build());
                 }
                 blocks.add(
                         ToolResultBlock.builder()
                                 .id(aguiMessage.getToolCallId())
                                 .output(contentBlocks)
                                 .state(
-                                        aguiMessage.getError() != null
-                                                        && !aguiMessage.getError().isBlank()
+                                        error != null && !error.isBlank()
                                                 ? ToolResultState.ERROR
                                                 : ToolResultState.SUCCESS)
                                 .build());
@@ -598,6 +606,11 @@ public class AguiMessageConverter {
                 }
             }
         }
+        if (error && text.toString().isBlank()) {
+            String fallback = toolResultText(result);
+            text.setLength(0);
+            text.append(fallback.isBlank() ? "Tool execution failed" : fallback);
+        }
         MessageContent content;
         if (parts.isEmpty()) {
             content = new MessageContent.Text(text.toString());
@@ -619,7 +632,9 @@ public class AguiMessageConverter {
 
     private static String generatedMessageId(Msg msg) {
         String id = msg.getId();
-        return id.startsWith("agui::") ? id : "agui::" + id + "-" + UUID.randomUUID();
+        return id.startsWith("agui::")
+                ? id
+                : "agui::" + id + "::" + UUID.randomUUID().toString().replace("-", "");
     }
 
     /**
