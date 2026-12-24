@@ -16,14 +16,20 @@
 package io.agentscope.extensions.scheduler.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.tool.Toolkit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -44,6 +50,7 @@ class RuntimeAgentConfigTest {
         assertEquals("TestAgent", config.getName());
         assertEquals(modelConfig, config.getModelConfig());
         assertNotNull(config.getModel());
+        assertTrue(config.getSkillRepositories().isEmpty());
     }
 
     @Test
@@ -136,12 +143,76 @@ class RuntimeAgentConfigTest {
                         .name("TestAgent")
                         .modelConfig(modelConfig)
                         .sysPrompt("Test prompt")
+                        .skillRepository(mock(AgentSkillRepository.class))
                         .build();
 
         String str = config.toString();
         assertNotNull(str);
         assertTrue(str.contains("TestAgent"));
         assertTrue(str.contains("RuntimeAgentConfig"));
+        assertTrue(str.contains("skillRepositories=1"));
+    }
+
+    @Test
+    void testSkillRepositories() {
+        AgentSkillRepository first = mock(AgentSkillRepository.class);
+        AgentSkillRepository second = mock(AgentSkillRepository.class);
+        List<AgentSkillRepository> source = new ArrayList<>(Arrays.asList(first, null));
+
+        RuntimeAgentConfig config =
+                RuntimeAgentConfig.builder()
+                        .name("TestAgent")
+                        .modelConfig(createTestModelConfig())
+                        .skillRepository(null)
+                        .skillRepositories(source)
+                        .skillRepository(second)
+                        .build();
+
+        source.clear();
+        assertEquals(List.of(first, second), config.getSkillRepositories());
+        assertThrows(
+                UnsupportedOperationException.class,
+                () -> config.getSkillRepositories().add(mock(AgentSkillRepository.class)));
+
+        RuntimeAgentConfig cleared =
+                RuntimeAgentConfig.builder()
+                        .name("TestAgent")
+                        .modelConfig(createTestModelConfig())
+                        .skillRepository(first)
+                        .skillRepositories(null)
+                        .build();
+        assertTrue(cleared.getSkillRepositories().isEmpty());
+    }
+
+    @Test
+    void testSkillRepositoriesAffectEquality() {
+        Model model = mock(Model.class);
+        ModelConfig modelConfig = mock(ModelConfig.class);
+        when(modelConfig.createModel()).thenReturn(model);
+        AgentSkillRepository repository = mock(AgentSkillRepository.class);
+
+        RuntimeAgentConfig first =
+                RuntimeAgentConfig.builder()
+                        .name("TestAgent")
+                        .modelConfig(modelConfig)
+                        .skillRepository(repository)
+                        .build();
+        RuntimeAgentConfig same =
+                RuntimeAgentConfig.builder()
+                        .name("TestAgent")
+                        .modelConfig(modelConfig)
+                        .skillRepository(repository)
+                        .build();
+        RuntimeAgentConfig different =
+                RuntimeAgentConfig.builder()
+                        .name("TestAgent")
+                        .modelConfig(modelConfig)
+                        .skillRepository(mock(AgentSkillRepository.class))
+                        .build();
+
+        assertEquals(first, same);
+        assertEquals(first.hashCode(), same.hashCode());
+        assertNotEquals(first, different);
     }
 
     @Test

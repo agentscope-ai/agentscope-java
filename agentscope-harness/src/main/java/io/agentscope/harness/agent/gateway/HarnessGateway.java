@@ -580,6 +580,19 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         return defaultAgentId != null ? agentRegistry.get(defaultAgentId) : null;
     }
 
+    private HarnessAgent resolveWakeupAgent(String agentId) {
+        if (agentId == null || agentId.isBlank()) {
+            return resolveAgent(null);
+        }
+        // Persisted wakeup owners identify Harness namespaces, not gateway aliases.
+        for (HarnessAgent agent : agentRegistry.values()) {
+            if (agentId.equals(agent.getNamespaceAgentId())) {
+                return agent;
+            }
+        }
+        return null;
+    }
+
     private static String resolveAgentId(HarnessAgent ha) {
         String id = ha != null ? ha.getAgentId() : null;
         return (id != null && !id.isBlank()) ? id : "main";
@@ -680,6 +693,9 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
      * io.agentscope.harness.agent.middleware.InboxMiddleware} drains the inbox and injects the
      * pending results as context.
      *
+     * <p>This overload uses the default agent. Use {@link #runWakeup(String, String, String)} to
+     * resume a specific owning agent.
+     *
      * <p>When {@code userId} is non-blank it is set on the {@link RuntimeContext}, so the agent
      * loads state from the same {@code (userId, sessionId)} slot as the original user-driven run
      * — matching {@code runStream}. A blank or null user id preserves the legacy anonymous
@@ -694,18 +710,55 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
         return runWakeup(userId, sessionId, null);
     }
 
+    /**
+     * Triggers a wakeup-driven run on the owning agent, preserving the user's session and route.
+     *
+     * <p>The owning Harness namespace id (the configured agent id, or the name when unset) is
+     * resolved even when the agent was registered under a different gateway alias. Nonblank owner
+     * ids must match a registered Harness namespace; gateway aliases are not used as wakeup owner
+     * identities. Missing or blank ids use the default agent. Unknown nonblank owners produce an
+     * error without running any agent.
+     *
+     * @param userId the owning user id carried by the wakeup entry; may be null or blank
+     * @param sessionId the session to wake up
+     * @param agentId the owning agent id; null or blank selects the default agent
+     * @return the agent's response, or {@link Mono#empty()} if the session is unknown or no default
+     *     agent is available for a missing owner
+     * @throws IllegalArgumentException emitted through the returned Mono when a nonblank owning
+     *     agent id cannot be resolved
+     */
     @Override
-    public Mono<Msg> runBackgroundWakeup(String userId, String sessionId, MessageBus source) {
-        return runWakeup(userId, sessionId, source);
+    public Mono<Msg> runWakeup(String userId, String sessionId, String agentId) {
+        return runWakeup(userId, sessionId, agentId, null);
     }
 
-    private Mono<Msg> runWakeup(String userId, String sessionId, MessageBus source) {
+    @Override
+    public Mono<Msg> runBackgroundWakeup(String userId, String sessionId, MessageBus source) {
+        return runBackgroundWakeup(userId, sessionId, null, source);
+    }
+
+    @Override
+    public Mono<Msg> runBackgroundWakeup(
+            String userId, String sessionId, String agentId, MessageBus source) {
+        return runWakeup(userId, sessionId, agentId, source);
+    }
+
+    private Mono<Msg> runWakeup(
+            String userId, String sessionId, String agentId, MessageBus source) {
         String gateKey = resolveSessionGateKey(sessionId);
         if (gateKey == null) {
             log.debug("runWakeup: unknown sessionId={}, skipping", sessionId);
             return Mono.empty();
         }
-        HarnessAgent ha = resolveAgent(null);
+        HarnessAgent ha = resolveWakeupAgent(agentId);
+        if (ha == null && agentId != null && !agentId.isBlank()) {
+            return Mono.error(
+                    new IllegalArgumentException(
+                            "Unknown wakeup owner agentId: "
+                                    + agentId
+                                    + ", sessionId="
+                                    + sessionId));
+        }
         if (ha == null) {
             return Mono.empty();
         }

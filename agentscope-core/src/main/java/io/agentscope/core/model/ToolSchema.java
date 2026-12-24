@@ -19,7 +19,7 @@ package io.agentscope.core.model;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -47,11 +47,11 @@ public class ToolSchema {
         this.description = Objects.requireNonNull(builder.description, "description is required");
         this.parameters =
                 builder.parameters != null
-                        ? Collections.unmodifiableMap(new HashMap<>(builder.parameters))
+                        ? Collections.unmodifiableMap(new LinkedHashMap<>(builder.parameters))
                         : Collections.emptyMap();
         this.outputSchema =
                 builder.outputSchema != null
-                        ? Collections.unmodifiableMap(new HashMap<>(builder.outputSchema))
+                        ? Collections.unmodifiableMap(new LinkedHashMap<>(builder.outputSchema))
                         : null;
         this.strict = builder.strict;
         this.deferLoading = builder.deferLoading;

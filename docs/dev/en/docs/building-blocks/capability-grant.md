@@ -1,58 +1,96 @@
 ---
 title: Capability Grant
-description: Trim the agent's capability surface to what the current user is authorized for
+description: Supply per-request tool and skill grants from your server or resolve them when the agent starts a call.
 zh_link: /dev/zh/docs/building-blocks/capability-grant
 ---
 
 ## Overview
 
-One-line positioning: **SkillFilter decides what the agent is designed to have; grant decides what the current user is authorized to use. The effective capability set is the intersection.**
+An order-support agent has two registered tools, `lookup_order` and `issue_refund`. Support staff can look up orders, while supervisors can also issue refunds. Both roles use the same agent configuration. A **Capability Grant** ensures that a staff member's model sees only the lookup tool and that the tool executor rejects an attempt to call the refund tool by name.
 
-Why grant exists: in enterprise deployments, one agent serves many users with different permissions (multi-tenant, multi-role). The grant layer cuts out every capability the current user is not authorized for — a cut capability **does not exist for the model**: it never enters tool schemas, cannot be enumerated, cannot be activated via `reset_equipped_tools`, cannot be loaded via `load_skill_through_path`, and cannot be executed. The harness skill chain (`HarnessSkillMiddleware`'s prompt and catalog, plus the harness `load_skill_through_path`) is equally governed by the grant surface. The staged cache is clamped the same way: sandbox workspace projection hydrates only the granted skills' `.skills-cache` subtrees for the current call — residue staged under an earlier, wider grant stays on disk (the grace-window GC owns deletion), no longer enters the sandbox, and is revoked out of a reused or snapshot-restored workspace when the current call no longer authorizes it.
+`CapabilitySurface` is the immutable grant list for one invocation. It can grant skills, tool groups, or individual tools. Your application determines the grants from the authenticated caller's identity. The agent uses them when preparing tool schemas and skill catalogs and when activating or executing capabilities. The order service still checks which orders the caller may access.
 
-It is orthogonal to the existing layers — each layer answers exactly one question:
-
-| Layer | Relation |
-|-------|----------|
-| **grant (this page)** | When a whitelist is set, only whitelisted capabilities pass; ALLOW_ALL (no trimming) applies when no resolver is configured or it returns null |
-| SkillFilter / dynamic visibility (`skillFilter(...)`, RuntimeContext overlay, `filterVisible`) | The configuration-intent layer: which skills the agent is designed to show; runtime overlays may widen or tighten (canary and temporary toggles are legitimate). Grant runs after it — the visible set is SkillFilter ∩ grant, and overlays cannot raise the grant surface |
-| activation (`activatedGroups`) | Session-level switch deciding whether an existing capability is currently active; stacks independently with grant |
-| Permission system | Execution-time approval (ALLOW / DENY / ASK); grant trims up-front, the two complement each other |
-| External tools (`ToolRequestConfig`) | Caller-controlled via the request; never trimmed |
-
-One-line composition: a capability actually executes only if it passes, in order — configuration intent (SkillFilter) → user grant → current activation → per-call Permission approval. Each layer answers exactly one question; they intersect, they never overlap.
+| Order-support requirement | What to configure |
+| --- | --- |
+| Staff can look up orders. Supervisors can also refund, with no extra confirmation. | Grant only. Supply a surface or configure `capabilityResolver`. |
+| Everyone can use both tools, but each refund needs confirmation. | Permission only. Configure `permissionContext` with a refund rule. |
+| Only supervisors can refund, and each refund needs confirmation. | Use the role-based grant and the refund rule together. |
 
 ## Quick start
 
-Two things: implement a `CapabilityResolver`, register it on the agent.
+Choose the entry point that already has access to the caller's permissions. The examples use the same order tools and the types `CapabilitySurface`, `CapabilityResolver`, and `RuntimeContext` from `io.agentscope.core.agent`.
+
+### Pass a surface from the request handler
+
+Use this path when your server has already authenticated the user and loaded their permissions. In this handler, `userId` and `grantedToolNames` come from that trusted server-side result. For a staff member the set is `Set.of("lookup_order")`; for a supervisor it is `Set.of("lookup_order", "issue_refund")`. The first two constructor arguments are empty because this example grants tools individually.
 
 ```java
-CapabilityResolver resolver = (ctx, agent) -> {
-    String userId = ctx.getUserId();
-    // Granularity is yours: per-(userId, agentId), or ignore agentId and return one
-    // surface per user — the framework treats both identically.
-    return new CapabilitySurface(
-            authzService.allowedSkills(userId),      // allowed skill names; null = not set
-            authzService.allowedToolGroups(userId),  // allowed ToolGroup names; null = not set
-            authzService.allowedTools(userId));      // allowed tool names; null = not set
-};
+Mono<Msg> answer(ReActAgent.Builder supportBuilder, String userId, String sessionId,
+                 Set<String> grantedToolNames, String question) {
+    CapabilitySurface surface = new CapabilitySurface(Set.of(), Set.of(), grantedToolNames);
+    RuntimeContext ctx = RuntimeContext.builder()
+            .userId(userId)
+            .sessionId(sessionId)
+            .put(CapabilitySurface.class, surface)
+            .build();
 
-ReActAgent agent = ReActAgent.builder()
-        .name("enterprise-agent").model(model)
-        .toolkit(toolkit)
-        .skillRepositories(repos)       // dynamic path for multi-tenancy; avoid static skillBox()
-        .capabilityResolver(resolver)   // invoked by the framework at every call entry
-        .build();
+    return Mono.using(supportBuilder::build, agent -> agent.call(question, ctx), ReActAgent::close);
+}
 ```
 
-Runtime rules:
+Configure `supportBuilder` with the model and toolkit and leave its resolver unset. Create a fresh context for each request so each caller gets their own surface.
 
-- **When it resolves**: once per `call()`, server-side, at the call entry; a `null` return means no trimming.
-- **Lifecycle**: the resolved surface rides the `RuntimeContext` through the whole call chain — frozen per request, never persisted.
-- **Sub-agents**: sub-agents without their own resolver reuse the parent's surface instance (zero re-computation).
-- **Harness**: `HarnessAgent.builder().capabilityResolver(...)` is supported as well; resolution happens before the sandbox acquire and skill pre-staging, so the staged set, the prompt catalog and every gate observe the same surface.
-- **Caching**: the resolver runs at every call entry (exactly once per call). If its backend is an expensive lookup (DB / RPC), cache it yourself to match your business needs (e.g. per `userId` with a TTL), accepting the corresponding permission-propagation delay; the framework does not cache resolver results.
-- **Supersets are safe**: surface contents may exceed any agent's actual capabilities — names the agent does not have are simply never matched.
+### Configure grants and refund approval together
+
+This configuration uses a `CapabilityResolver` to look up the authenticated user's role in your application's `supportRoles` service. The two `ToolBase` instances, `lookupOrder` and `issueRefund`, expose the names `lookup_order` and `issue_refund`. Configure the builder at startup.
+
+```java
+CapabilityResolver grants = (ctx, agent) -> {
+    Set<String> tools = switch (supportRoles.roleOf(ctx.getUserId())) {
+        case STAFF -> Set.of("lookup_order");
+        case SUPERVISOR -> Set.of("lookup_order", "issue_refund");
+        default -> Set.of();
+    };
+    return new CapabilitySurface(Set.of(), Set.of(), tools);
+};
+
+var lookup = new PermissionRule("lookup_order", null, PermissionBehavior.ALLOW, "order-support");
+var refund = new PermissionRule("issue_refund", null, PermissionBehavior.ASK, "order-support");
+var approvals = PermissionContextState.builder()
+        .addAllowRule(lookup.toolName(), lookup)
+        .addAskRule(refund.toolName(), refund)
+        .build();
+
+Toolkit toolkit = new Toolkit();
+toolkit.registerAgentTool(lookupOrder);
+toolkit.registerAgentTool(issueRefund);
+ReActAgent.Builder supportBuilder = ReActAgent.builder()
+        .name("order-support").agentId("order-support")
+        .model(model).toolkit(toolkit)
+        .capabilityResolver(grants)
+        .permissionContext(approvals);
+```
+
+For each request, pass the authenticated user and session.
+
+```java
+RuntimeContext ctx = RuntimeContext.builder().userId(userId).sessionId(sessionId).build();
+return Mono.using(supportBuilder::build, agent -> agent.call(question, ctx), ReActAgent::close);
+```
+
+Both roles can look up an order immediately. A staff member's refund call is rejected before approval. A supervisor's refund pauses for confirmation before the tool executes. See [how to handle the confirmation](/dev/en/docs/building-blocks/permission-system#interaction-flow).
+
+`HarnessAgent.builder()` also accepts a resolver. If a surface is already present in the request, a configured resolver replaces it. Returning `null` means `ALLOW_ALL`. Return `CapabilitySurface.DENY_ALL` to grant no business capabilities. An agent or subagent without a resolver uses the incoming surface, or skips trimming when there is none.
+
+## How grants, middleware, and permissions work together
+
+Agent middleware can record tool attempts or customize reasoning. Grant determines which tools are available to the caller, and Permission evaluates a particular call to an available tool.
+
+Server-side request middleware can supply the surface in the first example. Agent middleware runs later. Harness reads the surface **before acquiring the sandbox and staging skill files**, so preparing a surface in an agent's `onAgent` hook is too late for those steps. The prompt, skill loader, and tool executor all use the grants established at entry. See [Middleware](/dev/en/docs/building-blocks/middleware) and [Permission System](/dev/en/docs/building-blocks/permission-system).
+
+`SkillFilter` and its runtime overrides select from the agent's configured skills. The grant further restricts that selection. Session activation controls which granted groups are currently enabled. Caller-provided external tools in `ToolRequestConfig` are executed by the client and remain under its control.
+
+The surface lives in the request context and is never persisted as user authorization. Changes in your authorization service take effect when a later call obtains fresh grants. If you cache resolver results, choose an expiry that matches your revocation requirements. A grant may name capabilities the agent does not register; those names have no effect.
 
 ## The three surface shapes (read this)
 
@@ -117,5 +155,9 @@ Principle: **when the authorization infrastructure fails, fail the call — neve
 Authorization compatibility: `skillBox(...)` **combines** with a capability resolver. The static prompt is trimmed to the current grant surface right before injection — the SkillHook reads the surface from the call's runtime context and filters through the same rendering pipeline. When authorization is not engaged (or the surface is ALLOW_ALL) the prompt stays byte-identical to previous versions; when no skill is granted the whole block is omitted; sub-agents inheriting a parent surface are covered the same way.
 
 One combination is still rejected: `skillRepositories(...)` + `dynamicSkillsEnabled(false)` + resolver — that shape renders no per-call skill prompt at all, so the configuration would be a silently ineffective authorization; `build()` fails with an `IllegalStateException` (an authorization setting must never silently degrade to an untrimmed agent).
+
+## Sandboxed skills and persistence
+
+Harness projects only the granted skills' `.skills-cache` directories into the sandbox. If the next request has a narrower grant, Harness also withdraws previously projected files from a reused or restored workspace. The backing cache can retain files until its cleanup grace period expires.
 
 Persistence and downgrade: authorization state (the surface, the managed marker, revoke scopes) is never persisted; the revocation manifest (`projectedWorkspacePaths`) is written only once authorization is engaged — deployments that never enable it keep a persisted JSON shape identical to older versions and can roll back safely. A grant-enabled deployment rolled back to an older version loses the unrecognized field: the old code discards the resumed sandbox state and recreates the workspace (WARN, calls unaffected). Multi-instance deployments should configure a real execution guard (`DistributedStore`) — under the default Noop guard, concurrent calls on one scope resolve projection state last-write-wins.

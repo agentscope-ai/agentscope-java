@@ -48,14 +48,13 @@ public class DaytonaSandbox extends AbstractBaseSandbox {
     }
 
     @Override
-    public void start() throws Exception {
+    protected void doPrepareSandbox() throws Exception {
         if (WorkspaceMountSupport.hasBindMounts(daytonaState.getWorkspaceSpec())) {
             log.warn(
                     "[sandbox-daytona] WorkspaceSpec contains bind_mount entries; "
                             + "Daytona does not apply host bind mounts — paths are not mounted.");
         }
         ensureSandbox();
-        super.start();
     }
 
     @Override

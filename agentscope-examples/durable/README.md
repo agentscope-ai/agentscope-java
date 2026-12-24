@@ -15,14 +15,17 @@ agentscope-examples/durable/
 │   ├── quickstart/             # 最小进程内集成
 │   ├── http-server/            # HTTP API 与 SSE 宿主
 │   └── tool-in-sandbox/        # 同 JVM Brain + Sandbox 工具，跨重启恢复
-└── brain-hands/                # 队列解耦，Brain 与 Hands 独立进程
-    ├── echo-tool/              # RocketMQ + echo 工具
-    └── tool-in-sandbox/        # RocketMQ + Sandbox 工具
+└── brain-hands/                # Brain 与 Hands 独立进程
+    ├── sse-sandbox-tests/      # SSE + Sandbox doctest
+    ├── mcp-tool/               # RocketMQ + MCP 服务状态查询
+    └── tool-in-sandbox/        # RocketMQ 或 SSE + Sandbox 工具
 ```
 
-分类依据是 Brain/Hands 是否通过队列解耦，而不是是否使用 HTTP 或是否演示重启。
+目录按 Brain 与 Hands 是否部署在不同进程中划分。
 `integrated/tool-in-sandbox` 的 `start` 和 `resume` 是先后运行的两个 JVM，每个 JVM 内仍是一体装配。
 `http-server` 是 API-only 宿主，不启动 Brain，也没有队列 Worker。
+
+[Super Agent 示例](../super-agent/README.md) 展示了如何用 Durable 在进程重启后继续跟进客服工单 CS-0317。
 
 ## 一体式：integrated
 
@@ -38,32 +41,32 @@ bash agentscope-examples/durable/integrated/http-server/run.sh
 bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 ```
 
-## 队列解耦：brain-hands
+## 双进程部署：brain-hands
 
 | 场景 | 演示内容 | artifactId | 配置前缀 |
 | --- | --- | --- | --- |
-| [`echo-tool`](brain-hands/echo-tool/README.md) | RocketMQ 5 分离 Brain 与 echo Hands | `agentscope-durable-example-echo-tool` | `durable.echo-tool` |
-| [`tool-in-sandbox`](brain-hands/tool-in-sandbox/README.md) | RocketMQ 5 分离 Brain 与 Sandbox Hands；Hands 持久化资源绑定与执行账本 | `agentscope-durable-example-brain-hands-tool-in-sandbox` | `durable.brain-hands-tool-in-sandbox` |
+| [`sse-sandbox-tests`](brain-hands/sse-sandbox-tests/README.md) | Brain 提交测试命令，Hands 在会话沙箱中执行并回传报告 | `agentscope-durable-example-sse-sandbox-tests` | `durable.sse-sandbox-tests` |
+| [`mcp-tool`](brain-hands/mcp-tool/README.md) | Hands 通过 Streamable HTTP 查询独立 MCP 服务，经 RocketMQ 将结果回传 Brain | `agentscope-durable-example-mcp-tool` | `durable.mcp-tool` |
+| [`tool-in-sandbox`](brain-hands/tool-in-sandbox/README.md) | 通过 RocketMQ 5 消息队列（默认）或 SSE/HTTP 调用 Hands 沙箱工具 | `agentscope-durable-example-brain-hands-tool-in-sandbox` | `durable.brain-hands-tool-in-sandbox` |
 
 每个场景保留一个 Maven 模块，但 Brain 与 Hands 有各自的 Java 启动类和示例文件，分别打包为
 `<artifactId>-brain.jar` 和 `<artifactId>-hands.jar`。不再通过 `role` 参数切换职责，也不在一个
-`run()` 中混合两边的资源装配。Brain 只配置 Agent、Runtime 和远程执行器；Hands 只配置 Worker
-和本地工具。两边使用不同数据目录，只通过队列交换执行请求和结果。
+`run()` 中混合两边的资源装配。Brain 配置 Agent、Runtime 和远程执行器。Hands 配置 Worker，以及 MCP 连接或沙箱 Provider。两边使用不同数据目录，通过 SSE/HTTP 或 RocketMQ 交换执行请求和结果。
 
-Sandbox 场景默认使用独立的 MQ namespace，避免与 echo 场景消费同一组 Topic。准备好 Broker 后，
-在两个终端分别运行：
+首次体验双进程部署可以运行 SSE 沙箱示例。在终端一启动 Brain，看到监听地址后在终端二启动 Hands。Hands 需要 Python 3 和 POSIX shell。
 
 ```sh
-bash agentscope-examples/durable/brain-hands/echo-tool/run.sh hands localhost:8081
-bash agentscope-examples/durable/brain-hands/echo-tool/run.sh brain localhost:8081
+bash agentscope-examples/durable/brain-hands/sse-sandbox-tests/run.sh brain http://127.0.0.1:8088/hands/
+bash agentscope-examples/durable/brain-hands/sse-sandbox-tests/run.sh hands http://127.0.0.1:8088/hands/
 ```
 
 脚本参数为 `<brain|hands> <endpoint> [data-directory]`，可选第三个参数指定该进程的数据目录。
 `run.sh` 选择对应 JAR，不向 Java 传递角色配置。也可以直接用 `java -jar` 启动各自的 JAR；
-具体入口、Broker 准备和 Sandbox 操作见场景说明。没有 Broker 时只验证打包：
+具体入口、Broker 准备、MCP 连接和沙箱操作见场景说明。只构建示例时可运行以下命令：
 
 ```sh
-bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
+bash agentscope-examples/durable/brain-hands/sse-sandbox-tests/run.sh --compile-only
+bash agentscope-examples/durable/brain-hands/mcp-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
@@ -72,7 +75,7 @@ bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-on
 从仓库根目录执行，以 `quickstart` 为例：
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -B -ntp -T1C \
   -pl :agentscope-durable-example-quickstart -am package
 
 java -jar agentscope-examples/durable/integrated/quickstart/target/agentscope-durable-example-quickstart.jar \
@@ -87,14 +90,14 @@ java -jar agentscope-examples/durable/integrated/quickstart/target/agentscope-du
 以下命令仅选择示例包下的测试，不要求上游模块的完整集成验收环境：
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
-  -pl :agentscope-durable-example-quickstart,:agentscope-durable-example-http-server,:agentscope-durable-example-tool-in-sandbox,:agentscope-durable-example-echo-tool,:agentscope-durable-example-brain-hands-tool-in-sandbox \
+mvn -B -ntp -T1 \
+  -pl :agentscope-durable-example-quickstart,:agentscope-durable-example-http-server,:agentscope-durable-example-tool-in-sandbox,:agentscope-durable-example-mcp-tool,:agentscope-durable-example-sse-sandbox-tests,:agentscope-durable-example-brain-hands-tool-in-sandbox \
   -am -Djacoco.skip=true \
   '-Dtest=%regex[io/agentscope/durable/examples/.*Test.class]' \
   -Dsurefire.failIfNoSpecifiedTests=false test
 ```
 
-HTTP 测试启动真实随机端口 Tomcat，检查跨客户端提交、查询、取消及 SSE。队列测试使用本地工具和
+HTTP 测试在随机端口启动真实 Tomcat，检查跨客户端提交、查询、取消及 SSE。队列测试使用本地工具和
 内存传输验证结果回灌、恢复和幂等性，并检查两种 Spring 入口的装配隔离；不替代真实 RocketMQ SDK、
 Broker 或多机故障验收。所有示例均无需模型 API Key。
 

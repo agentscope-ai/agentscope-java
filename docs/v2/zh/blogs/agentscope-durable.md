@@ -347,3 +347,5 @@ Anthropic 在 [Building always-on agents](https://claude.com/resources/articles/
 企业 Agent 在长程任务中面临的核心问题，是执行进度容易依附于一次连接、一个进程或某个实例：连接断开后难以追踪结果，服务重启后难以接续任务，耗时工具与审批等待又让执行跨越更长的时间。AgentScope Durable 通过持久化任务状态、异步工具执行和中断恢复，让工作能够跨越连接与实例的生命周期，在具备执行条件时继续推进，同时支持请求排队、执行中插话和会话回放。围绕这一目标，AgentScope 形成了三层核心抽象：ReActAgent 负责推理与行动循环，HarnessAgent 负责上下文管理及工作环境的组织，Durable 负责持久执行与恢复。三层协作，为开发者构建可交互、可恢复、可持续运行的分布式企业 Agent 提供统一基础。
 
 [AgentScope Durable 开源实现](https://github.com/agentscope-ai/agentscope-java)
+
+想了解外部操作如何确认，以及中断后怎样接着执行，可以阅读 [Durable Agent 详解](/v2/zh/blogs/durable-agent-deep-dive)。

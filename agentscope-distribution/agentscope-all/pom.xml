@@ -75,6 +75,13 @@
 
         <dependency>
             <groupId>io.agentscope</groupId>
+            <artifactId>agentscope-extensions-a2ui</artifactId>
+            <scope>compile</scope>
+            <optional>true</optional>
+        </dependency>
+
+        <dependency>
+            <groupId>io.agentscope</groupId>
             <artifactId>agentscope-extensions-chat-completions-web</artifactId>
             <scope>compile</scope>
             <optional>true</optional>
@@ -280,7 +287,7 @@
         </dependency>
         <dependency>
             <groupId>io.agentscope</groupId>
-            <artifactId>agentscope-extensions-durable-http</artifactId>
+            <artifactId>agentscope-durable-runtime</artifactId>
             <scope>compile</scope>
             <optional>true</optional>
         </dependency>
@@ -465,6 +472,13 @@
         <dependency>
             <groupId>io.agentscope</groupId>
             <artifactId>agentscope-extensions-sandbox-e2b</artifactId>
+            <scope>compile</scope>
+            <optional>true</optional>
+        </dependency>
+
+        <dependency>
+            <groupId>io.agentscope</groupId>
+            <artifactId>agentscope-extensions-sandbox-opensandbox</artifactId>
             <scope>compile</scope>
             <optional>true</optional>
         </dependency>

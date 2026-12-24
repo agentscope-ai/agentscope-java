@@ -24,6 +24,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.test.MockModel;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.ConfirmResult;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -62,6 +63,18 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+/**
+ * Every HarnessAgent in this class uses an ephemeral {@link InMemoryThreadJournalStore}. The tests
+ * assert agent behavior over the native Thread journal (compaction, background delivery, skill
+ * loading, spawn and resume, tool visibility), not its persistence backend, and the default
+ * workspace journal is SQLite on Windows: one connection and one durable transaction per storage
+ * operation costs the journal-enabled rows of the two parameterized tests 0.7-4.3s there against
+ * 0.01-0.05s for the journal-disabled rows (0.18-0.72s and 0.05-0.21s on ubuntu). Under -T1C load
+ * journaled invocations stopped finishing within their {@code block} deadlines (Surefire elapsed up
+ * to 15.56s) in ten windows-latest runs between 2026-11-26 and 2026-12-02 (#4102, #4470, #4499,
+ * #4508, #4509, #4441, #4515, #4541, #4551, #4213) while the journal-disabled rows stayed at
+ * 0.01-0.47s.
+ */
 class HarnessContextRegressionTest {
     @TempDir Path workspace;
     private final String dynamicSession = UUID.randomUUID().toString();
@@ -107,6 +120,7 @@ class HarnessContextRegressionTest {
         try (var agent =
                 HarnessAgent.builder()
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .model(model)
                         .toolkit(toolkit)
                         .disableDefaultWorkspaceSkills()
@@ -126,6 +140,19 @@ class HarnessContextRegressionTest {
             assertEquals(3, probe.calls.get());
             assertEquals(4, model.getCallCount());
             assertEquals(1, summary.getCallCount());
+            String summaryPrompt = summary.getLastMessages().get(0).getTextContent();
+            int constraintPos =
+                    summaryPrompt.indexOf(
+                            "Human: Use the exact label RELEASE-07. Wait for my approval before"
+                                    + " publishing.");
+            int toolCallPos = summaryPrompt.indexOf("[tool_call: inspectRelease");
+            assertTrue(
+                    constraintPos >= 0,
+                    "summarization input must retain the latest Human message so follow-up tool"
+                            + " turns keep their user provenance");
+            assertTrue(
+                    toolCallPos > constraintPos,
+                    "latest Human message must precede its tool calls in summarization input");
             List<Msg> request = model.getLastMessages();
             assertTrue(
                     request.stream()
@@ -231,6 +258,7 @@ class HarnessContextRegressionTest {
                             .abstractFilesystem(filesystem)
                             .messageBus(bus)
                             .journalEnabled(journalEnabled)
+                            .threadJournalStore(new InMemoryThreadJournalStore())
                             .model(model)
                             .disableDefaultWorkspaceSkills()
                             .compaction(
@@ -335,6 +363,7 @@ class HarnessContextRegressionTest {
                 var sender =
                         HarnessAgent.builder()
                                 .workspace(workspace)
+                                .threadJournalStore(new InMemoryThreadJournalStore())
                                 .abstractFilesystem(filesystem)
                                 .messageBus(bus)
                                 .model(new MockModel("unused"))
@@ -434,6 +463,7 @@ class HarnessContextRegressionTest {
                 HarnessAgent.builder()
                         .model(model)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .disableSubagents()
                         .disableCompaction();
@@ -526,6 +556,7 @@ class HarnessContextRegressionTest {
                         .workspace(workspace)
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .journalEnabled(journal)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .disableDefaultWorkspaceSkills()
                         .disableMemoryHooks()
                         .compaction(
@@ -609,6 +640,7 @@ class HarnessContextRegressionTest {
         try (var agent =
                 HarnessAgent.builder()
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .model(model)
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .disableDefaultWorkspaceSkills()
@@ -657,6 +689,7 @@ class HarnessContextRegressionTest {
                 HarnessAgent.builder()
                         .model(new MockModel("ok"))
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .disableDefaultWorkspaceSkills()
                         .disableMemoryHooks();
         if (memory) builder.enableLongTermMemory();

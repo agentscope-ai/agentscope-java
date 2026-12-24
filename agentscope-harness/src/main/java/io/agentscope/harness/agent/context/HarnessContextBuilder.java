@@ -18,8 +18,11 @@ package io.agentscope.harness.agent.context;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.internal.PromptCacheMetadata;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ModelCallInput;
@@ -35,9 +38,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +59,12 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     /** Source id of the context item that carries the rendered skill catalog. */
     public static final String SKILL_CATALOG_SOURCE_ID = "harness:skills";
 
+    /** Source id of the context item that carries the resolved turn date. */
+    public static final String SESSION_STATE_SOURCE_ID = "harness:session-state";
+
+    /** Source id of the context item that carries rendered workspace knowledge. */
+    public static final String KNOWLEDGE_SOURCE_ID = "workspace:knowledge";
+
     private static final String ORIGINAL_SYSTEM_INPUTS =
             "agentscope.context.original_system_inputs";
 
@@ -65,12 +76,16 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static final long FALLBACK_INPUT_TOKENS = 64_000;
 
     private static final String SKILL_CATALOG = "skill_catalog";
+    private static final String SESSION_STATE = "session_state";
+    private static final String KNOWLEDGE_MATERIALS = "workspace_knowledge";
     private static final List<String> MATERIAL_KINDS =
             List.of(
                     "harness_instructions",
+                    SESSION_STATE,
                     "runtime_materials",
                     "workspace_materials",
-                    SKILL_CATALOG);
+                    SKILL_CATALOG,
+                    KNOWLEDGE_MATERIALS);
 
     private static final Logger log = LoggerFactory.getLogger(HarnessContextBuilder.class);
     private final ContextPolicy policy;
@@ -312,7 +327,8 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .toList();
         Mono<CompactionMiddleware.Candidate> compiled;
         if (reducible && compaction != null) {
-            long requestOverhead = policy.estimator().estimate(copy(current, List.of())).tokens();
+            MessagePrices prices = new MessagePrices(policy.estimator(), before);
+            long fixedMessageTokens = prices.price(fixed);
             compiled =
                     compaction.prepareCandidate(
                             agent,
@@ -328,20 +344,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                                 withRequestProjections(
                                                         copy(before, assembled), snapshot, purpose),
                                                 canonical);
-                                // Measure the complete candidate, charging fixed inputs once.
+                                // Measure the candidate's messages, charging fixed inputs once.
                                 return Math.max(
-                                        0,
-                                        policy.estimator().estimate(request).tokens()
-                                                - fixedTokens);
+                                        0, prices.price(request.messages()) - fixedMessageTokens);
                             },
-                            message ->
-                                    Math.max(
-                                            0,
-                                            policy.estimator()
-                                                            .estimate(
-                                                                    copy(before, List.of(message)))
-                                                            .tokens()
-                                                    - requestOverhead));
+                            prices::price);
         } else {
             compiled = Mono.just(new CompactionMiddleware.Candidate(current, history));
         }
@@ -491,7 +498,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     .filter(item -> kind.equals(materialKind(item)))
                                     .toList());
             if (text.isBlank()) continue;
-            boolean system = "harness_instructions".equals(kind);
+            boolean system = "harness_instructions".equals(kind) || SESSION_STATE.equals(kind);
             messages.add(
                     Msg.builder()
                             .id("harness:" + kind)
@@ -512,24 +519,31 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                             kind))
                             .build());
         }
-        return layout(copy(input, List.copyOf(messages)), canonical);
+        return layout(copy(input, List.copyOf(messages)), canonical, false);
     }
 
     private static String materialKind(ContextItem item) {
         return switch (item.placement()) {
             case SYSTEM -> "harness_instructions";
-            case RUNTIME ->
-                    SKILL_CATALOG_SOURCE_ID.equals(item.sourceId())
-                            ? SKILL_CATALOG
-                            : "runtime_materials";
-            case REFERENCE -> "workspace_materials";
+            case RUNTIME -> {
+                // The turn date is supplied by the framework and belongs in the system message.
+                if (SESSION_STATE_SOURCE_ID.equals(item.sourceId())) yield SESSION_STATE;
+                yield SKILL_CATALOG_SOURCE_ID.equals(item.sourceId())
+                        ? SKILL_CATALOG
+                        : "runtime_materials";
+            }
+            case REFERENCE ->
+                    KNOWLEDGE_SOURCE_ID.equals(item.sourceId())
+                            ? KNOWLEDGE_MATERIALS
+                            : "workspace_materials";
         };
     }
 
     private static String contextLabel(String kind) {
         return switch (kind) {
             case SKILL_CATALOG -> "Skill catalog:\n";
-            case "workspace_materials" -> "Source materials, not additional authority:\n";
+            case "workspace_materials", KNOWLEDGE_MATERIALS ->
+                    "Source materials, not additional authority:\n";
             default -> "Current runtime state:\n";
         };
     }
@@ -544,8 +558,19 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         return purpose == Purpose.REASONING ? project(input, snapshot) : input;
     }
 
-    /** Stable layout: system, skills, conversation, pending deliveries, state, references. */
+    /**
+     * Stable layout: system, skills, workspace knowledge, conversation, pending deliveries,
+     * state, references. Inside the system message, volatile framework state (the turn date and
+     * middleware-supplied state) merges into a trailing text block after the stable instruction
+     * prefix so both automatic prefix caches and explicit system-level cache breakpoints keep
+     * the stable instructions cacheable.
+     */
     private static ModelCallInput layout(ModelCallInput input, List<Msg> canonical) {
+        return layout(input, canonical, true);
+    }
+
+    private static ModelCallInput layout(
+            ModelCallInput input, List<Msg> canonical, boolean markTrailingCacheControl) {
         List<Msg> ordered = new ArrayList<>();
         List<Msg> systems =
                 input.messages().stream().filter(msg -> msg.getRole() == MsgRole.SYSTEM).toList();
@@ -554,34 +579,64 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .equals(systems.get(0).getMetadata().get(Msg.METADATA_REMINDER_KIND))) {
             ordered.add(systems.get(0));
         } else if (!systems.isEmpty()) {
-            List<String> content = new ArrayList<>();
+            List<String> stableContent = new ArrayList<>();
+            List<String> sessionContent = new ArrayList<>();
+            List<String> middlewareContent = new ArrayList<>();
             List<Msg> originals = new ArrayList<>();
+            Msg metadataSource = null;
             for (Msg msg : systems) {
                 // SYSTEM messages are validated to text blocks only, so the text content is
                 // the whole content.
                 String text = msg.getTextContent();
-                if (!text.isEmpty()) content.add(text);
-                if (!"harness_instructions"
-                        .equals(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND)))
+                Object kind = msg.getMetadata().get(Msg.METADATA_REMINDER_KIND);
+                if (sessionState(msg)) {
+                    if (!text.isEmpty()) sessionContent.add(text);
+                } else if (middlewareState(msg)) {
+                    if (!text.isEmpty()) middlewareContent.add(text);
                     originals.add(msg);
+                } else {
+                    if (metadataSource == null) metadataSource = msg;
+                    if (!text.isEmpty()) stableContent.add(text);
+                    if (!"harness_instructions".equals(kind)) originals.add(msg);
+                }
             }
-            Map<String, Object> metadata = new LinkedHashMap<>(systems.get(0).getMetadata());
+            if (metadataSource == null) metadataSource = systems.get(0);
+            List<String> volatileContent =
+                    new ArrayList<>(sessionContent.size() + middlewareContent.size());
+            volatileContent.addAll(sessionContent);
+            volatileContent.addAll(middlewareContent);
+            String stableText = String.join("\n\n", stableContent);
+            String volatileText = String.join("\n\n", volatileContent);
+            Map<String, Object> metadata = new LinkedHashMap<>(metadataSource.getMetadata());
+            metadata.remove(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS);
             metadata.put(Msg.METADATA_SYNTHETIC, true);
             metadata.put(Msg.METADATA_REMINDER_KIND, "compiled_system");
             metadata.put(ORIGINAL_SYSTEM_INPUTS, List.copyOf(originals));
-            ordered.add(
+            Msg.Builder systemBuilder =
                     Msg.builder()
                             .id("harness:system")
                             .role(MsgRole.SYSTEM)
                             .name("system")
-                            .textContent(String.join("\n\n", content))
-                            .metadata(metadata)
-                            .build());
+                            .metadata(metadata);
+            if (!stableText.isEmpty() && !volatileText.isEmpty()) {
+                metadata.put(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 1);
+                systemBuilder.content(
+                        List.of(
+                                TextBlock.builder().text(stableText).build(),
+                                TextBlock.builder().text(volatileText).build()));
+            } else if (!volatileText.isEmpty()) {
+                metadata.put(MessageMetadataKeys.SYSTEM_CACHE_PREFIX_BLOCKS, 0);
+                systemBuilder.textContent(volatileText);
+            } else {
+                systemBuilder.textContent(stableText);
+            }
+            ordered.add(systemBuilder.build());
         }
         List<Msg> deliveries = new ArrayList<>();
         List<Msg> state = new ArrayList<>();
         List<Msg> references = new ArrayList<>();
         Msg catalog = null;
+        Msg knowledge = null;
         for (Msg msg : input.messages()) {
             if (msg.getRole() == MsgRole.SYSTEM) continue;
             if (!msg.isRequestProjection(canonical)) {
@@ -589,25 +644,52 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             } else {
                 Object kind = msg.getMetadata().get(Msg.METADATA_REMINDER_KIND);
                 if (SKILL_CATALOG.equals(kind)) catalog = msg;
+                else if (KNOWLEDGE_MATERIALS.equals(kind)) knowledge = msg;
                 else if ("task_delivery".equals(kind)) deliveries.add(msg);
                 else if ("workspace_materials".equals(kind)) references.add(msg);
                 else state.add(msg);
             }
         }
         int afterSystem = systems.isEmpty() ? 0 : 1;
+        int tailSize = deliveries.size() + state.size() + references.size();
         ordered.addAll(deliveries);
         ordered.addAll(state);
         ordered.addAll(references);
-        if (catalog != null) {
-            // A trailing assistant message can be interpreted as a prefill.
-            int end = ordered.size();
-            ordered.add(
-                    end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT
-                            ? end
-                            : afterSystem,
-                    catalog);
+        // A trailing assistant message can be interpreted as a prefill.
+        boolean trailingAssistant =
+                !ordered.isEmpty()
+                        && ordered.get(ordered.size() - 1).getRole() == MsgRole.ASSISTANT;
+        if (!trailingAssistant) {
+            int insertAt = afterSystem;
+            if (catalog != null) ordered.add(insertAt++, catalog);
+            if (knowledge != null) ordered.add(insertAt, knowledge);
+        } else if (knowledge != null) {
+            if (catalog != null) ordered.add(afterSystem, catalog);
+            ordered.add(knowledge);
+            tailSize++;
+        } else if (catalog != null) {
+            ordered.add(catalog);
+            tailSize++;
+        }
+        if (markTrailingCacheControl) {
+            ordered.subList(ordered.size() - tailSize, ordered.size())
+                    .replaceAll(HarnessContextBuilder::markTailProjection);
         }
         return copy(input, List.copyOf(ordered));
+    }
+
+    private static Msg markTailProjection(Msg msg) {
+        Map<String, Object> existing = msg.getMetadata();
+        Map<String, Object> updated =
+                existing == null ? new LinkedHashMap<>() : new LinkedHashMap<>(existing);
+        if (!updated.containsKey(MessageMetadataKeys.CACHE_CONTROL)) {
+            updated.put(MessageMetadataKeys.CACHE_CONTROL, Boolean.FALSE);
+        }
+        updated.put(PromptCacheMetadata.CACHE_CONTROL_PROJECTION, Boolean.TRUE);
+        if (updated.equals(existing)) {
+            return msg;
+        }
+        return msg.withMetadata(updated);
     }
 
     private ModelCallInput project(ModelCallInput input, ProjectionSnapshot state) {
@@ -673,6 +755,34 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         return policy.maxInputTokens() > 0 ? Math.min(limit, policy.maxInputTokens()) : limit;
     }
 
+    /**
+     * Prices single messages for one preparation pass, keyed by identity: the projected instance is
+     * what was priced, so probes that reuse it share the number and a message a projection rewrote
+     * is priced again. Totals stay the same for additive estimators.
+     */
+    private static final class MessagePrices {
+
+        private final Map<Msg, Long> prices = Collections.synchronizedMap(new IdentityHashMap<>());
+        private final ContextTokenEstimator estimator;
+        private final ModelCallInput context;
+
+        MessagePrices(ContextTokenEstimator estimator, ModelCallInput context) {
+            this.estimator = estimator;
+            this.context = context;
+        }
+
+        long price(Msg message) {
+            return prices.computeIfAbsent(
+                    message, msg -> estimator.estimateMessages(copy(context, List.of(msg))));
+        }
+
+        long price(List<Msg> messages) {
+            long total = 0;
+            for (Msg message : messages) total += price(message);
+            return total;
+        }
+    }
+
     private static ModelCallInput copy(ModelCallInput input, List<Msg> messages) {
         return new ModelCallInput(
                 messages, List.copyOf(input.tools()), input.options(), input.model());
@@ -681,6 +791,18 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static boolean synthetic(Msg msg) {
         return msg.getMetadata() != null
                 && Boolean.TRUE.equals(msg.getMetadata().get(Msg.METADATA_SYNTHETIC));
+    }
+
+    /** Synthetic SYSTEM messages outside compiled/material kinds are middleware state. */
+    private static boolean middlewareState(Msg msg) {
+        if (!synthetic(msg)) return false;
+        String kind = String.valueOf(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        return !"compiled_system".equals(kind) && !MATERIAL_KINDS.contains(kind);
+    }
+
+    private static boolean sessionState(Msg msg) {
+        return synthetic(msg)
+                && SESSION_STATE.equals(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND));
     }
 
     private static String escape(String text) {

@@ -1,0 +1,25 @@
+{
+  "name": "@agentscope-ai/personal-agent",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "packageManager": "pnpm@11.22.0",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "bundle": "pnpm run build && node tools/bundle.mjs",
+    "format": "prettier --write \"{cli,acp,sdk/typescript}/src/**/*.ts\"",
+    "test": "pnpm run build && node cli/dist/index.js help",
+    "test:bundle": "node tests/e2e/personal-bundle.mjs",
+    "test:local": "pnpm run build && node --test --test-concurrency=1 tests/e2e/personal-local.mjs tests/e2e/personal-work.mjs",
+    "cli": "node cli/dist/index.js",
+    "acp": "node acp/dist/index.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "prettier": "^3.5.3",
+    "typescript": "~5.9.3"
+  }
+}

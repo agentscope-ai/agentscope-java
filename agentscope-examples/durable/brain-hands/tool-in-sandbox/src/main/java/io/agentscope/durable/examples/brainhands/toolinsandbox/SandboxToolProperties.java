@@ -15,14 +15,16 @@
  */
 package io.agentscope.durable.examples.brainhands.toolinsandbox;
 
+import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
-/** Separate process identity and storage, with a shared RocketMQ deployment namespace. */
+/** Process storage and the shared RocketMQ or loopback SSE endpoint. */
 @ConfigurationProperties("durable.brain-hands-tool-in-sandbox")
 public class SandboxToolProperties {
     private String endpoint = "localhost:8081";
+    private String transport = "rocketmq";
     private Path dataDirectory;
     private String namespace = "demo";
     private String sessionId = "conversation";
@@ -32,29 +34,55 @@ public class SandboxToolProperties {
     private String mqNamespace = "durable-sandbox";
 
     public void validate() {
-        if (blank(endpoint)
+        if ((!usesSse() && !"rocketmq".equals(transport))
+                || blank(endpoint)
                 || blank(namespace)
                 || blank(sessionId)
                 || blank(requestId)
-                || blank(mqNamespace)
-                || !mqNamespace.matches("[A-Za-z0-9_-]+")
+                || (!usesSse() && (blank(mqNamespace) || !mqNamespace.matches("[A-Za-z0-9_-]+")))
                 || timeout == null
                 || timeout.toMillis() < 1)
             throw new IllegalArgumentException(
-                    "Complete RocketMQ and session configuration is required");
+                    "Complete transport and session configuration is required");
+        if (usesSse()) sseEndpoint();
     }
 
     private static boolean blank(String value) {
         return value == null || value.isBlank();
     }
 
-    /** RocketMQ 5 gRPC proxy endpoint, not the NameServer address. */
+    boolean usesSse() {
+        return "sse".equals(transport);
+    }
+
+    URI sseEndpoint() {
+        var uri = URI.create(endpoint);
+        if (!"127.0.0.1".equals(uri.getHost())
+                || uri.getPort() < 1
+                || !"/hands/".equals(uri.getPath())
+                || uri.getRawQuery() != null
+                || uri.getRawFragment() != null
+                || uri.getRawUserInfo() != null)
+            throw new IllegalArgumentException(
+                    "Use http://127.0.0.1:<port>/hands/ for the SSE demo");
+        return uri;
+    }
+
+    /** RocketMQ 5 gRPC proxy endpoint or a loopback SSE Hands URL. */
     public String getEndpoint() {
         return endpoint;
     }
 
     public void setEndpoint(String endpoint) {
         this.endpoint = endpoint;
+    }
+
+    public String getTransport() {
+        return transport;
+    }
+
+    public void setTransport(String transport) {
+        this.transport = transport;
     }
 
     public Path getDataDirectory() {

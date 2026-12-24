@@ -50,8 +50,18 @@ public final class DurableAguiEventAdapter {
                     preview.threadId(), require(preview.runId(), "runId"), preview.data());
         }
         if (event instanceof SessionStreamEvent.EventDelta delta) {
+            if (delta.deltaType() == EventDeltaType.TOOL_PROGRESS)
+                return toolPreview(
+                        delta.threadId(),
+                        delta.runId(),
+                        "agentscope.tool_progress_delta",
+                        delta.data());
             if (delta.deltaType() == EventDeltaType.TOOL_OUTPUT)
-                return toolOutput(delta.threadId(), delta.runId(), delta.data());
+                return toolPreview(
+                        delta.threadId(),
+                        delta.runId(),
+                        "agentscope.tool_output_delta",
+                        delta.data());
             String runId = require(delta.runId(), "runId");
             if (delta.deltaType() == EventDeltaType.MESSAGE)
                 return messageDelta(delta.threadId(), runId, delta.data());
@@ -83,6 +93,28 @@ public final class DurableAguiEventAdapter {
                                     require(event.stepId(), "stepId")));
             case "message.completed" -> message(event);
             case "tool.call.updated" -> tool(event);
+            case "turn.delegated",
+                    "tool.delegated",
+                    "turn.waiting",
+                    "turn.resumed",
+                    "turn.cancel_requested",
+                    "turn.cancelled",
+                    "turn.succeeded",
+                    "turn.failed",
+                    "interaction.requested",
+                    "interaction.resolved",
+                    "x.remote-subagent.admitted",
+                    "x.remote-subagent.progress",
+                    "x.remote-subagent.control",
+                    "x.remote-subagent.outcome" ->
+                    List.of(
+                            new AguiEvent.Custom(
+                                    threadId,
+                                    runId == null ? require(event.turnId(), "turnId") : runId,
+                                    "agentscope." + event.type(),
+                                    DurableJson.convert(DurableJson.value(event), Object.class),
+                                    event.occurredAt(),
+                                    null));
             default -> List.of();
         };
     }
@@ -91,7 +123,11 @@ public final class DurableAguiEventAdapter {
         Objects.requireNonNull(event);
         String threadId = event.threadId();
         if (ToolOutputDelta.TYPE.equals(event.type()))
-            return toolOutput(threadId, event.runId(), event.data());
+            return toolPreview(
+                    threadId, event.runId(), "agentscope.tool_output_delta", event.data());
+        if ("tool.progress.delta".equals(event.type()))
+            return toolPreview(
+                    threadId, event.runId(), "agentscope.tool_progress_delta", event.data());
         String runId = require(event.runId(), "runId");
         var data = event.data();
         return switch (event.type()) {
@@ -102,14 +138,12 @@ public final class DurableAguiEventAdapter {
         };
     }
 
-    private static List<AguiEvent> toolOutput(String threadId, String runId, JsonNode data) {
+    private static List<AguiEvent> toolPreview(
+            String threadId, String runId, String name, JsonNode data) {
         if (runId == null) return List.of();
         return List.of(
                 new AguiEvent.Custom(
-                        threadId,
-                        runId,
-                        "agentscope.tool_output_delta",
-                        DurableJson.convert(data, Object.class)));
+                        threadId, runId, name, DurableJson.convert(data, Object.class)));
     }
 
     private List<AguiEvent> runEnded(PublicEvent event) {

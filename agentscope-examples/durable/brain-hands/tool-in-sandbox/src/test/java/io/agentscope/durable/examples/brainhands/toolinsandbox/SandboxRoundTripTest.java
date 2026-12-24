@@ -17,8 +17,10 @@ package io.agentscope.durable.examples.brainhands.toolinsandbox;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTurn;
+import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
@@ -27,9 +29,8 @@ import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.ExecutionMessages.Event;
 import io.agentscope.durable.ExecutionMessages.Kind;
-import io.agentscope.durable.LiveEvents;
+import io.agentscope.durable.QueuedExecutor;
 import io.agentscope.durable.SessionBackend;
-import io.agentscope.durable.worker.QueuedExecutor;
 import io.agentscope.durable.worker.TransactionalExecutionStore;
 import io.agentscope.durable.worker.WorkerRuntime;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
@@ -41,6 +42,7 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
@@ -133,6 +135,63 @@ class SandboxRoundTripTest {
             assertThat(Files.readString(fixture.sandboxDirectory().resolve("count")))
                     .isEqualTo("onceonce");
             assertThat(fixture.errors).isEmpty();
+        }
+    }
+
+    @Test
+    void replacementWorkerObservesTheRunningOperationWithoutLaunchingItAgain() throws Exception {
+        ExecutionRequest request;
+        String handle;
+        Path sandbox;
+        try (var first = new Fixture(directory)) {
+            var command =
+                    "printf once >> effect; printf started; while [ ! -f finish ]; do sleep 0.05;"
+                            + " done; printf done";
+            request =
+                    new ExecutionRequest(
+                            "in-flight",
+                            first.thread,
+                            "turn",
+                            SandboxTool.tool()
+                                    .call(
+                                            "call",
+                                            DurableJson.value(
+                                                    Map.of(
+                                                            "command",
+                                                            command,
+                                                            "timeout_seconds",
+                                                            30))));
+            first.hands.admit(request);
+            first.worker.tick();
+            assertThat(first.hands.query(request).state()).isEqualTo(ExecutionState.RUNNING);
+            sandbox = first.sandboxDirectory();
+            await(() -> Files.exists(sandbox.resolve("effect")), () -> {});
+            var provider =
+                    first.bindings.executor(first.example.resourceBinding(), SandboxTool.tool());
+            handle = provider.query(request, null).handle();
+            assertThat(handle).startsWith(sandbox.getFileName().toString() + ":");
+        }
+        try (var next = new Fixture(directory)) {
+            try {
+                await(() -> !next.hands.ready(1).isEmpty(), () -> {});
+                next.worker.tick();
+                assertThat(next.hands.query(request).state()).isEqualTo(ExecutionState.RUNNING);
+                assertThat(next.sandboxDirectory()).isEqualTo(sandbox);
+                var provider =
+                        next.bindings.executor(next.example.resourceBinding(), SandboxTool.tool());
+                var observed = provider.query(request, handle);
+                assertThat(observed.state()).isEqualTo(ExecutionState.RUNNING);
+                assertThat(observed.handle()).isEqualTo(handle);
+                assertThat(provider.output(request, 0).nextOffset()).isPositive();
+            } finally {
+                Files.writeString(sandbox.resolve("finish"), "");
+            }
+            await(() -> next.hands.query(request).state().terminal(), next.worker::tick);
+            var result = next.hands.query(request);
+            assertThat(result.state()).isEqualTo(ExecutionState.SUCCEEDED);
+            assertThat(result.result().path("output").asText()).isEqualTo("starteddone");
+            assertThat(Files.readString(sandbox.resolve("effect"))).isEqualTo("once");
+            assertThat(next.errors).isEmpty();
         }
     }
 
@@ -279,8 +338,10 @@ class SandboxRoundTripTest {
                             "hands",
                             backend.localStorage().orElseThrow().records(),
                             backend,
-                            batch ->
-                                    batch.requests()
+                            publication ->
+                                    publication
+                                            .batch()
+                                            .requests()
                                             .forEach(
                                                     request ->
                                                             pending.add(
@@ -289,8 +350,7 @@ class SandboxRoundTripTest {
                                                                             request))),
                             pending::add,
                             Duration.ofMillis(10),
-                            Duration.ofSeconds(30),
-                            LiveEvents.none());
+                            Duration.ofMillis(10));
             runtime = SandboxBrainExample.runtime(backend, queue);
         }
 

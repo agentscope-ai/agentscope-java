@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="526" viewBox="0 0 1200 526" role="img" aria-labelledby="title desc" lang="zh">
+  <title id="title">应用内嵌的 Durable Runtime</title>
+  <desc id="desc">会话 API 将请求提交给内嵌的 DurableRuntime。它通过 SessionBackend 保存进度，经 AgentScopeAdapter 驱动 HarnessAgent。模型服务和持久存储位于应用进程外。</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="526" fill="#f9fbfc"/>
+
+  <!-- Application process -->
+  <rect x="16" y="16" width="1168" height="340" rx="18" class="group"/>
+  <text x="40" y="50" class="heading blue" style="text-anchor: start">应用进程</text>
+  <text x="1160" y="50" class="note blue" style="text-anchor: end">自建应用或托管平台中的 Agent 实例</text>
+  <rect x="38" y="84" width="286" height="94" rx="12" class="panel"/>
+  <text x="181" y="116" class="title">会话 API</text>
+  <text x="181" y="147" class="note blue">接收请求 · 订阅进展</text>
+  <rect x="452" y="84" width="296" height="94" rx="12" class="accent"/>
+  <text x="600" y="116" class="title white">DurableRuntime</text>
+  <text x="600" y="147" class="note white">受理 Turn · 调度执行</text>
+  <rect x="876" y="84" width="286" height="94" rx="12" class="panel"/>
+  <text x="1019" y="116" class="title">AgentScopeAdapter</text>
+  <text x="1019" y="147" class="note blue">绑定 Agent · 恢复上下文</text>
+  <rect x="38" y="244" width="286" height="88" rx="12" class="panel"/>
+  <text x="181" y="273" class="title">SessionBackend</text>
+  <text x="181" y="304" class="note blue">任务 · 租约 · 检查点</text>
+  <rect x="452" y="244" width="296" height="88" rx="12" class="worker"/>
+  <text x="600" y="273" class="title">本地工具</text>
+  <text x="600" y="304" class="note green">应用注册的函数或方法</text>
+  <rect x="876" y="244" width="286" height="88" rx="12" class="panel"/>
+  <text x="1019" y="273" class="title">HarnessAgent</text>
+  <text x="1019" y="304" class="note blue">推理 · 工具选择 · 权限检查</text>
+  <path d="M326 110H450" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="388" y="93" class="label blue">提交与控制</text>
+  <path d="M450 153H326" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="388" y="170" class="label green">进度与结果</text>
+  <path d="M750 131H874" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="812" y="113" class="label blue">调度 Turn</text>
+  <path d="M600 180V210H181V242" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="392" y="227" class="label green">保存和恢复进度</text>
+  <path d="M1019 180V242" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="1037" y="210" class="label blue" style="text-anchor: start">驱动</text>
+  <path d="M874 288H750" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="812" y="270" class="label green">调用与结果</text>
+
+  <!-- External dependencies -->
+  <rect x="38" y="421" width="478" height="88" rx="12" class="panel"/>
+  <text x="277" y="450" class="title">持久存储</text>
+  <text x="277" y="481" class="note blue">例如 PostgreSQL</text>
+  <rect x="684" y="421" width="478" height="88" rx="12" class="worker"/>
+  <text x="923" y="450" class="title">模型服务</text>
+  <text x="923" y="481" class="note green">接收上下文 · 返回模型回复</text>
+  <path d="M181 334V419" class="wire" stroke="#305e7e" marker-end="url(#blue)" marker-start="url(#blue)"/>
+  <text x="201" y="388" class="label blue" style="text-anchor: start">读写执行记录</text>
+  <path d="M1019 334V419" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="1000" y="388" class="label green" style="text-anchor: end">请求推理</text>
+</svg>

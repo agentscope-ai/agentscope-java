@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.filesystem.remote.store;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -23,7 +24,12 @@ import java.util.function.Supplier;
  * Abstract interface for a namespace-based key-value store.
  *
  * <p>Items are organized by namespaces (hierarchical path-like tuples)
- * and identified by a key within each namespace.
+ * and identified by a key within each namespace. A namespace is a container, not a prefix: keys
+ * are unique inside one namespace, and every read, write and listing operation addresses exactly
+ * that namespace. Child namespaces ({@code ["a","b"]}) are separate containers and are never
+ * included in an operation on {@code ["a"]}. A listing therefore returns keys that are all
+ * readable with {@link #getMany} on the same namespace. Older adapters may document a
+ * compatibility layout without full namespace isolation.
  */
 public interface BaseStore {
     /** Run a synchronous set of related reads using one view when the backend supports it. */
@@ -33,6 +39,21 @@ public interface BaseStore {
 
     /** Explicit opt-in: versioned reads and durable cross-writer compare-and-set are supported. */
     default boolean supportsAtomicJournalStorage() {
+        return false;
+    }
+
+    /** Whether {@link #listKeys} uses a keys-only query scoped by namespace and prefix. */
+    default boolean supportsNativeKeyListing() {
+        return false;
+    }
+
+    /** Preserves historical filesystem mutation order when persisted receipts depend on it. */
+    default boolean requiresLegacyFilesystemReplay() {
+        return false;
+    }
+
+    /** Whether the store strips leading slashes when addressing keys. */
+    default boolean normalizesKeys() {
         return false;
     }
 
@@ -87,7 +108,7 @@ public interface BaseStore {
     }
 
     /**
-     * Search for items within a namespace with pagination.
+     * Search for items in this namespace with pagination.
      *
      * @param namespace hierarchical namespace path
      * @param limit maximum number of items to return
@@ -95,6 +116,88 @@ public interface BaseStore {
      * @return list of matching store items
      */
     List<StoreItem> search(List<String> namespace, int limit, int offset);
+
+    /**
+     * Lists the keys of this namespace under a prefix in stable backend order.
+     *
+     * <p>The limit is an upper bound. When paging, advance the offset by the number of keys
+     * returned, even on a short page. Only an empty page signals the end of the listing.
+     *
+     * <p>Override this when the store can scan by key prefix (sorted set, composite primary key,
+     * object-store listing). The default reads values from {@link #search} before filtering. It
+     * expects consecutive pages of results and an empty page at the end; a nonempty page may be
+     * shorter than requested. Stores whose search offset counts entries omitted from the response
+     * must override this method. Pagination follows the backend order and namespace layout.
+     *
+     * @param namespace hierarchical namespace path
+     * @param prefix key prefix; empty lists the whole namespace
+     * @param limit maximum number of keys to return
+     * @param offset number of matching keys to skip
+     * @return matching keys as stored, in backend order, at most {@code limit}
+     */
+    default List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String effectivePrefix = prefix == null ? "" : prefix;
+        int skip = Math.max(offset, 0);
+        List<String> result = new ArrayList<>();
+        final int pageSize = 100;
+        int rawOffset = 0;
+        while (true) {
+            List<StoreItem> page = search(namespace, pageSize, rawOffset);
+            if (page.isEmpty()) {
+                return result;
+            }
+            for (StoreItem item : page) {
+                String key = item.key();
+                if (key == null || !key.startsWith(effectivePrefix)) {
+                    continue;
+                }
+                if (skip > 0) {
+                    skip--;
+                    continue;
+                }
+                result.add(key);
+                if (result.size() >= limit) {
+                    return result;
+                }
+            }
+            rawOffset = Math.addExact(rawOffset, page.size());
+        }
+    }
+
+    /**
+     * Fetches several items in one call, so a caller holding a candidate set from {@link
+     * #listKeys} does not pay one round trip per key.
+     *
+     * <p>The result keeps request order and duplicates, and skips keys that are not in the store.
+     * A null or empty list returns no items. Each element must be non-null and satisfy the same
+     * key restrictions as {@link #get}. Override this when the store has a batch read.
+     *
+     * @param namespace hierarchical namespace path
+     * @param keys keys to fetch, in the order they should be returned
+     * @return the items that exist, in the requested order
+     * @throws IllegalArgumentException if a key is null or violates the store's key restrictions
+     */
+    default List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return List.of();
+        }
+        for (String key : keys) {
+            if (key == null) {
+                throw new IllegalArgumentException("key must not be null");
+            }
+        }
+        List<StoreItem> result = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            StoreItem item = get(namespace, key);
+            if (item != null) {
+                result.add(item);
+            }
+        }
+        return result;
+    }
 
     /**
      * Delete an item by namespace and key.

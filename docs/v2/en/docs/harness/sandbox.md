@@ -53,9 +53,39 @@ All sandbox configuration lives on the `SandboxFilesystemSpec` (e.g. `DockerFile
     .isolationScope(IsolationScope.SESSION))
 ```
 
-`SESSION` is naturally concurrency-safe (each session has its own slot). `USER` / `AGENT` / `GLOBAL` in multi-replica deployments should pair with a mutex (see "Concurrency control" below).
+Distinct `SESSION` keys use separate slots, but concurrent calls with the same key still need serialization. This applies to all isolation scopes, especially when retaining a live sandbox; use an execution guard or external coordination (see "Concurrency control" below).
 
 **USER-scope fallback:** when `IsolationScope.USER` is active (either explicitly or by default) but `RuntimeContext.userId` is absent, the framework automatically falls back to `SESSION` scope using `sessionId`. This means you don't need to guard against missing userId — the sandbox degrades gracefully.
+
+## Retaining a sandbox between calls (E2B example)
+
+`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured
+snapshot and destroys the sandbox. Backends that support retention can explicitly select `RETAIN`
+to reuse a live instance across calls. Using E2B as an example:
+
+```java
+E2bFilesystemSpec spec = new E2bFilesystemSpec()
+    .apiKey(System.getenv("E2B_API_KEY"))
+    .sandboxTimeoutSeconds(300)
+    .releasePolicy(SandboxReleasePolicy.RETAIN)
+    .snapshotSpec(new LocalSnapshotSpec("./sandbox-snapshots"));
+spec.isolationScope(IsolationScope.SESSION);
+```
+
+`RETAIN` still runs `stop()` and saves the configured snapshot; it only skips per-call destruction.
+The next call reconnects with the persisted sandbox ID. Explicit `sandbox.close()`,
+`sandbox.shutdown()`, or `client.delete(sandbox)` remains destructive.
+
+- Allow one writer per isolation key, including the same `SESSION`; configure `executionGuard(...)`
+  or serialize calls externally.
+- Use durable state storage and a finite backend instance timeout. If a state record is lost or the
+  isolation key changes, the SDK does not discover or reconcile the instance; explicitly delete
+  abandoned sandboxes before removing their records.
+- Recovery after instance expiry still depends on snapshots; `NoopSnapshotSpec` cannot restore files.
+- A failed start cleans up only resources allocated by that start. Existing retained instances remain
+  retryable, and the framework persists invalidated workspace metadata.
+- With explicit `externalSandboxState` and no isolation key, the caller serializes calls, saves the
+  updated state, and performs deletion.
 
 ## Cross-call recovery = snapshots
 
@@ -115,7 +145,7 @@ If you're using a local `AgentStateStore` (the default `JsonFileAgentStateStore`
 
 ## Concurrency control (multi-replica)
 
-In `USER` / `AGENT` / `GLOBAL` modes across replicas, two replicas serving the same user concurrently both write to the same slot — last writer wins. If that's not OK, you need a distributed lock.
+In `USER` / `AGENT` / `GLOBAL` modes across replicas, two replicas serving the same user and agent concurrently both write to the same slot — last writer wins. If that's not OK, you need a distributed lock.
 
 **Recommended**: use `distributedStore(...)` — snapshot and execution guard are auto-injected:
 
@@ -154,7 +184,7 @@ mySandbox.start();
 
 SandboxContext callCtx = SandboxContext.builder()
     .client(dockerClient)
-    .externalSandbox(mySandbox)       // framework only stops() at end of call, doesn't shutdown()
+    .externalSandbox(mySandbox)       // caller owns stop/snapshot and shutdown
     .build();
 
 agent.call(msgs, RuntimeContext.builder()

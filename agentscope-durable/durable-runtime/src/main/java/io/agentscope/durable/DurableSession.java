@@ -49,6 +49,10 @@ public final class DurableSession {
         return runtime.wakeups();
     }
 
+    SessionEventPush sessionEventPush() {
+        return runtime.sessionEventPush(key());
+    }
+
     LiveEvents liveEvents() {
         return runtime.liveEvents();
     }
@@ -59,6 +63,11 @@ public final class DurableSession {
         values[1] = key;
         System.arraycopy(fields, 0, values, 2, fields.length);
         return runtime.call(operation, values);
+    }
+
+    /** Committed consumption across all Threads in this Session. */
+    public DurableUsage usage() {
+        return DurableJson.convert(call("getUsage"), DurableUsage.class);
     }
 
     public SessionView view() {

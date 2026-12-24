@@ -20,10 +20,12 @@ import io.agentscope.durable.DurableTypes.CheckpointRestore;
 import io.agentscope.durable.DurableTypes.ControlCommand;
 import io.agentscope.durable.DurableTypes.ControlKind;
 import io.agentscope.durable.DurableTypes.EventFilter;
+import io.agentscope.durable.DurableTypes.JobCommand;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
+import io.agentscope.durable.DurableTypes.TurnStatus;
 import java.util.List;
 
 /** One local implementation of the public operation contract, also used by HTTP handlers. */
@@ -36,6 +38,9 @@ final class DurableOperations {
                     "listSessions",
                     "closeSession",
                     "createThread",
+                    "getUsage",
+                    "getTaskGraph",
+                    "getThreadState",
                     "getThread",
                     "listThreads",
                     "closeThread",
@@ -43,11 +48,13 @@ final class DurableOperations {
                     "history",
                     "submit",
                     "getToolExecution",
-                    "toolOutput",
                     "editQueuedInput",
                     "convertQueuedToSteer",
                     "getTurn",
                     "getTurnProgress",
+                    "getJob",
+                    "listJobs",
+                    "commandJob",
                     "getRun",
                     "listRuns",
                     "getStep",
@@ -61,6 +68,7 @@ final class DurableOperations {
                     "events",
                     "eventsBefore",
                     "checkpoints",
+                    "checkpointHistory",
                     "restore",
                     "fork",
                     "forkSession");
@@ -94,6 +102,15 @@ final class DurableOperations {
                                     new ThreadSpec(
                                             thread,
                                             runtime.binding(key, p.path("definition").asText())));
+                    case "getUsage" ->
+                            backend.usage(
+                                    key,
+                                    text(p, "threadId"),
+                                    text(p, "turnId"),
+                                    text(p, "runId"),
+                                    true);
+                    case "getTaskGraph" -> backend.taskGraph(thread, text(p, "turnId"));
+                    case "getThreadState" -> backend.threadState(thread, text(p, "name"));
                     case "getThread" -> backend.thread(thread);
                     case "listThreads" ->
                             backend.threads(key, text(p, "cursor"), p.path("limit").asInt());
@@ -107,12 +124,6 @@ final class DurableOperations {
                             backend.turns(thread, text(p, "cursor"), p.path("limit").asInt());
                     case "history" ->
                             backend.history(thread, text(p, "cursor"), p.path("limit").asInt());
-                    case "toolOutput" ->
-                            backend.toolOutput(
-                                    thread,
-                                    text(p, "turnId"),
-                                    text(p, "executionId"),
-                                    p.path("offset").asLong());
                     case "getToolExecution" ->
                             backend.toolExecution(
                                     thread,
@@ -143,6 +154,19 @@ final class DurableOperations {
                                             p.path("expectedInputRevision").asLong()));
                     case "getTurn" -> backend.turn(thread, p.path("turnId").asText());
                     case "getTurnProgress" -> backend.turnProgress(thread, text(p, "turnId"));
+                    case "getJob" -> backend.job(thread, text(p, "jobId"), text(p, "turnId"));
+                    case "listJobs" ->
+                            backend.jobs(
+                                    thread,
+                                    p.hasNonNull("status")
+                                            ? TurnStatus.valueOf(text(p, "status"))
+                                            : null,
+                                    text(p, "cursor"),
+                                    p.path("limit").asInt());
+                    case "commandJob" ->
+                            backend.commandJob(
+                                    thread,
+                                    DurableJson.convert(p.get("command"), JobCommand.class));
                     case "getRun" -> backend.run(thread, text(p, "turnId"), text(p, "runId"));
                     case "listRuns" ->
                             backend.runs(
@@ -181,7 +205,11 @@ final class DurableOperations {
                     case "cancelActiveTurns" ->
                             backend.cancelActiveTurns(
                                     key, text(p, "requestId"), text(p, "threadId"));
-                    case "interactions" -> backend.interactions(thread, p.path("turnId").asText());
+                    case "interactions" ->
+                            p.path("answerableOnly").asBoolean()
+                                    ? backend.answerableInteractions(
+                                            thread, p.path("turnId").asText())
+                                    : backend.interactions(thread, p.path("turnId").asText());
                     case "snapshot" -> {
                         var selector = filter(key, p);
                         var scope = selector.threadId();
@@ -211,6 +239,9 @@ final class DurableOperations {
                                         : backend.eventsBefore(
                                                 new ThreadKey(key, scope), cursor, limit));
                     }
+                    case "checkpointHistory" ->
+                            runtime.checkpointHistory(
+                                    thread, p.path("after").asLong(), p.path("limit").asInt());
                     case "checkpoints" ->
                             backend.checkpoints(
                                     thread, p.path("after").asLong(), p.path("limit").asInt());
