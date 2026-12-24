@@ -23,7 +23,7 @@ toolkit.registerTool(new TodoTools());
 toolkit.registerTool(new MyCustomTools());
 ```
 
-When you only call `registerTool(Object)`, every `@Tool` method on the registered object joins the reserved `"basic"` group — always active. Add MCP clients, tool groups, or skills to extend the agent further — see the sections below.
+Tools registered with `registerTool(Object)` alone are ungrouped and active by default.
 
 ## Java tools
 
@@ -74,7 +74,7 @@ toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
 
 <Note>
 
-The `Toolkit` automatically registers the `reset_tools` meta tool and the `load_skill_through_path` skill viewer tool when extra tool groups or skills are present — you don't need to instantiate them manually. See [self-managed tools](#self-managed-tools) and [Skill](#skill).
+Use `enableMetaTool(true)` to register `reset_equipped_tools`. See [self-managed tools](#self-managed-tools) for group activation and [Skill](#skill) for `load_skill_through_path`.
 
 </Note>
 
@@ -605,79 +605,47 @@ ReActAgent agent =
                 .build();
 ```
 
-When the agent loads the `data-analysis` skill via `load_skill_through_path`, the `analysis-tools` group activates and its tools become immediately available. With `enableMetaTool(true)`, the model can also manage group activation via `reset_tools`.
+When the agent loads the `data-analysis` skill via `load_skill_through_path`, the `analysis-tools` group activates and its tools become immediately available. With `enableMetaTool(true)`, the model can also manage group activation via `reset_equipped_tools`.
 
 Reference implementation: `agentscope-examples/documentation/.../skill/SkillWithToolGroupExample.java`.
 
 ## Self-managed tools
 
-The built-in **meta tool** (`reset_tools`) lets the agent self-manage which tool groups are active at runtime, keeping the context focused — only the tools relevant to the current task are exposed to the model.
+The built-in **meta tool** (`reset_equipped_tools`) lets the agent self-manage which tool groups are active at runtime, keeping the context focused — only the tools relevant to the current task are exposed to the model.
 
 ### Defining tool groups
 
-`ToolGroup` is a named bundle of tools / MCP clients / skills. Register the group on the `Toolkit` and turn on the meta tool through the builder:
+Create each group and register its tools directly into that group. The third argument sets the initial active state.
 
 ```java
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.tool.Toolkit;
-import io.agentscope.core.tool.ToolGroup;
 import io.agentscope.core.tool.ToolGroupScope;
 
 Toolkit toolkit = new Toolkit();
-toolkit.registerTool(new BasicTools());
+toolkit.createToolGroup("database", "Database queries", false, ToolGroupScope.META);
+toolkit.registration().tool(new DatabaseTools()).group("database").apply();
 
-ToolGroup database =
-        ToolGroup.builder()
-                .name("database")
-                .description("Tools for database operations.")
-                .scope(ToolGroupScope.SESSION)
-                .active(false)
-                .build();
-database.addTool("db_query");
-database.addTool("db_migrate");
-toolkit.registerTool(new DatabaseTools());
-toolkit.registerToolGroup(database);
-
-ToolGroup deployment =
-        ToolGroup.builder()
-                .name("deployment")
-                .description("Tools for deploying services.")
-                .scope(ToolGroupScope.SESSION)
-                .active(false)
-                .build();
-deployment.addTool("deploy");
-deployment.addTool("rollback");
-toolkit.registerTool(new DeploymentTools());
-toolkit.registerToolGroup(deployment);
+toolkit.createToolGroup("deployment", "Deploy services", true, ToolGroupScope.EXTERNAL);
+toolkit.registration().tool(new DeploymentTools()).group("deployment").apply();
 
 ReActAgent agent =
         ReActAgent.builder()
                 .name("router")
+                .model(model)
                 .toolkit(toolkit)
                 .enableMetaTool(true)
                 .build();
 ```
 
-`ToolGroup` is built with `ToolGroup.builder()`: a name, a description, a scope (`ToolGroupScope`), and an initial active flag. The reserved name `"basic"` is auto-populated by `Toolkit#registerTool(Object)` and is always active.
-
 ### Using the meta tool
 
-Whenever there's at least one non-basic tool group and `enableMetaTool(true)` is on, the `Toolkit` auto-registers `reset_tools` and exposes its schema to the agent. Each non-basic group becomes a boolean field; calling the meta tool declares the desired final state.
+`ToolGroupScope` determines who can change the group's activation state.
 
-Runtime behavior:
+- `META` lets the model call `reset_equipped_tools`. The `to_activate` array replaces the active set of `META` groups for this session. For example, `{"to_activate":["database"]}` activates the database group and `{"to_activate":[]}` deactivates all `META` groups.
+- `EXTERNAL` leaves activation to application code. The group is hidden from the meta tool, but its **active tools are visible to the model**. In this example, deployment tools remain available after either call.
 
-- Tools in the `"basic"` group are always exposed; the meta tool does not touch them.
-- Each `reset_tools` call **wholly overwrites** the active set — any non-basic group not explicitly set to `true` is deactivated, regardless of its previous state.
-- For each group that just became active, its description and (if provided) instructions are spliced into the meta tool's return value, telling the agent how to use it correctly.
-- Tools in inactive groups do not appear in the agent's tool schema, leaving more context for the active toolset.
-
-
-<Warning>
-
-The meta tool's input represents the **final state** of all groups, not a delta. Any group not explicitly set to `true` is deactivated regardless of previous state.
-
-</Warning>
-
+To reserve a tool for a [subagent](/dev/en/docs/harness/subagent), register it only on the child's toolkit.
 
 ## Further reading
 
