@@ -19,9 +19,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -125,6 +131,99 @@ class InMemoryAgentStateStoreTest {
         assertFalse(stateStore.exists("user", "session"));
         assertTrue(stateStore.listSessionIds("user").isEmpty());
         assertEquals(0, stateStore.getSessionCount());
+    }
+
+    @Test
+    @DisplayName("Deleting the last state key should remove only its session")
+    void testDeleteLastStateKey() {
+        TestState state = new TestState("value", 1);
+        long version = stateStore.saveIfVersion("user", "session", "key", state, 0L);
+        stateStore.save("user", "other", "key", state);
+
+        stateStore.delete("user", "session", "key");
+
+        assertFalse(stateStore.exists("user", "session"));
+        assertEquals(Set.of("other"), stateStore.listSessionIds("user"));
+        assertEquals(1, stateStore.getSessionCount());
+        assertEquals(
+                AgentStateStore.UNVERSIONED,
+                stateStore.saveIfVersion("user", "session", "key", state, version));
+        assertFalse(stateStore.exists("user", "session"));
+        assertEquals(1L, stateStore.saveIfVersion("user", "session", "key", state, 0L));
+    }
+
+    @Test
+    @DisplayName("Deleting a key should preserve sibling single and list state")
+    void testDeleteKeyWithRemainingState() {
+        TestState state = new TestState("value", 1);
+        stateStore.save(null, "session", "first", state);
+        stateStore.save(null, "session", "second", state);
+        stateStore.save(null, "session", "items", List.of(state));
+
+        stateStore.delete(null, "session", "first");
+        assertEquals(
+                Optional.of(state), stateStore.get(null, "session", "second", TestState.class));
+
+        stateStore.delete(null, "session", "second");
+        assertTrue(stateStore.exists(null, "session"));
+        assertEquals(Set.of("session"), stateStore.listSessionIds(null));
+        assertEquals(1, stateStore.getSessionCount());
+        assertEquals(List.of(state), stateStore.getList(null, "session", "items", TestState.class));
+    }
+
+    @Test
+    @DisplayName("A concurrent list save should survive deletion of the last single state")
+    void testSaveListWhileDeletingLastStateKey() throws Exception {
+        TestState state = new TestState("value", 1);
+        stateStore.save(null, "session", "key", state);
+
+        CountDownLatch copying = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        List<TestState> delayed =
+                new AbstractList<>() {
+                    @Override
+                    public TestState get(int index) {
+                        if (index != 0) {
+                            throw new IndexOutOfBoundsException(index);
+                        }
+                        copying.countDown();
+                        try {
+                            assertTrue(release.await(30, TimeUnit.SECONDS), "List copy timed out");
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                        return state;
+                    }
+
+                    @Override
+                    public int size() {
+                        return 1;
+                    }
+                };
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> write = pool.submit(() -> stateStore.save(null, "session", "items", delayed));
+            assertTrue(copying.await(10, TimeUnit.SECONDS), "List copy did not start");
+
+            // Delete the slot while the list is still being copied. The save must not write
+            // into an obsolete SessionData instance.
+            pool.submit(() -> stateStore.delete(null, "session", "key")).get(10, TimeUnit.SECONDS);
+            assertFalse(stateStore.exists(null, "session"));
+
+            release.countDown();
+            write.get(10, TimeUnit.SECONDS);
+
+            assertEquals(
+                    List.of(state), stateStore.getList(null, "session", "items", TestState.class));
+            assertTrue(stateStore.exists(null, "session"));
+            assertFalse(stateStore.get(null, "session", "key", TestState.class).isPresent());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
     }
 
     @Test
