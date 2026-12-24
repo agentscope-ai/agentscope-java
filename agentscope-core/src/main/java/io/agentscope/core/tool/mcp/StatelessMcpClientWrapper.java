@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.tool.mcp;
 
+import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.TypeRef;
 import io.modelcontextprotocol.spec.McpClientSession;
@@ -27,7 +28,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -40,7 +40,8 @@ final class StatelessMcpClientWrapper extends McpClientWrapper {
     private static final TypeRef<McpSchema.ListToolsResult> LIST_RESULT = new TypeRef<>() {};
     private static final TypeRef<McpSchema.CallToolResult> CALL_RESULT = new TypeRef<>() {};
 
-    private final Supplier<McpClientTransport> transports;
+    // Guarded by this. A closed wrapper must not retain the shared JDK client on Java 17.
+    private Function<McpTransportContext, McpClientTransport> transports;
     private final Duration timeout;
     private final boolean hasHttpCustomizer;
     private final Sinks.Empty<Void> shutdown = Sinks.empty();
@@ -50,7 +51,7 @@ final class StatelessMcpClientWrapper extends McpClientWrapper {
 
     StatelessMcpClientWrapper(
             String name,
-            Supplier<McpClientTransport> transports,
+            Function<McpTransportContext, McpClientTransport> transports,
             Duration timeout,
             List<McpToolResultCustomizer> customizers,
             boolean hasHttpCustomizer) {
@@ -193,18 +194,22 @@ final class StatelessMcpClientWrapper extends McpClientWrapper {
     }
 
     private <T> Mono<T> execute(Function<McpClientSession, Mono<T>> operation) {
-        return Mono.defer(
-                () -> {
+        return Mono.deferContextual(
+                ctx -> {
+                    Function<McpTransportContext, McpClientTransport> factory;
                     synchronized (this) {
                         if (closed) {
                             return Mono.error(closedError());
                         }
+                        factory = transports;
                     }
+                    McpTransportContext context =
+                            ctx.getOrDefault(McpTransportContext.KEY, McpTransportContext.EMPTY);
                     // Closing a session dismisses pending requests. The transport separately owns
                     // the HTTP exchange and any server event stream.
                     Mono<T> request =
                             Mono.usingWhen(
-                                    Mono.fromSupplier(transports),
+                                    Mono.fromSupplier(() -> factory.apply(context)),
                                     transport -> withSession(transport, operation),
                                     this::closeTransport);
                     // Whichever finishes first cancels the other, including during shutdown.
@@ -219,8 +224,13 @@ final class StatelessMcpClientWrapper extends McpClientWrapper {
 
     private Mono<Void> closeTransport(McpClientTransport transport) {
         // usingWhen would otherwise replace a successful tool result or the original error.
-        return Mono.defer(transport::closeGracefully)
-                .timeout(cleanupTimeout(timeout))
+        Mono<Void> close = Mono.defer(transport::closeGracefully);
+        if (transport instanceof HttpClientStreamableHttpTransport) {
+            // SDK 2.2 disposes open streams on completion/error, not on cancellation.
+            // Only shield our bounded HTTP close. The DELETE itself has its own deadline.
+            close = close.cache();
+        }
+        return close.timeout(cleanupTimeout(timeout))
                 .onErrorResume(
                         error -> {
                             logger.warn(
@@ -250,6 +260,7 @@ final class StatelessMcpClientWrapper extends McpClientWrapper {
                 return;
             }
             closed = true;
+            transports = null;
             initialized = false;
             discoveries.clear();
         }

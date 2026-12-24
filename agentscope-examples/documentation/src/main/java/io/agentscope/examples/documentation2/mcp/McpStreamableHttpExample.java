@@ -79,7 +79,8 @@ public class McpStreamableHttpExample {
         // ── Build MCP client with streamable HTTP transport ───────────────────────────
         //
         // streamableHttpTransport(url) — connects to the HTTP streaming endpoint.
-        // The customizer reads credentials from each invocation's transport context.
+        // Stateless operations share one HTTP client. Read credentials from each request's
+        // context because callbacks may run concurrently, including during session cleanup.
         McpClientBuilder builder =
                 McpClientBuilder.create("http-server")
                         .streamableHttpTransport(httpUrl)

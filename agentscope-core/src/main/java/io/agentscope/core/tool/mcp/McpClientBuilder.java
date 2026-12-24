@@ -24,6 +24,7 @@ import io.modelcontextprotocol.client.transport.HttpClientSseClientTransport;
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport;
 import io.modelcontextprotocol.client.transport.ServerParameters;
 import io.modelcontextprotocol.client.transport.StdioClientTransport;
+import io.modelcontextprotocol.client.transport.customizer.McpAsyncHttpClientRequestCustomizer;
 import io.modelcontextprotocol.client.transport.customizer.McpSyncHttpClientRequestCustomizer;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.TypeRef;
@@ -48,11 +49,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.StringJoiner;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * Builder for creating MCP client wrappers with fluent configuration.
@@ -97,6 +102,7 @@ import reactor.core.publisher.Mono;
  */
 public class McpClientBuilder {
 
+    private static final Logger logger = LoggerFactory.getLogger(McpClientBuilder.class);
     private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(120);
     private static final Duration DEFAULT_INIT_TIMEOUT = Duration.ofSeconds(30);
 
@@ -220,8 +226,11 @@ public class McpClientBuilder {
     /**
      * Customizes the HTTP client for StreamableHTTP transport (only applicable
      * after calling streamableHttpTransport).
-     * This allows advanced HTTP client configuration like HTTP/2, custom timeouts,
-     * SSL settings, etc.
+     * In stateless mode this callback runs once per wrapper, on the caller's thread
+     * for {@link #buildSync()} and on Reactor's bounded elastic scheduler for
+     * {@link #buildAsync()}. Its HTTP client and
+     * connection pool are shared by all operations. Use {@link #httpRequestCustomizer}
+     * for per-request credentials and avoid sharing tenant-specific cookie stores.
      *
      * <p>
      * Example usage for HTTP/2:
@@ -253,10 +262,9 @@ public class McpClientBuilder {
      * this customizer is invoked for <strong>every</strong> HTTP request, enabling
      * dynamic token injection for OAuth/STS scenarios where credentials expire.
      *
-     * <p>This method delegates directly to the MCP SDK's
-     * {@code httpRequestCustomizer(McpSyncHttpClientRequestCustomizer)} API, which
-     * provides the HTTP method, endpoint URI, request body, and transport context
-     * for each request.
+     * <p>In stateless mode both build methods run this callback on Reactor's bounded
+     * elastic scheduler for each POST and any session DELETE. Calls can overlap, so
+     * the callback must be thread-safe. No standalone SSE GET is sent.
      *
      * <p>For request-scoped credentials, write a {@link McpTransportContext} under
      * {@link McpTransportContext#KEY} in the calling publisher's Reactor context. Clients built
@@ -572,7 +580,7 @@ public class McpClientBuilder {
      */
     public Mono<McpClientWrapper> buildAsync() {
         if (stateless) {
-            return Mono.fromCallable(this::buildStateless);
+            return Mono.fromCallable(this::buildStateless).subscribeOn(Schedulers.boundedElastic());
         }
         if (transportConfig == null) {
             return Mono.error(new IllegalStateException("Transport must be configured"));
@@ -621,6 +629,9 @@ public class McpClientBuilder {
         }
         if (asyncElicitationHandler != null || syncElicitationHandler != null) {
             throw new IllegalStateException("Stateless mode does not support elicitation");
+        }
+        if (requestTimeout == null || requestTimeout.isNegative() || requestTimeout.isZero()) {
+            throw new IllegalArgumentException("Request timeout must be positive");
         }
         var wrapper =
                 new StatelessMcpClientWrapper(
@@ -950,60 +961,165 @@ public class McpClientBuilder {
         private HttpClientStreamableHttpTransport.Builder clientTransportBuilder = null;
         private Consumer<HttpClient.Builder> httpClientCustomizer = null;
 
-        // Freeze builder options before starting concurrent per-operation transports.
-        Supplier<McpClientTransport> transportFactory(List<String> versions, Duration timeout) {
-            String endpoint = extractEndpoint();
-            var customizeClient = httpClientCustomizer;
-            var customizeRequest =
-                    composeRequestCustomizer(Map.copyOf(headers), httpRequestCustomizer);
-            return () -> {
-                var builder = HttpClientStreamableHttpTransport.builder(url).endpoint(endpoint);
-                if (customizeClient != null) {
-                    builder.customizeClient(customizeClient);
+        // Keep an absolute endpoint so SDK resolution cannot reinterpret a leading double slash.
+        // Only decode keys for matching overrides. Unchanged query fields may be signed or
+        // repeated.
+        private String statelessEndpoint() {
+            if (url == null || url.isBlank()) {
+                throw new IllegalArgumentException("Streamable HTTP URL must not be blank");
+            }
+            URI uri = URI.create(url);
+            if (!("http".equalsIgnoreCase(uri.getScheme())
+                            || "https".equalsIgnoreCase(uri.getScheme()))
+                    || uri.getHost() == null
+                    || uri.getPort() == 0
+                    || uri.getPort() > 65535
+                    || uri.getFragment() != null) {
+                throw new IllegalArgumentException(
+                        "Expected an absolute HTTP or HTTPS endpoint URL");
+            }
+            if (queryParams.isEmpty()) {
+                return url;
+            }
+            StringJoiner query = new StringJoiner("&");
+            String raw = uri.getRawQuery();
+            if (raw != null && !raw.isEmpty()) {
+                for (String field : raw.split("&", -1)) {
+                    String key = URLDecoder.decode(field.split("=", 2)[0], StandardCharsets.UTF_8);
+                    if (!queryParams.containsKey(key)) {
+                        query.add(field);
+                    }
                 }
-                if (customizeRequest != null) {
-                    builder.addHttpRequestCustomizer(customizeRequest);
-                }
-                builder.customizeClient(
-                        client ->
-                                builder.addAsyncHttpRequestCustomizer(
-                                        (request, method, uri, body, ctx) ->
-                                                "DELETE".equals(method)
-                                                        ? deleteSession(client, request, timeout)
-                                                        : Mono.just(request)));
+            }
+            queryParams.forEach(
+                    (key, value) ->
+                            query.add(
+                                    URLEncoder.encode(key, StandardCharsets.UTF_8)
+                                            + "="
+                                            + URLEncoder.encode(value, StandardCharsets.UTF_8)));
+            String base = raw == null ? url : url.substring(0, url.indexOf('?'));
+            return base + "?" + query;
+        }
+
+        // Freeze the HTTP options once, but give each operation its own SDK session and context.
+        Function<McpTransportContext, McpClientTransport> transportFactory(
+                List<String> versions, Duration timeout) {
+            String endpoint = statelessEndpoint();
+            var clientBuilder =
+                    HttpClient.newBuilder()
+                            .version(HttpClient.Version.HTTP_1_1)
+                            .connectTimeout(Duration.ofSeconds(10));
+            if (httpClientCustomizer != null) {
+                httpClientCustomizer.accept(clientBuilder);
+            }
+            var client = clientBuilder.build();
+            var staticHeaders = Map.copyOf(headers);
+            var customize = httpRequestCustomizer;
+            var deadline = StatelessMcpClientWrapper.cleanupTimeout(timeout).dividedBy(2);
+            var clientAdapter = new SharedHttpClientBuilder(client);
+            return context -> {
+                var builder =
+                        HttpClientStreamableHttpTransport.builder(endpoint)
+                                .endpoint(endpoint)
+                                .clientBuilder(clientAdapter)
+                                .connectTimeout(client.connectTimeout().orElseThrow());
                 if (versions != null) {
                     builder.supportedProtocolVersions(versions);
                 }
-                return builder.build();
+                return builder.addAsyncHttpRequestCustomizer(
+                                new StatelessRequests(
+                                        client,
+                                        staticHeaders,
+                                        customize,
+                                        context,
+                                        deadline,
+                                        Sinks.empty()))
+                        .build();
             };
         }
 
-        // SDK 2.2 releases SSE connections on DELETE completion or error, but not on
-        // cancellation. Bound the entire exchange (including the body) inside the SDK's
-        // close sequence. Only a server that issued a session ID needs this extra client.
-        private static Mono<HttpRequest.Builder> deleteSession(
-                HttpClient.Builder client, HttpRequest.Builder request, Duration timeout) {
-            // Reserve the remaining half for the SDK to dispose its open streams.
-            Duration deadline = StatelessMcpClientWrapper.cleanupTimeout(timeout).dividedBy(2);
-            // Complete without a builder so the SDK does not dispatch the DELETE a second time.
-            return Mono.<HttpRequest.Builder>create(
-                            sink -> {
-                                var exchange =
-                                        client.build()
-                                                .sendAsync(
-                                                        request.build(),
-                                                        HttpResponse.BodyHandlers.discarding());
-                                sink.onCancel(() -> exchange.cancel(true));
-                                exchange.whenComplete(
-                                        (response, error) -> {
-                                            if (error == null) {
-                                                sink.success();
-                                            } else {
-                                                sink.error(error);
-                                            }
-                                        });
-                            })
-                    .timeout(deadline);
+        // A 400/404 may make the SDK close the session in a separate subscription.
+        // Bind the caller's context to this operation even if the SDK supplies EMPTY on DELETE.
+        private record StatelessRequests(
+                HttpClient client,
+                Map<String, String> headers,
+                McpSyncHttpClientRequestCustomizer callback,
+                McpTransportContext context,
+                Duration deleteTimeout,
+                Sinks.Empty<Void> stopping)
+                implements McpAsyncHttpClientRequestCustomizer {
+            @Override
+            public Mono<HttpRequest.Builder> customize(
+                    HttpRequest.Builder request,
+                    String method,
+                    URI uri,
+                    String body,
+                    McpTransportContext ignored) {
+                // SDK 2.2 reconnects even without a session ID. Keep POST SSE responses intact.
+                if ("GET".equals(method)) {
+                    return Mono.empty();
+                }
+                headers.forEach(request::header);
+                Mono<HttpRequest.Builder> prepared = Mono.just(request);
+                if (callback != null) {
+                    prepared =
+                            Mono.fromCallable(
+                                            () -> {
+                                                callback.customize(
+                                                        request, method, uri, body, context);
+                                                return request;
+                                            })
+                                    .subscribeOn(Schedulers.boundedElastic());
+                }
+                if (!"DELETE".equals(method)) {
+                    return prepared.takeUntilOther(stopping.asMono());
+                }
+                // The SDK keeps its POST subscription alive until DELETE finishes. Stop a
+                // pending page callback before dispatching DELETE for this operation.
+                stopping.tryEmitEmpty();
+                // Include the callback and response body in the deadline. Complete without
+                // a builder so the SDK cannot send another DELETE, even on invalidation.
+                return prepared.flatMap(this::delete)
+                        .timeout(deleteTimeout)
+                        .onErrorResume(
+                                error -> {
+                                    logger.warn(
+                                            "Failed to delete stateless MCP session: {}",
+                                            error.getClass().getSimpleName());
+                                    return Mono.empty();
+                                })
+                        .then(Mono.empty());
+            }
+
+            private Mono<Void> delete(HttpRequest.Builder request) {
+                return Mono.create(
+                        sink -> {
+                            var exchange =
+                                    client.sendAsync(
+                                            request.build(),
+                                            HttpResponse.BodyHandlers.discarding());
+                            sink.onCancel(() -> exchange.cancel(true));
+                            exchange.whenComplete(
+                                    (response, error) -> {
+                                        if (error != null) {
+                                            sink.error(error);
+                                            return;
+                                        }
+                                        int status = response.statusCode();
+                                        // 404 means the session is gone. Some servers disallow
+                                        // DELETE.
+                                        if ((status < 200 || status >= 300)
+                                                && status != 404
+                                                && status != 405) {
+                                            logger.warn(
+                                                    "Failed to delete stateless MCP session: HTTP"
+                                                            + " {}",
+                                                    status);
+                                        }
+                                        sink.success();
+                                    });
+                        });
+            }
         }
 
         public StreamableHttpTransportConfig(String url) {

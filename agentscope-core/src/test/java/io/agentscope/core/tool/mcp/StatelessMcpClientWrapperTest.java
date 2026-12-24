@@ -25,19 +25,27 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import io.modelcontextprotocol.client.transport.McpHttpClientTransportAuthorizationException;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.spec.McpClientTransport;
 import io.modelcontextprotocol.spec.McpSchema;
+import io.modelcontextprotocol.spec.McpTransportSessionNotFoundException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -58,9 +66,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 class StatelessMcpClientWrapperTest {
@@ -75,9 +86,18 @@ class StatelessMcpClientWrapperTest {
     private volatile boolean hold;
     private volatile boolean fail;
     private volatile boolean issueSession;
+    private volatile int deleteStatus = 204;
     private volatile boolean stallDelete;
     private volatile boolean sendDeleteHeaders;
-    private final CountDownLatch streamStarted = new CountDownLatch(1);
+    private final List<String> requestUris = new CopyOnWriteArrayList<>();
+    private final List<String> httpMethods = new CopyOnWriteArrayList<>();
+    private final List<Integer> ports = new CopyOnWriteArrayList<>();
+    private volatile boolean streamPost;
+    private volatile int invalidSessionStatus;
+    private final CountDownLatch firstPages = new CountDownLatch(2);
+    private final CountDownLatch deleteStarted = new CountDownLatch(1);
+    private final CountDownLatch invalidDeletes = new CountDownLatch(2);
+    private final List<String> invalidDeleteHeaders = new CopyOnWriteArrayList<>();
     private final CountDownLatch deleteClosed = new CountDownLatch(1);
     private final CountDownLatch streamClosed = new CountDownLatch(1);
     private final List<String> deleteTenants = new CopyOnWriteArrayList<>();
@@ -121,11 +141,11 @@ class StatelessMcpClientWrapperTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void eachCallUsesFreshTransportAndSubscriptionContextWithoutHandshake(boolean async) {
-        var transports = new AtomicInteger();
+        var clients = new AtomicInteger();
         var builder =
                 authenticated()
                         .protocolVersions("2025-06-18")
-                        .customizeStreamableHttpClient(http -> transports.incrementAndGet());
+                        .customizeStreamableHttpClient(http -> clients.incrementAndGet());
         try (var client = async ? builder.buildAsync().block(TIMEOUT) : builder.buildSync()) {
             var call = client.callTool("echo", Map.of("arg", "ok"), Map.of("trace", "abc"));
             for (String tenant : List.of("alice", "bob")) {
@@ -134,12 +154,305 @@ class StatelessMcpClientWrapperTest {
                                 .block(TIMEOUT);
                 assertEquals(tenant, ((McpSchema.TextContent) result.content().get(0)).text());
             }
-            assertEquals(2, transports.get());
+            assertEquals(1, clients.get());
+            assertEquals(List.of("POST", "POST"), httpMethods);
             assertEquals("abc", requests.get(0).at("/params/_meta/trace").asText());
             assertEquals("ok", requests.get(0).at("/params/arguments/arg").asText());
             assertEquals(List.of("tools/call", "tools/call"), methods());
             assertEquals(List.of("2025-06-18", "2025-06-18"), versions);
         }
+    }
+
+    @Test
+    void reusesConnectionsAcrossCallsAndDeletes() {
+        issueSession = true;
+        try (var client = builder().buildSync()) {
+            for (int i = 0; i < 12; i++) {
+                client.callTool("echo", Map.of()).block(TIMEOUT);
+            }
+            assertEquals(12, deletedSessions.size());
+            assertEquals(24, httpMethods.size());
+            // A fresh client for either POST or DELETE would require at least 12 connections.
+            assertTrue(new HashSet<>(ports).size() < 12, ports::toString);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {400, 404})
+    void invalidatedSessionsRetainTheirOwnTenantDuringConcurrentCleanup(int status)
+            throws Exception {
+        invalidSessionStatus = status;
+        hold = true;
+        var builds = new AtomicInteger();
+        try (var client =
+                authenticated()
+                        .customizeStreamableHttpClient(b -> builds.incrementAndGet())
+                        .buildSync()) {
+            var calls =
+                    List.of("alice", "bob").stream()
+                            .map(
+                                    tenant ->
+                                            client.listTools()
+                                                    .contextWrite(
+                                                            ctx ->
+                                                                    ctx.put(
+                                                                            McpTransportContext.KEY,
+                                                                            identity(tenant)))
+                                                    .toFuture())
+                            .toList();
+            assertTrue(firstPages.await(5, TimeUnit.SECONDS));
+            release.countDown();
+            for (var call : calls) {
+                var error =
+                        assertThrows(ExecutionException.class, () -> call.get(5, TimeUnit.SECONDS));
+                assertTrue(error.getCause() instanceof McpTransportSessionNotFoundException);
+            }
+            assertTrue(invalidDeletes.await(5, TimeUnit.SECONDS));
+            assertEquals(
+                    List.of("session-alice/alice", "session-bob/bob"),
+                    invalidDeleteHeaders.stream().sorted().toList());
+            assertEquals(6, httpMethods.size());
+            assertEquals(1, builds.get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void requestCallbacksStayOffNonBlockingThreads(boolean async) {
+        issueSession = true;
+        var callbacks = new CopyOnWriteArrayList<String>();
+        var builder =
+                builder()
+                        .httpRequestCustomizer(
+                                (request, method, uri, body, ctx) ->
+                                        callbacks.add(
+                                                method + "/" + Schedulers.isInNonBlockingThread()));
+        try (var client = async ? builder.buildAsync().block(TIMEOUT) : builder.buildSync()) {
+            client.listTools().subscribeOn(Schedulers.parallel()).block(TIMEOUT);
+            assertEquals(List.of("POST/false", "DELETE/false"), callbacks);
+        }
+    }
+
+    @Test
+    void asyncBuildMovesClientConfigurationOffNonBlockingThreads() {
+        var nonBlocking = new AtomicReference<Boolean>();
+        var build =
+                builder()
+                        .customizeStreamableHttpClient(
+                                http -> nonBlocking.set(Schedulers.isInNonBlockingThread()))
+                        .buildAsync();
+        assertNull(nonBlocking.get());
+        try (var client = build.subscribeOn(Schedulers.parallel()).block(TIMEOUT)) {
+            assertEquals(Boolean.FALSE, nonBlocking.get());
+            assertTrue(client.isStateless());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void preservesEncodedEndpointForPostAndDelete(boolean override) {
+        issueSession = true;
+        String path = "/mcp/my%20tools%2Fv2?filter=a%26b&pattern=a%2Bb&tag=x&tag=y&flag";
+        String url = "http://127.0.0.1:" + server.getAddress().getPort() + path;
+        var builder = builder().streamableHttpTransport(url + "&%6Bey=old");
+        if (override) {
+            builder.queryParam("key", "a&b+c");
+        }
+        String expected = path + (override ? "&key=a%26b%2Bc" : "&%6Bey=old");
+        try (var client = builder.buildSync()) {
+            assertEquals(1, client.listTools().block(TIMEOUT).size());
+            assertEquals(List.of("POST", "DELETE"), httpMethods);
+            assertEquals(List.of(expected, expected), requestUris);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stoppingDiscoveryDuringPagePreparationPreventsPostAfterDelete(boolean close)
+            throws Exception {
+        issueSession = true;
+        stallDelete = true;
+        sendDeleteHeaders = true;
+        cursors.add("next");
+        var preparing = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var finished = new CountDownLatch(1);
+        var builder =
+                builder()
+                        .httpRequestCustomizer(
+                                (request, method, uri, body, context) -> {
+                                    if ("POST".equals(method) && body.contains("next")) {
+                                        preparing.countDown();
+                                        try {
+                                            resume.await(8, TimeUnit.SECONDS);
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                        } finally {
+                                            finished.countDown();
+                                        }
+                                    }
+                                });
+        try (var client = builder.buildSync()) {
+            var discovery =
+                    client.listTools()
+                            .contextWrite(
+                                    ctx -> ctx.put(McpTransportContext.KEY, identity("alice")));
+            var pending = discovery.toFuture();
+            assertTrue(preparing.await(5, TimeUnit.SECONDS));
+            if (close) {
+                client.close();
+                assertTrue(pending.isCompletedExceptionally());
+            } else {
+                assertTrue(pending.cancel(true));
+            }
+            // The SDK waits for DELETE before disposing its own POST subscription.
+            assertTrue(deleteStarted.await(5, TimeUnit.SECONDS));
+            resume.countDown();
+            assertTrue(finished.await(2, TimeUnit.SECONDS));
+            assertTrue(deleteClosed.await(4, TimeUnit.SECONDS));
+            assertEquals(List.of("POST", "DELETE"), httpMethods);
+            if (!close) {
+                stallDelete = false;
+                assertEquals(1, discovery.block(TIMEOUT).size());
+                assertEquals(List.of("POST", "DELETE", "POST", "DELETE"), httpMethods);
+            }
+        } finally {
+            resume.countDown();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {404, 405, 500})
+    void unexpectedDeleteStatusWarnsWithoutReplacingResultOrError(int status) {
+        issueSession = true;
+        deleteStatus = status;
+        var logger = (Logger) LoggerFactory.getLogger(McpClientBuilder.class);
+        var events = new ListAppender<ILoggingEvent>();
+        events.start();
+        logger.addAppender(events);
+        try (var client = builder().buildSync()) {
+            var result = client.callTool("echo", Map.of()).block(TIMEOUT);
+            assertEquals("echo", ((McpSchema.TextContent) result.content().get(0)).text());
+            cursors.addAll(List.of("loop", "loop"));
+            var error =
+                    assertThrows(
+                            IllegalStateException.class, () -> client.listTools().block(TIMEOUT));
+            assertTrue(error.getMessage().contains("cursor"));
+            assertEquals(2, deletedSessions.size());
+            var warnings =
+                    events.list.stream()
+                            .filter(e -> e.getLevel() == Level.WARN)
+                            .map(ILoggingEvent::getFormattedMessage)
+                            .toList();
+            assertEquals(status == 500 ? 2 : 0, warnings.size());
+            for (String warning : warnings) {
+                assertTrue(warning.contains("500"));
+                assertFalse(warning.contains("test-session"));
+            }
+        } finally {
+            logger.detachAppender(events);
+            events.stop();
+        }
+    }
+
+    @Test
+    void stalledDeleteCustomizerCannotKeepPostStreamOpen() throws Exception {
+        issueSession = true;
+        streamPost = true;
+        var entered = new CountDownLatch(1);
+        try (var client =
+                builder()
+                        .timeout(Duration.ofSeconds(1))
+                        .httpRequestCustomizer(
+                                (request, method, uri, body, ctx) -> {
+                                    if ("DELETE".equals(method)) {
+                                        entered.countDown();
+                                        try {
+                                            release.await(8, TimeUnit.SECONDS);
+                                        } catch (InterruptedException interrupted) {
+                                            Thread.currentThread().interrupt();
+                                        }
+                                    }
+                                })
+                        .buildSync()) {
+            var result = client.callTool("echo", Map.of()).block(Duration.ofSeconds(4));
+            assertEquals("echo", ((McpSchema.TextContent) result.content().get(0)).text());
+            assertEquals(0, entered.getCount());
+            assertTrue(streamClosed.await(2, TimeUnit.SECONDS), "POST event stream still open");
+            assertEquals(List.of("POST"), httpMethods);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void closingAndCancellingDuringDeleteReleaseBothExchangesOnce() throws Exception {
+        streamPost = true;
+        issueSession = true;
+        stallDelete = true;
+        sendDeleteHeaders = true;
+        try (var client = authenticated().buildSync()) {
+            var call =
+                    client.callTool("echo", Map.of())
+                            .contextWrite(
+                                    ctx -> ctx.put(McpTransportContext.KEY, identity("alice")))
+                            .toFuture();
+            assertTrue(deleteStarted.await(5, TimeUnit.SECONDS));
+            call.cancel(true);
+            client.close();
+            assertTrue(streamClosed.await(4, TimeUnit.SECONDS));
+            assertTrue(deleteClosed.await(4, TimeUnit.SECONDS));
+            assertEquals(List.of("POST", "DELETE"), httpMethods);
+            assertEquals(List.of("alice"), deleteTenants);
+        }
+    }
+
+    @Test
+    void closingOneToolkitClosesTheClientSharedByBoth() {
+        var first = new Toolkit();
+        var second = new Toolkit();
+        try (var client = builder().buildSync()) {
+            first.registerMcpClient(client).block(TIMEOUT);
+            second.registerMcpClient(client).block(TIMEOUT);
+            var tool = second.getTool(second.getToolNames().iterator().next());
+            first.closeMcpClients();
+            assertFalse(client.isInitialized());
+            var result = tool.callAsync(ToolCallParam.builder().build()).block(TIMEOUT);
+            assertTrue(((TextBlock) result.getOutput().get(0)).getText().contains("closed"));
+            assertEquals(List.of("tools/list", "tools/list"), methods());
+            second.closeMcpClients();
+        }
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(
+            strings = {
+                "",
+                " ",
+                "/mcp",
+                "http://",
+                "ftp://example.org",
+                "https://a:99999",
+                "http://localhost:0/mcp",
+                "https://bad host"
+            })
+    void rejectsInvalidStatelessUrl(String url) {
+        assertInvalid(builder().streamableHttpTransport(url));
+    }
+
+    @Test
+    void rejectsInvalidStatelessTimeout() {
+        assertInvalid(builder().timeout(null));
+        assertInvalid(builder().timeout(Duration.ZERO));
+        assertInvalid(builder().timeout(Duration.ofSeconds(-1)));
+    }
+
+    private static void assertInvalid(McpClientBuilder builder) {
+        assertThrows(IllegalArgumentException.class, builder::buildSync);
+        StepVerifier.create(builder.buildAsync())
+                .expectError(IllegalArgumentException.class)
+                .verify(TIMEOUT);
     }
 
     @Test
@@ -310,20 +623,16 @@ class StatelessMcpClientWrapperTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void immediateCancellationDoesNotOpenATransport(boolean shared) {
-        var opened = new AtomicInteger();
-        try (var client =
-                builder()
-                        .customizeStreamableHttpClient(http -> opened.incrementAndGet())
-                        .buildSync()) {
+    void immediateCancellationDoesNotSendARequest(boolean shared) {
+        try (var client = builder().httpRequestCustomizer((r, m, u, b, c) -> {}).buildSync()) {
             var context = shared ? identity("alice") : McpTransportContext.EMPTY;
             var discovery =
                     client.listTools()
                             .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, context));
             discovery.doOnSubscribe(subscription -> subscription.cancel()).subscribe();
-            assertEquals(0, opened.get());
+            assertTrue(httpMethods.isEmpty());
             assertEquals(1, discovery.block(TIMEOUT).size());
-            assertEquals(1, opened.get());
+            assertEquals(List.of("POST"), httpMethods);
         }
     }
 
@@ -351,12 +660,14 @@ class StatelessMcpClientWrapperTest {
             throws Exception {
         issueSession = true;
         stallDelete = true;
+        streamPost = true;
         sendDeleteHeaders = sendHeaders;
         try (var client = builder().timeout(Duration.ofSeconds(1)).buildSync()) {
             var result = client.callTool("echo", Map.of()).block(Duration.ofSeconds(4));
             assertEquals("echo", ((McpSchema.TextContent) result.content().get(0)).text());
             assertEquals(List.of("test-session"), deletedSessions);
-            assertTrue(streamClosed.await(2, TimeUnit.SECONDS), "SDK event stream still open");
+            assertEquals(List.of("POST", "DELETE"), httpMethods);
+            assertTrue(streamClosed.await(2, TimeUnit.SECONDS), "POST event stream still open");
             if (sendHeaders) {
                 assertTrue(deleteClosed.await(2, TimeUnit.SECONDS), "DELETE response still open");
             }
@@ -394,7 +705,7 @@ class StatelessMcpClientWrapperTest {
         when(transport.closeGracefully()).thenThrow(new IllegalStateException("close failed"));
         try (var client =
                 new StatelessMcpClientWrapper(
-                        "sample", () -> transport, TIMEOUT, List.of(), false)) {
+                        "sample", ctx -> transport, TIMEOUT, List.of(), false)) {
             assertSame(
                     original,
                     assertThrows(
@@ -414,7 +725,7 @@ class StatelessMcpClientWrapperTest {
         when(transport.closeGracefully()).thenReturn(cleanup.asMono());
         try (var client =
                 new StatelessMcpClientWrapper(
-                        "sample", () -> transport, TIMEOUT, List.of(), false)) {
+                        "sample", ctx -> transport, TIMEOUT, List.of(), false)) {
             if (cancel) {
                 StepVerifier.withVirtualTime(
                                 () -> {
@@ -460,7 +771,8 @@ class StatelessMcpClientWrapperTest {
                 .thenAnswer(invocation -> invocation.getArgument(0));
         when(transport.closeGracefully()).thenReturn(Mono.fromRunnable(closes::incrementAndGet));
         var client =
-                new StatelessMcpClientWrapper("sample", () -> transport, TIMEOUT, List.of(), false);
+                new StatelessMcpClientWrapper(
+                        "sample", ctx -> transport, TIMEOUT, List.of(), false);
         var first = client.listTools().toFuture();
         var second = client.listTools().toFuture();
         var response =
@@ -500,7 +812,8 @@ class StatelessMcpClientWrapperTest {
         when(transport.closeGracefully()).thenReturn(Mono.fromRunnable(closes::incrementAndGet));
 
         var client =
-                new StatelessMcpClientWrapper("sample", () -> transport, TIMEOUT, List.of(), false);
+                new StatelessMcpClientWrapper(
+                        "sample", ctx -> transport, TIMEOUT, List.of(), false);
         var first = client.listTools().toFuture();
         var second = client.listTools().toFuture();
         assertTrue(first.cancel(true));
@@ -550,7 +863,7 @@ class StatelessMcpClientWrapperTest {
         when(transport.closeGracefully()).thenReturn(Mono.fromRunnable(closes::incrementAndGet));
         try (var client =
                 new StatelessMcpClientWrapper(
-                        "sample", () -> transport, TIMEOUT, List.of(), false)) {
+                        "sample", ctx -> transport, TIMEOUT, List.of(), false)) {
             StepVerifier.withVirtualTime(client::listTools)
                     .thenAwait(Duration.ofSeconds(12))
                     .expectError(TimeoutException.class)
@@ -641,26 +954,31 @@ class StatelessMcpClientWrapperTest {
 
     private void handle(HttpExchange exchange) throws IOException {
         try (exchange) {
+            httpMethods.add(exchange.getRequestMethod());
+            requestUris.add(exchange.getRequestURI().toASCIIString());
+            ports.add(exchange.getRemoteAddress().getPort());
             if ("DELETE".equals(exchange.getRequestMethod())) {
+                exchange.getRequestBody().readAllBytes();
                 deletedSessions.add(exchange.getRequestHeaders().getFirst("Mcp-Session-Id"));
                 deleteTenants.add(exchange.getRequestHeaders().getFirst("X-Tenant"));
+                if (invalidSessionStatus != 0) {
+                    invalidDeleteHeaders.add(
+                            exchange.getRequestHeaders().getFirst("Mcp-Session-Id")
+                                    + "/"
+                                    + exchange.getRequestHeaders().getFirst("X-Tenant"));
+                    invalidDeletes.countDown();
+                }
                 if (stallDelete) {
                     if (sendDeleteHeaders) {
                         exchange.sendResponseHeaders(200, 0);
+                        deleteStarted.countDown();
                         writeUntilClosed(exchange, deleteClosed);
                     } else {
                         release.await(7, TimeUnit.SECONDS);
                     }
                     return;
                 }
-                exchange.sendResponseHeaders(204, -1);
-                return;
-            }
-            if (stallDelete && "GET".equals(exchange.getRequestMethod())) {
-                exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
-                exchange.sendResponseHeaders(200, 0);
-                streamStarted.countDown();
-                writeUntilClosed(exchange, streamClosed);
+                exchange.sendResponseHeaders(deleteStatus, -1);
                 return;
             }
             if (!"POST".equals(exchange.getRequestMethod())) {
@@ -673,11 +991,18 @@ class StatelessMcpClientWrapperTest {
             String tenant = exchange.getRequestHeaders().getFirst("X-Tenant");
             String name = tenant == null ? "echo" : tenant;
             started.countDown();
+            if (invalidSessionStatus != 0 && !request.at("/params/cursor").isTextual()) {
+                firstPages.countDown();
+            }
             if (hold && !release.await(8, TimeUnit.SECONDS)) {
                 throw new IOException("Discovery timed out");
             }
             if (fail) {
                 exchange.sendResponseHeaders(403, -1);
+                return;
+            }
+            if (invalidSessionStatus != 0 && request.at("/params/cursor").isTextual()) {
+                exchange.sendResponseHeaders(invalidSessionStatus, -1);
                 return;
             }
             Object result;
@@ -691,7 +1016,7 @@ class StatelessMcpClientWrapperTest {
                                             next ? "page2" : name,
                                             "inputSchema",
                                             Map.of("type", "object")));
-                    String cursor = cursors.poll();
+                    String cursor = invalidSessionStatus == 0 ? cursors.poll() : "next";
                     result =
                             cursor != null
                                     ? Map.of("tools", tools, "nextCursor", cursor)
@@ -707,15 +1032,25 @@ class StatelessMcpClientWrapperTest {
             byte[] bytes =
                     mapper.writeValueAsBytes(
                             Map.of("jsonrpc", "2.0", "id", request.get("id"), "result", result));
-            if (issueSession) {
+            if (invalidSessionStatus != 0) {
+                exchange.getResponseHeaders().set("Mcp-Session-Id", "session-" + tenant);
+            } else if (issueSession) {
                 exchange.getResponseHeaders().set("Mcp-Session-Id", "test-session");
             }
-            exchange.getResponseHeaders().set("Content-Type", "application/json");
-            exchange.sendResponseHeaders(200, bytes.length);
-            if (stallDelete && !streamStarted.await(3, TimeUnit.SECONDS)) {
-                throw new IOException("GET did not start");
+            if (streamPost) {
+                exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
+                exchange.sendResponseHeaders(200, 0);
+                var out = exchange.getResponseBody();
+                out.write("data: ".getBytes(StandardCharsets.UTF_8));
+                out.write(bytes);
+                out.write("\n\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                writeUntilClosed(exchange, streamClosed);
+            } else {
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
             }
-            exchange.getResponseBody().write(bytes);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException(e);
