@@ -56,19 +56,37 @@ public abstract class AbstractBaseSandbox implements Sandbox {
     private final SandboxState state;
     private final WorkspaceSpecApplier workspaceSpecApplier;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicBoolean startFailed = new AtomicBoolean(false);
 
     protected AbstractBaseSandbox(SandboxState state) {
         this.state = state;
         this.workspaceSpecApplier = new WorkspaceSpecApplier(state.getWorkspaceSpec().getRoot());
     }
 
+    /** Provision or connect the backend before the workspace is initialized. */
+    protected void doPrepareSandbox() throws Exception {}
+
+    /** Returns whether the last start attempt failed, including backend preparation. */
+    protected final boolean isStartFailed() {
+        return startFailed.get();
+    }
+
     /**
-     * Executes the 4-branch workspace start logic.
+     * Prepares the backend and executes the 4-branch workspace start logic.
      *
      * @throws Exception if the workspace fails to start
      */
     @Override
     public void start() throws Exception {
+        startFailed.set(false);
+        try {
+            doPrepareSandbox();
+        } catch (Exception e) {
+            startFailed.set(true);
+            running.set(false);
+            throw e;
+        }
+
         WorkspaceSpec spec = state.getWorkspaceSpec();
         SandboxSnapshot snapshot = state.getSnapshot();
 
@@ -120,6 +138,8 @@ public abstract class AbstractBaseSandbox implements Sandbox {
             state.setWorkspaceRootReady(true);
             running.set(true);
         } catch (Exception e) {
+            startFailed.set(true);
+            running.set(false);
             state.setWorkspaceRootReady(false);
             throw new SandboxException.WorkspaceStartException(
                     java.nio.file.Path.of(state.getWorkspaceSpec().getRoot()), e);
@@ -133,6 +153,10 @@ public abstract class AbstractBaseSandbox implements Sandbox {
      */
     @Override
     public void stop() throws Exception {
+        // A resumed handle can be stopped without a local start. Only skip failed starts.
+        if (isStartFailed()) {
+            return;
+        }
         SandboxSnapshot snapshot = state.getSnapshot();
         if (snapshot != null && snapshot.isPersistenceEnabled()) {
             try (InputStream archive = doPersistWorkspace()) {

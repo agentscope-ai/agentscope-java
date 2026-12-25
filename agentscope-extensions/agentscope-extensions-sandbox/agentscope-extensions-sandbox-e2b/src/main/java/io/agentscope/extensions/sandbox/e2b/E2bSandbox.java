@@ -92,7 +92,7 @@ public class E2bSandbox extends AbstractBaseSandbox {
     }
 
     @Override
-    public void start() throws Exception {
+    protected void doPrepareSandbox() throws Exception {
         if (WorkspaceMountSupport.hasBindMounts(e2bState.getWorkspaceSpec())) {
             log.warn(
                     "[sandbox-e2b] WorkspaceSpec contains bind_mount entries; "
@@ -100,7 +100,6 @@ public class E2bSandbox extends AbstractBaseSandbox {
         }
         nativeSnapshotPlan = NativeSnapshotPlan.DEFAULT;
         ensureSandbox();
-        super.start();
     }
 
     /**
@@ -144,6 +143,10 @@ public class E2bSandbox extends AbstractBaseSandbox {
             platform.killSandbox(id);
             // A successful kill invalidates the id and avoids a dead reconnect on resume.
             e2bState.setSandboxId(null);
+            if (isStartFailed()) {
+                // The old sandbox is gone and no new workspace was persisted.
+                markWorkspaceUnready();
+            }
         }
         // Only after killSandbox are the snapshot templates unlocked by E2B (deleting them while a
         // sandbox restored from one runs returns 400), so clean up here to converge to retention.
