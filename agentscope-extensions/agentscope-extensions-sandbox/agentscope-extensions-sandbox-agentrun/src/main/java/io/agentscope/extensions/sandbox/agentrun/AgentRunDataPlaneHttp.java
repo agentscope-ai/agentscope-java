@@ -154,6 +154,11 @@ final class AgentRunDataPlaneHttp {
         if (s == null) {
             return null;
         }
+        String status = statusField(s);
+        return status != null ? status : statusField(s.path("data"));
+    }
+
+    private static String statusField(JsonNode s) {
         JsonNode st = s.get("status");
         if (st != null && st.isTextual()) {
             return st.asText();
