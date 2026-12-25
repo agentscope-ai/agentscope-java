@@ -16,7 +16,7 @@ Durable 把这个问题拆成两部分。**租约决定谁有权推进 Turn，�
 
 | 存储 | 保存在哪里 | 接手实例必须能访问什么 |
 | --- | --- | --- |
-| `LocalBackend.open(directory)` | `durable.db` 保存 SQLite 记录，通常在 `objects/` 保存大对象。Windows 上新对象写入 SQLite | 重启时保留整个目录，适合单机使用 |
+| `LocalBackend.open(directory)` | SQLite 在 `durable.db` 中保存记录。Windows 将新对象写入 SQLite，其他平台将新对象写入 `objects/`。所有平台均可读取这两种布局中的对象。 | 重启时保留整个目录，适合单机使用 |
 | `PostgresBackend` | PostgreSQL 保存记录，默认也由数据库保存内容，可另配 `ObjectStore` | 同一数据库和 schema，以及配置的对象存储 |
 | 自定义后端 | `RecordStore` 提供事务和到期工作索引，`ObjectStore` 保存按引用读取的内容 | 所有副本须能按原引用读取内容，并遵守同样的并发与提交约束 |
 
