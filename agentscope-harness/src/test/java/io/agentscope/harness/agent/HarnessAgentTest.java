@@ -40,6 +40,8 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -83,6 +85,7 @@ import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
+import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.memory.MemoryConfig;
@@ -693,6 +696,67 @@ class HarnessAgentTest {
         String resumed = joinAllText(model.inputs().get(2));
         assertTrue(resumed.contains("first private question"));
         assertFalse(resumed.contains("second private question"));
+    }
+
+    @Test
+    void capsContextImagesInTheCallingUsersWorkspace(@TempDir Path project) {
+        RecordingModel model = new RecordingModel();
+        var alice = RuntimeContext.builder().userId("alice").sessionId("vision").build();
+        var bob = RuntimeContext.builder().userId("bob").sessionId("vision").build();
+        var first =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(new ImageBlock(new Base64Source("image/png", "AQ==")))
+                        .build();
+        var second =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(new ImageBlock(new Base64Source("image/png", "Ag==")))
+                        .build();
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("image-cap")
+                        .sysPrompt("Use images.")
+                        .model(model)
+                        .workspace(workspace)
+                        .filesystem(
+                                new LocalFilesystemSpec()
+                                        .project(project)
+                                        .projectWritable(true)
+                                        .isolationScope(IsolationScope.USER))
+                        .journalEnabled(false)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .disableMemoryHooks()
+                        .disableSubagents()
+                        .compaction(CompactionConfig.builder().maxImages(1).build())
+                        .build()) {
+            agent.call(first, alice).block(Duration.ofSeconds(20));
+            agent.call(second, alice).block(Duration.ofSeconds(20));
+
+            var messages = model.inputs().get(1);
+            String reminder =
+                    messages.stream()
+                            .filter(msg -> first.getId().equals(msg.getId()))
+                            .findFirst()
+                            .orElseThrow()
+                            .getTextContent();
+            String prefix = "large_tool_results/context-images/";
+            assertTrue(reminder.contains(prefix));
+            String file =
+                    reminder.substring(reminder.indexOf(prefix), reminder.indexOf(".png") + 4);
+            assertTrue(
+                    messages.stream()
+                            .filter(msg -> second.getId().equals(msg.getId()))
+                            .flatMap(msg -> msg.getContent().stream())
+                            .anyMatch(ImageBlock.class::isInstance));
+            var filesystem = agent.getWorkspaceManager().getFilesystem();
+            var saved = filesystem.downloadFiles(alice, List.of(file)).get(0);
+            assertTrue(saved.isSuccess());
+            assertEquals(1, saved.content().length);
+            assertEquals((byte) 1, saved.content()[0]);
+            assertFalse(filesystem.downloadFiles(bob, List.of(file)).get(0).isSuccess());
+            assertFalse(Files.exists(project.resolve(file)));
+        }
     }
 
     @Test
@@ -2394,6 +2458,7 @@ class HarnessAgentTest {
                     .writeUtf8WorkspaceRelative(
                             RuntimeContext.empty(), "MEMORY.md", "shared-memory");
 
+            assertFalse(Files.exists(workspace.resolve(".index")));
             assertTrue(
                     store.get(
                                     List.of("agents", "agent-a", "users", "_default", "root"),
@@ -3372,5 +3437,159 @@ class HarnessAgentTest {
         assertTrue(
                 child.getDelegate().getMiddlewares().stream()
                         .noneMatch(RepeatedFailureGuard.class::isInstance));
+    }
+
+    @Test
+    void maxIncompleteTaskContinuationsForwardsPreservesAcrossFromAndIsolatesSubagents() {
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .name("continuation-parent")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .enableTaskList(true)
+                        .maxIncompleteTaskContinuations(2);
+        HarnessAgent parent = builder.build();
+        assertEquals(2, parent.getMaxIncompleteTaskContinuations());
+        assertEquals(2, parent.getDelegate().getMaxIncompleteTaskContinuations());
+
+        HarnessAgent cloned =
+                HarnessAgent.Builder.fromAgent(parent.getDelegate())
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+        assertEquals(2, cloned.getMaxIncompleteTaskContinuations());
+
+        List<SubagentEntry> entries = builder.buildSubagentEntries(workspace);
+        HarnessAgent child =
+                (HarnessAgent)
+                        entries.stream()
+                                .filter(e -> "general-purpose".equals(e.name()))
+                                .findFirst()
+                                .orElseThrow()
+                                .factory()
+                                .create(RuntimeContext.builder().sessionId("parent").build());
+        assertEquals(0, child.getMaxIncompleteTaskContinuations());
+
+        // Plain ReActAgent wrapped via fromAgent(...) keeps todo_write in the copied toolkit and
+        // must still fire incomplete-task continuation nudges at runtime.
+        AtomicInteger plainCalls = new AtomicInteger();
+        Model scriptedPlainModel =
+                new Model() {
+                    @Override
+                    public String getModelName() {
+                        return "plain-from-agent-model";
+                    }
+
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        int n = plainCalls.incrementAndGet();
+                        if (n == 1) {
+                            return Flux.just(
+                                    new ChatResponse(
+                                            "c1",
+                                            List.of(
+                                                    ToolUseBlock.builder()
+                                                            .id("todo-1")
+                                                            .name("todo_write")
+                                                            .input(
+                                                                    Map.of(
+                                                                            "todos",
+                                                                            List.of(
+                                                                                    Map.of(
+                                                                                            "content",
+                                                                                            "step 1",
+                                                                                            "status",
+                                                                                            "in_progress"),
+                                                                                    Map.of(
+                                                                                            "content",
+                                                                                            "step 2",
+                                                                                            "status",
+                                                                                            "pending"))))
+                                                            .build()),
+                                            null,
+                                            Map.of(),
+                                            "tool_calls"));
+                        }
+                        if (n == 2) {
+                            return Flux.just(
+                                    new ChatResponse(
+                                            "c2",
+                                            List.of(
+                                                    TextBlock.builder()
+                                                            .text("step 1 done, continuing...")
+                                                            .build()),
+                                            null,
+                                            Map.of(),
+                                            "stop"));
+                        }
+                        if (n == 3) {
+                            return Flux.just(
+                                    new ChatResponse(
+                                            "c3",
+                                            List.of(
+                                                    ToolUseBlock.builder()
+                                                            .id("todo-2")
+                                                            .name("todo_write")
+                                                            .input(
+                                                                    Map.of(
+                                                                            "todos",
+                                                                            List.of(
+                                                                                    Map.of(
+                                                                                            "content",
+                                                                                            "step 1",
+                                                                                            "status",
+                                                                                            "completed"),
+                                                                                    Map.of(
+                                                                                            "content",
+                                                                                            "step 2",
+                                                                                            "status",
+                                                                                            "completed"))))
+                                                            .build()),
+                                            null,
+                                            Map.of(),
+                                            "tool_calls"));
+                        }
+                        return Flux.just(
+                                new ChatResponse(
+                                        "c4",
+                                        List.of(TextBlock.builder().text("all finished").build()),
+                                        null,
+                                        Map.of(),
+                                        "stop"));
+                    }
+                };
+        ReActAgent plainSource =
+                ReActAgent.builder()
+                        .name("plain-source")
+                        .model(scriptedPlainModel)
+                        .toolkit(new Toolkit())
+                        .enableTaskList(true)
+                        .maxIncompleteTaskContinuations(2)
+                        .maxIters(10)
+                        .build();
+        try (HarnessAgent wrappedPlain =
+                HarnessAgent.Builder.fromAgent(plainSource)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .journalEnabled(false)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .disableSubagents()
+                        .disableCompaction()
+                        .build()) {
+            assertEquals(2, wrappedPlain.getMaxIncompleteTaskContinuations());
+            Msg reply =
+                    wrappedPlain
+                            .call(
+                                    userText("run plain wrapped"),
+                                    RuntimeContext.builder().sessionId("plain-wrapped").build())
+                            .block(Duration.ofSeconds(10));
+            assertNotNull(reply);
+            assertEquals("all finished", reply.getTextContent());
+            assertEquals(4, plainCalls.get());
+        } finally {
+            plainSource.close();
+        }
     }
 }

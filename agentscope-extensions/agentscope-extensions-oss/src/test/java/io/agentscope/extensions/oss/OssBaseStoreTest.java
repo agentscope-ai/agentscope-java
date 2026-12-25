@@ -22,17 +22,28 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.aliyun.oss.OSS;
+import com.aliyun.oss.model.ListObjectsV2Request;
+import com.aliyun.oss.model.ListObjectsV2Result;
 import com.aliyun.oss.model.OSSObject;
+import com.aliyun.oss.model.OSSObjectSummary;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,6 +63,183 @@ class OssBaseStoreTest {
                         .bucketName("test-bucket")
                         .keyPrefix("test/store/")
                         .build();
+    }
+
+    @Test
+    void listKeysPagesObjectNamesWithoutReadingValues() {
+        String prefix = "test/store/ns1/a.";
+        var first = mock(ListObjectsV2Result.class);
+        var second = mock(ListObjectsV2Result.class);
+        when(first.getObjectSummaries())
+                .thenReturn(
+                        List.of(
+                                summary(prefix + "-.json"),
+                                summary(prefix + "-.version"),
+                                summary(prefix + ".json"),
+                                summary(prefix + "json"),
+                                summary(prefix + "\uE000.json"),
+                                summary(prefix + "\uE001.json")));
+        when(first.isTruncated()).thenReturn(true);
+        when(first.getNextContinuationToken()).thenReturn("next");
+        when(second.getObjectSummaries())
+                .thenReturn(List.of(summary(prefix + "\uD83D\uDE00/x.json")));
+        when(mockOss.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(first, second);
+
+        // Java orders the supplementary character before U+E000, unlike the provider.
+        assertEquals(
+                List.of("a.", "a.\uD83D\uDE00/x", "a.\uE000"),
+                store.listKeys(List.of("ns1"), "a.", 3, 1));
+        verify(mockOss)
+                .listObjectsV2(
+                        argThat(
+                                (ListObjectsV2Request request) ->
+                                        prefix.equals(request.getPrefix())
+                                                && request.getContinuationToken() == null));
+        verify(mockOss)
+                .listObjectsV2(
+                        argThat(
+                                (ListObjectsV2Request request) ->
+                                        prefix.equals(request.getPrefix())
+                                                && "next".equals(request.getContinuationToken())));
+        verifyNoMoreInteractions(mockOss);
+    }
+
+    @Test
+    void v1KeepsNamespacesAndV0ObjectsSeparate() {
+        mockBucket();
+        OssBaseStore exact =
+                OssBaseStore.builder()
+                        .ossClient(mockOss)
+                        .bucketName("test-bucket")
+                        .keyPrefix("test/store-v1/")
+                        .keyLayoutVersion(OssBaseStore.KeyLayoutVersion.V1)
+                        .build();
+        List<String> parent = List.of("a");
+        List<String> child = List.of("a", "b");
+        List<String> slashComponent = List.of("a/b");
+        store.put(child, "/k", Map.of("name", "legacy"));
+        assertEquals("legacy", store.get(parent, "b/k").value().get("name"));
+        assertNull(exact.get(child, "k"));
+        assertFalse(store.supportsNativeKeyListing());
+        assertTrue(exact.supportsNativeKeyListing());
+        assertFalse(exact.supportsAtomicJournalStorage());
+
+        exact.put(parent, "//b/k", Map.of("name", "parent"));
+        exact.put(parent, "b/k-extra", Map.of("name", "extra"));
+        exact.put(child, "k", Map.of("name", "child"));
+        exact.put(slashComponent, "k", Map.of("name", "slash"));
+        clearInvocations(mockOss);
+        assertEquals(List.of("b/k-extra"), exact.listKeys(parent, "b/", 1, 1));
+        assertEquals(List.of("b/k", "b/k-extra"), exact.listKeys(parent, "", 10, 0));
+        verify(mockOss, times(2))
+                .listObjectsV2(
+                        argThat(
+                                (ListObjectsV2Request request) ->
+                                        request.getPrefix()
+                                                .equals("test/store-v1/ns-61./data/k622f")));
+        verify(mockOss, never()).getObject(anyString(), anyString());
+        verify(mockOss, never()).doesObjectExist(anyString(), anyString());
+
+        assertEquals("parent", exact.get(parent, "b/k").value().get("name"));
+        assertEquals("child", exact.search(child, 10, 0).get(0).value().get("name"));
+        assertEquals("slash", exact.get(slashComponent, "k").value().get("name"));
+        assertTrue(exact.putIfVersion(parent, "/b/k", Map.of("name", "updated"), 1));
+        exact.delete(child, "/k");
+        assertNull(exact.get(child, "k"));
+        assertEquals(2L, exact.get(parent, "b/k").version());
+        assertEquals("legacy", store.get(child, "/k").value().get("name"));
+        clearInvocations(mockOss);
+        assertEquals(List.of("b/k"), exact.listKeys(parent, "b/", 1, 0));
+        verify(mockOss).listObjectsV2(any(ListObjectsV2Request.class));
+        clearInvocations(mockOss);
+        assertEquals(List.of(), exact.listKeys(parent, "/", 10, 0));
+        assertEquals(List.of(), exact.listKeys(parent, "/b/", 10, 0));
+        verifyNoMoreInteractions(mockOss);
+
+        String unicodeKey = "资料/🧪.json";
+        exact.put(List.of(), unicodeKey, Map.of("name", "root"));
+        exact.put(List.of(""), unicodeKey, Map.of("name", "empty component"));
+        assertEquals(List.of(unicodeKey), exact.listKeys(List.of(), "资料/", 1, 0));
+        assertEquals("root", exact.get(List.of(), unicodeKey).value().get("name"));
+        assertEquals("empty component", exact.get(List.of(""), unicodeKey).value().get("name"));
+    }
+
+    @Test
+    void v1RequiresDedicatedPrefix() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        OssBaseStore.builder()
+                                .ossClient(mockOss)
+                                .bucketName("test-bucket")
+                                .keyLayoutVersion(OssBaseStore.KeyLayoutVersion.V1)
+                                .build());
+    }
+
+    private void mockBucket() {
+        Map<String, String> objects = new HashMap<>();
+        when(mockOss.doesObjectExist(anyString(), anyString()))
+                .thenAnswer(call -> objects.containsKey(call.getArgument(1)));
+        when(mockOss.getObject(anyString(), anyString()))
+                .thenAnswer(
+                        call -> {
+                            OSSObject object = new OSSObject();
+                            object.setObjectContent(
+                                    new ByteArrayInputStream(
+                                            objects.get(call.getArgument(1))
+                                                    .getBytes(StandardCharsets.UTF_8)));
+                            return object;
+                        });
+        when(mockOss.putObject(anyString(), anyString(), any(InputStream.class)))
+                .thenAnswer(
+                        call -> {
+                            InputStream stream = call.getArgument(2);
+                            objects.put(
+                                    call.getArgument(1),
+                                    new String(stream.readAllBytes(), StandardCharsets.UTF_8));
+                            return null;
+                        });
+        doAnswer(
+                        call -> {
+                            objects.remove(call.getArgument(1));
+                            return null;
+                        })
+                .when(mockOss)
+                .deleteObject(anyString(), anyString());
+        when(mockOss.listObjectsV2(any(ListObjectsV2Request.class)))
+                .thenAnswer(
+                        call -> {
+                            ListObjectsV2Request request = call.getArgument(0);
+                            String token = request.getContinuationToken();
+                            List<String> matching =
+                                    objects.keySet().stream()
+                                            .filter(key -> key.startsWith(request.getPrefix()))
+                                            .filter(
+                                                    key ->
+                                                            token == null
+                                                                    || key.compareTo(
+                                                                                    token.substring(
+                                                                                            6))
+                                                                            > 0)
+                                            .sorted()
+                                            .limit(2)
+                                            .toList();
+                            ListObjectsV2Result page = new ListObjectsV2Result();
+                            if (!matching.isEmpty()) {
+                                OSSObjectSummary object = new OSSObjectSummary();
+                                object.setKey(matching.get(0));
+                                page.addObjectSummary(object);
+                                page.setTruncated(matching.size() == 2);
+                                page.setNextContinuationToken("token-" + matching.get(0));
+                            }
+                            return page;
+                        });
+    }
+
+    private static OSSObjectSummary summary(String key) {
+        var summary = new OSSObjectSummary();
+        summary.setKey(key);
+        return summary;
     }
 
     @Test
