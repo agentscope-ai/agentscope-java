@@ -13,6 +13,7 @@ Model provider extensions connect AgentScope Java to hosted or local chat model 
 - [MiniMax](/dev/en/integration/model/minimax)
 - [Volcengine](/dev/en/integration/model/volcengine)
 - [SiliconFlow](/dev/en/integration/model/siliconflow)
+- [OpenRouter](/dev/en/integration/model/openrouter)
 - [DashScope](/dev/en/integration/model/dashscope)
 - [Gemini](/dev/en/integration/model/gemini)
 - [Anthropic](/dev/en/integration/model/anthropic)

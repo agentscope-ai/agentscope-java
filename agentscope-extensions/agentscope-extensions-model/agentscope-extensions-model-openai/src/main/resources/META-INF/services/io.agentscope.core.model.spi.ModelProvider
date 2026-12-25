@@ -6,3 +6,4 @@ io.agentscope.extensions.model.openai.compat.deepseek.DeepSeekModelProvider
 io.agentscope.extensions.model.openai.compat.volcengine.VolcengineModelProvider
 io.agentscope.extensions.model.openai.compat.xai.XAIModelProvider
 io.agentscope.extensions.model.openai.compat.siliconflow.SiliconFlowModelProvider
+io.agentscope.extensions.model.openai.compat.openrouter.OpenRouterModelProvider

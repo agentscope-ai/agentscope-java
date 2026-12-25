@@ -13,6 +13,7 @@ en_link: /dev/en/integration/model/index
 - [MiniMax](/dev/zh/integration/model/minimax)
 - [Volcengine](/dev/zh/integration/model/volcengine)
 - [SiliconFlow](/dev/zh/integration/model/siliconflow)
+- [OpenRouter](/dev/zh/integration/model/openrouter)
 - [DashScope](/dev/zh/integration/model/dashscope)
 - [Gemini](/dev/zh/integration/model/gemini)
 - [Anthropic](/dev/zh/integration/model/anthropic)
