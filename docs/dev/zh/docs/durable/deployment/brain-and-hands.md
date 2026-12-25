@@ -6,7 +6,7 @@ en_link: /dev/en/docs/durable/deployment/brain-and-hands
 
 有些工具需要访问内网服务或使用专用凭据，有些需要在沙箱中长时间运行。可以把这些工具交给独立的 **Hands Worker**，让推理和工具执行分别扩容。其他工具仍可在[应用进程内](/dev/zh/docs/durable/deployment/in-process)执行。
 
-**Brain** 运行 Agent 的推理循环，调用模型，并按 Harness 的权限策略决定能否派发工具。**Hands** 在有权访问目标网络、凭据和工作区的环境中执行工具。两端共享工具契约，工具实现和访问目标系统所需的凭据可以只部署在 Hands。
+**Brain** 是内嵌 `DurableRuntime` 的应用实例。它运行 Agent 的推理循环，调用模型，并按 Harness 的权限策略决定能否派发工具。**Hands** 在有权访问目标网络、凭据和工作区的环境中执行工具。两端共享工具契约，工具实现和访问目标系统所需的凭据可以只部署在 Hands。
 
 如果已经有作业服务，可以直接通过 [Executor](/dev/zh/docs/durable/features/tool-execution#接入自己的作业服务) 提交作业，保存作业号并跟踪结果。下面介绍使用独立 Hands Worker 的两种部署方式。
 
@@ -26,7 +26,7 @@ Brain 在等待期间下线，已交接的工作仍可在 Hands 继续。若 Han
 
 如果工具节点位于内网，只能主动向外建立连接，可以沿用现有 HTTP 基础设施。Hands 主动连接 Brain 的私有入口，工具节点无需对外开放监听端口。
 
-![Brain 经私有入口向 Hands 下发 SSE 命令，Hands 用 HTTP POST 返回受理回执和结果。](/imgs/durable-deployment/hands-sse-zh.svg)
+![Hands 主动连接 Brain 的私有入口。Brain 沿 SSE 连接下发命令，Hands 通过 HTTP POST 回传受理回执和结果。](/imgs/durable-deployment/hands-sse-zh.svg)
 
 **请求如何到达 Hands。** Agent API 将 Turn 写入 PostgreSQL，Brain 扫描就绪记录并取得租约。Hands Worker 主动建立私有 SSE 连接，入口沿这条连接推送工具命令。Hands 持久受理后用 HTTP POST 发送回执，执行完成后再用 POST 交回结果。
 
@@ -38,7 +38,7 @@ Brain 在等待期间下线，已交接的工作仍可在 Hands 继续。若 Han
 
 已有 RocketMQ 集群、需要缓冲突发工具请求，或希望按工具类型独立扩展 Worker 池时，可以用消息队列传递工具命令和执行结果。
 
-![Brain 通过 RocketMQ 派发工具命令，Hands 从队列接收命令并回传执行结果。](/imgs/durable-deployment/hands-rocketmq-zh.svg)
+![Brain 分别通过命令和控制 Topic 派发工具调用和取消请求。Hands 通过更新 Topic 交回状态与结果。](/imgs/durable-deployment/hands-rocketmq-zh.svg)
 
 **请求如何到达 Hands。** 在同时启用消息调度的部署中，Agent API 先将 Turn 写入 PostgreSQL，提交成功后发布就绪消息。Brain 收到消息后到数据库领取租约。需要执行工具时，Brain 向命令 Topic 发送请求。Hands 将命令记入账本后确认消费，通过更新 Topic 交回终态结果或需要核实的执行状态。取消请求走控制 Topic。Brain 查询时读取已保存的状态。
 

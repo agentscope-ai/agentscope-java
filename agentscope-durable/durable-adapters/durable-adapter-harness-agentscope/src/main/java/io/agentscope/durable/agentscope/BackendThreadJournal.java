@@ -27,6 +27,7 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskVerification;
 import io.agentscope.core.util.JsonUtils;
@@ -90,6 +91,11 @@ final class BackendThreadJournal implements ThreadJournal {
     private long previewSequence;
     private final boolean saveThinking;
     private volatile String completedRemoteStep;
+
+    @Override
+    public Object journalOptions(GenerateOptions options) {
+        return QueuedModelRequest.generationOptions(options);
+    }
 
     boolean previewsThinking() {
         return thinkingPreviews;

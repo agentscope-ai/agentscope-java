@@ -20,8 +20,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableMessages;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableSettings;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
@@ -161,6 +164,80 @@ class SpringAIAdapterTest {
 
     @ParameterizedTest
     @EnumSource(Mode.class)
+    void unmeteredAdapterRejectsLimitsBeforeCallingTheProvider(Mode mode) {
+        var adapter =
+                SpringAIAdapter.forTools(
+                        model(false), mode, List.of(new Tool(definition, "bank", false, false)));
+        assertFalse(adapter.capabilities().features().modelAccounting());
+        try (var host =
+                DurableRuntime.builder()
+                        .backend(store())
+                        .harness("chat", "1", adapter)
+                        .settings(DurableSettings.builder().maxModelCallsPerTurn(1).build())
+                        .build()) {
+            var turn = host.createSession(key, "chat").submit("r", "refund");
+            host.tick(turn.threadKey());
+            assertEquals(TurnStatus.FAILED, turn.status().status());
+            assertTrue(turn.status().error().contains("model accounting"));
+            assertEquals(0, calls.get());
+            assertEquals(0, bank.starts.get());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Mode.class)
+    void unsupportedInputsLeaveTheApprovalAndQueueIntact(Mode mode) {
+        String id;
+        try (var host = runtime(store(), mode, true, false, false)) {
+            var turn = host.createSession(key, "spring").submit("r", "refund");
+            host.tick(turn.threadKey());
+            id = turn.turnId();
+        }
+        // A separate public API host has no local adapter or model.
+        try (var api = DurableRuntime.builder().backend(store()).build()) {
+            var thread = api.getSession(key).mainThread();
+            var turn = thread.getTurn(id);
+            var queued = thread.submit("later", "another");
+            var original = turn.status();
+            var before = queued.status();
+            assertEquals(
+                    DurableException.Code.INVALID,
+                    assertThrows(DurableException.class, () -> turn.steer("focus", "change"))
+                            .code());
+            assertEquals(
+                    DurableException.Code.INVALID,
+                    assertThrows(
+                                    DurableException.class,
+                                    () -> turn.inject("notes", DurableMessages.Input.text("more")))
+                            .code());
+            assertEquals(
+                    DurableException.Code.INVALID,
+                    assertThrows(
+                                    DurableException.class,
+                                    () ->
+                                            thread.convertQueuedToSteer(
+                                                    "convert", queued.turnId(), id, 0))
+                            .code());
+            assertEquals(original, turn.status());
+            assertEquals(before, queued.status());
+            turn.respond("focus", turn.pendingInteractions().get(0).id(), true);
+        }
+        try (var host = runtime(store(), mode, true, false, false)) {
+            var turn = host.getSession(key).getTurn(id);
+            for (int i = 0; i < 5 && !turn.status().status().terminal(); i++)
+                host.tick(turn.threadKey());
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+            assertFalse(turn.usage().total().complete());
+            assertEquals(1, turn.usage().tools().get("refund").calls());
+            assertFalse(host.getSession(key).mainThread().usage().total().complete());
+            assertFalse(host.getSession(key).usage().total().complete());
+            assertEquals(2, calls.get());
+            assertEquals(1, bank.starts.get());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Mode.class)
     void confirmedOutcomeSurvivesLossOfReceiptAndAnotherRestartBeforeApplication(Mode mode) {
         String turnId;
         bank.loseResponse = true;
@@ -267,6 +344,7 @@ class SpringAIAdapterTest {
             var turn = runtime.createSession(key, "chat").submit("r", "hello");
             runtime.tick(turn.threadKey());
             assertEquals("ok", turn.status().output().asText());
+            assertFalse(turn.usage().total().complete());
         }
     }
 }

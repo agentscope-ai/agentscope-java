@@ -115,7 +115,7 @@ final class E2bEnvdProcessClient {
                         || cap.stderr.size() >= OUTPUT_TRUNCATE_BYTES;
         ExecResult r = new ExecResult(cap.exitCode, outStr, errStr, truncated);
         if (!r.ok()) {
-            throw new SandboxException.ExecException(cap.exitCode, outStr, errStr);
+            throw new SandboxException.ExecException(r);
         }
         return r;
     }

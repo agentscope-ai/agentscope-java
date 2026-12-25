@@ -47,9 +47,12 @@ import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.core.util.MessageUtils;
+import io.agentscope.durable.DelegationExecutor;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableMessages;
 import io.agentscope.durable.DurableMessages.ToolResponse;
+import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableRuntime.HarnessBundle;
 import io.agentscope.durable.DurableRuntime.HarnessModule;
 import io.agentscope.durable.DurableRuntime.Registration;
@@ -64,6 +67,7 @@ import io.agentscope.durable.DurableTypes.WaitCondition;
 import io.agentscope.durable.HarnessAdapter;
 import io.agentscope.durable.HarnessContext;
 import io.agentscope.durable.ModelExecutions;
+import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.ToolBinding;
 import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.codec.agentscope.AgentScopeCheckpointCodec;
@@ -312,6 +316,29 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 durableTools);
     }
 
+    /**
+     * Delegate to an isolated AgentScope child. Accept text, a single task field or a complete
+     * Durable Input. Validate before creating a Thread so malformed calls have no child effects.
+     */
+    public static DelegationExecutor isolatedChild(
+            SessionBackend backend, ThreadBinding child, int maxDepth) {
+        if (!AgentScopeCheckpointCodec.STATE_VERSION.equals(child.stateVersion()))
+            throw new IllegalArgumentException("Expected an AgentScope child state version");
+        return DelegationExecutor.isolated(
+                backend,
+                child,
+                maxDepth,
+                request -> {
+                    var input = request.call().arguments();
+                    if (input.isObject() && input.size() == 1 && input.path("task").isTextual())
+                        input = input.get("task");
+                    if (input.isTextual() && !input.textValue().isBlank())
+                        input = DurableJson.value(DurableMessages.Input.text(input.textValue()));
+                    DurableProtocol.validate("input", input);
+                    return input;
+                });
+    }
+
     /** Registers schemas from the same immutable definitions used by the remote worker. */
     public static AgentScopeAdapter forReAct(
             Function<Binding, ReActAgent.Builder> factory, Collection<ToolBinding> tools) {
@@ -515,7 +542,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 RecoveryBoundary.TOOL_BOUNDARY,
                 EventDelivery.DELTA,
                 true,
-                List.of("text", "image", "audio", "video"));
+                List.of("text", "image", "audio", "video"),
+                new Features(true, true));
     }
 
     @Override

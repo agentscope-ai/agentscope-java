@@ -296,6 +296,32 @@
         }
       }
     },
+    "checkpointCandidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metadata",
+        "settled",
+        "eligibility"
+      ],
+      "properties": {
+        "metadata": {
+          "$ref": "#/$defs/checkpointMetadata"
+        },
+        "settled": {
+          "type": "boolean"
+        },
+        "eligibility": {
+          "enum": [
+            "CANDIDATE",
+            "UNSETTLED",
+            "RESTRICTED",
+            "INCOMPATIBLE_BINDING",
+            "RESTORER_UNAVAILABLE"
+          ]
+        }
+      }
+    },
     "checkpointMetadata": {
       "type": "object",
       "additionalProperties": false,
@@ -894,6 +920,15 @@
         }
       }
     },
+    "harnessFeatures": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["supplementalInputs", "modelAccounting"],
+      "properties": {
+        "supplementalInputs": { "type": "boolean" },
+        "modelAccounting": { "type": "boolean" }
+      }
+    },
     "harnessCapabilities": {
       "type": "object",
       "additionalProperties": false,
@@ -926,6 +961,7 @@
         "externalTools": {
           "type": "boolean"
         },
+        "features": { "$ref": "#/$defs/harnessFeatures" },
         "inputContentTypes": {
           "type": "array",
           "items": {
@@ -4710,6 +4746,7 @@
             "thread": {
               "$ref": "#/$defs/thread"
             },
+            "features": { "$ref": "#/$defs/harnessFeatures" },
             "policy": {
               "anyOf": [
                 {
@@ -5605,6 +5642,9 @@
         },
         {
           "$ref": "#/$defs/backend_checkpointsRequest"
+        },
+        {
+          "$ref": "#/$defs/backend_checkpointHistoryRequest"
         },
         {
           "$ref": "#/$defs/backend_checkpointRequest"
@@ -6952,6 +6992,47 @@
         }
       }
     },
+    "backend_checkpointHistoryRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "checkpointHistory"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "thread",
+            "after",
+            "limit"
+          ],
+          "properties": {
+            "after": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "thread": {
+              "$ref": "#/$defs/thread"
+            }
+          }
+        }
+      }
+    },
     "backend_checkpointsResponse": {
       "type": "object",
       "additionalProperties": false,
@@ -6967,6 +7048,25 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/checkpointMetadata"
+          }
+        }
+      }
+    },
+    "backend_checkpointHistoryResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/checkpointCandidate"
           }
         }
       }
@@ -9715,6 +9815,9 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 256
+            },
+            "answerableOnly": {
+              "type": "boolean"
             }
           }
         }
@@ -9901,6 +10004,53 @@
         }
       }
     },
+    "user_checkpointHistoryRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "operation",
+        "payload"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "operation": {
+          "const": "checkpointHistory"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "session",
+            "after",
+            "limit",
+            "threadId"
+          ],
+          "properties": {
+            "session": {
+              "$ref": "#/$defs/session"
+            },
+            "after": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "threadId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        }
+      }
+    },
     "user_checkpointsResponse": {
       "type": "object",
       "additionalProperties": false,
@@ -9916,6 +10066,25 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/checkpointMetadata"
+          }
+        }
+      }
+    },
+    "user_checkpointHistoryResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "result"
+      ],
+      "properties": {
+        "version": {
+          "const": "durable.v1"
+        },
+        "result": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/checkpointCandidate"
           }
         }
       }
@@ -10190,6 +10359,9 @@
         },
         {
           "$ref": "#/$defs/user_checkpointsRequest"
+        },
+        {
+          "$ref": "#/$defs/user_checkpointHistoryRequest"
         },
         {
           "$ref": "#/$defs/user_restoreRequest"
@@ -10513,6 +10685,9 @@
             },
             "thread": {
               "$ref": "#/$defs/thread"
+            },
+            "answerableOnly": {
+              "type": "boolean"
             }
           }
         }

@@ -35,6 +35,7 @@ import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableSettings;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.CommitReceipt;
 import io.agentscope.durable.DurableTypes.SessionKey;
@@ -147,6 +148,24 @@ class SpringAIAlibabaAdapterTest {
     }
 
     @Test
+    void modelLimitStopsAnOpaqueAgentBeforeGraphExecution() throws Exception {
+        var calls = new AtomicInteger();
+        var adapter = SpringAIAlibabaAdapter.forAgent(agent(calls)).withDurableTools();
+        try (var runtime =
+                DurableRuntime.builder()
+                        .backend(store())
+                        .harness("graph", "1", adapter)
+                        .settings(k -> DurableSettings.builder().maxTokensPerTurn(100).build())
+                        .build()) {
+            var turn = runtime.createSession(session, "graph").submit("r", "refund");
+            runtime.tick(turn.threadKey());
+            assertEquals(TurnStatus.FAILED, turn.status().status());
+            assertTrue(turn.status().error().contains("model accounting"));
+            assertEquals(0, calls.get());
+        }
+    }
+
+    @Test
     void resumesParallelGraphOnAnotherHost() throws Exception {
         var graph =
                 new StateGraph()
@@ -206,10 +225,15 @@ class SpringAIAlibabaAdapterTest {
                         .harness("graph", "v1", SpringAIAlibabaAdapter.forGraph(graph))
                         .build()) {
             var turn = runtime.getSession(session).mainThread().getTurn(id);
+            assertEquals(
+                    DurableException.Code.INVALID,
+                    assertThrows(DurableException.class, () -> turn.steer("steer", "extra"))
+                            .code());
             turn.signal("signal", "x.graph.bank", DurableJson.value("ok"));
             runtime.tick(turn.threadKey());
             assertEquals(TurnStatus.SUCCEEDED, turn.status().status(), turn.status().toString());
             assertEquals("paid checked", turn.status().output().asText());
+            assertFalse(turn.usage().total().complete());
             assertEquals(1, refunds.get());
         }
     }

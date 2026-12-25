@@ -67,7 +67,7 @@ runtime.start();
 在测试环境启动两个副本，用一个[需要审批的工具](/dev/zh/docs/durable/features/tool-execution#工具审批与执行-hooks)验证接管。
 
 1. 提交请求，记录 Session、Thread 和 Turn 的标识。等待 Turn 进入 `WAITING`，确认审批请求可见。
-2. 停止发起审批的副本。在另一个副本上调用 `runtime.getSession(key).getThread(threadId).getTurn(turnId)`，通过 `turn.pendingInteractions()` 确认原审批仍在等待答复。
+2. 停止发起审批的副本。在另一个副本上调用 `runtime.getSession(key).getThread(threadId).getTurn(turnId)`，通过 `turn.answerableInteractions()` 确认原审批仍在等待答复。
 3. 由授权用户通过另一个副本[答复原审批](/dev/zh/docs/durable/features/interruption-recovery#在已授权的处理器中回答审批)。确认原 Turn 继续执行并返回结果，同一 Thread 没有多出一条用户请求。
 
 查询原 Turn 只会读取进度。接管由已启动的 Runtime 自动完成。滚动发布和故障排查见[部署配置参考](/dev/zh/docs/durable/deployment/sse-and-mq#滚动发布与故障排查)。

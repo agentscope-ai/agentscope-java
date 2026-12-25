@@ -64,6 +64,14 @@ sequenceDiagram
 
 `UNKNOWN` 表示缺少足够证据，不能据此判定失败。业务工具提供可靠的查询、幂等启动和取消能力，才能缩小需要人工处理的范围。具体核实入口见[工具执行与结果返回](/dev/zh/docs/durable/features/interruption-recovery#工具执行与结果返回)。
 
+### Hands 切换后怎样观察原作业
+
+Hands 的执行账本为每次执行记录 `UNKNOWN` 观察次数。即使两次返回相同，或中间换过 Worker，也会计数。默认连续记录 8 次后暂停自动核实，等待有权限的操作者按原执行身份提交证据。首次取消会为取消后的核实重置计数。
+
+使用 `SandboxBindings` 时，各 Worker 需要共享执行账本和绑定记录，并能访问同一个物理 Sandbox。接手方通过 `SandboxClient.resume` 恢复连接，校验资源身份和工作区标记，再用原执行句柄查询任务。可用 `output(request, offset)` 从字节偏移读取尚保留的输出。实时预览可能丢失。
+
+示例的 `LocalSandboxClient` 运行本机进程。只复制目录不能迁移正在运行的进程。远程部署要验证供应商的重新连接、命令存活、保活和删除策略。实例或操作日志丢失时，应核实外部结果，避免重新执行已有副作用的操作。
+
 ## 分阶段工具怎样保存进度
 
 [退款工具示例](/dev/zh/docs/durable/features/tool-execution#自定义可恢复工具)中，`defineTask` 定义阶段处理逻辑，`defineTool` 将它与工具 Schema 和允许调用的子操作绑定。`ToolPhaseRunner` 在原工具调用下推进阶段。每个阶段都属于同一 Turn，无需创建独立工作流。

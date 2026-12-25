@@ -21,7 +21,7 @@ import java.nio.file.Path;
  * Base exception for all sandbox operations.
  *
  * <p>Specialized subclasses are provided as static nested classes for common failure modes:
- * {@link SandboxConfigurationException}, {@link SandboxRuntimeException},
+ * {@link SandboxConfigurationException}, {@link SandboxNotAllocatedException}, {@link SandboxRuntimeException},
  * {@link WorkspaceStartException}, {@link WorkspaceStopException},
  * {@link ExecException}, {@link ExecTimeoutException}, {@link SnapshotException}.
  */
@@ -89,6 +89,24 @@ public class SandboxException extends RuntimeException {
     }
 
     // ---- Specialized subclasses ----
+
+    /**
+     * The backend's owned state records no backing allocation, so the manager may create one
+     * even under {@link SandboxReleasePolicy#RETAIN}. Only use this when the resource identity is
+     * absent, such as after successful deletion; never for an unknown create outcome, a remote
+     * lookup failure (including HTTP 404), or an unreachable retained resource.
+     */
+    public static class SandboxNotAllocatedException extends SandboxConfigurationException {
+
+        /**
+         * Creates an exception for an owned state with no backing allocation.
+         *
+         * @param message description of the unallocated state
+         */
+        public SandboxNotAllocatedException(String message) {
+            super(message);
+        }
+    }
 
     /**
      * Thrown when sandbox configuration is invalid or missing (e.g. no client configured).
@@ -232,6 +250,7 @@ public class SandboxException extends RuntimeException {
         private final String stdout;
         private final String stderr;
         private final boolean timedOut;
+        private final boolean truncated;
 
         /**
          * Creates an exec exception.
@@ -245,13 +264,22 @@ public class SandboxException extends RuntimeException {
         }
 
         public ExecException(int exitCode, String stdout, String stderr, boolean timedOut) {
+            this(new ExecResult(exitCode, stdout, stderr, false), timedOut);
+        }
+
+        public ExecException(ExecResult result) {
+            this(result, false);
+        }
+
+        private ExecException(ExecResult result, boolean timedOut) {
             super(
                     SandboxErrorCode.EXEC_NONZERO,
-                    "Command exited with code " + exitCode + ": " + stderr);
-            this.exitCode = exitCode;
-            this.stdout = stdout;
-            this.stderr = stderr;
+                    "Command exited with code " + result.exitCode() + ": " + result.stderr());
+            this.exitCode = result.exitCode();
+            this.stdout = result.stdout();
+            this.stderr = result.stderr();
             this.timedOut = timedOut;
+            this.truncated = result.truncated();
         }
 
         /**
@@ -283,6 +311,10 @@ public class SandboxException extends RuntimeException {
 
         public boolean isTimedOut() {
             return timedOut;
+        }
+
+        public boolean isTruncated() {
+            return truncated;
         }
     }
 

@@ -29,14 +29,13 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Contract for the environment block and the session facts: stable deployment facts stay in the
- * base prompt, while per-call facts (session id, resolved date) are registered as a droppable item
+ * base prompt, while the resolved date is registered as a droppable item
  * that {@code HarnessContextBuilder} compiles into the leading system message.
  */
 class WorkspaceEnvironmentPlacementTest {
 
     @Test
-    void sessionFactsAreDroppableItems_headKeepsStableEnvironment(@TempDir Path workspace)
-            throws Exception {
+    void turnDateIsDroppable_headKeepsStableEnvironment(@TempDir Path workspace) throws Exception {
         try (WorkspaceManager wm = new WorkspaceManager(workspace)) {
             WorkspaceContextMiddleware mw = new WorkspaceContextMiddleware(wm);
             RuntimeContext rc = RuntimeContext.builder().sessionId("sess-42").build();
@@ -49,7 +48,7 @@ class WorkspaceEnvironmentPlacementTest {
             assertFalse(prompt.contains("We are setting up"), "scaffolding first person must go");
             assertFalse(prompt.contains("My operating system"), "first person must go");
             assertFalse(prompt.contains("Today's date"), "the date is a droppable item");
-            assertFalse(prompt.contains("sess-42"), "the session id is a droppable item");
+            assertFalse(prompt.contains("sess-42"), "the store key stays internal");
 
             ContextItem state =
                     materials.items().stream()
@@ -59,7 +58,7 @@ class WorkspaceEnvironmentPlacementTest {
             assertEquals(ContextItem.Placement.RUNTIME, state.placement());
             assertFalse(state.required(), "runtime state must stay droppable under budget");
             assertTrue(state.content().contains("Today's date"));
-            assertTrue(state.content().contains("sess-42"));
+            assertFalse(state.content().contains("sess-42"));
             assertTrue(
                     state.content().contains("resolved at the start of this conversation turn"),
                     "the date must state its provenance");

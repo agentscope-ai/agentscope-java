@@ -18,6 +18,7 @@ package io.agentscope.extensions.model.openai.formatter;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.AudioBlock;
@@ -31,6 +32,7 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.extensions.model.openai.dto.OpenAIContentPart;
@@ -694,6 +696,20 @@ class OpenAIMessageConverterTest {
     @Nested
     @DisplayName("Tool Result Block Tests")
     class ToolResultBlockTests {
+
+        @Test
+        void singleMessageConversionRejectsLossyBatches() {
+            var batch =
+                    ToolResultMessage.builder()
+                            .result("a", "lookup", "A")
+                            .result("b", "lookup", "B")
+                            .build();
+            var error =
+                    assertThrows(
+                            IllegalArgumentException.class,
+                            () -> converter.convertToMessage(batch, false));
+            assertTrue(error.getMessage().contains("OpenAIChatFormatter.format"));
+        }
 
         @Test
         @DisplayName("Should convert tool message with result")

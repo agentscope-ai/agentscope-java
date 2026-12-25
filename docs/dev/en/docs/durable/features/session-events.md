@@ -187,7 +187,7 @@ RouterFunction<ServerResponse> sessionRoutes(
 }
 ```
 
-Your application chooses the paths. An API-only instance can omit `runtime.start()`. A separate execution instance connects to the same backend, starts its Runtime, and runs the Agent. Sharing the database is enough to read committed events. To display live previews across processes, [configure shared LiveEvents transport](/dev/en/docs/durable/deployment/sse-and-mq#preview-transport-for-separate-hosts). See [Managed Agents](/dev/en/docs/durable/applications/managed-agents) for WebFlux integration and separate execution hosts.
+Your application chooses the paths. An API-only instance can omit `runtime.start()`. A separate execution instance connects to the same backend, starts its Runtime, and runs the Agent. Sharing the database is enough to read committed events. To display live previews across processes, [configure shared LiveEvents transport](/dev/en/docs/durable/deployment/sse-and-mq#preview-transport-for-separate-hosts). See [Build a Session service with Durable](/dev/en/docs/durable/applications/managed-agents/custom-service) for WebFlux integration and separate execution hosts.
 
 </Accordion>
 

@@ -59,6 +59,7 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
 
     @Override
     protected List<OpenAIMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
+        msgs = expandToolResults(msgs);
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
         int resetIndex = ModelProvenance.lastReasoningReplayResetIndex(msgs);

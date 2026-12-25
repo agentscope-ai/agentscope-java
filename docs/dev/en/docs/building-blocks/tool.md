@@ -124,6 +124,8 @@ Common `@Tool` attributes:
 | `dangerousFiles` / `dangerousDirectories` | `String[]` | Append custom dangerous paths |
 | `converter` | `Class<? extends ToolResultConverter>` | Custom conversion of return values into `ToolResultBlock` |
 
+The [CodingAgent example](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/agents/agentscope-codingagent/README.md) registers `fetch_url` as a custom `@Tool`. It uses HTTP by default. To render public pages that rely on JavaScript, set `CODING_MOLI_PATH` to the absolute path of the Moli executable before starting the example. Moli runs on the application host, outside the session sandbox.
+
 ### Custom tools (extending `ToolBase`)
 
 When you need a custom permission policy, external execution, or a more complex schema, extend `ToolBase`:
@@ -491,6 +493,12 @@ ReActAgent agent =
 ```
 
 Multiple `skillRepository(...)` calls append in order (low → high priority); when two repositories expose a skill with the same name, the later entry wins. Use `skillRepositories(List<AgentSkillRepository>)` to replace the list.
+
+If you use `DynamicSkillMiddleware.toolOnly(...)` to read resources on demand through the loader, pass all repositories to that single middleware in low-to-high priority order. The agent builder rejects a second dynamic skill middleware that contributes to the prompt, including one installed by `skillRepository(...)`.
+
+In `toolOnly` mode, keep `load_skill_through_path` local and ungrouped. The first prompt pass rejects presets for `skillId` or `path` because they override the model’s choice. Use `toolkit.hasToolPresetParameter(toolName, parameterName)` to check for a preset without reading its value.
+
+Each `toolOnly` call must also keep the local loader available in its `ToolRequestConfig`. The call fails before reading repositories or invoking the model if you use `EXTERNAL_ONLY` or supply an external tool named `load_skill_through_path`. To include external tools alongside skills, use `MERGE_EXTERNAL_PRIORITY` with distinct names. A rejected request leaves the local loader available for subsequent calls.
 
 Reference implementations: `agentscope-examples/documentation/.../skill/AgentSkillExample.java`, `skill/SkillWithToolGroupExample.java`.
 

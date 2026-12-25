@@ -16,6 +16,8 @@
 package io.agentscope.durable;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.agentscope.durable.DurableTypes.CheckpointCandidate;
+import io.agentscope.durable.DurableTypes.CheckpointEligibility;
 import io.agentscope.durable.DurableTypes.CheckpointRestore;
 import io.agentscope.durable.DurableTypes.CommitReceipt;
 import io.agentscope.durable.DurableTypes.EventFilter;
@@ -254,6 +256,7 @@ public final class DurableRuntime implements AutoCloseable {
         final AtomicReference<TurnSignal> controlNotice = new AtomicReference<>();
         final AtomicReference<ObservedControl> controls = new AtomicReference<>();
         final TurnDispatch dispatch;
+        final ThreadSpec definition;
         final CompletableFuture<Boolean> completion = new CompletableFuture<>();
         volatile Thread thread;
         volatile Lease lease;
@@ -261,8 +264,9 @@ public final class DurableRuntime implements AutoCloseable {
         Active next;
         boolean wakeAgain;
 
-        Active(TurnDispatch dispatch) {
+        Active(TurnDispatch dispatch, ThreadSpec definition) {
             this.dispatch = dispatch;
+            this.definition = definition;
         }
     }
 
@@ -549,6 +553,20 @@ public final class DurableRuntime implements AutoCloseable {
         return selected;
     }
 
+    List<CheckpointCandidate> checkpointHistory(ThreadKey thread, long after, int limit) {
+        return backend.checkpointHistory(thread, after, limit).stream()
+                .map(
+                        item ->
+                                item.eligibility() == CheckpointEligibility.CANDIDATE
+                                                && !restorers.containsKey(item.metadata().harness())
+                                        ? new CheckpointCandidate(
+                                                item.metadata(),
+                                                item.settled(),
+                                                CheckpointEligibility.RESTORER_UNAVAILABLE)
+                                        : item)
+                .toList();
+    }
+
     CommitReceipt restore(CheckpointRestore request) {
         var restorer = restorers.get(request.target().harness());
         if (restorer == null)
@@ -752,7 +770,10 @@ public final class DurableRuntime implements AutoCloseable {
                         if (closed.get() || !accepting.get()) return;
                         try {
                             for (var definition : discover(key, Source.SESSION_HINT)) {
-                                if (!offer(definition.key(), null, Source.SESSION_HINT)) return;
+                                if (!offer(
+                                        definition.key(),
+                                        new Active(null, definition),
+                                        Source.SESSION_HINT)) return;
                             }
                         } catch (RuntimeException error) {
                             reportError(key, error);
@@ -783,7 +804,7 @@ public final class DurableRuntime implements AutoCloseable {
                             .equals(definition.stateVersion()))
                 return CompletableFuture.completedFuture(false);
         }
-        var invocation = new Active(dispatch);
+        var invocation = new Active(dispatch, new ThreadSpec(dispatch.thread(), definition));
         // Keep the broker delivery pending until the Thread is durably claimed.
         synchronized (active) {
             while (accepting.get()
@@ -837,7 +858,7 @@ public final class DurableRuntime implements AutoCloseable {
         ensureExecution();
         Objects.requireNonNull(key);
         TurnDispatch dispatch = invocation == null ? null : invocation.dispatch;
-        Active admitted = invocation == null ? new Active(null) : invocation;
+        Active admitted = invocation == null ? new Active(null, null) : invocation;
         synchronized (active) {
             if (closed.get() || !accepting.get()) return false;
             var running = active.get(key);
@@ -900,7 +921,8 @@ public final class DurableRuntime implements AutoCloseable {
             active.notifyAll();
         }
         invocation.completion.complete(false);
-        if (next == null && wakeAgain) offer(key, null, Source.SESSION_HINT);
+        if (next == null && wakeAgain)
+            offer(key, new Active(null, invocation.definition), Source.SESSION_HINT);
     }
 
     private void stopWaitingDispatches() {
@@ -936,7 +958,7 @@ public final class DurableRuntime implements AutoCloseable {
             deliverPendingThreadResults();
             if (capacity.availablePermits() == 0) return;
             for (var definition : discover(null, Source.DATABASE)) {
-                if (!offer(definition.key(), null, Source.DATABASE)) return;
+                if (!offer(definition.key(), new Active(null, definition), Source.DATABASE)) return;
             }
         } catch (Throwable e) {
             if (e instanceof VirtualMachineError fatal) throw fatal;
@@ -988,7 +1010,7 @@ public final class DurableRuntime implements AutoCloseable {
         ensureOpen();
         ensureExecution();
         deliverPendingThreadResults();
-        Active invocation = new Active(null);
+        Active invocation = new Active(null, null);
         synchronized (active) {
             if (closed.get() || !accepting.get() || active.putIfAbsent(key, invocation) != null)
                 return;
@@ -1006,10 +1028,13 @@ public final class DurableRuntime implements AutoCloseable {
     }
 
     private ClaimOutcome claim(
-            ThreadKey key, TurnDispatch dispatch, String claimId, RecoveryPolicy recoveryPolicy) {
-        return dispatch == null
-                ? backend.claimOutcome(key, claimId, leaseDuration, recoveryPolicy)
-                : backend.claimOutcome(dispatch, claimId, leaseDuration, recoveryPolicy);
+            ThreadKey key,
+            TurnDispatch dispatch,
+            String claimId,
+            RecoveryPolicy recoveryPolicy,
+            HarnessAdapter.Features features) {
+        return backend.claimForExecution(
+                key, dispatch, claimId, leaseDuration, recoveryPolicy, features);
     }
 
     private void process(ThreadKey key, Active activeCall, TurnDispatch dispatch, Source source) {
@@ -1017,11 +1042,28 @@ public final class DurableRuntime implements AutoCloseable {
         String claimId = owner + ":" + UUID.randomUUID();
         var policy = Objects.requireNonNull(settings.apply(key), "Missing Durable settings");
         var recoveryPolicy = policy.recoveryPolicy();
+        // Discovery and broker deliveries already carry the pinned definition.
+        var definition =
+                activeCall.definition != null
+                        ? activeCall.definition
+                        : backend.thread(key).definition();
+        HarnessAdapter harness;
+        try {
+            harness = adapter(definition);
+        } catch (DurableException error) {
+            if (error.code() != DurableException.Code.INCOMPATIBLE) throw error;
+            // A stale notification must not activate a Turn without its adapter guarantees.
+            failures.put(key, error);
+            reportError(key.session(), error);
+            activeCall.completion.complete(false);
+            return;
+        }
+        var features = harness.capabilities().features();
         ClaimOutcome claimed;
         var claimEvent = TurnClaimEvent.start(dispatch, source);
         try {
             try {
-                claimed = claim(key, dispatch, claimId, recoveryPolicy);
+                claimed = claim(key, dispatch, claimId, recoveryPolicy, features);
             } catch (DurableException error) {
                 if (dispatch != null && error.code() == DurableException.Code.NOT_FOUND) {
                     if (claimEvent != null)
@@ -1030,7 +1072,7 @@ public final class DurableRuntime implements AutoCloseable {
                     return;
                 }
                 if (error.code() != DurableException.Code.UNAVAILABLE) throw error;
-                claimed = claim(key, dispatch, claimId, recoveryPolicy);
+                claimed = claim(key, dispatch, claimId, recoveryPolicy, features);
             }
         } catch (RuntimeException error) {
             if (claimEvent != null) claimEvent.commit();
@@ -1076,8 +1118,7 @@ public final class DurableRuntime implements AutoCloseable {
             long frameStartedAt = System.nanoTime();
             Frame frame = recoverFrame(claimed);
             if (activeCall.stopped.get() || frame.turn().status() == TurnStatus.PAUSING) return;
-            if (frame.delegationPolicy() != null
-                    && !adapter(frame.definition()).supportsDelegationPolicy())
+            if (frame.delegationPolicy() != null && !harness.supportsDelegationPolicy())
                 throw new DurableException(
                         DurableException.Code.INVALID,
                         "Harness cannot enforce the delegated tool restrictions");
@@ -1117,7 +1158,7 @@ public final class DurableRuntime implements AutoCloseable {
             context = context(activeCall, lease, frame, policy);
             if (frame.turn().cancellationRequested() || startupControl.cancellationRequested()) {
                 if (frame.tools().stream().allMatch(t -> t.result().state().terminal()))
-                    adapter(frame.definition()).settle(context, TurnStatus.CANCELLED, null);
+                    harness.settle(context, TurnStatus.CANCELLED, null);
                 return;
             }
             if (recoveryStopped(frame.turn())) {
@@ -1131,8 +1172,12 @@ public final class DurableRuntime implements AutoCloseable {
                     && (wait.deadline() == 0 || wait.deadline() > frame.now())
                     && frame.signals().stream().noneMatch(signal -> wait.matches(signal.key())))
                 return;
+            if (policy.hasModelLimits() && !features.modelAccounting())
+                throw new DurableException(
+                        DurableException.Code.INVALID,
+                        "Turn limits require model accounting by the Harness adapter");
             activeCall.invoking = true;
-            adapter(frame.definition()).execute(context);
+            harness.execute(context);
             activeCall.invoking = false;
             failures.remove(key);
         } catch (Exception error) {
@@ -1284,6 +1329,10 @@ public final class DurableRuntime implements AutoCloseable {
                     dispatchBatch(lease, batches.get(group), batchExecutor, activeCall);
                 continue;
             }
+            if (stopping
+                    && tool.dispatchAttempted()
+                    && executor instanceof BatchDispatchExecutor batchExecutor
+                    && batchExecutor.dispatchCancellation(lease, request)) continue;
             var current = backend.turn(lease.thread(), lease.turnId());
             if (current.status() == TurnStatus.PAUSING) return false;
             boolean cancel = current.cancellationRequested() || recoveryStopped(current);

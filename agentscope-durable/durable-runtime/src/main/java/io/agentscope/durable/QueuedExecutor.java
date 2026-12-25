@@ -263,6 +263,23 @@ public final class QueuedExecutor implements Executor {
         return cancel(request, true);
     }
 
+    /** Called for a dispatched tool of a stopping Turn. A null command needs no new send. */
+    public Command stageCancellation(Lease lease, ExecutionRequest request) {
+        key(request);
+        var command = ExecutionMessages.command(Kind.CANCEL, request);
+        ExecutionMessages.validate(command);
+        return backend.stageExecutionCancellation(
+                lease,
+                request,
+                tx -> {
+                    var state = read(tx, request.executionId());
+                    if (state == null)
+                        throw failure(DurableException.Code.NOT_FOUND, "Queued execution missing");
+                    same(state, request);
+                    return cancel(tx, state, command, true).command();
+                });
+    }
+
     private Cancellation cancel(ExecutionRequest request, boolean publishNow) {
         var command = ExecutionMessages.command(Kind.CANCEL, request);
         ExecutionMessages.validate(command);
@@ -272,16 +289,20 @@ public final class QueuedExecutor implements Executor {
                     var state = read(tx, request.executionId());
                     if (state == null) state = create(request);
                     else same(state, request);
-                    boolean send = false;
-                    if (!state.cancelled) {
-                        state.cancelled = true;
-                        send = publishNow && !state.result.state().terminal();
-                        state.nextCancelAt =
-                                send ? Math.addExact(tx.now(), publicationLeaseMillis) : 0;
-                        save(tx, state);
-                    }
-                    return new Cancellation(state.result, send ? command : null);
+                    return cancel(tx, state, command, publishNow);
                 });
+    }
+
+    private Cancellation cancel(
+            RecordStore.Transaction tx, State state, Command command, boolean publishNow) {
+        boolean send = false;
+        if (!state.cancelled) {
+            state.cancelled = true;
+            send = publishNow && !state.result.state().terminal();
+            state.nextCancelAt = send ? Math.addExact(tx.now(), publicationLeaseMillis) : 0;
+            save(tx, state);
+        }
+        return new Cancellation(state.result, send ? command : null);
     }
 
     private static State create(ExecutionRequest request) {

@@ -68,7 +68,7 @@ runtime.start();
 Run two replicas in a test environment and choose a [tool that requires approval](/dev/en/docs/durable/features/tool-execution#approvals-and-execution-hooks).
 
 1. Submit a request and record its Session, Thread, and Turn identifiers. Wait for the Turn to enter `WAITING` and check that the approval request is visible.
-2. Stop the replica that requested approval. On the other replica, call `runtime.getSession(key).getThread(threadId).getTurn(turnId)` and use `turn.pendingInteractions()` to confirm that the same approval is pending.
+2. Stop the replica that requested approval. On the other replica, call `runtime.getSession(key).getThread(threadId).getTurn(turnId)` and use `turn.answerableInteractions()` to confirm that the same approval is pending.
 3. Have an authorized user [answer that approval](/dev/en/docs/durable/features/interruption-recovery#answer-an-approval-in-an-authorized-handler) through the remaining replica. Verify that the original Turn resumes and returns a result with no additional user request on the Thread.
 
 Reading a Turn only retrieves progress. A running Runtime takes over automatically. See the [deployment configuration reference](/dev/en/docs/durable/deployment/sse-and-mq#rolling-updates-and-troubleshooting) for rolling updates and troubleshooting.

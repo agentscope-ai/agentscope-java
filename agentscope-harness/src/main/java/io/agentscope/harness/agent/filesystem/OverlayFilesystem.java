@@ -310,6 +310,11 @@ public class OverlayFilesystem implements AbstractFilesystem {
     }
 
     @Override
+    public boolean requiresLegacyFilesystemReplay() {
+        return upper.requiresLegacyFilesystemReplay() || lower.requiresLegacyFilesystemReplay();
+    }
+
+    @Override
     public FileDownloadResponse downloadFile(
             RuntimeContext runtimeContext, String path, OutputStream sink) {
         if (upper.exists(runtimeContext, path)) {
