@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.state;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -25,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.util.JsonException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -450,6 +452,87 @@ class JsonFileAgentStateStoreTest {
                 Named.of("clearAllSessions", s -> s.clearAllSessions().block()));
     }
 
+    @ParameterizedTest(name = "valid prefix: {0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("Should not persist a session after its first list save fails to serialize")
+    void failedFirstListSaveLeavesSessionAbsent(boolean validPrefix, @TempDir Path tempDir)
+            throws IOException {
+        JsonFileAgentStateStore store = new JsonFileAgentStateStore(tempDir);
+        TestState value = new TestState("valid", 1);
+        List<State> failed =
+                validPrefix
+                        ? List.of(value, new UnserializableState())
+                        : List.of(new UnserializableState());
+        assertFalse(store.exists("alice", "first"));
+
+        assertThrows(JsonException.class, () -> store.save("alice", "first", "items", failed));
+
+        JsonFileAgentStateStore reopened = new JsonFileAgentStateStore(tempDir);
+        assertAll(
+                () -> assertFalse(reopened.exists("alice", "first")),
+                () -> assertEquals(Set.of(), reopened.listSessionIds("alice")),
+                () -> assertFalse(Files.exists(reopened.getSessionDir("alice", "first"))),
+                () ->
+                        assertEquals(
+                                List.of(),
+                                reopened.getList("alice", "first", "items", TestState.class)));
+        assertNoTmpFiles(tempDir);
+
+        // A later successful save may still create the session normally.
+        reopened.save("alice", "first", "items", List.of(value));
+        assertTrue(store.exists("alice", "first"));
+        assertEquals(Set.of("first"), store.listSessionIds("alice"));
+        assertEquals(List.of(value), store.getList("alice", "first", "items", TestState.class));
+    }
+
+    @Test
+    @DisplayName("Should persist a successful first empty list save")
+    void firstEmptyListSavePersistsSession(@TempDir Path tempDir) {
+        JsonFileAgentStateStore store = new JsonFileAgentStateStore(tempDir);
+        store.save("alice", "first", "items", List.of());
+
+        JsonFileAgentStateStore reopened = new JsonFileAgentStateStore(tempDir);
+        assertTrue(reopened.exists("alice", "first"));
+        assertEquals(Set.of("first"), reopened.listSessionIds("alice"));
+        assertEquals(List.of(), reopened.getList("alice", "first", "items", TestState.class));
+        assertTrue(
+                Files.isRegularFile(
+                        reopened.getSessionDir("alice", "first").resolve("items.hash")));
+
+        TestState value = new TestState("valid", 1);
+        reopened.save("alice", "first", "items", List.of(value));
+        assertEquals(List.of(value), store.getList("alice", "first", "items", TestState.class));
+    }
+
+    @Test
+    @DisplayName("Should keep other keys in an existing session when its first list save fails")
+    void failedFirstListSaveKeepsExistingState(@TempDir Path tempDir) throws IOException {
+        JsonFileAgentStateStore store = new JsonFileAgentStateStore(tempDir);
+        TestState value = new TestState("existing", 1);
+        store.save("alice", "first", "other", value);
+        Path session = store.getSessionDir("alice", "first");
+        byte[] before = Files.readAllBytes(session.resolve("other.json"));
+
+        assertThrows(
+                JsonException.class,
+                () ->
+                        store.save(
+                                "alice",
+                                "first",
+                                "items",
+                                List.<State>of(value, new UnserializableState())));
+
+        JsonFileAgentStateStore reopened = new JsonFileAgentStateStore(tempDir);
+        assertTrue(reopened.exists("alice", "first"));
+        assertEquals(Set.of("first"), reopened.listSessionIds("alice"));
+        assertEquals(Optional.of(value), reopened.get("alice", "first", "other", TestState.class));
+        assertEquals(List.of(), reopened.getList("alice", "first", "items", TestState.class));
+        assertArrayEquals(before, Files.readAllBytes(session.resolve("other.json")));
+        assertFalse(Files.exists(session.resolve("items.jsonl")));
+        assertFalse(Files.exists(session.resolve("items.hash")));
+        assertNoTmpFiles(tempDir);
+    }
+
     @Test
     @DisplayName("Should leave the list untouched when an appended item fails to serialize")
     void failedAppendLeavesListUntouched(@TempDir Path tempDir) throws IOException {
@@ -492,7 +575,9 @@ class JsonFileAgentStateStoreTest {
         List<TestState> saved = List.of(new TestState("a", 1), new TestState("b", 2));
         store.save(null, "session1", "memory_messages", saved);
         Path listFile = findListFile(tempDir);
+        Path hashFile = listFile.resolveSibling("memory_messages.hash");
         byte[] before = Files.readAllBytes(listFile);
+        byte[] hashBefore = Files.readAllBytes(hashFile);
 
         // The first item differs, so this rewrites the list and fails after the tmp file
         // already holds that item.
@@ -506,6 +591,7 @@ class JsonFileAgentStateStoreTest {
                                 List.<State>of(new TestState("x", 9), new UnserializableState())));
 
         assertArrayEquals(before, Files.readAllBytes(listFile));
+        assertArrayEquals(hashBefore, Files.readAllBytes(hashFile));
         assertEquals(saved, store.getList(null, "session1", "memory_messages", TestState.class));
         assertNoTmpFiles(tempDir);
     }
