@@ -710,33 +710,42 @@ class ConversationCompactorTest {
                 Map.of("openai.response.incomplete_reason", "max_output_tokens"));
     }
 
-    /** Verifies that an "incomplete" summary without the output-limit cause stays accepted. */
+    /** Verifies that an explicitly incomplete summary cannot replace earlier messages. */
     @Test
-    void compactIfNeeded_acceptsIncompleteSummaryWithoutOutputLimitCause() {
-        Model noCause = scriptedSummary("INCOMPLETE_OK_SUMMARY", "incomplete", Map.of());
-        Model filtered =
-                scriptedSummary(
-                        "FILTERED_OK_SUMMARY",
-                        "incomplete",
-                        Map.of("openai.response.incomplete_reason", "content_filter"));
+    void compactIfNeeded_rejectsIncompleteSummaryWithoutOutputLimitCause() {
+        assertSummaryRejected("INCOMPLETE_SUMMARY", "incomplete", Map.of());
+        assertSummaryRejected(
+                "FILTERED_SUMMARY",
+                "incomplete",
+                Map.of("openai.response.incomplete_reason", "content_filter"));
+    }
 
-        for (Model model : List.of(noCause, filtered)) {
-            ConversationCompactor compactor =
-                    new ConversationCompactor(model, new MemoryFlushManager(null, null));
-            List<Msg> compacted =
-                    compactor
-                            .compactIfNeeded(
-                                    mock(RuntimeContext.class),
-                                    compactableMessages(),
-                                    config(true),
-                                    "agent",
-                                    "s")
-                            .block()
-                            .orElseThrow();
-            assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, compacted.get(0).getName());
-            assertEquals(
-                    List.of("TAIL_1", "TAIL_2"), texts(compacted.subList(1, compacted.size())));
-        }
+    /** Verifies that an explicit content-filter stop is also rejected. */
+    @Test
+    void compactIfNeeded_rejectsDirectContentFilterSummary() {
+        assertSummaryRejected("FILTERED_SUMMARY", "content_filter", Map.of());
+        assertSummaryRejected("FILTERED_SUMMARY", "CONTENT_FILTER", Map.of());
+    }
+
+    /** Verifies that providers which omit the finish reason keep working as before. */
+    @Test
+    void compactIfNeeded_acceptsSummaryWithoutFinishReason() {
+        Model model = scriptedSummary("VALID_SUMMARY", null);
+        ConversationCompactor compactor =
+                new ConversationCompactor(model, new MemoryFlushManager(null, null));
+        List<Msg> compacted =
+                compactor
+                        .compactIfNeeded(
+                                mock(RuntimeContext.class),
+                                compactableMessages(),
+                                config(true),
+                                "agent",
+                                "s")
+                        .block()
+                        .orElseThrow();
+        assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, compacted.get(0).getName());
+        assertTrue(text(compacted.get(0)).contains("VALID_SUMMARY"));
+        assertEquals(List.of("TAIL_1", "TAIL_2"), texts(compacted.subList(1, compacted.size())));
     }
 
     /** Verifies that summary output containing tool calls is rejected as a summary. */

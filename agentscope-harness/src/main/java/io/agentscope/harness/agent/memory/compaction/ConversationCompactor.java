@@ -693,6 +693,12 @@ public class ConversationCompactor {
                 log.warn("Rejected summary: output stopped at the provider token limit");
                 return Optional.empty();
             }
+            if ("incomplete".equalsIgnoreCase(finishReason)
+                    || "content_filter".equalsIgnoreCase(finishReason)) {
+                log.warn(
+                        "Rejected summary: provider reported incomplete output ({})", finishReason);
+                return Optional.empty();
+            }
             if (sawToolUse) {
                 log.warn("Rejected summary: model returned tool calls");
                 return Optional.empty();
