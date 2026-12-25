@@ -221,6 +221,49 @@ public final class MessageUtils {
     }
 
     /**
+     * Returns the IDs of tool calls that already have a matching tool result in the given
+     * messages, i.e. the calls this conversation has already consumed.
+     *
+     * @param messages the conversation messages
+     * @return the resolved tool-call IDs
+     */
+    public static Set<String> resolvedToolUseIds(List<Msg> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return Set.of();
+        }
+        return messages.stream()
+                .filter(Objects::nonNull)
+                .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                .map(ToolResultBlock::getId)
+                .collect(Collectors.toSet());
+    }
+
+    /**
+     * Returns the tool results in {@code msgs} that the conversation in {@code context} has not
+     * already consumed. Callers that resend the full transcript (for example AG-UI clients)
+     * include results from earlier turns; those are history, not a new reply to the pending
+     * tool calls, so they must not take part in pending-result validation. Results whose IDs
+     * are unknown to the context are kept, so forged or duplicate IDs are still rejected by
+     * the caller's validation.
+     *
+     * @param msgs the caller-supplied messages
+     * @param context the conversation context built so far
+     * @return the newly provided tool results, in message order
+     */
+    public static List<ToolResultBlock> newlyProvidedToolResults(
+            List<Msg> msgs, List<Msg> context) {
+        if (msgs == null || msgs.isEmpty()) {
+            return List.of();
+        }
+        Set<String> alreadyResolved = resolvedToolUseIds(context);
+        return msgs.stream()
+                .filter(Objects::nonNull)
+                .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                .filter(result -> !alreadyResolved.contains(result.getId()))
+                .toList();
+    }
+
+    /**
      * Returns whether the message contains any tool-call blocks.
      *
      * @param message the message to inspect
