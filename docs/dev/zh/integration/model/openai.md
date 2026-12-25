@@ -40,7 +40,7 @@ OpenAIChatModel model = OpenAIChatModel.builder()
     .build();
 ```
 
-收到 `[DONE]` 帧，或所有请求的候选项都有结束原因且 HTTP 响应体结束时，流式调用才成功完成。提前结束会报告模型调用失败，Durable 可按已有策略恢复。
+收到 `[DONE]` 帧，或所有请求的候选项都有结束原因且 HTTP 响应体结束时，流式调用才成功完成。例如，通过 `additionalBodyParam("n", 2)` 请求两个候选项时，如果没有收到结束帧，两个候选项都必须给出结束原因。提前结束会报告模型调用失败，Durable 可按已有策略恢复。
 
 AgentScope Core 自带 Reactor Netty 作为默认 HTTP 传输。OpenAI 通过它非阻塞读取模型流。传输对 10 秒内无入站数据的 HTTP/2 连接进行 PING 探测，并设置首段和分段间隔超时。每行流式数据支持最多 4 MiB 的 UTF-8 内容。连接层默认每次只发一个 POST。模型层默认只尝试一次，提高尝试上限后只对 HTTP 429 重试。Durable 可按自身恢复策略和预算处理断连、超时和 5xx。
 
