@@ -37,8 +37,9 @@ import java.util.Map;
  * <p>Binary payloads survive a JSON persistence round-trip: Jackson serialises {@code byte[]} as
  * a Base64 {@code String}, and on deserialization into {@code Map<String, Object>} the value comes
  * back as a {@code String} rather than a {@code byte[]}. The helpers bridge that gap by treating
- * a {@code byte[]} and its Base64 {@code String} encoding as equal, so a message rebuilt from
- * storage compares equal to the message that was originally saved.
+ * a {@code byte[]} and its canonical Base64 {@code String} encoding as equal, so a message rebuilt
+ * from storage compares equal to the message that was originally saved. Binary arrays are not
+ * equal to boxed or other numeric arrays, which have a different JSON representation.
  */
 final class ValueEquality {
 
@@ -54,6 +55,17 @@ final class ValueEquality {
         if (left == null || right == null) {
             return false;
         }
+        // Match binary values before generic array comparison. A byte[] uses the canonical
+        // Base64 string for hashing, unlike arrays serialized as JSON number sequences.
+        if (left instanceof byte[] leftBytes) {
+            return right instanceof byte[] rightBytes
+                    ? Arrays.equals(leftBytes, rightBytes)
+                    : right instanceof String rightStr
+                            && bytesEqualBase64String(leftBytes, rightStr);
+        }
+        if (right instanceof byte[] rightBytes) {
+            return left instanceof String leftStr && bytesEqualBase64String(rightBytes, leftStr);
+        }
         if (left.getClass().isArray() && right.getClass().isArray()) {
             int length = Array.getLength(left);
             if (length != Array.getLength(right)) {
@@ -65,14 +77,6 @@ final class ValueEquality {
                 }
             }
             return true;
-        }
-        // Jackson serialises byte[] as a Base64 String; after a JSON round-trip the value
-        // comes back as a String, so bridge the two forms here.
-        if (left instanceof byte[] leftBytes && right instanceof String rightStr) {
-            return bytesEqualBase64String(leftBytes, rightStr);
-        }
-        if (left instanceof String leftStr && right instanceof byte[] rightBytes) {
-            return bytesEqualBase64String(rightBytes, leftStr);
         }
         if (left instanceof Map<?, ?> leftMap && right instanceof Map<?, ?> rightMap) {
             return mapsEqual(leftMap, rightMap);
@@ -151,14 +155,8 @@ final class ValueEquality {
         return true;
     }
 
-    /** Decodes the string as Base64 and compares the result to the byte array. */
+    /** Compares the exact canonical encoding used by both JSON persistence and hashing. */
     private static boolean bytesEqualBase64String(byte[] bytes, String str) {
-        byte[] decoded;
-        try {
-            decoded = Base64.getDecoder().decode(str);
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
-        return Arrays.equals(bytes, decoded);
+        return Base64.getEncoder().encodeToString(bytes).equals(str);
     }
 }
