@@ -622,6 +622,13 @@
                 <artifactId>agentscope-extensions-skill-postgresql-repository</artifactId>
                 <version>${project.version}</version>
             </dependency>
+
+            <!-- AgentScope Public Registry Hub Clients -->
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-extensions-hub</artifactId>
+                <version>${project.version}</version>
+            </dependency>
         </dependencies>
     </dependencyManagement>
 
