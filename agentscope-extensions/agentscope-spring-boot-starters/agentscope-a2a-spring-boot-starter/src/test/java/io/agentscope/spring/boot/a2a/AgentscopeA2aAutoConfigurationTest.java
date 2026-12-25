@@ -29,6 +29,7 @@ import io.agentscope.spring.boot.a2a.controller.AgentCardController;
 import io.agentscope.spring.boot.a2a.listener.ServerReadyListener;
 import io.agentscope.spring.boot.a2a.properties.A2aAgentCardProperties;
 import io.agentscope.spring.boot.a2a.properties.A2aCommonProperties;
+import io.agentscope.spring.boot.a2a.properties.JSONRPCProperties;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
@@ -96,6 +97,51 @@ class AgentscopeA2aAutoConfigurationTest {
                         context -> {
                             assertThat(context).doesNotHaveBean(AgentScopeA2aServer.class);
                             assertThat(context).doesNotHaveBean(AgentCardController.class);
+                            assertThat(context).doesNotHaveBean(A2aJsonRpcController.class);
+                        });
+    }
+
+    @Test
+    void shouldFailWhenAllTransportsAreDisabled() {
+        contextRunner
+                .withPropertyValues("agentscope.a2a.server.transports.jsonrpc.enabled=false")
+                .run(
+                        context ->
+                                assertThat(context.getStartupFailure())
+                                        .hasRootCauseInstanceOf(IllegalStateException.class)
+                                        .hasRootCauseMessage(
+                                                "No A2A server transports are enabled. Enable at"
+                                                        + " least one transport or set"
+                                                        + " agentscope.a2a.server.enabled=false."));
+    }
+
+    @Test
+    void shouldNotCreateJsonRpcControllerWhenDisabledWithCustomServer() {
+        AgentScopeA2aServer server = mock(AgentScopeA2aServer.class);
+        contextRunner
+                .withBean(AgentScopeA2aServer.class, () -> server)
+                .withPropertyValues("agentscope.a2a.server.transports.jsonrpc.enabled=false")
+                .run(
+                        context -> {
+                            assertThat(context).hasNotFailed();
+                            assertThat(context.getBean(JSONRPCProperties.class).isEnabled())
+                                    .isFalse();
+                            assertThat(context.getBean(AgentScopeA2aServer.class)).isSameAs(server);
+                            assertThat(context).hasSingleBean(AgentCardController.class);
+                            assertThat(context).doesNotHaveBean(A2aJsonRpcController.class);
+                        });
+    }
+
+    @Test
+    void shouldAllowServerAndJsonRpcToBeDisabledTogether() {
+        contextRunner
+                .withPropertyValues(
+                        "agentscope.a2a.server.enabled=false",
+                        "agentscope.a2a.server.transports.jsonrpc.enabled=false")
+                .run(
+                        context -> {
+                            assertThat(context).hasNotFailed();
+                            assertThat(context).doesNotHaveBean(AgentScopeA2aServer.class);
                             assertThat(context).doesNotHaveBean(A2aJsonRpcController.class);
                         });
     }

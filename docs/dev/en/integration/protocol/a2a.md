@@ -107,4 +107,8 @@ server.postEndpointReady();   // call after the web server is listening — trig
 
 ## Spring Boot Starter
 
-If you're on Spring Boot, prefer `agentscope-spring-boot-starter-a2a-server` — it auto-configures the server and controller. See [Quickstart](/dev/en/docs/quickstart).
+If you're on Spring Boot, prefer `agentscope-a2a-spring-boot-starter` — it auto-configures the server and controller. See [Quickstart](/dev/en/docs/quickstart).
+
+JSON-RPC is enabled by default. Set `agentscope.a2a.server.transports.jsonrpc.enabled=false` to disable the auto-configured JSON-RPC controller, including when you provide your own `AgentScopeA2aServer` bean.
+
+The auto-configured server requires at least one enabled transport. If all transports are disabled, startup fails with a configuration error instead of restoring the default JSON-RPC transport. To disable A2A server auto-configuration entirely, set `agentscope.a2a.server.enabled=false`.

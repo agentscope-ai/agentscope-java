@@ -107,4 +107,8 @@ server.postEndpointReady();   // Web 服务监听端口后再调用，触发注�
 
 ## Spring Boot Starter
 
-如果你使用 Spring Boot，建议直接引入 `agentscope-spring-boot-starter-a2a-server`，自动装配上述 server 和控制器，详见[快速开始](/dev/zh/docs/quickstart)。
+如果你使用 Spring Boot，建议直接引入 `agentscope-a2a-spring-boot-starter`，自动装配上述 server 和控制器，详见[快速开始](/dev/zh/docs/quickstart)。
+
+JSON-RPC 默认启用。设置 `agentscope.a2a.server.transports.jsonrpc.enabled=false` 可关闭自动装配的 JSON-RPC 控制器；即使应用自行提供 `AgentScopeA2aServer` Bean，该开关也会生效。
+
+自动装配的服务至少需要一个启用的 transport。如果所有 transport 均被禁用，应用会在启动时报告配置错误，不会重新启用默认的 JSON-RPC transport。如需关闭整个 A2A Server 自动装配，请设置 `agentscope.a2a.server.enabled=false`。
