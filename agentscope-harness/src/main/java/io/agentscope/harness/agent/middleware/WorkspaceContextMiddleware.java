@@ -299,9 +299,12 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                                 "session_state",
                                 HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
                                 false,
-                                buildSessionStateSection(rc)),
+                                buildTurnDateSection()),
                         new ContextItem("memory", "workspace:MEMORY.md", memoryContent),
-                        new ContextItem("knowledge", "workspace:knowledge", knowledgeBlock),
+                        new ContextItem(
+                                "knowledge",
+                                HarnessContextBuilder.KNOWLEDGE_SOURCE_ID,
+                                knowledgeBlock),
                         new ContextItem(
                                 "additional", "workspace:additional-files", additionalBlock)));
     }
@@ -598,20 +601,10 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                 && detectLocalUpper(fs) == null;
     }
 
-    /**
-     * Per-call session facts. The context compiler renders them in the leading system message;
-     * ordinary runtime data retains its existing data channel.
-     */
-    private String buildSessionStateSection(RuntimeContext rc) {
+    /** Keep the store key in RuntimeContext so it cannot split the model's shared prefix. */
+    private static String buildTurnDateSection() {
         String today = LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE MMM d, yyyy"));
-        StringBuilder sb = new StringBuilder();
-        if (rc != null && rc.getSessionId() != null) {
-            sb.append("AgentStateStore session id: ").append(rc.getSessionId()).append('\n');
-        }
-        sb.append("Today's date: ")
-                .append(today)
-                .append(" (resolved at the start of this conversation turn)\n");
-        return sb.toString();
+        return "Today's date: " + today + " (resolved at the start of this conversation turn)\n";
     }
 
     private static String indentByTwo(String text) {

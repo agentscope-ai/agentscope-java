@@ -1381,4 +1381,25 @@ class E2bEnvdProcessClientTest {
         state.setSandboxId("test-sandbox");
         return state;
     }
+
+    @Test
+    void failedExecPreservesTruncation() throws Exception {
+        byte[] stdout = new byte[512 * 1024 + 1];
+        java.util.Arrays.fill(stdout, (byte) 'x');
+        byte[] body =
+                concatFrames(
+                        connectFrame(
+                                responseJson(
+                                        Base64.getEncoder().encodeToString(stdout), null, null)),
+                        connectFrame(endEventJson(7, null)),
+                        endStreamFrame("{}"));
+        E2bEnvdProcessClient client = clientWithBody(options(E2bCodec.JSON), body);
+
+        SandboxException.ExecException exception =
+                assertThrows(
+                        SandboxException.ExecException.class,
+                        () -> client.runShell(state(), "/workspace", "large command", 30));
+
+        assertTrue(exception.isTruncated());
+    }
 }

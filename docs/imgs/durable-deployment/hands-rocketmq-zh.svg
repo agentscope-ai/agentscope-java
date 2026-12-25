@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="436" viewBox="0 0 1200 436" role="img" aria-labelledby="title desc" lang="zh">
+  <title id="title">通过 RocketMQ 交接工具调用</title>
+  <desc id="desc">Brain 内嵌 DurableRuntime。Brain 通过命令和控制 Topic 发起或取消工具执行，Hands 通过更新 Topic 返回状态和结果。</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .zone { fill: #ebf6f3; stroke: #75b3a9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    .inset { fill: #22796f; stroke: #64b3a9 }
+    .neutral { fill: #f0f5f8; stroke: #a1baca }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="436" fill="#f9fbfc"/>
+
+  <!-- Brain and Hands -->
+  <rect x="20" y="18" width="270" height="250" rx="17" class="group"/>
+  <rect x="910" y="18" width="270" height="250" rx="17" class="zone"/>
+  <text x="155" y="51" class="heading blue">Brain · 应用实例</text>
+  <text x="1045" y="51" class="heading green">Hands · 工具实例</text>
+  <rect x="38" y="82" width="234" height="165" rx="12" class="panel"/>
+  <rect x="928" y="82" width="234" height="165" rx="12" class="worker"/>
+  <text x="155" y="124" class="title">DurableRuntime</text>
+  <text x="155" y="168" class="note blue">调度 Turn · 派发工具</text>
+  <text x="155" y="203" class="note blue">保存并应用结果</text>
+  <text x="1045" y="124" class="title">Hands Worker</text>
+  <text x="1045" y="168" class="note green">受理命令 · 执行工具</text>
+  <text x="1045" y="203" class="note green">跟踪并回传结果</text>
+
+  <!-- Tool transport -->
+  <rect x="445" y="18" width="310" height="250" rx="17" class="accent"/>
+  <text x="600" y="51" class="heading white">RocketMQ</text>
+  <rect x="464" y="81" width="272" height="44" rx="8" class="inset"/>
+  <text x="600" y="103" class="title white">命令 Topic</text>
+  <path d="M274 103H443" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="358" y="85" class="label blue">派发命令</text>
+  <path d="M757 103H926" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="842" y="85" class="label blue">工具命令</text>
+  <rect x="464" y="143" width="272" height="44" rx="8" class="inset"/>
+  <text x="600" y="165" class="title white">控制 Topic</text>
+  <path d="M274 165H443" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="358" y="147" class="label blue">请求取消</text>
+  <path d="M757 165H926" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="842" y="147" class="label blue">取消命令</text>
+  <rect x="464" y="205" width="272" height="44" rx="8" class="inset"/>
+  <text x="600" y="227" class="title white">更新 Topic</text>
+  <path d="M443 227H274" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="358" y="209" class="label green">接收更新</text>
+  <path d="M926 227H757" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="842" y="209" class="label green">状态与结果</text>
+
+  <!-- Persisted on each side -->
+  <rect x="20" y="332" width="1160" height="86" rx="15" class="neutral"/>
+  <rect x="40" y="346" width="388" height="58" rx="12" class="panel"/>
+  <text x="234" y="375" class="title">Turn 记录 · 租约 · 检查点</text>
+  <rect x="772" y="346" width="388" height="58" rx="12" class="worker"/>
+  <text x="966" y="375" class="title">工具账本 · 作业号 · 待发结果</text>
+  <text x="600" y="374" class="heading">PostgreSQL</text>
+  <path d="M155 270V330" class="wire" stroke="#305e7e" marker-end="url(#blue)" marker-start="url(#blue)"/>
+  <path d="M1045 270V330" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="174" y="298" class="label blue" style="text-anchor: start">读写任务进度</text>
+  <text x="1026" y="298" class="label green" style="text-anchor: end">读写执行记录</text>
+  <text x="600" y="299" class="label green">命令与结果沿用同一 executionId</text>
+</svg>
