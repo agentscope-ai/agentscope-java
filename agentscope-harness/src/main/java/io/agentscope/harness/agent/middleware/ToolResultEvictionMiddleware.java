@@ -22,6 +22,7 @@ import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.AgentTool;
@@ -165,6 +166,22 @@ public class ToolResultEvictionMiddleware implements HarnessRuntimeMiddleware {
         return names;
     }
 
+    /** Uses the same policy for completion hints, without modifying active agent history. */
+    String prepareBackgroundResult(
+            Agent agent, RuntimeContext ctx, ToolUseBlock call, String fullText) {
+        if (fullText.length() <= config.getMaxResultChars()) return fullText;
+        ToolResultBlock result =
+                ToolResultBlock.text(fullText).withIdAndName(call.getId(), call.getName());
+        String scope =
+                "background/"
+                        + contentHash(Objects.requireNonNullElse(ctx.getUserId(), ""))
+                        + "/"
+                        + contentHash(ctx.getSessionId())
+                        + "/";
+        String placeholder = maybeEvict(result, agent.getName(), ctx, neverEvict(agent), scope);
+        return placeholder == null ? fullText : extractText(withPlaceholder(result, placeholder));
+    }
+
     private EvictionResult evictMessages(
             List<Msg> messages,
             String agentName,
@@ -212,7 +229,7 @@ public class ToolResultEvictionMiddleware implements HarnessRuntimeMiddleware {
                 ToolResultFingerprint original = fingerprint(tr);
                 String placeholder = replacements.get(original);
                 if (placeholder == null) {
-                    placeholder = maybeEvict(tr, agentName, rc, neverEvict);
+                    placeholder = maybeEvict(tr, agentName, rc, neverEvict, "");
                     if (placeholder != null) {
                         replacements.put(original, placeholder);
                     }
@@ -246,7 +263,8 @@ public class ToolResultEvictionMiddleware implements HarnessRuntimeMiddleware {
             ToolResultBlock toolResult,
             String agentName,
             RuntimeContext rc,
-            Set<String> neverEvict) {
+            Set<String> neverEvict,
+            String scope) {
         String toolName = toolResult.getName();
         if (toolName != null && neverEvict.contains(toolName)) {
             return null;
@@ -257,7 +275,7 @@ public class ToolResultEvictionMiddleware implements HarnessRuntimeMiddleware {
         }
         String toolCallId = toolResult.getId();
         try {
-            String evictionPath = buildEvictionPath(agentName, toolCallId, fullText);
+            String evictionPath = buildEvictionPath(agentName, toolCallId, fullText, scope);
             WriteResult writeResult = filesystem.write(rc, evictionPath, fullText);
             if (!writeResult.isSuccess()) {
                 log.warn(
@@ -322,14 +340,15 @@ public class ToolResultEvictionMiddleware implements HarnessRuntimeMiddleware {
         return sb.toString();
     }
 
-    private String buildEvictionPath(String agentName, String toolCallId, String fullText) {
+    private String buildEvictionPath(
+            String agentName, String toolCallId, String fullText, String scope) {
         String base = config.getEvictionPath();
         while (base.endsWith("/")) {
             base = base.substring(0, base.length() - 1);
         }
         String safeAgent = agentName.replaceAll("[^a-zA-Z0-9_-]", "_");
         String safeId = toolCallId.replaceAll("[^a-zA-Z0-9_-]", "_");
-        return base + "/" + safeAgent + "/" + safeId + "-" + contentHash(fullText);
+        return base + "/" + safeAgent + "/" + scope + safeId + "-" + contentHash(fullText);
     }
 
     private String contentHash(String content) {
