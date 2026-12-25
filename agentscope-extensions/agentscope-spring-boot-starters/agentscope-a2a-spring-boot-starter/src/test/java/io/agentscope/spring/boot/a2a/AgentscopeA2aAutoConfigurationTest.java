@@ -26,6 +26,7 @@ import io.agentscope.core.a2a.server.executor.runner.AgentRunner;
 import io.agentscope.core.a2a.server.request.AgentScopeA2aRequestHandler;
 import io.agentscope.spring.boot.a2a.controller.A2aJsonRpcController;
 import io.agentscope.spring.boot.a2a.controller.AgentCardController;
+import io.agentscope.spring.boot.a2a.controller.NamedAgentController;
 import io.agentscope.spring.boot.a2a.listener.ServerReadyListener;
 import io.agentscope.spring.boot.a2a.properties.A2aAgentCardProperties;
 import io.agentscope.spring.boot.a2a.properties.A2aCommonProperties;
@@ -263,6 +264,51 @@ class AgentscopeA2aAutoConfigurationTest {
                     context.publishEvent(event);
                     verify(mockServer).postEndpointReady();
                 });
+    }
+
+    @Test
+    void namedServersRegisterOnceAndCloseWithTheirContext() {
+        var orders = mock(AgentScopeA2aServer.class);
+        var billing = mock(AgentScopeA2aServer.class);
+        new WebApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(AgentscopeA2aAutoConfiguration.class))
+                .withBean("orders", AgentScopeA2aServer.class, () -> orders)
+                .withBean("billing", AgentScopeA2aServer.class, () -> billing)
+                .withBean(
+                        NamedAgentController.class,
+                        () ->
+                                new NamedAgentController(
+                                        Map.of("orders", orders, "billing", billing)))
+                .run(
+                        context -> {
+                            assertThat(context).doesNotHaveBean(AgentCardController.class);
+                            assertThat(context).doesNotHaveBean(A2aJsonRpcController.class);
+                            assertThat(context).doesNotHaveBean(ServerReadyListener.class);
+                            context.publishEvent(
+                                    new ApplicationReadyEvent(
+                                            mock(SpringApplication.class),
+                                            null,
+                                            context.getSourceApplicationContext(
+                                                    ConfigurableWebApplicationContext.class),
+                                            Duration.ZERO));
+                            verify(orders).postEndpointReady();
+                            verify(billing).postEndpointReady();
+                        });
+        verify(orders).close();
+        verify(billing).close();
+    }
+
+    @Test
+    void namedRoutesRequireDistinctServersAndValidSegments() {
+        var server = mock(AgentScopeA2aServer.class);
+        Assertions.assertThrows(
+                IllegalArgumentException.class, () -> new NamedAgentController(Map.of()));
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> new NamedAgentController(Map.of("a/b", server)));
+        Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> new NamedAgentController(Map.of("a", server, "b", server)));
     }
 
     @Test

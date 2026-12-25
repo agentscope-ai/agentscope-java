@@ -47,11 +47,10 @@ Msg result = remote.call(new UserMessage("Translate to English: 你好")).block(
 ```java
 import io.agentscope.core.a2a.agent.card.WellKnownAgentCardResolver;
 
-WellKnownAgentCardResolver resolver = new WellKnownAgentCardResolver(
-    "http://127.0.0.1:8080",
-    "/.well-known/agent-card.json",
-    Map.of()
-);
+WellKnownAgentCardResolver resolver = WellKnownAgentCardResolver.builder()
+    .baseUrl("http://127.0.0.1:8080")
+    .relativeCardPath("/.well-known/agent-card.json")
+    .build();
 
 A2aAgent remote = A2aAgent.builder()
     .name("remote")
@@ -104,6 +103,56 @@ server.postEndpointReady();   // call after the web server is listening — trig
 - `TaskStore` / `QueueManager`: task and event queue stores; in-memory by default, swap for persistent versions in production.
 - `PushNotificationConfigStore` / `PushNotificationSender`: outbound notifications.
 - `AgentRegistry`: register `AgentCard` to an external registry such as Nacos (see [Nacos](/dev/en/integration/infrastructure/nacos)).
+
+## Multiple agents in one Spring Boot service
+
+With `agentscope-a2a-spring-boot-starter`, register a `NamedAgentController` bean to replace the single-agent endpoints with named routes. This example uses two application-provided `AgentRunner` beans, `orderRunner` and `billingRunner`, on port 8080.
+
+```java
+import io.agentscope.core.a2a.server.AgentScopeA2aServer;
+import io.agentscope.core.a2a.server.executor.runner.AgentRunner;
+import io.agentscope.core.a2a.server.transport.DeploymentProperties;
+import io.agentscope.spring.boot.a2a.controller.NamedAgentController;
+import java.util.Map;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration(proxyBeanMethods = false)
+class AgentRoutes {
+    @Bean
+    AgentScopeA2aServer orders(@Qualifier("orderRunner") AgentRunner runner) {
+        return server("orders", runner);
+    }
+
+    @Bean
+    AgentScopeA2aServer billing(@Qualifier("billingRunner") AgentRunner runner) {
+        return server("billing", runner);
+    }
+
+    private AgentScopeA2aServer server(String name, AgentRunner runner) {
+        return AgentScopeA2aServer.builder(runner)
+                .deploymentProperties(new DeploymentProperties(
+                        "127.0.0.1", 8080, "/agents/" + name))
+                .build();
+    }
+
+    @Bean
+    NamedAgentController routes(@Qualifier("orders") AgentScopeA2aServer orders,
+                                @Qualifier("billing") AgentScopeA2aServer billing) {
+        return new NamedAgentController(Map.of("orders", orders, "billing", billing));
+    }
+}
+```
+
+The controller publishes only the mapped servers. Each has its own default task store. Spring invokes registration when the application is ready and closes each server bean on shutdown.
+
+| Agent | Discovery (GET) | JSON-RPC and streaming (POST) |
+| --- | --- | --- |
+| Orders | `/agents/orders/.well-known/agent-card.json` | `/agents/orders` |
+| Billing | `/agents/billing/.well-known/agent-card.json` | `/agents/billing` |
+
+Use letters, digits, underscores and hyphens for route names. Unknown routes return HTTP 404. Set the host, port and path in `DeploymentProperties` to the address clients can reach, including any context path. For the orders client, use `.relativeCardPath("/agents/orders/.well-known/agent-card.json")` on the resolver builder above. The client sends calls to the URL advertised in that card.
 
 ## Spring Boot Starter
 
