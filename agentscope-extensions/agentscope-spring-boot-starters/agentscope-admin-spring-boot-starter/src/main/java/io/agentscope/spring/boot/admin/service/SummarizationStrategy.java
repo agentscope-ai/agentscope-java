@@ -36,7 +36,9 @@ public interface SummarizationStrategy {
      * @param existingSummary the prior summary, or empty string when none
      * @param messagesToFold the messages currently in the agent context — typically everything
      *     except the last {@code keepLastMessages} that the caller will retain verbatim
-     * @return the new summary text
+     * @return the new summary text; an empty completion or blank text means no new summary
+     *     was produced. A failure may be signaled as an error. In either case the caller
+     *     preserves the current conversation and summary.
      */
     Mono<String> summarize(Model model, String existingSummary, List<Msg> messagesToFold);
 }
