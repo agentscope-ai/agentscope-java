@@ -29,6 +29,10 @@ Per-call saves use the exact caller identity used for loading. Session IDs conta
 | `MysqlAgentStateStore` | `agentscope-extensions-mysql` | [Existing database infrastructure](/v2/en/integration/distributed/mysql) |
 | `OssAgentStateStore` | `agentscope-extensions-oss` | [Alibaba Cloud ecosystem](/v2/en/integration/distributed/oss) |
 
+## Replacing a stored list
+
+`AgentStateStore.save(userId, sessionId, key, values)` takes the complete list. In MySQL and PostgreSQL, saving an empty list clears the stored items for that key. Skip the call if you want to keep the current list.
+
 ## File-store concurrency
 
 `JsonFileAgentStateStore` uses unique temporary siblings with cleanup and a bounded set of 256 JVM-wide lock stripes selected by the normalized absolute session-directory hash, shared across store instances and root aliases. Reads, saves and deletions for one session are serialized; distinct sessions may also serialize on a hash collision. This is not a cross-process lock: one process must own each session. Use a database-backed store for shared multi-process sessions.
