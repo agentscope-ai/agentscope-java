@@ -112,7 +112,7 @@ ModelConfig modelConfig = DashScopeModelConfig.builder()
 AgentConfig agentConfig = AgentConfig.builder()
     .name("MyScheduledAgent")  // Agent 名称（将作为 JobHandler 名称）
     .modelConfig(modelConfig)
-    .sysPrompt("You are a helpful assistant")  // Agent 的功能描述以及业务执行流程定义
+    .sysPrompt("You are a helpful assistant")  // 可选。不需要系统提示词时可省略或传入空字符串。
     .build();
 
 // 【方式二】使用 RuntimeAgentConfig（阶段性方案）
