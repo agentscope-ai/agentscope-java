@@ -328,6 +328,12 @@ DashScopeChatModel model =
                 .build();
 ```
 
+`preserveThinking` 有三种状态，与 `enableThinking` 相互独立：`true` 回放思考历史并发送 `preserve_thinking=true`；`false` 不回放，但明确发送 `preserve_thinking=false`；默认 `null` 既不回放也不发送 `preserve_thinking`，服务端默认值仍取决于具体模型。
+
+开启回放后，每条历史 assistant 消息中非空的 `ThinkingBlock` 会按原顺序拼接（不额外添加分隔符），通过 `reasoning_content` 字段回传，回放内容计入输入 Token 并计费。仅对官方文档声明支持接收思考历史的模型开启（如 `qwen4-max`、`qwen3.8-max`）。不要与 `thinking_display=summarized`（可通过 additional body params 设置）组合使用：加密思考密文不会被保留，回放摘要会违反 API 契约。
+
+自动回放仅作用于模型内部创建的默认 `DashScopeChatFormatter`。如果通过 `formatter(...)` 显式传入 formatter，则由该 formatter 自行负责历史回放：`new DashScopeChatFormatter()` 即使搭配 builder 的 `preserveThinking(true)` 也不回放，而 `new DashScopeChatFormatter(true)` 即使不配 builder 参数也会回放（如需请求同时携带 `preserve_thinking=true`，还需在 builder 上设置 `preserveThinking(true)`）。
+
 </Tab>
 
 
