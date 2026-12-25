@@ -727,6 +727,56 @@ class ConversationCompactorTest {
         assertSummaryRejected("FILTERED_SUMMARY", "CONTENT_FILTER", Map.of());
     }
 
+    /**
+     * Verifies that rejecting an incomplete summary keeps lightweight reductions instead of
+     * replacing the conversation with partial text.
+     */
+    @Test
+    void compactIfNeeded_keepsLightweightReductionsWhenSummaryIsIncomplete() {
+        Model model = scriptedSummary("PARTIAL_SUMMARY", "incomplete", Map.of());
+        ConversationCompactor compactor =
+                new ConversationCompactor(model, new MemoryFlushManager(null, null));
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .triggerTokens(1)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .truncateArgs(null)
+                        .prune(
+                                CompactionConfig.PruneConfig.builder()
+                                        .protectTokens(0)
+                                        .minimumTokens(1)
+                                        .maxOutputChars(10)
+                                        .excludedTools(Set.of())
+                                        .build())
+                        .build();
+        List<Msg> input =
+                List.of(
+                        padded("M1"),
+                        padded("M2"),
+                        toolResult("bash", "x".repeat(100_000)),
+                        message("TAIL_1"));
+
+        List<Msg> kept =
+                compactor
+                        .compactIfNeeded(mock(RuntimeContext.class), input, config, "agent", "s")
+                        .block()
+                        .orElseThrow();
+
+        assertTrue(
+                kept.stream()
+                        .noneMatch(
+                                msg ->
+                                        ConversationCompactor.SUMMARY_MSG_NAME.equals(
+                                                msg.getName())));
+        assertEquals(4, kept.size());
+        assertTrue(text(kept.get(0)).startsWith("M1"));
+        assertTrue(text(kept.get(1)).startsWith("M2"));
+        assertEquals("TAIL_1", text(kept.get(3)));
+        assertTrue(TokenCounterUtil.calculateToken(kept) < TokenCounterUtil.calculateToken(input));
+    }
+
     /** Verifies that providers which omit the finish reason keep working as before. */
     @Test
     void compactIfNeeded_acceptsSummaryWithoutFinishReason() {

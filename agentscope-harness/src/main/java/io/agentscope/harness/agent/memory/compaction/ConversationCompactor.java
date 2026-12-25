@@ -637,7 +637,8 @@ public class ConversationCompactor {
      * Summarizes the prefix and validates the output can replace history.
      *
      * <p>The summary is rejected when the model emitted tool calls, stopped at an output-token
-     * limit, or produced no text. A missing or unrecognized finish reason is accepted so
+     * limit, reported an incomplete or content-filtered response, or produced no text. A missing
+     * or unrecognized finish reason is accepted so
      * providers that do not report one keep working. Rejection yields {@code Optional.empty()}
      * rather than an error, so already-successful lightweight reductions still apply.
      */
