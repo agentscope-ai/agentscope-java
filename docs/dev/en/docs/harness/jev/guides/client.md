@@ -3,7 +3,7 @@ title: "Create a client and request typed decisions"
 zh_link: /dev/zh/docs/harness/jev/guides/client
 ---
 
-Use `JevClient` for structured decisions returning probabilities, choices or scores. The generation model you configure still writes the user's answer.
+Use `JevClient` for structured decisions returning probabilities, choices, scores or bounding boxes. The generation model you configure still writes the user's answer.
 
 ## Add the dependency
 
@@ -49,11 +49,47 @@ The returned number is not refund status and does not change business records. F
 
 In reactive services return or compose the `Mono`; do not subscribe twice just to log the result. Keep shared state unchanged until completion. Add multiple `.question(...)` calls with distinct IDs to the same builder for multiple judgments.
 
+## Check a screenshot and locate a button
+
+Jev 1.13 and 1.14 accept images for yes/no, choice and score questions. Use Jev 1.14 for [Box questions](https://docs.typesafe.ai/primitives/box). These features are experimental. The following example reuses the client above and reads a local PNG in a method that can throw `IOException`.
+
+```java
+byte[] bytes = java.nio.file.Files.readAllBytes(java.nio.file.Path.of("screen.png"));
+String ref = java.util.UUID.randomUUID().toString();
+SystemOneRequest vision = SystemOneRequest.builder()
+    .model("jev-1.14.0")
+    .state(Map.of("screen", ref))
+    .asset(ref, ImageAsset.fromBytes("png", bytes))
+    .question("visible", new NoulQuestion("Is the Save button visible in the screenshot?", null))
+    .question("location", new BoxQuestion("Locate the Save button in the screenshot"))
+    .build();
+Map<String, Answer> answers = client.systemOneBlocking(vision).answers();
+NoulAnswer visible = (NoulAnswer) answers.get("visible");
+BoxAnswer location = (BoxAnswer) answers.get("location");
+System.out.println(visible.noul());
+System.out.println(location.box());
+System.out.println(location.confidence());
+```
+
+A Box answer can contain coordinates even when the button is absent. Check the separate presence probability before using the box. Multiply `left` and `right` by the image width and `top` and `bottom` by its height to get pixel coordinates.
+
+Attach each image once and include its unique reference in the state, instructions or criteria. The client sends PNG or JPEG files as Base64 in the top-level `assets` field and adds `TypeSafe-Danger-Zone-Images: true` only for requests with images. Prepare the file according to [TypeSafe's image limits](https://docs.typesafe.ai/images#limits) before sending. The client does not resize images. Use `JevClient` for these requests. The text-only `JevTextBackend` rejects them.
+
 ## Configuration and errors
 
 The default endpoint is `https://api.typesafe.ai`, model `jev-latest`, and per-request timeout five seconds. Without an explicit key the client tries `TYPESAFE_API_KEY`, then `JEV_API_KEY`. Setting a key does not enable middleware.
 
 The client posts to `/v1/systemone` and retries HTTP 429, 529 and 5xx with configured backoff. Nonretryable errors, exhausted retries and invalid responses throw `JevException`. Validation covers the question set, answer types, distributions and score grades. Never invent success for a missing answer.
+
+To talk to a compatible gateway or inner provider, set a custom endpoint path; it replaces `/v1/systemone` and is appended to the base URL. If the base URL ends with `/v1` and the path starts with `/v1/`, the version prefix is not repeated:
+
+```java
+var client = JevClient.builder()
+    .apiKey(System.getenv("TYPESAFE_API_KEY"))
+    .baseUrl("https://inner.example.com")
+    .endpointPath("/v1/decisions")
+    .build();
+```
 
 An HTTP timeout differs from the total budget for a logical decision. [JevExecution](/dev/en/docs/harness/jev/guides/harness-runtime), the Judge or the component bounds batches, retries and backoff together. Cancellation stops the local subscription; transport behavior determines whether the remote request is interrupted.
 
@@ -78,7 +114,7 @@ agentscope:
       initial-backoff: 500ms
 ```
 
-Customize the builder with a `JevClientBuilderCustomizer` bean. The starter configures the client; register each Harness capability and select its mode explicitly.
+Customize the builder with a `JevClientBuilderCustomizer` bean. Set `endpoint-path` to a custom path such as `/v1/decisions` to replace the default `/v1/systemone`. The starter configures the client; register each Harness capability and select its mode explicitly.
 
 ## Compare a text model on the same questions
 

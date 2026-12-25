@@ -233,7 +233,7 @@ class E2bVolumeMountTest {
 
     @Test
     void recreateCarriesMounts() throws Exception {
-        server.enqueue(new MockResponse().setResponseCode(500).setBody("connect failed"));
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("sandbox expired"));
         server.enqueue(
                 new MockResponse()
                         .setResponseCode(200)
@@ -308,6 +308,7 @@ class E2bVolumeMountTest {
                 script.contains("'--exclude=./my data'"),
                 "exclude with spaces must be shell-quoted, got: " + script);
         String extract = (String) m.invoke(sandbox, false, "/tmp/ws.tar", "/home/user");
+        assertTrue(extract.contains("-xpf "), "extract must preserve archive modes: " + extract);
         assertTrue(
                 extract.contains("'--exclude=./my data'"),
                 "volume excludes must apply to the -xf branch too, got: " + extract);

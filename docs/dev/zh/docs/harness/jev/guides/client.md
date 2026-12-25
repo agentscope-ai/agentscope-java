@@ -3,7 +3,7 @@ title: "创建客户端与发起类型化判断"
 en_link: /dev/en/docs/harness/jev/guides/client
 ---
 
-使用 `JevClient` 调用结构化判断接口。它返回概率、选择或评分；生成用户回答仍由你配置的生成模型完成。
+使用 `JevClient` 调用结构化判断接口。它返回概率、选择、评分或目标位置。你配置的生成模型仍负责撰写回答。
 
 ## 添加依赖
 
@@ -49,11 +49,47 @@ System.out.println("记录支持回答的概率：" + answer.noul());
 
 在响应式服务中返回或组合 `Mono`，避免为了记录结果重复订阅。共享 state 在请求完成前不要修改。需要多个判断时，在同一个 builder 上按不同 ID 添加 `.question(...)`。
 
+## 判断截图中是否有按钮并定位
+
+Jev 1.13 和 1.14 都支持根据图片做是非判断、单选和评分。[目标定位（Box）](https://docs.typesafe.ai/primitives/box)需要 Jev 1.14。这些功能仍在实验阶段。下面的示例复用上面的客户端，从本地读取 PNG 文件，所在方法需处理或声明 `IOException`。
+
+```java
+byte[] bytes = java.nio.file.Files.readAllBytes(java.nio.file.Path.of("screen.png"));
+String ref = java.util.UUID.randomUUID().toString();
+SystemOneRequest vision = SystemOneRequest.builder()
+    .model("jev-1.14.0")
+    .state(Map.of("screen", ref))
+    .asset(ref, ImageAsset.fromBytes("png", bytes))
+    .question("visible", new NoulQuestion("截图中能看到保存按钮吗？", null))
+    .question("location", new BoxQuestion("定位截图中的保存按钮"))
+    .build();
+Map<String, Answer> answers = client.systemOneBlocking(vision).answers();
+NoulAnswer visible = (NoulAnswer) answers.get("visible");
+BoxAnswer location = (BoxAnswer) answers.get("location");
+System.out.println(visible.noul());
+System.out.println(location.box());
+System.out.println(location.confidence());
+```
+
+即使截图中没有保存按钮，模型也可能返回一个框。使用坐标前，先根据是非题返回的概率判断按钮是否存在。将 `left`、`right` 乘以图片宽度，将 `top`、`bottom` 乘以图片高度，就能得到像素坐标。
+
+每张图片只需添加一次，在状态、问题说明或判断标准里引用对应的唯一标识。客户端将 PNG 或 JPEG 文件编码为 Base64，放入请求最外层的 `assets` 字段，仅在有图片时添加 `TypeSafe-Danger-Zone-Images: true` 请求头。客户端不会自动缩放图片，请先按 [TypeSafe 图片限制](https://docs.typesafe.ai/images#limits)准备文件。请使用 `JevClient` 发送图片，纯文本适配器 `JevTextBackend` 会拒绝此类请求。
+
 ## 配置与错误
 
 默认端点为 `https://api.typesafe.ai`，默认模型为 `jev-latest`，单次请求超时 5 秒。没有显式 key 时，依次读取 `TYPESAFE_API_KEY`、`JEV_API_KEY`。存在密钥不会自动启用中间件。
 
 客户端向 `/v1/systemone` 发请求，对 HTTP 429、529 和 5xx 按策略退避重试；非重试错误、重试耗尽和响应校验失败抛出 `JevException`。它检查题目集合、答案类型、概率分布和 Score 等级。应用不应从缺失答案中补造成功结果。
+
+对接兼容网关或内部服务时，可设置自定义端点路径替换 `/v1/systemone`，路径会拼接在 base URL 之后。若 base URL 以 `/v1` 结尾且路径以 `/v1/` 开头，则不会重复版本前缀：
+
+```java
+var client = JevClient.builder()
+    .apiKey(System.getenv("TYPESAFE_API_KEY"))
+    .baseUrl("https://inner.example.com")
+    .endpointPath("/v1/decisions")
+    .build();
+```
 
 单次 HTTP 超时与一次逻辑判断的总预算不同。多批次、重试和退避的总上限由 [JevExecution](/dev/zh/docs/harness/jev/guides/harness-runtime)、Judge 或对应组件设置。取消可以停止本地订阅，远端请求是否中断取决于传输实现。
 
@@ -78,7 +114,7 @@ agentscope:
       initial-backoff: 500ms
 ```
 
-可用 `JevClientBuilderCustomizer` bean 定制构建器。Starter 配置客户端；具体 Harness 能力仍需显式注册和设置模式。
+可用 `JevClientBuilderCustomizer` bean 定制构建器。设置 `endpoint-path`（如 `/v1/decisions`）可替换默认的 `/v1/systemone`。Starter 配置客户端；具体 Harness 能力仍需显式注册和设置模式。
 
 ## 使用文本模型做同题对照
 

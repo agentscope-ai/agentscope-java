@@ -21,14 +21,20 @@ import io.agentscope.harness.agent.sandbox.layout.WorkspaceProjectionEntry;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
@@ -120,12 +126,21 @@ public final class WorkspaceProjectionApplier {
                 String rel = file.getKey();
                 Path src = file.getValue();
                 byte[] content = Files.readAllBytes(src);
+                // The backend extracts the payload with tar, so this is the permission the
+                // file ends up with inside the sandbox: a 0755 script has to arrive
+                // executable, otherwise ./run.sh fails with "Permission denied".
+                int mode = TarFileModes.modeOf(src);
 
-                digest.update(rel.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                digest.update(rel.getBytes(StandardCharsets.UTF_8));
                 digest.update((byte) 0);
+                // The mode takes part in the hash: a chmod that leaves the bytes alone must
+                // still re-project, or the sandbox keeps serving the previous permissions.
+                digest.update((byte) (mode >>> 8));
+                digest.update((byte) mode);
                 digest.update(content);
 
                 TarArchiveEntry entry = new TarArchiveEntry(rel);
+                entry.setMode(mode);
                 entry.setSize(content.length);
                 tar.putArchiveEntry(entry);
                 tar.write(content);
@@ -158,31 +173,117 @@ public final class WorkspaceProjectionApplier {
                 continue;
             }
             Path sourceRoot = Path.of(entry.getSourceRoot()).toAbsolutePath().normalize();
+            if (!Files.exists(sourceRoot) || isRuntimeDirectory(sourceRoot.getFileName())) {
+                continue;
+            }
+            Path realSourceRoot = sourceRoot.toRealPath();
+            if (isJournalTree(realSourceRoot)) {
+                continue;
+            }
             for (String root : entry.getIncludeRoots()) {
                 if (root == null || root.isBlank()) {
                     continue;
                 }
                 Path resolved = sourceRoot.resolve(root).normalize();
-                if (!resolved.startsWith(sourceRoot) || !Files.exists(resolved)) {
+                if (!resolved.startsWith(sourceRoot)
+                        || containsRuntimeDirectory(sourceRoot.relativize(resolved))
+                        || !Files.exists(resolved)) {
+                    continue;
+                }
+                // Native Thread journals belong to the host even when a projected directory
+                // contains a caller's workspace namespace.
+                if (isRuntimeTarget(realSourceRoot, resolved)) {
                     continue;
                 }
                 if (Files.isRegularFile(resolved)) {
                     files.put(normalizePath(root), resolved);
-                } else if (Files.isDirectory(resolved)) {
-                    try (var walk = Files.walk(resolved)) {
-                        walk.filter(Files::isRegularFile)
-                                .forEach(
-                                        p -> {
-                                            String rel =
-                                                    normalizePath(
-                                                            sourceRoot.relativize(p).toString());
-                                            files.put(rel, p);
-                                        });
-                    }
+                } else if (Files.isDirectory(resolved, LinkOption.NOFOLLOW_LINKS)) {
+                    collectDirectory(sourceRoot, realSourceRoot, resolved, files);
                 }
             }
         }
         return files;
+    }
+
+    private static void collectDirectory(
+            Path sourceRoot, Path realSourceRoot, Path directory, Map<String, Path> files)
+            throws IOException {
+        boolean windows = directory.getFileSystem().getSeparator().equals("\\");
+        // Preserve depth-first visit order without one open directory or Java frame per level.
+        var stack = new ArrayDeque<Iterator<Path>>();
+        stack.push(directoryEntries(directory));
+        while (!stack.isEmpty()) {
+            var entries = stack.peek();
+            if (!entries.hasNext()) {
+                stack.pop();
+                continue;
+            }
+            Path child = entries.next();
+            if (isRuntimeDirectory(child.getFileName())) {
+                continue;
+            }
+            var attrs =
+                    Files.readAttributes(
+                            child, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attrs.isDirectory()) {
+                // Windows junctions may be reported as ordinary directories.
+                if (!windows || !isRuntimeTarget(realSourceRoot, child)) {
+                    stack.push(directoryEntries(child));
+                }
+            } else if (attrs.isRegularFile()
+                    || (attrs.isSymbolicLink()
+                            && Files.isRegularFile(child)
+                            && !isRuntimeTarget(realSourceRoot, child))) {
+                files.put(normalizePath(sourceRoot.relativize(child).toString()), child);
+            }
+        }
+    }
+
+    private static Iterator<Path> directoryEntries(Path directory) throws IOException {
+        var paths = new ArrayList<Path>();
+        try (var entries = Files.newDirectoryStream(directory)) {
+            entries.forEach(paths::add);
+        } catch (DirectoryIteratorException traversalFailure) {
+            throw traversalFailure.getCause();
+        }
+        return paths.iterator();
+    }
+
+    private static boolean isJournalTree(Path path) {
+        // The runtime root itself, POSIX agent objects, and the Windows SQLite database.
+        Path previous = null;
+        for (Path segment : path) {
+            if (isRuntimeDirectory(previous)) {
+                String name = segment.toString().toLowerCase(Locale.ROOT);
+                if (name.equals("agents")
+                        || name.equals("journal.sqlite3")
+                        || name.startsWith("journal.sqlite3-")) {
+                    return true;
+                }
+            }
+            previous = segment;
+        }
+        return isRuntimeDirectory(previous);
+    }
+
+    private static boolean isRuntimeTarget(Path realSourceRoot, Path path) throws IOException {
+        Path realPath = path.toRealPath();
+        return realPath.startsWith(realSourceRoot)
+                ? containsRuntimeDirectory(realSourceRoot.relativize(realPath))
+                : containsRuntimeDirectory(realPath);
+    }
+
+    private static boolean containsRuntimeDirectory(Path path) {
+        for (Path segment : path) {
+            if (isRuntimeDirectory(segment)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isRuntimeDirectory(Path segment) {
+        return segment != null && ".agentscope-runtime".equalsIgnoreCase(segment.toString());
     }
 
     private static String normalizePath(String path) {
@@ -200,7 +301,7 @@ public final class WorkspaceProjectionApplier {
     /**
      * Projection result used at sandbox start.
      *
-     * @param hash deterministic hash over projected file paths and bytes
+     * @param hash deterministic hash over projected file paths, modes and bytes
      * @param tarBytes tar archive containing projected files
      * @param fileCount number of projected files
      * @param paths workspace-relative POSIX paths of the projected files; the sandbox keeps
@@ -215,7 +316,7 @@ public final class WorkspaceProjectionApplier {
          * recorded path list defaults to empty (nothing revocable). Prefer the canonical
          * constructor.
          *
-         * @param hash deterministic hash over projected file paths and bytes
+         * @param hash deterministic hash over projected file paths, modes and bytes
          * @param tarBytes tar archive containing projected files
          * @param fileCount number of projected files
          */

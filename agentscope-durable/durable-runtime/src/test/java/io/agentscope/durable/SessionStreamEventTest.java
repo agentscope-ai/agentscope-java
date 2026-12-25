@@ -30,10 +30,21 @@ import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.EventPage;
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.Snapshot;
+import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.DurableTypes.TurnStatus;
+import io.agentscope.durable.DurableTypes.TurnView;
 import io.agentscope.durable.EventStreamOptions.EventDeltaType;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SessionStreamEventTest {
     private final SessionKey session = new SessionKey("tenant", "session");
@@ -84,7 +95,7 @@ class SessionStreamEventTest {
         var liveEvents = mock(LiveEvents.class);
         when(handle.liveEvents()).thenReturn(liveEvents);
         when(handle.listEvents(eq(EventFilter.all()), eq(null), eq(100)))
-                .thenReturn(new EventPage(List.of(), "0", "0"));
+                .thenReturn(new EventPage(List.of(), "0", "0", "0", "0"));
 
         try (var ignored =
                 new SessionEventStream(handle, EventFilter.all(), EventStreamOptions.defaults())) {
@@ -92,11 +103,205 @@ class SessionStreamEventTest {
         }
     }
 
+    @Test
+    void streamsAndSubscriptionsRejectOtherSessionsOnTheSameLiveTransport() throws Exception {
+        var handle = mock(DurableSession.class);
+        var transport = LiveEvents.local();
+        when(handle.liveEvents()).thenReturn(transport);
+        when(handle.key()).thenReturn(session);
+        when(handle.wakeups()).thenReturn(Wakeups.none());
+        var filter = EventFilter.all();
+        when(handle.listEvents(eq(filter), any(), eq(100)))
+                .thenReturn(new EventPage(List.of(), "0", "0", "0", "0"));
+        var executor = Executors.newSingleThreadScheduledExecutor();
+        var push = new LinkedBlockingQueue<SessionStreamEvent>();
+        var pulled = new ArrayList<LiveEvent>();
+        var options = EventStreamOptions.builder().deltas(EventDeltaType.MESSAGE).build();
+        try (var stream = new SessionEventStream(handle, filter, options);
+                var subscription =
+                        new SessionEventSubscription(
+                                handle,
+                                filter,
+                                options,
+                                push::add,
+                                error -> {},
+                                executor,
+                                Duration.ofMillis(10),
+                                Duration.ofMillis(10),
+                                closed -> {})) {
+            subscription.start();
+            var data = Map.of("messageId", "m1", "blockId", "b1", "text", "example");
+            transport.publish(live(new SessionKey("other", "session"), "message.delta", data));
+            transport.publish(live(new SessionKey("tenant", "different"), "message.delta", data));
+            var local = live("message.delta", data);
+            transport.publish(local);
+            stream.transferTo(
+                    new SessionEventStream.Sink() {
+                        @Override
+                        public void accept(DurableTypes.PublicEvent event) {}
+
+                        @Override
+                        public void live(LiveEvent event) {
+                            pulled.add(event);
+                        }
+                    },
+                    Duration.ofMillis(20));
+            assertEquals(List.of(local), pulled);
+            assertEquals(SessionStreamEvent.from(local), push.poll(3, TimeUnit.SECONDS));
+            assertTrue(push.isEmpty());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void snapshotSuppressesPreviewsForCommittedMessagesAndFinishedTurns(boolean subscription)
+            throws Exception {
+        var handle = mock(DurableSession.class);
+        var transport = LiveEvents.local();
+        var filter = EventFilter.all();
+        when(handle.liveEvents()).thenReturn(transport);
+        when(handle.key()).thenReturn(session);
+        when(handle.wakeups()).thenReturn(Wakeups.none());
+        var snapshot =
+                new Snapshot(
+                        session,
+                        List.of(
+                                new TurnView(
+                                        new ThreadKey(session, "main"),
+                                        "turn-finished",
+                                        TurnStatus.SUCCEEDED,
+                                        1,
+                                        1,
+                                        "input",
+                                        false,
+                                        null,
+                                        null,
+                                        null,
+                                        null,
+                                        null)),
+                        DurableJson.value(
+                                Map.of(
+                                        "messages",
+                                        Map.of(
+                                                "complete",
+                                                Map.of(
+                                                        "messageId",
+                                                        "complete",
+                                                        "complete",
+                                                        true)))),
+                        "5",
+                        "snapshot-cursor");
+        var staleMessage =
+                live(
+                        "thinking.delta",
+                        Map.of("messageId", "complete", "blockId", "b", "text", "stale"));
+        var staleTurn =
+                new LiveEvent(
+                        "1",
+                        "late-turn",
+                        session,
+                        "main",
+                        "turn-finished",
+                        "run-1",
+                        "step-1",
+                        2,
+                        "message.delta",
+                        DurableJson.value(
+                                Map.of("messageId", "late", "blockId", "b", "text", "late")));
+        var current =
+                live(
+                        "message.delta",
+                        Map.of("messageId", "current", "blockId", "b", "text", "fresh"));
+        Runnable previews =
+                () -> {
+                    transport.publish(staleMessage);
+                    transport.publish(staleTurn);
+                    transport.publish(current);
+                };
+        when(handle.snapshot(filter))
+                .thenAnswer(
+                        call -> {
+                            if (!subscription) previews.run();
+                            return snapshot;
+                        });
+        when(handle.listEvents(eq(filter), eq(snapshot.cursor()), eq(100)))
+                .thenReturn(
+                        new EventPage(List.of(), snapshot.cursor(), snapshot.cursor(), "5", "5"));
+        var options =
+                EventStreamOptions.builder()
+                        .fromSnapshot()
+                        .deltas(EventDeltaType.MESSAGE, EventDeltaType.THINKING)
+                        .build();
+        var reset = new SessionStreamEvent.SnapshotReset(snapshot);
+        var expected = SessionStreamEvent.from(current);
+        if (subscription) {
+            var events = new LinkedBlockingQueue<SessionStreamEvent>();
+            var executor = Executors.newSingleThreadScheduledExecutor();
+            try (var stream =
+                    new SessionEventSubscription(
+                            handle,
+                            filter,
+                            options,
+                            event -> {
+                                events.add(event);
+                                if (event instanceof SessionStreamEvent.SnapshotReset)
+                                    previews.run();
+                            },
+                            error -> {},
+                            executor,
+                            Duration.ofMillis(10),
+                            Duration.ofMillis(10),
+                            closed -> {})) {
+                stream.start();
+                assertEquals(reset, events.poll(3, TimeUnit.SECONDS));
+                assertEquals(expected, events.poll(3, TimeUnit.SECONDS));
+                assertTrue(events.isEmpty());
+            } finally {
+                executor.shutdownNow();
+            }
+        } else {
+            var events = new ArrayList<SessionStreamEvent>();
+            try (var stream = new SessionEventStream(handle, filter, options)) {
+                stream.forEach(events::add, Duration.ofMillis(20));
+            }
+            assertEquals(List.of(reset, expected), events);
+        }
+    }
+
+    @Test
+    void slowStreamDropsOnlyExcessPreviews() {
+        var handle = mock(DurableSession.class);
+        var transport = LiveEvents.local();
+        when(handle.liveEvents()).thenReturn(transport);
+        when(handle.key()).thenReturn(session);
+        when(handle.wakeups()).thenReturn(Wakeups.none());
+        when(handle.listEvents(eq(EventFilter.all()), any(), eq(100)))
+                .thenReturn(new EventPage(List.of(), "0", "0", "0", "0"));
+        var options = EventStreamOptions.builder().deltas(EventDeltaType.MESSAGE).build();
+        var delivered = new ArrayList<SessionStreamEvent>();
+        try (var stream = new SessionEventStream(handle, EventFilter.all(), options)) {
+            for (int index = 0; index < EventStreamOptions.LIVE_BUFFER_CAPACITY + 10; index++) {
+                transport.publish(
+                        live(
+                                "message.delta",
+                                Map.of("messageId", "m1", "blockId", "b1", "text", "" + index)));
+            }
+            stream.forEach(delivered::add, Duration.ofMillis(20));
+        }
+        assertEquals(EventStreamOptions.LIVE_BUFFER_CAPACITY, delivered.size());
+    }
+
     private LiveEvent live(String type, Map<String, ?> data) {
+        return live(session, type, data);
+    }
+
+    private LiveEvent live(SessionKey scope, String type, Map<String, ?> data) {
         return new LiveEvent(
                 "1",
                 type + "-source",
-                session,
+                scope,
                 "main",
                 "turn-1",
                 "run-1",

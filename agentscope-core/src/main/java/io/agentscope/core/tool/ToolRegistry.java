@@ -31,6 +31,20 @@ class ToolRegistry {
 
     private final Map<String, RegisteredToolFunction> registeredTools = new ConcurrentHashMap<>();
 
+    // Execution placement belongs to the host registration name, including later refreshes.
+    private final Set<String> externalExecution = ConcurrentHashMap.newKeySet();
+
+    void routeExternally(String name) {
+        if (getTool(name) == null) throw new IllegalArgumentException("Unknown tool: " + name);
+        externalExecution.add(name);
+    }
+
+    boolean isExternal(AgentTool tool) {
+        return tool != null
+                && (tool instanceof ToolBase base && base.isExternalTool()
+                        || externalExecution.contains(tool.getName()));
+    }
+
     /** Maximum characters of a tool description quoted in a rejected-registration message. */
     private static final int MAX_DESCRIPTION_IN_MESSAGE = 120;
 
@@ -273,6 +287,7 @@ class ToolRegistry {
      * @param target The target registry to copy tools to
      */
     void copyTo(ToolRegistry target) {
+        target.externalExecution.addAll(externalExecution);
         registeredTools.forEach(
                 (toolName, registration) ->
                         target.registerTool(

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Durable Jobs</title>
+    <style>
+        :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+        body { margin: 2rem auto; padding: 0 1rem; max-width: 64rem; }
+        form, .actions { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }
+        label { display: grid; gap: .3rem; }
+        input, textarea, button { font: inherit; padding: .5rem; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { padding: .6rem .4rem; text-align: left; border-bottom: 1px solid GrayText; }
+        pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+        #status { min-height: 1.5em; }
+    </style>
+    <script type="module" src="./jobs.js"></script>
+</head>
+<body>
+    <h1>Durable Jobs</h1>
+    <form id="scope">
+        <label>Namespace <input name="namespace" required value="demo"></label>
+        <label>Session ID <input name="sessionId" required></label>
+        <label>Parent Thread <input name="threadId" required value="main"></label>
+        <button>Open</button>
+    </form>
+    <p id="status" role="status"></p>
+    <table>
+        <thead><tr><th scope="col">Job</th><th scope="col">Child status</th><th scope="col">Remote status</th></tr></thead>
+        <tbody id="jobs"></tbody>
+    </table>
+    <p><button id="more" hidden>Load more</button></p>
+    <section id="detail" aria-live="polite"></section>
+</body>
+</html>

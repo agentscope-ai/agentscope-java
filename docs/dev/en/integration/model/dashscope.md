@@ -59,4 +59,7 @@ Spring Boot applications can use the DashScope starter:
 </dependency>
 ```
 
+With a DashScope API key configured, the starter uses `qwen4-max` by default.
+Set `agentscope.dashscope.model-name` to choose a different model.
+
 Full builder options, formatters, credentials, and registry context details are covered in [Model](/dev/en/docs/building-blocks/model).

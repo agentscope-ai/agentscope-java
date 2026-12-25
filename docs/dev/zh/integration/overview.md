@@ -19,6 +19,8 @@ en_link: /dev/en/integration/overview
 | GLM | `agentscope-extensions-model-openai` | `glm:<model>` | `ZAI_API_KEY` / `GLM_API_KEY` / `ZHIPUAI_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/glm">GLM</a> |
 | Kimi | `agentscope-extensions-model-openai` | `kimi:<model>` | `MOONSHOT_API_KEY` / `KIMI_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/kimi">Kimi</a> |
 | MiniMax | `agentscope-extensions-model-openai` | `minimax:<model>` | `MINIMAX_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/minimax">MiniMax</a> |
+| SiliconFlow | `agentscope-extensions-model-openai` | `siliconflow:<model>` | `SILICONFLOW_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/siliconflow">SiliconFlow</a> |
+| OpenRouter | `agentscope-extensions-model-openai` | `openrouter:<model>` | `OPENROUTER_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/openrouter">OpenRouter</a> |
 | DashScope | `agentscope-extensions-model-dashscope` | `dashscope:<model>` / `qwen*` | `DASHSCOPE_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/dashscope">DashScope</a> |
 | Gemini | `agentscope-extensions-model-gemini` | `gemini:<model>` | `GEMINI_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/gemini">Gemini</a> |
 | Anthropic | `agentscope-extensions-model-anthropic` | `anthropic:<model>` | `ANTHROPIC_API_KEY` | <a class="reference internal" href="/dev/zh/integration/model/anthropic">Anthropic</a> |
@@ -31,6 +33,10 @@ en_link: /dev/en/integration/overview
 
 </Note>
 
+
+## 结构化决策
+
+[OpenAI Decisions](/dev/zh/integration/judge/openai-decisions) 通过独立 judge 客户端判断文本和图片，返回类型化的 predicate、choice 和 score 结果。
 
 ## 分布式存储（Distributed Store）
 
@@ -48,8 +54,9 @@ en_link: /dev/en/integration/overview
 - Docker — 内置默认，无需额外依赖
 - [Kubernetes](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-kubernetes`
 - [AgentRun（阿里云）](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-agentrun`
-- [Daytona](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-daytona`
+- [Daytona](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-daytona`（维护模式）
 - [E2B](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-e2b`
+- [OpenSandbox](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-opensandbox`
 
 ## 记忆（Memory）
 

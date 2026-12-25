@@ -53,9 +53,33 @@ agent.call(msg, RuntimeContext.builder()
     .isolationScope(IsolationScope.SESSION))
 ```
 
-`SESSION` 是天然并发安全（每个 session 自己一份）；`USER` / `AGENT` / `GLOBAL` 多副本部署时建议配并发互斥（见下面的"并发控制"）。
+不同 `SESSION` 使用不同的状态槽，但同一隔离键的并发调用仍需要串行化。此要求适用于所有隔离范围，尤其是保留运行中的沙箱时；请使用 execution guard 或外部协调（见下面的“并发控制”）。
 
 **USER 降级逻辑：** 当 `IsolationScope.USER` 生效（不管是默认还是显式设置），但 `RuntimeContext.userId` 缺失时，框架自动降级为按 `sessionId` 隔离。不需要额外处理 userId 为空的情况——沙箱会优雅降级。
+
+## 跨调用保留沙箱（以 E2B 为例）
+
+默认策略为 `SandboxReleasePolicy.DELETE`：每次框架管理的调用保存已配置的快照后销毁沙箱。
+支持保留的后端可以显式选择 `RETAIN`，跨调用复用仍在运行的实例。以 E2B 为例：
+
+```java
+E2bFilesystemSpec spec = new E2bFilesystemSpec()
+    .apiKey(System.getenv("E2B_API_KEY"))
+    .sandboxTimeoutSeconds(300)
+    .releasePolicy(SandboxReleasePolicy.RETAIN)
+    .snapshotSpec(new LocalSnapshotSpec("./sandbox-snapshots"));
+spec.isolationScope(IsolationScope.SESSION);
+```
+
+`RETAIN` 仍执行 `stop()` 并保存已配置的快照，只跳过每次调用后的销毁。下一次调用使用持久化的
+沙箱 ID 重新连接；显式 `sandbox.close()`、`sandbox.shutdown()` 或 `client.delete(sandbox)` 仍会销毁资源。
+
+- 同一隔离键只允许一个写入者，包括同一 `SESSION`；请配置 `executionGuard(...)` 或在外部串行化。
+- 使用持久化状态存储，并为后端配置有限的实例超时。状态记录丢失或隔离键改变时，SDK 不会自动发现
+  或回收实例；请在移除记录前显式删除不再使用的沙箱。
+- 实例过期后仍依赖快照恢复，`NoopSnapshotSpec` 无法恢复文件。
+- 启动失败只清理本轮新分配的资源；已保留实例留待重试，框架会持久化失效后的工作区元数据。
+- 显式传入 `externalSandboxState` 且没有隔离键时，调用方必须自行串行化调用、保存更新后的状态并负责删除。
 
 ## 跨调用恢复 = 快照
 
@@ -115,7 +139,7 @@ HarnessAgent.builder()
 
 ## 并发控制（多副本场景）
 
-`USER` / `AGENT` / `GLOBAL` 模式在多副本下，两个副本同时处理同一个用户的请求会都把状态写到同一个 slot，最后写入的为准。如果你不想这样，需要一把分布式锁。
+`USER` / `AGENT` / `GLOBAL` 模式在多副本下，两个副本同时处理同一「用户 + agent」的请求会都把状态写到同一个 slot，最后写入的为准。如果你不想这样，需要一把分布式锁。
 
 **推荐方式**：使用 `distributedStore(...)`，快照和执行锁都会自动注入：
 
@@ -154,7 +178,7 @@ mySandbox.start();
 
 SandboxContext callCtx = SandboxContext.builder()
     .client(dockerClient)
-    .externalSandbox(mySandbox)       // 框架在 call 结束时只 stop()，不 shutdown()
+    .externalSandbox(mySandbox)       // stop/快照保存与 shutdown 均由调用方负责
     .build();
 
 agent.call(msgs, RuntimeContext.builder()
@@ -234,7 +258,7 @@ agent-sandbox 后端不通过 `kubectl exec` 进容器，而是访问运行时�
 
 | 端点 | 语义 |
 |------|------|
-| `GET /capabilities` | 返回 `{"execute":{"timeout_seconds":true,"max_timeout_seconds":900,"cleanup_timeout_seconds":6}}`。执行上限为正整数秒，清理预算为非负整数秒。SDK 在提交命令前检查支持情况与请求时长；缺失或无效时拒绝执行，不静默忽略 timeout |
+| `GET /capabilities` | 返回 `{"execute":{"timeout_seconds":true,"max_timeout_seconds":900,"cleanup_timeout_seconds":6}}`。执行上限为正整数秒，清理预算为非负整数秒。返回 404 时使用旧执行协议；其他错误或无效能力声明会拒绝执行 |
 | `POST /execute`（body `{"command": "...", "timeout_seconds": 30}`） | **必须以 POSIX shell 语义解释 command**（等价 `sh -c`），返回 `{"stdout", "stderr", "exit_code"}`。Harness 发出的命令包含 `cd ... && (...)`、管道等 shell 结构 |
 | `POST /upload`（multipart，`filename` 为相对路径） | 写文件到文件 API 根目录下 |
 | `GET /download/{path}` | 按相对路径下载文件字节 |
@@ -242,9 +266,9 @@ agent-sandbox 后端不通过 `kubectl exec` 进容器，而是访问运行时�
 
 `timeout_seconds` 是正整数秒，期限覆盖排队、进程创建与执行和 stdout/stderr 排空。无效或不支持的值必须在进程启动前拒绝。到期后终止命令进程组，在声明的 `cleanup_timeout_seconds` 内完成清理，以退出码 `124` 返回此前收集到的输出。父 shell 退出后被子进程继承的输出管道也受同一期限约束；取消时同样清理进程组。自行创建新 session 的脱离进程不在进程组终止保证内。
 
-`execute` 工具默认 30 秒，直接调用 SDK `commands().run(command)` 默认 60 秒，都会显式发送生效时长。每次命令 POST 的 HTTP 等待预算为 **执行时长 + 运行时清理预算 + 连接器 `perAttemptTimeout`**，并发调用互不修改预算。命令 POST 之前的能力预检另用连接器 `perAttemptTimeout` 预算，上述公式不包含预检。各层 gateway/router 的请求与空闲时限须覆盖最大支持预算，或明确关闭相应限制；路由仍固定 180 秒时，300 秒命令仍无法通过该路由完成。
+`execute` 工具默认 30 秒，直接调用 SDK `commands().run(command)` 默认 60 秒，在运行时支持时都会显式发送生效时长。此时每次命令 POST 的 HTTP 等待预算为 **执行时长 + 运行时清理预算 + 连接器 `perAttemptTimeout`**，并发调用互不修改预算。命令 POST 之前的能力预检另用连接器 `perAttemptTimeout` 预算，上述公式不包含预检。各层 gateway/router 的请求与空闲时限须覆盖最大支持预算，或明确关闭相应限制；路由仍固定 180 秒时，300 秒命令仍无法通过该路由完成。
 
-先发布满足契约的运行时及路由设置，再接入此 SDK。缺少 capabilities 的旧镜像会在提交命令前被拒绝，包括工作区初始化与文件工具命令；尚未实现 timeout 语义时不能仅声明支持。开始尝试提交命令后的 HTTP 错误、等待超时或无效响应表示**执行结果未知**（Harness 退出码 `null` / outcome `UNKNOWN`），不表示进程执行超时已被终止。提交期间的传输失败保守标为 UNKNOWN，因为调用方无法证明服务端是否已接受请求。能力校验失败使用 `SandboxRequestException.RuntimeCapabilityException`，保留可用的原始 HTTP 状态；应用应将其视为运行时故障，即使状态为 400 或 404。已确认支持协议的运行时中，请求时长超过上限仍按普通 422 参数错误处理。工作区建目录同样检查命令退出码，失败后不能继续初始化、恢复或上传。命令 POST 不自动重试或跟随重定向；是否重试应先检查命令状态。
+能力接口返回 404 时，SDK 记录警告并使用旧请求 `{"command":"..."}`，HTTP 等待时间为请求超时加 30 秒，再加连接器 `perAttemptTimeout`（与现代预算中的传输余量一致）。该期限仅约束客户端等待，不能保证远端命令终止；404 也可能来自路由错误。其他能力检查错误或无效响应会拒绝执行。只有实际实现超时控制后才能声明支持。提交命令后的 HTTP 错误、等待超时或无效响应表示 **执行结果未知**（Harness 退出码 `null` / outcome `UNKNOWN`）；命令 POST 不自动重试或跟随重定向，重试前应检查命令状态。工作区建目录失败后不能继续初始化、恢复或上传。
 
 **文件 API 根目录必须与工作区根一致**（推荐都用 `/workspace`）。Harness 通过 `/upload` / `/download` 传输两类内容：工作区快照 tar 包（临时文件放在根目录下的 `.agentscope-tmp/`），以及 `write_file` / 文件下载涉及的单文件字节（路径在根目录之下时；Linux 对单个命令行参数有约 128 KiB 上限，走文件 API 的原生传输不受此限制）。根目录通过 `KubernetesSandboxClientOptions.fileApiBaseDir` 配置（默认 `/workspace`）；置空则退回 base64-over-exec 传输。
 

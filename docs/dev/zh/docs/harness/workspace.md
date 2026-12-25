@@ -94,7 +94,7 @@ en_link: /dev/en/docs/harness/workspace
 
 **唯一你真正需要写的是 `AGENTS.md`**（不写也能跑，只是少一段人格注入）。其他目录在你启用对应能力时自动出现：
 
-- 启用记忆压缩（`.compaction(...)`）→ `memory/` + `MEMORY.md`
+- 启用长期记忆（`.enableLongTermMemory()`）→ `memory/` + `MEMORY.md`（`.compaction(...)` 独立控制上下文压缩）
 - 放子 agent spec → `subagents/`
 - 装技能 → `skills/`
 - 启用 Plan Mode → `plans/`
@@ -151,13 +151,15 @@ env:
 - ...
 ```
 
+长期记忆**默认关闭**：调用 `enableLongTermMemory()` 才会注册 `memory_search` / `memory_get` / `memory_save`、运行 flush + 后台维护并注入 `MEMORY.md`。原生 Thread 工具（`thread_search` / `thread_history` / `thread_list`）与该开关无关。
+
 可关掉的子系统（生产很少用，调试或自管时有用）：
 
 | 方法 | 关掉的是 |
 |------|---------|
 | `disableWorkspaceContext()` | 工作区指令和参考材料加载（`AGENTS.md` / `MEMORY.md` / `knowledge/`） |
-| `disableMemoryHooks()` | 记忆 flush + 后台维护；同时去掉 Persistence 段里「对话结束自动抽取」的文案。与 `disableMemoryTools()` 一起用时，也不再注入 `HARNESS_CONTEXT` 中的 memory 材料（`MEMORY.md`） |
-| `disableMemoryTools()` | `memory_search` / `memory_get` / `memory_save` / `thread_search` 工具；同时去掉 Memory Recall 与依赖这些工具的 Persistence 引导 |
+| `disableMemoryHooks()` | 记忆 flush + 后台维护；同时去掉 Persistence 段里「对话结束自动抽取」的文案。与 `disableMemoryTools()` 一起用时，也不再注入 `HARNESS_CONTEXT` 中的 memory 材料（`MEMORY.md`）。只在 `enableLongTermMemory()` 之后有意义 |
+| `disableMemoryTools()` | `memory_search` / `memory_get` / `memory_save` / `thread_search` 工具；同时去掉 Memory Recall 与依赖这些工具的 Persistence 引导。`memory_*` 在未开启长期记忆时本就不注册；Thread 工具则始终可单独关掉 |
 | `disableSubagents()` | 整个子 agent 子系统 |
 | `disableDynamicSkills()` | 每轮重新合并技能；改成 build 时一次 |
 | `disableToolsConfig()` | 不读 `tools.json` |
@@ -274,8 +276,8 @@ HarnessAgent agent = HarnessAgent.builder()
 ```
 
 - **如何加载**：沙箱启动时，框架把工作区里的"静态资产"（`AGENTS.md` / `skills/` / `subagents/` / `knowledge/` 等 projection roots）打包成 tar，hydrate 进沙箱的 `/workspace`。`AGENTS.md` 等还是按两层读走（先沙箱内、后宿主模板）。
-- **去重 & 增量**：projection 按内容 hash 比对，没变就跳过 hydrate；变了的文件按 SHA-256 增量重写。
-- **运行时产物**：`MEMORY.md`、`memory/`、`agents/<id>/...` 都落在沙箱内，沙箱快照会一起保留——下一次 `call()` 用同 `sessionId` 时连同 `node_modules`、`pip install` 一并恢复。
+- **投影复用**：projection 按内容 hash 比对；工作区保留时，内容未变可跳过 hydrate。新建且未从快照恢复的工作区始终重新注入当前投影。
+- **运行时产物**：`MEMORY.md`、`memory/`、`agents/<id>/...` 都落在沙箱内。若要在容器重建后恢复这些文件以及 `node_modules`、`pip install` 产物，需要配置 `LocalSnapshotSpec` 等持久化快照；默认 `NoopSnapshotSpec` 不保留运行时文件。
 - **最佳实践**：把代码执行 / shell 命令都隔离在沙箱里，宿主只保留工作区"种子"（团队 git 同步过来的人格 + 共享技能 + 知识库）。这也是生产部署不可信代码的首选模式。
 
 **模式 3 · 本机 + shell（默认 `LocalFilesystemSpec` 或不配 filesystem）—— 直读直写**
@@ -380,7 +382,7 @@ skills/code-reviewer/
 3. `workspace/skills/` —— 工作区共用
 4. `<userId>/skills/` —— 用户隔离（覆盖以上所有）
 
-下层独有的 skill 都保留，重名时上层覆盖。每轮推理前 `DynamicSkillMiddleware` 重新合成 → 在 system prompt 里渲染成 `<available_skills>` 块（只列 name + description），agent 看到觉得相关才会 `load_skill_through_path` 拉详情。完整工作机制见 [技能](/dev/zh/docs/harness/skill)。
+下层独有的技能会保留，重名时上层覆盖。Harness 把合并后的目录渲染成仅供当前请求使用的 `<available_skills>` 块，通常放在对话历史之前。Agent 在需要时调用 `load_skill_through_path` 读取详情。参见[技能](/dev/zh/docs/harness/skill)。
 
 ### `subagents/`
 
@@ -472,8 +474,8 @@ knowledge/
 
 加载时：
 
-- `KNOWLEDGE.md` 全文进 `<domain_knowledge_context>`；
-- 同目录下其它文件（任意深度）只列**路径清单**进 prompt，让 agent 用 `read_file` / `grep_files` / `glob_files` 按需读取。
+- `KNOWLEDGE.md` 全文与 `knowledge/` 下其它文件（任意深度）按字典序排列后的路径清单会一起渲染成仅供本轮请求使用的 `HARNESS_CONTEXT` 参考 User 消息（`source="workspace:knowledge"`），通常位于技能目录之后、对话历史之前；细节文件由 agent 用 `read_file` / `grep_files` / `glob_files` 按需读取。
+- 工作区知识仍属于持久历史之外的可选参考材料，输入预算紧张时按策略参与淘汰。
 
 这种"目录里全是细节，prompt 里只放索引"的模式，避免把整个知识库塞进 token 预算。
 

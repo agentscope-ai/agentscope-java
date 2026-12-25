@@ -18,7 +18,6 @@ package io.agentscope.harness.agent.workspace;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
@@ -27,10 +26,8 @@ import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.subagent.task.TaskRecord;
 import io.agentscope.harness.agent.subagent.task.TaskStatus;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.DriverManager;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -44,69 +41,54 @@ class WorkspaceTaskRecordAcknowledgementTest {
     @TempDir Path workspace;
 
     @Test
-    void rejectedUploadDoesNotMarkOrphanAsFailedOrAdvanceIndex() throws Exception {
+    void rejectedUploadLeavesTaskRunningAndAllowsRetry() throws Exception {
         RuntimeContext alice = RuntimeContext.builder().userId("alice").sessionId("s-1").build();
         NamespaceFactory namespace = context -> List.of(context.getUserId());
-        String rejectedError = "backend rejected task upload";
-        LocalFilesystem backend =
+        var backend =
                 new LocalFilesystem(workspace, false, 10, namespace) {
+                    int uploads;
+
                     @Override
                     public List<FileUploadResponse> uploadFiles(
                             RuntimeContext context, List<Map.Entry<String, byte[]>> files) {
-                        var file = files.get(0);
-                        if (new String(file.getValue(), StandardCharsets.UTF_8)
-                                .contains(rejectedError)) {
-                            return List.of(FileUploadResponse.fail(file.getKey(), rejectedError));
+                        assertEquals(TASK_PATH, files.get(0).getKey());
+                        if (++uploads == 2) {
+                            return List.of(FileUploadResponse.fail(TASK_PATH, "rejected"));
                         }
                         return super.uploadFiles(context, files);
                     }
                 };
 
-        try (WorkspaceIndex index = WorkspaceIndex.open(workspace);
-                WorkspaceManager manager =
-                        new WorkspaceManager(workspace, backend, index, namespace)) {
-            assertNotNull(index);
-            TaskRecord task = new TaskRecord("t1", "agent-a", "parent", "s-1", null);
+        try (var manager = WorkspaceManager.withNamespace(workspace, backend, namespace)) {
+            TaskRecord task = new TaskRecord("t1", "sub", "agent-a", "s-1", null);
             task.setStatus(TaskStatus.RUNNING);
             manager.writeTaskRecord(alice, "agent-a", "s-1", task);
             Path persisted = workspace.resolve("alice").resolve(TASK_PATH);
             byte[] original = Files.readAllBytes(persisted);
-            assertEquals(original.length, indexedSize());
+            Instant heartbeat =
+                    manager.readTaskRecord(alice, "agent-a", "s-1", "t1")
+                            .orElseThrow()
+                            .getLastUpdatedAt();
 
             assertFalse(
-                    manager.failOrphanedTask(
-                            alice, "agent-a", "s-1", "t1", Instant.now(), rejectedError));
+                    manager.failOrphanedTask(alice, "agent-a", "s-1", "t1", heartbeat, "first"));
+            assertEquals(2, backend.uploads);
             assertArrayEquals(original, Files.readAllBytes(persisted));
-            assertEquals(original.length, indexedSize());
             assertEquals(
                     TaskStatus.RUNNING,
                     manager.readTaskRecord(alice, "agent-a", "s-1", "t1")
                             .orElseThrow()
                             .getStatus());
 
-            assertTrue(
-                    manager.failOrphanedTask(
-                            alice, "agent-a", "s-1", "t1", Instant.now(), "retry succeeded"));
+            assertTrue(manager.failOrphanedTask(alice, "agent-a", "s-1", "t1", heartbeat, "retry"));
             assertEquals(
                     TaskStatus.FAILED,
                     manager.readTaskRecord(alice, "agent-a", "s-1", "t1")
                             .orElseThrow()
                             .getStatus());
-            assertEquals(Files.size(persisted), indexedSize());
-        }
-    }
-
-    private long indexedSize() throws Exception {
-        Path indexFile = workspace.resolve(".index/workspace.db");
-        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + indexFile);
-                var query =
-                        connection.prepareStatement(
-                                "SELECT size_bytes FROM files WHERE path = ?")) {
-            query.setString(1, TASK_PATH);
-            try (var rows = query.executeQuery()) {
-                assertTrue(rows.next());
-                return rows.getLong(1);
-            }
+            assertFalse(
+                    manager.failOrphanedTask(alice, "agent-a", "s-1", "t1", Instant.MAX, "again"));
+            assertEquals(3, backend.uploads);
         }
     }
 }

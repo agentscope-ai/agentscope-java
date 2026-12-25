@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="744" height="376" viewBox="0 0 744 376" role="img" aria-labelledby="title desc">
+  <title id="title">Session and execution hierarchy in Durable</title>
+  <desc id="desc">A Session contains Threads. A Thread advances Turns in order. A Turn can have multiple Runs. Each Step belongs to one Run. Invoking the agent again during recovery creates a new Run and new Steps within the same Turn.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #19364a }
+    .name { font-size: 23px; font-weight: 650 }
+    .detail { font-size: 17px }
+    .caption { font-size: 17px; font-weight: 650 }
+    .note { font-size: 16px }
+  </style>
+  <rect x="1" y="1" width="742" height="374" rx="14" fill="#fcfdfe" stroke="#cfdee6"/>
+  <rect x="12" y="12" width="720" height="275" rx="9" fill="#e9f1f7" stroke="#94b1c6"/>
+  <text x="28" y="44" class="name">Session</text>
+  <text x="204" y="43" class="detail">Conversation scope containing one or more Threads</text>
+  <rect x="29" y="62" width="686" height="221" rx="9" fill="#f1f6fa" stroke="#a8bece"/>
+  <text x="45" y="94" class="name">Thread</text>
+  <text x="204" y="93" class="detail">Independent agent context and ordered Turn queue</text>
+  <rect x="46" y="112" width="652" height="167" rx="9" fill="#ffffff" stroke="#a8bece"/>
+  <text x="62" y="144" class="name">Turn</text>
+  <text x="204" y="143" class="detail">One accepted task that can span multiple Runs</text>
+  <rect x="63" y="162" width="618" height="113" rx="9" fill="#eaf5f1" stroke="#86b4a5"/>
+  <text x="79" y="194" class="name">Run</text>
+  <text x="204" y="193" class="detail">One invocation of the agent</text>
+  <rect x="80" y="212" width="584" height="48" rx="9" fill="#f8fcfa" stroke="#a8cabb"/>
+  <text x="96" y="244" class="name">Step</text>
+  <text x="204" y="243" class="detail">A unit of execution within the Run</text>
+  <text x="26" y="323" class="caption">On resumption</text>
+  <circle cx="165" cy="317" r="5" fill="#587e9c"/>
+  <text x="179" y="323" class="note">Session, Thread and Turn keep their IDs</text>
+  <circle cx="165" cy="346" r="5" fill="#4a8a75"/>
+  <text x="179" y="352" class="note">A new invocation creates new Run and Step IDs</text>
+</svg>

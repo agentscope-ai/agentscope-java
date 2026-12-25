@@ -49,6 +49,8 @@ public class OpenAIResponseParser {
 
     private static final Logger log = LoggerFactory.getLogger(OpenAIResponseParser.class);
 
+    private static final String METADATA_REFUSAL = "openai.refusal";
+
     /** Placeholder name for tool call argument fragments in streaming responses. */
     protected static final String FRAGMENT_PLACEHOLDER = "__fragment__";
 
@@ -178,6 +180,7 @@ public class OpenAIResponseParser {
         List<ContentBlock> contentBlocks = new ArrayList<>();
         ChatUsage usage = null;
         String finishReason = null;
+        boolean hasRefusal = false;
 
         try {
             // Parse usage information
@@ -192,7 +195,7 @@ public class OpenAIResponseParser {
                 if (message != null) {
                     // Order matters! Follow this processing order:
                     // 1. ThinkingBlock first (reasoning_content + reasoning_details)
-                    // 2. Then TextBlock (content)
+                    // 2. Then TextBlock (content followed by refusal)
                     // 3. Finally ToolUseBlock (tool_calls)
 
                     // Parse reasoning details (OpenRouter/Gemini specific)
@@ -250,6 +253,12 @@ public class OpenAIResponseParser {
                     String textContent = message.getContentAsString();
                     if (textContent != null && !textContent.isEmpty()) {
                         contentBlocks.add(TextBlock.builder().text(textContent).build());
+                    }
+
+                    String refusal = message.getRefusal();
+                    if (refusal != null && !refusal.isEmpty()) {
+                        contentBlocks.add(TextBlock.builder().text(refusal).build());
+                        hasRefusal = true;
                     }
 
                     // Parse tool calls
@@ -364,6 +373,7 @@ public class OpenAIResponseParser {
                 .content(contentBlocks)
                 .usage(usage)
                 .finishReason(finishReason)
+                .metadata(hasRefusal ? Map.of(METADATA_REFUSAL, true) : null)
                 .build();
     }
 
@@ -393,6 +403,7 @@ public class OpenAIResponseParser {
         List<ContentBlock> contentBlocks = new ArrayList<>();
         ChatUsage usage = null;
         String finishReason = null;
+        boolean hasRefusal = false;
 
         try {
             // Parse usage information (usually only in the last chunk)
@@ -407,7 +418,7 @@ public class OpenAIResponseParser {
                 if (delta != null) {
                     // Order matters! Follow this processing order:
                     // 1. ThinkingBlock first (reasoning_content + reasoning_details)
-                    // 2. Then TextBlock (content)
+                    // 2. Then TextBlock (content followed by refusal)
                     // 3. Finally ToolUseBlock (tool_calls)
 
                     // Parse reasoning details (OpenRouter/Gemini specific)
@@ -483,6 +494,13 @@ public class OpenAIResponseParser {
                     String textContent = delta.getContentAsString();
                     if (textContent != null && !textContent.isEmpty()) {
                         contentBlocks.add(TextBlock.builder().text(textContent).build());
+                    }
+
+                    // Whitespace-only deltas are significant when concatenating refusal text.
+                    String refusal = delta.getRefusal();
+                    if (refusal != null && !refusal.isEmpty()) {
+                        contentBlocks.add(TextBlock.builder().text(refusal).build());
+                        hasRefusal = true;
                     }
 
                     // Parse tool calls (in streaming, these come incrementally)
@@ -624,6 +642,7 @@ public class OpenAIResponseParser {
                 .content(contentBlocks)
                 .usage(usage)
                 .finishReason(finishReason)
+                .metadata(hasRefusal ? Map.of(METADATA_REFUSAL, true) : null)
                 .build();
     }
 }

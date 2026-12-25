@@ -1,5 +1,6 @@
 ---
-title: AgentScope 2.0 是什么？
+title: AgentScope Harness 概览
+sidebarTitle: 概览
 description: 用 Harness 构建能持续完成任务的 Agent，并将它接入业务应用、运行环境与服务 API。
 en_link: /dev/en/docs/index
 ---
@@ -31,7 +32,7 @@ ReAct 的“推理、执行工具、观察结果”循环是 AgentScope Harness 
 
 处理代码修复、调研等多步骤任务时，可以启用 Todo 跟踪进度，结合 Plan Mode 先调查、写计划，经用户确认后再执行；独立工作可委派给子 Agent，同步等待或在后台完成。计划、待办和子任务各有状态，后续执行能够继续跟进未完成的工作。有明确验收标准时，应用还可以记录任务要求与实际验证结果，为下一步提供依据。
 
-Thread 日志保存原生消息、工具与交互事实，checkpoint 保存继续调用所需状态。后台任务由 [Durable](/dev/zh/docs/harness/durable) 受理、排队和恢复，前端通过公共快照与事件观察任务。
+Thread 日志保存原生消息、工具与交互事实，checkpoint 保存继续调用所需状态。后台任务由 [Durable](/dev/zh/docs/durable/index) 受理、排队和恢复，前端通过公共快照与事件观察任务。
 
 ### 管理上下文，控制模型能看到什么
 
@@ -59,6 +60,6 @@ AgentScope 通过模型扩展接入不同供应商，你可以按任务选择模
 | --- | --- |
 | 在 Java 应用中获得回复，或把 Agent 作为工作流节点 | 从[快速开始](/dev/zh/docs/quickstart)使用 `agent.call` |
 | 在当前请求中展示回答和工具执行进度 | 使用 `agent.streamEvents`，参考[消息与事件](/dev/zh/docs/building-blocks/message-and-event) |
-| 构建能后台执行、排队、交互和恢复的聊天应用 | 通过 `runtime` 操作 Durable Session/Thread/Turn，运行[可恢复聊天示例](/v2/zh/blogs/best-practices/session-chat) |
+| 构建能后台执行、排队、交互和恢复的聊天应用 | 通过 `runtime` 操作 Durable Session/Thread/Turn，运行[可恢复聊天示例](/dev/zh/blogs/best-practices/session-chat) |
 
 从 1.x 升级请阅读 [V1 迁移指南](/dev/zh/docs/change-log)；各版本的具体变化见 [Release Notes](/dev/zh/docs/others/release-notes)。

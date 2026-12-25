@@ -186,6 +186,8 @@ sequenceDiagram
 
 同一次回复中的所有事件共享相同的 `replyId`。在回复内部，用 `blockId` 关联文本/思考/数据块事件，用 `toolCallId` 关联工具调用和工具结果事件。`blockId` 是 `replyId` 作用域内的关联键，不要求是全局唯一的随机 ID；当某类内容块在一次回复中最多出现一个生命周期时，实现可以使用稳定的类型标识（如文本块的固定标识）作为 `blockId`。
 
+如果模型没有为正在聚合的工具调用提供 ID，ReAct 会生成一个 ID，并在该调用的参数片段和执行结果中复用。消费端只需用它做关联，不应依赖其格式。
+
 ### 事件类型
 
 所有事件继承自 `AgentEvent`（位于 `io.agentscope.core.event`），提供以下公共方法：
@@ -421,7 +423,7 @@ agent.streamEvents(userMsg)
 
 <Tip>
 
-当前请求的流式界面可以将 AgentEvent 映射为 SSE。`streamEvents()` 用于启动执行，本身没有持久游标，不应用它重新执行请求来补齐断线期间的内容。Harness 默认也会保存直接调用的日志；原生历史读取见 [Thread 日志](/dev/zh/docs/harness/session-log)；后台任务与公共快照、事件使用 [Durable](/dev/zh/docs/harness/durable)。
+当前请求的流式界面可以将 AgentEvent 映射为 SSE。`streamEvents()` 用于启动执行，本身没有持久游标，不应用它重新执行请求来补齐断线期间的内容。Harness 默认也会保存直接调用的日志；原生历史读取见 [Thread 日志](/dev/zh/docs/harness/session-log)；后台任务与公共快照、事件使用 [Durable](/dev/zh/docs/durable/index)。
 </Tip>
 
 
