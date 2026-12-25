@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -81,6 +82,10 @@ class HarnessCompactionFlushPromptTest {
                         .name("flush-prompt-test")
                         .model(reasoning)
                         .workspace(workspace)
+                        // The assertions cover flush-prompt content, not journaling, so the
+                        // default on-host SQLite journal (slow on windows-latest) is removed
+                        // from the turn; the 30s deadline below stays as the failure verdict.
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .memory(memory)
                         .compaction(compaction)
                         .disableSubagents()
@@ -92,12 +97,17 @@ class HarnessCompactionFlushPromptTest {
                             message(MsgRole.ASSISTANT, "Decision recorded."),
                             message(MsgRole.USER, "What did we decide?"));
             RuntimeContext ctx = RuntimeContext.builder().sessionId("prompt-session").build();
+            // A full turn spans reasoning, compaction and flush model calls; on
+            // windows-latest under -T1C contention that span outlived the previous 20s
+            // deadline in three separate PRs (#5015, #5062, #5078; failures at 20.03-20.39s
+            // against the 20s deadline). 30s is the established deflake tier; green runs
+            // finish well under it.
             if (streaming) {
-                agent.streamEvents(history, ctx).collectList().block(Duration.ofSeconds(20));
+                agent.streamEvents(history, ctx).collectList().block(Duration.ofSeconds(30));
             } else {
                 assertEquals(
                         "answer",
-                        agent.call(history, ctx).block(Duration.ofSeconds(20)).getTextContent());
+                        agent.call(history, ctx).block(Duration.ofSeconds(30)).getTextContent());
             }
         }
         assertEquals(overflow ? 2 : 1, reasoning.calls.get());
@@ -133,6 +143,7 @@ class HarnessCompactionFlushPromptTest {
                         .name("per-call-flush-prompt-test")
                         .model(defaultModel)
                         .workspace(workspace)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .memory(
                                 MemoryConfig.builder()
                                         .flushPrompt(prompt)
@@ -156,12 +167,15 @@ class HarnessCompactionFlushPromptTest {
             RuntimeContext ctx =
                     RuntimeContext.builder().sessionId("per-call-prompt-session").build();
             ctx.put(Model.class, perCallModel);
+            // Same full-turn deadline relaxation as usesConfiguredFlushPrompt above:
+            // windows-latest -T1C failures at ~20.3s against the 20s deadline (#5062 [4],
+            // #5078 [8]).
             if (streaming) {
-                agent.streamEvents(history, ctx).collectList().block(Duration.ofSeconds(20));
+                agent.streamEvents(history, ctx).collectList().block(Duration.ofSeconds(30));
             } else {
                 assertEquals(
                         "answer",
-                        agent.call(history, ctx).block(Duration.ofSeconds(20)).getTextContent());
+                        agent.call(history, ctx).block(Duration.ofSeconds(30)).getTextContent());
             }
             assertEquals(0, defaultModel.calls.get(), "the build-time model must not be used");
             assertEquals(dedicatedCompactionModel ? 2 : 0, auxiliary.calls.get());

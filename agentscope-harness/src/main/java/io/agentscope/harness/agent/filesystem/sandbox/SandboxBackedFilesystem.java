@@ -148,7 +148,7 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
                             + (e.getStderr() != null && !e.getStderr().isBlank()
                                     ? "\n" + e.getStderr()
                                     : "");
-            return new ExecuteResponse(combined, e.getExitCode(), false, e.isTimedOut());
+            return new ExecuteResponse(combined, e.getExitCode(), e.isTruncated(), e.isTimedOut());
         } catch (Exception e) {
             log.error("[sandbox-fs] execute failed: {}", command, e);
             return new ExecuteResponse("Internal sandbox error: " + e.getMessage(), -1, false);
@@ -248,7 +248,11 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
                                     .decode(result.stdout() != null ? result.stdout() : "");
                     results.add(FileDownloadResponse.success(path, decoded));
                 } else {
-                    results.add(FileDownloadResponse.fail(path, result.combinedOutput()));
+                    results.add(
+                            FileDownloadResponse.fail(
+                                    path,
+                                    downloadFailureMessage(
+                                            result.truncated(), result.combinedOutput())));
                 }
             } catch (SandboxException.ExecException e) {
                 String combined =
@@ -256,7 +260,9 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
                                 + (e.getStderr() != null && !e.getStderr().isBlank()
                                         ? "\n" + e.getStderr()
                                         : "");
-                results.add(FileDownloadResponse.fail(path, combined));
+                results.add(
+                        FileDownloadResponse.fail(
+                                path, downloadFailureMessage(e.isTruncated(), combined)));
             } catch (Exception e) {
                 log.warn("[sandbox-fs] downloadFiles failed for path: {}", path, e);
                 results.add(FileDownloadResponse.fail(path, e.getMessage()));
@@ -264,6 +270,10 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
         }
 
         return results;
+    }
+
+    private static String downloadFailureMessage(boolean truncated, String detail) {
+        return truncated ? "File download output was truncated by the sandbox" : detail;
     }
 
     /**

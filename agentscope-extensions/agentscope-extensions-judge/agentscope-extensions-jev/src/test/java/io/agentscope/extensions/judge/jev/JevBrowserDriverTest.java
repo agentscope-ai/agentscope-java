@@ -19,6 +19,7 @@ package io.agentscope.extensions.judge.jev;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.microsoft.playwright.Page;
@@ -29,13 +30,17 @@ import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Outcome;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Permit;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Scope;
 import io.agentscope.extensions.judge.jev.browser.JevPlaywrightSession;
+import java.io.ByteArrayInputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.function.Function;
+import javax.imageio.ImageIO;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import reactor.core.publisher.Mono;
@@ -44,8 +49,13 @@ import reactor.core.publisher.Mono;
  * thread; it does not add a script-evaluation capability to the production tool. */
 @EnabledIfSystemProperty(named = "jev.browser", matches = ".+")
 class JevBrowserDriverTest {
-    @SuppressWarnings("unchecked")
     static Object evaluate(JevPlaywrightSession session, String script) throws Exception {
+        return withPage(session, page -> page.evaluate(script));
+    }
+
+    @SuppressWarnings("unchecked")
+    static Object withPage(JevPlaywrightSession session, Function<Page, Object> operation)
+            throws Exception {
         var field = JevPlaywrightSession.class.getDeclaredField("page");
         field.setAccessible(true);
         var method = JevPlaywrightSession.class.getDeclaredMethod("task", Callable.class);
@@ -54,7 +64,7 @@ class JevBrowserDriverTest {
                         method.invoke(
                                 session,
                                 (Callable<Object>)
-                                        () -> ((Page) field.get(session)).evaluate(script)))
+                                        () -> operation.apply((Page) field.get(session))))
                 .block();
     }
 
@@ -110,6 +120,31 @@ class JevBrowserDriverTest {
                     session,
                     "document.querySelector('#outside').textContent='Changed outside viewport'");
             assertEquals(page.version(), session.observe().block().version());
+
+            var viewport = session.capture(page).block();
+            assertEquals("png", viewport.image().format());
+            var png = Base64.getDecoder().decode(viewport.image().dataBase64());
+            var image = ImageIO.read(new ByteArrayInputStream(png));
+            assertEquals(1000, image.getWidth());
+            assertEquals(700, image.getHeight());
+            var fieldTop =
+                    (Number)
+                            evaluate(
+                                    session,
+                                    "document.querySelector('#field').getBoundingClientRect().top");
+            assertEquals(0xFFFF00FF, image.getRGB(40, fieldTop.intValue() + 5));
+            assertEquals(Set.of(target.id()), viewport.linkBounds().keySet());
+            var bounds = viewport.linkBounds().get(target.id());
+            assertEquals(.23, bounds.left(), .0001);
+            assertEquals(.43, bounds.right(), .0001);
+            assertEquals(40.0 / 700, bounds.bottom() - bounds.top(), .0001);
+
+            // The text version still matches, but the captured position no longer does.
+            evaluate(session, "document.querySelector('#target').style.transform='none'");
+            assertEquals(page.version(), session.observe().block().version());
+            assertEquals(
+                    Outcome.STALE, session.execute(new Permit(), page, click).block().outcome());
+            assertEquals(1, ((Number) evaluate(session, "window.clicks")).intValue());
             for (String mutation :
                     List.of(
                             "document.querySelector('#context').textContent+=' changed'",
@@ -121,6 +156,7 @@ class JevBrowserDriverTest {
                 var action = new Action(Operation.CLICK, before.links().get(0).id());
                 evaluate(session, mutation);
                 assertNotEquals(before.version(), session.observe().block().version());
+                assertNull(session.capture(before).block());
                 assertEquals(
                         Outcome.STALE,
                         session.execute(new Permit(), before, action).block().outcome());
@@ -146,6 +182,11 @@ class JevBrowserDriverTest {
                     session.execute(new Permit(), before, new Action(Operation.DONE, null))
                             .block()
                             .outcome());
+            withPage(session, Page::reload);
+            assertNull(session.capture(before).block());
+            var reloaded = session.observe().block();
+            assertNotEquals(before.version(), reloaded.version());
+            assertEquals(1, session.capture(reloaded).block().linkBounds().size());
             session.close().block();
             assertThrows(IllegalStateException.class, () -> session.observe().block());
             session.close().block();

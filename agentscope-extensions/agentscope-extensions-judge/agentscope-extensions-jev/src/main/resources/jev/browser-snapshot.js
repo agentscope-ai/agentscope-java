@@ -29,9 +29,25 @@ allowedUrls => {
     result.marker=JSON.stringify([performance.timeOrigin,result,scrollX,scrollY,innerWidth,innerHeight,forms]);
     return result;
   };
+  // Geometry matters only for visual judgments. Keep ordinary snapshot versions unchanged.
+  const bounds = links => Object.fromEntries(links.map(({id}) => {
+    const r=nodes.get(id).getBoundingClientRect();
+    return [id, {top:Math.max(0,r.top)/innerHeight, bottom:Math.min(innerHeight,r.bottom)/innerHeight,
+                 left:Math.max(0,r.left)/innerWidth, right:Math.min(innerWidth,r.right)/innerWidth}];
+  }));
+  let captured;
+  const capture = marker => {
+    const current=snapshot();
+    if (current.marker!==marker) return null;
+    const layout=bounds(current.links);
+    captured={marker,layout:JSON.stringify(layout)};
+    return layout;
+  };
+  const matches = (current,marker) => current.marker===marker &&
+    (captured?.marker!==marker || captured.layout===JSON.stringify(bounds(current.links)));
   const execute = action => {
     const current=snapshot();
-    if(current.marker!==action.marker)return 'STALE';
+    if(!matches(current,action.marker))return 'STALE';
     if(action.operation==='CLICK'){
       const link=current.links.find(l=>l.id===action.target), node=nodes.get(action.target);
       if(!link||!visible(node)||node.href!==link.href)return 'STALE';
@@ -44,5 +60,5 @@ allowedUrls => {
     if(action.operation==='WAIT')return 'APPLIED';
     return 'REJECTED';
   };
-  return {snapshot,execute};
+  return {snapshot,capture,captureValid:() => matches(snapshot(),captured.marker),execute};
 }

@@ -195,6 +195,8 @@ builder.contextSource("related-notes", request -> Mono.just(List.of(
 builder.enableTaskList();
 ```
 
+对于模型容易在多批长任务中途只播报进度而漏调工具的场景，可按需通过 `builder.maxIncompleteTaskContinuations(1)` 开启有界未完成任务续跑（默认 `0` 关闭，自动构建的子 Agent 不继承）；在需要带着未完成待办主动收尾的自定义中间件或工具中，可调用 `ReActAgent.suppressIncompleteTaskContinuation(ctx)` 关闭本轮剩余续跑提醒。
+
 Todo 保存在结构化任务状态中。`todo_write` 更新状态后返回不可变的短回执，回执中记录版本号和本次接受的参数摘要，历史中的回执原样保留，便于复用请求前缀。版本号是最新的、且最新调用的参数仍能与回执中的摘要对上时，Harness 会直接使用它们。如果调用缺失或参数与摘要对不上、回执缺失或丢失了跟踪用的 metadata、回执过期，Harness 会从当前状态重新生成 `<TASK_STATE>`。只替换回执文本（例如卸载大结果时）不会触发重建。即使对话被压缩，模型也能看到当前进度。
 
 如果工作需要先确定方案再执行，可以结合 [Plan Mode](/dev/zh/docs/harness/plan-mode)：计划文件保存较完整的方案，Todo 跟踪正在做的步骤，当前模式和计划文件路径帮助模型知道接下来应如何行动。框架不会自动把 `PLAN.md` 中的段落同步成 Todo，二者需要由 Agent 的工具操作或应用明确维护。
@@ -285,6 +287,8 @@ builder.compaction(CompactionConfig.builder()
         .keepMessages(10)
         .build());
 ```
+
+在图片较多的会话中，可通过 `CompactionConfig.builder().maxImages(4)` 设置上限。请求准备时，Harness 会在消息和工具结果中保留最近的四张内联图片；更早的 Base64 图片保存到当前隔离工作区的 `large_tool_results/context-images/` 下，并用带文件路径的文字替换。不会主动读取 URL 或提供商文件 ID 指向的图片；超出上限的此类图片，或未配置文件系统时的图片，会替换为不带路径的提示。如果任一图片解码或上传失败，本轮不会替换任何图片。若达到压缩阈值，仍会对原始消息执行常规压缩。默认值 `maxImages(0)` 不限制图片数量。
 
 如需让一条合成消息不进入内置压缩摘要和压缩前记忆提取的模型输入，请在消息元数据中将 `Msg.METADATA_SYNTHETIC` 和 `ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY` 都设为布尔值 `true`。常规压缩和超窗恢复都遵守此标记。消息仍在工作历史中时，可继续用于正常推理；此标记不会删除旧摘要里已复述的文字。
 
