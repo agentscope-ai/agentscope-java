@@ -22,7 +22,7 @@ Pick one with `filesystem(...)` on `HarnessAgent.Builder` (no call = mode 3 by d
 | Mode | Config | Shell? | When to use |
 |------|--------|--------|-------------|
 | **1 · Shared store** | `filesystem(new RemoteFilesystemSpec(store))` | No | Multiple replicas share `MEMORY.md` / conversation logs / subtask records via KV; **no shell on the host** |
-| **2 · Sandbox** | `filesystem(new DockerFilesystemSpec()...)`, or K8s / Daytona / E2B / AgentRun | Yes (inside sandbox) | Isolated execution, cross-call workspace recovery, optional snapshots + distributed |
+| **2 · Sandbox** | `filesystem(new DockerFilesystemSpec()...)`, or K8s / Daytona / E2B / AgentRun / Apple Container | Yes (inside sandbox) | Isolated execution, cross-call workspace recovery, optional snapshots + distributed |
 | **3 · Local + shell** (default) | `filesystem(new LocalFilesystemSpec()...)` or **omit it** | Yes (host `sh -c`) | Single process / local / trusted env / scripts and tests |
 
 > `filesystem(...)` is mutually exclusive with `abstractFilesystem(...)`; the latter is an escape hatch for fully self-managed filesystems and rarely needed.
@@ -315,12 +315,28 @@ HarnessAgent agent = HarnessAgent.builder()
     .build();
 ```
 
+#### Apple Container sandbox
+
+Apple Container requires an Apple silicon Mac running macOS 26 or later and an ARM64 JDK. Install the [`container` CLI](https://github.com/apple/container) (1.8.0+) and run `container system start` before use.
+
+```java
+HarnessAgent agent = HarnessAgent.builder()
+    .name("apple-container-agent")
+    .model(model)
+    .workspace(workspace)
+    .filesystem(new AppleContainerFilesystemSpec()
+        .image("alpine:3.23")
+        .workspaceRoot("/workspace")
+        .snapshotSpec(new LocalSnapshotSpec("./sandbox-snapshots")))
+    .build();
+```
+
 #### Common options inherited from `SandboxFilesystemSpec`
 
 | Method | Description | Default |
 |--------|-------------|---------|
 | `isolationScope(IsolationScope)` | Isolation dimension | store-specific (defaults to `USER`) |
-| `releasePolicy(SandboxReleasePolicy)` | Post-call release policy (`DELETE` destroys after each call; `RETAIN` keeps live instances across calls on Docker, Kubernetes, E2B, and AgentRun) | `DELETE` |
+| `releasePolicy(SandboxReleasePolicy)` | Post-call release policy (`DELETE` destroys after each call; `RETAIN` keeps live instances across calls on Docker, Kubernetes, E2B, AgentRun, and Apple Container) | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | Snapshot strategy | `NoopSnapshotSpec` |
 | `executionGuard(SandboxExecutionGuard)` | Concurrency serialization guard for shared isolation keys, including same-key `RETAIN` calls | none |
 | `workspaceProjectionEnabled(boolean)` | Project static assets from host to sandbox | `true` |

@@ -59,7 +59,7 @@ agent.call(msg, RuntimeContext.builder()
 
 ## 跨调用保留沙箱
 
-默认策略为 `SandboxReleasePolicy.DELETE`：每次框架管理的调用保存已配置的快照后销毁沙箱。Docker、Kubernetes、E2B、AgentRun 和 OpenSandbox 支持显式选择 `RETAIN`，跨调用复用仍在运行的远端实例。以 AgentRun 为例：
+默认策略为 `SandboxReleasePolicy.DELETE`：每次框架管理的调用保存已配置的快照后销毁沙箱。Docker、Kubernetes、E2B、AgentRun、OpenSandbox 和 Apple Container 支持显式选择 `RETAIN`，跨调用复用仍在运行的远端实例。以 AgentRun 为例：
 
 ```java
 AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
@@ -78,6 +78,8 @@ spec.isolationScope(IsolationScope.SESSION);
 Docker 只根据 `SandboxState` 中记录的容器 ID 恢复，容器已停止时负责重新启动，绝不会按名称发现或附着容器。创建响应丢失或结果不确定时，启动会失败，但不会附着或删除同名容器，而是保留现场，等待人工或外部流程处理；处理完成前，后续重试可能因名称冲突而失败。Docker 本身没有服务端空闲超时：保留的容器会一直占用资源，直到显式删除或由外部清理任务移除。Kubernetes 在释放时只关闭 SDK 本地连接，下次调用重新附着到同一个 `SandboxClaim`。可选的 `shutdownAfterSeconds(...)` 表示 claim 从创建时开始计算的绝对存活时间，不是空闲超时，resume 也不会续期。
 
 复用 Kubernetes 客户端时，通过 `KubernetesFilesystemSpec` 或 `SandboxContext.clientOptions` 提供的连接选项（如 `namespace`、`apiUrl` 和 Gateway 配置）会同时用于创建和框架管理的恢复过程。定位既有 claim 仍使用持久化状态中的 `claimName` 和 namespace。连接选项须由应用在每次调用时提供，不会序列化到沙箱状态中。直接调用 `client.resume(state)` 或传入 `externalSandboxState` 时仍使用客户端默认配置；需要显式指定本次连接选项时，可自行调用 `client.resume(state, options)`。 框架在未提供调用级选项时仍调用原来的单参恢复方法；通过子类定制带调用级选项的恢复行为时，应覆盖双参方法。
+
+Apple Container 按容器 ID 在本机恢复，容器已停止时会重新启动。同一隔离键的调用须落到同一台 Mac。复用容器时保留原有的 `image` 和 `workspaceRoot`。如需更改这两项配置，请先在原配置下使用 `DELETE` 策略完成一次调用。下次调用会按新配置创建容器，并可从持久化快照恢复工作区文件。
 
 - 同一隔离键只允许一个写入者，包括同一 `SESSION`；请配置 `executionGuard(...)` 或在外部串行化。
 - 使用持久化状态存储，并配置外部清理或后端支持的有限生命周期（如 AgentRun 的 `sandboxIdleTimeoutSeconds`、Kubernetes 的 `shutdownAfterSeconds`）。状态记录丢失或隔离键变更时，SDK 不会自动发现或回收遗留实例；请在移除状态记录前显式删除不再使用的沙箱。
@@ -247,6 +249,7 @@ SandboxContext callCtx = SandboxContext.builder()
 | **E2B** | 通用托管沙箱 + 平台原生快照 |
 | **OpenSandbox** | 自建或托管的沙箱服务 |
 | **AgentRun** | 阿里云托管沙箱（函数计算 FC 3.0），实例级 NAS / OSS 动态挂载，中国大陆区域低延迟。模板配置 / RAM 权限 / NAS-first 等接入细节归在 integration 文档下 |
+| **Apple Container** | Mac 本地开发（Apple 芯片，macOS 26+） |
 
 所有后端实现同一组接口，agent 代码、工具集、`AGENTS.md` 都不用变。
 
@@ -299,8 +302,8 @@ tar -tf "$probe/check.tar"
 但排除 `.` 和 `..`。执行后端截断了文件读取、目录列举或搜索所需的输出时，
 这些文件操作会明确返回失败；请缩小目录范围或减少读取行数后重试。
 普通 `execute` 仍分别提供输出和截断标记。
-Docker 每路输出最多保留 512 KiB，按 UTF-8 字节计量；达到上限后仍持续排空输出，
-避免大输出堵住命令。只有确实丢弃额外字节时才标记截断，命令以非零状态退出时也保留该标记。
+Docker 和 Apple Container 对 `stdout` 和 `stderr` 各保留最多 512 KiB，按 UTF-8 字节计量。
+达到上限后仍持续排空输出，避免大输出堵住命令。只有确实丢弃额外字节时才标记截断，命令以非零状态退出时也保留该标记。
 行偏移必须小于 `Integer.MAX_VALUE`，因为沙箱 `sed` 命令采用从 1 开始的有符号 32 位行地址。
 
 ### Kubernetes（agent-sandbox）附加约束
@@ -317,6 +320,10 @@ agent-sandbox 后端不通过 `kubectl exec` 进容器，而是访问运行时�
 **文件 API 根目录必须与工作区根一致**（推荐都用 `/workspace`）。Harness 通过 `/upload` / `/download` 传输两类内容：工作区快照 tar 包（临时文件放在根目录下的 `.agentscope-tmp/`），以及 `write_file` / 文件下载涉及的单文件字节（路径在根目录之下时；Linux 对单个命令行参数有约 128 KiB 上限，走文件 API 的原生传输不受此限制）。根目录通过 `KubernetesSandboxClientOptions.fileApiBaseDir` 配置（默认 `/workspace`）；置空则退回 base64-over-exec 传输。
 
 > 注意：agent-sandbox 上游仓库的示例运行时（`examples/python-runtime-sandbox`）用 `shlex.split` 直接 `subprocess.run`、不经过 shell，且文件 API 根目录是 `/app`——**不满足本契约**，只能作为端点形状的参考。上游 KEP-539.2 正在推进运行时接口的正式标准化（REST/gRPC 规范 + 一致性测试），未来可对齐官方规范。
+
+### Apple Container 附加约束
+
+除基线工具外，自定义镜像还需提供 `cat`、`chmod`、`mktemp`、`wc` 和 `sleep`。容器内的临时目录（默认 `/tmp`）须可写。
 
 ### 为什么这样设计
 
@@ -374,6 +381,8 @@ spec:
 宿主侧 `workspace/` 下的关键文件（`AGENTS.md`、`skills/`、`subagents/`、`knowledge/`）在每次沙箱启动时同步进去；按内容哈希增量，不变就跳过传输。
 
 需要把宿主的某个目录 bind 进沙箱（例如代码仓库），用 `BindMountEntry`（仅 Docker 支持；Kubernetes 后端的挂载在集群侧 `SandboxTemplate` 的 podTemplate 里声明，Daytona / E2B / OpenSandbox 等远端沙箱不能挂宿主目录）。
+
+Apple Container 的 `WorkspaceSpec.entries` 仅支持工作区投影，不支持绑定挂载。其他文件可通过文件上传接口写入容器。
 
 Sandbox 内对文件的修改不会反向同步回宿主——你想取沙箱里的产物，让 agent 自己 `read_file`。
 
