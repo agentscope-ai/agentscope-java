@@ -113,11 +113,23 @@ key listing reads values through `search` and continues through short pages unti
 enough matches or receives an empty page. A key listing offset counts prefix matches, so it
 cannot be reused as a `search` offset. Custom stores whose search offsets count omitted
 entries must implement their own key listing.
-OSS and COS list object names directly without downloading values and keep their existing
+By default, OSS and COS list object names directly without downloading values and keep their existing
 slash-delimited layout and listing order. Prefixes match the stored key spelling. They read
 and sort all matching object names before applying the requested offset and limit.
 That legacy layout does not advertise native listing
 scoped to an exact namespace.
+
+For exact namespace isolation in OSS or COS, opt in with
+`keyLayoutVersion(OssBaseStore.KeyLayoutVersion.V1)` or
+`keyLayoutVersion(CosBaseStore.KeyLayoutVersion.V1)` and set a dedicated `keyPrefix`
+that does not overlap any V0 store in the bucket. V1 addresses each namespace separately:
+`["a"]` with key `b/k` no longer shares an object with `["a", "b"]` and key `k`.
+V1 lists only the selected namespace and literal key prefix, without downloading values.
+Use prefixes without a leading slash, as keys are stored without one.
+Its hexadecimal encoding expands object names; they must still fit the provider's key length limit.
+V1 does not read or migrate V0 objects. Keep V0 for existing data, or copy it explicitly
+using the original namespace and key, which cannot always be inferred from V0 object names.
+Conditional writes still are not atomic across writers.
 
 Built-in database stores that previously searched descendant namespaces now search the requested
 namespace. Custom JDBC dialects that override the old `storeSearch` SQL should override
