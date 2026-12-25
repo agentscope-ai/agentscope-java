@@ -33,6 +33,7 @@ import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -49,11 +50,26 @@ public class DashScopeMessageConverter {
     private final DashScopeMediaConverter mediaConverter;
     private final DashScopeToolsHelper toolsHelper;
     private final Function<List<ContentBlock>, String> toolResultConverter;
+    private final boolean preserveThinking;
 
     public DashScopeMessageConverter(Function<List<ContentBlock>, String> toolResultConverter) {
+        this(toolResultConverter, false);
+    }
+
+    /**
+     * Creates a converter with optional thinking replay.
+     *
+     * @param toolResultConverter converts tool result output blocks to text
+     * @param preserveThinking when true, assistant ThinkingBlocks are replayed as
+     *     {@code reasoning_content}; only enable for models officially documented to accept
+     *     thinking history (DashScope {@code preserve_thinking})
+     */
+    public DashScopeMessageConverter(
+            Function<List<ContentBlock>, String> toolResultConverter, boolean preserveThinking) {
         this.mediaConverter = new DashScopeMediaConverter();
         this.toolsHelper = new DashScopeToolsHelper();
         this.toolResultConverter = toolResultConverter;
+        this.preserveThinking = preserveThinking;
     }
 
     /**
@@ -77,7 +93,22 @@ public class DashScopeMessageConverter {
         // Apply cache_control from message metadata if manually marked
         applyCacheControlFromMetadata(msg, result);
 
+        if (preserveThinking && msg.getRole() == MsgRole.ASSISTANT) {
+            replayReasoningContent(msg, result);
+        }
+
         return result;
+    }
+
+    private void replayReasoningContent(Msg msg, DashScopeMessage result) {
+        String reasoning =
+                msg.getContentBlocks(ThinkingBlock.class).stream()
+                        .map(ThinkingBlock::getThinking)
+                        .filter(text -> text != null && !text.isEmpty())
+                        .collect(Collectors.joining());
+        if (!reasoning.isEmpty()) {
+            result.setReasoningContent(reasoning);
+        }
     }
 
     /**
