@@ -7,6 +7,7 @@ These extensions connect your Agent to real-world messaging platforms through th
 
 | Extension | Platform | Transport |
 | --- | --- | --- |
+| [Discord](/dev/en/integration/channel/discord) | Discord | Gateway WebSocket |
 | [DingTalk](/dev/en/integration/channel/dingtalk) | DingTalk (钉钉) | Stream protocol (persistent WebSocket) |
 | [Feishu](/dev/en/integration/channel/feishu) | Feishu / Lark (飞书) | Event subscription callback (HTTP) |
 | [GitHub](/dev/en/integration/channel/github) | GitHub | Webhook (HTTP) |

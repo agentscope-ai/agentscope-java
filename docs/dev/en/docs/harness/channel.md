@@ -324,6 +324,7 @@ gw.stop();    // calls stop() on all channels
 
 AgentScope provides ready-to-use Channel adapters for popular messaging platforms as extension modules:
 
+- [Discord](/dev/en/integration/channel/discord) — Gateway WebSocket
 - [DingTalk](/dev/en/integration/channel/dingtalk) — Stream protocol (persistent WebSocket)
 - [Feishu / Lark](/dev/en/integration/channel/feishu) — Event subscription callback
 - [GitHub](/dev/en/integration/channel/github) — Issue / PR comment webhook

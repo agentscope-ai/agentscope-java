@@ -324,6 +324,7 @@ gw.stop();    // 调用所有 channel 的 stop()
 
 AgentScope 提供了多个开箱即用的 Channel 适配器作为扩展模块：
 
+- [Discord](/dev/zh/integration/channel/discord) — Gateway WebSocket
 - [钉钉](/dev/zh/integration/channel/dingtalk) — Stream 协议（持久 WebSocket）
 - [飞书 / Lark](/dev/zh/integration/channel/feishu) — 事件订阅回调
 - [GitHub](/dev/zh/integration/channel/github) — Issue / PR 评论 webhook

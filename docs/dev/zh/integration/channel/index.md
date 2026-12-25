@@ -7,6 +7,7 @@ en_link: /dev/en/integration/channel/index
 
 | 扩展 | 平台 | 传输方式 |
 | --- | --- | --- |
+| [Discord](/dev/zh/integration/channel/discord) | Discord | Gateway WebSocket |
 | [钉钉](/dev/zh/integration/channel/dingtalk) | DingTalk（钉钉） | Stream 协议（持久 WebSocket） |
 | [飞书](/dev/zh/integration/channel/feishu) | Feishu / Lark（飞书） | 事件订阅回调（HTTP） |
 | [GitHub](/dev/zh/integration/channel/github) | GitHub | Webhook（HTTP） |
