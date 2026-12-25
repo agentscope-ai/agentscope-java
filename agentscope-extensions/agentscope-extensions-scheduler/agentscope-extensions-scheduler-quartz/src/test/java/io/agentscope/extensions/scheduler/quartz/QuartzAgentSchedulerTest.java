@@ -28,9 +28,18 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.scheduler.ScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.AgentConfig;
 import io.agentscope.extensions.scheduler.config.DashScopeModelConfig;
+import io.agentscope.extensions.scheduler.config.ModelConfig;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleMode;
@@ -49,6 +58,7 @@ import org.quartz.Trigger;
 import org.quartz.Trigger.TriggerState;
 import org.quartz.TriggerBuilder;
 import org.quartz.UnableToInterruptJobException;
+import reactor.core.publisher.Flux;
 
 /** Unit tests for {@link QuartzAgentScheduler}. */
 class QuartzAgentSchedulerTest {
@@ -382,6 +392,20 @@ class QuartzAgentSchedulerTest {
     @Test
     void testGetStatusNonExistent() {
         assertNull(scheduler.getStatus("NonExistent"));
+    }
+
+    @Test
+    void runsWithoutSystemPrompt() {
+        AgentConfig config =
+                AgentConfig.builder()
+                        .name("NoPrompt")
+                        .modelConfig(new FixedResponseModelConfig())
+                        .build();
+
+        ScheduleAgentTask task = scheduler.schedule(config, ScheduleConfig.builder().build());
+        Msg reply = (Msg) task.run(new UserMessage("Hello")).block();
+
+        assertEquals("ok", reply.getTextContent());
     }
 
     @Test
@@ -946,5 +970,31 @@ class QuartzAgentSchedulerTest {
         customScheduler.shutdown();
         // Verify unregistered
         assertNull(QuartzAgentSchedulerRegistry.get(customId));
+    }
+
+    private static final class FixedResponseModelConfig implements ModelConfig {
+
+        @Override
+        public String getModelName() {
+            return "test-model";
+        }
+
+        @Override
+        public Model createModel() {
+            return new Model() {
+                @Override
+                public Flux<ChatResponse> stream(
+                        List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                    ContentBlock block = TextBlock.builder().text("ok").build();
+                    return Flux.just(
+                            ChatResponse.builder().id("r1").content(List.of(block)).build());
+                }
+
+                @Override
+                public String getModelName() {
+                    return "test-model";
+                }
+            };
+        }
     }
 }

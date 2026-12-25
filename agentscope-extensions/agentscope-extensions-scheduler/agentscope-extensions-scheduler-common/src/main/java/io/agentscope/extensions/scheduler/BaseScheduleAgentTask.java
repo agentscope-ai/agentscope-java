@@ -26,7 +26,6 @@ import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -226,17 +225,15 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
      * The agent is built with the configured model, toolkit (if provided), and hooks (if provided).
      *
      * @return A new ReActAgent instance
-     * @throws IllegalArgumentException if name, sysPrompt, or model is missing
+     * @throws IllegalArgumentException if name or model is missing
      */
     private Agent createAgent() {
-        String name = Optional.ofNullable(this.agentConfig.getName()).orElse("");
-        String sysPrompt = Optional.ofNullable(this.agentConfig.getSysPrompt()).orElse("");
-
-        if (name.isEmpty() || sysPrompt.isEmpty()) {
-            throw new IllegalArgumentException(
-                    "Parameter configuration error: name or sysPrompt cannot be empty.");
+        String name = agentConfig.getName();
+        if (name == null || name.isEmpty()) {
+            throw new IllegalArgumentException("Agent name must not be null or empty");
         }
-        ReActAgent.Builder builder = ReActAgent.builder().name(name).sysPrompt(sysPrompt);
+        ReActAgent.Builder builder =
+                ReActAgent.builder().name(name).sysPrompt(agentConfig.getSysPrompt());
         Model model = this.agentConfig.getModel();
         if (model != null) {
             builder.model(this.agentConfig.getModel());
