@@ -44,6 +44,7 @@ import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.middleware.TranscriptMiddleware;
+import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.testing.HarnessQuiescence;
 import io.agentscope.harness.agent.transcript.ObjectStoreTranscriptStore;
 import io.agentscope.harness.agent.transcript.TranscriptRef;
@@ -61,6 +62,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 
 /**
@@ -468,6 +471,61 @@ class SessionTranscriptStoreRoutingTest {
         assertEquals(
                 List.of("team-a/Agent QA Display/s-1/events"),
                 segmentLayouts(workspace, "team-a/"));
+    }
+
+    private HarnessAgent.Builder parentWithLocalChildren() {
+        return HarnessAgent.builder()
+                .name("parent")
+                .model(stubModel("done"))
+                .workspace(workspace)
+                .disableMemoryHooks()
+                .disableDynamicSubagents()
+                .subagent(
+                        SubagentDeclaration.builder()
+                                .name("reviewer")
+                                .description("Review")
+                                .build());
+    }
+
+    private void runLocalChild(HarnessAgent.Builder builder, String name) {
+        RuntimeContext rc =
+                RuntimeContext.builder().userId("reader").sessionId("child-run").build();
+        try (HarnessAgent parent = builder.build();
+                HarnessAgent child =
+                        (HarnessAgent)
+                                parent.getSubagentAgentManager()
+                                        .createAgentIfPresent(name, rc)
+                                        .orElseThrow()) {
+            child.call(userMsg("hello"), rc).block(Duration.ofSeconds(15));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"general-purpose", "reviewer"})
+    void localChildInheritsDisabledTranscript(String child) throws Exception {
+        runLocalChild(parentWithLocalChildren().disableTranscript(), child);
+        awaitMirror();
+        assertTrue(segmentDirectories(workspace).isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"general-purpose", "reviewer"})
+    void localChildKeepsDefaultTranscriptWhenUnconfigured(String child) throws Exception {
+        runLocalChild(parentWithLocalChildren(), child);
+        awaitMirror();
+        assertFalse(segmentDirectories(workspace).isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"general-purpose", "reviewer"})
+    void localChildAppendsToConfiguredStoreWithInheritedTenant(String child) throws Exception {
+        RecordingStore store = new RecordingStore();
+        runLocalChild(
+                parentWithLocalChildren().transcriptStore(store).transcriptTenant("team-a"), child);
+        awaitMirror();
+        String childName = "general-purpose".equals(child) ? "general-purpose-subagent" : child;
+        assertEquals(List.of("team-a/" + childName + "/child-run"), store.segmentPrefixes);
+        assertTrue(segmentDirectories(workspace).isEmpty());
     }
 
     /** Records the refs segments are appended under and keeps nothing. */
