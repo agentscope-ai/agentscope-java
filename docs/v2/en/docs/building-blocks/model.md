@@ -330,6 +330,12 @@ DashScopeChatModel model =
                 .build();
 ```
 
+`preserveThinking` has three states and is independent of `enableThinking`: `true` replays thinking history and sends `preserve_thinking=true`; `false` sends `preserve_thinking=false` without replaying; the default `null` neither replays nor sends `preserve_thinking`, leaving the server-side default up to the model.
+
+With replay enabled, non-empty `ThinkingBlock` values of each historical assistant message are concatenated in order without added separators and sent as `reasoning_content`. Replayed thinking counts toward input tokens and is billed accordingly. Only enable replay for models officially documented to accept thinking history (such as `qwen4-max` and `qwen3.8-max`). Do not combine with `thinking_display=summarized` (settable through additional body params): encrypted thinking content is not retained, so replaying the summary would violate the API contract.
+
+Automatic replay applies only to the default `DashScopeChatFormatter` created by the model. If you pass a formatter explicitly via `formatter(...)`, that formatter is responsible for its own history replay: `new DashScopeChatFormatter()` does not replay even with `preserveThinking(true)` on the builder, while `new DashScopeChatFormatter(true)` replays even without it (use `preserveThinking(true)` on the builder as well so the request carries `preserve_thinking=true`).
+
 </Tab>
 
 
