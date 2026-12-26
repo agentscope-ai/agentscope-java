@@ -25,6 +25,8 @@ import com.google.genai.types.GenerateContentResponse;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
@@ -164,5 +166,38 @@ class GeminiChatFormatterTest {
 
         assertEquals("user", contents.get(0).role().get());
         assertEquals("model", contents.get(1).role().get());
+    }
+
+    @Test
+    void testFormatMarksFailedToolResultWithErrorKey() {
+        // End-to-end check that GeminiChatFormatter delegates failure states to the "error" key.
+        Msg failedMsg =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        ToolResultBlock.builder()
+                                                .id("failed-call")
+                                                .name("deploy")
+                                                .state(ToolResultState.DENIED)
+                                                .output(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text("Permission denied")
+                                                                        .build()))
+                                                .build()))
+                        .build();
+
+        List<Content> contents = formatter.format(List.of(failedMsg));
+
+        assertEquals(1, contents.size());
+        Content content = contents.get(0);
+        assertEquals("user", content.role().orElseThrow());
+        var functionResponse =
+                content.parts().orElseThrow().get(0).functionResponse().orElseThrow();
+        assertEquals("failed-call", functionResponse.id().orElseThrow());
+        assertEquals("deploy", functionResponse.name().orElseThrow());
+        assertEquals(
+                Map.of("error", "Permission denied"), functionResponse.response().orElseThrow());
     }
 }

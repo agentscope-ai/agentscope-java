@@ -37,6 +37,7 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.message.VideoBlock;
@@ -50,6 +51,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * Unit tests for GeminiMessageConverter.
@@ -1755,5 +1758,308 @@ class GeminiMessageConverterTest {
         assertTrue(
                 result.get(0).parts().get().stream()
                         .noneMatch(part -> part.fileData().isPresent()));
+    }
+
+    @ParameterizedTest
+    @EnumSource(ToolResultState.class)
+    @DisplayName("Should map failure ToolResultState values to 'error' key and others to 'output'")
+    void testToolResultFailureStatesMapToErrorKey(ToolResultState state) {
+        // Use URLSource rather than Base64Source to verify multi-block rendering without writing
+        // temporary files to disk.
+        ImageBlock urlImage =
+                ImageBlock.builder()
+                        .source(URLSource.builder().url("https://example.com/diag.png").build())
+                        .build();
+        Msg msg =
+                Msg.builder()
+                        .name("system")
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        ToolResultBlock.builder()
+                                                .id("call_state")
+                                                .name("search")
+                                                .state(state)
+                                                .output(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text("diagnostic payload")
+                                                                        .build(),
+                                                                urlImage))
+                                                .build()))
+                        .build();
+
+        List<Content> result = converter.convertMessages(List.of(msg));
+
+        assertEquals(1, result.size());
+        Content content = result.get(0);
+        assertEquals("user", content.role().orElseThrow());
+        List<Part> parts = content.parts().orElseThrow();
+        assertEquals(1, parts.size());
+
+        var functionResponse = parts.get(0).functionResponse().orElseThrow();
+        assertEquals("call_state", functionResponse.id().orElseThrow());
+        assertEquals("search", functionResponse.name().orElseThrow());
+
+        // Omit default so any future ToolResultState addition requires explicit classification.
+        String expectedKey =
+                switch (state) {
+                    case ERROR, DENIED, INTERRUPTED -> "error";
+                    case SUCCESS, RUNNING, SUSPENDED -> "output";
+                };
+        String expectedText =
+                "- diagnostic payload\n"
+                        + "- The returned image can be found at: https://example.com/diag.png";
+        assertEquals(Map.of(expectedKey, expectedText), functionResponse.response().orElseThrow());
+    }
+
+    @Test
+    @DisplayName(
+            "Should preserve per-call 'output' and 'error' keys within one Msg and across merged"
+                    + " Msgs")
+    void testParallelToolResultsPreserveOutputAndErrorKeys() {
+        // Place failure states before SUCCESS both within a single Msg and across consecutive
+        // Msgs to ensure key selection is evaluated per block and never sticks across calls.
+        Msg intraMsgBatch =
+                Msg.builder()
+                        .name("system")
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        ToolResultBlock.builder()
+                                                .id("call_err")
+                                                .name("fetch_orders")
+                                                .state(ToolResultState.ERROR)
+                                                .output(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text("Connection refused")
+                                                                        .build()))
+                                                .build(),
+                                        ToolResultBlock.builder()
+                                                .id("call_ok_1")
+                                                .name("fetch_profile")
+                                                .state(ToolResultState.SUCCESS)
+                                                .output(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text("200 OK")
+                                                                        .build()))
+                                                .build()))
+                        .build();
+        Msg deniedMsg =
+                Msg.builder()
+                        .name("system")
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        ToolResultBlock.builder()
+                                                .id("call_denied")
+                                                .name("drop_table")
+                                                .state(ToolResultState.DENIED)
+                                                .output(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text("Policy denied")
+                                                                        .build()))
+                                                .build()))
+                        .build();
+        Msg trailingSuccessMsg =
+                Msg.builder()
+                        .name("system")
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        ToolResultBlock.builder()
+                                                .id("call_ok_2")
+                                                .name("audit_log")
+                                                .state(ToolResultState.SUCCESS)
+                                                .output(
+                                                        List.of(
+                                                                TextBlock.builder()
+                                                                        .text("Recorded")
+                                                                        .build()))
+                                                .build()))
+                        .build();
+
+        List<Content> result =
+                converter.convertMessages(List.of(intraMsgBatch, deniedMsg, trailingSuccessMsg));
+
+        assertEquals(1, result.size());
+        Content merged = result.get(0);
+        assertEquals("user", merged.role().orElseThrow());
+        List<Part> parts = merged.parts().orElseThrow();
+        assertEquals(4, parts.size());
+
+        var first = parts.get(0).functionResponse().orElseThrow();
+        assertEquals("call_err", first.id().orElseThrow());
+        assertEquals("fetch_orders", first.name().orElseThrow());
+        assertEquals(Map.of("error", "Connection refused"), first.response().orElseThrow());
+
+        var second = parts.get(1).functionResponse().orElseThrow();
+        assertEquals("call_ok_1", second.id().orElseThrow());
+        assertEquals("fetch_profile", second.name().orElseThrow());
+        assertEquals(Map.of("output", "200 OK"), second.response().orElseThrow());
+
+        var third = parts.get(2).functionResponse().orElseThrow();
+        assertEquals("call_denied", third.id().orElseThrow());
+        assertEquals("drop_table", third.name().orElseThrow());
+        assertEquals(Map.of("error", "Policy denied"), third.response().orElseThrow());
+
+        var fourth = parts.get(3).functionResponse().orElseThrow();
+        assertEquals("call_ok_2", fourth.id().orElseThrow());
+        assertEquals("audit_log", fourth.name().orElseThrow());
+        assertEquals(Map.of("output", "Recorded"), fourth.response().orElseThrow());
+    }
+
+    @Test
+    @DisplayName(
+            "Should serialize empty failure output, factory methods, and exact SDK wire JSON"
+                    + " without text-prefix false positives")
+    void testToolResultFactoriesEmptyFailureAndWireJson() {
+        // Identical "Error: ..." text with ERROR vs SUCCESS proves key routing uses ToolResultState
+        // rather than inferring failure from output text prefixes.
+        ToolResultBlock factoryError =
+                ToolResultBlock.error("Invalid query syntax")
+                        .withIdAndName("call_factory_err", "sql");
+        ToolResultBlock errorLookingSuccess =
+                ToolResultBlock.success("Error: Invalid query syntax")
+                        .withIdAndName("call_log_ok", "read_log");
+        ToolResultBlock emptyInterrupted =
+                ToolResultBlock.builder()
+                        .id("call_interrupted")
+                        .name("long_job")
+                        .state(ToolResultState.INTERRUPTED)
+                        .output(List.of())
+                        .build();
+        ToolResultBlock defaultUnsetState =
+                ToolResultBlock.builder()
+                        .id("call_default")
+                        .name("echo")
+                        .output(List.of(TextBlock.builder().text("default state").build()))
+                        .build();
+
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        factoryError,
+                                        errorLookingSuccess,
+                                        emptyInterrupted,
+                                        defaultUnsetState))
+                        .build();
+
+        List<Content> result = converter.convertMessages(List.of(msg));
+
+        assertEquals(1, result.size());
+        Content content = result.get(0);
+        assertEquals("user", content.role().orElseThrow());
+        List<Part> parts = content.parts().orElseThrow();
+        assertEquals(4, parts.size());
+
+        assertEquals(
+                Map.of("error", "Error: Invalid query syntax"),
+                parts.get(0).functionResponse().orElseThrow().response().orElseThrow());
+        assertEquals(
+                Map.of("output", "Error: Invalid query syntax"),
+                parts.get(1).functionResponse().orElseThrow().response().orElseThrow());
+        assertEquals(
+                Map.of("error", ""),
+                parts.get(2).functionResponse().orElseThrow().response().orElseThrow());
+        assertEquals(
+                Map.of("output", "default state"),
+                parts.get(3).functionResponse().orElseThrow().response().orElseThrow());
+
+        // Verify the serialized Google GenAI SDK JSON payload carries only the "error" key.
+        @SuppressWarnings("unchecked")
+        Map<String, Object> wirePartJson =
+                JsonUtils.getJsonCodec().fromJson(parts.get(0).toJson(), Map.class);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> wireFunctionResponse =
+                (Map<String, Object>) wirePartJson.get("functionResponse");
+        assertEquals("call_factory_err", wireFunctionResponse.get("id"));
+        assertEquals("sql", wireFunctionResponse.get("name"));
+        assertEquals(
+                Map.of("error", "Error: Invalid query syntax"),
+                wireFunctionResponse.get("response"));
+    }
+
+    @Test
+    @DisplayName(
+            "Should keep failed CodeExecutionResult and ServerTool blocks inline in model Content")
+    void testFailedCodeExecutionAndServerToolStayInline() {
+        // Provider-executed code execution and server tools must stay inline on the model turn
+        // even when their ToolResultState is ERROR, never leaking into local FunctionResponse.
+        CodeExecutionResult failedCode =
+                CodeExecutionResult.builder()
+                        .id("code-err-1")
+                        .outcome(Outcome.Known.OUTCOME_FAILED)
+                        .output("ZeroDivisionError")
+                        .build();
+        ToolResultBlock codeErrorBlock =
+                ToolResultBlock.builder()
+                        .id("code-err-1")
+                        .name("CODE_EXECUTION")
+                        .state(ToolResultState.ERROR)
+                        .output(List.of(TextBlock.builder().text("ZeroDivisionError").build()))
+                        .metadata(
+                                Map.of(
+                                        ToolResultBlock.METADATA_SERVER_TOOL,
+                                        true,
+                                        GeminiResponseParser.METADATA_CODE_EXECUTION,
+                                        true,
+                                        GeminiResponseParser.METADATA_CODE_EXECUTION_RESULT,
+                                        failedCode.toJson()))
+                        .build();
+
+        ToolResponse serverErrorResponse =
+                ToolResponse.builder()
+                        .id("srv-err-1")
+                        .toolType("GOOGLE_SEARCH_WEB")
+                        .response(Map.of("status", "quota_exceeded"))
+                        .build();
+        ToolResultBlock serverErrorBlock =
+                ToolResultBlock.builder()
+                        .id("srv-err-1")
+                        .name("GOOGLE_SEARCH_WEB")
+                        .state(ToolResultState.ERROR)
+                        .output(List.of(TextBlock.builder().text("quota_exceeded").build()))
+                        .metadata(
+                                Map.of(
+                                        ToolResultBlock.METADATA_SERVER_TOOL,
+                                        true,
+                                        GeminiResponseParser.METADATA_SERVER_TOOL_RESPONSE,
+                                        serverErrorResponse.toJson()))
+                        .build();
+
+        Msg assistantMsg =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(List.of(codeErrorBlock, serverErrorBlock))
+                        .build();
+
+        List<Content> result = converter.convertMessages(List.of(assistantMsg));
+
+        assertEquals(1, result.size());
+        Content modelContent = result.get(0);
+        assertEquals("model", modelContent.role().orElseThrow());
+        List<Part> parts = modelContent.parts().orElseThrow();
+        assertEquals(2, parts.size());
+
+        assertTrue(parts.get(0).codeExecutionResult().isPresent());
+        assertFalse(parts.get(0).functionResponse().isPresent());
+        assertEquals(
+                "OUTCOME_FAILED",
+                parts.get(0)
+                        .codeExecutionResult()
+                        .orElseThrow()
+                        .outcome()
+                        .orElseThrow()
+                        .toString());
+
+        assertTrue(parts.get(1).toolResponse().isPresent());
+        assertFalse(parts.get(1).functionResponse().isPresent());
+        assertEquals("srv-err-1", parts.get(1).toolResponse().orElseThrow().id().orElseThrow());
     }
 }
