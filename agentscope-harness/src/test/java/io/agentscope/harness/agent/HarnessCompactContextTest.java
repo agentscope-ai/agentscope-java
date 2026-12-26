@@ -150,7 +150,7 @@ public class HarnessCompactContextTest {
                                         .keepMessages(1)
                                         .flushBeforeCompact(false)
                                         .model(auxiliary)
-                                        .enableCompactContext(0.5)
+                                        .enableCompactContext(0.999)
                                         .build())
                         .build()) {
             agent.call(history, ctx).block(Duration.ofSeconds(20));
@@ -245,7 +245,7 @@ public class HarnessCompactContextTest {
                                         .keepMessages(1)
                                         .flushBeforeCompact(false)
                                         .model(auxiliary)
-                                        .enableCompactContext(0.5)
+                                        .enableCompactContext(0.999)
                                         .build());
         if (inbox) {
             var bus = new WorkspaceMessageBus(new LocalFilesystem(workspace, true, 10), "/bus");
@@ -376,7 +376,7 @@ public class HarnessCompactContextTest {
                                         .keepTokens(0)
                                         .keepMessages(1)
                                         .flushBeforeCompact(false)
-                                        .enableCompactContext(0.5)
+                                        .enableCompactContext(0.999)
                                         .build())
                         .build()) {
             var history =
@@ -425,6 +425,77 @@ public class HarnessCompactContextTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"128000, 80000", "128000, 0", "0, 0"})
+    void shortConversationDoesNotUseBufferedMessageCount(int window, int trigger) {
+        String receipt = requestAt(window, trigger, 42, false);
+        assertTrue(receipt.startsWith("not_long_enough estimated_tokens="), receipt);
+        String[] fields = receipt.split(" ");
+        int used = Integer.parseInt(fields[1].split("=")[1]);
+        int threshold = Integer.parseInt(fields[2].split("=")[1]);
+        assertTrue(used > 11000 && used < 12000, receipt);
+        if (trigger > 0) {
+            assertEquals(64000, threshold);
+            // Invert the 20% buffer using the actual estimate for this complete tool batch.
+            int boundary = used * 5 / 4;
+            assertTrue(
+                    requestAt(window, boundary + 1, 42, false)
+                            .endsWith("threshold_tokens=" + (used + 1)));
+            requestAt(window, boundary, 42, true);
+        } else if (window == 0) {
+            // The 64K input fallback also has to accommodate fixed inputs.
+            assertTrue(threshold > used && threshold < 51200, receipt);
+        } else {
+            assertTrue(threshold > 64000, receipt);
+        }
+    }
+
+    @Test
+    void automaticMessageThresholdStillAppliesToPendingBatch() {
+        requestAt(128000, 80000, 47, true);
+    }
+
+    private String requestAt(int window, int trigger, int count, boolean compressed) {
+        var model =
+                new Script() {
+                    @Override
+                    public int getContextWindowSize() {
+                        return window;
+                    }
+                };
+        var auxiliary = new Script();
+        auxiliary.response = "summary";
+        var toolkit = new Toolkit();
+        toolkit.registerTool(this);
+        var history = new java.util.ArrayList<Msg>();
+        for (int i = 0; i < count; i++) {
+            history.add(
+                    message(i % 2 == 0 ? MsgRole.ASSISTANT : MsgRole.USER, "data ".repeat(128)));
+        }
+        try (var agent =
+                builder(model)
+                        .toolkit(toolkit)
+                        .disableMemoryHooks()
+                        .compaction(
+                                CompactionConfig.builder()
+                                        .model(auxiliary)
+                                        .triggerTokens(trigger)
+                                        .keepTokens(0)
+                                        .keepMessages(1)
+                                        .flushBeforeCompact(false)
+                                        .enableCompactContext(0.2)
+                                        .build())
+                        .build()) {
+            var ctx = RuntimeContext.builder().sessionId("tokens-" + trigger).build();
+            agent.call(history, ctx).block(Duration.ofSeconds(20));
+            assertEquals(2, model.inputs.size());
+            String receipt = output(model.inputs.get(1), "compact");
+            assertEquals(compressed ? 1 : 0, auxiliary.inputs.size(), receipt);
+            assertEquals(compressed, receipt.startsWith("compressed"), receipt);
+            return receipt;
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({
         "10, summary, compressed, true",
         "0, summary, compressed, false",
@@ -461,7 +532,7 @@ public class HarnessCompactContextTest {
                                         .triggerTokens(100000)
                                         .keepTokens(0)
                                         .keepMessages(1)
-                                        .enableCompactContext(threshold == 0 ? 0.999 : 0.5)
+                                        .enableCompactContext(threshold == 100 ? 0.5 : 0.999)
                                         .build())
                         .build()) {
             assertNotNull(agent.getToolkit().getTool("compact_context"));

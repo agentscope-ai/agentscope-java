@@ -156,7 +156,7 @@ public class ConversationCompactor {
         return compactIfNeeded(rc, conversationMessages, config, agentId, sessionId, Batch.NONE);
     }
 
-    /** Use the buffered thresholds only for a committable batch. Automatic compaction still protects the current exchange on a request-only view. */
+    /** Use the buffered token threshold only for a committable batch. Automatic compaction still protects the current exchange on a request-only view. */
     public Mono<Optional<List<Msg>>> compactIfNeeded(
             RuntimeContext rc,
             List<Msg> conversationMessages,
@@ -355,7 +355,12 @@ public class ConversationCompactor {
         long totalTokens = tokenCounter.applyAsLong(messages);
         if (!shouldCompact(messages, totalTokens, config)) {
             return Mono.just(
-                    lightweightResult(messages, conversationMessages, batch, "not_long_enough"));
+                    notLongEnough(
+                            messages,
+                            conversationMessages,
+                            batch,
+                            totalTokens,
+                            config.getTriggerTokens()));
         }
 
         int cutoff = determineCutoffIndex(messages, totalTokens, config);
@@ -363,7 +368,12 @@ public class ConversationCompactor {
         if (cutoff <= 0) {
             log.debug("Compaction triggered but safe cutoff is 0 — returning lightweight result");
             return Mono.just(
-                    lightweightResult(messages, conversationMessages, batch, "not_long_enough"));
+                    notLongEnough(
+                            messages,
+                            conversationMessages,
+                            batch,
+                            totalTokens,
+                            config.getTriggerTokens()));
         }
 
         // Keep prior summaries in the summarization input so each compaction builds on the
@@ -371,7 +381,12 @@ public class ConversationCompactor {
         CompactionPartition partition = partitionMessages(messages, cutoff);
         if (partition.skipSummarization()) {
             return Mono.just(
-                    lightweightResult(messages, conversationMessages, batch, "not_long_enough"));
+                    notLongEnough(
+                            messages,
+                            conversationMessages,
+                            batch,
+                            totalTokens,
+                            config.getTriggerTokens()));
         }
         List<Msg> summaryInput = partition.summaryInput();
         List<Msg> replacedPrefix = partition.replacedPrefix();
@@ -479,6 +494,19 @@ public class ConversationCompactor {
                                     compacted.size());
                             return Optional.of(compacted);
                         });
+    }
+
+    private static Optional<List<Msg>> notLongEnough(
+            List<Msg> messages, List<Msg> original, Batch batch, long tokens, int threshold) {
+        String status = "not_long_enough";
+        if (batch.proactive) {
+            status +=
+                    " estimated_tokens="
+                            + (tokens >= 0 ? Long.toString(tokens) : "unknown")
+                            + " threshold_tokens="
+                            + (threshold > 0 ? Integer.toString(threshold) : "unknown");
+        }
+        return lightweightResult(messages, original, batch, status);
     }
 
     /** Lightweight reductions replace history only when they actually changed something. */

@@ -348,7 +348,7 @@ public class CompactionConfig {
     CompactionConfig requested() {
         Builder b = copy();
         b.triggerTokens = buffered(triggerTokens);
-        b.triggerMessages = buffered(triggerMessages);
+        // Keep the automatic message-count fallback at its original threshold.
         return new CompactionConfig(b);
     }
 
@@ -419,7 +419,8 @@ public class CompactionConfig {
 
         /**
          * Enables the Harness compact_context tool (off by default). A buffer of 0.2
-         * lowers enabled message and effective token triggers by 20% for that request only.
+         * lowers the effective token trigger by 20% for that batch only (80,000 to 64,000).
+         * The automatic message-count trigger is unchanged.
          */
         public Builder enableCompactContext(double bufferRatio) {
             if (!(bufferRatio > 0 && bufferRatio < 1)) {
