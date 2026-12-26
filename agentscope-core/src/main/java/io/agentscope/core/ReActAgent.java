@@ -324,6 +324,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     private final ToolExecutionContext toolExecutionContext;
 
     private final List<MiddlewareBase> middlewares;
+
+    /**
+     * Loader captured from the thread that built the agent. The {@code onSystemPrompt} chain
+     * swaps this loader onto whichever thread executes each middleware invocation, so
+     * TCCL-dependent middleware sees the loader the agent was built with regardless of which
+     * shared pool thread runs the chain (#2652).
+     */
+    private final ClassLoader systemPromptTccl;
+
     private final ModelRequestPreparer modelRequestPreparer;
     private final ActionObserver actionObserver;
 
@@ -495,6 +504,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         this.toolkit = agentToolkit != null ? agentToolkit : new Toolkit();
         this.initialActiveToolGroups = List.copyOf(this.toolkit.getActiveGroups());
+        // #2652: the onSystemPrompt middleware chain can run on a shared pool thread whose
+        // TCCL was captured from whoever first scheduled onto it — in a Spring Boot fat jar
+        // that may be the AppClassLoader, breaking TCCL-dependent middleware (FreeMarker,
+        // ServiceLoader) after the first call. Capture the builder thread's loader here and
+        // swap it in around each middleware invocation; no scheduler hop is involved, so run
+        // start stays on the same thread and the first model call is not delayed.
+        this.systemPromptTccl = Thread.currentThread().getContextClassLoader();
         this.skillFilter = builder.skillFilter != null ? builder.skillFilter : SkillFilter.all();
         this.skillWorkDir = builder.skillWorkDir;
         this.sysPrompt = builder.sysPrompt;
@@ -1416,12 +1432,33 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         RuntimeContext ctx = scope != null ? scope.rc : null;
         Mono<String> result = Mono.just(prompt);
         for (MiddlewareBase mw : participants) {
-            result = result.flatMap(p -> mw.onSystemPrompt(this, ctx, p));
+            result = result.flatMap(p -> withBuildTimeTccl(mw, ctx, p));
         }
         // 提示词与模型、执行器共用调用入口的工具配置，避免前序中间件改写 RuntimeContext 后产生分歧。
         return scope == null
                 ? result
                 : result.contextWrite(c -> c.put(ToolRequestConfig.class, scope.toolRequestConfig));
+    }
+
+    /**
+     * Runs one {@code onSystemPrompt} invocation with the build-time loader as the TCCL of the
+     * executing thread (#2652). The swap is synchronous — the middleware body, where
+     * TCCL-dependent resources (FreeMarker templates, ServiceLoader SPIs) are resolved, always
+     * runs with the captured loader. The restore only happens on the same thread that performed
+     * the swap, so an asynchronous middleware that completes elsewhere never writes another
+     * thread's loader back.
+     */
+    private Mono<String> withBuildTimeTccl(MiddlewareBase mw, RuntimeContext ctx, String prompt) {
+        Thread current = Thread.currentThread();
+        ClassLoader previous = current.getContextClassLoader();
+        current.setContextClassLoader(systemPromptTccl);
+        return mw.onSystemPrompt(this, ctx, prompt)
+                .doFinally(
+                        signal -> {
+                            if (Thread.currentThread() == current) {
+                                current.setContextClassLoader(previous);
+                            }
+                        });
     }
 
     @Override
