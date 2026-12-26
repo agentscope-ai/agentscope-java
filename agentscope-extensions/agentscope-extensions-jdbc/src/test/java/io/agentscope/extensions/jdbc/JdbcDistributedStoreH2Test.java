@@ -17,17 +17,24 @@ package io.agentscope.extensions.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.JournalException;
 import io.agentscope.core.state.State;
+import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.sandbox.SandboxExecutionGuard;
 import io.agentscope.harness.agent.sandbox.SandboxIsolationKey;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
 import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotClient;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.io.ByteArrayInputStream;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -79,6 +86,56 @@ class JdbcDistributedStoreH2Test {
         StoreItem item = baseStore.get(List.of("ns"), "k");
         assertNotNull(item);
         assertEquals(42, item.value().get("v"));
+    }
+
+    @Test
+    @DisplayName("The auto-wired JDBC BaseStore shares remote-only files across Harness instances")
+    void remoteOnlyUsesAutoWiredBaseStore() {
+        var context = RuntimeContext.builder().userId("alice").sessionId("thread").build();
+        try (var first = openRemoteHarness()) {
+            assertNull(first.getWorkspaceManager().getWorkspace());
+            first.getWorkspaceManager().writeUtf8WorkspaceRelative(context, "notes/a.md", "shared");
+        }
+        try (var second = openRemoteHarness()) {
+            assertNull(second.getWorkspaceManager().getWorkspace());
+            assertEquals(
+                    "shared",
+                    second.getWorkspaceManager()
+                            .readManagedWorkspaceFileUtf8(context, "notes/a.md"));
+        }
+    }
+
+    private HarnessAgent openRemoteHarness() {
+        return HarnessAgent.builder()
+                .agentId("jdbc-remote-only-test")
+                .distributedStore(distributedStore)
+                .filesystem(new RemoteFilesystemSpec().remoteOnly())
+                .build();
+    }
+
+    @Test
+    void boundedRemoteJournalRejectsBeforeAcquiringItsHead() throws Exception {
+        var ds = H2TestSupport.createDataSource("remote_only_journal_width");
+        var store = JdbcDistributedStore.create(ds);
+        try (var connection = ds.getConnection();
+                var statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE agentscope_store ALTER COLUMN item_key VARCHAR(255)");
+        }
+        var rc = RuntimeContext.builder().userId("u".repeat(36)).sessionId("s".repeat(36)).build();
+        try (var agent =
+                HarnessAgent.builder()
+                        .agentId("a".repeat(36))
+                        .distributedStore(store)
+                        .filesystem(new RemoteFilesystemSpec().remoteOnly())
+                        .build()) {
+            var thread = agent.threadJournal(rc);
+            var error =
+                    assertThrows(
+                            JournalException.class,
+                            () -> thread.acquire("writer", Duration.ofMinutes(1)));
+            assertTrue(error.getMessage().contains("item_key"), error::getMessage);
+            assertEquals(0, thread.head().epoch());
+        }
     }
 
     @Test

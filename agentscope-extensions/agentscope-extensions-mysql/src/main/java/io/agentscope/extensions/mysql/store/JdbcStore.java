@@ -18,6 +18,7 @@ package io.agentscope.extensions.mysql.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.JdbcStoreAddress;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.sql.Connection;
@@ -86,6 +87,7 @@ public class JdbcStore implements BaseStore {
     static final Pattern VALID_TABLE_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
     private final DataSource dataSource;
+    private final JdbcStoreAddress address;
     private final JdbcStoreDialect dialect;
     private final ObjectMapper objectMapper;
     private final String tableName;
@@ -104,6 +106,7 @@ public class JdbcStore implements BaseStore {
         this.dialect = b.dialect != null ? b.dialect : JdbcStoreDialect.from(b.dataSource);
         this.objectMapper = b.objectMapper != null ? b.objectMapper : new ObjectMapper();
         this.tableName = b.tableName;
+        this.address = new JdbcStoreAddress(dataSource, tableName);
         this.selectSql = String.format(dialect.getSelectSql(), tableName);
         this.upsertSql = String.format(dialect.getUpsertSql(), tableName);
         this.insertSql = String.format(dialect.getInsertSql(), tableName);
@@ -170,6 +173,11 @@ public class JdbcStore implements BaseStore {
         } catch (SQLException e) {
             throw new IllegalStateException("JdbcStore put failed", e);
         }
+    }
+
+    @Override
+    public void validateAddress(List<String> namespace, String key) {
+        address.validate(namespacePath(namespace), key);
     }
 
     @Override

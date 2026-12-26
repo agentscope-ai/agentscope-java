@@ -87,6 +87,20 @@ jobs:
     env:
       JAVA_VERSION: '17'
 
+    services:
+      postgres:
+        # Service containers require a Linux runner.
+        image: ${{ matrix.os == 'ubuntu-latest' && 'postgres:16' || '' }}
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
     steps:
       - name: Enable Git long paths on Windows
         if: runner.os == 'Windows'
@@ -112,6 +126,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         env:
+          AGENTSCOPE_TEST_POSTGRES_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?user=postgres
           # PRs optimize for speed: skip release-only jars. Pushes to main still run
           # javadoc (doclint) so breakage surfaces before a release. Local builds and
           # releases are unaffected — this lives in CI config only, not the pom.
@@ -153,4 +168,3 @@ jobs:
           token: ${{ env.CODECOV_TOKEN }}
           fail_ci_if_error: false
           verbose: true
-

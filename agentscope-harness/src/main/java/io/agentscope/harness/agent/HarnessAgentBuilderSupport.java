@@ -15,6 +15,8 @@
  */
 package io.agentscope.harness.agent;
 
+import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.middleware.MiddlewareBase;
@@ -35,6 +37,7 @@ import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
@@ -49,13 +52,15 @@ import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Consumer;
+import java.util.UUID;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -153,12 +158,20 @@ final class HarnessAgentBuilderSupport {
     //  Filesystem
     // -----------------------------------------------------------------
 
+    record SharedRemoteWorkspace(String agentId, RuntimeContext context, boolean sharedFiles) {}
+
     static AbstractFilesystem resolveFilesystem(
             HarnessAgent.Builder b, Path workspace, String agentId, NamespaceFactory nsFactory) {
         if (b.abstractFilesystem != null) {
             return b.abstractFilesystem;
         }
         if (b.remoteFilesystemSpec != null) {
+            if (b.sharedRemoteWorkspace != null && b.sharedRemoteWorkspace.sharedFiles()) {
+                return b.remoteFilesystemSpec.toSharedRemoteFilesystem(
+                        agentId,
+                        b.sharedRemoteWorkspace.agentId(),
+                        b.sharedRemoteWorkspace.context());
+            }
             return b.remoteFilesystemSpec.toFilesystem(workspace, agentId, nsFactory);
         }
         if (b.localFilesystemSpec != null) {
@@ -202,8 +215,9 @@ final class HarnessAgentBuilderSupport {
             HarnessAgent.Builder b, Path resolvedWorkspace, SandboxBackedFilesystem sandboxFs) {
         List<SubagentDeclaration> allDeclarations = new ArrayList<>(b.subagentDeclarations);
 
-        Path subagentsDir = resolvedWorkspace.resolve("subagents");
-        if (Files.isDirectory(subagentsDir)) {
+        Path subagentsDir =
+                resolvedWorkspace == null ? null : resolvedWorkspace.resolve("subagents");
+        if (subagentsDir != null && Files.isDirectory(subagentsDir)) {
             allDeclarations.addAll(
                     AgentSpecLoader.loadFromDirectory(subagentsDir, resolvedWorkspace));
         }
@@ -309,7 +323,10 @@ final class HarnessAgentBuilderSupport {
         final var capturedPermissions = b.permissionContextOverride;
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
-        final var capturedRemoteSpec = b.remoteFilesystemSpec;
+        final var capturedRemoteSpec = captureRemoteFilesystemSpec(b);
+        final String sharedWorkspaceOwner = remoteParentAgentId(b);
+        final String childAgentId =
+                remoteChildAgentId(sharedWorkspaceOwner, "builtin", "general-purpose");
         final var capturedRoutes = Map.copyOf(b.filesystemRoutes);
 
         final boolean capturedPendingToolRecovery = b.enablePendingToolRecovery;
@@ -357,9 +374,6 @@ final class HarnessAgentBuilderSupport {
         final var capturedJournal = b.journalConfigurer();
 
         return (RuntimeContext parentRc) -> {
-            // general-purpose subagent shares the parent's workspace and is short-lived per spawn;
-            // we don't need parent-aware bucketing here. parentRc is accepted for interface
-            // compatibility and reserved for future use.
             HarnessAgent.Builder sub =
                     HarnessAgent.builder()
                             .name("general-purpose-subagent")
@@ -376,6 +390,7 @@ final class HarnessAgentBuilderSupport {
                             .enableAgentTracingLog(capturedAgentTracingLogEnabled)
                             .readFileMaxChars(capturedReadFileMaxChars)
                             .maxContextTokens(capturedMaxContextTokens);
+            if (childAgentId != null) sub.agentId(childAgentId);
 
             // Long-term memory is opt-in: only pass the config when the parent opted in, because
             // calling memory(...) itself enables the pipeline.
@@ -387,8 +402,13 @@ final class HarnessAgentBuilderSupport {
             capturedAdditionalContextFiles.forEach(sub::additionalContextFile);
             if (capturedToolsConfig != null) sub.toolsConfig(capturedToolsConfig);
             capturedRoutes.forEach(sub::filesystemRoute);
-            if (capturedBackend == null && capturedRemoteSpec != null)
+            if (capturedBackend == null && capturedRemoteSpec != null) {
                 sub.filesystem(capturedRemoteSpec);
+                if (sharedWorkspaceOwner != null) {
+                    sub.sharedRemoteWorkspace =
+                            new SharedRemoteWorkspace(sharedWorkspaceOwner, parentRc, true);
+                }
+            }
             if (capturedBackend == null && capturedSandboxSpec != null)
                 sub.filesystem(capturedSandboxSpec);
 
@@ -440,34 +460,23 @@ final class HarnessAgentBuilderSupport {
             SubagentDeclaration decl,
             Path mainWorkspace,
             SandboxBackedFilesystem sandboxFs) {
-        return buildDeclaredFactory(
-                b,
-                decl,
-                mainWorkspace,
-                sandboxFs,
-                b.journalConfigurer(),
-                Map.copyOf(b.filesystemRoutes));
+        var create = captureDeclaredFactory(b, mainWorkspace, sandboxFs);
+        return parentRc -> create.apply(decl, parentRc);
     }
 
-    private static SubagentFactory buildDeclaredFactory(
-            HarnessAgent.Builder b,
-            SubagentDeclaration decl,
-            Path mainWorkspace,
-            SandboxBackedFilesystem sandboxFs,
-            Consumer<HarnessAgent.Builder> capturedJournal,
-            Map<String, AbstractFilesystem> capturedRoutes) {
+    private static BiFunction<SubagentDeclaration, RuntimeContext, Agent> captureDeclaredFactory(
+            HarnessAgent.Builder b, Path mainWorkspace, SandboxBackedFilesystem sandboxFs) {
+        final var capturedJournal = b.journalConfigurer();
+        final var capturedRoutes = Map.copyOf(b.filesystemRoutes);
         final Model capturedModel = b.model;
         final var capturedToolsConfig = b.toolsConfigOverride;
         final var capturedSkillFilter = b.skillFilter;
         final var capturedPermissions = b.permissionContextOverride;
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
-        final var capturedRemoteSpec = b.remoteFilesystemSpec;
-
-        final boolean capturedPendingToolRecovery =
-                decl.getEnablePendingToolRecovery() != null
-                        ? decl.getEnablePendingToolRecovery()
-                        : b.enablePendingToolRecovery;
+        final var capturedRemoteSpec = captureRemoteFilesystemSpec(b);
+        final String remoteParentId = remoteParentAgentId(b);
+        final boolean capturedPendingToolRecovery = b.enablePendingToolRecovery;
         final Toolkit capturedParentToolkit =
                 b.toolkit != null ? b.toolkit.copy() : HarnessAgent.Builder.newDefaultToolkit();
         final Function<String, Model> capturedResolver = b.modelResolver;
@@ -509,7 +518,7 @@ final class HarnessAgentBuilderSupport {
         // subagent's conversation survives cross-node re-materialization. Null in local defaults.
         final io.agentscope.core.state.AgentStateStore capturedStateStore = b.stateStoreOverride;
 
-        return (RuntimeContext parentRc) -> {
+        return (decl, parentRc) -> {
             if (decl.isRemote()) {
                 return new io.agentscope.harness.agent.subagent.RemoteSubagentStub(
                         decl.getName(), decl.getDescription());
@@ -528,12 +537,17 @@ final class HarnessAgentBuilderSupport {
             // (Phase B-0) Without this every (user, parent-session) shares the same bucket and
             // can read each other's subagent conversations through AgentStateStore.get(...).
             String childSessionId = deriveChildSessionId(decl, parentRc);
+            String childAgentId = remoteChildAgentId(remoteParentId, "declared", decl.getName());
+            boolean sharedFiles = decl.getWorkspaceMode() == WorkspaceMode.SHARED;
 
             // ---- Build child agent ----
             HarnessAgent.Builder sub =
                     HarnessAgent.builder()
                             .name(decl.getName())
-                            .enablePendingToolRecovery(capturedPendingToolRecovery)
+                            .enablePendingToolRecovery(
+                                    decl.getEnablePendingToolRecovery() != null
+                                            ? decl.getEnablePendingToolRecovery()
+                                            : capturedPendingToolRecovery)
                             .description(decl.getDescription())
                             .model(effectiveModel)
                             .toolkit(
@@ -545,6 +559,7 @@ final class HarnessAgentBuilderSupport {
                             .asLeafSubagent()
                             .contextPolicy(capturedContextPolicy)
                             .sysPrompt(buildSubagentSysPrompt(sysPromptBase));
+            if (childAgentId != null) sub.agentId(childAgentId);
 
             if (capturedMemoryEnabled) sub.memory(capturedMemoryConfig);
 
@@ -568,14 +583,20 @@ final class HarnessAgentBuilderSupport {
             var childTools = childToolsConfig(capturedToolsConfig, decl.getTools());
             if (childTools != null) sub.toolsConfig(childTools);
             capturedRoutes.forEach(sub::filesystemRoute);
-            if (decl.getWorkspaceMode() == WorkspaceMode.SHARED && capturedSharedBackend != null) {
+            if (sharedFiles && capturedSharedBackend != null) {
                 sub.abstractFilesystem(capturedSharedBackend);
             } else if (capturedSandboxSpec != null) {
                 sub.filesystem(capturedSandboxSpec);
             } else if (capturedRemoteSpec != null) {
-                sub.filesystem(capturedRemoteSpec);
-            } else if (decl.getWorkspaceMode() != WorkspaceMode.SHARED
-                    && capturedLocalFilesystemSpec != null) {
+                sub.filesystem(
+                        sharedFiles
+                                ? capturedRemoteSpec
+                                : capturedRemoteSpec.forIsolatedRemoteChild());
+                if (remoteParentId != null) {
+                    sub.sharedRemoteWorkspace =
+                            new SharedRemoteWorkspace(remoteParentId, parentRc, sharedFiles);
+                }
+            } else if (!sharedFiles && capturedLocalFilesystemSpec != null) {
                 sub.filesystem(cloneLocalSpecForSubagent(capturedLocalFilesystemSpec));
             }
 
@@ -742,11 +763,43 @@ final class HarnessAgentBuilderSupport {
         return trimmed.replaceAll("[/\\\\\\s\\p{Cntrl}]", "_");
     }
 
+    private static RemoteFilesystemSpec captureRemoteFilesystemSpec(HarnessAgent.Builder parent) {
+        var spec = parent.remoteFilesystemSpec;
+        return spec == null ? null : spec.snapshot();
+    }
+
+    private static String remoteParentAgentId(HarnessAgent.Builder parent) {
+        if (parent.remoteFilesystemSpec == null || !parent.remoteFilesystemSpec.isRemoteOnly()) {
+            return null;
+        }
+        String parentId = AgentBase.normalizeAgentId(parent.agentId);
+        if (parentId == null) {
+            throw new IllegalStateException("A remote-only parent needs a stable agentId");
+        }
+        return parentId;
+    }
+
+    /** Derives a cross-replica child ID from the parent ID, declaration source, and child name. */
+    private static String remoteChildAgentId(String parentId, String source, String childName) {
+        if (parentId == null) {
+            return null;
+        }
+        String identity = parentId + "\0" + source + "\0" + childName;
+        return "remote-child-" + UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8));
+    }
+
     /**
-     * Resolves the runtime workspace root for a declared subagent. Creates the auto-generated
-     * isolated directory when needed.
+     * Resolves the runtime workspace root for a declared subagent and creates the auto-generated
+     * isolated directory when needed. Returns {@code null} for a remote-only parent.
      */
     static Path resolveDeclaredWorkspace(SubagentDeclaration decl, Path mainWorkspace) {
+        if (mainWorkspace == null) {
+            if (decl.getWorkspacePath() != null) {
+                throw new IllegalArgumentException(
+                        "A remote-only subagent cannot specify a local workspace path");
+            }
+            return null;
+        }
         if (decl.getWorkspacePath() != null) {
             if (decl.getWorkspaceMode() == WorkspaceMode.SHARED) {
                 return mainWorkspace;
@@ -842,7 +895,7 @@ final class HarnessAgentBuilderSupport {
         }
 
         AbstractFilesystem fs = wsManager.getFilesystem();
-        var factoryFn = lateSubagentFactory(b, workspace, sandboxFs);
+        var factoryFn = workspace == null ? null : lateSubagentFactory(b, workspace, sandboxFs);
         return new SubagentsMiddleware(entries, repo, wsManager, fs, workspace, factoryFn);
     }
 
@@ -858,15 +911,21 @@ final class HarnessAgentBuilderSupport {
         var factoryFn = lateSubagentFactory(b, workspace, sandboxFs);
         DefaultAgentManager manager = new DefaultAgentManager(staticEntries, wsManager);
         return new DynamicSubagentsMiddleware(
-                staticEntries, fs, workspace, factoryFn, manager, b.externalSubagentTool, repo);
+                staticEntries,
+                fs,
+                workspace,
+                factoryFn,
+                manager,
+                b.externalSubagentTool,
+                repo,
+                workspace == null);
     }
 
     private static Function<SubagentDeclaration, SubagentFactory> lateSubagentFactory(
             HarnessAgent.Builder b, Path workspace, SandboxBackedFilesystem sandboxFs) {
         // Late declarations belong to the built parent, even when its builder is reused.
-        var journal = b.journalConfigurer();
-        var routes = Map.copyOf(b.filesystemRoutes);
-        return decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs, journal, routes);
+        var create = captureDeclaredFactory(b, workspace, sandboxFs);
+        return decl -> parentRc -> create.apply(decl, parentRc);
     }
 
     private static TaskRepository resolveTaskRepository(
@@ -885,10 +944,13 @@ final class HarnessAgentBuilderSupport {
                 "WorkspaceManager must be non-null when resolving the default TaskRepository;"
                     + " HarnessAgent.build() always constructs one. Pass an explicit"
                     + " .taskRepository(...) if you need a non-workspace-backed implementation.");
-        String taskAgentId =
-                b.agentId != null && !b.agentId.isBlank()
-                        ? b.agentId
-                        : (b.name != null && !b.name.isBlank() ? b.name : "ReActAgent");
+        String taskAgentId = remoteParentAgentId(b);
+        if (taskAgentId == null) {
+            taskAgentId =
+                    b.agentId != null && !b.agentId.isBlank()
+                            ? b.agentId
+                            : (b.name != null && !b.name.isBlank() ? b.name : "ReActAgent");
+        }
         return new WorkspaceTaskRepository(wsManager, taskAgentId, resolvePeriodicGate(b));
     }
 

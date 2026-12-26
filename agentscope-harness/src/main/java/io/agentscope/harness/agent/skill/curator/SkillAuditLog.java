@@ -62,11 +62,29 @@ public class SkillAuditLog {
 
     private final AbstractFilesystem filesystem;
     private final WorkspaceManager workspaceManager;
-    private final ReentrantLock lock = new ReentrantLock();
+    private final RuntimeContext context;
+    private final ReentrantLock lock;
 
     public SkillAuditLog(AbstractFilesystem filesystem, WorkspaceManager workspaceManager) {
+        this(filesystem, workspaceManager, RuntimeContext.empty(), new ReentrantLock());
+    }
+
+    private SkillAuditLog(
+            AbstractFilesystem filesystem,
+            WorkspaceManager workspaceManager,
+            RuntimeContext context,
+            ReentrantLock lock) {
         this.filesystem = filesystem;
         this.workspaceManager = workspaceManager;
+        this.context = context != null ? context : RuntimeContext.empty();
+        this.lock = lock;
+    }
+
+    /** Binds filesystem-only and remote-only workspace audit reads and appends to the caller. */
+    public SkillAuditLog forContext(RuntimeContext context) {
+        return workspaceManager == null || workspaceManager.getWorkspace() == null
+                ? new SkillAuditLog(filesystem, workspaceManager, context, lock)
+                : this;
     }
 
     /** A single audit row. */
@@ -110,12 +128,12 @@ public class SkillAuditLog {
             String content = json + "\n";
             // Use WorkspaceManager's append helper so we stay on the standard write path.
             if (workspaceManager != null) {
-                workspaceManager.appendUtf8WorkspaceRelative(RuntimeContext.empty(), path, content);
+                workspaceManager.appendUtf8WorkspaceRelative(context, path, content);
             } else if (filesystem != null) {
                 // Fallback when no WorkspaceManager — read existing then upload concatenated.
                 String existing = "";
                 try {
-                    var rr = filesystem.read(RuntimeContext.empty(), path, 0, 0);
+                    var rr = filesystem.read(context, path, 0, 0);
                     if (rr.isSuccess()
                             && rr.fileData() != null
                             && rr.fileData().content() != null) {
@@ -124,7 +142,7 @@ public class SkillAuditLog {
                 } catch (Exception ignored) {
                 }
                 filesystem.uploadFiles(
-                        RuntimeContext.empty(),
+                        context,
                         List.of(
                                 Map.entry(
                                         path,
@@ -150,7 +168,7 @@ public class SkillAuditLog {
         }
         String path = AUDIT_DIR + "/" + dayUtc + ".jsonl";
         try {
-            var rr = filesystem.read(RuntimeContext.empty(), path, 0, 0);
+            var rr = filesystem.read(context, path, 0, 0);
             if (!rr.isSuccess() || rr.fileData() == null || rr.fileData().content() == null) {
                 return List.of();
             }

@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.middleware;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -25,24 +26,34 @@ import static org.mockito.Mockito.when;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.middleware.AgentInput;
+import io.agentscope.core.model.Model;
+import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.coordination.LocalPeriodicGate;
 import io.agentscope.harness.agent.coordination.PeriodicGate;
 import io.agentscope.harness.agent.coordination.StoreBackedPeriodicGate;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.memory.MemoryBackgroundTasks;
 import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.MemoryConsolidator;
+import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -123,6 +134,93 @@ class MemoryMiddlewareThrottleIsolationTest {
                 MemoryConfig.FlushTrigger.throttled(Duration.ofHours(1)),
                 scope,
                 gate);
+    }
+
+    @ParameterizedTest
+    @EnumSource(IsolationScope.class)
+    void sharedChildClaimsTheParentsMemorySlot(IsolationScope scope) {
+        var store = new InMemoryStore();
+        var builder =
+                HarnessAgent.builder()
+                        .agentId("parent")
+                        .model(mock(Model.class))
+                        .filesystem(
+                                new RemoteFilesystemSpec(store).remoteOnly().isolationScope(scope))
+                        .subagent(
+                                SubagentDeclaration.builder()
+                                        .name("private-worker")
+                                        .description("Isolated")
+                                        .workspaceMode(WorkspaceMode.ISOLATED)
+                                        .build())
+                        .memory(
+                                MemoryConfig.builder()
+                                        .flushTrigger(
+                                                MemoryConfig.FlushTrigger.throttled(
+                                                        Duration.ofHours(1)))
+                                        .build());
+        RuntimeContext childCall =
+                RuntimeContext.builder().userId("alice").sessionId("child").build();
+        var entries = builder.buildSubagentEntries(null);
+        try (var parent = builder.build();
+                var child = child(entries, "general-purpose");
+                var isolated = child(entries, "private-worker")) {
+            var parentFs = parent.getWorkspaceManager().getFilesystem();
+            var childFs = child.getWorkspaceManager().getFilesystem();
+            assertTrue(parentFs.write(RC, "memory/probe.md", "shared").isSuccess());
+            assertTrue(childFs.exists(childCall, "memory/probe.md"));
+            assertFalse(
+                    isolated.getWorkspaceManager()
+                            .getFilesystem()
+                            .exists(childCall, "memory/probe.md"));
+            assertTrue(flushOf(parent).shouldFlushNow(RC));
+            assertFalse(flushOf(child).shouldFlushNow(childCall));
+            assertTrue(flushOf(isolated).shouldFlushNow(childCall));
+            assertEquals(
+                    maintenanceOf(parent).timerKeyFor(RC),
+                    maintenanceOf(child).timerKeyFor(childCall));
+            assertEquals(
+                    scope == IsolationScope.SESSION, flushOf(parent).shouldFlushNow(childCall));
+        }
+    }
+
+    private static HarnessAgent child(List<SubagentEntry> entries, String name) {
+        return (HarnessAgent)
+                entries.stream()
+                        .filter(e -> e.name().equals(name))
+                        .findFirst()
+                        .orElseThrow()
+                        .factory()
+                        .create(RC);
+    }
+
+    private static MemoryMaintenanceMiddleware maintenanceOf(HarnessAgent agent) {
+        return agent.getDelegate().getMiddlewares().stream()
+                .filter(MemoryMaintenanceMiddleware.class::isInstance)
+                .map(MemoryMaintenanceMiddleware.class::cast)
+                .findFirst()
+                .orElseThrow();
+    }
+
+    @Test
+    void hostlessCompositeDoesNotRequireARemoteMemoryRoute() {
+        var fs = new CompositeFilesystem(mock(AbstractFilesystem.class), Map.of());
+        var flush =
+                new MemoryFlushMiddleware(
+                        new WorkspaceManager(null, fs),
+                        null,
+                        null,
+                        MemoryConfig.FlushTrigger.throttled(Duration.ofHours(1)),
+                        IsolationScope.SESSION);
+        assertTrue(flush.shouldFlushNow(RC));
+        assertFalse(flush.shouldFlushNow(RC));
+    }
+
+    private static MemoryFlushMiddleware flushOf(HarnessAgent agent) {
+        return agent.getDelegate().getMiddlewares().stream()
+                .filter(MemoryFlushMiddleware.class::isInstance)
+                .map(MemoryFlushMiddleware.class::cast)
+                .findFirst()
+                .orElseThrow();
     }
 
     private static MemoryMaintenanceMiddleware maintenance(

@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
 import io.agentscope.extensions.jdbc.dialect.table.StoreDialect;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.JdbcStoreAddress;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.sql.Connection;
@@ -54,6 +55,7 @@ public class JdbcStore implements BaseStore {
     private static final String NS_SEPARATOR = "";
 
     private final DataSource dataSource;
+    private final JdbcStoreAddress address;
     private final StoreDialect dialect;
     private final ObjectMapper objectMapper;
     private volatile Boolean pointReadsForBatch;
@@ -61,6 +63,7 @@ public class JdbcStore implements BaseStore {
     private JdbcStore(Builder b) {
         this.dataSource = b.dataSource;
         this.dialect = b.dialect;
+        this.address = new JdbcStoreAddress(dataSource, dialect.storeTableName());
         this.objectMapper = b.objectMapper != null ? b.objectMapper : new ObjectMapper();
     }
 
@@ -107,6 +110,11 @@ public class JdbcStore implements BaseStore {
         } catch (SQLException e) {
             throw new IllegalStateException("JdbcStore put failed", e);
         }
+    }
+
+    @Override
+    public void validateAddress(List<String> namespace, String key) {
+        address.validate(namespacePath(namespace), key);
     }
 
     @Override

@@ -71,6 +71,97 @@ The framework automatically routes the following paths to the shared KV, each in
 
 Paths not in the table above fall through to a local `LocalFilesystem` (no shell).
 
+#### Run without a host workspace
+
+Use `remoteOnly()` when a replica must be able to continue a conversation without mounting a
+workspace. The example uses a shared PostgreSQL store:
+
+```java
+import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
+import io.agentscope.extensions.jdbc.store.JdbcStore;
+
+// Initialize the shared table and its prefix index once during deployment.
+var dialect = AbstractJdbcDialect.from(dataSource).build();
+var store = JdbcStore.builder(dataSource).dialect(dialect).build();
+try (HarnessAgent agent = HarnessAgent.builder()
+        .name("customer-service")
+        .agentId("customer-service")
+        .model(model)
+        .filesystem(new RemoteFilesystemSpec(store).remoteOnly())
+        .build()) {
+    // IDs come from the authenticated application and remain the same on each replica.
+    RuntimeContext context = RuntimeContext.builder()
+            .userId(tenantScopedUserId)
+            .sessionId(sessionId)
+            .build();
+    agent.call("Continue my conversation", context).block();
+}
+```
+
+Set an explicit, stable `agentId` and use the same store and isolation scope on each replica.
+`USER` (the default) requires a user ID and shares files across sessions of that user.
+`SESSION` requires both IDs and keeps files separate when two users use the same session ID.
+Existing hybrid sessions retain their addresses. Moving one to remote-only `SESSION`
+changes its storage namespace; explicitly import the old journal and files into the
+verified owner's scope before continuing it there.
+`AGENT` shares files within an agent; `GLOBAL` shares files across agents that use the same
+store. Neither requires a caller ID for workspace file access. Missing or blank required IDs
+are rejected. These settings govern file access; Thread journals and task records
+remain separate by agent, user, and session. Remote-only mode does not import legacy
+snapshots or read old Hybrid task records from the shared `AGENT` or `GLOBAL` namespaces.
+Supply trusted IDs and include the tenant in the user ID if it is not already globally unique.
+Use a shared adapter with atomic compare-and-set writes and native prefix listing within an
+exact namespace, such as PostgreSQL. Check the
+[store matrix](#available-basestore-implementations) below; an in-memory store cannot resume
+across processes.
+
+Use stable IDs that fit the configured store; they do not have to be UUIDs. On SQL
+stores, the encoded namespace and the full journal key (including its suffix) must
+fit the actual columns. The default PostgreSQL table created by the JDBC example
+uses 2048-character columns. MySQL and the dedicated PostgreSQL store have narrower
+default columns; check the IDs generated for subagents too. If the addresses do not fit,
+choose a wider-capacity store or a schema that fits within the database's index limits.
+For existing PostgreSQL tables, use plain `TEXT`, `VARCHAR`, or
+`CHAR` address columns and set `autoCreateTable(false)` after provisioning tables and indexes.
+Recreate store adapters and their data sources after changing column widths.
+
+Do not pass `.workspace(...)`: the builder rejects a local workspace, and there is no local
+template fallback. Provision `AGENTS.md`, `knowledge/`, and `skills/` in the appropriate
+remote scope before the call, for example with
+`agent.workspaceFor(userId, sessionId).writeUtf8WorkspaceRelative(...)`. Import files that used
+to be local, such as `notes/a.md`, explicitly. Register build-time subagents with `.subagent(...)`
+and configure MCP servers and tool rules with `.toolsConfig(...)`.
+
+Remote file search matches keys case-sensitively with `/` as the separator. For example,
+`glob_files` can find `knowledge/runbook:api.md` even on a Windows host.
+
+The built-in general-purpose subagent and declarations with `WorkspaceMode.SHARED` see
+the parent's workspace files. In `SESSION` scope this means the spawning parent's session,
+even though the child has its own Thread journal and task route. `ISOLATED` declarations
+continue to use their own remote workspace. If the parent uses `GLOBAL`, an `ISOLATED`
+child uses `AGENT` scope for its workspace files. Both kinds of child resume their own
+journal when recreated with the same declaration and identity. Publishing a child through
+`expose_to_user` is not supported in remote-only workspaces.
+
+With `disableDynamicSkills()`, ordinary repositories are still snapshotted at build time.
+In a remote-only `USER` or `SESSION` workspace, the workspace skill repository is loaded
+with the caller's identity at invocation time. Use `disableDefaultWorkspaceSkills()`
+to omit the default read-only source; an enabled `skill_manage` still supplies its writable source.
+
+Keep the default Thread journal to continue **committed conversations** without a local state
+store. Remote-only mode does not support `journalEnabled(false)`.
+Workspace file and memory writes commit separately from the journal. After a process exits,
+another replica can see an acknowledged file write even if it recovers an earlier journal
+checkpoint. Journal recovery does not restore a workspace snapshot or undo those writes.
+The working directory can be read-only. The JVM and dependencies may still need a separate
+writable temporary directory, configured with `-Djava.io.tmpdir` for JVM temporary files.
+
+The workspace provides file tools. Use a sandbox for shell execution. Local subagent tasks
+can be collected with `wait_async_results(task_ids=...)` or `wait_async_results(wait_all=true)`.
+For asynchronous tools or takeover of an active task, use the [Durable runtime](../durable/index)
+with its own execution and storage configuration. Remote-only Harness does not use the legacy
+inbox or Teams configuration.
+
 #### Example: multi-replica customer-service agent
 
 Three pods each running a `HarnessAgent`, sharing one Redis as the `BaseStore`:
@@ -180,11 +271,15 @@ JDBC guide for the index statement.
 
 #### Available `BaseStore` implementations
 
-| Implementation | Description |
-|---------------|-------------|
-| `RedisStore` | Jedis-based, for low-latency high-concurrency | `agentscope-extensions-redis` |
-| `JdbcStore` | JDBC-based, for MySQL / PostgreSQL / H2 / SQLite | `agentscope-extensions-jdbc` |
-| `InMemoryStore` | In-memory, for testing | `agentscope-harness` |
+| Implementation | Module | Atomic journal writes | Exact namespace prefix listing | Across processes |
+|---|---|---|---|---|
+| `RedisStore` | `agentscope-extensions-redis` | Yes | Yes | Shared Redis |
+| `JdbcStore` | `agentscope-extensions-jdbc` | Yes | Yes | Shared database |
+| `PostgresBaseStore` | `agentscope-extensions-postgresql` | Yes | Yes | Shared PostgreSQL |
+| `JdbcStore` (legacy) | `agentscope-extensions-mysql` | Yes | Yes | Shared database |
+| `MongoBaseStore` | `agentscope-extensions-mongodb` | Yes | Yes | Shared MongoDB |
+| `CosBaseStore` / `OssBaseStore` | COS / OSS extensions | No | No exact namespace guarantee | Hybrid file storage only |
+| `InMemoryStore` | `agentscope-harness` | Yes | Yes | No; for tests |
 
 ---
 
@@ -593,7 +688,7 @@ For other execution backends, already-truncated content cannot be reconstructed 
 
 ### tools.json / MCP servers
 
-`tools.json` is read once from the workspace at `build()` time (through `WorkspaceManager`, supporting two-layer reads), registering MCP servers and applying allow/deny filters. **Behavior is the same across all three modes** — configuration is read at build time, unaffected by the runtime filesystem mode.
+`tools.json` is read once from a local or hybrid workspace at `build()` time, registering MCP servers and applying allow/deny filters. In a remote-only workspace, use `.toolsConfig(...)` at build time instead.
 
 Under shared-store mode, `tools.json` also follows the "remote upper, local template lower" overlay: modifying `tools.json` via an admin console requires **re-building the agent to take effect** (MCP server registration is a one-time operation).
 

@@ -18,6 +18,7 @@ package io.agentscope.extensions.postgresql.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.JdbcStoreAddress;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
@@ -202,6 +203,7 @@ public class PostgresBaseStore implements BaseStore {
             """;
 
     private final DataSource dataSource;
+    private final JdbcStoreAddress address;
     private final ObjectMapper objectMapper;
     private final String schemaName;
     private final String tableName;
@@ -225,6 +227,7 @@ public class PostgresBaseStore implements BaseStore {
         this.schemaName = b.schemaName;
         this.tableName = b.tableName;
         this.qualifiedTableName = getQualifiedTableName(schemaName, tableName);
+        this.address = new JdbcStoreAddress(dataSource, qualifiedTableName);
         this.selectSql = String.format(SELECT_SQL, qualifiedTableName);
         this.upsertSql = String.format(UPSERT_SQL, qualifiedTableName);
         this.insertSql = String.format(INSERT_SQL, qualifiedTableName);
@@ -394,6 +397,11 @@ public class PostgresBaseStore implements BaseStore {
         } catch (SQLException e) {
             throw new IllegalStateException("PostgresBaseStore put failed", e);
         }
+    }
+
+    @Override
+    public void validateAddress(List<String> namespace, String key) {
+        address.validate(namespacePath(namespace), key);
     }
 
     @Override

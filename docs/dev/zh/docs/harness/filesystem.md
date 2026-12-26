@@ -70,6 +70,79 @@ HarnessAgent agent = HarnessAgent.builder()
 
 其余不在上表的路径落到本地 `LocalFilesystem`（无 shell）。
 
+#### 不挂载宿主工作区
+
+如果任意副本都需要在没有工作区挂载的情况下继续会话，使用 `remoteOnly()`。下面以共享
+PostgreSQL 为例：
+
+```java
+import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
+import io.agentscope.extensions.jdbc.store.JdbcStore;
+
+// 部署时初始化共享表和前缀索引。
+var dialect = AbstractJdbcDialect.from(dataSource).build();
+var store = JdbcStore.builder(dataSource).dialect(dialect).build();
+try (HarnessAgent agent = HarnessAgent.builder()
+        .name("customer-service")
+        .agentId("customer-service")
+        .model(model)
+        .filesystem(new RemoteFilesystemSpec(store).remoteOnly())
+        .build()) {
+    // ID 由应用在鉴权后提供，各副本使用相同的值。
+    RuntimeContext context = RuntimeContext.builder()
+            .userId(tenantScopedUserId)
+            .sessionId(sessionId)
+            .build();
+    agent.call("继续我的会话", context).block();
+}
+```
+
+显式设置稳定的 `agentId`，各副本使用同一个存储和隔离范围。默认 `USER` 要求用户 ID，
+同一用户的不同会话共享文件。`SESSION` 要求用户 ID 和会话 ID；不同用户使用相同会话 ID 也不共享文件。
+已有混合模式会话的地址保持不变。将已有会话切到全远程 `SESSION` 时，命名空间会改变；
+接续前要将旧日志和文件显式导入已确认归属的用户范围。`AGENT` 在同一 Agent 内共享文件，`GLOBAL` 在使用
+同一存储的 Agent 之间共享文件；这两种范围访问工作区文件时不要求调用方 ID。缺失或空白的必填 ID 会被拒绝。
+这些设置控制文件访问；Thread 日志和任务记录仍按 Agent、用户和会话隔离。纯远端模式不会自动导入旧快照，
+也不会读取旧 Hybrid `AGENT` 或 `GLOBAL` 共享命名空间中的任务记录。应用必须传入可信 ID；如果用户 ID 并非全局唯一，
+请在其中包含租户信息。存储必须支持原子比较并写入，以及在单个指定命名空间内原生按前缀列键，
+例如 PostgreSQL。参见下方[存储支持矩阵](#basestore-可用实现)；内存存储无法跨进程接续会话。
+
+使用能放入后端的稳定 ID，无需采用 UUID。SQL 会检查编码后的命名空间和含后缀的完整日志键；
+上述通用 JDBC 的 PostgreSQL 默认表使用 2048 字符列。MySQL 和专用 PostgreSQL Store 的默认列更窄；
+也要检查框架生成的子 Agent 地址。放不下时，请选容量更大的 Store，或调整表结构并满足数据库的索引限制。
+已有 PostgreSQL 表请使用普通的
+`TEXT`、`VARCHAR` 或 `CHAR` 地址列。表与索引就绪后，可以设置 `autoCreateTable(false)`。
+修改列宽后请重建存储适配器和数据源。
+
+不要传 `.workspace(...)`：构建时会拒绝宿主工作区，读取也不会回退到本机模板。在调用前将
+`AGENTS.md`、`knowledge/`、`skills/` 写入对应的远端作用域，例如通过
+`agent.workspaceFor(userId, sessionId).writeUtf8WorkspaceRelative(...)`。`notes/a.md` 这类原本
+落在本机的文件需要显式导入。构建时需要注册的子 Agent 通过 `.subagent(...)` 声明，MCP 服务和
+工具规则通过 `.toolsConfig(...)` 配置。
+
+远端文件搜索区分大小写，以 `/` 分隔路径。例如，即使宿主机是 Windows，
+`glob_files` 也能找到 `knowledge/runbook:api.md`。
+
+内置通用子 Agent 和声明为 `WorkspaceMode.SHARED` 的子 Agent 共享父 Agent 的工作区文件。
+在 `SESSION` 模式下，共享的是发起调用的父会话；子 Agent 的 Thread 日志和任务路由仍独立。
+`ISOLATED` 子 Agent 继续使用自己的远端工作区。如果父 Agent 使用 `GLOBAL`，独立子 Agent 的工作区文件使用
+`AGENT` 范围。用相同声明和身份重建时，两种子 Agent 都接续自己的日志。
+全远程工作区不支持通过 `expose_to_user` 公开子 Agent。
+
+`disableDynamicSkills()` 仍会在构建时为普通仓库生成快照。全远程工作区采用 `USER` 或
+`SESSION` 隔离时，工作区 Skill 仓库在每次调用时按调用者身份读取。要省略默认工作区 Skill
+只读来源，请使用 `disableDefaultWorkspaceSkills()`；显式启用的 `skill_manage` 仍会提供可写来源。
+
+保留默认 Thread 日志即可接续**已提交会话**，无需本机状态存储。全远程模式不支持 `journalEnabled(false)`。
+工作区文件和记忆的写入独立于 Thread 日志提交。进程退出后，另一副本可能从较早的日志检查点恢复，
+同时读到已确认写入的新文件。恢复日志不会恢复整套工作区快照，也不会撤销这些写入。
+进程的当前工作目录可以是只读的。JVM 或依赖仍可能需要单独的可写临时目录；
+可用 `-Djava.io.tmpdir` 指定 JVM 临时文件目录。
+
+工作区提供文件工具，执行 shell 请使用沙箱。可以用 `wait_async_results(task_ids=...)` 或
+`wait_async_results(wait_all=true)` 收集本地子 Agent 的任务结果。异步工具或运行中任务的接管由
+[Durable Runtime](../durable/index) 负责，需单独配置执行和存储。全远程 Harness 不接入旧版收件箱或 Teams 配置。
+
 #### 示例场景：多副本客服 agent
 
 三个 pod 各跑一个 `HarnessAgent`，用同一个 Redis 做 `BaseStore`：
@@ -162,11 +235,15 @@ PostgreSQL JDBC 方言（`PostgresDialect` 与 legacy 的 `PostgresJdbcStoreDial
 
 #### `BaseStore` 可用实现
 
-| 实现 | 说明 |
-|------|------|
-| `RedisStore` | 基于 Jedis，适合低延迟高并发 | `agentscope-extensions-redis` |
-| `JdbcStore` | 基于 JDBC，适合 MySQL / PostgreSQL / H2 / SQLite | `agentscope-extensions-jdbc` |
-| `InMemoryStore` | 内存实现，适合测试 | `agentscope-harness` |
+| 实现 | 模块 | 支持原子写日志 | 在指定命名空间按前缀列键 | 跨进程 |
+|---|---|---|---|---|
+| `RedisStore` | `agentscope-extensions-redis` | 是 | 是 | 共享 Redis |
+| `JdbcStore` | `agentscope-extensions-jdbc` | 是 | 是 | 共享数据库 |
+| `PostgresBaseStore` | `agentscope-extensions-postgresql` | 是 | 是 | 共享 PostgreSQL |
+| `JdbcStore`（旧版） | `agentscope-extensions-mysql` | 是 | 是 | 共享数据库 |
+| `MongoBaseStore` | `agentscope-extensions-mongodb` | 是 | 是 | 共享 MongoDB |
+| `CosBaseStore` / `OssBaseStore` | COS / OSS 扩展 | 否 | 不保证精确命名空间 | 仅用于混合模式文件 |
+| `InMemoryStore` | `agentscope-harness` | 是 | 是 | 否，用于测试 |
 
 ---
 
@@ -575,7 +652,7 @@ Harness 把仓库中当前可见的技能渲染成仅供本轮请求使用的 `<
 
 ### tools.json / MCP 服务器
 
-`tools.json` 在 `build()` 时一次性从工作区读取（走 `WorkspaceManager`，支持两层读），注册 MCP server 和 allow/deny 过滤。**三种模式下行为一致**——都是在 build 时读取配置，不受运行时 filesystem 模式影响。
+本地或混合工作区在 `build()` 时读取一次 `tools.json`，注册 MCP server 和 allow/deny 过滤。全远程工作区改用构建参数 `.toolsConfig(...)`。
 
 在共享存储模式下，`tools.json` 也走"远端为上层、本地模板为下层"的 overlay：通过管理台修改 `tools.json` 后，**需要重新 build agent 才能生效**（MCP server 注册是一次性的）。
 

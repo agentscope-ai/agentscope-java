@@ -30,6 +30,7 @@ import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 
 /**
  * Prefix-routed filesystem that preserves shell execution on the primary sandbox backend.
@@ -39,7 +40,14 @@ import java.util.Objects;
  * primary}, so Managed Agents can mount JPA-backed {@code memory-stores/} routes alongside a
  * {@code SandboxBackedFilesystem} without losing {@code shell_execute}.
  */
-public final class RoutedSandboxFilesystem implements AbstractSandboxFilesystem {
+public final class RoutedSandboxFilesystem
+        implements AbstractSandboxFilesystem, WorkspaceGlob.View {
+
+    @Override
+    public boolean testGlobOrigin(
+            RuntimeContext rc, String path, Predicate<AbstractFilesystem> test) {
+        return composite.testGlobOrigin(rc, path, test);
+    }
 
     private final AbstractSandboxFilesystem primary;
     private final CompositeFilesystem composite;

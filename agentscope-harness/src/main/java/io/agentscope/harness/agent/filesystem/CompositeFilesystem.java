@@ -30,8 +30,6 @@ import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import java.nio.file.FileSystems;
-import java.nio.file.Path;
-import java.nio.file.PathMatcher;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -41,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -67,7 +66,14 @@ import java.util.function.Supplier;
  * fs.read(RuntimeContext.empty(), "/src/Main.java", 0, 100);      // → localFs.read(...)
  * }</pre>
  */
-public class CompositeFilesystem implements AbstractFilesystem {
+public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.View {
+
+    @Override
+    public boolean testGlobOrigin(
+            RuntimeContext rc, String path, Predicate<AbstractFilesystem> test) {
+        var route = routeForPath(path);
+        return WorkspaceGlob.testOrigin(route.backend(), rc, route.backendPath(), test);
+    }
 
     @Override
     public boolean requiresLegacyFilesystemReplay() {
@@ -273,8 +279,14 @@ public class CompositeFilesystem implements AbstractFilesystem {
         return pattern;
     }
 
+    private static String relativeMountPattern(String pattern) {
+        return WorkspaceGlob.replayMatching()
+                ? stripLeadingSlash(pattern)
+                : WorkspaceGlob.relativePattern(pattern);
+    }
+
     private static String globPatternForMount(String pattern) {
-        String relativePattern = stripLeadingSlash(pattern);
+        String relativePattern = relativeMountPattern(pattern);
         if (relativePattern.startsWith("**/")) {
             relativePattern = relativePattern.substring(3);
         }
@@ -530,20 +542,7 @@ public class CompositeFilesystem implements AbstractFilesystem {
     }
 
     private GlobResult scopedGlob(RuntimeContext context, String pattern, String path) {
-        String effectivePattern = stripLeadingSlash(pattern);
-        PathMatcher matcher =
-                FileSystems.getDefault()
-                        .getPathMatcher(
-                                "glob:"
-                                        + (effectivePattern.startsWith("**")
-                                                ? effectivePattern
-                                                : "**/" + effectivePattern));
-        String directPattern =
-                effectivePattern.startsWith("**/")
-                        ? effectivePattern.substring(3)
-                        : effectivePattern.equals("**") ? "*" : effectivePattern;
-        PathMatcher directMatcher =
-                FileSystems.getDefault().getPathMatcher("glob:" + directPattern);
+        var matcher = new WorkspaceGlob.MountMatcher(relativeMountPattern(pattern), true);
         String directory = scopeDirectory(path);
         RouteResult selected = routeForPath(path);
         List<FileInfo> matches = new ArrayList<>();
@@ -554,8 +553,8 @@ public class CompositeFilesystem implements AbstractFilesystem {
                 String relativeRoute =
                         stripLeadingSlash(route.routePrefix()).substring(directory.length());
                 if (!route.matchesChildren()) {
-                    Path relativePath = Path.of(relativeRoute);
-                    if ((matcher.matches(relativePath) || directMatcher.matches(relativePath))
+                    if (matcher.matches(
+                                    route.backend(), context, route.backendPath(), relativeRoute)
                             && route.backend().exists(context, route.backendPath())) {
                         matches.add(FileInfo.ofFile(route.routePrefix(), 0L, ""));
                     }
@@ -572,26 +571,33 @@ public class CompositeFilesystem implements AbstractFilesystem {
                         route.routePrefix() == null
                                 ? file
                                 : remapFileInfo(file, route.routePrefix(), route.matchesChildren());
-                if (!isVisibleFrom(remapped.path(), route.routePrefix())) {
-                    continue;
-                }
-                String canonicalPath = stripLeadingSlash(remapped.path());
-                if (!descendant
-                        || (canonicalPath.startsWith(directory)
-                                && (matcher.matches(
-                                                Path.of(
-                                                        canonicalPath.substring(
-                                                                directory.length())))
-                                        || directMatcher.matches(
-                                                Path.of(
-                                                        canonicalPath.substring(
-                                                                directory.length())))))) {
+                if (isVisibleFrom(remapped.path(), route.routePrefix())
+                        && (!descendant
+                                || matchesMounted(
+                                        matcher,
+                                        route.backend(),
+                                        context,
+                                        file,
+                                        remapped,
+                                        directory))) {
                     matches.add(remapped);
                 }
             }
         }
         matches.sort(Comparator.comparing(file -> stripLeadingSlash(file.path())));
         return GlobResult.success(matches);
+    }
+
+    private static boolean matchesMounted(
+            WorkspaceGlob.MountMatcher matcher,
+            AbstractFilesystem backend,
+            RuntimeContext rc,
+            FileInfo file,
+            FileInfo remapped,
+            String directory) {
+        String key = stripLeadingSlash(remapped.path());
+        return key.startsWith(directory)
+                && matcher.matches(backend, rc, file.path(), key.substring(directory.length()));
     }
 
     // ==================== AbstractFilesystem ====================
@@ -688,7 +694,20 @@ public class CompositeFilesystem implements AbstractFilesystem {
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
-        if (!isRootScope(path) && !requiresLegacyFilesystemReplay()) {
+        if (requiresLegacyFilesystemReplay()) {
+            return WorkspaceGlob.withReplayMatcher(
+                    () -> grepRoutes(runtimeContext, pattern, path, glob, true));
+        }
+        return grepRoutes(runtimeContext, pattern, path, glob, false);
+    }
+
+    private GrepResult grepRoutes(
+            RuntimeContext runtimeContext,
+            String pattern,
+            String path,
+            String glob,
+            boolean legacy) {
+        if (!isRootScope(path) && !legacy) {
             return scopedGrep(runtimeContext, pattern, path, glob);
         }
         if (path != null) {
@@ -735,7 +754,7 @@ public class CompositeFilesystem implements AbstractFilesystem {
                     }
                     if (routeResult.matches() != null) {
                         for (GrepMatch m : routeResult.matches()) {
-                            if (!requiresLegacyFilesystemReplay()
+                            if (!legacy
                                     && !stripLeadingSlash(m.path())
                                             .equals(stripLeadingSlash(exactPath))) {
                                 continue;
@@ -766,7 +785,16 @@ public class CompositeFilesystem implements AbstractFilesystem {
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
-        if (!isRootScope(path) && !requiresLegacyFilesystemReplay()) {
+        if (requiresLegacyFilesystemReplay()) {
+            return WorkspaceGlob.withReplayMatcher(
+                    () -> globRoutes(runtimeContext, pattern, path, true));
+        }
+        return globRoutes(runtimeContext, pattern, path, false);
+    }
+
+    private GlobResult globRoutes(
+            RuntimeContext runtimeContext, String pattern, String path, boolean legacyReplay) {
+        if (!isRootScope(path) && !legacyReplay) {
             return scopedGlob(runtimeContext, pattern, path);
         }
         RouteResult route = routeForPath(path);
@@ -791,52 +819,34 @@ public class CompositeFilesystem implements AbstractFilesystem {
 
         List<FileInfo> results = new ArrayList<>();
         GlobResult defaultResult = defaultBackend.glob(runtimeContext, pattern, path);
-        boolean legacyReplay = requiresLegacyFilesystemReplay();
         if (!defaultResult.isSuccess() && !legacyReplay) {
             return defaultResult;
         }
+        String effectivePattern = WorkspaceGlob.relativePattern(pattern);
+        var matcher = new WorkspaceGlob.MountMatcher(effectivePattern, !legacyReplay);
+        boolean replayMatching = WorkspaceGlob.replayMatching();
         if (defaultResult.isSuccess() && defaultResult.matches() != null) {
             for (FileInfo fi : defaultResult.matches()) {
-                if (isVisibleFrom(fi.path(), null)) {
+                if (isVisibleFrom(fi.path(), null)
+                        && (replayMatching
+                                || matcher.acceptsDefault(
+                                        defaultBackend,
+                                        runtimeContext,
+                                        fi.path(),
+                                        stripLeadingSlash(fi.path())))) {
                     results.add(fi);
                 }
             }
         }
-        String effectivePattern = pattern.startsWith("/") ? pattern.substring(1) : pattern;
-        PathMatcher fileMatcher =
-                FileSystems.getDefault()
-                        .getPathMatcher(
-                                "glob:"
-                                        + (legacyReplay || effectivePattern.startsWith("**")
-                                                ? effectivePattern
-                                                : "**/" + effectivePattern));
-        // Java NIO's PathMatcher requires at least one separator for patterns like `**/*`, so
-        // root-level files (e.g. AGENTS.md, MEMORY.md, tools.json — registered as exact-file
-        // routes with no separator in their prefix) never satisfy the recursive matcher alone.
-        // Mirror what {@link LocalFilesystem#glob} does: build a "direct" matcher by stripping
-        // the leading `**/` so depth-1 entries also match. A pattern that already lacks the
-        // recursive prefix falls through unchanged.
-        String directExpr;
-        if (effectivePattern.startsWith("**/")) {
-            directExpr = effectivePattern.substring(3);
-        } else if (effectivePattern.equals("**")) {
-            directExpr = "*";
-        } else {
-            directExpr = effectivePattern;
-        }
-        PathMatcher directFileMatcher =
-                FileSystems.getDefault().getPathMatcher("glob:" + directExpr);
         for (RouteEntry entry : sortedRoutes) {
             if (!enumeratesChildren(entry)) {
                 // Exact-file route: check existence AND match against the glob pattern so
                 // a glob("*.json", "/") does not surface AGENTS.md or other non-matching files.
-                Path entryPath =
-                        Path.of(legacyReplay ? entry.prefix() : stripLeadingSlash(entry.prefix()));
-                if (!fileMatcher.matches(entryPath) && !directFileMatcher.matches(entryPath)) {
-                    continue;
-                }
+                String entryPath =
+                        legacyReplay ? entry.prefix() : stripLeadingSlash(entry.prefix());
                 String exactPath = exactRoutePath(entry);
-                if (entry.backend().exists(runtimeContext, exactPath)) {
+                if (matcher.matches(entry.backend(), runtimeContext, exactPath, entryPath)
+                        && entry.backend().exists(runtimeContext, exactPath)) {
                     results.add(FileInfo.ofFile(entry.prefix(), 0L, ""));
                 }
                 continue;
@@ -852,19 +862,23 @@ public class CompositeFilesystem implements AbstractFilesystem {
             if (routeResult.isSuccess() && routeResult.matches() != null) {
                 for (FileInfo fi : routeResult.matches()) {
                     FileInfo remapped = remapFileInfo(fi, entry.prefix(), true);
-                    if (isVisibleFrom(remapped.path(), entry.prefix())) {
+                    if (isVisibleFrom(remapped.path(), entry.prefix())
+                            && (replayMatching
+                                    || matchesMounted(
+                                            matcher,
+                                            entry.backend(),
+                                            runtimeContext,
+                                            fi,
+                                            remapped,
+                                            ""))) {
                         results.add(remapped);
                     }
                 }
             }
         }
-        if (!legacyReplay) {
-            results.removeIf(
-                    fi -> {
-                        Path workspacePath = Path.of(stripLeadingSlash(fi.path()));
-                        return !fileMatcher.matches(workspacePath)
-                                && !directFileMatcher.matches(workspacePath);
-                    });
+        if (replayMatching && !legacyReplay) {
+            // A non-legacy child historically filtered its aggregate only after all route calls.
+            results.removeIf(file -> !matcher.matchesKey(stripLeadingSlash(file.path())));
         }
         results.sort(Comparator.comparing(FileInfo::path));
         return GlobResult.success(results);

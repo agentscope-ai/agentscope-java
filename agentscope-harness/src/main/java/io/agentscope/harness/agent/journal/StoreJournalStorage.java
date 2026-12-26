@@ -34,16 +34,32 @@ public final class StoreJournalStorage implements AtomicJournalStorage {
 
     private final BaseStore store;
     private final List<String> namespace;
+    private final boolean validateAddresses;
 
     public StoreJournalStorage(BaseStore store, List<String> namespace) {
+        this(store, namespace, false);
+    }
+
+    public StoreJournalStorage(BaseStore store, List<String> namespace, boolean validateAddresses) {
         if (!store.supportsAtomicJournalStorage())
             throw new UnsupportedOperationException(
                     "Workspace store does not declare atomic session storage: "
                             + store.getClass().getName());
         this.store = store;
+        this.validateAddresses = validateAddresses;
         var scoped = new ArrayList<>(namespace);
         scoped.add("__agentscope_session_log_v1__");
         this.namespace = List.copyOf(scoped);
+    }
+
+    @Override
+    public void validateWriteAddress(String path) {
+        if (!validateAddresses) return;
+        try {
+            store.validateAddress(namespace, path);
+        } catch (IllegalArgumentException e) {
+            throw new JournalException("Invalid Thread journal address: " + e.getMessage(), e);
+        }
     }
 
     @Override
@@ -95,6 +111,7 @@ public final class StoreJournalStorage implements AtomicJournalStorage {
 
     @Override
     public boolean compareAndSet(String path, long expected, byte[] bytes) {
+        validateWriteAddress(path);
         return store.putIfVersion(
                 namespace,
                 path,

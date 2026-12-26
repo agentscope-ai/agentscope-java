@@ -86,6 +86,7 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
     private final Duration minGap;
     private final IsolationScope isolationScope;
     private final PeriodicGate periodicGate;
+    private final String boundTimerIdentity;
 
     public MemoryMaintenanceMiddleware(
             WorkspaceManager workspaceManager,
@@ -123,12 +124,36 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
             Duration minGap,
             IsolationScope isolationScope,
             PeriodicGate periodicGate) {
+        this(
+                workspaceManager,
+                consolidator,
+                dailyFileRetentionDays,
+                minGap,
+                isolationScope,
+                periodicGate,
+                null);
+    }
+
+    /** Uses the same file owner as the flush gate for a shared remote child. */
+    public MemoryMaintenanceMiddleware(
+            WorkspaceManager workspaceManager,
+            MemoryConsolidator consolidator,
+            int dailyFileRetentionDays,
+            Duration minGap,
+            IsolationScope isolationScope,
+            PeriodicGate periodicGate,
+            RuntimeContext fileOwner) {
         this.workspaceManager = workspaceManager;
         this.consolidator = consolidator;
         this.dailyFileRetentionDays = dailyFileRetentionDays;
         this.minGap = minGap != null ? minGap : DEFAULT_MIN_GAP;
         this.isolationScope = isolationScope != null ? isolationScope : IsolationScope.USER;
         this.periodicGate = periodicGate != null ? periodicGate : new LocalPeriodicGate();
+        this.boundTimerIdentity =
+                fileOwner == null
+                        ? null
+                        : MemoryFlushMiddleware.timerKeyFor(
+                                fileOwner, this.isolationScope, workspaceManager);
     }
 
     public MemoryMaintenanceMiddleware(
@@ -220,12 +245,9 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
      * identical logic.
      */
     String timerKeyFor(RuntimeContext rc) {
-        return switch (isolationScope) {
-            case USER -> MemoryFlushMiddleware.blankToEmpty(rc != null ? rc.getUserId() : null);
-            case SESSION ->
-                    MemoryFlushMiddleware.blankToEmpty(rc != null ? rc.getSessionId() : null);
-            case AGENT, GLOBAL -> "";
-        };
+        return boundTimerIdentity != null
+                ? boundTimerIdentity
+                : MemoryFlushMiddleware.timerKeyFor(rc, isolationScope, workspaceManager);
     }
 
     private Mono<Void> consolidateMemory(RuntimeContext rc) {
@@ -276,8 +298,10 @@ public class MemoryMaintenanceMiddleware implements HarnessRuntimeMiddleware {
             String toPath = WorkspaceConstants.MEMORY_DIR + "/archive/" + fileName;
             try {
                 String namespacedPath =
-                        workspaceManager.toWorkspaceRelativeString(
-                                workspaceManager.resolveRuntimeDataPath(rc, fromPath));
+                        workspaceManager.getWorkspace() == null
+                                ? fromPath
+                                : workspaceManager.toWorkspaceRelativeString(
+                                        workspaceManager.resolveRuntimeDataPath(rc, fromPath));
                 // Some backends glob recursively; do not widen the current namespace.
                 if (!listedPath.equals(fromPath) && !listedPath.equals(namespacedPath)) {
                     log.debug("Skipping daily ledger {}: unexpected memory listing path", fileName);

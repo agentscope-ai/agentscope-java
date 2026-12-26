@@ -16,26 +16,485 @@
 package io.agentscope.harness.agent.filesystem;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
+import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.model.GrepMatch;
+import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.sandbox.BaseSandboxFilesystem;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 /** Verifies glob behavior for local and remote filesystem implementations. */
 class FilesystemGlobTest {
 
     private static final RuntimeContext RT = RuntimeContext.empty();
+
+    @Test
+    void mountedOverlaySearchKeepsBothLiteralRemoteFileNames() {
+        var remote = new RemoteFilesystem(new InMemoryStore());
+        var empty = new RemoteFilesystem(new InMemoryStore());
+        var fs =
+                new CompositeFilesystem(
+                        empty, Map.of("docs/", new OverlayFilesystem(remote, empty)));
+        var names = List.of("docs/team/notes.md", "docs/team\\notes.md");
+        for (String name : names) {
+            assertTrue(fs.write(RT, name, "needle: " + name).isSuccess());
+        }
+        assertEquals(
+                names, fs.glob(RT, "*.md", "/").matches().stream().map(FileInfo::path).toList());
+        var hits = fs.grep(RT, "needle", "/", "*.md").matches();
+        assertEquals(
+                Set.copyOf(names), hits.stream().map(GrepMatch::path).collect(Collectors.toSet()));
+        for (var hit : hits) {
+            assertEquals(
+                    "needle: " + hit.path(), fs.read(RT, hit.path(), 0, 0).fileData().content());
+            assertEquals("needle: " + hit.path(), hit.text());
+        }
+    }
+
+    @Test
+    void canonicalRemoteSpellingStillMergesWithNativeBackendAliases() {
+        var upper = new RemoteFilesystem(new InMemoryStore());
+        assertTrue(upper.write(RT, "team/notes.md", "remote").isSuccess());
+        assertTrue(upper.write(RT, "team\\notes.md", "literal").isSuccess());
+        var lower = mock(AbstractFilesystem.class);
+        when(lower.glob(RT, "*.md", "."))
+                .thenReturn(
+                        GlobResult.success(List.of(FileInfo.ofFile("./team\\notes.md", 1, ""))));
+        var fs = new OverlayFilesystem(upper, lower);
+        assertEquals(
+                List.of("/team/notes.md", "/team\\notes.md"),
+                fs.glob(RT, "*.md", ".").matches().stream().map(FileInfo::path).sorted().toList());
+    }
+
+    @Test
+    void indexedGrepShadowsDirectoriesAndSlashlessStoredKeysButNotSiblingPrefixes() {
+        var store = new InMemoryStore();
+        var upper = new RemoteFilesystem(store, List.of("upper"));
+        store.put(List.of("upper"), "team/alias.md", Map.of("content", "changed"));
+        assertTrue(upper.write(RT, "team/guide.md/index.txt", "index").isSuccess());
+        var lower = new RemoteFilesystem(new InMemoryStore());
+        for (String file :
+                List.of("team/guide.md", "team/alias.md", "team/guid.md", "team/guides.md")) {
+            assertTrue(lower.write(RT, file, "needle").isSuccess());
+        }
+        var hits = new OverlayFilesystem(upper, lower).grep(RT, "needle", "team", "*.md").matches();
+        assertEquals(
+                List.of("/team/guid.md", "/team/guides.md"),
+                hits.stream().map(GrepMatch::path).sorted().toList());
+    }
+
+    @Test
+    void upperRemoteHitNeverAsksHiddenProjectToParseItsPath() {
+        var remote = new RemoteFilesystem(new InMemoryStore());
+        assertTrue(remote.write(RT, "runbook:api.md", "upper").isSuccess());
+        var project = mock(ProjectAwareOverlay.class);
+        when(project.glob(RT, "*.md", "/")).thenReturn(GlobResult.success(List.of()));
+        doThrow(new InvalidPathException("runbook:api.md", "not a Windows host path"))
+                .when(project)
+                .testGlobOrigin(any(), anyString(), any());
+        var empty = new RemoteFilesystem(new InMemoryStore());
+        var overlay = new OverlayFilesystem(remote, project);
+        var fs = new CompositeFilesystem(empty, Map.of("docs/", overlay));
+        assertEquals(
+                List.of("docs/runbook:api.md"),
+                fs.glob(RT, "*.md", "/").matches().stream().map(FileInfo::path).toList());
+        assertTrue(overlay.testGlobOrigin(RT, "/runbook:api.md", leaf -> leaf == remote));
+        verify(project, never()).testGlobOrigin(any(), anyString(), any());
+    }
+
+    @Test
+    void localHitsUnderVirtualMountDoNotRequireAHostRepresentablePrefix(@TempDir Path dir)
+            throws Exception {
+        boolean windows = "\\".equals(dir.getFileSystem().getSeparator());
+        String stored = windows ? "Guide.MD" : "caf\u00e9.md";
+        String lookup =
+                windows
+                        ? "guide.md"
+                        : System.getProperty("os.name").startsWith("Mac")
+                                ? "cafe\u0301.md"
+                                : stored;
+        Files.writeString(dir.resolve(stored), "host");
+        // NUL is also unrepresentable on Unix, so the same failure is observable off Windows.
+        for (String mount : List.of("catalog:v2/", "virtual\0catalog/")) {
+            var fs =
+                    new CompositeFilesystem(
+                            new RemoteFilesystem(new InMemoryStore()),
+                            Map.of(mount, new LocalFilesystem(dir, true)));
+            for (String pattern : List.of("*.md", mount + lookup)) {
+                assertEquals(
+                        List.of(mount + stored),
+                        fs.glob(RT, pattern, "/").matches().stream().map(FileInfo::path).toList(),
+                        pattern);
+            }
+        }
+    }
+
+    @Test
+    void grepReusesOneRemoteListingForAllLowerFiles() {
+        var store = spy(new InMemoryStore());
+        var upper = new RemoteFilesystem(store);
+        var lower = new RemoteFilesystem(new InMemoryStore());
+        for (int i = 0; i < 100; i++) {
+            assertTrue(lower.write(RT, "doc-" + i + ".md", "needle").isSuccess());
+        }
+        var fs = new OverlayFilesystem(new BakedContextFilesystem(upper, RT), lower);
+        assertEquals(100, fs.grep(RT, "needle", "/", "*.md").matches().size());
+        verify(store).listKeys(any(), anyString(), anyInt(), anyInt());
+        verify(store, never()).get(any(), anyString());
+    }
+
+    @Test
+    void grepOnlyReportsLinesFromTheReadableFile() {
+        var upper = spy(new RemoteFilesystem(new InMemoryStore()));
+        assertTrue(upper.write(RT, "/GUIDE.MD", "quota current").isSuccess());
+        // Model a native, case-insensitive lower search without depending on rg or the OS.
+        var lower = mock(LocalFilesystem.class);
+        var lowerHits =
+                List.of(
+                        new GrepMatch("/GUIDE.MD", 1, "quota template"),
+                        new GrepMatch("/GUIDE.MD", 2, "quota obsolete"),
+                        new GrepMatch("/only.md", 1, "quota baseline"));
+        when(lower.grep(RT, "quota", "/", "*.md")).thenReturn(GrepResult.success(lowerHits));
+        var overlay = new OverlayFilesystem(upper, lower);
+
+        assertEquals("quota current", overlay.read(RT, "/GUIDE.MD", 0, 0).fileData().content());
+        clearInvocations(upper);
+        assertEquals(List.of(lowerHits.get(2)), overlay.grep(RT, "quota", "/", "*.md").matches());
+        verify(upper, never()).exists(RT, "/GUIDE.MD");
+    }
+
+    @Test
+    void inheritedReplayGrepKeepsHistoricalMergeWithoutProbingUpper() {
+        var upper = spy(new RemoteFilesystem(new InMemoryStore()));
+        var lower = new RemoteFilesystem(new InMemoryStore());
+        assertTrue(upper.write(RT, "guide.md", "updated").isSuccess());
+        assertTrue(lower.write(RT, "guide.md", "quota").isSuccess());
+        var overlay = new OverlayFilesystem(upper, lower);
+        var historical = mock(AbstractFilesystem.class);
+        when(historical.requiresLegacyFilesystemReplay()).thenReturn(true);
+        var outer = new CompositeFilesystem(lower, Map.of("docs/", overlay, "old/", historical));
+        assertEquals(1, outer.grep(RT, "quota", "docs", "*.md").matches().size());
+        verify(upper).grep(RT, "quota", "/", "*.md");
+        verify(upper, never()).grepWithListing(any(), anyString(), anyString(), anyString());
+        verify(upper, never()).exists(RT, "/guide.md");
+    }
+
+    @Test
+    @EnabledOnOs({OS.MAC, OS.WINDOWS})
+    void mountedLocalNamesKeepHostMatchingEvenThroughNestedViews(@TempDir Path dir)
+            throws Exception {
+        boolean windows = "\\".equals(dir.getFileSystem().getSeparator());
+        String stored = windows ? "GUIDE.MD" : "caf\u00e9.md";
+        String pattern = windows ? "guide.md" : "cafe\u0301.md";
+        Files.writeString(dir.resolve(stored), "local");
+        Files.writeString(dir.resolve("old-" + stored), "hidden");
+        var local = new LocalFilesystem(dir, true);
+        var overrides = new RemoteFilesystem(new InMemoryStore());
+        assertTrue(overrides.write(RT, "old-" + stored, "override").isSuccess());
+        var templates = new OverlayFilesystem(overrides, local);
+        var remote = new RemoteFilesystem(new InMemoryStore());
+        assertTrue(remote.write(RT, stored, "remote").isSuccess());
+        var empty = new RemoteFilesystem(new InMemoryStore());
+        var inner = new CompositeFilesystem(empty, Map.of("host/", templates, "store/", remote));
+        var outer =
+                new CompositeFilesystem(
+                        empty, Map.of("docs/team/", new BakedContextFilesystem(inner, RT)));
+        assertEquals(1, local.glob(RT, pattern, "/").matches().size());
+        assertTrue(remote.glob(RT, pattern, "/").matches().isEmpty());
+        for (String scope : List.of("docs/team/host", "docs/team", "docs", "/")) {
+            assertEquals(
+                    List.of("docs/team/host/" + stored),
+                    outer.glob(RT, "*" + pattern, scope).matches().stream()
+                            .map(FileInfo::path)
+                            .toList(),
+                    scope);
+        }
+    }
+
+    @Test
+    void hostPatternSyntaxDoesNotInvalidateRemoteMountHits(@TempDir Path template) {
+        var remote = new RemoteFilesystem(new InMemoryStore());
+        assertTrue(remote.write(RT, "B.md", "remote").isSuccess());
+        var mount = new OverlayFilesystem(remote, new LocalFilesystem(template, true));
+        var fs =
+                new CompositeFilesystem(
+                        new RemoteFilesystem(new InMemoryStore()), Map.of("docs/", mount));
+
+        assertEquals(
+                List.of("docs/B.md"),
+                fs.glob(RT, "docs/[A-\\Z].md", "/").matches().stream()
+                        .map(FileInfo::path)
+                        .toList());
+    }
+
+    @Test
+    void wrappedSandboxUsesTheSameRootGlobFilterAndBoundContext() {
+        var sandbox = mock(BaseSandboxFilesystem.class);
+        var owner = RuntimeContext.builder().userId("catalog").build();
+        String pattern = "[^A]*.md";
+        when(sandbox.glob(owner, pattern, "/"))
+                .thenReturn(
+                        GlobResult.success(
+                                List.of(
+                                        FileInfo.ofFile("README.md", 6, ""),
+                                        FileInfo.ofFile("^guide.md", 1, ""))));
+        var fs = new CompositeFilesystem(new BakedContextFilesystem(sandbox, owner), Map.of());
+        assertEquals(
+                List.of("^guide.md"),
+                fs.glob(RT, pattern, "/").matches().stream().map(FileInfo::path).toList());
+        verify(sandbox).glob(owner, pattern, "/");
+    }
+
+    @Test
+    void nestedScopedReplayKeepsHistoricalPatternAndExactMountCalls() {
+        var empty = new RemoteFilesystem(new InMemoryStore());
+        var exact = spy(new RemoteFilesystem(new InMemoryStore()));
+        assertTrue(exact.write(RT, "team/README.md", "text").isSuccess());
+        var subdir = spy(new RemoteFilesystem(new InMemoryStore()));
+        var inner =
+                new CompositeFilesystem(
+                        empty, Map.of("team/README.md", exact, "team/sub/", subdir));
+        var historical = mock(AbstractFilesystem.class);
+        when(historical.requiresLegacyFilesystemReplay()).thenReturn(true);
+        var outer = new CompositeFilesystem(empty, Map.of("docs/", inner, "old/", historical));
+        assertEquals(
+                List.of("docs/team/README.md"),
+                outer.glob(RT, "//README.md", "docs/team").matches().stream()
+                        .map(FileInfo::path)
+                        .toList());
+        verify(exact).exists(RT, "/team/README.md");
+        verify(subdir).glob(RT, "//README.md", "/");
+        assertTrue(inner.glob(RT, "//README.md", "team").matches().isEmpty());
+    }
+
+    @Test
+    void remoteSearchMatchesStoredKeysWithoutHostPathRules() {
+        var fs = new RemoteFilesystem(new InMemoryStore(), List.of("portable"));
+        for (String key :
+                List.of(
+                        "docs/runbook:api.md",
+                        "docs/runbook:API.md",
+                        "docs/team//runbook:api.md")) {
+            assertTrue(fs.write(RT, key, "needle").isSuccess());
+        }
+
+        assertEquals(
+                List.of("/docs/team//runbook:api.md"),
+                fs.glob(RT, "team//runbook:[a-c]p?.{md,txt}", "docs").matches().stream()
+                        .map(file -> file.path())
+                        .toList());
+        assertEquals(
+                List.of("/docs/runbook:api.md", "/docs/team//runbook:api.md"),
+                fs.glob(RT, "**/runbook:api.md", "docs").matches().stream()
+                        .map(file -> file.path())
+                        .toList());
+        assertEquals(
+                Set.of("/docs/runbook:api.md", "/docs/team//runbook:api.md"),
+                fs.grep(RT, "needle", "docs", "**/runbook:api.md").matches().stream()
+                        .map(match -> match.path())
+                        .collect(Collectors.toSet()));
+    }
+
+    @Test
+    void remoteGlobPreservesEscapesAndRejectsMalformedPatterns() {
+        var fs = new RemoteFilesystem(new InMemoryStore());
+        for (String key :
+                List.of("docs/a-+.md", "docs/aa+.md", "docs/ab+.md", "docs/a-b.md", "docs/0.md")) {
+            assertTrue(fs.write(RT, key, key).isSuccess());
+        }
+        assertEquals(
+                List.of("/docs/a-+.md", "/docs/aa+.md"),
+                fs.glob(RT, "a[-a]\\+.{md,txt}", "docs").matches().stream()
+                        .map(file -> file.path())
+                        .toList());
+        assertEquals(
+                List.of("/docs/0.md"),
+                fs.glob(RT, "[!^-a].md", "docs").matches().stream()
+                        .map(file -> file.path())
+                        .toList());
+        assertTrue(fs.write(RT, "docs/..md", "allowed endpoint").isSuccess());
+        assertEquals(
+                List.of("/docs/..md"),
+                fs.glob(RT, "[.-/].md", "docs").matches().stream().map(FileInfo::path).toList());
+        assertEquals(
+                List.of("/docs/..md"),
+                fs.glob(RT, "[.-\\.].md", "docs").matches().stream().map(FileInfo::path).toList());
+        for (String invalid :
+                List.of("[a-b-c]", "[z-a]", "[a/b]", "[A-[]", "{a,{b,c}}", "name\\")) {
+            assertThrows(PatternSyntaxException.class, () -> fs.glob(RT, invalid, "docs"));
+        }
+    }
+
+    @Test
+    void compositeRootSearchKeepsBackendKeySpelling() {
+        var remote = new RemoteFilesystem(new InMemoryStore());
+        assertTrue(remote.write(RT, "///file.md", "content").isSuccess());
+        var composite = new CompositeFilesystem(remote, Map.of());
+        assertEquals(
+                List.of("///file.md"),
+                composite.glob(RT, "**//file.md", "/").matches().stream()
+                        .map(file -> file.path())
+                        .toList());
+    }
+
+    @Test
+    void replayUsesHostMatchingWithoutChangingOtherBackendsKeyLookup() {
+        var remote = new RemoteFilesystem(new InMemoryStore());
+        assertTrue(remote.write(RT, "/team//file.md", "content").isSuccess());
+        var historical =
+                new RemoteFilesystem(
+                        new InMemoryStore() {
+                            @Override
+                            public boolean requiresLegacyFilesystemReplay() {
+                                return true;
+                            }
+                        });
+        var composite = new CompositeFilesystem(remote, Map.of("legacy/", historical));
+        assertTrue(remote.glob(RT, "team/file.md", "/").matches().isEmpty());
+        assertEquals(
+                List.of("/team//file.md"),
+                composite.glob(RT, "team/file.md", "/").matches().stream()
+                        .map(file -> file.path())
+                        .toList());
+        assertTrue(remote.glob(RT, "team/file.md", "/").matches().isEmpty());
+        var nested =
+                new CompositeFilesystem(
+                        new RemoteFilesystem(new InMemoryStore()), Map.of("docs/", remote));
+        var outer = new CompositeFilesystem(nested, Map.of("legacy/", historical));
+        assertEquals(
+                List.of("docs/team//file.md"),
+                outer.glob(RT, "docs/team/file.md", "/").matches().stream()
+                        .map(FileInfo::path)
+                        .toList());
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void hybridGlobMatchesLocalButNotRemoteNamesWithDifferentCase(@TempDir Path tmp)
+            throws Exception {
+        Path template = Files.createDirectory(tmp.resolve("template"));
+        Files.writeString(template.resolve("LOCAL.MD"), "host template");
+        Files.writeString(template.resolve("SHADOWED.MD"), "must remain hidden");
+        var remote = new RemoteFilesystem(new InMemoryStore());
+        assertTrue(remote.write(RT, "remote.MD", "remote").isSuccess());
+        assertTrue(remote.write(RT, "SHADOWED.MD", "visible remote").isSuccess());
+        var overlay = new OverlayFilesystem(remote, new LocalFilesystem(template, true));
+        var composite =
+                new CompositeFilesystem(
+                        new RemoteFilesystem(new InMemoryStore()), Map.of("docs/team/", overlay));
+
+        for (String scope : List.of("/", "docs", "docs/team")) {
+            assertEquals(
+                    List.of("docs/team/LOCAL.MD"),
+                    composite.glob(RT, "*.md", scope).matches().stream()
+                            .map(file -> file.path())
+                            .toList());
+        }
+
+        Files.writeString(template.resolve("README.MD"), "project");
+        var local = new LocalFilesystem(template, true);
+        var projectView =
+                new ProjectAwareOverlay(
+                        new LocalFilesystemWithShell(template), local, local, template, null);
+        var mountedProject =
+                new CompositeFilesystem(
+                        new RemoteFilesystem(new InMemoryStore()), Map.of("mounted/", projectView));
+        assertEquals(
+                List.of("mounted/README.MD"),
+                mountedProject.glob(RT, "mounted/readme.md", "/").matches().stream()
+                        .map(FileInfo::path)
+                        .toList());
+
+        Files.writeString(template.resolve("AGENTS.md"), "host template");
+        var exact =
+                new CompositeFilesystem(
+                        remote, Map.of("AGENTS.md", new LocalFilesystem(template, true)));
+        assertEquals(
+                List.of("AGENTS.md"),
+                exact.glob(RT, "agents.md", "/").matches().stream().map(FileInfo::path).toList());
+    }
+
+    @Test
+    void compositeGlobMatchesFullMountedKeysFromRootAndAncestor() {
+        var root = new RemoteFilesystem(new InMemoryStore(), List.of("root"));
+        var mounted = new RemoteFilesystem(new InMemoryStore(), List.of("mount"));
+        var fs =
+                new CompositeFilesystem(
+                        root, Map.of("docs/team/", mounted, "docs/runbook:api.md", root));
+        assertTrue(fs.write(RT, "docs/team/chapter//runbook:api.md", "mount").isSuccess());
+        assertTrue(fs.write(RT, "docs/runbook:api.md", "exact").isSuccess());
+
+        for (String scope : List.of("/", "docs")) {
+            assertEquals(
+                    List.of("docs/team/chapter//runbook:api.md"),
+                    fs.glob(RT, "team/chapter//runbook:api.md", scope).matches().stream()
+                            .map(file -> file.path())
+                            .toList());
+            assertEquals(
+                    List.of("docs/runbook:api.md", "docs/team/chapter//runbook:api.md"),
+                    fs.glob(RT, "runbook:api.md", scope).matches().stream()
+                            .map(file -> file.path())
+                            .toList());
+        }
+        assertTrue(fs.glob(RT, "//team/chapter//runbook:api.md", "docs").matches().isEmpty());
+    }
+
+    @Test
+    void sandboxRootStillFiltersResultsFromShellGlob() {
+        var sandbox = mock(BaseSandboxFilesystem.class);
+        String pattern = "[^A]*.md";
+        when(sandbox.glob(RT, pattern, "/"))
+                .thenReturn(GlobResult.success(List.of(FileInfo.ofFile("README.md", 6, ""))));
+        var composite = new CompositeFilesystem(sandbox, Map.of());
+        assertTrue(composite.glob(RT, pattern, "/").matches().isEmpty());
+    }
+
+    @Test
+    void rootMountSearchRespectsAnOverriddenOverlayGlob() {
+        var empty = new RemoteFilesystem(new InMemoryStore());
+        var overlay = spy(new OverlayFilesystem(empty, empty));
+        var overridden = GlobResult.success(List.of(FileInfo.ofFile("README.md", 6, "")));
+        doReturn(overridden).when(overlay).glob(RT, "README.md", "/");
+        doReturn(overridden).when(overlay).glob(RT, "**/*", "/");
+        var composite =
+                new CompositeFilesystem(
+                        new RemoteFilesystem(new InMemoryStore()), Map.of("mounted/", overlay));
+        assertEquals(
+                List.of("mounted/README.md"),
+                composite.glob(RT, "mounted/README.md", "/").matches().stream()
+                        .map(FileInfo::path)
+                        .toList());
+    }
 
     @Test
     void local_glob_plainPattern_matchesFilesInSearchRootAndSubdirectories(@TempDir Path tmp)

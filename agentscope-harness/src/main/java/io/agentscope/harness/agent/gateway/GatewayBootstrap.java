@@ -329,6 +329,7 @@ public final class GatewayBootstrap {
             // in-process (legacy behaviour).
             List<HarnessAgent> managerOwners =
                     agents.values().stream()
+                            .filter(ha -> !ha.isRemoteOnly())
                             .filter(ha -> ha.getSubagentAgentManager() != null)
                             .toList();
             if (!managerOwners.isEmpty()) {

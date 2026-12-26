@@ -28,6 +28,7 @@ import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -40,7 +41,20 @@ import java.util.function.Supplier;
  * downstream; this wrapper ensures the namespace factory underneath still receives the baked-in
  * identity rather than the (empty) caller context.
  */
-public final class BakedContextFilesystem implements AbstractFilesystem {
+public final class BakedContextFilesystem
+        implements AbstractFilesystem, WorkspaceGlob.View, GrepListing.Source {
+
+    @Override
+    public GrepListing grepWithListing(
+            RuntimeContext rc, String pattern, String path, String glob) {
+        return GrepListing.search(delegate, bakedRc, pattern, path, glob);
+    }
+
+    @Override
+    public boolean testGlobOrigin(
+            RuntimeContext rc, String path, Predicate<AbstractFilesystem> test) {
+        return WorkspaceGlob.testOrigin(delegate, bakedRc, path, test);
+    }
 
     @Override
     public boolean requiresLegacyFilesystemReplay() {
