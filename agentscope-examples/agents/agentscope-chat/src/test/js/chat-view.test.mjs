@@ -1,6 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { activeTurn, items, pendingInteractions } from '../../main/resources/static/chat-view.mjs';
+import { activeTurn, items, pendingInteractions, appendMessagePreview } from '../../main/resources/static/chat-view.mjs';
+
+test('live text follows the current attempt and gives way to the committed reply', () => {
+    const snapshot = { turns: [{turnId: 'turn', status: 'RUNNING'}], projection: { messages: {} } };
+    const chunk = (text, revision) => ({turnId: 'turn', data: {messageId: 'm', attempt: 1, revision, text}});
+    let live = appendMessagePreview(null, chunk('Hello', 1));
+    live = appendMessagePreview(live, chunk('!', 1));
+    assert.equal(items(snapshot, live)[0].content[0].text, 'Hello!');
+    live = appendMessagePreview(live, chunk('New', 2));
+    live = appendMessagePreview(live, chunk('late', 1));
+    assert.equal(items(snapshot, live)[0].content[0].text, 'New');
+    snapshot.projection.messages.m = {messageId: 'm', text: 'Done', complete: true, sequence: 1};
+    assert.deepEqual(items(snapshot, live).map(item => item.content[0].text), ['Done']);
+    assert.equal(items({turns: [{turnId: 'turn', status: 'CANCELLED'}]}, live).length, 0);
+});
 
 test('controls target the unfinished head instead of the last queued Turn', () => {
     for (const status of ['WAITING', 'PAUSING', 'PAUSED', 'RUNNING']) {
