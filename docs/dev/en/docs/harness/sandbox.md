@@ -53,7 +53,11 @@ All sandbox configuration lives on the `SandboxFilesystemSpec` (e.g. `DockerFile
     .isolationScope(IsolationScope.SESSION))
 ```
 
-Distinct `SESSION` keys use separate slots, but concurrent calls with the same key still need serialization. This applies to all isolation scopes, especially when retaining a live sandbox; use an execution guard or external coordination (see "Concurrency control" below).
+Distinct `SESSION` keys can run in parallel. By default, calls that share an isolation key run serially within one JVM. This applies to all isolation scopes, including sandboxes using `RETAIN`.
+
+Sibling calls wait for each other when they share a slot. A nested call that tries to acquire a slot held by an ancestor through the same in-process guard fails immediately with `SandboxReentrantExecutionException`.
+
+The default in-process guard allows up to eight waiting calls per key. Additional calls for that key fail with `SandboxExecutionQueueFullException`. While a call waits for a busy key, the harness can run acquisitions for other keys on a bounded set of additional workers.
 
 **USER-scope fallback:** when `IsolationScope.USER` is active (either explicitly or by default) but `RuntimeContext.userId` is absent, the framework automatically falls back to `SESSION` scope using `sessionId`. This means you don't need to guard against missing userId — the sandbox degrades gracefully.
 
@@ -79,7 +83,7 @@ Docker resumes only the container ID recorded in `SandboxState`, restarting it w
 
 When sharing a Kubernetes client, connection options supplied through `KubernetesFilesystemSpec` or `SandboxContext.clientOptions` (such as `namespace`, `apiUrl`, and gateway settings) apply to both creation and framework-managed resume. The existing claim is still located using the `claimName` and namespace in persisted state. Supply connection options on each call; they are not serialized into sandbox state. Direct `client.resume(state)` and `externalSandboxState` continue to use client defaults; call `client.resume(state, options)` yourself when explicitly resuming with call-specific options. Framework-managed resume without call options keeps the original single-argument entry point. Subclasses customizing resume with call options should override the two-argument method.
 
-- Allow one writer per isolation key, including the same `SESSION`; configure `executionGuard(...)` or serialize calls externally.
+- When multiple JVMs share a key, configure a distributed `executionGuard(...)` or serialize writes externally.
 - Use durable state storage and configure external cleanup or a finite backend lifetime where available (such as `sandboxIdleTimeoutSeconds` on AgentRun or `shutdownAfterSeconds` on Kubernetes). If a state record is lost or the isolation key changes, the SDK does not discover or reconcile abandoned instances; explicitly delete sandboxes before removing their state records.
 - Recovery after provider expiry still depends on snapshots unless the workspace lives on a persistent NAS/OSS mount; `NoopSnapshotSpec` cannot restore ephemeral files.
 - A failed start cleans up only resources allocated by that start and closes local transport channels. Pre-existing retained instances remain retryable. If creation fails after a confirmed Kubernetes claim allocation and cleanup also fails, `start()` reports the creation failure and failed-start cleanup retries deletion. If deletion still fails, the claim identity remains in persisted state. Workspace metadata is invalidated after a partially modified start, but a failed read-only probe of a pre-existing instance preserves it because the workspace may still be intact.
@@ -165,9 +169,11 @@ The framework stores sandbox metadata (container ID, snapshot pointers, workspac
 
 If you're using a local `AgentStateStore` (the default `JsonFileAgentStateStore`) with sandbox mode, the framework logs a warning at build time reminding you that sandbox state won't survive JVM restarts and can't be shared across instances.
 
-## Concurrency control (multi-replica)
+## Concurrency control
 
-In `USER` / `AGENT` / `GLOBAL` modes across replicas, two replicas serving the same user concurrently both write to the same slot — last writer wins. If that's not OK, you need a distributed lock.
+Harness uses the JVM-wide `SandboxExecutionGuard.defaultInProcess()` by default. Calls wait up to 30 minutes for a busy slot. A `USER` slot includes both the user and agent IDs. Set `.executionGuard(SandboxExecutionGuard.noop())` only if another layer already serializes access to each slot.
+
+Use a distributed guard if multiple replicas can write to the same slot, including concurrent requests for the same session.
 
 **Recommended**: use `distributedStore(...)` — snapshot and execution guard are auto-injected:
 

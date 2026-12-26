@@ -53,7 +53,11 @@ agent.call(msg, RuntimeContext.builder()
     .isolationScope(IsolationScope.SESSION))
 ```
 
-不同 `SESSION` 使用不同的状态槽，但同一隔离键的并发调用仍需要串行化。此要求适用于所有隔离范围，尤其是保留运行中的沙箱时；请使用 execution guard 或外部协调（见下面的“并发控制”）。
+不同的 `SESSION` 可以并行执行。默认情况下，同一 JVM 内共享同一隔离键的调用会串行执行。此规则适用于所有隔离范围，包括使用 `RETAIN` 的沙箱。
+
+同级调用共享同一个状态槽时会排队等待。嵌套调用通过同一个进程内执行保护器申请祖先调用仍持有的状态槽时，会立即抛出 `SandboxReentrantExecutionException`。
+
+默认的进程内执行保护器允许每个隔离键最多有 8 个调用排队。超出该限制的同键调用会收到 `SandboxExecutionQueueFullException`。当调用因某个键繁忙而等待时，Harness 可以使用数量受限的备用线程处理其他键的申请。
 
 **USER 降级逻辑：** 当 `IsolationScope.USER` 生效（不管是默认还是显式设置），但 `RuntimeContext.userId` 缺失时，框架自动降级为按 `sessionId` 隔离。不需要额外处理 userId 为空的情况——沙箱会优雅降级。
 
@@ -79,7 +83,7 @@ Docker 只根据 `SandboxState` 中记录的容器 ID 恢复，容器已停止�
 
 复用 Kubernetes 客户端时，通过 `KubernetesFilesystemSpec` 或 `SandboxContext.clientOptions` 提供的连接选项（如 `namespace`、`apiUrl` 和 Gateway 配置）会同时用于创建和框架管理的恢复过程。定位既有 claim 仍使用持久化状态中的 `claimName` 和 namespace。连接选项须由应用在每次调用时提供，不会序列化到沙箱状态中。直接调用 `client.resume(state)` 或传入 `externalSandboxState` 时仍使用客户端默认配置；需要显式指定本次连接选项时，可自行调用 `client.resume(state, options)`。 框架在未提供调用级选项时仍调用原来的单参恢复方法；通过子类定制带调用级选项的恢复行为时，应覆盖双参方法。
 
-- 同一隔离键只允许一个写入者，包括同一 `SESSION`；请配置 `executionGuard(...)` 或在外部串行化。
+- 多个 JVM 共享同一隔离键时，请配置分布式 `executionGuard(...)`，或在外部保证写入串行执行。
 - 使用持久化状态存储，并配置外部清理或后端支持的有限生命周期（如 AgentRun 的 `sandboxIdleTimeoutSeconds`、Kubernetes 的 `shutdownAfterSeconds`）。状态记录丢失或隔离键变更时，SDK 不会自动发现或回收遗留实例；请在移除状态记录前显式删除不再使用的沙箱。
 - 实例过期后的文件恢复仍依赖快照（除非工作区位于持久化 NAS/OSS 挂载目录），`NoopSnapshotSpec` 无法恢复临时工作区文件。
 - 启动失败只清理本轮新分配的资源并关闭本地传输通道；既有已保留实例会保留以供重试。如果 Kubernetes claim 已确认分配，但后续创建流程失败且清理也失败，`start()` 会报告创建失败，随后由失败启动清理流程重试删除；若删除仍然失败，claim 标识会保留在持久化状态中。启动过程已经部分修改工作区时，框架会使工作区元数据失效；但对既有实例的只读探测失败时会保留元数据，因为原工作区可能仍然完好。
@@ -165,9 +169,11 @@ HarnessAgent.builder()
 
 如果你使用的是本地 `AgentStateStore`（默认的 `JsonFileAgentStateStore`），开启沙箱模式时框架会在构建阶段打一条 warn 日志提醒你：沙箱状态不能跨 JVM 恢复、也不能跨实例共享。
 
-## 并发控制（多副本场景）
+## 并发控制
 
-`USER` / `AGENT` / `GLOBAL` 模式在多副本下，两个副本同时处理同一个用户的请求会都把状态写到同一个 slot，最后写入的为准。如果你不想这样，需要一把分布式锁。
+Harness 默认使用 JVM 共享的 `SandboxExecutionGuard.defaultInProcess()`，同一状态槽最长等待 30 分钟。`USER` 状态槽同时按用户和智能体区分。只有外部已保证同一状态槽串行执行时，才适合显式设置 `.executionGuard(SandboxExecutionGuard.noop())`。
+
+如果多个副本可能同时写入同一状态槽，请使用分布式执行守卫。这也适用于同一会话的并发请求。
 
 **推荐方式**：使用 `distributedStore(...)`，快照和执行锁都会自动注入：
 

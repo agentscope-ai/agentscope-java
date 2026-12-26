@@ -107,10 +107,11 @@ public abstract class SandboxFilesystemSpec {
      * required for {@link SandboxReleasePolicy#RETAIN}, which reuses one live sandbox. {@link
      * io.agentscope.harness.agent.IsolationScope#AGENT} and {@link
      * io.agentscope.harness.agent.IsolationScope#GLOBAL} scopes need it for shared persistent
-     * state even without retention. When {@code null} (default), no guard is applied and the
-     * existing no-lock behaviour is preserved.
+     * state even without retention. When unset, the harness uses the shared
+     * {@link SandboxExecutionGuard#defaultInProcess()} guard. Supply a distributed guard
+     * when the same slot can be used by multiple JVMs.
      *
-     * @param executionGuard the guard to apply, or {@code null} for no guard
+     * @param executionGuard the guard to apply, or {@code null} to use the in-process default
      * @return this spec
      */
     public SandboxFilesystemSpec executionGuard(SandboxExecutionGuard executionGuard) {

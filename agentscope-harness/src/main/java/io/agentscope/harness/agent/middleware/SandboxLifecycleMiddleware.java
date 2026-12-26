@@ -23,7 +23,11 @@ import io.agentscope.harness.agent.filesystem.spec.SandboxFilesystemSpec;
 import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
+import io.agentscope.harness.agent.sandbox.SandboxExecutionInterruptedException;
+import io.agentscope.harness.agent.sandbox.SandboxExecutionQueueFullException;
+import io.agentscope.harness.agent.sandbox.SandboxExecutionTimeoutException;
 import io.agentscope.harness.agent.sandbox.SandboxManager;
+import io.agentscope.harness.agent.sandbox.SandboxReentrantExecutionException;
 import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceEntry;
@@ -236,8 +240,10 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                         sandbox.getState() != null ? sandbox.getState().getSessionId() : "?");
             } catch (Exception e) {
                 ctx.put(SandboxAcquireResult.class, null);
-                filesystemProxy.clearSandboxIfCurrent(sandbox);
+                // Release the guard lease no matter what the rollback below throws, otherwise the
+                // per-key permit leaks and future same-slot calls block forever (issue #2800).
                 try {
+                    filesystemProxy.clearSandboxIfCurrent(sandbox);
                     markMirrorSandboxReleased(result);
                     if (started) {
                         sandboxManager.release(result);
@@ -261,12 +267,24 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
                             "[sandbox-mw] Failed to release session after pre-call failure: {}",
                             releaseErr.getMessage(),
                             releaseErr);
+                } finally {
+                    result.getLease().close();
                 }
-                result.getLease().close();
                 throw e;
             }
+        } catch (SandboxExecutionTimeoutException
+                | SandboxExecutionQueueFullException
+                | SandboxReentrantExecutionException e) {
+            throw e;
         } catch (Exception e) {
             log.error("[sandbox-mw] Failed to acquire/start sandbox", e);
+            // Throwing InterruptedException clears the thread's interrupt flag; restore it so
+            // callers up the stack can still observe the interrupt (the guard's tryEnter blocks
+            // interruptibly while waiting for a busy slot — issue #2800).
+            if (e instanceof InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new SandboxExecutionInterruptedException(interrupted);
+            }
             throw new RuntimeException(e);
         }
     }
@@ -291,24 +309,31 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
         if (!result.beginRelease()) {
             return;
         }
-        // Compare-and-clear the fallback field so a releasing call never nulls a concurrent
-        // sibling's binding (issue #2490); it only clears the field when it still points here.
-        filesystemProxy.clearSandboxIfCurrent(result.getSandbox());
-        SandboxContext sandboxContext = ctx.get(SandboxContext.class);
-        // Release (stop/persist workspace) first so state mutations made during stop — e.g.
-        // workspaceRootReady or per-session snapshot records — are captured by the persist below.
+        // The guard lease must be released no matter what fails below, otherwise the per-key
+        // permit leaks and every future same-slot call blocks forever on the guard (issue #2800).
+        // Hence the finally: clear-binding, release and persist are all best-effort inside the try.
         try {
-            markMirrorSandboxReleased(result);
-            sandboxManager.release(result);
-        } catch (Exception e) {
-            log.warn("[sandbox-mw] Failed to release sandbox session: {}", e.getMessage(), e);
+            // Compare-and-clear the fallback field so a releasing call never nulls a concurrent
+            // sibling's binding (issue #2490); it only clears the field when it still points here.
+            filesystemProxy.clearSandboxIfCurrent(result.getSandbox());
+            SandboxContext sandboxContext = ctx.get(SandboxContext.class);
+            // Release (stop/persist workspace) first so state mutations made during stop — e.g.
+            // workspaceRootReady or per-session snapshot records — are captured by the persist
+            // below.
+            try {
+                markMirrorSandboxReleased(result);
+                sandboxManager.release(result);
+            } catch (Exception e) {
+                log.warn("[sandbox-mw] Failed to release sandbox session: {}", e.getMessage(), e);
+            }
+            try {
+                sandboxManager.persistState(result, sandboxContext, ctx);
+            } catch (Exception e) {
+                log.warn("[sandbox-mw] Failed to persist sandbox state: {}", e.getMessage(), e);
+            }
+        } finally {
+            result.getLease().close();
         }
-        try {
-            sandboxManager.persistState(result, sandboxContext, ctx);
-        } catch (Exception e) {
-            log.warn("[sandbox-mw] Failed to persist sandbox state: {}", e.getMessage(), e);
-        }
-        result.getLease().close();
     }
 
     private static void markMirrorSandboxReleased(SandboxAcquireResult result) {
