@@ -159,6 +159,23 @@ index in one range request per page. A deep offset still costs server-side trave
 If a hash is independently expired or evicted, `getMany` skips it. A page containing a
 malformed index member fails explicitly; reads do not repair the index.
 
+On reads and writes, `InMemoryStore` copies maps and lists reached through map values
+and list elements. You can edit a read result and commit it with `put` or a successful
+`putIfVersion`. Shared references and cycles are preserved within one item. Each result
+of `search` or `getMany` is copied separately, even for repeated keys. There is no
+atomic view across items.
+
+Root keys must be strings or `null`. Nested maps retain their key objects, so integer
+`7` and string `"7"` remain distinct. Maps and lists cannot serve as keys, even when
+immutable. Direct `IdentityHashMap` inputs keep identity lookup and `SortedMap` inputs
+keep their comparator. Other maps become `LinkedHashMap` copies, which may change
+custom lookup rules. Unsupported keys or keys that collide during copying cause
+`IllegalArgumentException`. An already stale `putIfVersion` skips input validation.
+
+Keep key equality, hash codes and ordering stable. Keys, comparators, arrays, sets and
+other opaque objects remain shared. Treat them as immutable because changes can bypass
+version checks. Do not modify input containers during a write.
+
 The dedicated `PostgresBaseStore` uses a prefix range query. An existing table can still
 open without the prefix index, but the database may scan more rows. Add the index using
 your actual schema and table name, outside a transaction:
