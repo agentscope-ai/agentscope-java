@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.agui.encoder;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -23,6 +24,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.core.agui.event.AguiEventType;
 import io.agentscope.core.util.JsonUtils;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -201,6 +204,19 @@ class AguiEventEncoderTest {
         assertTrue(json.contains("\"type\":\"RUN_STARTED\""));
         assertTrue(!json.contains("data:"), "Should not contain SSE data prefix");
         assertTrue(!json.endsWith("\n\n"), "Should not have double newline");
+    }
+
+    @Test
+    void testWriteToMatchesEncodeToJsonBytes() throws Exception {
+        AguiEvent event =
+                new AguiEvent.ToolCallResult(
+                        "thread-1", "run-1", "tc-1", "中文 🚀 \"quoted\"\nline", "tool", null);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+        encoder.writeTo(out, event);
+
+        assertArrayEquals(
+                encoder.encodeToJson(event).getBytes(StandardCharsets.UTF_8), out.toByteArray());
     }
 
     @Test

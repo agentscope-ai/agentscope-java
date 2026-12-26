@@ -19,6 +19,9 @@ import io.agentscope.core.agui.AguiException;
 import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.core.util.JsonException;
 import io.agentscope.core.util.JsonUtils;
+import java.io.FilterOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 
 /**
  * Encoder for AG-UI events to Server-Sent Events (SSE) format.
@@ -31,6 +34,8 @@ import io.agentscope.core.util.JsonUtils;
  * <p>The encoder is thread-safe and can be shared across multiple requests.
  */
 public class AguiEventEncoder {
+
+    private static final String SSE_JSON_LEADING_SPACE = " ";
 
     /**
      * Creates a new AguiEventEncoder.
@@ -73,9 +78,50 @@ public class AguiEventEncoder {
     public String encodeToJson(AguiEvent event) {
         try {
             // Add leading space for SSE compatibility: "data:" + " {...}" = "data: {...}"
-            return " " + JsonUtils.getJsonCodec().toJson(event);
+            return SSE_JSON_LEADING_SPACE + JsonUtils.getJsonCodec().toJson(event);
         } catch (JsonException e) {
             throw new AguiException.EncodingException("Failed to encode AG-UI event to JSON", e);
+        }
+    }
+
+    /**
+     * Stream an AG-UI event as JSON with the same leading-space wire format as {@link
+     * #encodeToJson(AguiEvent)}, without materializing the JSON string or a UTF-8 byte array.
+     *
+     * <p>The caller owns {@code out}; it is never closed even if the installed codec closes the
+     * stream it receives. A serialization failure may leave the leading space or a partial JSON
+     * prefix in the stream.
+     *
+     * @param out the output stream to write UTF-8 JSON to; never closed by this method
+     * @param event The event to encode
+     * @throws IOException if writing to the stream fails
+     * @throws AguiException.EncodingException if the event cannot be serialized
+     */
+    public void writeTo(OutputStream out, AguiEvent event) throws IOException {
+        OutputStream target = new NonClosingOutputStream(out);
+        try {
+            target.write(SSE_JSON_LEADING_SPACE.charAt(0));
+            JsonUtils.getJsonCodec().writeTo(target, event);
+        } catch (JsonException e) {
+            throw new AguiException.EncodingException("Failed to encode AG-UI event to JSON", e);
+        }
+    }
+
+    /** Keeps the caller-owned stream open when a custom codec closes its output stream. */
+    private static final class NonClosingOutputStream extends FilterOutputStream {
+
+        private NonClosingOutputStream(OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public void write(byte[] bytes, int offset, int length) throws IOException {
+            out.write(bytes, offset, length);
+        }
+
+        @Override
+        public void close() throws IOException {
+            flush();
         }
     }
 

@@ -16,14 +16,20 @@
 
 package io.agentscope.core.util;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -288,5 +294,79 @@ class JacksonJsonCodecTest {
 
         assertEquals(value.length(), deserialized.name.length());
         assertEquals(value, deserialized.name);
+    }
+
+    @Test
+    void writeToMatchesUtf8ToJsonBytes() throws Exception {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("content", "中文 🚀 \"quoted\"\nline");
+        payload.put("optional", null);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        codec.writeTo(out, payload);
+
+        assertArrayEquals(
+                codec.toJson(payload).getBytes(StandardCharsets.UTF_8), out.toByteArray());
+    }
+
+    @Test
+    void writeToLeavesCallerStreamOpenAndMapperConfigUntouched() throws Exception {
+        TrackingOutputStream out = new TrackingOutputStream();
+
+        codec.writeTo(out, Map.of("first", "一"));
+        codec.writeTo(out, Map.of("second", "二"));
+
+        assertFalse(out.closed, "writeTo must not close the caller-owned stream");
+        assertTrue(
+                codec.getObjectMapper().isEnabled(JsonGenerator.Feature.AUTO_CLOSE_TARGET),
+                "per-call streaming must not mutate the shared ObjectMapper configuration");
+        String written = out.toString(StandardCharsets.UTF_8);
+        assertTrue(written.contains("\"first\""));
+        assertTrue(written.contains("\"second\""));
+    }
+
+    @Test
+    void writeToWrapsSerializationErrorsAsJsonException() {
+        assertThrows(
+                JsonException.class,
+                () -> codec.writeTo(new ByteArrayOutputStream(), new UnserializableModel()));
+    }
+
+    @Test
+    void writeToPropagatesStreamIoException() {
+        java.io.OutputStream failing =
+                new java.io.OutputStream() {
+                    @Override
+                    public void write(int b) throws java.io.IOException {
+                        throw new java.io.IOException("socket broke");
+                    }
+
+                    @Override
+                    public void write(byte[] bytes, int offset, int length)
+                            throws java.io.IOException {
+                        throw new java.io.IOException("socket broke");
+                    }
+                };
+
+        java.io.IOException error =
+                assertThrows(
+                        java.io.IOException.class, () -> codec.writeTo(failing, Map.of("a", "b")));
+        assertEquals(java.io.IOException.class, error.getClass());
+    }
+
+    static class UnserializableModel {
+        public String getBoom() {
+            throw new IllegalStateException("boom");
+        }
+    }
+
+    private static final class TrackingOutputStream extends ByteArrayOutputStream {
+        private boolean closed;
+
+        @Override
+        public void close() throws java.io.IOException {
+            closed = true;
+            super.close();
+        }
     }
 }
