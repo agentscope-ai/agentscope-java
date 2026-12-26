@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.filesystem.spec;
 
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.ProjectAwareOverlay;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
@@ -31,8 +32,11 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Specification for the local filesystem mode (with shell execution).
@@ -116,6 +120,9 @@ public class LocalFilesystemSpec {
      * host-app integrations.
      */
     private boolean sharedLocalWorkspace = false;
+
+    /** Workspace directories every namespace may read; see {@link #addSharedPrefix(String)}. */
+    private final Set<String> sharedPrefixes = new LinkedHashSet<>();
 
     /**
      * Sets the default command execution timeout in seconds.
@@ -344,6 +351,46 @@ public class LocalFilesystemSpec {
         return this;
     }
 
+    /**
+     * Shares one directory of the workspace root with every namespace. Content under
+     * {@code <workspace>/<prefix>} becomes readable at {@code <prefix>} for all users/sessions,
+     * and changes are copied on write into the caller's own namespace
+     * ({@code <workspace>/<namespace>/<prefix>}), so the shared originals stay untouched. A
+     * shared directory takes precedence over the {@link #project(Path)} directory of the same
+     * name, and its writes stay in the workspace under {@link #projectWritable(boolean)}.
+     *
+     * <p>A caller whose namespace is the shared directory itself, contains it or lies inside it
+     * (for example user {@code docs} with prefix {@code docs/}, ignoring case) is refused with a
+     * {@link SecurityException}. A caller without a namespace works on the workspace root, so it
+     * writes the shared originals directly.
+     *
+     * <p>Applies to file tools only; shell commands see the physical directories.
+     *
+     * @param prefix workspace-relative directory, e.g. {@code "docs/"}
+     * @return this spec
+     * @throws IllegalArgumentException if the prefix is blank, names the workspace root, contains
+     *     {@code ..} or addresses the session journal
+     */
+    public LocalFilesystemSpec addSharedPrefix(String prefix) {
+        AbstractFilesystem.validatePath(prefix);
+        List<String> segments = new ArrayList<>();
+        for (String segment : prefix.strip().replace('\\', '/').split("/")) {
+            if (segment.equalsIgnoreCase(".agentscope-runtime")) {
+                throw new IllegalArgumentException(
+                        "Session journal is reserved for the runtime: " + prefix);
+            }
+            if (!segment.isEmpty() && !segment.equals(".")) {
+                segments.add(segment);
+            }
+        }
+        if (segments.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Shared prefix must name a directory below the workspace root: " + prefix);
+        }
+        this.sharedPrefixes.add(String.join("/", segments) + "/");
+        return this;
+    }
+
     /** Snapshot of configured extra roots. */
     public List<Path> getAdditionalRoots() {
         return List.copyOf(additionalRoots);
@@ -355,7 +402,7 @@ public class LocalFilesystemSpec {
         // sharedLocalWorkspace: drop the per-user prefix so host-app writes at the workspace
         // root and agent reads/writes agree on physical locations (#3245).
         NamespaceFactory effectiveNamespaceFactory =
-                sharedLocalWorkspace ? null : localNamespaceFactory;
+                sharedLocalWorkspace ? null : outsideSharedPrefixes(localNamespaceFactory);
         List<Path> policyRoots = new ArrayList<>();
         policyRoots.add(effectiveProject);
         policyRoots.add(workspace);
@@ -400,6 +447,10 @@ public class LocalFilesystemSpec {
             // into it from a project-side ancestor instead.
             upper.refuseTraversal(hiddenRoot);
         }
+        AbstractFilesystem readOnlyLayer =
+                sharedPrefixes.isEmpty()
+                        ? lower
+                        : withSharedPrefixes(workspace, lower, projectRoot, hiddenRoot);
         if (projectWritable) {
             LocalFilesystem projectFs =
                     new LocalFilesystem(
@@ -410,12 +461,61 @@ public class LocalFilesystemSpec {
             }
             return new ProjectAwareOverlay(
                     (AbstractSandboxFilesystem) upper,
-                    lower,
+                    readOnlyLayer,
                     projectFs,
                     workspace,
-                    effectiveNamespaceFactory);
+                    effectiveNamespaceFactory,
+                    sharedPrefixes);
         }
-        return OverlayFilesystem.of(upper, lower);
+        return OverlayFilesystem.of(upper, readOnlyLayer);
+    }
+
+    /**
+     * Mounts each shared directory over the project layer. Every mount is rooted at its own
+     * directory, so no path or search can reach the namespaces next to it.
+     */
+    private AbstractFilesystem withSharedPrefixes(
+            Path workspace, LocalFilesystem projectLayer, Path projectRoot, Path hiddenRoot) {
+        Map<String, AbstractFilesystem> routes = new LinkedHashMap<>();
+        for (String prefix : sharedPrefixes) {
+            LocalFilesystem shared = new LocalFilesystem(workspace.resolve(prefix), true, 10, null);
+            LocalFilesystem fallback =
+                    new LocalFilesystem(projectRoot.resolve(prefix), true, 10, null)
+                            .excludeSubtree(hiddenRoot);
+            routes.put(prefix, new OverlayFilesystem(shared, fallback));
+        }
+        return new CompositeFilesystem(projectLayer, routes);
+    }
+
+    /**
+     * Refuses a namespace that overlaps a shared directory: its private files would be readable by
+     * every other caller, and its writes would change the shared originals.
+     */
+    private NamespaceFactory outsideSharedPrefixes(NamespaceFactory delegate) {
+        if (delegate == null || sharedPrefixes.isEmpty()) {
+            return delegate;
+        }
+        Set<String> prefixes = Set.copyOf(sharedPrefixes);
+        return rc -> {
+            List<String> namespace = delegate.getNamespace(rc);
+            if (namespace == null || namespace.isEmpty()) {
+                return namespace;
+            }
+            // Ignores case because the host filesystem may.
+            Path own = Path.of(String.join("/", namespace).toLowerCase(Locale.ROOT)).normalize();
+            for (String prefix : prefixes) {
+                Path shared = Path.of(prefix.toLowerCase(Locale.ROOT));
+                if (own.startsWith(shared) || shared.startsWith(own)) {
+                    throw new SecurityException(
+                            "Namespace '"
+                                    + String.join("/", namespace)
+                                    + "' overlaps the shared workspace directory '"
+                                    + prefix
+                                    + "'");
+                }
+            }
+            return namespace;
+        };
     }
 
     /** Real path of an existing directory, or its absolute form when it cannot be resolved. */

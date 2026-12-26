@@ -397,6 +397,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `addRoot(Path)` | 额外允许访问的宿主目录 | 无 |
 | `additionalRoots(Collection)` | 批量设置额外目录 | 无 |
 | `projectWritable(boolean)` | 文件工具写项目文件时直接落到项目目录，而非 workspace | `false` |
+| `addSharedPrefix(String)` | 把工作区目录共享给所有用户/会话，写时复制（如 `"docs/"`） | 无 |
 
 #### 路径解析策略（`LocalFsMode`）
 
@@ -414,6 +415,24 @@ HarnessAgent agent = HarnessAgent.builder()
 - **下层**（只读）：`LocalFilesystem`，根在 `project`。
 
 读取时先看 workspace，没有再退到 project（copy-on-write 语义）。多用户且 workspace 是 project 的子目录时，project 层看不到 workspace 子树：`ls`/`grep`/`glob` 不列出它，直接拼物理路径也读不到。shell 的 `pwd` 是 project 目录，所以 agent 执行 `ls` 看到的是项目文件；shell 与硬链接不受这层边界约束。
+
+#### 共享工作区目录（`addSharedPrefix`）
+
+使用 `USER` 或 `SESSION` 隔离时，文件工具只能看到调用方自己在工作区下的目录（`workspace/<namespace>/`），放在工作区根目录的资料对它们不可见。用 `addSharedPrefix` 声明所有调用方都能读的目录：
+
+```java
+.filesystem(new LocalFilesystemSpec()
+    .isolationScope(IsolationScope.USER)
+    .addSharedPrefix("docs/")
+    .addSharedPrefix("templates/"))
+```
+
+- **读**：`docs/guide.md` 依次查找调用方自己的副本、`workspace/docs/guide.md`、项目目录里的 `docs/guide.md`。其他工作区目录对 `ls`、`grep`、`glob` 仍不可见。
+- **写**：改动写入 `workspace/<namespace>/docs/`，开启 `projectWritable(true)` 时也一样。文件工具不会修改或删除共享原件；删掉自己的副本后，会重新读到共享版本。
+- **前缀**：必须是工作区根目录之下的目录，空值、`.` 和 `..` 会被拒绝。
+- **重名**：调用方的 namespace 与共享目录重叠时会被拒绝访问，例如用户 `docs` 与前缀 `docs/`，比较时忽略大小写。
+
+`AGENT`、`GLOBAL` scope，`sharedLocalWorkspace(true)`，以及没有 user ID 和 session ID 的调用都没有 namespace：它们直接在工作区根目录读写，会改到共享原件。Shell 不在此列：命令从项目目录启动，看到的是物理文件。
 
 #### 项目可写模式（`projectWritable`）
 
