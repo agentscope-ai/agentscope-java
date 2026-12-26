@@ -528,6 +528,22 @@ A `ToolResultMessage` can contain several `ToolResultBlock` instances. The built
 
 If your provider's payload doesn't fit any of these, implement the `Formatter<TReq, TResp, TParams>` interface (`io.agentscope.core.formatter`) and pass it through the same `formatter(...)` builder.
 
+### PDF input for OpenAI Chat Completions
+
+For a model that accepts PDF input, put a `DocumentBlock` in a user message. The standard `OpenAIChatFormatter` sends the bytes as a `file` part. Pass raw Base64 without the data URL prefix.
+
+```java
+DocumentBlock pdf = DocumentBlock.builder()
+        .name("report.pdf")
+        .source(new Base64Source("application/pdf", base64Data))
+        .build();
+Msg message = Msg.builder().role(MsgRole.USER).content(pdf).build();
+```
+
+For a local PDF, use `new URLSource(path.toString())` or `new URLSource(path.toUri().toString())` as the source. For paths without an extension, specify `new URLSource(path.toString(), "application/pdf")`. The formatter reads the file automatically and includes its contents in the request to the configured endpoint. Only pass paths your application is authorized to share. On Reactor non-blocking threads, supply Base64 to avoid synchronous file reads.
+
+Each PDF must be smaller than 50 MB. A request can include up to 50 MB of decoded files across all messages. Unsupported types, remote URLs, unreadable files, local files without a `%PDF-` header and files exceeding either limit retain their text references. References may include the source path or URL. Provider-specific formatter subclasses and tool results keep their existing behavior.
+
 ### Custom provider
 
 The minimal path to a new provider: implement a `CredentialBase` subclass and a `ChatModelBase` subclass.
