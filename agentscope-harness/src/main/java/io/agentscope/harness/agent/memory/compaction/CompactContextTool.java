@@ -21,9 +21,12 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.tool.Tool;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /** The recorded tool result is the request, so parallel calls need no shared mutable flag. */
 public final class CompactContextTool {
@@ -36,8 +39,9 @@ public final class CompactContextTool {
             evictable = false,
             description =
                     "Request compaction of earlier conversation at a completed subtask boundary."
-                        + " After this tool batch, the next model request will show compressed with"
-                        + " message counts, not_long_enough or failed.")
+                        + " Keep the original context while investigating or when exact earlier"
+                        + " details are still needed. After this tool batch, the next model request"
+                        + " will show compressed with message counts, not_long_enough or failed.")
     public ToolResultBlock compactContext() {
         return ToolResultBlock.success(PENDING);
     }
@@ -51,56 +55,116 @@ public final class CompactContextTool {
                 && PENDING.equals(text.getText());
     }
 
-    // Only the trailing batch is actionable. Never re-run a request from an older turn.
-    static boolean requested(List<Msg> messages) {
-        for (int i = messages.size() - 1;
-                i >= 0 && messages.get(i).getRole() == MsgRole.TOOL;
-                i--) {
-            if (messages.get(i).getContent().stream().anyMatch(CompactContextTool::pending))
-                return true;
+    // InboxMiddleware.notification uses its own provenance fields, not Msg.METADATA_SYNTHETIC.
+    private static boolean inboxNotification(Msg message) {
+        var metadata = message.getMetadata();
+        return message.getRole() == MsgRole.USER
+                && Boolean.TRUE.equals(metadata.get("synthetic"))
+                && "background_event".equals(metadata.get("reminderKind"))
+                && metadata.get("source") instanceof String
+                && metadata.get("hintId") instanceof String id
+                && !id.isBlank();
+    }
+
+    /** Identify the latest complete exchange once, before projections or offload change the view. */
+    public static Batch currentBatch(List<Msg> history, boolean canCommit) {
+        int end = history.size();
+        while (end > 0 && inboxNotification(history.get(end - 1))) end--;
+        int start = end;
+        while (start > 0 && history.get(start - 1).getRole() == MsgRole.TOOL) start--;
+        if (start == 0 || start == end) return Batch.NONE;
+        Msg assistant = history.get(start - 1);
+        if (assistant.getRole() != MsgRole.ASSISTANT || assistant.getId() == null)
+            return Batch.NONE;
+        Map<String, String> outstanding = new HashMap<>();
+        for (var call : assistant.getContentBlocks(ToolUseBlock.class)) {
+            if (call.isServerTool()) continue;
+            if (call.getId() == null || outstanding.put(call.getId(), call.getName()) != null)
+                return Batch.NONE;
         }
-        return false;
-    }
-
-    // A custom strategy may replace the prefix, but must retain the complete active exchange.
-    static boolean preservesBatch(List<Msg> original, List<Msg> proposed) {
-        int start = original.size() - 1;
-        while (start > 0 && original.get(start).getRole() == MsgRole.TOOL) start--;
-        int length = original.size() - start;
-        return proposed.size() >= length
-                && proposed.subList(proposed.size() - length, proposed.size())
-                        .equals(original.subList(start, original.size()));
-    }
-
-    static List<Msg> compressed(List<Msg> messages, int before) {
-        return finish(
-                messages,
-                "compressed before_messages=" + before + " after_messages=" + messages.size());
-    }
-
-    static List<Msg> finish(List<Msg> messages, String status) {
-        List<Msg> updated = new ArrayList<>(messages);
-        for (int i = messages.size() - 1;
-                i >= 0 && messages.get(i).getRole() == MsgRole.TOOL;
-                i--) {
-            Msg message = messages.get(i);
-            List<ContentBlock> blocks = new ArrayList<>(message.getContent());
-            for (int j = 0; j < blocks.size(); j++) {
-                if (!pending(blocks.get(j))) continue;
-                ToolResultBlock result = (ToolResultBlock) blocks.get(j);
-                blocks.set(
-                        j,
-                        ToolResultBlock.builder()
-                                .id(result.getId())
-                                .name(NAME)
-                                .metadata(result.getMetadata())
-                                .state(result.getState())
-                                .executionDetails(result.getExecutionDetails())
-                                .output(TextBlock.builder().text(status).build())
-                                .build());
+        Map<String, String> receipts = new HashMap<>();
+        for (int i = start; i < end; i++) {
+            Msg message = history.get(i);
+            if (message.getId() == null) return Batch.NONE;
+            for (var result : message.getContentBlocks(ToolResultBlock.class)) {
+                if (result.isServerTool()) continue;
+                String name = outstanding.remove(result.getId());
+                if (name == null || result.isSuspended()) return Batch.NONE;
+                if (NAME.equals(name) && pending(result))
+                    receipts.put(result.getId(), message.getId());
             }
-            updated.set(i, message.withContent(blocks));
         }
-        return updated;
+        return outstanding.isEmpty() && !receipts.isEmpty()
+                ? new Batch(assistant.getId(), Map.copyOf(receipts), canCommit)
+                : Batch.NONE;
+    }
+
+    /** Canonical message and call IDs bind a receipt to this batch even when a call ID is reused. */
+    public static final class Batch {
+        public static final Batch NONE = new Batch(null, Map.of(), false);
+        private final String assistantId;
+        private final Map<String, String> receipts;
+        final boolean proactive;
+
+        private Batch(String assistantId, Map<String, String> receipts, boolean proactive) {
+            this.assistantId = assistantId;
+            this.receipts = receipts;
+            this.proactive = proactive;
+        }
+
+        // Keep the assistant, all results and any trailing notifications together.
+        int start(List<Msg> messages) {
+            for (int i = messages.size() - 1; i >= 0; i--) {
+                if (assistantId.equals(messages.get(i).getId())) return i;
+            }
+            return messages.size();
+        }
+
+        boolean preservesBatch(List<Msg> original, List<Msg> proposed) {
+            int start = start(original);
+            int length = original.size() - start;
+            return proposed.size() >= length
+                    && proposed.subList(proposed.size() - length, proposed.size())
+                            .equals(original.subList(start, original.size()));
+        }
+
+        List<Msg> compressed(List<Msg> messages, int before) {
+            return finish(
+                    messages,
+                    "compressed before_messages=" + before + " after_messages=" + messages.size());
+        }
+
+        /** Resolve the same canonical receipts independently in each view without copying edits. */
+        public List<Msg> failIfUncommittable(List<Msg> messages) {
+            return this == NONE || proactive ? messages : finish(messages, "failed");
+        }
+
+        List<Msg> finish(List<Msg> messages, String status) {
+            List<Msg> updated = new ArrayList<>(messages);
+            for (int i = 0; i < messages.size(); i++) {
+                Msg message = messages.get(i);
+                if (message.getRole() != MsgRole.TOOL || !receipts.containsValue(message.getId()))
+                    continue;
+                List<ContentBlock> blocks = new ArrayList<>(message.getContent());
+                for (int j = 0; j < blocks.size(); j++) {
+                    if (!pending(blocks.get(j))) continue;
+                    ToolResultBlock result = (ToolResultBlock) blocks.get(j);
+                    if (result.getId() == null
+                            || !message.getId().equals(receipts.get(result.getId()))) continue;
+                    blocks.set(
+                            j,
+                            ToolResultBlock.builder()
+                                    .id(result.getId())
+                                    .name(NAME)
+                                    .metadata(result.getMetadata())
+                                    .state(result.getState())
+                                    .executionDetails(result.getExecutionDetails())
+                                    .output(TextBlock.builder().text(status).build())
+                                    .build());
+                }
+                updated.set(i, message.withContent(blocks));
+            }
+            return updated;
+        }
     }
 }

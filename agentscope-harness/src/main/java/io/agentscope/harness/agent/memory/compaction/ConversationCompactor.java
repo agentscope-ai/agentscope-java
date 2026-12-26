@@ -34,6 +34,7 @@ import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.context.ContextModelCalls;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
+import io.agentscope.harness.agent.memory.compaction.CompactContextTool.Batch;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig.TruncateArgsConfig;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
 import java.nio.charset.StandardCharsets;
@@ -152,21 +153,19 @@ public class ConversationCompactor {
             CompactionConfig config,
             String agentId,
             String sessionId) {
-        return compactIfNeeded(rc, conversationMessages, config, agentId, sessionId, false);
+        return compactIfNeeded(rc, conversationMessages, config, agentId, sessionId, Batch.NONE);
     }
 
-    /** Only a canonical, committable model request may complete a pending tool result. */
+    /** Use the buffered thresholds only for a committable batch. Automatic compaction still protects the current exchange on a request-only view. */
     public Mono<Optional<List<Msg>>> compactIfNeeded(
             RuntimeContext rc,
             List<Msg> conversationMessages,
             CompactionConfig config,
             String agentId,
             String sessionId,
-            boolean canCommit) {
-        if (!canCommit
-                || !config.isCompactContextEnabled()
-                || !CompactContextTool.requested(conversationMessages)) {
-            return compactRecorded(rc, conversationMessages, config, agentId, sessionId, false);
+            Batch batch) {
+        if (!batch.proactive) {
+            return compactRecorded(rc, conversationMessages, config, agentId, sessionId, batch);
         }
         return Mono.defer(
                         () ->
@@ -176,16 +175,14 @@ public class ConversationCompactor {
                                         config.requested(),
                                         agentId,
                                         sessionId,
-                                        true))
+                                        batch))
                 .onErrorResume(
                         error -> {
                             if (ExceptionUtils.containsInterruptedException(error)
                                     || JournalException.causedBy(error)) return Mono.error(error);
                             log.warn("Requested compaction failed", error);
                             return Mono.just(
-                                    Optional.of(
-                                            CompactContextTool.finish(
-                                                    conversationMessages, "failed")));
+                                    Optional.of(batch.finish(conversationMessages, "failed")));
                         });
     }
 
@@ -195,7 +192,7 @@ public class ConversationCompactor {
             CompactionConfig config,
             String agentId,
             String sessionId,
-            boolean requested) {
+            Batch batch) {
         var recorder = InvocationRecorder.from(rc);
         int beforeMsgCount = conversationMessages == null ? 0 : conversationMessages.size();
         long beforeTokenCount = tokenCounter.applyAsLong(conversationMessages);
@@ -204,8 +201,7 @@ public class ConversationCompactor {
                         && !conversationMessages.isEmpty()
                         && shouldCompact(conversationMessages, beforeTokenCount, config);
         if (recorder == null || !triggered)
-            return compactCandidate(
-                    rc, conversationMessages, config, agentId, sessionId, requested);
+            return compactCandidate(rc, conversationMessages, config, agentId, sessionId, batch);
         String id = UUID.randomUUID().toString();
         return Mono.usingWhen(
                 recorder.record(
@@ -214,12 +210,7 @@ public class ConversationCompactor {
                         .thenReturn(new CompactionExecution(id)),
                 execution ->
                         compactCandidate(
-                                        rc,
-                                        conversationMessages,
-                                        config,
-                                        agentId,
-                                        sessionId,
-                                        requested)
+                                        rc, conversationMessages, config, agentId, sessionId, batch)
                                 .doOnSuccess(execution.result::set),
                 execution ->
                         recorder.record(
@@ -293,7 +284,7 @@ public class ConversationCompactor {
             CompactionConfig config,
             String agentId,
             String sessionId,
-            boolean requested) {
+            Batch batch) {
 
         if (conversationMessages == null || conversationMessages.isEmpty()) {
             return Mono.just(Optional.empty());
@@ -321,30 +312,30 @@ public class ConversationCompactor {
                     .flatMap(
                             candidate ->
                                     candidate.isPresent()
-                                            ? strategyResult(
-                                                    candidate, conversationMessages, requested)
+                                            ? strategyResult(candidate, conversationMessages, batch)
                                             : compactStandard(
                                                     rc,
                                                     conversationMessages,
                                                     config,
                                                     agentId,
                                                     sessionId,
-                                                    requested));
+                                                    batch));
         }
-        return compactStandard(rc, conversationMessages, config, agentId, sessionId, requested);
+        return compactStandard(rc, conversationMessages, config, agentId, sessionId, batch);
     }
 
     private Mono<Optional<List<Msg>>> strategyResult(
-            Optional<List<Msg>> candidate, List<Msg> original, boolean requested) {
-        if (!requested) return Mono.just(candidate);
+            Optional<List<Msg>> candidate, List<Msg> original, Batch batch) {
+        if (batch == Batch.NONE) return Mono.just(candidate);
         List<Msg> proposed = candidate.orElseThrow();
-        if (CompactContextTool.preservesBatch(original, proposed)) {
-            List<Msg> completed = CompactContextTool.compressed(proposed, original.size());
+        if (batch.preservesBatch(original, proposed)) {
+            if (!batch.proactive) return Mono.just(candidate);
+            List<Msg> completed = batch.compressed(proposed, original.size());
             if (tokenCounter.applyAsLong(completed) < tokenCounter.applyAsLong(original)) {
                 return Mono.just(Optional.of(completed));
             }
         }
-        return Mono.just(Optional.of(CompactContextTool.finish(original, "failed")));
+        return Mono.just(Optional.of(batch.finish(original, "failed")));
     }
 
     private Mono<Optional<List<Msg>>> compactStandard(
@@ -353,7 +344,7 @@ public class ConversationCompactor {
             CompactionConfig config,
             String agentId,
             String sessionId,
-            boolean requested) {
+            Batch batch) {
         // Step 1a: Lightweight arg truncation (non-LLM).
         // Step 1b: Aggregate tool-result pruning (non-LLM).
         List<Msg> messages =
@@ -364,16 +355,15 @@ public class ConversationCompactor {
         long totalTokens = tokenCounter.applyAsLong(messages);
         if (!shouldCompact(messages, totalTokens, config)) {
             return Mono.just(
-                    lightweightResult(
-                            messages, conversationMessages, requested, "not_long_enough"));
+                    lightweightResult(messages, conversationMessages, batch, "not_long_enough"));
         }
 
         int cutoff = determineCutoffIndex(messages, totalTokens, config);
+        if (batch != Batch.NONE) cutoff = Math.min(cutoff, batch.start(messages));
         if (cutoff <= 0) {
             log.debug("Compaction triggered but safe cutoff is 0 — returning lightweight result");
             return Mono.just(
-                    lightweightResult(
-                            messages, conversationMessages, requested, "not_long_enough"));
+                    lightweightResult(messages, conversationMessages, batch, "not_long_enough"));
         }
 
         // Keep prior summaries in the summarization input so each compaction builds on the
@@ -381,8 +371,7 @@ public class ConversationCompactor {
         CompactionPartition partition = partitionMessages(messages, cutoff);
         if (partition.skipSummarization()) {
             return Mono.just(
-                    lightweightResult(
-                            messages, conversationMessages, requested, "not_long_enough"));
+                    lightweightResult(messages, conversationMessages, batch, "not_long_enough"));
         }
         List<Msg> summaryInput = partition.summaryInput();
         List<Msg> replacedPrefix = partition.replacedPrefix();
@@ -444,7 +433,7 @@ public class ConversationCompactor {
                                 log.info(
                                         "Compaction kept lightweight reductions without a summary");
                                 return lightweightResult(
-                                        messages, conversationMessages, requested, "failed");
+                                        messages, conversationMessages, batch, "failed");
                             }
                             Map<String, Object> summaryMetadata = new LinkedHashMap<>();
                             summaryMetadata.put("context.summary_version", 1);
@@ -467,10 +456,9 @@ public class ConversationCompactor {
                             List<Msg> compacted = new ArrayList<>();
                             compacted.add(summaryMsg);
                             compacted.addAll(tail);
-                            if (requested)
+                            if (batch.proactive)
                                 compacted =
-                                        CompactContextTool.compressed(
-                                                compacted, conversationMessages.size());
+                                        batch.compressed(compacted, conversationMessages.size());
                             long candidateTokens = tokenCounter.applyAsLong(compacted);
                             long currentTokens = tokenCounter.applyAsLong(messages);
                             if (candidateTokens >= currentTokens) {
@@ -480,7 +468,7 @@ public class ConversationCompactor {
                                         candidateTokens,
                                         currentTokens);
                                 return lightweightResult(
-                                        messages, conversationMessages, requested, "failed");
+                                        messages, conversationMessages, batch, "failed");
                             }
                             log.info(
                                     "Compaction complete: {} msgs → 1"
@@ -495,8 +483,8 @@ public class ConversationCompactor {
 
     /** Lightweight reductions replace history only when they actually changed something. */
     private static Optional<List<Msg>> lightweightResult(
-            List<Msg> messages, List<Msg> original, boolean requested, String status) {
-        if (requested) return Optional.of(CompactContextTool.finish(messages, status));
+            List<Msg> messages, List<Msg> original, Batch batch, String status) {
+        if (batch.proactive) return Optional.of(batch.finish(messages, status));
         return messages.equals(original) ? Optional.empty() : Optional.of(messages);
     }
 
