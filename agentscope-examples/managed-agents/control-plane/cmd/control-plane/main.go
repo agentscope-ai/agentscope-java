@@ -55,6 +55,7 @@ import (
 	"github.com/agentscope-ai/agentscope-java/agentscope-examples/managed-agents/control-plane/v2/internal/product"
 	"github.com/agentscope-ai/agentscope-java/agentscope-examples/managed-agents/control-plane/v2/internal/realtime"
 	"github.com/agentscope-ai/agentscope-java/agentscope-examples/managed-agents/control-plane/v2/internal/runtimewire"
+	"github.com/agentscope-ai/agentscope-java/agentscope-examples/managed-agents/control-plane/v2/internal/sandbox"
 	"github.com/agentscope-ai/agentscope-java/agentscope-examples/managed-agents/control-plane/v2/internal/sessionops"
 	"github.com/agentscope-ai/agentscope-java/agentscope-examples/managed-agents/control-plane/v2/internal/store"
 	_ "github.com/agentscope-ai/agentscope-java/agentscope-examples/managed-agents/control-plane/v2/internal/store/memory"
@@ -316,6 +317,7 @@ func main() {
 		serviceEventRetention time.Duration
 		enableRuntimeProtocol bool
 		enableExperimental    bool
+		sandboxNamespace      string
 		enableWebhook         bool
 		showVersion           bool
 		apiAuthToken          string
@@ -387,6 +389,8 @@ func main() {
 		"Enable the RuntimeProtocol data plane protocol (gRPC coordination, config push). On by default.")
 	flag.BoolVar(&enableExperimental, "enable-experimental", false,
 		"Enable experimental sandbox provisioning. Off by default.")
+	flag.StringVar(&sandboxNamespace, "sandbox-namespace", envOr("CONTROL_PLANE_SANDBOX_NAMESPACE", "agent-sandboxes"),
+		"Namespace where the SandboxBroker creates agent-sandbox.sigs.k8s.io Sandbox resources. Only used when --enable-experimental is set.")
 	flag.BoolVar(&enableWebhook, "enable-webhook", false, "Enable the Agent validating admission webhook (requires serving certs).")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit.")
 	flag.StringVar(&apiAuthToken, "api-auth-token", os.Getenv("MANAGED_AGENTS_API_TOKEN"),
@@ -699,6 +703,7 @@ func main() {
 			registry:              dpRegistry,
 			product:               productSrv,
 			enableExperimental:    enableExperimental,
+			sandboxNamespace:      sandboxNamespace,
 			enableWebhook:         enableWebhook,
 			enableHostedStore:     enableHostedStore,
 			enableRuntimeWorkers:  enableRuntimeWorkers,
@@ -901,6 +906,7 @@ type kubeRuntime struct {
 	registry              *dataplane.Registry
 	product               *product.Server
 	enableExperimental    bool
+	sandboxNamespace      string
 	enableWebhook         bool
 	enableHostedStore     bool
 	enableRuntimeWorkers  bool
@@ -1031,12 +1037,16 @@ func setupKubernetes(k kubeRuntime) {
 	// ===== Experimental controllers (gated) =====
 	// Sandbox remains experimental.
 	if enableExperimental {
-		logger.Info("experimental features enabled (SandboxBroker)")
+		logger.Info("experimental features enabled (SandboxBroker)",
+			"sandboxNamespace", k.sandboxNamespace)
 
+		broker := sandbox.NewBroker(mgr.GetClient(), k.sandboxNamespace)
 		if err := (&controller.SandboxBrokerReconciler{
-			Client:   mgr.GetClient(),
-			Scheme:   mgr.GetScheme(),
-			Recorder: mgr.GetEventRecorderFor("sandboxbroker-controller"),
+			Client:    mgr.GetClient(),
+			Scheme:    mgr.GetScheme(),
+			Recorder:  mgr.GetEventRecorderFor("sandboxbroker-controller"),
+			Broker:    broker,
+			Lifecycle: sandbox.NewLifecycleManager(mgr.GetClient(), broker),
 		}).SetupWithManager(mgr); err != nil {
 			logger.Error(err, "unable to create controller", "controller", "SandboxBroker")
 			os.Exit(1)
