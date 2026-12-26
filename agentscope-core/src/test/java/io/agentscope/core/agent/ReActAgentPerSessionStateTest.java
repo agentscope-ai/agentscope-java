@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
@@ -40,6 +41,8 @@ import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.permission.PermissionRule;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
+import io.agentscope.core.state.ConcurrentSessionModificationException;
+import io.agentscope.core.state.ConflictPolicy;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.state.JsonFileAgentStateStore;
 import io.agentscope.core.state.LegacyStateLoader;
@@ -269,6 +272,30 @@ class ReActAgentPerSessionStateTest {
     }
 
     @Test
+    void rejectedUpdateCannotEraseTheWinningAgentsMessages() {
+        var store = new InMemoryAgentStateStore();
+        var ctx = RuntimeContext.builder().userId("user").sessionId("session").build();
+        var builder =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(new NoopModel())
+                        .stateStore(store)
+                        .conflictPolicy(ConflictPolicy.FAIL);
+        try (var writer = builder.build();
+                var stale = builder.build();
+                var reader = builder.build()) {
+            writer.updateAgentState(ctx, "seed", s -> s.contextMutable().add(userMsg("first")));
+            assertEquals(List.of("first"), allText(stale.getAgentState(ctx)));
+            writer.updateAgentState(ctx, "append", s -> s.contextMutable().add(userMsg("second")));
+
+            assertThrows(
+                    ConcurrentSessionModificationException.class,
+                    () -> stale.updateAgentState(ctx, "clear", s -> s.contextMutable().clear()));
+            assertEquals(List.of("first", "second"), allText(reader.getAgentState(ctx)));
+        }
+    }
+
+    @Test
     @DisplayName("saveAgentState(uid,sid) round-trips through the store into a fresh engine")
     void savePersistsPerSlot() {
         InMemoryAgentStateStore store = new InMemoryAgentStateStore();
@@ -395,10 +422,12 @@ class ReActAgentPerSessionStateTest {
 
         agent.clearContext("u1", "sessA");
 
-        assertEquals("sessA", target.getSessionId());
-        assertTrue(target.getContext().isEmpty());
-        assertEquals("", target.getSummary());
-        assertTrue(target.getPlanModeContext().isPlanActive(), "non-context state is preserved");
+        // clearContext reloads the latest saved state before clearing it.
+        AgentState cleared = agent.getAgentState("u1", "sessA");
+        assertEquals("sessA", cleared.getSessionId());
+        assertTrue(cleared.getContext().isEmpty());
+        assertEquals("", cleared.getSummary());
+        assertTrue(cleared.getPlanModeContext().isPlanActive(), "non-context state is preserved");
         assertEquals(List.of("keep this"), allText(other));
         assertEquals("other summary", other.getSummary());
 

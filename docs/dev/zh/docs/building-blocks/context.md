@@ -216,6 +216,8 @@ String json = state.toJson();
 AgentState restored = AgentState.fromJsonString(json);
 ```
 
+`InMemoryAgentStateStore` 保存的是 `AgentState` 的快照。修改工作副本后，调用 `agent.saveAgentState("alice", "session-001")` 保存修改。如果 `ConflictPolicy.FAIL` 因版本冲突拒绝这次保存，存储中的版本号和内容均保持不变。
+
 | 方法 | 说明 |
 |------|------|
 | `getContext()` | 当前对话历史(不可变视图) |
