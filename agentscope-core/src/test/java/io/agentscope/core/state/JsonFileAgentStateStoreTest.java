@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.util.JsonException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -448,6 +449,48 @@ class JsonFileAgentStateStoreTest {
                 Named.of("delete session", s -> s.delete(null, "session1")),
                 Named.of("exists", s -> s.exists(null, "session1")),
                 Named.of("clearAllSessions", s -> s.clearAllSessions().block()));
+    }
+
+    @Test
+    @DisplayName("Should not create a session when its first list fails to serialize")
+    void failedFirstListSaveShouldNotCreateSession(@TempDir Path tempDir) {
+        JsonFileAgentStateStore store = new JsonFileAgentStateStore(tempDir);
+        assertFalse(store.exists("user1", "session1"));
+
+        assertThrows(
+                JsonException.class,
+                () ->
+                        store.save(
+                                "user1",
+                                "session1",
+                                "memory_messages",
+                                List.of(new UnserializableState())));
+
+        JsonFileAgentStateStore reopened = new JsonFileAgentStateStore(tempDir);
+        assertFalse(reopened.exists("user1", "session1"));
+        assertEquals(Set.of(), reopened.listSessionIds("user1"));
+        assertEquals(
+                List.of(),
+                reopened.getList("user1", "session1", "memory_messages", TestState.class));
+    }
+
+    @Test
+    @DisplayName("Should create a session for an empty list and allow a later append")
+    void saveEmptyListCreatesSessionAndAllowsAppend(@TempDir Path tempDir) {
+        JsonFileAgentStateStore store = new JsonFileAgentStateStore(tempDir);
+        store.save("user1", "session1", "memory_messages", List.of());
+
+        JsonFileAgentStateStore reopened = new JsonFileAgentStateStore(tempDir);
+        assertTrue(reopened.exists("user1", "session1"));
+        assertEquals(Set.of("session1"), reopened.listSessionIds("user1"));
+        assertEquals(
+                List.of(),
+                reopened.getList("user1", "session1", "memory_messages", TestState.class));
+
+        List<TestState> saved = List.of(new TestState("a", 1));
+        reopened.save("user1", "session1", "memory_messages", saved);
+        assertEquals(
+                saved, reopened.getList("user1", "session1", "memory_messages", TestState.class));
     }
 
     @Test
