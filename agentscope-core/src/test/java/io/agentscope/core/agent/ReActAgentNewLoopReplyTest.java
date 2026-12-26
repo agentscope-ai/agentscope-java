@@ -41,7 +41,9 @@ import io.agentscope.core.event.ToolCallStartEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.event.ToolResultStartEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
+import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
@@ -62,6 +64,7 @@ import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
@@ -850,6 +853,158 @@ class ReActAgentNewLoopReplyTest {
         AgentResultEvent resultEvent =
                 (AgentResultEvent) events.get(indexOf(events, AgentResultEvent.class));
         assertEquals("summary", resultEvent.getResult().getTextContent());
+    }
+
+    @Test
+    void thinkingAndTextTransitionsCloseActiveBlocksWithoutNesting() {
+        ChatModelBase model =
+                new ScriptedModel(
+                        List.of(
+                                () ->
+                                        Flux.just(
+                                                textResponse("before"),
+                                                thinkingResponse("mid"),
+                                                textResponse("after"),
+                                                toolUseResponse("tc1", "echo", "ping"),
+                                                thinkingResponse("post-tool-think"),
+                                                toolUseResponse("tc2", "echo", "pong"),
+                                                textResponse("post-tool-text")),
+                                () -> Flux.just(textResponse("done"))));
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(model)
+                        .toolkit(toolkitWith(new EchoTool()))
+                        .build();
+
+        List<AgentEvent> events = agent.streamEvents(List.of()).collectList().block();
+        assertNotNull(events);
+
+        int firstModelEnd = indexOf(events, ModelCallEndEvent.class);
+        assertEquals(
+                List.of(
+                        "text-start:text",
+                        "text-delta:text:before",
+                        "text-end:text",
+                        "think-start:thinking",
+                        "think-delta:thinking:mid",
+                        "think-end:thinking",
+                        "text-start:text-2",
+                        "text-delta:text-2:after",
+                        "text-end:text-2",
+                        "tool-start:tc1:echo",
+                        "tool-end:tc1",
+                        "think-start:thinking-2",
+                        "think-delta:thinking-2:post-tool-think",
+                        "think-end:thinking-2",
+                        "tool-start:tc2:echo",
+                        "tool-end:tc2",
+                        "text-start:text-3",
+                        "text-delta:text-3:post-tool-text",
+                        "text-end:text-3"),
+                blockLifecycleTrace(events.subList(0, firstModelEnd)));
+    }
+
+    @Test
+    void toolCallLifecycleKeepsSingleStartEndAcrossDelayedNamesDataChunksAndInterleaving() {
+        DataBlock audioChunk =
+                DataBlock.builder().source(new Base64Source("audio/wav", "UklGRg==")).build();
+        ThinkingBlock metadataOnlyThinking =
+                ThinkingBlock.builder()
+                        .thinking("")
+                        .metadata(Map.of("encrypted_content", "sig"))
+                        .build();
+        ChatModelBase model =
+                new ScriptedModel(
+                        List.of(
+                                () ->
+                                        Flux.just(
+                                                textResponse("intro"),
+                                                chatResponse(
+                                                        metadataOnlyThinking,
+                                                        TextBlock.builder().text("").build()),
+                                                textResponse("!"),
+                                                chatResponse(
+                                                        toolChunk("tc1", "   ", "{\"query\":")),
+                                                chatResponse(toolChunk("tc1", "echo", "\"pi")),
+                                                chatResponse(audioChunk, metadataOnlyThinking),
+                                                chatResponse(
+                                                        toolChunk("tc1", "__fragment__", "ng\"}")),
+                                                chatResponse(
+                                                        toolChunk(
+                                                                "tc2",
+                                                                "echo",
+                                                                "{\"query\":\"pong\"}")),
+                                                chatResponse(
+                                                        toolChunk("tc1", "echo", ""),
+                                                        toolChunk("tc2", "echo", ""))),
+                                () -> Flux.just(textResponse("done"))));
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(model)
+                        .toolkit(toolkitWith(new EchoTool()))
+                        .build();
+
+        List<AgentEvent> events = agent.streamEvents(List.of()).collectList().block();
+        assertNotNull(events);
+
+        int firstModelEnd = indexOf(events, ModelCallEndEvent.class);
+        assertEquals(
+                List.of(
+                        "text-start:text",
+                        "text-delta:text:intro",
+                        "text-delta:text:!",
+                        "text-end:text",
+                        "tool-start:tc1:echo",
+                        "tool-delta:tc1:echo:{\"query\":",
+                        "tool-delta:tc1:echo:\"pi",
+                        "tool-delta:tc1:echo:ng\"}",
+                        "tool-end:tc1",
+                        "tool-start:tc2:echo",
+                        "tool-delta:tc2:echo:{\"query\":\"pong\"}",
+                        "tool-end:tc2"),
+                blockLifecycleTrace(events.subList(0, firstModelEnd)));
+    }
+
+    private static ChatResponse thinkingResponse(String thinking) {
+        return chatResponse(ThinkingBlock.builder().thinking(thinking).build());
+    }
+
+    private static ToolUseBlock toolChunk(String id, String name, String content) {
+        return ToolUseBlock.builder().id(id).name(name).content(content).build();
+    }
+
+    private static List<String> blockLifecycleTrace(List<AgentEvent> events) {
+        List<String> trace = new ArrayList<>();
+        for (AgentEvent event : events) {
+            if (event instanceof TextBlockStartEvent e) {
+                trace.add("text-start:" + e.getBlockId());
+            } else if (event instanceof TextBlockDeltaEvent e) {
+                trace.add("text-delta:" + e.getBlockId() + ":" + e.getDelta());
+            } else if (event instanceof TextBlockEndEvent e) {
+                trace.add("text-end:" + e.getBlockId());
+            } else if (event instanceof ThinkingBlockStartEvent e) {
+                trace.add("think-start:" + e.getBlockId());
+            } else if (event instanceof ThinkingBlockDeltaEvent e) {
+                trace.add("think-delta:" + e.getBlockId() + ":" + e.getDelta());
+            } else if (event instanceof ThinkingBlockEndEvent e) {
+                trace.add("think-end:" + e.getBlockId());
+            } else if (event instanceof ToolCallStartEvent e) {
+                trace.add("tool-start:" + e.getToolCallId() + ":" + e.getToolCallName());
+            } else if (event instanceof ToolCallDeltaEvent e) {
+                trace.add(
+                        "tool-delta:"
+                                + e.getToolCallId()
+                                + ":"
+                                + e.getToolCallName()
+                                + ":"
+                                + e.getDelta());
+            } else if (event instanceof ToolCallEndEvent e) {
+                trace.add("tool-end:" + e.getToolCallId());
+            }
+        }
+        return trace;
     }
 
     private static int indexOf(List<AgentEvent> events, Class<?> type) {
