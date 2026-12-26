@@ -389,6 +389,8 @@ For permission confirmations, `payload.approved` must be the boolean `true` to a
 
 The front end does not need to echo `metadata` in `resume[]`; it only sends `interruptId`, `status`, and `payload`. Through the Spring `AguiRequestProcessor` entry point, AgentScope Java records the latest `RUN_FINISHED.outcome.interrupts[]` server-side, validates that the next `resume[]` covers all open interrupts, and passes the originating interrupts into the adapter for conversion.
 
+Once a resumed tool emits `TOOL_CALL_RESULT`, its interrupt is no longer pending. If the model then fails with `RUN_ERROR`, send a new user message when all tools have returned results. If some interrupts remain open, include only those in the next `resume[]`.
+
 ## Example Project
 
 See the complete example at [agentscope-examples/documentation](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/documentation):
