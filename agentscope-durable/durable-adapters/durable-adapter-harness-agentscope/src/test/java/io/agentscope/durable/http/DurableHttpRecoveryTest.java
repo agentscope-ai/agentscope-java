@@ -137,6 +137,38 @@ class DurableHttpRecoveryTest {
     }
 
     @Test
+    void privateRouteCannotBeClaimedByPoolOrSettledByAnotherSession() {
+        var work = request("private", "first", "payload");
+        var message = new HandsProtocol.Message(ExecutionMessages.batch(List.of(work)), null);
+        try (var records = open(directory.resolve("route-isolation.db"))) {
+            var device = new HandsMailbox(records, "hands", Duration.ofMinutes(1));
+            var pool = new HandsMailbox(records, "shared", Duration.ofMinutes(1));
+            device.publish(message);
+            assertNull(pool.claim());
+            assertThrows(IllegalArgumentException.class, () -> pool.publish(message));
+            var delivery = device.claim();
+            assertTrue(device.pending(delivery));
+            assertThrows(
+                    SecurityException.class,
+                    () ->
+                            device.acknowledge(
+                                    new HandsProtocol.Receipt(
+                                            message.id(),
+                                            delivery.token(),
+                                            new SessionKey("tenant", "other"))));
+            assertFalse(
+                    device.acknowledge(
+                            new HandsProtocol.Receipt(message.id(), "stale", message.session())));
+            assertTrue(device.pending(delivery));
+            assertTrue(
+                    device.acknowledge(
+                            new HandsProtocol.Receipt(
+                                    message.id(), delivery.token(), message.session())));
+            assertFalse(device.pending(delivery));
+        }
+    }
+
+    @Test
     void durableMailboxConfirmsExecutionAndCancellationWithoutAConnectedWorker() throws Exception {
         var execute = request("mailbox", "execute", "x");
         var cancel = request("mailbox", "cancel", "x");
