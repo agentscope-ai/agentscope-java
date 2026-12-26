@@ -1315,6 +1315,7 @@ class InputMessageDeduplicationMiddlewareTest {
             agent.call(List.of(user("u1", "hello")), CONTEXT).block(TIMEOUT);
             // A reminder the framework wrote behind the reply, as the harness does.
             agent.getAgentState(CONTEXT).contextMutable().add(reminder(text));
+            agent.saveAgentState(CONTEXT);
 
             agent.call(List.of(user(text)), CONTEXT).block(TIMEOUT);
 
