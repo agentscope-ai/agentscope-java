@@ -89,6 +89,7 @@ import io.agentscope.harness.agent.gateway.SubagentGatewayBridge;
 import io.agentscope.harness.agent.gateway.channel.Channel;
 import io.agentscope.harness.agent.gateway.channel.OutboundAddress;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
+import io.agentscope.harness.agent.memory.MemoryBackgroundTasks;
 import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.MemoryConsolidator;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
@@ -164,6 +165,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -201,6 +203,7 @@ import reactor.core.publisher.Mono;
 public class HarnessAgent implements Agent, AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(HarnessAgent.class);
+    private static final long MEMORY_DRAIN_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(5);
 
     /** Records framework-owned bindings for construction-time copies; no runtime hooks. */
     private record HarnessToolBindings(Map<String, AgentTool> tools)
@@ -530,10 +533,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Override
     public void close() {
         try {
-            // Drain fire-and-forget memory flush/maintenance so async memory/*.md writes do not
-            // race with resource cleanup (e.g., temp workspace deletion in tests).
-            io.agentscope.harness.agent.memory.MemoryBackgroundTasks.awaitQuiescence(
-                    5, java.util.concurrent.TimeUnit.SECONDS);
+            drainMemoryBackgroundTasks();
             try {
                 shutdownTaskRepository();
             } finally {
@@ -544,6 +544,28 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 ownedMcpToolkit.closeMcpClients();
             } finally {
                 delegate.close();
+            }
+        }
+    }
+
+    private static void drainMemoryBackgroundTasks() {
+        // 取消一次性子智能体时，模型调用可能在工作线程上留下中断标记。
+        // 已提交的记忆写入仍需等待，期间收到的中断也不能重置超时期限。
+        long deadline = System.nanoTime() + MEMORY_DRAIN_TIMEOUT_NANOS;
+        boolean interrupted = Thread.interrupted();
+        try {
+            long remaining = MEMORY_DRAIN_TIMEOUT_NANOS;
+            while (remaining > 0
+                    && !MemoryBackgroundTasks.awaitQuiescence(remaining, TimeUnit.NANOSECONDS)) {
+                if (!Thread.interrupted()) {
+                    break;
+                }
+                interrupted = true;
+                remaining = deadline - System.nanoTime();
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
         }
     }
