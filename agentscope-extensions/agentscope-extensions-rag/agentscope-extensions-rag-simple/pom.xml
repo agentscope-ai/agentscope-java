@@ -68,6 +68,13 @@
             <artifactId>openai-java</artifactId>
         </dependency>
 
+        <!-- Google GenAI Java SDK (optional, required only when using GeminiEmbedding) -->
+        <dependency>
+            <groupId>com.google.genai</groupId>
+            <artifactId>google-genai</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- Qdrant Java SDK -->
         <dependency>
             <groupId>io.qdrant</groupId>

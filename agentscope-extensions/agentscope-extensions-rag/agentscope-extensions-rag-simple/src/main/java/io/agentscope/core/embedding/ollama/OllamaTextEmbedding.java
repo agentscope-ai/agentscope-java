@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.embedding.ollama;
 
+import io.agentscope.core.embedding.EmbeddingCacheIdentity;
 import io.agentscope.core.embedding.EmbeddingException;
 import io.agentscope.core.embedding.EmbeddingModel;
 import io.agentscope.core.embedding.EmbeddingResponse;
@@ -30,6 +31,7 @@ import io.agentscope.extensions.model.ollama.dto.OllamaEmbeddingResponse;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -46,7 +48,7 @@ import reactor.core.publisher.Mono;
  * <p>Supports timeout and retry configuration through ExecutionConfig.
  *
  */
-public class OllamaTextEmbedding implements EmbeddingModel {
+public class OllamaTextEmbedding implements EmbeddingModel, EmbeddingCacheIdentity {
 
     private static final Logger log = LoggerFactory.getLogger(OllamaTextEmbedding.class);
 
@@ -237,6 +239,12 @@ public class OllamaTextEmbedding implements EmbeddingModel {
     @Override
     public int getDimensions() {
         return dimensions;
+    }
+
+    @Override
+    public Map<String, String> cacheParameters() {
+        String endpoint = baseUrl != null ? baseUrl : OllamaHttpClient.DEFAULT_BASE_URL;
+        return EmbeddingCacheIdentity.forEndpoint(endpoint + OllamaHttpClient.EMBED_ENDPOINT);
     }
 
     /**
