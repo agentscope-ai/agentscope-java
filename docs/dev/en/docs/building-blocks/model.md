@@ -654,6 +654,35 @@ For structured input, use `ClassifierRequest.Json` instead of `Text`. The option
 
 When adapting a client such as Jev or OpenAI Decisions, translate each choice and its optional description into the client's question format. Use the question name if instructions are null or blank. Keep SDK types and provider limits in the extension. Return `new ClassifierResponse(request, answers)` with one compatible answer or an explicit `RefusalAnswer` per name, regardless of provider order. Preserve reported confidence and probabilities; use `new ChoiceAnswer(choice)` when neither is available. Extensions can define additional question and answer pairs for provider-specific formats such as bounding boxes or custom rubrics.
 
+### Binary questions, scores and images
+
+For a damaged parcel, ask whether the item is broken and how severe the damage is in one request. `BinaryAnswer.probability()` is the probability of **true**. A `ScoreAnswer` can be fractional: three ordered levels give a range of 0 to 2. To describe individual levels, use `new ScoreQuestion.Level(label, description)` instead of labels alone.
+
+```java
+var input = new ClassifierRequest.Content(List.of(
+        TextBlock.builder().text("The box arrived open.").build(),
+        DataBlock.builder().source(new URLSource("https://example.com/parcel.jpg")).build()));
+var request = new ClassifierRequest(input, Map.of(
+        "broken", new BinaryQuestion("Is the item broken?",
+                new BinaryCriteria("Visible break", "Intact item")),
+        "damage", ScoreQuestion.ofLabels("Rate the damage", List.of("none", "minor", "major"))));
+```
+
+Use `TextBlock`, `DataBlock`, `Base64Source`, and `URLSource` from `io.agentscope.core.message`. Image sources can be `Base64Source` with an image MIME type or HTTP(S) `URLSource` without user information. Check the provider's supported formats. `Content` is a new variant of the sealed `ClassifierRequest.Input`; when recompiling on Java 21+, update exhaustive switches without a `default` branch.
+
+### Returning usage from an adapter
+
+```java
+var response = ClassifierResponse.builder(request, Map.of(
+        "broken", new BinaryAnswer(0.85), "damage", new ScoreAnswer(1.5)))
+        .model("parcel-classifier")
+        .usage(ClassifierUsage.of(120L, null, Duration.ofMillis(45)))
+        .metadata(Map.of("requestId", "abc"))
+        .build();
+```
+
+Here the provider did not report output tokens. `null` means unknown, not zero. `ClassifierUsage` compares by value, but `ClassifierResponse` retains identity equality: two calls with identical results remain distinct in a `HashSet`.
+
 ## Frontend integration
 
 ### What is ModelCard

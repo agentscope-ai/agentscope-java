@@ -15,13 +15,20 @@
  */
 package io.agentscope.core.classifier;
 
+import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.URLSource;
+import java.net.URI;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
 /**
- * Named questions about shared text or JSON state and per-call provider options.
+ * Named questions about shared text, JSON or multimodal input and per-call provider options.
  *
  * <p>Maps are shallow snapshots. Callers must not mutate nested state or option values during
  * classification.
@@ -101,11 +108,52 @@ public final class ClassifierRequest {
                 + "]";
     }
 
-    /**
-     * Evidence shared by every question in the request. Future versions may add variants, for
-     * example to support multimodal content.
-     */
-    public sealed interface Input permits Text, Json {}
+    /** Evidence shared by every question. Future versions may add input variants. */
+    public sealed interface Input permits Text, Json, Content {}
+
+    /** Ordered text and image blocks. Providers may impose further image format restrictions. */
+    public record Content(List<ContentBlock> blocks) implements Input {
+        /** Creates ordered text and image content. */
+        public Content {
+            blocks = List.copyOf(Objects.requireNonNull(blocks, "blocks"));
+            if (blocks.isEmpty()) {
+                throw new IllegalArgumentException("blocks must not be empty");
+            }
+            for (ContentBlock block : blocks) {
+                if (!(block instanceof TextBlock)
+                        && !(block instanceof DataBlock data && isImage(data))) {
+                    throw new IllegalArgumentException(
+                            "blocks must be text or image data (Base64 or HTTP(S) without"
+                                    + " userinfo)");
+                }
+            }
+        }
+
+        private static boolean isImage(DataBlock data) {
+            if (data.getSource() instanceof Base64Source inline) {
+                return imageType(inline.getMediaType()) && !inline.getData().isBlank();
+            }
+            if (data.getSource() instanceof URLSource url) {
+                try {
+                    URI uri = URI.create(url.getUrl());
+                    return ("https".equalsIgnoreCase(uri.getScheme())
+                                    || "http".equalsIgnoreCase(uri.getScheme()))
+                            && uri.getHost() != null
+                            && uri.getRawUserInfo() == null
+                            && (url.getMimeType() == null || imageType(url.getMimeType()));
+                } catch (IllegalArgumentException e) {
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        private static boolean imageType(String mime) {
+            return mime.chars().noneMatch(Character::isWhitespace)
+                    && mime.regionMatches(true, 0, "image/", 0, 6)
+                    && !mime.substring(6).isBlank();
+        }
+    }
 
     /** Plain text, for example the latest user message. */
     public record Text(String value) implements Input {
