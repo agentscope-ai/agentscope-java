@@ -356,10 +356,9 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
     }
 
     /**
-     * Get accumulated tool call by ID.
+     * Look up an accumulated tool call by provider ID or generated ID.
      *
-     * <p>If the ID is null or empty, or if no builder is found for the given ID,
-     * this method falls back to using the lastToolCallKey.
+     * <p>If the ID is null, empty, or unknown, fall back to the current tool call.
      *
      * @param id The tool call ID to look up
      * @return The accumulated ToolUseBlock, or null if not found
@@ -370,6 +369,12 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
             ToolCallBuilder builder = builders.get(id);
             if (builder != null) {
                 return builder.build();
+            }
+            // Calls without a provider ID are keyed by name or index.
+            for (ToolCallBuilder candidate : builders.values()) {
+                if (id.equals(candidate.generatedId)) {
+                    return candidate.build();
+                }
             }
         }
 
@@ -398,8 +403,8 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
     /**
      * Get the ID of the current (last) tool call being accumulated.
      *
-     * <p>This is useful for enriching fragment chunks with the correct tool call ID,
-     * allowing users to properly concatenate streaming chunks.
+     * <p>If the provider omits the ID, generate one on first use and reuse it for subsequent
+     * fragments and the final tool call.
      *
      * @return The current tool call ID, or null if no tool call is being accumulated
      */
@@ -413,7 +418,7 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
             return null;
         }
 
-        return builder.toolId;
+        return builder.resolveId();
     }
 
     /**

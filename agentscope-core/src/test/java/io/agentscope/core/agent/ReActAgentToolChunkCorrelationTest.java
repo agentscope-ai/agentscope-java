@@ -16,6 +16,7 @@
 package io.agentscope.core.agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import io.agentscope.core.ReActAgent;
@@ -46,26 +47,37 @@ class ReActAgentToolChunkCorrelationTest {
     private static final String FIRST = "{\"value\":180}";
     private static final String SECOND = "{\"value\":42}";
 
-    @Test
-    void mixedChunkKeepsEventsExecutionAndHistoryOnTheSameTool() {
+    private static List<String> streamToolLifecycle(ScriptedModel model) {
         RecordingTools tools = new RecordingTools();
         Toolkit toolkit = new Toolkit();
         toolkit.registerTool(tools);
-        ScriptedModel model = new ScriptedModel();
         ReActAgent agent = ReActAgent.builder().name("test").model(model).toolkit(toolkit).build();
 
         List<AgentEvent> events = agent.streamEvents(List.of()).collectList().block();
         assertNotNull(events);
         List<String> lifecycle = new ArrayList<>();
+        String toolName = null;
         for (AgentEvent event : events) {
             if (event instanceof ToolCallStartEvent start) {
-                lifecycle.add("start:" + start.getToolCallId() + ":" + start.getToolCallName());
+                toolName = start.getToolCallName();
+                lifecycle.add("start:" + start.getToolCallId() + ":" + toolName);
             } else if (event instanceof ToolCallDeltaEvent delta) {
+                assertEquals(toolName, delta.getToolCallName());
                 lifecycle.add("delta:" + delta.getToolCallId() + ":" + delta.getDelta());
             } else if (event instanceof ToolCallEndEvent end) {
                 lifecycle.add("end:" + end.getToolCallId());
             }
         }
+        assertEquals(List.of(42, 180), tools.received.stream().sorted().toList());
+        assertEquals(2, model.history.size());
+        assertEquals(Map.of("value", 180), model.history.get(0).getInput());
+        assertEquals(Map.of("value", 42), model.history.get(1).getInput());
+        return lifecycle;
+    }
+
+    @Test
+    void mixedChunkKeepsEventsExecutionAndHistoryOnTheSameTool() {
+        List<String> lifecycle = streamToolLifecycle(new ScriptedModel(chunks()));
         assertEquals(
                 List.of(
                         "start:a:record",
@@ -77,14 +89,26 @@ class ReActAgentToolChunkCorrelationTest {
                         "delta:b:42}",
                         "end:b"),
                 lifecycle);
-        events.stream()
-                .filter(ToolCallDeltaEvent.class::isInstance)
-                .map(ToolCallDeltaEvent.class::cast)
-                .forEach(delta -> assertEquals("record", delta.getToolCallName()));
-        assertEquals(List.of(42, 180), tools.received.stream().sorted().toList());
-        assertEquals(2, model.history.size());
-        assertEquals(Map.of("value", 180), model.history.get(0).getInput());
-        assertEquals(Map.of("value", 42), model.history.get(1).getInput());
+    }
+
+    @Test
+    void sameChunkKeepsGeneratedIdsForBothTools() {
+        ChatResponse chunk = response(tool(null, "record", FIRST), tool(null, "other", SECOND));
+        ScriptedModel model = new ScriptedModel(List.of(chunk));
+        List<String> lifecycle = streamToolLifecycle(model);
+
+        String first = model.history.get(0).getId();
+        String second = model.history.get(1).getId();
+        assertNotEquals(first, second);
+        assertEquals(
+                List.of(
+                        "start:" + first + ":record",
+                        "delta:" + first + ":" + FIRST,
+                        "end:" + first,
+                        "start:" + second + ":other",
+                        "delta:" + second + ":" + SECOND,
+                        "end:" + second),
+                lifecycle);
     }
 
     @Test
@@ -125,11 +149,21 @@ class ReActAgentToolChunkCorrelationTest {
             received.add(value);
             return Integer.toString(value);
         }
+
+        @Tool(name = "other", description = "Record a value with a different tool")
+        public String other(@ToolParam(name = "value", description = "Value") int value) {
+            return record(value);
+        }
     }
 
     private static class ScriptedModel extends ChatModelBase {
+        private final List<ChatResponse> chunks;
         private int calls;
         private List<ToolUseBlock> history;
+
+        ScriptedModel(List<ChatResponse> chunks) {
+            this.chunks = chunks;
+        }
 
         @Override
         public String getModelName() {
@@ -139,7 +173,7 @@ class ReActAgentToolChunkCorrelationTest {
         @Override
         protected Flux<ChatResponse> doStream(
                 List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
-            if (calls++ == 0) return Flux.fromIterable(chunks());
+            if (calls++ == 0) return Flux.fromIterable(chunks);
             history =
                     messages.stream()
                             .flatMap(msg -> msg.getContentBlocks(ToolUseBlock.class).stream())
