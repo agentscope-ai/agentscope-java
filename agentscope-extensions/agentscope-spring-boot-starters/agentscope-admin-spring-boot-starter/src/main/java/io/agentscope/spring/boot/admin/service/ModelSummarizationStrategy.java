@@ -86,8 +86,9 @@ public final class ModelSummarizationStrategy implements SummarizationStrategy {
                             }
                         })
                 .then(Mono.fromSupplier(out::toString))
+                .filter(summary -> !summary.isBlank())
                 .doOnError(e -> log.warn("Summarization model call failed: {}", e.toString()))
-                .onErrorReturn(existingSummary == null ? "" : existingSummary);
+                .onErrorResume(e -> Mono.empty());
     }
 
     private static Msg textMsg(MsgRole role, String name, String text) {
