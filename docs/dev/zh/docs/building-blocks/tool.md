@@ -333,6 +333,23 @@ AgentScope 集成 [Model Context Protocol (MCP)](https://modelcontextprotocol.io
 
 MCP tool 在 toolkit 中以 `mcp__{server_name}__{tool_name}` 命名，避免冲突；标注了 `readOnlyHint` 的 tool 会被权限系统自动放行。
 
+### 浏览 GitHub MCP Registry
+
+添加 `io.agentscope:agentscope-extensions-hub` 依赖即可浏览目录，无需注册工具。客户端使用 GitHub MCP Registry v0.1 API，默认匿名访问。传入 `new GitHubMCPHub(token)` 时，Bearer 令牌仅用于访问目录。
+
+```java
+import io.agentscope.extensions.hub.mcp.GitHubMCPHub;
+import io.agentscope.extensions.hub.mcp.MCPHub;
+
+MCPHub hub = new GitHubMCPHub();
+MCPHub.Page page = hub.listMcps("calendar", null, 20).block();
+page.cards().forEach(card -> System.out.println(card.id()));
+```
+
+每次订阅只请求一页（1～100 条），再在本地筛选。结果为空不代表已经到最后一页：如果 `page.nextCursor()` 非空，下次请求时原样传入即可。用 `hub.getMcp(card.id())` 按完整注册名查询最新详情，不要使用客户端短名称。服务不存在或传输方式不受支持时返回空的 `Mono`。
+
+卡片优先描述第一个支持的 HTTP 或 SSE 端点，否则选择明确指定 `npx`、`uvx`、`uv` 或 `docker` 运行时的 stdio 包。配置 `McpClientBuilder` 前，请核对 URL、请求头或包信息，并自行填入占位符所需的值。浏览目录不会读取环境变量、安装包、连接列出的服务或注册工具。
+
 ### 注册 MCP Tool
 
 通过 `McpClientBuilder` 构建 `McpClientWrapper`，再注册到 `Toolkit`：
