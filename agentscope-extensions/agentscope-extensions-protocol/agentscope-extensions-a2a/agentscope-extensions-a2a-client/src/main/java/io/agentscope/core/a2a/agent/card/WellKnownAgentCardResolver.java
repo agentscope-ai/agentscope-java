@@ -24,7 +24,7 @@ import org.a2aproject.sdk.spec.AgentCard;
  * Agent Card Producer from well known url.
  *
  * <p>Following <a href="https://a2a-protocol.org/latest/topics/agent-discovery/#1-well-known-uri">Well-Known URI</a> define.
- * And use {@link A2A#getAgentCard(String, String, Map)} to get {@link AgentCard}.
+ * Presents 0.3 endpoints as versioned interfaces on the same {@link AgentCard} as 1.0 peers.
  *
  * <ul>
  *     <li>{@link #baseUrl} should be {@code schema://domain:port[/rootPath]}</li>
@@ -51,7 +51,7 @@ public class WellKnownAgentCardResolver implements AgentCardResolver {
 
     @Override
     public AgentCard getAgentCard(String agentName) {
-        return A2A.getAgentCard(baseUrl, relativeCardPath, authHeaders);
+        return A2A.getAgentCard(new AgentCardHttpClient(), baseUrl, relativeCardPath, authHeaders);
     }
 
     /**

@@ -31,6 +31,7 @@ import io.agentscope.core.a2a.server.transport.DeploymentProperties;
 import io.agentscope.core.a2a.server.transport.TransportProperties;
 import io.agentscope.core.a2a.server.transport.TransportWrapper;
 import io.agentscope.core.a2a.server.transport.TransportWrapperBuilder;
+import io.agentscope.core.a2a.server.transport.jsonrpc.JsonRpcTransportWrapper;
 import io.agentscope.core.agent.Agent;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -52,6 +53,7 @@ import org.a2aproject.sdk.server.tasks.PushNotificationConfigStore;
 import org.a2aproject.sdk.server.tasks.PushNotificationSender;
 import org.a2aproject.sdk.server.tasks.TaskStore;
 import org.a2aproject.sdk.spec.AgentCard;
+import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -111,7 +113,11 @@ public class AgentScopeA2aServer implements AutoCloseable {
             ExecutorService ownedExecutor) {
         this.transportWrappers = transportWrappers;
         this.transportProperties = transportProperties;
-        this.agentCard = agentCard;
+        this.agentCard =
+                transportWrappers.get(TransportProtocol.JSONRPC.asString())
+                                instanceof JsonRpcTransportWrapper
+                        ? withLegacyEndpoint(agentCard)
+                        : agentCard;
         this.agentRegistry = agentRegistry;
         this.requestHandler = requestHandler;
         this.ownedExecutor = ownedExecutor;
@@ -181,16 +187,50 @@ public class AgentScopeA2aServer implements AutoCloseable {
         return agentCard;
     }
 
+    // 0.3 clients require a top-level URL. Do not rewrite signed cards or expose an endpoint
+    // without its tenant or security requirements, which use a different wire format in 0.3.
+    private static AgentCard withLegacyEndpoint(AgentCard card) {
+        if ((card.signatures() != null && !card.signatures().isEmpty())
+                || (card.securitySchemes() != null && !card.securitySchemes().isEmpty())
+                || (card.securityRequirements() != null && !card.securityRequirements().isEmpty())
+                || card.skills().stream()
+                        .anyMatch(
+                                skill ->
+                                        skill.securityRequirements() != null
+                                                && !skill.securityRequirements().isEmpty())) {
+            return card;
+        }
+        for (AgentInterface endpoint : card.supportedInterfaces()) {
+            if (TransportProtocol.JSONRPC.asString().equals(endpoint.protocolBinding())
+                    && endpoint.protocolVersion().matches("1\\.0(\\.[0-9]+)?")
+                    && (endpoint.tenant() == null || endpoint.tenant().isBlank())
+                    && !endpoint.url().isBlank()) {
+                return AgentCard.builder(card)
+                        .url(endpoint.url())
+                        .preferredTransport(endpoint.protocolBinding())
+                        .build();
+            }
+        }
+        return card;
+    }
+
     /**
      * Get the agent card of this server as JSON, to serve it to A2A clients.
      *
      * <p>The JSON is written by the A2A SDK, so it does not depend on how the hosting framework
-     * serializes objects.
+     * serializes objects. Public, unscoped JSON-RPC endpoints also include discovery fields
+     * for 0.3 clients without changing the 1.0 interface list.
      *
      * @return agent card JSON
      */
     public String getAgentCardJson() {
         try {
+            if (agentCard.url() != null) {
+                // 1.0 clients use the version on each supported interface.
+                var json = JsonUtil.OBJECT_MAPPER.toJsonTree(agentCard).getAsJsonObject();
+                json.addProperty("protocolVersion", "0.3.0");
+                return JsonUtil.toJson(json);
+            }
             return JsonUtil.toJson(agentCard);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("Failed to serialize the agent card", e);
