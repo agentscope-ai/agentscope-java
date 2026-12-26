@@ -399,6 +399,37 @@ model.stream(
 
 ### 生成结构化输出
 
+#### 直接调用模型
+
+信息提取、分类等任务可直接调用 `Model.generateStructuredOutput`。返回的 `Mono<StructuredResponse<T>>` 包含通过校验的对象和成功请求的模型响应。省略第三个参数时，使用模型默认的执行配置。
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.model.ExecutionConfig;
+import io.agentscope.core.model.GenerateOptions;
+import java.util.List;
+
+record Contact(String name, String email) {}
+
+var options = GenerateOptions.builder()
+        .executionConfig(ExecutionConfig.builder().maxAttempts(2).build())
+        .build();
+var response = model.generateStructuredOutput(
+        List.of(new UserMessage("Extract the contact: Alex, alex@example.com")),
+        Contact.class, options).block();
+
+System.out.println(response.data().email());
+System.out.println(response.rawResponse().getUsage());
+```
+
+模型先指定调用 `generate_structured_output` 工具，再尝试自动选择工具。如果模型支持按请求控制思考模式，还会尝试仅在本次请求中关闭思考并指定调用工具。最后一次尝试在提示词中提供 Schema，要求只返回 JSON，不再传入结构化输出工具。适配器仍可能保留模型上配置的服务端工具。不支持指定工具的模型会跳过相关步骤。显式设置 `toolChoice` 时只使用指定策略。`ToolChoice.Specific` 指定的名称会用作输出工具名。
+
+DashScope 开启思考时会把指定调用改成自动选择，因此直接从自动选择开始。已关闭思考时，会跳过再次关闭思考的步骤。未指定时由服务端决定是否开启思考，仍可尝试显式关闭。
+
+输出无效或服务商拒绝当前工具选择时，模型可以切换到下一种策略。因输出长度限制而截断的响应即使能解析成 JSON，也会被拒绝。所有策略都无法生成有效结果时，调用会以 `StructuredOutputException` 结束。超时等临时故障由服务商适配器按执行配置在当前策略内重试。示例中的两次尝试包含首次请求。
+
+#### 通过 Agent 调用
+
 Agent 层提供把模型输出绑定到 Java POJO 的便捷重载，由 `ReActAgent.call(msgs, structuredOutputClass, runtimeContext)` 暴露：
 
 ```java

@@ -16,9 +16,11 @@
 package io.agentscope.core.model;
 
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.model.transport.HttpTransportException;
 import io.agentscope.core.tool.search.ToolSearchMode;
 import java.util.List;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 public interface Model {
 
@@ -33,6 +35,41 @@ public interface Model {
      */
     Flux<ChatResponse> stream(List<Msg> messages, List<ToolSchema> tools, GenerateOptions options);
 
+    /** Generate a typed result directly from the model, using its default execution policy. */
+    default <T> Mono<StructuredResponse<T>> generateStructuredOutput(
+            List<Msg> messages, Class<T> outputType) {
+        return generateStructuredOutput(messages, outputType, null);
+    }
+
+    /**
+     * Requests a single structured result without running an agent. Tries a named tool when
+     * supported, automatic tool selection, a named tool with thinking disabled when available,
+     * then a JSON-only prompt. An explicit tool choice bypasses this sequence. A
+     * {@link ToolChoice.Specific} supplies the name of the output tool.
+     *
+     * @param messages non-empty conversation
+     * @param outputType target class for the JSON object
+     * @param options per-request options, including the execution policy for transient failures
+     * @return the validated value and the response from the successful attempt
+     * @throws StructuredOutputException via the publisher if no strategy produces a complete result
+     */
+    default <T> Mono<StructuredResponse<T>> generateStructuredOutput(
+            List<Msg> messages, Class<T> outputType, GenerateOptions options) {
+        return Mono.defer(
+                () ->
+                        new StructuredOutputGenerator<>(this, messages, outputType, options)
+                                .generate());
+    }
+
+    /**
+     * Whether disabling thinking for this request can change the model's behavior.
+     * Providers with per-request control should account for their configured defaults and
+     * return false if thinking is already disabled.
+     */
+    default boolean canDisableThinking(GenerateOptions options) {
+        return false;
+    }
+
     /**
      * Returns the bare model name without the provider prefix — the catalog name sent to the
      * upstream API; distinct from the full modelId ({@code providerId:modelName}).
@@ -40,6 +77,28 @@ public interface Model {
      * @return model name
      */
     String getModelName();
+
+    /**
+     * Whether the provider rejected the tool choice for this request. Structured output
+     * can then try a different strategy without changing normal stream error handling.
+     */
+    default boolean isToolChoiceRejected(Throwable error) {
+        // Non-streaming providers may wrap an HTTP error. Keep the outer status authoritative.
+        if (error instanceof ModelException && !(error instanceof ModelHttpException)) {
+            error = error.getCause();
+        }
+        if (error instanceof ModelHttpException http) {
+            return StructuredOutputException.isToolChoiceRejected(
+                    http.getStatusCode(), error.getMessage());
+        }
+        if (error instanceof HttpTransportException transport) {
+            return StructuredOutputException.isToolChoiceRejected(
+                            transport.getStatusCode(), transport.getMessage())
+                    || StructuredOutputException.isToolChoiceRejected(
+                            transport.getStatusCode(), transport.getResponseBody());
+        }
+        return false;
+    }
 
     /**
      * Whether every provider attempt uses the call-scoped {@link ModelRequestObserver}.
@@ -103,6 +162,11 @@ public interface Model {
      */
     default boolean supportsToolChoiceSpecific() {
         return false;
+    }
+
+    /** Whether a named tool can be forced with the current request's options. */
+    default boolean supportsToolChoiceSpecific(GenerateOptions options) {
+        return supportsToolChoiceSpecific();
     }
 
     /**

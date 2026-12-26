@@ -24,8 +24,10 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelException;
+import io.agentscope.core.model.ModelHttpException;
 import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
+import io.agentscope.core.model.StructuredOutputException;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpTransport;
@@ -33,6 +35,7 @@ import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportFactory;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
+import io.agentscope.extensions.model.dashscope.DashScopeHttpClient.DashScopeHttpException;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeRequest;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeResponse;
@@ -85,6 +88,38 @@ public class DashScopeChatModel extends ChatModelBase {
     @Override
     public boolean observesProviderAttempts() {
         return true;
+    }
+
+    @Override
+    public boolean canDisableThinking(GenerateOptions options) {
+        return !Boolean.FALSE.equals(effectiveThinking(options));
+    }
+
+    @Override
+    public boolean supportsToolChoiceSpecific(GenerateOptions options) {
+        return !Boolean.TRUE.equals(effectiveThinking(options));
+    }
+
+    @Override
+    public boolean isToolChoiceRejected(Throwable error) {
+        // Non-streaming calls wrap the provider error in ModelException.
+        var cause =
+                error instanceof ModelException && !(error instanceof ModelHttpException)
+                        ? error.getCause()
+                        : error;
+        if (cause instanceof DashScopeHttpException http) {
+            return StructuredOutputException.isToolChoiceRejected(
+                            http.getStatusCode(), http.getResponseBody())
+                    || StructuredOutputException.isToolChoiceRejected(
+                            http.getStatusCode(), http.getMessage());
+        }
+        return super.isToolChoiceRejected(error);
+    }
+
+    private Boolean effectiveThinking(GenerateOptions options) {
+        return options != null && options.getEnableThinking() != null
+                ? options.getEnableThinking()
+                : enableThinking;
     }
 
     @Override
@@ -251,7 +286,10 @@ public class DashScopeChatModel extends ChatModelBase {
         // DashScope only rejects the non-streaming + thinking combination for some open-source
         // thinking models.
         this.stream = stream;
-        this.enableThinking = enableThinking;
+        this.enableThinking =
+                defaultOptions != null && defaultOptions.getEnableThinking() != null
+                        ? defaultOptions.getEnableThinking()
+                        : enableThinking;
         this.preserveThinking = preserveThinking;
         this.enableSearch = enableSearch;
         this.endpointType = endpointType != null ? endpointType : EndpointType.AUTO;
@@ -491,8 +529,11 @@ public class DashScopeChatModel extends ChatModelBase {
      * Apply thinking mode configuration to request if enabled.
      */
     private void applyThinkingMode(DashScopeRequest request, GenerateOptions options) {
-        // Validate thinking configuration
-        if (options.getThinkingBudget() != null && !Boolean.TRUE.equals(enableThinking)) {
+        Boolean thinking = effectiveThinking(options);
+        // An explicit opt-out also suppresses the inherited thinking budget.
+        if (options.getThinkingBudget() != null
+                && !Boolean.TRUE.equals(thinking)
+                && options.getEnableThinking() == null) {
             throw new IllegalStateException(
                     "thinkingBudget is set but enableThinking is not enabled. To use thinking mode"
                         + " with budget control, you must explicitly enable thinking by calling"
@@ -501,20 +542,24 @@ public class DashScopeChatModel extends ChatModelBase {
                         + ".defaultOptions(GenerateOptions.builder().thinkingBudget(1000).build())");
         }
 
-        if (enableThinking != null) {
+        if (thinking != null) {
             // Explicitly assign value for thinking mode
-            request.getParameters().setEnableThinking(enableThinking);
+            request.getParameters().setEnableThinking(thinking);
         }
 
+        if (Boolean.FALSE.equals(options.getEnableThinking())) {
+            // The formatter may already have copied the model's default budget.
+            request.getParameters().setThinkingBudget(null);
+        }
         if (preserveThinking != null) {
             request.getParameters().setPreserveThinking(preserveThinking);
         }
 
-        if (Boolean.TRUE.equals(enableThinking) && options.getThinkingBudget() != null) {
+        if (Boolean.TRUE.equals(thinking) && options.getThinkingBudget() != null) {
             request.getParameters().setThinkingBudget(options.getThinkingBudget());
         }
 
-        if (Boolean.TRUE.equals(enableThinking)) {
+        if (Boolean.TRUE.equals(thinking)) {
             degradeForcedToolChoiceForThinkingMode(request);
         }
 

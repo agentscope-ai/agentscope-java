@@ -52,6 +52,22 @@ public final class RecordedModels {
             return delegate.getModelName();
         }
 
+        public boolean supportsToolChoiceSpecific() {
+            return delegate.supportsToolChoiceSpecific();
+        }
+
+        public boolean supportsToolChoiceSpecific(GenerateOptions options) {
+            return delegate.supportsToolChoiceSpecific(options);
+        }
+
+        public boolean canDisableThinking(GenerateOptions options) {
+            return delegate.canDisableThinking(options);
+        }
+
+        public boolean isToolChoiceRejected(Throwable error) {
+            return delegate.isToolChoiceRejected(error);
+        }
+
         public boolean supportsNativeStructuredOutput() {
             return delegate.supportsNativeStructuredOutput();
         }
