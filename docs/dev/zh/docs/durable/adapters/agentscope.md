@@ -98,6 +98,32 @@ var adapter = AgentScopeAdapter.forReAct(
 
 `support` 和 `v1` 标识这份 Agent 定义。已有 Thread 绑定的定义需要保持兼容。若要切换 Agent 类型或改变状态格式，请为新 Thread 注册新版本，并保留原版本处理已有任务。
 
+## 通过 HarnessGateway 受理私聊消息
+
+使用上面的 runtime，将单条用户文本消息路由到已注册的 Agent 定义。使用经过验证的发送者 ID 作为 Durable 命名空间，重试时沿用相同的事件 ID。主 Thread 只接收文本，输入中不保存本次调用的上下文属性和回复地址。
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.durable.agentscope.DurableGatewayIntake;
+import io.agentscope.harness.agent.gateway.HarnessGateway;
+import io.agentscope.harness.agent.gateway.channel.ChannelConfig;
+import io.agentscope.harness.agent.gateway.channel.InboundMessage;
+
+var gateway = HarnessGateway.create();
+var intake = new DurableGatewayIntake(runtime);
+var config = ChannelConfig.of("chat", "support");
+var message = InboundMessage.dm("chat", "alice", List.of(new UserMessage("Hello")));
+var receipt = gateway.submit(config, message, "event-42", intake).block();
+var status = intake.resolve("alice", receipt).block();
+System.out.println(status.phase() + " " + status.turn().status());
+```
+
+订阅后才会提交消息。示例在响应式事件循环之外调用 `block()`。回执表示 Turn 已受理，执行和回复投递均需另外确认。同一 Thread 内用相同的请求 ID 和文本重试会得到原来的 Turn，修改文本会触发冲突。同一会话应使用一种执行路径。现有的 `run` 和 `runStream` 默认仍使用本地会话锁。
+
+使用事务后端时，先校验会话访问权限，再将经过认证的发送者 ID 传给 `resolve`。每次订阅按存储端时钟读取一次快照。阶段包括排队中 `QUEUED`、已取得租约 `CLAIMED`、正在执行原生调用 `ACTIVE`、释放租约后等待 `WAITING` 和已结束 `FINISHED`。通过 `turn().status()` 区分成功、失败和取消等结果。`EXPIRED` 表示上一份租约已过期，接管后原回执仍然有效。仅通过公共传输接口连接的客户端不支持此查询。
+
+在同一持久化存储上启动工作节点，由配置的 `TurnScheduler` 或 runtime 的就绪扫描负责 FIFO 调度和租约恢复。网关进程关闭后，已提交的输入会保留到重启。未收到回执时使用原请求 ID 重试。同一会话不要叠加内存队列或本地 `SessionTurnGate` 的忙碌处理。出站投递确认单独使用 `Channel.deliverWithReceipt`。
+
 ## 重新连接原 Turn
 
 保存 `key` 和 `turnId`。进程重启后，重新打开原数据目录，注册相同定义并启动 Runtime。下面的代码读取主 Thread 中的原任务，其他 Thread 使用 `session.getThread(threadId).getTurn(turnId)`。
