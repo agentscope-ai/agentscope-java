@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
@@ -33,6 +34,14 @@ import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
+import io.agentscope.harness.agent.filesystem.model.EditResult;
+import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
+import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
+import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.LsResult;
+import io.agentscope.harness.agent.filesystem.model.ReadResult;
+import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.skill.runtime.ShellPathPolicy;
@@ -223,5 +232,123 @@ class HarnessAgentFilesystemRoutesShellTest {
                                         Map.of(),
                                         "stop")));
         return model;
+    }
+
+    // -----------------------------------------------------------------
+    // A delegating AbstractFilesystem wrapper (the documented escape hatch for
+    // path filtering/audit) must stay transparent to the shell capability
+    // checks: execute stays registered and the normalizer/shell-policy wiring
+    // classifies the wrapped filesystem (#3671).
+    // -----------------------------------------------------------------
+
+    private static final class DelegatingWrapper implements AbstractFilesystem {
+        private final AbstractFilesystem delegate;
+
+        DelegatingWrapper(AbstractFilesystem delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public LsResult ls(RuntimeContext rc, String path) {
+            return delegate.ls(rc, path);
+        }
+
+        @Override
+        public ReadResult read(RuntimeContext rc, String filePath, int offset, int limit) {
+            return delegate.read(rc, filePath, offset, limit);
+        }
+
+        @Override
+        public WriteResult write(RuntimeContext rc, String filePath, String content) {
+            return delegate.write(rc, filePath, content);
+        }
+
+        @Override
+        public EditResult edit(
+                RuntimeContext rc,
+                String filePath,
+                String oldString,
+                String newString,
+                boolean replaceAll) {
+            return delegate.edit(rc, filePath, oldString, newString, replaceAll);
+        }
+
+        @Override
+        public GrepResult grep(RuntimeContext rc, String pattern, String path, String glob) {
+            return delegate.grep(rc, pattern, path, glob);
+        }
+
+        @Override
+        public GlobResult glob(RuntimeContext rc, String pattern, String path) {
+            return delegate.glob(rc, pattern, path);
+        }
+
+        @Override
+        public List<FileUploadResponse> uploadFiles(
+                RuntimeContext rc, List<Map.Entry<String, byte[]>> files) {
+            return delegate.uploadFiles(rc, files);
+        }
+
+        @Override
+        public List<FileDownloadResponse> downloadFiles(RuntimeContext rc, List<String> paths) {
+            return delegate.downloadFiles(rc, paths);
+        }
+
+        @Override
+        public WriteResult delete(RuntimeContext rc, String path) {
+            return delegate.delete(rc, path);
+        }
+
+        @Override
+        public WriteResult move(RuntimeContext rc, String fromPath, String toPath) {
+            return delegate.move(rc, fromPath, toPath);
+        }
+
+        @Override
+        public boolean exists(RuntimeContext rc, String path) {
+            return delegate.exists(rc, path);
+        }
+    }
+
+    @Test
+    void delegatingWrapperKeepsTheShellToolRegistered() throws Exception {
+        Files.createDirectories(workspace);
+
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .abstractFilesystem(
+                                new DelegatingWrapper(new LocalFilesystemWithShell(workspace)))
+                        .build();
+
+        assertTrue(
+                toolNames(agent).contains(ShellExecuteTool.NAME),
+                "a delegating wrapper must keep the shell capability of what it wraps");
+        assertEquals(
+                ShellPathPolicy.Mode.LOCAL_WITH_SHELL,
+                HarnessAgent.skillShellPolicy(
+                                new DelegatingWrapper(new LocalFilesystemWithShell(workspace)),
+                                null,
+                                workspace)
+                        .mode());
+    }
+
+    @Test
+    void wrapperAroundShelllessFilesystemDoesNotRegisterExecute() throws Exception {
+        Files.createDirectories(workspace);
+
+        HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("t")
+                        .model(stubModel())
+                        .workspace(workspace)
+                        .abstractFilesystem(new DelegatingWrapper(new LocalFilesystem(workspace)))
+                        .build();
+
+        assertTrue(
+                !toolNames(agent).contains(ShellExecuteTool.NAME),
+                "a wrapper around a shell-less filesystem must not gain execute");
     }
 }
