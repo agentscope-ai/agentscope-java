@@ -586,7 +586,8 @@ class MemoryConsolidatorCommitGateTest {
                         Flux.just(filtered),
                         Flux.just(filtered, finishChunk("stop")),
                         Flux.just(textChunk("partial"), finishChunk("incomplete"), filteredStop),
-                        Flux.just(missingReason, finishChunk("stop")));
+                        Flux.just(missingReason, finishChunk("stop")),
+                        Flux.just(textChunk("partial"), finishChunk("content_filter")));
         ScriptedModel model = new ScriptedModel(scripts);
         RuntimeContext rc = RuntimeContext.empty();
         try (WorkspaceManager manager =
@@ -599,14 +600,6 @@ class MemoryConsolidatorCommitGateTest {
                             20,
                             store);
             for (Flux<ChatResponse> script : scripts) {
-                var output =
-                        script.collect(
-                                        MemoryConsolidator.ConsolidationOutput::new,
-                                        MemoryConsolidator.ConsolidationOutput::accept)
-                                .block();
-                assertNotNull(output);
-                assertFalse(output.outputLimited(), "regression must not rely on the limit gate");
-                assertTrue(output.incomplete(), "an incomplete chunk permanently vetoes commit");
                 consolidator.consolidate(rc).block();
                 assertEquals(OLD_MEMORY, manager.readMemoryMd(rc));
                 assertEquals(oldWatermark, consolidator.readWatermark(rc));
@@ -616,6 +609,15 @@ class MemoryConsolidatorCommitGateTest {
                 StoreItem watermark = store.get(List.of("memory", "consolidation"), "watermark");
                 assertEquals(oldStoreWatermark.version(), watermark.version());
                 assertEquals(oldStoreWatermark.value(), watermark.value());
+
+                var output =
+                        script.collect(
+                                        MemoryConsolidator.ConsolidationOutput::new,
+                                        MemoryConsolidator.ConsolidationOutput::accept)
+                                .block();
+                assertNotNull(output);
+                assertFalse(output.outputLimited(), "regression must not rely on the limit gate");
+                assertTrue(output.incomplete(), "an incomplete chunk permanently vetoes commit");
             }
             verify(manager, never()).writeMemoryFileUtf8(any(), anyString(), anyString());
             verify(manager, never()).appendMemoryFileUtf8(any(), anyString(), anyString());
