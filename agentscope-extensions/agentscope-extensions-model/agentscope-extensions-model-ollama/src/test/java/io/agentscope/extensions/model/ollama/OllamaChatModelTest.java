@@ -19,8 +19,10 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -589,6 +591,47 @@ class OllamaChatModelTest {
         assertTrue(body.contains("\"tool_choice\":"));
         assertTrue(body.contains("\"function\":"));
         assertTrue(body.contains("\"name\":\"get_weather\""));
+    }
+
+    @Test
+    @DisplayName("Should filter allowedTools on OllamaChatModel stream and reject unknown names")
+    void testToolChoiceAllowedToolsFilteringAndValidation() {
+        ToolSchema weather =
+                ToolSchema.builder().name("get_weather").description("Get weather").build();
+        ToolSchema search =
+                ToolSchema.builder().name("search_docs").description("Search docs").build();
+        List<Msg> messages = List.of(Msg.builder().role(MsgRole.USER).textContent("Hi").build());
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        model.stream(
+                                messages,
+                                List.of(weather, search),
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("missing")))
+                                        .build()));
+        verify(httpTransport, never()).stream(any(HttpRequest.class));
+
+        String jsonResponse =
+                "{\"model\":\""
+                        + TEST_MODEL_NAME
+                        + "\",\"message\":{\"role\":\"assistant\",\"content\":\"OK\"},\"done\":true}";
+        when(httpTransport.stream(any(HttpRequest.class))).thenReturn(Flux.just(jsonResponse));
+
+        model.stream(
+                        messages,
+                        List.of(weather, search),
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("search_docs")))
+                                .build())
+                .blockFirst();
+
+        ArgumentCaptor<HttpRequest> captor = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(httpTransport).stream(captor.capture());
+        String body = captor.getValue().getBody();
+        assertTrue(body.contains("\"name\":\"search_docs\""));
+        assertFalse(body.contains("\"name\":\"get_weather\""));
     }
 
     @Test

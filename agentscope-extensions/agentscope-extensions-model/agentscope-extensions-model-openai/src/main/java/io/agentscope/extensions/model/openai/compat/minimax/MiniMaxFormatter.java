@@ -70,6 +70,7 @@ public class MiniMaxFormatter extends OpenAIChatFormatter {
      * @param toolChoice the requested tool choice
      */
     static void applyMiniMaxToolChoice(OpenAIRequest request, ToolChoice toolChoice) {
+        validateAndFilterRequestTools(request, toolChoice);
         if (toolChoice instanceof ToolChoice.None
                 && request.getTools() != null
                 && !request.getTools().isEmpty()) {

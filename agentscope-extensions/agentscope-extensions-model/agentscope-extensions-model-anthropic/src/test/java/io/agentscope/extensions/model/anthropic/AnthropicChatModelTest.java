@@ -20,6 +20,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.sun.net.httpserver.HttpServer;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.model.GenerateOptions;
@@ -27,10 +29,17 @@ import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.test.ModelTestUtils;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicChatFormatter;
 import io.agentscope.extensions.model.anthropic.formatter.AnthropicMultiAgentFormatter;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -511,5 +520,101 @@ class AnthropicChatModelTest {
         StepVerifier.create(model.stream(messages, null, null))
                 .expectError()
                 .verify(Duration.ofSeconds(60));
+    }
+
+    @Test
+    @DisplayName(
+            "Should filter allowedTools on wire request, fail fast on unknown names, and clean up"
+                    + " formatter ThreadLocal")
+    void testAllowedToolsFilteringAndThreadLocalCleanup() throws IOException {
+        List<String> capturedBodies = new CopyOnWriteArrayList<>();
+        AtomicInteger requestCount = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String responseJson =
+                """
+                {
+                  "id": "msg_test",
+                  "type": "message",
+                  "role": "assistant",
+                  "model": "claude-sonnet-4-5-20250929",
+                  "content": [{"type": "text", "text": "ok"}],
+                  "stop_reason": "end_turn",
+                  "usage": {"input_tokens": 1, "output_tokens": 1}
+                }
+                """;
+        server.createContext(
+                "/v1/messages",
+                exchange -> {
+                    requestCount.incrementAndGet();
+                    capturedBodies.add(
+                            new String(
+                                    exchange.getRequestBody().readAllBytes(),
+                                    StandardCharsets.UTF_8));
+                    byte[] bytes = responseJson.getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().add("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(200, bytes.length);
+                    exchange.getResponseBody().write(bytes);
+                    exchange.close();
+                });
+        server.start();
+        try {
+            AnthropicChatModel model =
+                    AnthropicChatModel.builder()
+                            .apiKey(mockApiKey)
+                            .modelName("claude-sonnet-4-5-20250929")
+                            .baseUrl("http://127.0.0.1:" + server.getAddress().getPort())
+                            .stream(false)
+                            .build();
+            List<Msg> messages =
+                    List.of(Msg.builder().role(MsgRole.USER).textContent("Hello").build());
+            List<ToolSchema> tools =
+                    List.of(
+                            ToolSchema.builder()
+                                    .name("weather")
+                                    .description("Weather")
+                                    .parameters(Map.of("type", "object"))
+                                    .build(),
+                            ToolSchema.builder()
+                                    .name("search")
+                                    .description("Search")
+                                    .parameters(Map.of("type", "object"))
+                                    .build());
+
+            // Invalid allowedTools must fail before any HTTP call.
+            StepVerifier.create(
+                            model.stream(
+                                    messages,
+                                    tools,
+                                    GenerateOptions.builder()
+                                            .toolChoice(new ToolChoice.Auto(List.of("missing")))
+                                            .build()))
+                    .expectErrorMatches(
+                            error ->
+                                    error.getCause() instanceof IllegalArgumentException
+                                            || error instanceof IllegalArgumentException)
+                    .verify(Duration.ofSeconds(10));
+            assertEquals(0, requestCount.get());
+
+            // Subsequent valid call on the same thread must not inherit failed options.
+            StepVerifier.create(
+                            model.stream(
+                                    messages,
+                                    tools,
+                                    GenerateOptions.builder()
+                                            .toolChoice(new ToolChoice.Auto(List.of("search")))
+                                            .build()))
+                    .expectNextCount(1)
+                    .verifyComplete();
+            assertEquals(1, requestCount.get());
+            JsonNode body =
+                    JsonUtils.getJsonCodec().fromJson(capturedBodies.get(0), JsonNode.class);
+            assertEquals(1, body.path("tools").size());
+            assertEquals(
+                    "search",
+                    body.at("/tools/0/function/name").asText(body.at("/tools/0/name").asText()));
+            assertEquals("auto", body.at("/tool_choice/type").asText());
+        } finally {
+            server.stop(0);
+        }
     }
 }

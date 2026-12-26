@@ -50,7 +50,11 @@ import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelRegistry;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionDecision;
 import io.agentscope.core.tool.Tool;
+import io.agentscope.core.tool.ToolBase;
+import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
@@ -64,6 +68,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -1155,6 +1162,224 @@ class ReActAgentStructuredOutputTest {
         assertNull(result.condition);
         assertEquals(1, calls.get());
         assertNotNull(seenOptions.get(0).getResponseFormat());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName(
+            "Structured-output fallback retry preserves agent and model allowedTools whitelist")
+    void testStructuredOutputFallbackRetryPreservesAllowedTools(boolean modelLevel) {
+        ToolChoice allowedChoice = new ToolChoice.Auto(List.of("weather", "generate_response"));
+        GenerateOptions modelDefaults =
+                modelLevel
+                        ? GenerateOptions.builder().toolChoice(allowedChoice).build()
+                        : GenerateOptions.builder().build();
+        AtomicInteger calls = new AtomicInteger();
+        List<List<String>> filteredToolNamesPerRound = new CopyOnWriteArrayList<>();
+        List<ToolChoice> choicesPerRound = new CopyOnWriteArrayList<>();
+
+        Model model =
+                new Model() {
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        GenerateOptions effective =
+                                GenerateOptions.mergeOptions(options, modelDefaults);
+                        List<ToolSchema> filtered =
+                                ToolChoice.validateAndFilterTools(
+                                        tools, effective.getToolChoice(), true);
+                        choicesPerRound.add(effective.getToolChoice());
+                        filteredToolNamesPerRound.add(
+                                filtered.stream().map(ToolSchema::getName).toList());
+                        int round = calls.getAndIncrement();
+                        if (round == 0) {
+                            return Flux.just(textResponse("msg_plain", "Plain text answer."));
+                        }
+                        return Flux.just(structuredToolResponse("msg_retry", weatherToolInput()));
+                    }
+
+                    @Override
+                    public String getModelName() {
+                        return "retry-whitelist-model";
+                    }
+
+                    @Override
+                    public boolean supportsToolChoiceSpecific() {
+                        return true;
+                    }
+
+                    @Override
+                    public ToolChoice getDefaultToolChoice() {
+                        return modelDefaults.getToolChoice();
+                    }
+                };
+
+        Toolkit localToolkit = new Toolkit();
+        localToolkit.registerAgentTool(
+                new ToolBase(
+                        ToolBase.builder()
+                                .name("weather")
+                                .description("Weather tool")
+                                .inputSchema(Map.of("type", "object"))
+                                .readOnly(true)) {
+                    @Override
+                    public Mono<PermissionDecision> checkPermissions(
+                            Map<String, Object> input, PermissionContextState context) {
+                        return Mono.just(PermissionDecision.allow("weather"));
+                    }
+
+                    @Override
+                    public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                        return Mono.just(ToolResultBlock.text("Sunny"));
+                    }
+                });
+        localToolkit.registerAgentTool(
+                new ToolBase(
+                        ToolBase.builder()
+                                .name("other")
+                                .description("Other tool")
+                                .inputSchema(Map.of("type", "object"))
+                                .readOnly(true)) {
+                    @Override
+                    public Mono<PermissionDecision> checkPermissions(
+                            Map<String, Object> input, PermissionContextState context) {
+                        return Mono.just(PermissionDecision.allow("other"));
+                    }
+
+                    @Override
+                    public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                        return Mono.just(ToolResultBlock.text("Other"));
+                    }
+                });
+
+        ReActAgent.Builder builder =
+                ReActAgent.builder()
+                        .name("weather-agent")
+                        .sysPrompt("You are a weather assistant")
+                        .model(model)
+                        .toolkit(localToolkit);
+        if (!modelLevel) {
+            builder.generateOptions(GenerateOptions.builder().toolChoice(allowedChoice).build());
+        }
+
+        try (ReActAgent agent = builder.build()) {
+            Msg responseMsg = agent.call(weatherInput(), WeatherResponse.class).block();
+            assertNotNull(responseMsg);
+            WeatherResponse result = responseMsg.getStructuredData(WeatherResponse.class);
+            assertNotNull(result);
+            assertEquals("San Francisco", result.location);
+        }
+
+        assertEquals(2, calls.get());
+        assertEquals(List.of("weather", "generate_response"), filteredToolNamesPerRound.get(0));
+        assertEquals(List.of("weather", "generate_response"), filteredToolNamesPerRound.get(1));
+        assertEquals(
+                new ToolChoice.Specific(
+                        "generate_response", List.of("weather", "generate_response")),
+                choicesPerRound.get(1));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, true", "true, true", "false, false", "true, false"})
+    @DisplayName(
+            "Structured-output fallback retry appends generate_response without exposing other"
+                    + " tools when whitelist omits internal tool")
+    void testStructuredOutputFallbackRetryAppendsInternalToolWithoutExpandingBusinessTools(
+            boolean modelLevel, boolean supportsSpecific) {
+        ToolChoice domainOnlyChoice = new ToolChoice.Auto(List.of("weather"));
+        GenerateOptions modelDefaults =
+                modelLevel
+                        ? GenerateOptions.builder().toolChoice(domainOnlyChoice).build()
+                        : GenerateOptions.builder().build();
+        AtomicInteger calls = new AtomicInteger();
+        List<List<String>> filteredToolNamesPerRound = new CopyOnWriteArrayList<>();
+        List<ToolChoice> choicesPerRound = new CopyOnWriteArrayList<>();
+
+        Model model =
+                new Model() {
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        GenerateOptions effective =
+                                GenerateOptions.mergeOptions(options, modelDefaults);
+                        List<ToolSchema> filtered =
+                                ToolChoice.validateAndFilterTools(
+                                        tools, effective.getToolChoice(), true);
+                        choicesPerRound.add(effective.getToolChoice());
+                        List<String> names = filtered.stream().map(ToolSchema::getName).toList();
+                        filteredToolNamesPerRound.add(names);
+                        calls.incrementAndGet();
+                        if (!names.contains("generate_response")) {
+                            return Flux.just(textResponse("msg_plain", "Plain text answer."));
+                        }
+                        return Flux.just(structuredToolResponse("msg_retry", weatherToolInput()));
+                    }
+
+                    @Override
+                    public String getModelName() {
+                        return "retry-domain-whitelist-model";
+                    }
+
+                    @Override
+                    public boolean supportsToolChoiceSpecific() {
+                        return supportsSpecific;
+                    }
+
+                    @Override
+                    public ToolChoice getDefaultToolChoice() {
+                        return modelDefaults.getToolChoice();
+                    }
+                };
+
+        Toolkit localToolkit = new Toolkit();
+        for (String name : List.of("weather", "other")) {
+            localToolkit.registerAgentTool(
+                    new ToolBase(
+                            ToolBase.builder()
+                                    .name(name)
+                                    .description(name + " tool")
+                                    .inputSchema(Map.of("type", "object"))
+                                    .readOnly(true)) {
+                        @Override
+                        public Mono<PermissionDecision> checkPermissions(
+                                Map<String, Object> input, PermissionContextState context) {
+                            return Mono.just(PermissionDecision.allow(name));
+                        }
+
+                        @Override
+                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                            return Mono.just(ToolResultBlock.text("ok"));
+                        }
+                    });
+        }
+
+        ReActAgent.Builder builder =
+                ReActAgent.builder()
+                        .name("weather-agent")
+                        .sysPrompt("You are a weather assistant")
+                        .model(model)
+                        .toolkit(localToolkit);
+        if (!modelLevel) {
+            builder.generateOptions(GenerateOptions.builder().toolChoice(domainOnlyChoice).build());
+        }
+
+        try (ReActAgent agent = builder.build()) {
+            Msg responseMsg = agent.call(weatherInput(), WeatherResponse.class).block();
+            assertNotNull(responseMsg);
+            WeatherResponse result = responseMsg.getStructuredData(WeatherResponse.class);
+            assertNotNull(result);
+            assertEquals("San Francisco", result.location);
+        }
+
+        assertEquals(2, calls.get());
+        assertEquals(List.of("weather"), filteredToolNamesPerRound.get(0));
+        assertEquals(List.of("weather", "generate_response"), filteredToolNamesPerRound.get(1));
+        assertEquals(
+                supportsSpecific
+                        ? new ToolChoice.Specific(
+                                "generate_response", List.of("weather", "generate_response"))
+                        : new ToolChoice.Auto(List.of("weather", "generate_response")),
+                choicesPerRound.get(1));
     }
 
     // ==================== Helpers ====================

@@ -305,9 +305,11 @@ public class OllamaMultiAgentFormatter
         // Apply options
         applyOptions(request, options, defaultOptions);
 
-        // Apply tools if present
-        if (tools != null && !tools.isEmpty()) {
-            applyTools(request, tools);
+        // Validate tool choice and apply tools if present
+        List<ToolSchema> effectiveTools =
+                ToolChoice.validateAndFilterTools(tools, toolChoice, true);
+        if (effectiveTools != null && !effectiveTools.isEmpty()) {
+            applyTools(request, effectiveTools);
             if (toolChoice != null) {
                 applyToolChoice(request, toolChoice);
             }

@@ -19,29 +19,44 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.formatter.JsonSchema;
 import io.agentscope.core.formatter.ResponseFormat;
+import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportFactory;
 import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.tool.ToolBase;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tool.search.ToolSearchMiddleware;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.extensions.model.openai.compat.glm.GLMFormatter;
+import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -51,6 +66,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 /**
@@ -344,6 +363,119 @@ class OpenAIChatModelTest {
                 .httpTransport(transport)
                 .strictJsonSchema(strictJsonSchema)
                 .build();
+    }
+
+    @Test
+    void toolSubsetUsesEffectiveOptionsAndRejectsUnknownNamesBeforeSending() throws Exception {
+        var tools =
+                List.of(
+                        ToolSchema.builder().name("a").description("first").build(),
+                        ToolSchema.builder().name("b").description("second").build());
+        var messages = List.of(Msg.builder().role(MsgRole.USER).textContent("Hello").build());
+        var received = new AtomicReference<List<String>>();
+        var formatter =
+                new OpenAIChatFormatter() {
+                    @Override
+                    public void applyTools(OpenAIRequest request, List<ToolSchema> schemas) {
+                        received.set(schemas.stream().map(ToolSchema::getName).toList());
+                        super.applyTools(request, schemas);
+                    }
+                };
+        var configured =
+                OpenAIChatModel.builder().apiKey("test-api-key").modelName("gpt-4").stream(false)
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .formatter(formatter)
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("b")))
+                                        .build())
+                        .build();
+        for (String name : List.of("b", "a")) {
+            enqueueCompletionResponse();
+            GenerateOptions options =
+                    name.equals("b")
+                            ? null
+                            : GenerateOptions.builder()
+                                    .toolChoice(new ToolChoice.Auto(List.of(name)))
+                                    .build();
+            StepVerifier.create(configured.stream(messages, tools, options))
+                    .expectNextCount(1)
+                    .verifyComplete();
+            assertEquals(List.of(name), received.getAndSet(null));
+            JsonNode body =
+                    JsonUtils.getJsonCodec()
+                            .fromJson(
+                                    mockServer.takeRequest().getBody().readUtf8(), JsonNode.class);
+            assertEquals(1, body.path("tools").size());
+            assertEquals(name, body.at("/tools/0/function/name").asText());
+            assertEquals("auto", body.path("tool_choice").asText());
+        }
+
+        // Per-call unrestricted ToolChoice replaces default allowedTools.
+        enqueueCompletionResponse();
+        StepVerifier.create(
+                        configured.stream(
+                                messages,
+                                tools,
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto())
+                                        .build()))
+                .expectNextCount(1)
+                .verifyComplete();
+        assertEquals(List.of("a", "b"), received.getAndSet(null));
+        mockServer.takeRequest();
+
+        var invalidSubset =
+                GenerateOptions.builder()
+                        .toolChoice(new ToolChoice.Required(List.of("missing")))
+                        .build();
+        StepVerifier.create(Flux.defer(() -> configured.stream(messages, tools, invalidSubset)))
+                .expectError(IllegalArgumentException.class)
+                .verify();
+
+        var invalidSpecific =
+                GenerateOptions.builder().toolChoice(new ToolChoice.Specific("missing")).build();
+        StepVerifier.create(Flux.defer(() -> configured.stream(messages, tools, invalidSpecific)))
+                .expectError(IllegalArgumentException.class)
+                .verify();
+
+        assertEquals(3, mockServer.getRequestCount());
+    }
+
+    @Test
+    void rejectsDefaultBodyOverridesBeforeSendingRestrictedCalls() {
+        var tools = List.of(ToolSchema.builder().name("a").description("first").build());
+        var messages = List.of(Msg.builder().role(MsgRole.USER).textContent("Hello").build());
+        var options =
+                GenerateOptions.builder().toolChoice(new ToolChoice.Auto(List.of("a"))).build();
+        for (String key : List.of("tools", "tool_choice")) {
+            var defaults =
+                    GenerateOptions.builder()
+                            .additionalBodyParam(
+                                    key,
+                                    key.equals("tools")
+                                            ? List.of(
+                                                    Map.of(
+                                                            "type",
+                                                            "function",
+                                                            "function",
+                                                            Map.of("name", "b")))
+                                            : "none")
+                            .build();
+            var configured =
+                    OpenAIChatModel.builder().apiKey("test-api-key").modelName("gpt-4").stream(
+                                    false)
+                            .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                            .generateOptions(defaults)
+                            .build();
+            StepVerifier.create(Flux.defer(() -> configured.stream(messages, tools, options)))
+                    .expectErrorMatches(
+                            error ->
+                                    error instanceof IllegalArgumentException
+                                            && error.getMessage().contains(key))
+                    .verify(Duration.ofSeconds(5));
+        }
+        assertEquals(0, mockServer.getRequestCount());
     }
 
     private void enqueueCompletionResponse() {
@@ -819,5 +951,390 @@ class OpenAIChatModelTest {
                 currentThreadName,
                 streamThreadName.get(),
                 "OpenAIChatModel should be NON-BLOCKING");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName(
+            "ReActAgent maxIters summary should succeed when allowedTools is configured on agent or"
+                    + " model")
+    void testReActAgentMaxItersSummaryWithAllowedTools(boolean modelLevel) throws Exception {
+        String toolCallResponse =
+                """
+                {
+                    "id": "chatcmpl-tool-1",
+                    "object": "chat.completion",
+                    "created": 1677652280,
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_weather_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "weather",
+                                    "arguments": "{}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5,
+                        "total_tokens": 15
+                    }
+                }
+                """;
+        String summaryResponse =
+                """
+                {
+                    "id": "chatcmpl-summary-1",
+                    "object": "chat.completion",
+                    "created": 1677652281,
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Max-iters summary succeeded"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 20,
+                        "completion_tokens": 10,
+                        "total_tokens": 30
+                    }
+                }
+                """;
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(toolCallResponse)
+                        .setHeader("Content-Type", "application/json"));
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(summaryResponse)
+                        .setHeader("Content-Type", "application/json"));
+
+        ToolChoice allowedChoice = new ToolChoice.Auto(List.of("weather"));
+        OpenAIChatModel.Builder modelBuilder =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("gpt-4o").stream(false)
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""));
+        if (modelLevel) {
+            modelBuilder.generateOptions(
+                    GenerateOptions.builder().toolChoice(allowedChoice).build());
+        }
+        OpenAIChatModel model = modelBuilder.build();
+
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(simpleTool("weather", "Get weather", "Sunny 22C"));
+        toolkit.registerAgentTool(simpleTool("calculator", "Calculate", "42"));
+
+        ReActAgent.Builder agentBuilder =
+                ReActAgent.builder()
+                        .name("WeatherAgent")
+                        .sysPrompt("You are a helpful assistant.")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .maxIters(1);
+        if (!modelLevel) {
+            agentBuilder.generateOptions(
+                    GenerateOptions.builder().toolChoice(allowedChoice).build());
+        }
+
+        try (ReActAgent agent = agentBuilder.build()) {
+            Msg result =
+                    agent.call(
+                                    Msg.builder()
+                                            .role(MsgRole.USER)
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("Check weather")
+                                                                    .build()))
+                                            .build())
+                            .block(Duration.ofSeconds(10));
+
+            assertNotNull(result);
+            assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+            assertEquals("Max-iters summary succeeded", result.getTextContent());
+        }
+
+        RecordedRequest reasoningRequest = mockServer.takeRequest(5, TimeUnit.SECONDS);
+        RecordedRequest summaryRequest = mockServer.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull(reasoningRequest);
+        assertNotNull(summaryRequest);
+
+        JsonNode reasoningJson =
+                JsonUtils.getJsonCodec()
+                        .fromJson(reasoningRequest.getBody().readUtf8(), JsonNode.class);
+        assertEquals(1, reasoningJson.path("tools").size());
+        assertEquals(
+                "weather",
+                reasoningJson.path("tools").get(0).path("function").path("name").asText());
+
+        JsonNode summaryJson =
+                JsonUtils.getJsonCodec()
+                        .fromJson(summaryRequest.getBody().readUtf8(), JsonNode.class);
+        assertTrue(summaryJson.path("tools").isMissingNode() || summaryJson.path("tools").isNull());
+        assertTrue(
+                summaryJson.path("tool_choice").isMissingNode()
+                        || summaryJson.path("tool_choice").isNull());
+    }
+
+    @Test
+    @DisplayName("Tool-less auxiliary call should skip model-level allowedTools validation")
+    void testToolLessCallSkipsDefaultAllowedToolsValidation() throws Exception {
+        String responseJson =
+                """
+                {
+                    "id": "chatcmpl-aux-1",
+                    "object": "chat.completion",
+                    "created": 1677652280,
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Auxiliary response"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 5,
+                        "completion_tokens": 3,
+                        "total_tokens": 8
+                    }
+                }
+                """;
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(responseJson)
+                        .setHeader("Content-Type", "application/json"));
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(responseJson)
+                        .setHeader("Content-Type", "application/json"));
+
+        OpenAIChatModel model =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("gpt-4o").stream(false)
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                                        .build())
+                        .build();
+
+        List<Msg> messages =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(List.of(TextBlock.builder().text("Generate spec").build()))
+                                .build());
+
+        // Mirrors tool-less auxiliary callers such as SubagentSpecGenerator / ContextModelCalls.
+        assertNotNull(model.stream(messages, null, null).blockLast(Duration.ofSeconds(5)));
+        assertNotNull(model.stream(messages, List.of(), null).blockLast(Duration.ofSeconds(5)));
+
+        for (int i = 0; i < 2; i++) {
+            RecordedRequest request = mockServer.takeRequest(5, TimeUnit.SECONDS);
+            assertNotNull(request);
+            JsonNode json =
+                    JsonUtils.getJsonCodec().fromJson(request.getBody().readUtf8(), JsonNode.class);
+            assertTrue(json.path("tools").isMissingNode() || json.path("tools").isNull());
+            assertTrue(
+                    json.path("tool_choice").isMissingNode() || json.path("tool_choice").isNull());
+        }
+    }
+
+    @Test
+    @DisplayName(
+            "GLM model-level Specific with ToolSearchMiddleware preserves downgrade and rejects"
+                    + " unknown tools")
+    void testGlmModelDefaultSpecificWithToolSearchMiddleware() throws Exception {
+        String toolCallResponse =
+                """
+                {
+                    "id": "chatcmpl-glm-1",
+                    "object": "chat.completion",
+                    "created": 1677652280,
+                    "model": "glm-5.2",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_weather_glm",
+                                "type": "function",
+                                "function": {
+                                    "name": "weather",
+                                    "arguments": "{}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                }
+                """;
+        String finalResponse =
+                """
+                {
+                    "id": "chatcmpl-glm-2",
+                    "object": "chat.completion",
+                    "created": 1677652281,
+                    "model": "glm-5.2",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "It is sunny"
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 6, "total_tokens": 26}
+                }
+                """;
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(toolCallResponse)
+                        .setHeader("Content-Type", "application/json"));
+        mockServer.enqueue(
+                new MockResponse()
+                        .setBody(finalResponse)
+                        .setHeader("Content-Type", "application/json"));
+
+        AtomicInteger weatherExecutions = new AtomicInteger();
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(
+                new ToolBase(
+                        ToolBase.builder()
+                                .name("weather")
+                                .description("Get weather")
+                                .inputSchema(Map.of("type", "object"))
+                                .readOnly(true)) {
+                    @Override
+                    public Mono<PermissionDecision> checkPermissions(
+                            Map<String, Object> input, PermissionContextState context) {
+                        return Mono.just(PermissionDecision.allow("weather"));
+                    }
+
+                    @Override
+                    public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                        weatherExecutions.incrementAndGet();
+                        return Mono.just(ToolResultBlock.text("Sunny 22C"));
+                    }
+                });
+        toolkit.registerAgentTool(simpleTool("other", "Other tool", "unused"));
+
+        OpenAIChatModel glmModel =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("glm-5.2").stream(false)
+                        .formatter(new GLMFormatter())
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Specific("weather"))
+                                        .build())
+                        .build();
+
+        ToolSearchMiddleware searchMiddleware = new ToolSearchMiddleware(toolkit);
+
+        try (ReActAgent agent =
+                ReActAgent.builder()
+                        .name("GlmSearchAgent")
+                        .sysPrompt("You are helpful.")
+                        .model(glmModel)
+                        .toolkit(toolkit)
+                        .middleware(searchMiddleware)
+                        .build()) {
+            Msg result =
+                    agent.call(
+                                    Msg.builder()
+                                            .role(MsgRole.USER)
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("Check weather")
+                                                                    .build()))
+                                            .build())
+                            .block(Duration.ofSeconds(10));
+            assertNotNull(result);
+            assertEquals("It is sunny", result.getTextContent());
+        }
+        assertEquals(1, weatherExecutions.get());
+
+        RecordedRequest firstRequest = mockServer.takeRequest(5, TimeUnit.SECONDS);
+        assertNotNull(firstRequest);
+        JsonNode firstJson =
+                JsonUtils.getJsonCodec()
+                        .fromJson(firstRequest.getBody().readUtf8(), JsonNode.class);
+        assertEquals("auto", firstJson.path("tool_choice").asText());
+        List<String> firstToolNames = new ArrayList<>();
+        firstJson
+                .path("tools")
+                .forEach(node -> firstToolNames.add(node.path("function").path("name").asText()));
+        assertTrue(firstToolNames.contains("weather"));
+        assertFalse(firstToolNames.contains("other"));
+
+        // Truly unknown model-level Specific target is still rejected before sending HTTP request.
+        int requestsBefore = mockServer.getRequestCount();
+        OpenAIChatModel unknownGlmModel =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("glm-5.2").stream(false)
+                        .formatter(new GLMFormatter())
+                        .baseUrl(mockServer.url("/").toString().replaceAll("/$", ""))
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Specific("nonexistent"))
+                                        .build())
+                        .build();
+        try (ReActAgent unknownAgent =
+                ReActAgent.builder()
+                        .name("UnknownGlmAgent")
+                        .sysPrompt("You are helpful.")
+                        .model(unknownGlmModel)
+                        .toolkit(toolkit)
+                        .middleware(searchMiddleware)
+                        .build()) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            unknownAgent
+                                    .call(
+                                            Msg.builder()
+                                                    .role(MsgRole.USER)
+                                                    .content(
+                                                            List.of(
+                                                                    TextBlock.builder()
+                                                                            .text("Check")
+                                                                            .build()))
+                                                    .build())
+                                    .block(Duration.ofSeconds(10)));
+        }
+        assertEquals(requestsBefore, mockServer.getRequestCount());
+    }
+
+    private static ToolBase simpleTool(String name, String description, String output) {
+        return new ToolBase(
+                ToolBase.builder()
+                        .name(name)
+                        .description(description)
+                        .inputSchema(Map.of("type", "object"))
+                        .readOnly(true)) {
+            @Override
+            public Mono<PermissionDecision> checkPermissions(
+                    Map<String, Object> input, PermissionContextState context) {
+                return Mono.just(PermissionDecision.allow(name));
+            }
+
+            @Override
+            public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                return Mono.just(ToolResultBlock.text(output));
+            }
+        };
     }
 }

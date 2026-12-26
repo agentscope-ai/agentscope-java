@@ -714,6 +714,84 @@ class GeminiChatModelTest {
     }
 
     @Test
+    @DisplayName("Should filter Gemini tool declarations to allowedTools and reject unknown names")
+    void testAllowedToolsFiltersDeclarationsAndRejectsUnknown() {
+        ToolSchema weather = ModelTestUtils.createSimpleToolSchema("weather", "Weather tool");
+        ToolSchema search = ModelTestUtils.createSimpleToolSchema("search", "Search tool");
+        GeminiChatModel model = GeminiChatModel.builder().apiKey(mockApiKey).build();
+
+        GenerateContentConfig config =
+                model.buildGenerateContentConfig(
+                        List.of(weather, search),
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Required(List.of("search")))
+                                .build());
+
+        var declarations = config.tools().orElseThrow().get(0).functionDeclarations().orElseThrow();
+        assertEquals(1, declarations.size());
+        assertEquals("search", declarations.get(0).name().orElseThrow());
+        assertEquals(
+                FunctionCallingConfigMode.Known.ANY,
+                config.toolConfig()
+                        .orElseThrow()
+                        .functionCallingConfig()
+                        .orElseThrow()
+                        .mode()
+                        .orElseThrow()
+                        .knownEnum());
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        model.buildGenerateContentConfig(
+                                List.of(weather),
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("missing")))
+                                        .build()));
+
+        // Tool-less call without server tools skips allowedTools validation and omits
+        // tools/toolConfig.
+        GenerateContentConfig emptyNullConfig =
+                model.buildGenerateContentConfig(
+                        null,
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                                .build());
+        assertTrue(emptyNullConfig.tools().isEmpty());
+        assertTrue(emptyNullConfig.toolConfig().isEmpty());
+
+        GenerateContentConfig emptyListConfig =
+                model.buildGenerateContentConfig(
+                        List.of(),
+                        GenerateOptions.builder()
+                                .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                                .build());
+        assertTrue(emptyListConfig.tools().isEmpty());
+        assertTrue(emptyListConfig.toolConfig().isEmpty());
+
+        // Server-tools-only call still rejects client allowedTools instead of leaking server tools.
+        GeminiChatModel serverToolModel =
+                GeminiChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .serverTools(
+                                List.of(
+                                        GeminiServerTool.of(
+                                                Tool.builder()
+                                                        .googleSearch(
+                                                                GoogleSearch.builder().build())
+                                                        .build())))
+                        .build();
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        serverToolModel.buildGenerateContentConfig(
+                                List.of(),
+                                GenerateOptions.builder()
+                                        .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                                        .build()));
+    }
+
+    @Test
     @DisplayName("Should create model with default streaming enabled")
     void testDefaultStreamingEnabled() {
         GeminiChatModel model =

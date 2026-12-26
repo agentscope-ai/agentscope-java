@@ -39,6 +39,7 @@ import com.openai.models.responses.ResponseReasoningItem;
 import com.openai.models.responses.ResponseTextConfig;
 import com.openai.models.responses.ResponseToolSearchOutputItemParam;
 import com.openai.models.responses.Tool;
+import com.openai.models.responses.ToolChoiceAllowed;
 import com.openai.models.responses.ToolChoiceFunction;
 import com.openai.models.responses.ToolChoiceOptions;
 import io.agentscope.core.formatter.DocumentReferenceRenderer;
@@ -160,7 +161,24 @@ final class ResponsesRequestMapper {
         ResponsesServerToolHelper.applyIncludes(builder, serverTools);
 
         if (effectiveOptions.getToolChoice() != null) {
-            mapToolChoice(builder, effectiveOptions.getToolChoice());
+            ToolChoice choice = effectiveOptions.getToolChoice();
+            List<String> availableFunctionNames =
+                    mappedTools.stream()
+                            .filter(Tool::isFunction)
+                            .map(tool -> tool.asFunction().nameOrThrow())
+                            .toList();
+            if (!choice.allowedTools().isEmpty()
+                    && availableFunctionNames.isEmpty()
+                    && !mergedTools.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Invalid tool name '"
+                                + choice.allowedTools().get(0)
+                                + "' in toolChoice.allowedTools. Available tools: []");
+            }
+            ToolChoice.validateToolChoice(choice, availableFunctionNames);
+            if (!mergedTools.isEmpty() || choice.allowedTools().isEmpty()) {
+                mapToolChoice(builder, choice);
+            }
         }
 
         return builder.build();
@@ -900,7 +918,24 @@ final class ResponsesRequestMapper {
     // ── ToolChoice mapping ───────────────────────────────────────
 
     private static void mapToolChoice(ResponseCreateParams.Builder builder, ToolChoice choice) {
-        if (choice instanceof ToolChoice.Auto) {
+        List<String> allowedTools = choice.allowedTools();
+        if (!allowedTools.isEmpty()
+                && (choice instanceof ToolChoice.Auto || choice instanceof ToolChoice.Required)) {
+            ToolChoiceAllowed.Builder allowedBuilder =
+                    ToolChoiceAllowed.builder()
+                            .mode(
+                                    choice instanceof ToolChoice.Auto
+                                            ? ToolChoiceAllowed.Mode.AUTO
+                                            : ToolChoiceAllowed.Mode.REQUIRED);
+            for (String name : allowedTools) {
+                allowedBuilder.addTool(
+                        ToolChoiceAllowed.Tool.builder()
+                                .putAdditionalProperty("type", JsonValue.from("function"))
+                                .putAdditionalProperty("name", JsonValue.from(name))
+                                .build());
+            }
+            builder.toolChoice(allowedBuilder.build());
+        } else if (choice instanceof ToolChoice.Auto) {
             builder.toolChoice(ToolChoiceOptions.AUTO);
         } else if (choice instanceof ToolChoice.None) {
             builder.toolChoice(ToolChoiceOptions.NONE);

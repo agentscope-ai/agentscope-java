@@ -103,10 +103,12 @@ public final class OpenAIDecisionsToolSelectionMiddleware implements MiddlewareB
                         return next.apply(input);
                     List<ToolSchema> tools = input.tools() == null ? List.of() : input.tools();
                     Set<String> requiredTools = new HashSet<>(alwaysIncludeTools);
-                    if (input.options() != null
-                            && input.options().getToolChoice()
-                                    instanceof ToolChoice.Specific specific) {
-                        requiredTools.add(specific.toolName());
+                    if (input.options() != null && input.options().getToolChoice() != null) {
+                        ToolChoice choice = input.options().getToolChoice();
+                        if (choice instanceof ToolChoice.Specific specific) {
+                            requiredTools.add(specific.toolName());
+                        }
+                        requiredTools.addAll(choice.allowedTools());
                     }
                     List<ToolSchema> optional =
                             tools.stream()

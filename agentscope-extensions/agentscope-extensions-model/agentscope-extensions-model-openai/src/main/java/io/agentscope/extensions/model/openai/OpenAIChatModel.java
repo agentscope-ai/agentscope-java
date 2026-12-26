@@ -30,6 +30,7 @@ import io.agentscope.core.model.ModelHttpException;
 import io.agentscope.core.model.ModelProvenance;
 import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.HttpTransportConfig;
@@ -40,6 +41,7 @@ import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.dto.OpenAIResponse;
 import io.agentscope.extensions.model.openai.dto.OpenAIStreamOptions;
+import io.agentscope.extensions.model.openai.formatter.OpenAIBaseFormatter;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import io.agentscope.extensions.model.openai.formatter.OpenAIReasoningReplayPolicy;
 import java.time.Duration;
@@ -113,6 +115,11 @@ public class OpenAIChatModel extends ChatModelBase {
     @Override
     public boolean observesProviderAttempts() {
         return true;
+    }
+
+    @Override
+    public ToolChoice getDefaultToolChoice() {
+        return configuredOptions != null ? configuredOptions.getToolChoice() : null;
     }
 
     @Override
@@ -260,9 +267,17 @@ public class OpenAIChatModel extends ChatModelBase {
 
         OpenAIRequest request = requestBuilder.build();
 
+        // Validate tool choice and filter outgoing schemas before formatting
+        ToolChoice toolChoice = effectiveOptions.getToolChoice();
+        if (toolChoice != null && !toolChoice.allowedTools().isEmpty()) {
+            OpenAIBaseFormatter.validateNoConflictingBodyParams(
+                    effectiveOptions.getAdditionalBodyParams());
+        }
+        List<ToolSchema> effectiveTools = prepareToolsForToolChoice(tools, toolChoice, true);
+
         // Apply tools to request (formatter handles provider-specific tool format)
-        if (tools != null && !tools.isEmpty()) {
-            formatter.applyTools(request, tools);
+        if (effectiveTools != null && !effectiveTools.isEmpty()) {
+            formatter.applyTools(request, effectiveTools);
         }
 
         // Apply generation options (formatter handles provider-specific options)
@@ -270,8 +285,8 @@ public class OpenAIChatModel extends ChatModelBase {
         applyStrictJsonSchemaDefault(request);
 
         // Apply tool choice if specified (formatter handles provider-specific tool choice)
-        if (effectiveOptions.getToolChoice() != null) {
-            formatter.applyToolChoice(request, effectiveOptions.getToolChoice());
+        if (toolChoice != null) {
+            formatter.applyToolChoice(request, toolChoice);
         }
 
         return request;

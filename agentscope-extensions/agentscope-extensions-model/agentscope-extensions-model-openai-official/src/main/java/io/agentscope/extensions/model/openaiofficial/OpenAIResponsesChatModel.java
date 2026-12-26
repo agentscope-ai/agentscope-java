@@ -34,6 +34,7 @@ import io.agentscope.core.model.ModelHttpException;
 import io.agentscope.core.model.ModelProviderSupport;
 import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.tool.search.ToolSearchMode;
@@ -110,6 +111,11 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
     @Override
     public boolean supportsToolChoiceSpecific() {
         return true;
+    }
+
+    @Override
+    public ToolChoice getDefaultToolChoice() {
+        return configuredOptions != null ? configuredOptions.getToolChoice() : null;
     }
 
     @Override

@@ -28,8 +28,9 @@ import io.agentscope.core.util.JsonUtils;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.ModelExecutions;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 /** Immutable model request admitted by the fenced Model Worker ledger. */
 public record QueuedModelRequest(
@@ -100,13 +101,21 @@ public record QueuedModelRequest(
     }
 
     private static JsonNode encodeChoice(ToolChoice choice) {
-        if (choice instanceof ToolChoice.Specific specific)
-            return DurableJson.value(Map.of("mode", "specific", "name", specific.toolName()));
-        String mode =
-                choice instanceof ToolChoice.None
-                        ? "none"
-                        : choice instanceof ToolChoice.Required ? "required" : "auto";
-        return DurableJson.value(Map.of("mode", mode));
+        var encoded = new LinkedHashMap<String, Object>();
+        if (choice instanceof ToolChoice.Specific specific) {
+            encoded.put("mode", "specific");
+            encoded.put("name", specific.toolName());
+        } else {
+            String mode =
+                    choice instanceof ToolChoice.None
+                            ? "none"
+                            : choice instanceof ToolChoice.Required ? "required" : "auto";
+            encoded.put("mode", mode);
+        }
+        if (!choice.allowedTools().isEmpty()) {
+            encoded.put("tools", choice.allowedTools());
+        }
+        return DurableJson.value(encoded);
     }
 
     /** Restore the prepared generation options with the Worker process's own connection settings. */
@@ -116,12 +125,18 @@ public record QueuedModelRequest(
         var choice = fields.remove("toolChoice");
         var decoded = JsonUtils.getJsonCodec().convertValue(fields, GenerateOptions.class);
         if (choice == null || choice.isNull()) return decoded;
+        var toolsNode = choice.get("tools");
+        List<String> allowedTools =
+                toolsNode == null || toolsNode.isNull()
+                        ? List.of()
+                        : Arrays.asList(GENERATION.convertValue(toolsNode, String[].class));
         ToolChoice value =
                 switch (choice.path("mode").asText()) {
-                    case "auto" -> new ToolChoice.Auto();
-                    case "none" -> new ToolChoice.None();
-                    case "required" -> new ToolChoice.Required();
-                    case "specific" -> new ToolChoice.Specific(choice.path("name").asText());
+                    case "auto" -> new ToolChoice.Auto(allowedTools);
+                    case "none" -> new ToolChoice.None(allowedTools);
+                    case "required" -> new ToolChoice.Required(allowedTools);
+                    case "specific" ->
+                            new ToolChoice.Specific(choice.path("name").asText(), allowedTools);
                     default -> throw new IllegalArgumentException("Unsupported queued tool choice");
                 };
         return GenerateOptions.mergeOptions(

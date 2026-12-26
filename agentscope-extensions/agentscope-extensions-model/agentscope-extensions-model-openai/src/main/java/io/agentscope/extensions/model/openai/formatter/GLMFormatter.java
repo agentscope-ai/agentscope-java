@@ -108,6 +108,7 @@ public class GLMFormatter extends OpenAIChatFormatter {
      * @param toolChoice the requested tool choice
      */
     static void applyGLMToolChoice(OpenAIRequest request, ToolChoice toolChoice) {
+        validateAndFilterRequestTools(request, toolChoice);
         if (request.getTools() == null || request.getTools().isEmpty()) {
             return;
         }

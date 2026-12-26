@@ -20,9 +20,13 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.agentscope.core.model.ToolChoice;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeParameters;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeRequest;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -167,5 +171,39 @@ class DashScopeToolsHelperToolChoiceTest {
     void testToolChoiceSpecificToolName() {
         ToolChoice.Specific specific = new ToolChoice.Specific("generate_response");
         assertEquals("generate_response", specific.toolName());
+    }
+
+    @Test
+    void testChatFormatterBuildRequestFiltersAllowedToolsAndRejectsUnknown() {
+        DashScopeChatFormatter formatter = new DashScopeChatFormatter();
+        List<ToolSchema> tools =
+                List.of(
+                        ToolSchema.builder().name("weather").description("Weather").build(),
+                        ToolSchema.builder().name("search").description("Search").build());
+
+        DashScopeRequest request =
+                formatter.buildRequest(
+                        "qwen-plus",
+                        List.of(),
+                        false,
+                        null,
+                        null,
+                        tools,
+                        new ToolChoice.Auto(List.of("search")));
+        assertEquals(1, request.getParameters().getTools().size());
+        assertEquals("search", request.getParameters().getTools().get(0).getFunction().getName());
+        assertEquals("auto", request.getParameters().getToolChoice());
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        formatter.buildRequest(
+                                "qwen-plus",
+                                List.of(),
+                                false,
+                                null,
+                                null,
+                                tools,
+                                new ToolChoice.Auto(List.of("missing"))));
     }
 }

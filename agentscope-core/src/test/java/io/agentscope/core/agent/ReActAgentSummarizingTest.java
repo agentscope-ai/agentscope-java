@@ -43,6 +43,7 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionDecision;
@@ -56,10 +57,12 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -903,6 +906,247 @@ class ReActAgentSummarizingTest {
                     io.agentscope.core.util.MessageUtils.extractPendingToolCalls(
                                     agent.getAgentState(ctx).getContext(), "summary-facts")
                             .isEmpty());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, true", "true, true", "false, false"})
+    @DisplayName("Only suppress agent or model whitelists during summarization")
+    void shouldSuppressOnlyWhitelistedSummaryChoices(boolean modelLevel, boolean withSubset) {
+        AtomicInteger callCount = new AtomicInteger();
+        AtomicReference<GenerateOptions> preSummaryOptions = new AtomicReference<>();
+        AtomicReference<GenerateOptions> summaryCallOptions = new AtomicReference<>();
+        ToolChoice allowedChoice = withSubset ? new ToolChoice.Auto(List.of("weather")) : null;
+        ToolChoice expected = withSubset ? new ToolChoice.None() : null;
+        GenerateOptions modelDefaults =
+                modelLevel
+                        ? GenerateOptions.builder().toolChoice(allowedChoice).build()
+                        : GenerateOptions.builder().build();
+
+        Model validatingModel =
+                new Model() {
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        GenerateOptions effective =
+                                GenerateOptions.mergeOptions(options, modelDefaults);
+                        ToolChoice.validateAndFilterTools(tools, effective.getToolChoice(), true);
+                        if (callCount.getAndIncrement() == 0) {
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .id("msg_reasoning")
+                                            .content(
+                                                    List.of(
+                                                            ToolUseBlock.builder()
+                                                                    .id("call_weather")
+                                                                    .name("weather")
+                                                                    .input(Map.of())
+                                                                    .build()))
+                                            .usage(new ChatUsage(5, 5, 10))
+                                            .build());
+                        }
+                        summaryCallOptions.set(effective);
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .id("msg_summary")
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("Final summary text")
+                                                                .build()))
+                                        .usage(new ChatUsage(5, 10, 15))
+                                        .build());
+                    }
+
+                    @Override
+                    public ToolChoice getDefaultToolChoice() {
+                        return modelDefaults.getToolChoice();
+                    }
+
+                    @Override
+                    public String getModelName() {
+                        return "validating-summary-model";
+                    }
+                };
+
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(
+                new ToolBase(
+                        ToolBase.builder()
+                                .name("weather")
+                                .description("Get weather")
+                                .inputSchema(Map.of("type", "object"))
+                                .readOnly(true)) {
+                    @Override
+                    public Mono<PermissionDecision> checkPermissions(
+                            Map<String, Object> input, PermissionContextState context) {
+                        return Mono.just(PermissionDecision.allow("weather"));
+                    }
+
+                    @Override
+                    public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                        return Mono.just(ToolResultBlock.text("Sunny 22C"));
+                    }
+                });
+
+        Hook captureSummaryOptionsHook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        if (event instanceof PreSummaryEvent pre) {
+                            preSummaryOptions.set(pre.getEffectiveGenerateOptions());
+                        }
+                        return Mono.just(event);
+                    }
+                };
+
+        GenerateOptions.Builder agentOptionsBuilder =
+                GenerateOptions.builder().temperature(0.3).maxTokens(256);
+        if (!modelLevel) {
+            agentOptionsBuilder.toolChoice(allowedChoice);
+        }
+
+        try (ReActAgent agent =
+                ReActAgent.builder()
+                        .name("AllowedToolsSummaryAgent")
+                        .sysPrompt("You are a helpful assistant.")
+                        .model(validatingModel)
+                        .toolkit(toolkit)
+                        .generateOptions(agentOptionsBuilder.build())
+                        .hook(captureSummaryOptionsHook)
+                        .maxIters(1)
+                        .build()) {
+            Msg result =
+                    agent.call(TestUtils.createUserMessage("User", "Check the weather"))
+                            .block(Duration.ofMillis(TestConstants.DEFAULT_TEST_TIMEOUT_MS));
+
+            assertNotNull(result);
+            assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+            assertEquals("Final summary text", TestUtils.extractTextContent(result));
+            assertNotNull(preSummaryOptions.get());
+            assertEquals(expected, preSummaryOptions.get().getToolChoice());
+            assertEquals(0.3, preSummaryOptions.get().getTemperature());
+            assertEquals(256, preSummaryOptions.get().getMaxTokens());
+            assertNotNull(summaryCallOptions.get());
+            assertEquals(expected, summaryCallOptions.get().getToolChoice());
+            assertEquals(0.3, summaryCallOptions.get().getTemperature());
+            assertEquals(256, summaryCallOptions.get().getMaxTokens());
+        }
+    }
+
+    @Test
+    @DisplayName(
+            "Should retain ToolChoice.None when PreSummaryEvent overrides options without"
+                    + " toolChoice")
+    void shouldRetainToolChoiceNoneWhenPreSummaryHookOverridesOptionsWithoutToolChoice() {
+        AtomicInteger callCount = new AtomicInteger();
+        AtomicReference<GenerateOptions> summaryCallOptions = new AtomicReference<>();
+        GenerateOptions modelDefaults =
+                GenerateOptions.builder()
+                        .toolChoice(new ToolChoice.Auto(List.of("weather")))
+                        .build();
+
+        Model validatingModel =
+                new Model() {
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        GenerateOptions effective =
+                                GenerateOptions.mergeOptions(options, modelDefaults);
+                        ToolChoice.validateAndFilterTools(tools, effective.getToolChoice(), true);
+                        if (callCount.getAndIncrement() == 0) {
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .id("msg_reasoning")
+                                            .content(
+                                                    List.of(
+                                                            ToolUseBlock.builder()
+                                                                    .id("call_weather")
+                                                                    .name("weather")
+                                                                    .input(Map.of())
+                                                                    .build()))
+                                            .usage(new ChatUsage(5, 5, 10))
+                                            .build());
+                        }
+                        summaryCallOptions.set(effective);
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .id("msg_summary")
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("Hook-tuned summary text")
+                                                                .build()))
+                                        .usage(new ChatUsage(5, 10, 15))
+                                        .build());
+                    }
+
+                    @Override
+                    public ToolChoice getDefaultToolChoice() {
+                        return modelDefaults.getToolChoice();
+                    }
+
+                    @Override
+                    public String getModelName() {
+                        return "validating-hook-summary-model";
+                    }
+                };
+
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(
+                new ToolBase(
+                        ToolBase.builder()
+                                .name("weather")
+                                .description("Get weather")
+                                .inputSchema(Map.of("type", "object"))
+                                .readOnly(true)) {
+                    @Override
+                    public Mono<PermissionDecision> checkPermissions(
+                            Map<String, Object> input, PermissionContextState context) {
+                        return Mono.just(PermissionDecision.allow("weather"));
+                    }
+
+                    @Override
+                    public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                        return Mono.just(ToolResultBlock.text("Sunny 22C"));
+                    }
+                });
+
+        Hook tuneSummaryHook =
+                new Hook() {
+                    @Override
+                    public <T extends HookEvent> Mono<T> onEvent(T event) {
+                        if (event instanceof PreSummaryEvent pre) {
+                            pre.setGenerateOptions(
+                                    GenerateOptions.builder()
+                                            .temperature(0.2)
+                                            .maxTokens(200)
+                                            .build());
+                        }
+                        return Mono.just(event);
+                    }
+                };
+
+        try (ReActAgent agent =
+                ReActAgent.builder()
+                        .name("HookTunedSummaryAgent")
+                        .sysPrompt("You are a helpful assistant.")
+                        .model(validatingModel)
+                        .toolkit(toolkit)
+                        .hook(tuneSummaryHook)
+                        .maxIters(1)
+                        .build()) {
+            Msg result =
+                    agent.call(TestUtils.createUserMessage("User", "Check the weather"))
+                            .block(Duration.ofMillis(TestConstants.DEFAULT_TEST_TIMEOUT_MS));
+
+            assertNotNull(result);
+            assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
+            assertEquals("Hook-tuned summary text", TestUtils.extractTextContent(result));
+            assertNotNull(summaryCallOptions.get());
+            assertEquals(new ToolChoice.None(), summaryCallOptions.get().getToolChoice());
+            assertEquals(0.2, summaryCallOptions.get().getTemperature());
+            assertEquals(200, summaryCallOptions.get().getMaxTokens());
         }
     }
 

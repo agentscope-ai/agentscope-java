@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.DocumentBlock;
@@ -529,6 +530,40 @@ class OllamaChatFormatterTest {
         assertEquals(model, request.getModel());
         assertEquals(messages, request.getMessages());
         assertEquals(stream, request.getStream());
+    }
+
+    @Test
+    @DisplayName("Should filter Ollama tools by allowedTools and reject unknown names")
+    void testBuildRequestFiltersAllowedToolsAndValidates() {
+        List<ToolSchema> tools =
+                List.of(
+                        ToolSchema.builder().name("a").description("first").build(),
+                        ToolSchema.builder().name("b").description("second").build());
+        OllamaRequest request =
+                formatter.buildRequest(
+                        "test-model",
+                        List.of(new OllamaMessage("user", "Hello")),
+                        false,
+                        null,
+                        null,
+                        tools,
+                        new ToolChoice.Auto(List.of("b")));
+
+        assertEquals(1, request.getTools().size());
+        assertEquals("b", request.getTools().get(0).getFunction().getName());
+        assertEquals("auto", request.getToolChoice());
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        formatter.buildRequest(
+                                "test-model",
+                                List.of(new OllamaMessage("user", "Hello")),
+                                false,
+                                null,
+                                null,
+                                tools,
+                                new ToolChoice.Auto(List.of("missing"))));
     }
 
     @Test

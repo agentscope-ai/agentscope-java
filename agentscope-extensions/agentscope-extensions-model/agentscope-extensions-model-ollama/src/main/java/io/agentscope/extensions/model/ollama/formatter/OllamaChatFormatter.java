@@ -487,9 +487,11 @@ public class OllamaChatFormatter
 
         OllamaRequest request = builder.build();
 
+        List<ToolSchema> effectiveTools =
+                ToolChoice.validateAndFilterTools(tools, toolChoice, true);
         applyOptions(request, options, defaultOptions);
-        if (tools != null && !tools.isEmpty()) {
-            applyTools(request, tools);
+        if (effectiveTools != null && !effectiveTools.isEmpty()) {
+            applyTools(request, effectiveTools);
         }
         applyToolChoice(request, toolChoice);
 

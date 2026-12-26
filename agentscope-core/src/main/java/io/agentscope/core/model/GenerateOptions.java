@@ -795,9 +795,11 @@ public class GenerateOptions {
          * <p>This setting controls whether the model can call tools, must call tools,
          * or must call a specific tool:
          * <ul>
-         *   <li>{@link ToolChoice.Auto} - Let model decide (default when null)</li>
+         *   <li>{@link ToolChoice.Auto} - Let model decide (default when null), optionally restricted
+         *       to an {@code allowedTools} subset</li>
          *   <li>{@link ToolChoice.None} - Prevent tool calling</li>
-         *   <li>{@link ToolChoice.Required} - Force at least one tool call</li>
+         *   <li>{@link ToolChoice.Required} - Force at least one tool call, optionally restricted
+         *       to an {@code allowedTools} subset</li>
          *   <li>{@link ToolChoice.Specific} - Force specific tool call</li>
          * </ul>
          *
