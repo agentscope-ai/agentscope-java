@@ -56,13 +56,11 @@ flowchart TD
     C -->|No Match| D{Tool-Specific Checks}
     D -->|EXPLORE + write op| DENY
     D -->|Dangerous path| ASK2([ASK])
+    D -->|ACCEPT_EDITS + all declared paths in scope| ALLOW([ALLOW])
+    D -->|Read-only Bash command| ALLOW
     D -->|Pass| E{Allow Rules?}
-    E -->|Match| ALLOW([ALLOW])
-    E -->|No Match| F{"ACCEPT_EDITS + safe file op?"}
-    F -->|Yes| ALLOW
-    F -->|No| G{"Read-only Bash command?"}
-    G -->|Yes| ALLOW
-    G -->|No| H{BYPASS mode?}
+    E -->|Match| ALLOW
+    E -->|No Match| H{BYPASS mode?}
     H -->|Yes| ALLOW
     H -->|No| I{DONT_ASK mode?}
     I -->|Yes| DENY
@@ -99,7 +97,7 @@ Deny 规则与危险路径检查是**不可绕过的** —— 即使在 `BYPASS`
 | Mode | 行为 | 适用场景 |
 |------|------|----------|
 | `DEFAULT` | 所有操作都需要显式规则或用户确认 | 最安全，推荐默认值 |
-| `ACCEPT_EDITS` | 自动放行工作目录内的文件操作 | 用户在场的活跃开发 |
+| `ACCEPT_EDITS` | 放行只读工具，以及已声明路径且所有目标均位于指定工作目录内的文件编辑 | 用户在场的活跃开发 |
 | `EXPLORE` | 只读：放行读、拒绝所有写与命令 | 代码探索、规划 |
 | `BYPASS` | 放行一切（deny / ask 规则仍生效） | 完全可信的沙箱 |
 | `DONT_ASK` | 把所有 ASK 转为 DENY | 无人值守 / 计划任务 |
@@ -260,7 +258,7 @@ public class MyTool extends ToolBase {
 
 ### 危险路径保护
 
-`ToolBase` 内置的危险路径列表通过 `ToolDangerousPathConstants` 维护，自定义 tool 可以在 `@Tool` 注解上追加 `dangerousFiles` / `dangerousDirectories` 把额外路径并入受保护集合。命中后即使在 `BYPASS` 模式下也会强制 ASK。
+编辑工具声明路径参数后，默认的 `ToolBase.checkPermissions` 会按 `ToolDangerousPathConstants` 中的敏感文件名和目录名检查路径。命中时，即使在 `BYPASS` 模式下也会返回 `ASK`。重写权限检查的工具可以直接调用 `isDangerousPath(path)`。该方法也会将无效路径以及无法解析的符号链接（例如循环链接）视为危险路径。
 
 | 类别 | 默认受保护示例 |
 |------|----------------|
@@ -269,6 +267,18 @@ public class MyTool extends ToolBase {
 | SSH | `.ssh/config`、`.ssh/authorized_keys`、`id_rsa`、`id_ed25519` |
 | 凭证 | `.env`、`.env.local`、`.npmrc`、`.pypirc`、`.aws/credentials` |
 | 目录 | `.git/`、`.ssh/`、`.aws/`、`.kube/` |
+
+### 文件编辑与工作目录
+
+编辑工具应声明操作涉及的所有路径。例如，复制工具可以使用 `@Tool(filePathParams = {"src", "dst"})` 或 `ToolBase.builder().filePathParams(Set.of("src", "dst"))` 声明源路径和目标路径。对于在本地执行的工具，权限检查会合并预设参数，同名预设值优先于模型输入。对于外部工具，包括在本地注册的外部工具，权限检查使用发给客户端执行的原始参数。
+
+在 `ACCEPT_EDITS` 模式下，只有每条已声明路径都能解析到某个指定的工作目录内，且全部通过危险路径检查时，默认检查才会自动放行编辑。路径参数可以是字符串，也可以是包含至少一个路径字符串的列表。缺少参数或路径字符串为空白时，由权限规则和模式决定是否放行。值类型错误或列表格式无效时，工具会要求确认。未声明路径参数时，默认检查返回 `PASSTHROUGH`。
+
+检查相对路径时，权限检查需要使用工具执行时的基准目录。通过 `@Tool` 注册的工具可以实现 `ToolFilePathResolver` 来解析路径，`ToolBase` 的子类可以重写 `resolveExecutionPath`。例如，core 的 `WriteFileTool` 以 `baseDir` 为基准解析相对路径，未设置时使用 JVM 工作目录。工具无法解析相对路径时，由权限规则和模式决定是否放行。
+
+Harness 的 `write_file` 和 `edit_file` 使用运行时选定的文件系统。权限检查时还无法确定实际执行路径，因此在 `ACCEPT_EDITS` 模式下，这两个工具仍需用户确认，除非已有显式规则决定本次调用。
+
+路径检查会解析符号链接，包括指向尚不存在文件的链接。在 Windows 上，它无法展开目录联接点（junction）或 Java 未识别为符号链接的其他重解析点，也不会将 8.3 短文件名转换为规范名称。如果工作目录的边界依赖这些路径形式，请为编辑工具配置显式 `ASK` 规则。
 
 ## 结合 HITL
 
