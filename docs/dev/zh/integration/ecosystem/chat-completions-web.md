@@ -97,3 +97,33 @@ return adapter.stream(target, req);
 
 - **AG-UI**：偏 Web 前端可视化，关注事件粒度的 UI 渲染。
 - **Chat Completions Web**：偏标准 LLM 接入，只关心 OpenAI 兼容。
+
+## 模型列表
+
+`GET /v1/models` 返回标准 OpenAI 模型列表结构：
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "qwen-max",
+      "object": "model",
+      "created": 0,
+      "owned_by": "agentscope"
+    }
+  ]
+}
+```
+
+默认情况下，该接口返回已配置 `ReActAgent` 的模型名称（通过 `ReActAgent#getModel(RuntimeContext)` 解析后的 `Model#getModelName()`）。如需对外暴露其他名称，可配置显式列表：
+
+```yaml
+agentscope:
+  chat-completions:
+    models-path: /v1/models   # 默认值
+    models:
+      - my-agent-model
+```
+
+显式配置优先，按配置顺序返回，并忽略空白项、去除重复项。`owned_by` 固定为 `agentscope`；由于 AgentScope 不记录模型创建时间，`created` 固定为 `0`。模型列表仅用于客户端发现，不会改变请求路由，也不代表支持根据请求中的 `model` 字段动态切换模型。

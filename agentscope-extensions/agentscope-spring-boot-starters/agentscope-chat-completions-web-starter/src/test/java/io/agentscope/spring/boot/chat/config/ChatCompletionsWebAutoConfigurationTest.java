@@ -21,6 +21,9 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.ReActAgent;
@@ -37,6 +40,9 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
+import org.springframework.boot.webmvc.autoconfigure.WebMvcAutoConfiguration;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 /**
  * Tests for {@link ChatCompletionsWebAutoConfiguration}.
@@ -102,6 +108,57 @@ class ChatCompletionsWebAutoConfigurationTest {
                             ChatCompletionsProperties properties =
                                     context.getBean(ChatCompletionsProperties.class);
                             assertEquals("/v1/chat/completions", properties.getBasePath());
+                        });
+    }
+
+    @Test
+    void shouldBindModelsPathAndModels() {
+        contextRunner
+                .withPropertyValues(
+                        "agentscope.chat-completions.models-path=/api/models",
+                        "agentscope.chat-completions.models[0]=model-a",
+                        "agentscope.chat-completions.models[1]=model-b")
+                .run(
+                        context -> {
+                            ChatCompletionsProperties properties =
+                                    context.getBean(ChatCompletionsProperties.class);
+                            assertEquals("/api/models", properties.getModelsPath());
+                            assertEquals(List.of("model-a", "model-b"), properties.getModels());
+                        });
+    }
+
+    @Test
+    void shouldNotCreateControllerWhenDisabled() {
+        contextRunner
+                .withPropertyValues("agentscope.chat-completions.enabled=false")
+                .run(
+                        context -> {
+                            assertFalse(context.containsBean("chatCompletionsController"));
+                            assertFalse(context.containsBean("chatCompletionsStreamingService"));
+                        });
+    }
+
+    @Test
+    void shouldServeModelsAtConfiguredModelsPath() {
+        new WebApplicationContextRunner()
+                .withConfiguration(
+                        AutoConfigurations.of(
+                                WebMvcAutoConfiguration.class,
+                                ChatCompletionsWebAutoConfiguration.class))
+                .withBean(ReActAgent.class, () -> ReActAgent.builder().name("testAgent").build())
+                .withPropertyValues(
+                        "agentscope.chat-completions.enabled=true",
+                        "agentscope.chat-completions.models-path=/api/models",
+                        "agentscope.chat-completions.models[0]=model-a")
+                .run(
+                        context -> {
+                            MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(context).build();
+                            mockMvc.perform(get("/api/models"))
+                                    .andExpect(status().isOk())
+                                    .andExpect(jsonPath("$.object").value("list"))
+                                    .andExpect(jsonPath("$.data[0].id").value("model-a"))
+                                    .andExpect(jsonPath("$.data[0].owned_by").value("agentscope"));
+                            mockMvc.perform(get("/v1/models")).andExpect(status().isNotFound());
                         });
     }
 
