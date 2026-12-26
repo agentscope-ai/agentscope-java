@@ -306,6 +306,7 @@ final class HarnessAgentBuilderSupport {
         final Model capturedModel = b.model;
         final var capturedToolsConfig = b.toolsConfigOverride;
         final var capturedSkillFilter = b.skillFilter;
+        final var capturedSkillScope = b.skillScope;
         final var capturedPermissions = b.permissionContextOverride;
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
@@ -384,6 +385,7 @@ final class HarnessAgentBuilderSupport {
             if (capturedPermissions != null) sub.permissionContext(capturedPermissions);
             if (capturedDisableDefaultSkills) sub.disableDefaultWorkspaceSkills();
             if (capturedSkillFilter != null) sub.skillFilter(capturedSkillFilter);
+            if (capturedSkillScope != null) sub.skillScope(capturedSkillScope);
             capturedAdditionalContextFiles.forEach(sub::additionalContextFile);
             if (capturedToolsConfig != null) sub.toolsConfig(capturedToolsConfig);
             capturedRoutes.forEach(sub::filesystemRoute);
@@ -459,6 +461,7 @@ final class HarnessAgentBuilderSupport {
         final Model capturedModel = b.model;
         final var capturedToolsConfig = b.toolsConfigOverride;
         final var capturedSkillFilter = b.skillFilter;
+        final var capturedSkillScope = b.skillScope;
         final var capturedPermissions = b.permissionContextOverride;
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
@@ -617,6 +620,7 @@ final class HarnessAgentBuilderSupport {
             if (capturedPermissions != null) sub.permissionContext(capturedPermissions);
             if (capturedDisableDefaultSkills) sub.disableDefaultWorkspaceSkills();
             if (capturedSkillFilter != null) sub.skillFilter(capturedSkillFilter);
+            if (capturedSkillScope != null) sub.skillScope(capturedSkillScope);
             List<String> skillAllowlist = decl.getSkills();
             if (!skillAllowlist.isEmpty()) {
                 sub.skillFilter(
