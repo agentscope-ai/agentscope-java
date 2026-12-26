@@ -114,7 +114,7 @@ var progress = childTurn.progress();
 
 中断替换时，旧 Turn 结清并关闭未完成的审批后，子 Thread 再继续处理队列。接管实例沿用已选定的子 Turn 和等待期限。取消等待或取消调用方 Turn 都不会停止已受理的 Job。
 
-[HTTP Server 示例](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/integrated/http-server)的 `/jobs.html` 可以查看同一后端中已有的 Job、选择子 Turn 并提交审批。AG-UI 适配器用 `agentscope.*` 自定义事件传递委派、审批、Turn 状态和远端回执。
+[HTTP Server 示例](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/integrated/http-server)的 `/jobs.html` 可以查看同一后端中已有的 Job、选择子 Turn 并提交审批。AG-UI 适配器用 `agentscope.*` 自定义事件传递委派、审批、Turn 状态和远端回执。这些事件携带 Durable Turn 标识和游标，在 AG-UI Run 结束前发送。Run 结束后，可通过 Durable 事件流或 Job 查询接口跟踪后续变化。
 
 </Accordion>
 

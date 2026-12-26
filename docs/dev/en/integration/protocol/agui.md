@@ -320,6 +320,11 @@ When a run pauses for a tool decision, the AG-UI adapter emits the official inte
 
 Both use the official AG-UI `reason: "tool_call"` because the interrupt is bound to a specific `toolCallId`. Do not use `reason: "confirmation"` for these tool-bound approvals.
 
+For Durable streams, `DurableAguiEventStreamSink` uses the committed interaction snapshot
+in `run.ended` to emit `RUN_FINISHED` with an interrupt outcome for a suspended Run that
+requires user input. After `RUN_FINISHED` or `RUN_ERROR`, event forwarding resumes when the
+next Run starts.
+
 ```json
 {
   "type": "RUN_FINISHED",

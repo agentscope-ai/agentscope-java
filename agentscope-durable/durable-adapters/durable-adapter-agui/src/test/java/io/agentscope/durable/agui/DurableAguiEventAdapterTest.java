@@ -17,6 +17,7 @@ package io.agentscope.durable.agui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.durable.DurableJson;
@@ -99,6 +100,111 @@ class DurableAguiEventAdapterTest {
         var payload = DurableJson.value(mapped.value());
         assertEquals("approval-cursor", payload.path("cursor").asText());
         assertEquals("confirm", payload.path("data").path("id").asText());
+    }
+
+    @Test
+    void settlementAndLatePreviewsStayOutOfClosedRuns() {
+        for (String status : List.of("COMPLETED", "STOPPED", "FAILED")) {
+            var stream = new DurableAguiEventAdapter();
+            assertInstanceOf(
+                    AguiEvent.RunStarted.class,
+                    stream.committed(event("run.started", "run", Map.of())).get(0));
+            assertInstanceOf(
+                    AguiEvent.Custom.class,
+                    stream.committed(event("turn.cancel_requested", null, Map.of())).get(0));
+            var end = event("run.ended", "run", Map.of("status", status));
+            var terminal = stream.committed(end).get(0);
+            if ("FAILED".equals(status)) assertInstanceOf(AguiEvent.RunError.class, terminal);
+            else assertNull(assertInstanceOf(AguiEvent.RunFinished.class, terminal).outcome());
+            for (String tail :
+                    List.of(
+                            "turn.succeeded",
+                            "turn.cancelled",
+                            "turn.failed",
+                            "interaction.resolved"))
+                assertEquals(List.of(), stream.committed(event(tail, null, Map.of())));
+            assertEquals(
+                    List.of(),
+                    stream.committed(
+                            event(
+                                    "tool.call.updated",
+                                    "run",
+                                    Map.of("callId", "tool", "status", "CANCELLED"))));
+            assertEquals(List.of(), stream.committed(end));
+            assertEquals(List.of(), stream.map(delta("late", "late")));
+            assertInstanceOf(
+                    AguiEvent.RunStarted.class,
+                    stream.committed(event("run.started", "next", Map.of())).get(0));
+            assertEquals(
+                    "next",
+                    stream.committed(event("run.ended", "next", Map.of("status", "COMPLETED")))
+                            .get(0)
+                            .getRunId());
+        }
+    }
+
+    @Test
+    void suspendedRunClosesWithItsPersistedInterruptsRatherThanTurnWaiting() {
+        adapter.committed(event("run.started", "run", Map.of()));
+        var end =
+                event(
+                        "run.ended",
+                        "run",
+                        Map.of(
+                                "status", "STOPPED",
+                                "outcome", "suspended",
+                                "interrupts",
+                                        List.of(
+                                                Map.of(
+                                                        "id",
+                                                        "approval-id",
+                                                        "requestId",
+                                                        "call-1",
+                                                        "kind",
+                                                        "confirmation",
+                                                        "call",
+                                                        Map.of(
+                                                                "name",
+                                                                "write",
+                                                                "arguments",
+                                                                Map.of("path", "test"))),
+                                                Map.of(
+                                                        "id",
+                                                        "manual-id",
+                                                        "requestId",
+                                                        "call-2",
+                                                        "kind",
+                                                        "external_execution"))));
+        var terminal = assertInstanceOf(AguiEvent.RunFinished.class, adapter.committed(end).get(0));
+        var outcome =
+                assertInstanceOf(AguiEvent.RunFinishedInterruptOutcome.class, terminal.outcome());
+        assertEquals("run", terminal.runId());
+        assertEquals(
+                List.of("approval-id", "manual-id"),
+                outcome.interrupts().stream().map(AguiEvent.Interrupt::id).toList());
+        assertEquals("call-1", outcome.interrupts().get(0).toolCallId());
+        assertEquals(Map.of("type", "boolean"), outcome.interrupts().get(0).responseSchema());
+        assertNull(outcome.interrupts().get(1).responseSchema());
+        assertEquals(List.of(), adapter.committed(event("turn.waiting", null, Map.of())));
+        assertInstanceOf(
+                AguiEvent.RunStarted.class,
+                adapter.committed(event("run.started", "resumed", Map.of())).get(0));
+    }
+
+    private PublicEvent event(String type, String runId, Map<String, ?> data) {
+        return new PublicEvent(
+                "1",
+                type,
+                session,
+                "main",
+                "turn",
+                runId,
+                null,
+                "1",
+                "cursor",
+                0,
+                type,
+                DurableJson.value(data));
     }
 
     @Test
