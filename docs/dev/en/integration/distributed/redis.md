@@ -66,6 +66,31 @@ AgentStateStore store = RedisAgentStateStore.builder()
     .build();
 ```
 
+#### Session retention
+
+`RedisAgentStateStore` sets no TTL. The TTL on `RedisSnapshotSpec` applies only to sandbox snapshots. Expiring individual keys can separate a value from its version or remove the `_keys` index while data remains.
+
+For a 90-day inactivity policy, track the last activity of each `(userId, sessionId)` in your application. In a scheduled job, exclude concurrent access across replicas and re-read the timestamp before calling this helper.
+
+```java
+import io.agentscope.core.state.AgentStateStore;
+import java.time.Duration;
+import java.time.Instant;
+
+class SessionRetention {
+    static boolean deleteIfIdle(AgentStateStore store, String userId, String sessionId,
+                                Instant lastActivity, Instant now) {
+        if (lastActivity.isAfter(now.minus(Duration.ofDays(90)))) {
+            return false;
+        }
+        store.delete(userId, sessionId);
+        return true;
+    }
+}
+```
+
+Deletion uses separate Redis commands. It removes the index last so you can retry after a partial failure. Keep the session unavailable until cleanup succeeds, then remove the activity record. Workspace files, transcripts and business data stored outside the state store need their own cleanup policy.
+
 ### 2. RedisStore (BaseStore)
 
 Workspace filesystem KV storage for `RemoteFilesystemSpec`.

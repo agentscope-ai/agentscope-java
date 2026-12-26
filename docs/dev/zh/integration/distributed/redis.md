@@ -71,6 +71,31 @@ AgentStateStore store = RedisAgentStateStore.builder()
 - 列表：`{prefix}{userId}/{sessionId}:{stateKey}:list` — Redis List（JSON items）
 - 增量写入：通过 hash 摘要 + 计数比较，仅 append 新增项
 
+#### 会话保留策略
+
+`RedisAgentStateStore` 不设置过期时间（TTL）。`RedisSnapshotSpec` 的 TTL 只对沙箱快照生效。逐个设置过期时间可能导致状态值与版本号分开过期，或让 `_keys` 索引先于数据消失。
+
+如果要清理 90 天未活跃的会话，请在应用中按 `(userId, sessionId)` 记录最后活跃时间。定时任务应先确保各副本不再并发访问该会话，再重新读取最后活跃时间并调用以下方法。
+
+```java
+import io.agentscope.core.state.AgentStateStore;
+import java.time.Duration;
+import java.time.Instant;
+
+class SessionRetention {
+    static boolean deleteIfIdle(AgentStateStore store, String userId, String sessionId,
+                                Instant lastActivity, Instant now) {
+        if (lastActivity.isAfter(now.minus(Duration.ofDays(90)))) {
+            return false;
+        }
+        store.delete(userId, sessionId);
+        return true;
+    }
+}
+```
+
+删除操作会执行多条 Redis 命令，最后才移除索引，方便中途失败后重试。清理成功前请保持该会话不可访问，成功后再移除活跃记录。保存在状态存储之外的工作区文件、对话记录和业务数据需要单独清理。
+
 ### 2. RedisStore（BaseStore）
 
 工作区文件系统 KV 存储，供 `RemoteFilesystemSpec` 使用。

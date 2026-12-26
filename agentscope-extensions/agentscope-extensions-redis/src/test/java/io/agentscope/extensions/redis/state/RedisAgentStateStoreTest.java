@@ -23,6 +23,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -31,13 +32,17 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.State;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
@@ -294,6 +299,49 @@ class RedisAgentStateStoreTest {
                         "agentscope:session:{user/s1}:foreign{slot}",
                         "agentscope:session:{user/s1}:foreign{slot}:ver"));
         verify(client, never()).getSetMembers("agentscope:session:user/s1:_keys");
+    }
+
+    @ParameterizedTest
+    @EnumSource(RedisAgentStateStore.KeyLayoutVersion.class)
+    void interruptedDeleteKeepsIndexForRetry(RedisAgentStateStore.KeyLayoutVersion version) {
+        RedisAgentStateStore stateStore = newStore(version);
+        String prefix =
+                version == RedisAgentStateStore.KeyLayoutVersion.V1
+                        ? "agentscope:session:{user/s1}:"
+                        : "agentscope:session:user/s1:";
+        String index = prefix + "_keys";
+        Set<String> members = Set.of("agent_state", "messages:list");
+        Set<String> remaining =
+                new HashSet<>(
+                        Set.of(
+                                index,
+                                prefix + "agent_state",
+                                prefix + "agent_state:ver",
+                                prefix + "messages:list",
+                                prefix + "messages:list:_hash"));
+        when(client.getSetMembers(index))
+                .thenAnswer(call -> remaining.contains(index) ? members : Set.of());
+
+        // Fail once on the last data key, independent of the order of the tracked keys.
+        AtomicInteger dataDeletes = new AtomicInteger(remaining.size() - 1);
+        doAnswer(
+                        call -> {
+                            String key = call.getArgument(0);
+                            if (!index.equals(key) && dataDeletes.decrementAndGet() == 0) {
+                                throw new IllegalStateException("Redis unavailable");
+                            }
+                            remaining.remove(key);
+                            return null;
+                        })
+                .when(client)
+                .deleteKeys(anyString());
+
+        assertThrows(RuntimeException.class, () -> stateStore.delete("user", "s1"));
+        assertTrue(remaining.contains(index));
+        assertEquals(2, remaining.size());
+
+        stateStore.delete("user", "s1");
+        assertTrue(remaining.isEmpty());
     }
 
     @Test
