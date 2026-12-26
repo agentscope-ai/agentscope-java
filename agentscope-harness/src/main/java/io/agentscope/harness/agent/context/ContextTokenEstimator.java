@@ -15,14 +15,9 @@
  */
 package io.agentscope.harness.agent.context;
 
-import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
-import io.agentscope.core.message.TextBlock;
-import io.agentscope.core.message.ThinkingBlock;
-import io.agentscope.core.message.ToolResultBlock;
-import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ModelCallInput;
-import io.agentscope.core.util.JsonUtils;
+import io.agentscope.core.model.TokenEstimator;
 import java.util.List;
 
 /** Replace with an adapter-specific tokenizer when available. Estimates are not provider usage. */
@@ -57,56 +52,19 @@ public interface ContextTokenEstimator {
             @Override
             public Estimate estimate(ModelCallInput input) {
                 return new Estimate(
-                        messages(input) + tools(input), "mixed-text-2.5chars-media-2048-v1", false);
+                        TokenEstimator.estimate(input.messages(), input.tools()),
+                        "mixed-text-2.5chars-media-2048-v1",
+                        false);
             }
 
             @Override
             public long estimateMessages(ModelCallInput input) {
-                return messages(input);
+                return TokenEstimator.estimateMessages(input.messages());
             }
         };
     }
 
     private static ModelCallInput messagesOnly(ModelCallInput input, List<Msg> messages) {
         return new ModelCallInput(messages, List.of(), input.options(), input.model());
-    }
-
-    private static long messages(ModelCallInput input) {
-        long count = 0;
-        for (var msg : input.messages()) {
-            count += 12 + text(msg.getName());
-            for (var block : msg.getContent()) count += block(block);
-        }
-        return count;
-    }
-
-    private static long tools(ModelCallInput input) {
-        long count = 0;
-        for (var tool : input.tools()) {
-            count += 16 + text(JsonUtils.getJsonCodec().toJson(tool));
-        }
-        return count;
-    }
-
-    private static long text(String value) {
-        return value == null ? 0 : (long) Math.ceil(value.length() / 2.5);
-    }
-
-    private static long block(ContentBlock block) {
-        if (block instanceof TextBlock text) return text(text.getText());
-        if (block instanceof ThinkingBlock thinking) return text(thinking.getThinking());
-        if (block instanceof ToolUseBlock use) {
-            return 12
-                    + text(use.getId())
-                    + text(use.getName())
-                    + text(JsonUtils.resolveToolCallArgsJson(use));
-        }
-        if (block instanceof ToolResultBlock result) {
-            long tokens = 12 + text(result.getId()) + text(result.getName());
-            for (var output : result.getOutput()) tokens += block(output);
-            return tokens;
-        }
-        // Explicitly approximate: media cost depends on provider, resolution and duration.
-        return 2048;
     }
 }

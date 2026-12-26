@@ -17,12 +17,14 @@ package io.agentscope.harness.agent.context;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import io.agentscope.core.message.HintBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.util.JsonUtils;
 import java.util.List;
 import java.util.Map;
@@ -80,6 +82,31 @@ class ContextTokenEstimatorTest {
                         .content(ThinkingBlock.builder().thinking(thinking).build(), tool)
                         .build();
         assertEquals(estimate(tool) + 2000, estimate(msg));
+    }
+
+    @Test
+    void modelAndHarnessShareMessageAndSchemaCosts() {
+        Model model = org.mockito.Mockito.mock(Model.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        var messages =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.ASSISTANT)
+                                .name("u")
+                                .content(new HintBlock("id", "123456"))
+                                .build());
+        var tools =
+                List.of(
+                        ToolSchema.builder()
+                                .name("search")
+                                .description("Find")
+                                .parameters(Map.of())
+                                .build());
+        var input = new ModelCallInput(messages, tools, null, model);
+        var estimator = ContextTokenEstimator.approximate();
+        assertEquals(16, model.countTokens(messages, null));
+        assertEquals(16, estimator.estimateMessages(input));
+        assertEquals(estimator.estimate(input).tokens(), model.countTokens(messages, tools));
+        org.junit.jupiter.api.Assertions.assertTrue(model.countTokens(messages, tools) > 16);
     }
 
     private ToolUseBlock tool(Map<String, Object> input, String content) {
