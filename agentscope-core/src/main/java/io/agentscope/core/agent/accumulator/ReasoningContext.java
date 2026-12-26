@@ -60,6 +60,8 @@ public class ReasoningContext {
     private int outputTokens = 0;
     private int cachedTokens = 0;
     private int cacheCreationTokens = 0;
+    private int cacheCreation5mTokens = 0;
+    private int cacheCreation1hTokens = 0;
     private int reasoningTokens = 0;
     private int toolUsePromptTokens = 0;
     private double time = 0;
@@ -98,6 +100,8 @@ public class ReasoningContext {
             outputTokens = usage.getOutputTokens();
             cachedTokens = usage.getCachedTokens();
             cacheCreationTokens = usage.getCacheCreationTokens();
+            cacheCreation5mTokens = usage.getCacheCreation5mTokens();
+            cacheCreation1hTokens = usage.getCacheCreation1hTokens();
             reasoningTokens = usage.getReasoningTokens();
             toolUsePromptTokens = usage.getToolUsePromptTokens();
             time = usage.getTime();
@@ -205,6 +209,8 @@ public class ReasoningContext {
                             .outputTokens(outputTokens)
                             .cachedTokens(cachedTokens)
                             .cacheCreationTokens(cacheCreationTokens)
+                            .cacheCreation5mTokens(cacheCreation5mTokens)
+                            .cacheCreation1hTokens(cacheCreation1hTokens)
                             .reasoningTokens(reasoningTokens)
                             .toolUsePromptTokens(toolUsePromptTokens)
                             .time(time)
@@ -330,6 +336,8 @@ public class ReasoningContext {
                     .outputTokens(outputTokens)
                     .cachedTokens(cachedTokens)
                     .cacheCreationTokens(cacheCreationTokens)
+                    .cacheCreation5mTokens(cacheCreation5mTokens)
+                    .cacheCreation1hTokens(cacheCreation1hTokens)
                     .reasoningTokens(reasoningTokens)
                     .toolUsePromptTokens(toolUsePromptTokens)
                     .time(time)

@@ -149,6 +149,8 @@ class ReasoningContextTest {
                         .outputTokens(50)
                         .cachedTokens(30)
                         .cacheCreationTokens(10)
+                        .cacheCreation5mTokens(4)
+                        .cacheCreation1hTokens(6)
                         .toolUsePromptTokens(15)
                         .time(1.5)
                         .build();
@@ -166,11 +168,15 @@ class ReasoningContextTest {
         assertNotNull(msg);
         assertNotNull(msg.getChatUsage());
         assertEquals(10, msg.getChatUsage().getCacheCreationTokens());
+        assertEquals(4, msg.getChatUsage().getCacheCreation5mTokens());
+        assertEquals(6, msg.getChatUsage().getCacheCreation1hTokens());
         assertEquals(15, msg.getChatUsage().getToolUsePromptTokens());
 
         ChatUsage resultUsage = context.getChatUsage();
         assertNotNull(resultUsage);
         assertEquals(10, resultUsage.getCacheCreationTokens());
+        assertEquals(4, resultUsage.getCacheCreation5mTokens());
+        assertEquals(6, resultUsage.getCacheCreation1hTokens());
         assertEquals(15, resultUsage.getToolUsePromptTokens());
     }
 

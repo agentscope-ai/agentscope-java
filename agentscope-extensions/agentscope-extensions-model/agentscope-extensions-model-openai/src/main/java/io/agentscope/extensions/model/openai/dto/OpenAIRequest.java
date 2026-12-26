@@ -189,6 +189,10 @@ public class OpenAIRequest {
     @JsonProperty("include_reasoning")
     private Boolean includeReasoning;
 
+    /** Prompt cache options (mode and ttl) for Qwen4 / OpenAI-compatible prompt caching. */
+    @JsonProperty("prompt_cache_options")
+    private Map<String, Object> promptCacheOptions;
+
     /** Additional parameters for the request. */
     private Map<String, Object> extraParams;
 
@@ -424,6 +428,14 @@ public class OpenAIRequest {
         this.includeReasoning = includeReasoning;
     }
 
+    public Map<String, Object> getPromptCacheOptions() {
+        return promptCacheOptions;
+    }
+
+    public void setPromptCacheOptions(Map<String, Object> promptCacheOptions) {
+        this.promptCacheOptions = promptCacheOptions;
+    }
+
     @JsonAnyGetter
     public Map<String, Object> getExtraParams() {
         return extraParams;
@@ -606,6 +618,11 @@ public class OpenAIRequest {
 
         public Builder audio(Map<String, Object> audio) {
             request.setAudio(audio);
+            return this;
+        }
+
+        public Builder promptCacheOptions(Map<String, Object> promptCacheOptions) {
+            request.setPromptCacheOptions(promptCacheOptions);
             return this;
         }
     }

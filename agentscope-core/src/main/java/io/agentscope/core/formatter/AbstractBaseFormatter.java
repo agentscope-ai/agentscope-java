@@ -121,9 +121,33 @@ public abstract class AbstractBaseFormatter<TReq, TResp, TParams>
                 metadata.put(MessageMetadataKeys.CACHE_CONTROL, false);
                 prefix = message.withMetadata(metadata);
             }
+            var breakpoints = PromptCacheMetadata.resolveBreakpointBlocks(message);
+            boolean hasBreakpointMetadata =
+                    message.getMetadata() != null
+                            && message.getMetadata()
+                                    .containsKey(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS);
+            List<ContentBlock> content = message.getContent();
+            int blockIndex = -1;
             for (int i = 0; i < results.size(); i++) {
+                ToolResultBlock result = results.get(i);
+                for (int c = blockIndex + 1; c < content.size(); c++) {
+                    if (content.get(c) == result) {
+                        blockIndex = c;
+                        break;
+                    }
+                }
                 Msg source = i == results.size() - 1 ? message : prefix;
-                expanded.add(source.withContent(List.of(results.get(i))));
+                Msg part = source.withContent(List.of(result));
+                if (hasBreakpointMetadata) {
+                    var metadata = new HashMap<>(part.getMetadata());
+                    if (breakpoints.contains(blockIndex)) {
+                        metadata.put(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS, List.of(0));
+                    } else {
+                        metadata.remove(MessageMetadataKeys.CACHE_BREAKPOINT_BLOCKS);
+                    }
+                    part = part.withMetadata(metadata);
+                }
+                expanded.add(part);
             }
         }
         return expanded == null ? messages : expanded;

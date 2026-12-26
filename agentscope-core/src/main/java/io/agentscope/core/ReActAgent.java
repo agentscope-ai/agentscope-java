@@ -2454,6 +2454,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         int totalOutput = 0;
         int totalCached = 0;
         int totalCacheCreation = 0;
+        int totalCacheCreation5m = 0;
+        int totalCacheCreation1h = 0;
         int totalReasoning = 0;
         int totalToolUsePrompt = 0;
         double totalTime = 0;
@@ -2467,6 +2469,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     totalOutput += usage.getOutputTokens();
                     totalCached += usage.getCachedTokens();
                     totalCacheCreation += usage.getCacheCreationTokens();
+                    totalCacheCreation5m += usage.getCacheCreation5mTokens();
+                    totalCacheCreation1h += usage.getCacheCreation1hTokens();
                     totalReasoning += usage.getReasoningTokens();
                     totalToolUsePrompt += usage.getToolUsePromptTokens();
                     totalTime += usage.getTime();
@@ -2479,6 +2483,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                         .outputTokens(totalOutput)
                         .cachedTokens(totalCached)
                         .cacheCreationTokens(totalCacheCreation)
+                        .cacheCreation5mTokens(totalCacheCreation5m)
+                        .cacheCreation1hTokens(totalCacheCreation1h)
                         .reasoningTokens(totalReasoning)
                         .toolUsePromptTokens(totalToolUsePrompt)
                         .time(totalTime)
