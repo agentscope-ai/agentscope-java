@@ -490,7 +490,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                         }
                     }
                     // On a divergent request, only the matched receipt may change in history.
-                    List<Msg> view = batch.failIfUncommittable(conversation);
+                    List<Msg> view = batch.failProjectedIfUncommittable(conversation);
                     List<Msg> durable = batch.failIfUncommittable(canonical);
                     // Cap before the shared compactor decides what to preserve or summarize.
                     return ContextImageOffloader.cap(view, effective.getMaxImages(), filesystem, rc)

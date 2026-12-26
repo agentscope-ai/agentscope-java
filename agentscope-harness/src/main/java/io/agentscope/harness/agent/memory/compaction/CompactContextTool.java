@@ -115,7 +115,9 @@ public final class CompactContextTool {
         // Keep the assistant, all results and any trailing notifications together.
         int start(List<Msg> messages) {
             for (int i = messages.size() - 1; i >= 0; i--) {
-                if (assistantId.equals(messages.get(i).getId())) return i;
+                Msg message = messages.get(i);
+                if (message.getRole() == MsgRole.ASSISTANT && assistantId.equals(message.getId()))
+                    return i;
             }
             return messages.size();
         }
@@ -134,22 +136,41 @@ public final class CompactContextTool {
                     "compressed before_messages=" + before + " after_messages=" + messages.size());
         }
 
-        /** Resolve the same canonical receipts independently in each view without copying edits. */
+        /** Request middleware may regroup results into new TOOL messages. Rebind only within
+         * the canonical assistant's contiguous result batch, before any subsequent user input. */
+        public List<Msg> failProjectedIfUncommittable(List<Msg> messages) {
+            if (this == NONE || proactive) return messages;
+            int assistant = start(messages);
+            if (assistant == messages.size()) return messages;
+            int end = assistant + 1;
+            while (end < messages.size() && messages.get(end).getRole() == MsgRole.TOOL) end++;
+            Batch projected = currentBatch(messages.subList(assistant, end), false);
+            if (projected == NONE) return messages;
+            return projected.finish(messages, "failed", receipts.keySet());
+        }
+
+        /** Persist only the canonical receipts, never the request projection. */
         public List<Msg> failIfUncommittable(List<Msg> messages) {
             return this == NONE || proactive ? messages : finish(messages, "failed");
         }
 
         List<Msg> finish(List<Msg> messages, String status) {
+            return finish(messages, status, receipts.keySet());
+        }
+
+        private List<Msg> finish(
+                List<Msg> messages, String status, java.util.Set<String> canonicalCalls) {
             List<Msg> updated = new ArrayList<>(messages);
-            for (int i = 0; i < messages.size(); i++) {
+            for (int i = start(messages) + 1; i < messages.size(); i++) {
                 Msg message = messages.get(i);
-                if (message.getRole() != MsgRole.TOOL || !receipts.containsValue(message.getId()))
-                    continue;
+                if (message.getRole() != MsgRole.TOOL) break;
+                if (!receipts.containsValue(message.getId())) continue;
                 List<ContentBlock> blocks = new ArrayList<>(message.getContent());
                 for (int j = 0; j < blocks.size(); j++) {
                     if (!pending(blocks.get(j))) continue;
                     ToolResultBlock result = (ToolResultBlock) blocks.get(j);
                     if (result.getId() == null
+                            || !canonicalCalls.contains(result.getId())
                             || !message.getId().equals(receipts.get(result.getId()))) continue;
                     blocks.set(
                             j,

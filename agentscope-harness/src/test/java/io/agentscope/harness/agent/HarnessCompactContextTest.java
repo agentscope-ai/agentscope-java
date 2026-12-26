@@ -32,6 +32,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ReasoningInput;
@@ -182,7 +183,7 @@ public class HarnessCompactContextTest {
         }
     }
 
-    private static MiddlewareBase editRequest() {
+    private static MiddlewareBase editRequest(String projection) {
         return new MiddlewareBase() {
             @Override
             public Set<ExtensionPoint> activePoints() {
@@ -196,6 +197,36 @@ public class HarnessCompactContextTest {
                     ReasoningInput input,
                     Function<ReasoningInput, Flux<AgentEvent>> next) {
                 if (results(input.messages()).isEmpty()) return next.apply(input);
+                if (!projection.equals("metadata")) {
+                    var messages = input.messages();
+                    int start = messages.size();
+                    while (start > 0 && messages.get(start - 1).getRole() == MsgRole.TOOL) start--;
+                    if (start == messages.size()) return next.apply(input);
+                    var projected = new java.util.ArrayList<>(messages.subList(0, start));
+                    var batch = results(messages.subList(start, messages.size()));
+                    if (projection.equals("merged")) projected.add(new ToolResultMessage(batch));
+                    else {
+                        // An earlier complete exchange can reuse the same call ID in a valid view.
+                        var call =
+                                ToolUseBlock.builder()
+                                        .id("compact")
+                                        .name("compact_context")
+                                        .input(Map.of())
+                                        .build();
+                        int beforeUser = projected.size() - 2;
+                        projected.add(
+                                beforeUser,
+                                Msg.builder().role(MsgRole.ASSISTANT).content(call).build());
+                        projected.add(
+                                beforeUser + 1,
+                                new ToolResultMessage(
+                                        "compact", "compact_context", "pending: compact_context"));
+                        for (int i = batch.size() - 1; i >= 0; i--)
+                            projected.add(new ToolResultMessage(batch.get(i)));
+                    }
+                    return next.apply(
+                            new ReasoningInput(projected, input.tools(), input.options()));
+                }
                 var edited =
                         input.messages().stream()
                                 .map(
@@ -208,6 +239,59 @@ public class HarnessCompactContextTest {
                 return next.apply(new ReasoningInput(edited, input.tools(), input.options()));
             }
         };
+    }
+
+    @ParameterizedTest
+    @CsvSource({"merged,true", "merged,false", "reordered,true", "reordered,false"})
+    void settlesRegroupedResultsOnlyForCurrentAssistant(String projection, boolean journal) {
+        var model = new Script();
+        var toolkit = new Toolkit();
+        toolkit.registerTool(this);
+        var store = new InMemoryAgentStateStore();
+        var ctx = RuntimeContext.builder().sessionId("projected").build();
+        var history = new java.util.ArrayList<Msg>();
+        var user = message(MsgRole.USER, "continue");
+        history.add(user);
+        try (var agent =
+                builder(model)
+                        .toolkit(toolkit)
+                        .journalEnabled(journal)
+                        .stateStore(store)
+                        .disableMemoryHooks()
+                        .middleware(editRequest(projection))
+                        .compaction(CompactionConfig.builder().enableCompactContext(0.2).build())
+                        .build()) {
+            agent.call(history, ctx).block(Duration.ofSeconds(20));
+            var next = model.inputs.get(1);
+            var saved =
+                    journal
+                            ? ThreadCheckpoints.exportState(agent.threadJournal(ctx)).getContext()
+                            : store.get(null, "projected", "agent_state", AgentState.class)
+                                    .orElseThrow()
+                                    .getContext();
+            if (journal) {
+                var raw = ThreadHistory.transcript(agent.threadJournal(ctx)).messages();
+                assertEquals("pending: compact_context", output(afterUser(raw, user), "compact"));
+            }
+            var current = afterUser(next, user);
+            var durable = afterUser(saved, user);
+            assertEquals(2, durable.stream().filter(m -> m.getRole() == MsgRole.TOOL).count());
+            assertEquals(
+                    projection.equals("merged") ? 1 : 2,
+                    current.stream().filter(m -> m.getRole() == MsgRole.TOOL).count());
+            assertEquals("failed", output(durable, "compact"));
+            assertEquals("failed", output(current, "compact"));
+            assertEquals("sibling result", output(current, "sibling"));
+            assertEquals(result(durable, "sibling"), result(current, "sibling"));
+            if (projection.equals("reordered")) {
+                assertEquals("pending: compact_context", output(next, "compact"));
+                assertEquals(2, results(saved).size());
+            }
+        }
+    }
+
+    private static List<Msg> afterUser(List<Msg> messages, Msg user) {
+        return messages.stream().dropWhile(m -> !user.getId().equals(m.getId())).skip(1).toList();
     }
 
     @ParameterizedTest
@@ -253,7 +337,7 @@ public class HarnessCompactContextTest {
             toolkit.registerTool(new BackgroundProbe(bus));
         } else {
             toolkit.registerTool(this);
-            if (!limit) builder.middleware(editRequest());
+            if (!limit) builder.middleware(editRequest("metadata"));
         }
         try (var agent = builder.toolkit(toolkit).build()) {
             var history =
