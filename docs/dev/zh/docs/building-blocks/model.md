@@ -345,7 +345,43 @@ DashScopeChatModel model =
                 .build();
 ```
 
-设置 `preserveThinking(true)` 可在多轮对话中回放模型此前的思考过程：历史 每条 assistant 消息中非空的 `ThinkingBlock` 会按原顺序拼接，不额外添加分隔符，并通过 `reasoning_content` 字段回传，并在请求参数中设置 `preserve_thinking`。仅对官方文档声明支持接收思考历史的模型开启（如 `qwen4-max`、`qwen3.8-max`，这些模型在 API 侧默认要求完整回传思考内容）。回放的思考内容计入输入 Token 并计费。不要与 `thinking_display=summarized`（可通过 additional body params 设置）组合使用：加密思考密文不会被保留，回放摘要会违反 API 契约。默认不回放思考历史，也不显式下发 `preserve_thinking`，服务端默认值仍取决于具体模型；仅作用于默认的 `DashScopeChatFormatter`。
+设置 `preserveThinking(true)` 可在多轮对话中回放模型此前的思考过程：历史每条 assistant 消息中非空的 `ThinkingBlock` 会按原顺序拼接，不额外添加分隔符，并通过 `reasoning_content` 字段回传，并在请求参数中设置 `preserve_thinking`。仅对官方文档声明支持接收思考历史的模型开启（如 `qwen4-max`、`qwen3.8-max`，这些模型在 API 侧默认要求完整回传思考内容）。回放的思考内容计入输入 Token 并计费。默认不回放思考历史，也不显式下发 `preserve_thinking`，服务端默认值仍取决于具体模型；仅作用于默认的 `DashScopeChatFormatter`（或显式传入 `new DashScopeChatFormatter(true)`）。
+
+对于 `qwen4-max` 的摘要思考模式（通过 `additionalBodyParam` 设置 `thinking_display="summarized"`），DashScope 会在 `reasoning_content` 中返回可读摘要，并返回一段不透明的 `encrypted_content` 密文：
+
+- **读取位置**：摘要仍位于 `ThinkingBlock.getThinking()`；密文原样保存在同一 `ThinkingBlock.getMetadata()` 的 `"dashscope.encrypted_content"` 键下（常量 `DashScopeMessage.ENCRYPTED_CONTENT_METADATA_KEY`）。即使关闭 `preserveThinking`，或密文通过不含摘要的独立 SSE 帧返回，接收端也会保留它；密文不会进入 `TextBlock` 或工具参数。
+- **持久化与敏感风险**：`"dashscope.encrypted_content"` 会随消息一起被序列化持久化。请将其视为敏感的不透明状态：不要记录日志、打印、解析、裁剪（trim）或重新编码，仅在可信会话内、面向同一服务端点复用。
+- **回放条件**：仅当单智能体 `qwen4-max` 请求使用支持回放的 `DashScopeChatFormatter`，builder 显式设置 `preserveThinking(true)`、`enableThinking` 未显式设为 `false`，且最终生效的请求参数满足布尔值 `enable_thinking=true`、`preserve_thinking=true` 与 `thinking_display="summarized"` 时，才会把每条历史 assistant 消息各自的密文原样放回其 `encrypted_content` 字段。若通过 `additionalBodyParams` 将 `enable_thinking` 或 `preserve_thinking` 覆盖为 `false`（或非布尔值）、缺少或改变 `thinking_display`、显式传入默认的 `new DashScopeChatFormatter()`、使用 `DashScopeMultiAgentFormatter`，或切换到其他模型，都不会自动发送密文。此前未保存 `"dashscope.encrypted_content"` 的旧历史无法补出原始加密思考。
+
+```java
+import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.extensions.model.dashscope.DashScopeChatModel;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
+
+DashScopeChatModel qwen4 =
+        DashScopeChatModel.builder()
+                .apiKey(System.getenv("DASHSCOPE_API_KEY"))
+                .modelName("qwen4-max")
+                .stream(true)
+                .enableThinking(true)
+                .preserveThinking(true)
+                .defaultOptions(
+                        GenerateOptions.builder()
+                                .additionalBodyParam("thinking_display", "summarized")
+                                .build())
+                .build();
+
+// 读取摘要并检查密文是否存在（不要打印密文内容）：
+ThinkingBlock thinking = assistantMsg.getFirstContentBlock(ThinkingBlock.class);
+String summary = thinking != null ? thinking.getThinking() : "";
+boolean hasEncryptedState =
+        thinking != null
+                && thinking.getMetadata() != null
+                && thinking.getMetadata().get(DashScopeMessage.ENCRYPTED_CONTENT_METADATA_KEY)
+                        instanceof String s
+                && !s.isEmpty();
+```
 
 </Tab>
 

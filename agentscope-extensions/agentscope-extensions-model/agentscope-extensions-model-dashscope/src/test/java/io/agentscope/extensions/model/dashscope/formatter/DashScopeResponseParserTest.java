@@ -557,4 +557,148 @@ class DashScopeResponseParserTest {
         assertEquals("call_abc", toolCalls.get(0).getId());
         assertEquals("get_weather", toolCalls.get(0).getName());
     }
+
+    @Test
+    void testParseResponseWithSummaryAndEncryptedContent() {
+        String json =
+                """
+                {
+                  "request_id": "req-enc-both",
+                  "output": {
+                    "choices": [
+                      {
+                        "message": {
+                          "role": "assistant",
+                          "reasoning_content": "Summary",
+                          "encrypted_content": " T+/1== ",
+                          "content": [{"text": "Answer"}]
+                        },
+                        "finish_reason": "stop"
+                      }
+                    ]
+                  }
+                }
+                """;
+        DashScopeResponse response =
+                JsonUtils.getJsonCodec().fromJson(json, DashScopeResponse.class);
+
+        ChatResponse chatResponse = parser.parseResponse(response, startTime);
+
+        assertEquals(2, chatResponse.getContent().size());
+        ThinkingBlock thinking = (ThinkingBlock) chatResponse.getContent().get(0);
+        assertEquals("Summary", thinking.getThinking());
+        assertNotNull(thinking.getMetadata());
+        assertEquals(" T+/1== ", thinking.getMetadata().get("dashscope.encrypted_content"));
+        TextBlock text = (TextBlock) chatResponse.getContent().get(1);
+        assertEquals("Answer", text.getText());
+    }
+
+    @Test
+    void testParseResponseWithEncryptedContentOnly() {
+        String json =
+                """
+                {
+                  "request_id": "req-enc-only",
+                  "output": {
+                    "choices": [
+                      {
+                        "message": {
+                          "role": "assistant",
+                          "encrypted_content": "T+/only=="
+                        }
+                      }
+                    ]
+                  }
+                }
+                """;
+        DashScopeResponse response =
+                JsonUtils.getJsonCodec().fromJson(json, DashScopeResponse.class);
+
+        ChatResponse chatResponse = parser.parseResponse(response, startTime);
+
+        assertEquals(1, chatResponse.getContent().size());
+        assertTrue(chatResponse.getContent().get(0) instanceof ThinkingBlock);
+        ThinkingBlock thinking = (ThinkingBlock) chatResponse.getContent().get(0);
+        assertEquals("", thinking.getThinking());
+        assertNotNull(thinking.getMetadata());
+        assertEquals("T+/only==", thinking.getMetadata().get("dashscope.encrypted_content"));
+    }
+
+    @Test
+    void testParseResponseWithEncryptedContentAndToolCallWithoutSummary() {
+        String json =
+                """
+                {
+                  "request_id": "req-enc-tool",
+                  "output": {
+                    "choices": [
+                      {
+                        "message": {
+                          "role": "assistant",
+                          "encrypted_content": "T+/tool==",
+                          "tool_calls": [
+                            {
+                              "id": "call_1",
+                              "type": "function",
+                              "function": {
+                                "name": "lookup",
+                                "arguments": "{\\"q\\":\\"x\\"}"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                }
+                """;
+        DashScopeResponse response =
+                JsonUtils.getJsonCodec().fromJson(json, DashScopeResponse.class);
+
+        ChatResponse chatResponse = parser.parseResponse(response, startTime);
+
+        assertEquals(2, chatResponse.getContent().size());
+        ThinkingBlock thinking = (ThinkingBlock) chatResponse.getContent().get(0);
+        assertEquals("", thinking.getThinking());
+        assertNotNull(thinking.getMetadata());
+        assertEquals("T+/tool==", thinking.getMetadata().get("dashscope.encrypted_content"));
+        ToolUseBlock toolUse = (ToolUseBlock) chatResponse.getContent().get(1);
+        assertEquals("call_1", toolUse.getId());
+        assertEquals("lookup", toolUse.getName());
+        assertEquals("{\"q\":\"x\"}", toolUse.getContent());
+    }
+
+    @Test
+    void testParseResponseIgnoresMissingNullAndEmptyEncryptedContent() {
+        String[] payloads = {
+            """
+            {"request_id":"r1","output":{"choices":[{"message":{"role":"assistant","reasoning_content":"S","content":"A"}}]}}
+            """,
+            """
+            {"request_id":"r2","output":{"choices":[{"message":{"role":"assistant","reasoning_content":"S","encrypted_content":null,"content":"A"}}]}}
+            """,
+            """
+            {"request_id":"r3","output":{"choices":[{"message":{"role":"assistant","reasoning_content":"S","encrypted_content":"","content":"A"}}]}}
+            """,
+            """
+            {"request_id":"r4","output":{"choices":[{"message":{"role":"assistant","encrypted_content":"","content":"A"}}]}}
+            """
+        };
+        for (int i = 0; i < payloads.length; i++) {
+            DashScopeResponse response =
+                    JsonUtils.getJsonCodec().fromJson(payloads[i], DashScopeResponse.class);
+            ChatResponse chatResponse = parser.parseResponse(response, startTime);
+            if (i < 3) {
+                assertEquals(2, chatResponse.getContent().size());
+                ThinkingBlock thinking = (ThinkingBlock) chatResponse.getContent().get(0);
+                assertEquals("S", thinking.getThinking());
+                assertNull(thinking.getMetadata());
+                assertEquals("A", ((TextBlock) chatResponse.getContent().get(1)).getText());
+            } else {
+                assertEquals(1, chatResponse.getContent().size());
+                assertTrue(chatResponse.getContent().get(0) instanceof TextBlock);
+                assertEquals("A", ((TextBlock) chatResponse.getContent().get(0)).getText());
+            }
+        }
+    }
 }

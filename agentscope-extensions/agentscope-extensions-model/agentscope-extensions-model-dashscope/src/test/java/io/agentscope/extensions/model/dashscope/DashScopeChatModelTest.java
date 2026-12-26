@@ -24,10 +24,14 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.agent.accumulator.ReasoningContext;
+import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelException;
@@ -36,6 +40,7 @@ import io.agentscope.core.model.test.ModelTestUtils;
 import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeParameters;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeRequest;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeSearchOptions;
@@ -47,8 +52,10 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -452,6 +459,997 @@ class DashScopeChatModelTest {
         assertEquals(
                 "Because 6*7.",
                 root.path("input").path("messages").get(1).path("reasoning_content").asText());
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName(
+            "SSE summary deltas, standalone encrypted frames, tool calls, and usage aggregate"
+                    + " cleanly")
+    void testStreamAggregatesSummarizedThinkingAndLastEncryptedContent() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        String sse =
+                "data:"
+                    + " {\"request_id\":\"r-sse\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"reasoning_content\":\"甲\"}}]}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"r-sse\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"reasoning_content\":\"乙\"}}]}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"r-sse\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"encrypted_content\":\"T+/1==\"}}]}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"r-sse\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"encrypted_content\":\"T+/1==\"}}]}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"r-sse\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"encrypted_content\":\""
+                    + " T+/2== \"}}]}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"r-sse\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"答案\"}],\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"r-sse\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"type\":\"function\",\"function\":{\"arguments\":\"\\\"SF\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]},\"usage\":{\"input_tokens\":12,\"output_tokens\":7,\"output_tokens_details\":{\"reasoning_tokens\":3}}}\n\n";
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody(sse)
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        DashScopeChatModel qwen4Model =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen4-max")
+                        .baseUrl(server.url("/").toString().replaceAll("/$", ""))
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .enableThinking(true)
+                        .preserveThinking(false)
+                        .build();
+
+        List<ChatResponse> chunks =
+                qwen4Model
+                        .doStream(
+                                testMessages(),
+                                List.of(),
+                                GenerateOptions.builder()
+                                        .additionalBodyParam("thinking_display", "summarized")
+                                        .build())
+                        .collectList()
+                        .block();
+        assertNotNull(chunks);
+
+        ReasoningContext context = new ReasoningContext("assistant");
+        for (ChatResponse chunk : chunks) {
+            context.processChunk(chunk);
+        }
+        Msg aggregated = context.buildFinalMessage();
+        assertNotNull(aggregated);
+        List<ThinkingBlock> thinkingBlocks = aggregated.getContentBlocks(ThinkingBlock.class);
+        assertEquals(1, thinkingBlocks.size());
+        assertEquals("甲乙", thinkingBlocks.get(0).getThinking());
+        assertEquals(
+                " T+/2== ",
+                thinkingBlocks
+                        .get(0)
+                        .getMetadata()
+                        .get(DashScopeMessage.ENCRYPTED_CONTENT_METADATA_KEY));
+        assertEquals("答案", aggregated.getFirstContentBlock(TextBlock.class).getText());
+        List<ToolUseBlock> toolCalls = aggregated.getContentBlocks(ToolUseBlock.class);
+        assertEquals(1, toolCalls.size());
+        assertEquals("call_1", toolCalls.get(0).getId());
+        assertEquals("lookup", toolCalls.get(0).getName());
+        assertEquals("{\"city\":\"SF\"}", toolCalls.get(0).getContent());
+        assertEquals(12, context.getChatUsage().getInputTokens());
+        assertEquals(7, context.getChatUsage().getOutputTokens());
+        assertEquals(3, context.getChatUsage().getReasoningTokens());
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName("SSE encrypted-only frame without summary is received even when replay is off")
+    void testStreamReceivesEncryptedOnlyBlockWhenReplayDisabled() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        String sse =
+                "data:"
+                    + " {\"request_id\":\"r-only\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"encrypted_content\":\"T+/only==\"}}]}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"r-only\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]},\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}\n\n";
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody(sse)
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        DashScopeChatModel qwen4Model =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen4-max")
+                        .baseUrl(server.url("/").toString().replaceAll("/$", ""))
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .enableThinking(true)
+                        .build();
+
+        List<ChatResponse> chunks =
+                qwen4Model
+                        .doStream(testMessages(), List.of(), GenerateOptions.builder().build())
+                        .collectList()
+                        .block();
+        assertNotNull(chunks);
+
+        ReasoningContext context = new ReasoningContext("assistant");
+        for (ChatResponse chunk : chunks) {
+            context.processChunk(chunk);
+        }
+        Msg aggregated = context.buildFinalMessage();
+        assertNotNull(aggregated);
+        List<ThinkingBlock> thinkingBlocks = aggregated.getContentBlocks(ThinkingBlock.class);
+        assertEquals(1, thinkingBlocks.size());
+        assertEquals("", thinkingBlocks.get(0).getThinking());
+        assertEquals(
+                "T+/only==",
+                thinkingBlocks
+                        .get(0)
+                        .getMetadata()
+                        .get(DashScopeMessage.ENCRYPTED_CONTENT_METADATA_KEY));
+        ToolUseBlock toolCall = aggregated.getFirstContentBlock(ToolUseBlock.class);
+        assertEquals("call_2", toolCall.getId());
+        assertEquals("ping", toolCall.getName());
+        assertEquals("{}", toolCall.getContent());
+        assertEquals(5, context.getChatUsage().getInputTokens());
+        assertEquals(2, context.getChatUsage().getOutputTokens());
+
+        server.shutdown();
+    }
+
+    private Msg assistantHistoryWithEncrypted(String summary, String encrypted, String text) {
+        return Msg.builder()
+                .role(MsgRole.ASSISTANT)
+                .content(
+                        List.of(
+                                ThinkingBlock.builder()
+                                        .thinking(summary)
+                                        .metadata(
+                                                Map.of(
+                                                        DashScopeMessage
+                                                                .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                        encrypted))
+                                        .build(),
+                                TextBlock.builder().text(text).build()))
+                .build();
+    }
+
+    private void enqueueEmptySse(MockWebServer server) {
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody("data: {\"request_id\":\"test\",\"output\":{\"choices\":[]}}\n\n")
+                        .setHeader("Content-Type", "text/event-stream"));
+    }
+
+    private void assertNoEncryptedContentAnywhere(
+            com.fasterxml.jackson.databind.JsonNode root, String... forbiddenMarkers) {
+        com.fasterxml.jackson.databind.JsonNode messages = root.path("input").path("messages");
+        assertTrue(messages.isArray() && !messages.isEmpty(), root.toString());
+        boolean sawAssistant = false;
+        for (com.fasterxml.jackson.databind.JsonNode message : messages) {
+            if ("assistant".equals(message.path("role").asText())) {
+                sawAssistant = true;
+            }
+            assertFalse(message.has("encrypted_content"), root.toString());
+        }
+        assertTrue(sawAssistant, "expected at least one assistant message in " + root);
+        String serialized = root.toString();
+        for (String marker : forbiddenMarkers) {
+            assertFalse(serialized.contains(marker), "unexpected ciphertext leak in " + serialized);
+        }
+    }
+
+    private static int countOccurrences(String text, String token) {
+        int count = 0;
+        int index = 0;
+        while ((index = text.indexOf(token, index)) >= 0) {
+            count++;
+            index += token.length();
+        }
+        return count;
+    }
+
+    @Test
+    @DisplayName("Encrypted content replay stays disabled unless all request-level gates pass")
+    void testEncryptedContentReplayGatedByFinalRequestParameters() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        String baseUrl = server.url("/").toString().replaceAll("/$", "");
+        List<Msg> history =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("q1").build())
+                                .build(),
+                        assistantHistoryWithEncrypted("S", "T+/gate==", "A"),
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("q2").build())
+                                .build());
+        GenerateOptions summarized =
+                GenerateOptions.builder()
+                        .additionalBodyParam("thinking_display", "summarized")
+                        .build();
+        GenerateOptions summarizedAndOverrideTrue =
+                GenerateOptions.builder()
+                        .additionalBodyParam("thinking_display", "summarized")
+                        .additionalBodyParam("enable_thinking", true)
+                        .additionalBodyParam("preserve_thinking", true)
+                        .build();
+
+        // 1. Default preserveThinking (null) even with additionalBodyParams trying to enable it
+        enqueueEmptySse(server);
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen4-max")
+                .baseUrl(baseUrl)
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(true)
+                .build()
+                .doStream(history, List.of(), summarizedAndOverrideTrue)
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        // 2. Builder preserveThinking(false) even with additionalBodyParams trying to enable it
+        enqueueEmptySse(server);
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen4-max")
+                .baseUrl(baseUrl)
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(true)
+                .preserveThinking(false)
+                .build()
+                .doStream(history, List.of(), summarizedAndOverrideTrue)
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        // 3. Explicit default formatter (preserveThinking=false)
+        enqueueEmptySse(server);
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen4-max")
+                .baseUrl(baseUrl)
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(true)
+                .preserveThinking(true)
+                .formatter(new DashScopeChatFormatter())
+                .build()
+                .doStream(history, List.of(), summarizedAndOverrideTrue)
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        // 3b. Disabled formatter subclass delegating to a replay-enabled formatter (P2-1)
+        DashScopeChatFormatter disabledDelegatingFormatter =
+                new DashScopeChatFormatter() {
+                    private final DashScopeChatFormatter delegate =
+                            new DashScopeChatFormatter(true);
+
+                    @Override
+                    public List<DashScopeMessage> formatMultiModal(
+                            List<Msg> messages, GenerateOptions options) {
+                        return delegate.formatMultiModal(messages, options);
+                    }
+                };
+        enqueueEmptySse(server);
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen4-max")
+                .baseUrl(baseUrl)
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(true)
+                .preserveThinking(true)
+                .formatter(disabledDelegatingFormatter)
+                .build()
+                .doStream(history, List.of(), summarized)
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        // 3c. Replay-enabled formatter subclass rewriting request.model to another model (P1-1)
+        DashScopeChatFormatter modelRewritingFormatter =
+                new DashScopeChatFormatter(true) {
+                    @Override
+                    public DashScopeRequest buildRequest(
+                            String model,
+                            List<DashScopeMessage> messages,
+                            boolean stream,
+                            GenerateOptions options,
+                            GenerateOptions defaultOptions,
+                            List<ToolSchema> tools,
+                            io.agentscope.core.model.ToolChoice toolChoice) {
+                        DashScopeRequest req =
+                                super.buildRequest(
+                                        model,
+                                        messages,
+                                        stream,
+                                        options,
+                                        defaultOptions,
+                                        tools,
+                                        toolChoice);
+                        req.setModel("qwen-plus");
+                        return req;
+                    }
+                };
+        enqueueEmptySse(server);
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen4-max")
+                .baseUrl(baseUrl)
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(true)
+                .preserveThinking(true)
+                .formatter(modelRewritingFormatter)
+                .build()
+                .doStream(history, List.of(), summarized)
+                .blockLast();
+        com.fasterxml.jackson.databind.JsonNode rewrittenReq = captureRequestBody(server);
+        assertEquals("qwen-plus", rewrittenReq.path("model").asText(), rewrittenReq.toString());
+        assertNoEncryptedContentAnywhere(rewrittenReq, "T+/gate==");
+
+        // 3d. Builder preserveThinking(null/false) paired with explicit
+        // DashScopeChatFormatter(true)
+        for (Boolean builderFlag : new Boolean[] {null, Boolean.FALSE}) {
+            enqueueEmptySse(server);
+            DashScopeChatModel.builder()
+                    .apiKey(mockApiKey)
+                    .modelName("qwen4-max")
+                    .baseUrl(baseUrl)
+                    .httpTransport(OkHttpTransport.builder().build())
+                    .enableThinking(true)
+                    .preserveThinking(builderFlag)
+                    .formatter(new DashScopeChatFormatter(true))
+                    .build()
+                    .doStream(history, List.of(), summarizedAndOverrideTrue)
+                    .blockLast();
+            com.fasterxml.jackson.databind.JsonNode req = captureRequestBody(server);
+            assertEquals(
+                    "S",
+                    req.path("input").path("messages").get(1).path("reasoning_content").asText());
+            assertNoEncryptedContentAnywhere(req, "T+/gate==");
+        }
+
+        // 4. Builder enableThinking(false) even with additionalBodyParam enable_thinking=true
+        enqueueEmptySse(server);
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen4-max")
+                .baseUrl(baseUrl)
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(false)
+                .preserveThinking(true)
+                .build()
+                .doStream(history, List.of(), summarizedAndOverrideTrue)
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        // 5. Missing effective enable_thinking
+        enqueueEmptySse(server);
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen4-max")
+                .baseUrl(baseUrl)
+                .httpTransport(OkHttpTransport.builder().build())
+                .preserveThinking(true)
+                .build()
+                .doStream(history, List.of(), summarized)
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        DashScopeChatModel enabledModel =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen4-max")
+                        .baseUrl(baseUrl)
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .enableThinking(true)
+                        .preserveThinking(true)
+                        .build();
+
+        // 6. additionalBodyParams overrides enable_thinking=false
+        enqueueEmptySse(server);
+        enabledModel
+                .doStream(
+                        history,
+                        List.of(),
+                        GenerateOptions.builder()
+                                .additionalBodyParam("thinking_display", "summarized")
+                                .additionalBodyParam("enable_thinking", false)
+                                .build())
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        // 7. additionalBodyParams overrides preserve_thinking=false
+        enqueueEmptySse(server);
+        enabledModel
+                .doStream(
+                        history,
+                        List.of(),
+                        GenerateOptions.builder()
+                                .additionalBodyParam("thinking_display", "summarized")
+                                .additionalBodyParam("preserve_thinking", false)
+                                .build())
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        // 7b. additionalBodyParams overrides enable_thinking/preserve_thinking/thinking_display to
+        // null
+        for (String overriddenKey :
+                List.of("enable_thinking", "preserve_thinking", "thinking_display")) {
+            Map<String, Object> overrideParams = new HashMap<>();
+            overrideParams.put("thinking_display", "summarized");
+            overrideParams.put(overriddenKey, null);
+            enqueueEmptySse(server);
+            enabledModel
+                    .doStream(
+                            history,
+                            List.of(),
+                            GenerateOptions.builder().additionalBodyParams(overrideParams).build())
+                    .blockLast();
+            assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+        }
+
+        // 8. Non-boolean enable_thinking / preserve_thinking strings
+        enqueueEmptySse(server);
+        enabledModel
+                .doStream(
+                        history,
+                        List.of(),
+                        GenerateOptions.builder()
+                                .additionalBodyParam("thinking_display", "summarized")
+                                .additionalBodyParam("enable_thinking", "true")
+                                .build())
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        enqueueEmptySse(server);
+        enabledModel
+                .doStream(
+                        history,
+                        List.of(),
+                        GenerateOptions.builder()
+                                .additionalBodyParam("thinking_display", "summarized")
+                                .additionalBodyParam("preserve_thinking", "true")
+                                .build())
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        // 9. Missing or non-summarized thinking_display
+        enqueueEmptySse(server);
+        enabledModel.doStream(history, List.of(), GenerateOptions.builder().build()).blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        enqueueEmptySse(server);
+        enabledModel
+                .doStream(
+                        history,
+                        List.of(),
+                        GenerateOptions.builder()
+                                .additionalBodyParam("thinking_display", "full")
+                                .build())
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+
+        // 10. Other models including dated snapshot (exact match only, no alias inference)
+        for (String otherModel : List.of("qwen-plus", "qwen3.8-max", "qwen4-max-2026-11-01")) {
+            enqueueEmptySse(server);
+            DashScopeChatModel.builder()
+                    .apiKey(mockApiKey)
+                    .modelName(otherModel)
+                    .baseUrl(baseUrl)
+                    .httpTransport(OkHttpTransport.builder().build())
+                    .enableThinking(true)
+                    .preserveThinking(true)
+                    .build()
+                    .doStream(history, List.of(), summarized)
+                    .blockLast();
+            assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/gate==");
+        }
+
+        // 11. Multi-agent formatter merges history into a user turn and never replays
+        // encrypted_content automatically
+        enqueueEmptySse(server);
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen4-max")
+                .baseUrl(baseUrl)
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(true)
+                .preserveThinking(true)
+                .formatter(new DashScopeMultiAgentFormatter())
+                .build()
+                .doStream(history, List.of(), summarized)
+                .blockLast();
+        com.fasterxml.jackson.databind.JsonNode multiAgentReq = captureRequestBody(server);
+        com.fasterxml.jackson.databind.JsonNode multiAgentMessages =
+                multiAgentReq.path("input").path("messages");
+        assertTrue(
+                multiAgentMessages.isArray() && !multiAgentMessages.isEmpty(),
+                multiAgentReq.toString());
+        for (com.fasterxml.jackson.databind.JsonNode message : multiAgentMessages) {
+            assertFalse(message.has("encrypted_content"), multiAgentReq.toString());
+        }
+        assertFalse(multiAgentReq.toString().contains("T+/gate=="), multiAgentReq.toString());
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName(
+            "Final role check strips encrypted_content rewritten to non-assistant while keeping"
+                    + " other assistants")
+    void testFinalRequestRoleGateClearsRewrittenAssistantEncryptedContent() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        String baseUrl = server.url("/").toString().replaceAll("/$", "");
+        List<Msg> history =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("q1").build())
+                                .build(),
+                        assistantHistoryWithEncrypted("S1", "T+/first==", "A1"),
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("q2").build())
+                                .build(),
+                        assistantHistoryWithEncrypted("S2", "T+/second==", "A2"));
+
+        DashScopeChatFormatter roleRewritingFormatter =
+                new DashScopeChatFormatter(true) {
+                    @Override
+                    public DashScopeRequest buildRequest(
+                            String model,
+                            List<DashScopeMessage> messages,
+                            boolean stream,
+                            GenerateOptions options,
+                            GenerateOptions defaultOptions,
+                            List<ToolSchema> tools,
+                            io.agentscope.core.model.ToolChoice toolChoice) {
+                        DashScopeRequest req =
+                                super.buildRequest(
+                                        model,
+                                        messages,
+                                        stream,
+                                        options,
+                                        defaultOptions,
+                                        tools,
+                                        toolChoice);
+                        for (DashScopeMessage message : req.getInput().getMessages()) {
+                            if ("assistant".equals(message.getRole())) {
+                                message.setRole("user");
+                                break;
+                            }
+                        }
+                        return req;
+                    }
+                };
+
+        enqueueEmptySse(server);
+        DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .modelName("qwen4-max")
+                .baseUrl(baseUrl)
+                .httpTransport(OkHttpTransport.builder().build())
+                .enableThinking(true)
+                .preserveThinking(true)
+                .formatter(roleRewritingFormatter)
+                .build()
+                .doStream(
+                        history,
+                        List.of(),
+                        GenerateOptions.builder()
+                                .additionalBodyParam("thinking_display", "summarized")
+                                .build())
+                .blockLast();
+
+        com.fasterxml.jackson.databind.JsonNode req = captureRequestBody(server);
+        com.fasterxml.jackson.databind.JsonNode messages = req.path("input").path("messages");
+        assertEquals(4, messages.size(), req.toString());
+        assertEquals("user", messages.get(1).path("role").asText());
+        assertFalse(messages.get(1).has("encrypted_content"), req.toString());
+        assertEquals("assistant", messages.get(3).path("role").asText());
+        assertEquals("T+/second==", messages.get(3).path("encrypted_content").asText());
+        assertEquals("S2", messages.get(3).path("reasoning_content").asText());
+        assertFalse(req.toString().contains("T+/first=="), req.toString());
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName(
+            "Two-turn streaming and non-streaming responses survive JSON round-trip and replay per"
+                    + " assistant message without mutating history or defaultOptions")
+    void testTwoTurnEncryptedContentRoundTripAndModelReuse() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        String baseUrl = server.url("/").toString().replaceAll("/$", "");
+
+        String turn1Sse =
+                "data:"
+                    + " {\"request_id\":\"t1\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"reasoning_content\":\"S1\"}}]}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"t1\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"encrypted_content\":\"T+/1==\"}}]}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"t1\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"a\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}}\n\n";
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody(turn1Sse)
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        DashScopeChatModel streamingModel =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen4-max")
+                        .baseUrl(baseUrl)
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .enableThinking(true)
+                        .preserveThinking(true)
+                        .defaultOptions(
+                                GenerateOptions.builder()
+                                        .additionalBodyParam("thinking_display", "summarized")
+                                        .build())
+                        .build();
+
+        List<ChatResponse> turn1Chunks =
+                streamingModel
+                        .doStream(testMessages(), List.of(), GenerateOptions.builder().build())
+                        .collectList()
+                        .block();
+        assertNotNull(turn1Chunks);
+        captureRequestBody(server);
+        ReasoningContext ctx = new ReasoningContext("assistant");
+        turn1Chunks.forEach(ctx::processChunk);
+        Msg turn1Msg = ctx.buildFinalMessage();
+        assertNotNull(turn1Msg);
+
+        // Non-streaming turn matching the design.md payload shape
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody(
+                                "{\"request_id\":\"t2\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"reasoning_content\":\"S\",\"encrypted_content\":\"T+/2==\",\"content\":[{\"text\":\"A\"}]}}]}}")
+                        .setHeader("Content-Type", "application/json"));
+
+        DashScopeChatModel nonStreamingModel =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen4-max")
+                        .baseUrl(baseUrl)
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .stream(false)
+                        .enableThinking(true)
+                        .preserveThinking(true)
+                        .defaultOptions(
+                                GenerateOptions.builder()
+                                        .additionalBodyParam("thinking_display", "summarized")
+                                        .build())
+                        .build();
+
+        ChatResponse turn2Resp =
+                nonStreamingModel
+                        .doStream(testMessages(), List.of(), GenerateOptions.builder().build())
+                        .blockLast();
+        assertNotNull(turn2Resp);
+        captureRequestBody(server);
+        Msg turn2Msg = AssistantMessage.builder().content(turn2Resp.getContent()).build();
+
+        // JSON round-trip both real parsed messages
+        var codec = JsonUtils.getJsonCodec();
+        Msg turn1Restored = codec.fromJson(codec.toJson(turn1Msg), Msg.class);
+        Msg turn2Restored = codec.fromJson(codec.toJson(turn2Msg), Msg.class);
+
+        List<Msg> history =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("u1").build())
+                                .build(),
+                        turn1Restored,
+                        Msg.builder()
+                                .role(MsgRole.TOOL)
+                                .content(
+                                        ToolResultBlock.builder()
+                                                .id("call_1")
+                                                .name("lookup")
+                                                .output(TextBlock.builder().text("result").build())
+                                                .build())
+                                .build(),
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("u2").build())
+                                .build(),
+                        turn2Restored,
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("u3").build())
+                                .build());
+
+        // Call 1: replay enabled via defaultOptions (summarized)
+        enqueueEmptySse(server);
+        streamingModel.doStream(history, List.of(), GenerateOptions.builder().build()).blockLast();
+        com.fasterxml.jackson.databind.JsonNode req1 = captureRequestBody(server);
+        com.fasterxml.jackson.databind.JsonNode enableNode =
+                req1.path("parameters").path("enable_thinking");
+        com.fasterxml.jackson.databind.JsonNode preserveNode =
+                req1.path("parameters").path("preserve_thinking");
+        assertTrue(enableNode.isBoolean() && enableNode.booleanValue(), req1.toString());
+        assertTrue(preserveNode.isBoolean() && preserveNode.booleanValue(), req1.toString());
+        assertEquals(
+                "summarized",
+                req1.path("parameters").path("thinking_display").asText(),
+                req1.toString());
+        String req1Json = req1.toString();
+        assertEquals(1, countOccurrences(req1Json, "T+/1=="), req1Json);
+        assertEquals(1, countOccurrences(req1Json, "T+/2=="), req1Json);
+
+        com.fasterxml.jackson.databind.JsonNode msgs1 = req1.path("input").path("messages");
+        assertEquals(6, msgs1.size(), req1.toString());
+        assertFalse(msgs1.get(0).has("encrypted_content"), req1.toString());
+        assertEquals("assistant", msgs1.get(1).path("role").asText());
+        assertEquals("S1", msgs1.get(1).path("reasoning_content").asText());
+        assertEquals("T+/1==", msgs1.get(1).path("encrypted_content").asText());
+        assertEquals("", msgs1.get(1).path("content").get(0).path("text").asText());
+        assertEquals("call_1", msgs1.get(1).path("tool_calls").get(0).path("id").asText());
+        assertEquals(
+                "{\"q\":\"a\"}",
+                msgs1.get(1).path("tool_calls").get(0).path("function").path("arguments").asText());
+        assertFalse(msgs1.get(2).has("encrypted_content"), req1.toString());
+        assertFalse(msgs1.get(3).has("encrypted_content"), req1.toString());
+        assertEquals("assistant", msgs1.get(4).path("role").asText());
+        assertEquals("S", msgs1.get(4).path("reasoning_content").asText());
+        assertEquals("T+/2==", msgs1.get(4).path("encrypted_content").asText());
+        assertEquals("A", msgs1.get(4).path("content").get(0).path("text").asText());
+        assertFalse(msgs1.get(5).has("encrypted_content"), req1.toString());
+
+        // Call 2: reuse same model with preserve_thinking overridden to false
+        enqueueEmptySse(server);
+        streamingModel
+                .doStream(
+                        history,
+                        List.of(),
+                        GenerateOptions.builder()
+                                .additionalBodyParam("preserve_thinking", false)
+                                .build())
+                .blockLast();
+        assertNoEncryptedContentAnywhere(captureRequestBody(server), "T+/1==", "T+/2==");
+
+        // Call 3: defaultOptions and original history remain untouched
+        enqueueEmptySse(server);
+        streamingModel.doStream(history, List.of(), GenerateOptions.builder().build()).blockLast();
+        com.fasterxml.jackson.databind.JsonNode req3 = captureRequestBody(server);
+        assertEquals(
+                "T+/1==",
+                req3.path("input").path("messages").get(1).path("encrypted_content").asText());
+        assertEquals(
+                "T+/2==",
+                req3.path("input").path("messages").get(4).path("encrypted_content").asText());
+        assertEquals(
+                "T+/1==",
+                turn1Restored
+                        .getFirstContentBlock(ThinkingBlock.class)
+                        .getMetadata()
+                        .get(DashScopeMessage.ENCRYPTED_CONTENT_METADATA_KEY));
+        assertEquals(
+                "T+/2==",
+                turn2Restored
+                        .getFirstContentBlock(ThinkingBlock.class)
+                        .getMetadata()
+                        .get(DashScopeMessage.ENCRYPTED_CONTENT_METADATA_KEY));
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName("EndpointType.TEXT positively replays encrypted_content on qwen4-max")
+    void testExplicitTextEndpointReplaysEncryptedContent() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        String baseUrl = server.url("/").toString().replaceAll("/$", "");
+        enqueueEmptySse(server);
+
+        DashScopeChatModel textModel =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen4-max")
+                        .endpointType(EndpointType.TEXT)
+                        .baseUrl(baseUrl)
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .enableThinking(true)
+                        .preserveThinking(true)
+                        .defaultOptions(
+                                GenerateOptions.builder()
+                                        .additionalBodyParam("thinking_display", "summarized")
+                                        .build())
+                        .build();
+        List<Msg> history =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("u1").build())
+                                .build(),
+                        assistantHistoryWithEncrypted("S", "T+/text==", "A"),
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("u2").build())
+                                .build());
+
+        textModel.doStream(history, List.of(), GenerateOptions.builder().build()).blockLast();
+        com.fasterxml.jackson.databind.JsonNode req = captureRequestBody(server);
+        assertEquals(1, countOccurrences(req.toString(), "T+/text=="), req.toString());
+        assertEquals(
+                "T+/text==",
+                req.path("input").path("messages").get(1).path("encrypted_content").asText());
+        assertEquals(
+                "S", req.path("input").path("messages").get(1).path("reasoning_content").asText());
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName("Encrypted-only message survives JSON round-trip and replays without summary")
+    void testEncryptedOnlyMessageRoundTripsWithoutReasoningContent() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        String baseUrl = server.url("/").toString().replaceAll("/$", "");
+        String sse =
+                "data:"
+                    + " {\"request_id\":\"r-eonly\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"encrypted_content\":\"T+/nosum==\"}}]}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"r-eonly\",\"output\":{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[{\"text\":\"ok\"}]},\"finish_reason\":\"stop\"}]},\"usage\":{\"input_tokens\":4,\"output_tokens\":1}}\n\n"
+                    + "data:"
+                    + " {\"request_id\":\"r-eonly\",\"output\":{\"choices\":[]},\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}\n\n";
+        server.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setBody(sse)
+                        .setHeader("Content-Type", "text/event-stream"));
+
+        DashScopeChatModel qwen4 =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen4-max")
+                        .baseUrl(baseUrl)
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .enableThinking(true)
+                        .preserveThinking(true)
+                        .defaultOptions(
+                                GenerateOptions.builder()
+                                        .additionalBodyParam("thinking_display", "summarized")
+                                        .build())
+                        .build();
+
+        List<ChatResponse> chunks =
+                qwen4.doStream(testMessages(), List.of(), GenerateOptions.builder().build())
+                        .collectList()
+                        .block();
+        assertNotNull(chunks);
+        captureRequestBody(server);
+
+        ReasoningContext ctx = new ReasoningContext("assistant");
+        chunks.forEach(ctx::processChunk);
+        // Cumulative usage frames must keep the final frame values, not sum 4+10 or 1+3.
+        assertEquals(10, ctx.getChatUsage().getInputTokens());
+        assertEquals(3, ctx.getChatUsage().getOutputTokens());
+
+        var codec = JsonUtils.getJsonCodec();
+        Msg restored = codec.fromJson(codec.toJson(ctx.buildFinalMessage()), Msg.class);
+
+        enqueueEmptySse(server);
+        qwen4.doStream(
+                        List.of(
+                                Msg.builder()
+                                        .role(MsgRole.USER)
+                                        .content(TextBlock.builder().text("u1").build())
+                                        .build(),
+                                restored,
+                                Msg.builder()
+                                        .role(MsgRole.USER)
+                                        .content(TextBlock.builder().text("u2").build())
+                                        .build()),
+                        List.of(),
+                        GenerateOptions.builder().build())
+                .blockLast();
+
+        com.fasterxml.jackson.databind.JsonNode req = captureRequestBody(server);
+        com.fasterxml.jackson.databind.JsonNode assistant =
+                req.path("input").path("messages").get(1);
+        assertFalse(assistant.has("reasoning_content"), req.toString());
+        assertEquals("T+/nosum==", assistant.path("encrypted_content").asText());
+        assertEquals(1, countOccurrences(req.toString(), "T+/nosum=="), req.toString());
+
+        server.shutdown();
+    }
+
+    @Test
+    @DisplayName("Same model handles concurrent enabled and disabled replay requests independently")
+    void testConcurrentEnabledAndDisabledReplayRequestsOnSameModel() throws Exception {
+        MockWebServer server = new MockWebServer();
+        server.start();
+        String baseUrl = server.url("/").toString().replaceAll("/$", "");
+        enqueueEmptySse(server);
+        enqueueEmptySse(server);
+
+        DashScopeChatModel sharedModel =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen4-max")
+                        .baseUrl(baseUrl)
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .enableThinking(true)
+                        .preserveThinking(true)
+                        .defaultOptions(
+                                GenerateOptions.builder()
+                                        .additionalBodyParam("thinking_display", "summarized")
+                                        .build())
+                        .build();
+
+        Msg assistant = assistantHistoryWithEncrypted("S", "T+/conc==", "A");
+        List<Msg> enabledHistory =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("enabled-call").build())
+                                .build(),
+                        assistant);
+        List<Msg> disabledHistory =
+                List.of(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .content(TextBlock.builder().text("disabled-call").build())
+                                .build(),
+                        assistant);
+
+        CompletableFuture<Void> f1 =
+                CompletableFuture.runAsync(
+                        () ->
+                                sharedModel
+                                        .doStream(
+                                                enabledHistory,
+                                                List.of(),
+                                                GenerateOptions.builder().build())
+                                        .blockLast());
+        CompletableFuture<Void> f2 =
+                CompletableFuture.runAsync(
+                        () ->
+                                sharedModel
+                                        .doStream(
+                                                disabledHistory,
+                                                List.of(),
+                                                GenerateOptions.builder()
+                                                        .additionalBodyParam(
+                                                                "preserve_thinking", false)
+                                                        .build())
+                                        .blockLast());
+        CompletableFuture.allOf(f1, f2).get(10, TimeUnit.SECONDS);
+
+        for (int i = 0; i < 2; i++) {
+            com.fasterxml.jackson.databind.JsonNode req = captureRequestBody(server);
+            String marker =
+                    req.path("input")
+                            .path("messages")
+                            .get(0)
+                            .path("content")
+                            .get(0)
+                            .path("text")
+                            .asText();
+            if ("enabled-call".equals(marker)) {
+                assertEquals(1, countOccurrences(req.toString(), "T+/conc=="), req.toString());
+                assertEquals(
+                        "T+/conc==",
+                        req.path("input")
+                                .path("messages")
+                                .get(1)
+                                .path("encrypted_content")
+                                .asText());
+            } else {
+                assertEquals("disabled-call", marker, req.toString());
+                assertNoEncryptedContentAnywhere(req, "T+/conc==");
+            }
+        }
 
         server.shutdown();
     }

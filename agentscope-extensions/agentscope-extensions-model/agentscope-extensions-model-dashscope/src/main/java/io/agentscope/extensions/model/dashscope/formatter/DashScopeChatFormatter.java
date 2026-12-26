@@ -90,6 +90,16 @@ public class DashScopeChatFormatter
         this.toolsHelper = new DashScopeToolsHelper();
     }
 
+    /**
+     * Returns whether this formatter instance was configured to replay historical assistant
+     * thinking.
+     *
+     * @return {@code true} when thinking replay is enabled on this formatter
+     */
+    public final boolean isPreserveThinking() {
+        return messageConverter.isPreserveThinking();
+    }
+
     @Override
     protected List<DashScopeMessage> doFormat(List<Msg> msgs) {
         return doFormat(msgs, null);
@@ -99,9 +109,12 @@ public class DashScopeChatFormatter
     protected List<DashScopeMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
         List<DashScopeMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
+        boolean replayEncryptedContent = shouldReplayEncryptedContent(options);
         for (Msg msg : expandToolResults(msgs)) {
             appendDocumentMessages(msg, result, cacheDirectives);
-            DashScopeMessage dsMsg = messageConverter.convertToMessage(msg, hasMediaContent(msg));
+            DashScopeMessage dsMsg =
+                    messageConverter.convertToMessage(
+                            msg, hasMediaContent(msg), replayEncryptedContent);
             if (dsMsg != null) {
                 result.add(dsMsg);
                 cacheDirectives.add(cacheControlDirective(msg));
@@ -381,15 +394,36 @@ public class DashScopeChatFormatter
         checkDocumentUrlsForMultimodalEndpoint(messages);
         List<DashScopeMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
+        boolean replayEncryptedContent = shouldReplayEncryptedContent(options);
         for (Msg msg : expandToolResults(messages)) {
             appendDocumentMessages(msg, result, cacheDirectives);
-            DashScopeMessage message = messageConverter.convertToMessage(msg, true);
+            DashScopeMessage message =
+                    messageConverter.convertToMessage(msg, true, replayEncryptedContent);
             result.add(message);
             cacheDirectives.add(cacheControlDirective(msg));
         }
         applyAutomaticCacheControl(result, cacheDirectives, options);
         validateDocumentUrlLimit(result);
         return result;
+    }
+
+    static boolean shouldReplayEncryptedContent(GenerateOptions options) {
+        if (options == null || options.getAdditionalBodyParams() == null) {
+            return false;
+        }
+        Map<String, Object> additionalBodyParams = options.getAdditionalBodyParams();
+        if (!"summarized".equals(additionalBodyParams.get("thinking_display"))) {
+            return false;
+        }
+        if (additionalBodyParams.containsKey("enable_thinking")
+                && !Boolean.TRUE.equals(additionalBodyParams.get("enable_thinking"))) {
+            return false;
+        }
+        if (additionalBodyParams.containsKey("preserve_thinking")
+                && !Boolean.TRUE.equals(additionalBodyParams.get("preserve_thinking"))) {
+            return false;
+        }
+        return true;
     }
 
     /**

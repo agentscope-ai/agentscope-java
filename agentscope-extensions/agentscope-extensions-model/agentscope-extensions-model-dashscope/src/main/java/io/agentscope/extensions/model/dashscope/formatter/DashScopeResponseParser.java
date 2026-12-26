@@ -74,8 +74,23 @@ public class DashScopeResponseParser {
                         // 3. Finally ToolUseBlock (tool_calls)
 
                         String reasoningContent = message.getReasoningContent();
-                        if (reasoningContent != null && !reasoningContent.isEmpty()) {
-                            blocks.add(ThinkingBlock.builder().thinking(reasoningContent).build());
+                        String encryptedContent = message.getEncryptedContent();
+                        boolean hasReasoning =
+                                reasoningContent != null && !reasoningContent.isEmpty();
+                        boolean hasEncrypted =
+                                encryptedContent != null && !encryptedContent.isEmpty();
+                        if (hasReasoning || hasEncrypted) {
+                            ThinkingBlock.Builder thinkingBuilder = ThinkingBlock.builder();
+                            if (hasReasoning) {
+                                thinkingBuilder.thinking(reasoningContent);
+                            }
+                            if (hasEncrypted) {
+                                thinkingBuilder.metadata(
+                                        Map.of(
+                                                DashScopeMessage.ENCRYPTED_CONTENT_METADATA_KEY,
+                                                encryptedContent));
+                            }
+                            blocks.add(thinkingBuilder.build());
                         }
 
                         String content = message.getContentAsString();
