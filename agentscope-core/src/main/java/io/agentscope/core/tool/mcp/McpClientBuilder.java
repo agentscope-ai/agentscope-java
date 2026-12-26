@@ -277,7 +277,7 @@ public class McpClientBuilder {
     }
 
     /**
-     * Adds an HTTP header (only applicable for HTTP transports).
+     * Sets a static HTTP header for future clients without changing already built clients.
      *
      * @param key   header name
      * @param value header value
@@ -291,7 +291,7 @@ public class McpClientBuilder {
     }
 
     /**
-     * Sets multiple HTTP headers (only applicable for HTTP transports).
+     * Replaces the static HTTP headers for future clients. An empty map clears them.
      *
      * @param headers map of header name-value pairs
      * @return this builder
@@ -862,16 +862,10 @@ public class McpClientBuilder {
     }
 
     private static class SseTransportConfig extends HttpTransportConfig {
-        private HttpClientSseClientTransport.Builder clientTransportBuilder = null;
         private Consumer<HttpClient.Builder> httpClientCustomizer = null;
 
         public SseTransportConfig(String url) {
             super(url);
-        }
-
-        public void clientTransportBuilder(
-                HttpClientSseClientTransport.Builder clientTransportBuilder) {
-            this.clientTransportBuilder = clientTransportBuilder;
         }
 
         public void customizeHttpClient(Consumer<HttpClient.Builder> customizer) {
@@ -880,9 +874,7 @@ public class McpClientBuilder {
 
         @Override
         public McpClientTransport createTransport() {
-            if (clientTransportBuilder == null) {
-                clientTransportBuilder = HttpClientSseClientTransport.builder(url);
-            }
+            var clientTransportBuilder = HttpClientSseClientTransport.builder(url);
 
             // Apply HTTP client customization if provided
             if (httpClientCustomizer != null) {
@@ -902,16 +894,10 @@ public class McpClientBuilder {
     }
 
     private static class StreamableHttpTransportConfig extends HttpTransportConfig {
-        private HttpClientStreamableHttpTransport.Builder clientTransportBuilder = null;
         private Consumer<HttpClient.Builder> httpClientCustomizer = null;
 
         public StreamableHttpTransportConfig(String url) {
             super(url);
-        }
-
-        public void clientTransportBuilder(
-                HttpClientStreamableHttpTransport.Builder clientTransportBuilder) {
-            this.clientTransportBuilder = clientTransportBuilder;
         }
 
         public void customizeHttpClient(Consumer<HttpClient.Builder> customizer) {
@@ -920,9 +906,7 @@ public class McpClientBuilder {
 
         @Override
         public McpClientTransport createTransport() {
-            if (clientTransportBuilder == null) {
-                clientTransportBuilder = HttpClientStreamableHttpTransport.builder(url);
-            }
+            var clientTransportBuilder = HttpClientStreamableHttpTransport.builder(url);
 
             // Apply HTTP client customization if provided
             if (httpClientCustomizer != null) {
@@ -947,14 +931,12 @@ public class McpClientBuilder {
      */
     private static McpSyncHttpClientRequestCustomizer composeRequestCustomizer(
             Map<String, String> headers, McpSyncHttpClientRequestCustomizer delegate) {
-        boolean hasHeaders = headers != null && !headers.isEmpty();
-        if (!hasHeaders && delegate == null) {
-            return null;
+        if (headers == null || headers.isEmpty()) {
+            return delegate;
         }
+        Map<String, String> staticHeaders = new HashMap<>(headers);
         return (builder, method, uri, body, ctx) -> {
-            if (hasHeaders) {
-                headers.forEach(builder::header);
-            }
+            staticHeaders.forEach(builder::header);
             if (delegate != null) {
                 delegate.customize(builder, method, uri, body, ctx);
             }

@@ -408,6 +408,8 @@ Runnable examples: `agentscope-examples/documentation/.../mcp/McpStdioExample.ja
 
 ### Request-scoped HTTP authentication
 
+When you reuse an `McpClientBuilder`, each SSE or Streamable HTTP client keeps the static headers it was built with. Changing headers with `header(...)` or `headers(...)`, or clearing them with `headers(Map.of())`, affects only clients you build afterward. The `httpRequestCustomizer` callback still runs for each HTTP request.
+
 For credentials that vary by user or request, capture the credential at your application's request boundary and pass it in Reactor Context. The HTTP request customizer can then read it from its `McpTransportContext` argument even when execution moves to another thread. A Spring Security `Authentication` stored in a thread-local is not automatically available inside the customizer.
 
 Clients created by both `buildSync()` and `buildAsync()` support this for SSE and Streamable HTTP. The synchronous wrapper continues to run blocking SDK operations on `boundedElastic`.

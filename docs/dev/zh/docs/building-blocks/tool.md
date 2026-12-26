@@ -408,6 +408,8 @@ toolkit.registerMcpClient(search).block();
 
 ### 按请求传递 HTTP 认证
 
+复用同一个 `McpClientBuilder` 时，每个 SSE 或 Streamable HTTP 客户端都会保留构建时的静态请求头。之后用 `header(...)` 或 `headers(...)` 修改请求头，或用 `headers(Map.of())` 清空请求头，都只影响后续构建的客户端。每次发送 HTTP 请求时，客户端仍会调用已配置的 `httpRequestCustomizer` 回调。
+
 当凭证随用户或请求变化时，在应用的请求入口取得凭证，并通过 Reactor Context 传递。HTTP 请求定制器可以从 `McpTransportContext` 参数中读取它，即使执行已经切换到其他线程。存储在 Spring Security 线程局部变量中的 `Authentication` 不会自动出现在定制器中。
 
 通过 `buildSync()` 和 `buildAsync()` 创建的客户端均支持此用法，适用于 SSE 和 Streamable HTTP。同步 wrapper 仍在 `boundedElastic` 上执行阻塞的 SDK 操作。
