@@ -206,6 +206,10 @@ request whose result was never committed may need another model invocation.
 Workspace files and remote resources must also remain accessible; a saved checkpoint
 cannot reconstruct a deleted workspace or an expired external operation.
 
+With `RecordObjectStore`, journal entries and checkpoints over 8 KiB share
+immutable chunks within a Session. External stores retain whole-object writes. The profiler accounts for inline
+entries, whole-object references and chunk manifests.
+
 ### 2. Queue Turns, add instructions, and cancel work
 
 While an assistant investigates an incident, the user asks for a follow-up summary
@@ -494,6 +498,20 @@ From the repository root:
 ```sh
 make -C agentscope-durable check
 make -C agentscope-durable independent
+```
+
+For a single-Thread PostgreSQL test database, the read-only profiler attributes
+`durable_parts.payload` bytes to native checkpoints, other journal entries, public events and shared immutable chunks. Each shared chunk is counted once. The journal
+compresses each compressible chunk after deduplication, preserving
+its original content digest. The profiler reports the stored payload length. With `--detail-turn`, the per-type breakdown attributes a shared chunk to the first
+event that wrote it. The milestone is the
+number of distinct Turns encountered in journal order. Take the measurement after
+the last measured Turn finishes. Public-event totals include events attributed to those
+Turns. Checkpoint-history rows, PostgreSQL indexes
+and TOAST statistics can be measured separately.
+
+```sh
+python3 agentscope-durable/scripts/docker-regression/profile_journal.py CONTAINER DATABASE USER 100 1000 --detail-turn 100
 ```
 
 Normal checking covers build, formatting and tests. Isolation checking builds source

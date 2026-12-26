@@ -152,6 +152,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
     private static final int BACKGROUND_SUMMARY_LIMIT = 1024;
     private final RecordStore store;
     private final ObjectStore objects;
+    private final JournalContent journalContent;
     private static final CommitPolicy NO_POLICY = (tx, definition, lease, commit) -> {};
     private final CommitPolicy policy;
 
@@ -186,6 +187,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
             RecordStore store, ObjectStore objects, CommitPolicy policy) {
         this.store = Objects.requireNonNull(store);
         this.objects = Objects.requireNonNull(objects);
+        this.journalContent = new JournalContent(store);
         this.policy = Objects.requireNonNull(policy);
     }
 
@@ -197,14 +199,17 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     private JsonNode storeContent(SessionKey session, JsonNode value) {
-        return storeContent(session, value, false);
+        return storeContent(session, value, false, false);
     }
 
-    private JsonNode storeContent(SessionKey session, JsonNode value, boolean journalEntry) {
+    private JsonNode storeContent(
+            SessionKey session, JsonNode value, boolean replayContent, boolean journalEntry) {
         byte[] bytes = DurableJson.value(value).toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > ObjectStore.MAX_BYTES)
             throw error(DurableException.Code.INVALID, "Stored content exceeds object limit");
-        // Database-backed content is already protected by the owning Thread transaction.
+        if (replayContent && objects instanceof RecordObjectStore && bytes.length > 8192)
+            return DurableJson.value(
+                    Map.of("chunked", journalContent.put(objectScope(session), bytes)));
         return !(objects instanceof RecordObjectStore)
                         && (bytes.length > 16384
                                 || journalEntry && externallyStoredHandoffChunk(value))
@@ -222,6 +227,13 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     private JsonNode readContent(SessionKey session, JsonNode stored) {
         if (stored == null || stored.isNull()) return DurableJson.value(null);
+        if (stored.hasNonNull("chunked")) {
+            var root = DurableJson.convert(stored.get("chunked"), JournalContent.Root.class);
+            return DurableJson.parse(
+                    new String(
+                            journalContent.read(objectScope(session), root),
+                            StandardCharsets.UTF_8));
+        }
         var value = DurableJson.convert(stored, StoredContent.class);
         return value.reference() == null
                 ? DurableJson.copy(value.inline())
@@ -2273,7 +2285,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
         if (preserveCheckpoint && !command.checkpoint().isNull())
             throw error(DurableException.Code.INVALID, "Cannot preserve and replace a checkpoint");
         JsonNode checkpoint =
-                preserveCheckpoint ? null : storeContent(lease.session(), command.checkpoint());
+                preserveCheckpoint
+                        ? null
+                        : storeContent(lease.session(), command.checkpoint(), true, false);
         String checkpointDigest =
                 preserveCheckpoint || command.checkpoint().isNull()
                         ? null
@@ -2282,7 +2296,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 append == null
                         ? List.of()
                         : append.entries().stream()
-                                .map(entry -> storeContent(lease.session(), entry, true))
+                                .map(entry -> storeContent(lease.session(), entry, true, true))
                                 .toList();
         boolean startsModel =
                 command.events().stream()
@@ -5203,10 +5217,10 @@ public final class TransactionalSessionBackend implements SessionBackend {
         var thread = restore.target().key();
         var session = thread.session();
         String digest = DurableJson.hash(restore);
-        var content = storeContent(session, restore.checkpoint());
+        var content = storeContent(session, restore.checkpoint(), true, false);
         var journal =
                 restore.journal().stream()
-                        .map(entry -> storeContent(session, entry, true))
+                        .map(entry -> storeContent(session, entry, true, true))
                         .toList();
         var resources =
                 restore.resources().stream()

@@ -8,6 +8,12 @@ A client sees a tool result, then the Agent process exits before the next model 
 
 **Durable tracks how far the task progressed. Harness knows how to continue inference from that point.** The adapter connects the two. This page follows `AgentScopeAdapter.forHarness(...)`. Other frameworks have [different recovery boundaries](/dev/en/docs/durable/index#framework-adapters).
 
+## Journal and checkpoint storage
+
+With `RecordObjectStore`, serialized journal entries and checkpoints larger than 8 KiB share content-defined chunks within each Session. A write checks and stores chunks in one transaction. Cold reads load one index or data layer per snapshot. File, S3 and OSS object stores retain their whole-object paths.
+
+New readers can load older records. Older readers cannot load chunked entries. Pause writers and upgrade all readers and writers before resuming writes. To roll back, restore a pre-upgrade backup. When pruning history, retain chunks referenced by any other journal entry or checkpoint.
+
 ## What a single invocation leaves behind
 
 `HarnessAgent` maintains an in-memory `AgentState`. Its `context` contains retained messages. Other state includes summaries, the iteration position, permissions, and tool context. Before each request, Harness assembles model input using the current budget, instructions, tools, and available material. The model may see a shorter history or additional material specific to this request.
