@@ -68,6 +68,10 @@ import java.util.Comparator;
  *       .build();
  * </pre>
  *
+ * <p>For a shared agent, optionally call
+ * {@code spec.prewarm(SandboxPrewarmConfig.builder().size(1).build())} on the Docker spec
+ * before building the agent. Close the agent to remove unused containers.
+ *
  * <p><b>Run:</b>
  * <pre>
  *   export DASHSCOPE_API_KEY=your_key

@@ -72,6 +72,22 @@ class DockerSandboxRetentionTest {
     }
 
     @Test
+    void prewarmDefersWorkspaceAndPreservesAllocationForFailedFirstStart() throws Exception {
+        DockerSandboxState state = state("blank");
+        FakeDockerSandbox sandbox = new FakeDockerSandbox(state);
+        sandbox.setupFailure = new IllegalStateException("setup failed");
+        sandbox.prewarm();
+        assertTrue(sandbox.isFresh());
+        assertFalse(sandbox.isRunning());
+        assertFalse(state.isWorkspaceRootReady());
+        assertThrows(Exception.class, sandbox::start);
+        sandbox.cleanupAfterStartFailure();
+        assertEquals(1, sandbox.docker.runCount);
+        assertEquals(1, sandbox.docker.removeCount);
+        assertTrue(sandbox.docker.containers.isEmpty());
+    }
+
+    @Test
     void failedStartDeletesOnlyNewContainer() throws Exception {
         DockerSandboxState state = state("session-2");
         FakeDockerSandbox sandbox = new FakeDockerSandbox(state);

@@ -24,6 +24,7 @@ import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxAcquireResult;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.sandbox.SandboxManager;
+import io.agentscope.harness.agent.sandbox.SandboxPrewarmConfig;
 import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceEntry;
@@ -38,6 +39,8 @@ import java.util.Set;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * Middleware that manages the sandbox session lifecycle around each agent call.
@@ -161,113 +164,179 @@ public class SandboxLifecycleMiddleware implements HarnessRuntimeMiddleware {
             return;
         }
         try {
-            BeforeSandboxStart cb = beforeStartCallback;
-            // A projection-aware callback carries the authorization decision for the cache
-            // subtree: when it fails, nothing of the cache may project (fail-closed). The
-            // legacy Consumer variant carries no grant decision — its failure keeps the
-            // configured projection (historical behaviour).
-            boolean projectionAware = cb != null && projectionAwareCallback;
-            List<String> cacheRoots = null;
-            if (cb != null) {
-                try {
-                    cacheRoots = cb.beforeStart(ctx);
-                } catch (Exception e) {
-                    log.warn(
-                            "[sandbox-mw] beforeStartCallback failed; {}: {}",
-                            projectionAware
-                                    ? "failing closed — no .skills-cache projects for this call"
-                                    : "proceeding with sandbox start",
-                            e.getMessage(),
-                            e);
-                    if (projectionAware) {
-                        cacheRoots = List.of();
-                    }
-                }
-            }
-            if (cacheRoots != null) {
-                boolean authorizationEngaged = isAuthorizationEngaged(ctx);
-                SandboxContext narrowed =
-                        narrowSkillsCacheProjection(
-                                sandboxContext, cacheRoots, authorizationEngaged);
-                if (narrowed == sandboxContext) {
-                    if (cacheRoots.isEmpty()) {
-                        // Nothing granted, nothing narrowable — expected for cache-less specs.
-                        log.debug(
-                                "[sandbox-mw] no cache projection entry to narrow for this"
-                                        + " sandbox");
-                    } else {
-                        log.warn(
-                                "[sandbox-mw] projection-aware callback produced cache roots"
-                                        + " but the workspace spec has no .skills-cache"
-                                        + " projection entry; grant narrowing is NOT applied"
-                                        + " to this sandbox (external sandbox or misconfigured"
-                                        + " spec?)");
-                    }
-                } else if (authorizationEngaged
-                        && (sandboxContext.getExternalSandbox() != null
-                                || sandboxContext.getExternalSandboxState() != null)) {
-                    // The narrowed spec is silently discarded by the external-sandbox
-                    // acquire priorities — surface it instead of a silent unmanaged cache.
-                    log.warn(
-                            "[sandbox-mw] grant narrowing derived for an external sandbox"
-                                    + " context; external sandboxes project by their own spec"
-                                    + " and ignore the narrowed workspaceSpec (no revocation"
-                                    + " applies)");
-                }
-                sandboxContext = narrowed;
-            }
-            SandboxAcquireResult result = sandboxManager.acquire(sandboxContext, ctx);
-            Sandbox sandbox = result.getSandbox();
-            PinnedSandboxFilesystem.markSandboxAcquired(sandbox);
-            boolean started = false;
-            try {
-                sandbox.start();
-                started = true;
-                // Bind the acquired sandbox per-call on this invocation's RuntimeContext rather
-                // than only on a shared agent-level slot. Distinct (userId, sessionId) sessions
-                // run in parallel on the same agent bean, so a shared slot lets concurrent calls
-                // corrupt each other's binding (issue #2490). The filesystem proxy resolves the
-                // sandbox from this context first; the field below is a best-effort fallback for
-                // context-free callers (e.g. WorkspaceMessageBus) that do not thread a per-call.
-                ctx.put(SandboxAcquireResult.class, result);
-                filesystemProxy.setSandbox(sandbox);
-                log.debug(
-                        "[sandbox-mw] Acquired sandbox {}",
-                        sandbox.getState() != null ? sandbox.getState().getSessionId() : "?");
-            } catch (Exception e) {
-                ctx.put(SandboxAcquireResult.class, null);
-                filesystemProxy.clearSandboxIfCurrent(sandbox);
-                try {
-                    markMirrorSandboxReleased(result);
-                    if (started) {
-                        sandboxManager.release(result);
-                    } else {
-                        // Reclaim this start's allocations before applying the policy.
-                        try {
-                            sandboxManager.discard(result);
-                        } catch (Exception cleanupFailure) {
-                            e.addSuppressed(cleanupFailure);
-                        }
-                        if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
-                            // Persist invalidation flags before another acquire reloads stale
-                            // ready/projection metadata from the state store.
-                            sandboxManager.persistState(result, sandboxContext, ctx);
-                        } else {
-                            sandboxManager.release(result);
-                        }
-                    }
-                } catch (Exception releaseErr) {
-                    log.warn(
-                            "[sandbox-mw] Failed to release session after pre-call failure: {}",
-                            releaseErr.getMessage(),
-                            releaseErr);
-                }
-                result.getLease().close();
-                throw e;
-            }
+            SandboxContext current = prepare(ctx, sandboxContext);
+            bind(ctx, current, sandboxManager.acquire(current, ctx));
         } catch (Exception e) {
             log.error("[sandbox-mw] Failed to acquire/start sandbox", e);
             throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * Starts the pool after agent construction if the client supports prewarming.
+     * @param config pool limits
+     * @param defaults sandbox configuration used for blank allocations
+     */
+    public void startPrewarming(SandboxPrewarmConfig config, SandboxContext defaults) {
+        sandboxManager.startPrewarming(config, defaults);
+    }
+
+    /** @return whether this middleware uses the asynchronous pool acquisition path */
+    public boolean isPrewarming() {
+        return sandboxManager.isPrewarming();
+    }
+
+    /** Waits for pending builds and releases unused sandboxes when the agent closes. */
+    public void closePrewarming() {
+        sandboxManager.close();
+    }
+
+    /**
+     * Acquire on a blocking scheduler and wait for pending allocations asynchronously.
+     *
+     * @param ctx invocation context
+     * @return the context after binding the sandbox, or the unchanged context if none is configured
+     */
+    public Mono<RuntimeContext> acquireAsync(RuntimeContext ctx) {
+        if (ctx.get(SandboxContext.class) == null) return Mono.just(ctx);
+        return Mono.fromCallable(() -> prepare(ctx, ctx.get(SandboxContext.class)))
+                .subscribeOn(Schedulers.boundedElastic())
+                .flatMap(
+                        current ->
+                                sandboxManager
+                                        .acquireAsync(current, ctx)
+                                        .flatMap(
+                                                result ->
+                                                        Mono.<RuntimeContext>create(
+                                                                sink -> {
+                                                                    try {
+                                                                        bind(ctx, current, result);
+                                                                        sink.success(ctx);
+                                                                    } catch (Exception e) {
+                                                                        sink.error(e);
+                                                                    }
+                                                                })))
+                .doOnDiscard(RuntimeContext.class, this::releaseForCall);
+    }
+
+    /**
+     * Releases the call’s sandbox and execution guard on a blocking scheduler.
+     * @param ctx the context returned by {@link #acquireAsync}
+     * @return a publisher that completes after release
+     */
+    public Mono<Void> releaseAsync(RuntimeContext ctx) {
+        return Mono.<Void>fromRunnable(() -> releaseForCall(ctx))
+                .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private SandboxContext prepare(RuntimeContext ctx, SandboxContext sandboxContext) {
+        BeforeSandboxStart cb = beforeStartCallback;
+        // A projection-aware callback carries the authorization decision for the cache
+        // subtree: when it fails, nothing of the cache may project (fail-closed). The
+        // legacy Consumer variant carries no grant decision — its failure keeps the
+        // configured projection (historical behaviour).
+        boolean projectionAware = cb != null && projectionAwareCallback;
+        List<String> cacheRoots = null;
+        if (cb != null) {
+            try {
+                cacheRoots = cb.beforeStart(ctx);
+            } catch (Exception e) {
+                log.warn(
+                        "[sandbox-mw] beforeStartCallback failed; {}: {}",
+                        projectionAware
+                                ? "failing closed — no .skills-cache projects for this call"
+                                : "proceeding with sandbox start",
+                        e.getMessage(),
+                        e);
+                if (projectionAware) {
+                    cacheRoots = List.of();
+                }
+            }
+        }
+        if (cacheRoots != null) {
+            boolean authorizationEngaged = isAuthorizationEngaged(ctx);
+            SandboxContext narrowed =
+                    narrowSkillsCacheProjection(sandboxContext, cacheRoots, authorizationEngaged);
+            if (narrowed == sandboxContext) {
+                if (cacheRoots.isEmpty()) {
+                    // Nothing granted, nothing narrowable — expected for cache-less specs.
+                    log.debug(
+                            "[sandbox-mw] no cache projection entry to narrow for this"
+                                    + " sandbox");
+                } else {
+                    log.warn(
+                            "[sandbox-mw] projection-aware callback produced cache roots"
+                                    + " but the workspace spec has no .skills-cache"
+                                    + " projection entry; grant narrowing is NOT applied"
+                                    + " to this sandbox (external sandbox or misconfigured"
+                                    + " spec?)");
+                }
+            } else if (authorizationEngaged
+                    && (sandboxContext.getExternalSandbox() != null
+                            || sandboxContext.getExternalSandboxState() != null)) {
+                // The narrowed spec is silently discarded by the external-sandbox
+                // acquire priorities — surface it instead of a silent unmanaged cache.
+                log.warn(
+                        "[sandbox-mw] grant narrowing derived for an external sandbox"
+                                + " context; external sandboxes project by their own spec"
+                                + " and ignore the narrowed workspaceSpec (no revocation"
+                                + " applies)");
+            }
+            sandboxContext = narrowed;
+        }
+        return sandboxContext;
+    }
+
+    private void bind(
+            RuntimeContext ctx, SandboxContext sandboxContext, SandboxAcquireResult result)
+            throws Exception {
+        Sandbox sandbox = result.getSandbox();
+        PinnedSandboxFilesystem.markSandboxAcquired(sandbox);
+        boolean started = false;
+        try {
+            sandbox.start();
+            started = true;
+            // Bind the acquired sandbox per-call on this invocation's RuntimeContext rather
+            // than only on a shared agent-level slot. Distinct (userId, sessionId) sessions
+            // run in parallel on the same agent bean, so a shared slot lets concurrent calls
+            // corrupt each other's binding (issue #2490). The filesystem proxy resolves the
+            // sandbox from this context first; the field below is a best-effort fallback for
+            // context-free callers (e.g. WorkspaceMessageBus) that do not thread a per-call.
+            ctx.put(SandboxAcquireResult.class, result);
+            filesystemProxy.setSandbox(sandbox);
+            log.debug(
+                    "[sandbox-mw] Acquired sandbox {}",
+                    sandbox.getState() != null ? sandbox.getState().getSessionId() : "?");
+        } catch (Exception e) {
+            ctx.put(SandboxAcquireResult.class, null);
+            filesystemProxy.clearSandboxIfCurrent(sandbox);
+            try {
+                markMirrorSandboxReleased(result);
+                if (started) {
+                    sandboxManager.release(result);
+                } else {
+                    // Reclaim this start's allocations before applying the policy.
+                    try {
+                        sandboxManager.discard(result);
+                    } catch (Exception cleanupFailure) {
+                        e.addSuppressed(cleanupFailure);
+                    }
+                    if (result.getReleasePolicy() == SandboxReleasePolicy.RETAIN) {
+                        // Persist invalidation flags before another acquire reloads stale
+                        // ready/projection metadata from the state store.
+                        sandboxManager.persistState(result, sandboxContext, ctx);
+                    } else {
+                        sandboxManager.release(result);
+                    }
+                }
+            } catch (Exception releaseErr) {
+                log.warn(
+                        "[sandbox-mw] Failed to release session after pre-call failure: {}",
+                        releaseErr.getMessage(),
+                        releaseErr);
+            }
+            result.getLease().close();
+            throw e;
         }
     }
 

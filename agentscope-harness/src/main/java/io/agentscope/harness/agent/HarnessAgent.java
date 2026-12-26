@@ -530,6 +530,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Override
     public void close() {
         try {
+            if (sandboxLifecycleMw != null) sandboxLifecycleMw.closePrewarming();
             // Drain fire-and-forget memory flush/maintenance so async memory/*.md writes do not
             // race with resource cleanup (e.g., temp workspace deletion in tests).
             io.agentscope.harness.agent.memory.MemoryBackgroundTasks.awaitQuiescence(
@@ -1212,8 +1213,18 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     // ==================== Call/stream wrappers ====================
 
+    private Mono<RuntimeContext> acquireSandboxAsync(RuntimeContext effective) {
+        return Mono.defer(
+                () -> sandboxLifecycleMw.acquireAsync(prepareCapabilitySurface(effective)));
+    }
+
     private Mono<Msg> wrappedCall(
             RuntimeContext effective, Function<RuntimeContext, Mono<Msg>> inner) {
+        if (sandboxLifecycleMw != null && sandboxLifecycleMw.isPrewarming()) {
+            return Mono.usingWhen(
+                            acquireSandboxAsync(effective), inner, sandboxLifecycleMw::releaseAsync)
+                    .contextWrite(InboxMiddleware::retainSubagentTaskHints);
+        }
         return Mono.using(
                         () -> {
                             RuntimeContext eff = prepareCapabilitySurface(effective);
@@ -1238,6 +1249,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Deprecated(since = "2.0.0", forRemoval = true)
     private Flux<Event> wrappedStream(
             RuntimeContext effective, Function<RuntimeContext, Flux<Event>> inner) {
+        if (sandboxLifecycleMw != null && sandboxLifecycleMw.isPrewarming()) {
+            return Flux.usingWhen(
+                            acquireSandboxAsync(effective), inner, sandboxLifecycleMw::releaseAsync)
+                    .contextWrite(InboxMiddleware::retainSubagentTaskHints);
+        }
         return Flux.using(
                         () -> {
                             RuntimeContext eff = prepareCapabilitySurface(effective);
@@ -1257,6 +1273,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
 
     private Flux<AgentEvent> wrappedStreamEvents(
             RuntimeContext effective, Function<RuntimeContext, Flux<AgentEvent>> inner) {
+        if (sandboxLifecycleMw != null && sandboxLifecycleMw.isPrewarming()) {
+            return Flux.usingWhen(
+                            acquireSandboxAsync(effective), inner, sandboxLifecycleMw::releaseAsync)
+                    .contextWrite(InboxMiddleware::retainSubagentTaskHints);
+        }
         return Flux.using(
                         () -> {
                             RuntimeContext eff = prepareCapabilitySurface(effective);
@@ -3622,25 +3643,31 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                     delegate.getToolkit().getTool(entry.getKey())
                                             != entry.getValue());
 
-            return new HarnessAgent(
-                    delegate,
-                    resolvedAgentId,
-                    wsManager,
-                    workspaceFactoryFn,
-                    defaultSandboxContext,
-                    compactionHook,
-                    sandboxLifecycleMw,
-                    capabilityResolver,
-                    orderedSkillRepos,
-                    planModeManager,
-                    pendingSkillPromoter,
-                    pendingSkillUsageStore,
-                    pendingSkillCurator,
-                    pendingSkillAuditLog,
-                    capturedSubagentMw,
-                    distributedStore,
-                    pathNormalizer,
-                    agentToolkit);
+            HarnessAgent agent =
+                    new HarnessAgent(
+                            delegate,
+                            resolvedAgentId,
+                            wsManager,
+                            workspaceFactoryFn,
+                            defaultSandboxContext,
+                            compactionHook,
+                            sandboxLifecycleMw,
+                            capabilityResolver,
+                            orderedSkillRepos,
+                            planModeManager,
+                            pendingSkillPromoter,
+                            pendingSkillUsageStore,
+                            pendingSkillCurator,
+                            pendingSkillAuditLog,
+                            capturedSubagentMw,
+                            distributedStore,
+                            pathNormalizer,
+                            agentToolkit);
+            if (sandboxLifecycleMw != null) {
+                sandboxLifecycleMw.startPrewarming(
+                        sandboxFilesystemSpec.getPrewarmConfig(), defaultSandboxContext);
+            }
+            return agent;
         }
     }
 

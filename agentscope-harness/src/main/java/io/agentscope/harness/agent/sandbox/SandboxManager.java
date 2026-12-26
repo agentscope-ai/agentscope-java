@@ -19,8 +19,11 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * Manages the lifecycle of {@link Sandbox} instances for the current call.
@@ -42,7 +45,7 @@ import org.slf4j.LoggerFactory;
  * <p>Priority 1 (external sandbox) and Priority 2 (external sandbox state) bypass the guard,
  * since the caller is managing that sandbox externally.
  */
-public class SandboxManager {
+public class SandboxManager implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(SandboxManager.class);
 
@@ -50,6 +53,7 @@ public class SandboxManager {
     private final SessionSandboxStateStore stateStore;
     private final String agentId;
     private final SandboxExecutionGuard executionGuard;
+    private volatile SandboxPrewarmPool pool;
 
     public SandboxManager(
             SandboxClient<?> client, SessionSandboxStateStore stateStore, String agentId) {
@@ -111,13 +115,126 @@ public class SandboxManager {
 
     public SandboxAcquireResult acquire(
             SandboxContext sandboxContext, RuntimeContext runtimeContext) throws Exception {
+        Plan plan = resolve(sandboxContext, runtimeContext);
+        if (plan.existing != null) return plan.existing;
+        try {
+            return create(sandboxContext, plan, null);
+        } catch (Exception e) {
+            plan.lease.close();
+            throw e;
+        }
+    }
+
+    /**
+     * Called once after the owning agent has been built.
+     *
+     * @param config pool limits, with zero capacity disabling the pool
+     * @param defaults client and workspace settings for blank allocations
+     */
+    public synchronized void startPrewarming(SandboxPrewarmConfig config, SandboxContext defaults) {
+        if (pool == null && config.size() > 0 && SandboxPrewarmPool.supported(defaults)) {
+            pool = new SandboxPrewarmPool(config, defaults);
+        }
+    }
+
+    /** @return whether this manager was configured with a supported prewarm pool */
+    public boolean isPrewarming() {
+        return pool != null;
+    }
+
+    /** Waits for pending allocations and deletes unused sandboxes. Checked-out sandboxes remain owned by their callers. */
+    @Override
+    public void close() {
+        if (pool != null) pool.close();
+    }
+
+    private record Plan(SandboxAcquireResult existing, SandboxLease lease, String snapshotId) {
+        Plan(SandboxAcquireResult existing) {
+            this(existing, existing.getLease(), null);
+        }
+    }
+
+    /**
+     * Preserve the normal acquisition order, suspending only while waiting for a fresh slot.
+     *
+     * @param context sandbox settings for this call
+     * @param runtime caller identity and session information
+     * @return the sandbox and its execution lease
+     */
+    public Mono<SandboxAcquireResult> acquireAsync(SandboxContext context, RuntimeContext runtime) {
+        return Mono.defer(
+                        () -> {
+                            Plan plan;
+                            try {
+                                plan = resolve(context, runtime);
+                            } catch (Exception e) {
+                                return Mono.error(e);
+                            }
+                            if (plan.existing != null) {
+                                return Mono.just(plan.existing)
+                                        .doOnDiscard(
+                                                SandboxAcquireResult.class,
+                                                r -> r.getLease().close());
+                            }
+                            Mono<PrewarmableSandbox> reservation =
+                                    pool == null ? Mono.empty() : pool.checkout(context);
+                            AtomicBoolean handedOff = new AtomicBoolean();
+                            return reservation
+                                    .map(warm -> create(context, plan, warm))
+                                    .switchIfEmpty(
+                                            Mono.fromCallable(() -> create(context, plan, null)))
+                                    .doOnError(error -> plan.lease.close())
+                                    .doOnNext(result -> handedOff.set(true))
+                                    .doOnCancel(
+                                            () -> {
+                                                if (!handedOff.get()) plan.lease.close();
+                                            });
+                        })
+                .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private SandboxAcquireResult create(
+            SandboxContext context, Plan plan, PrewarmableSandbox warm) {
+        WorkspaceSpec spec =
+                context.getWorkspaceSpec() == null
+                        ? new WorkspaceSpec()
+                        : context.getWorkspaceSpec().copy();
+        SandboxSnapshotSpec snapshot = context.getSnapshotSpec();
+        @SuppressWarnings("unchecked")
+        SandboxClient<SandboxClientOptions> typed = (SandboxClient<SandboxClientOptions>) client;
+        Sandbox sandbox = warm;
+        try {
+            if (warm == null) {
+                sandbox = typed.create(spec, snapshot, context.getClientOptions());
+            } else {
+                SandboxState state = warm.getState();
+                state.setWorkspaceSpec(spec);
+                if (snapshot != null) state.setSnapshot(snapshot.build(state.getSessionId()));
+            }
+            carryOverPersistedSnapshotId(sandbox, plan.snapshotId, snapshot);
+            return SandboxAcquireResult.selfManaged(
+                    sandbox, plan.lease, context.getReleasePolicy());
+        } catch (RuntimeException e) {
+            if (warm != null) {
+                try {
+                    client.delete(warm);
+                } catch (Exception cleanup) {
+                    e.addSuppressed(cleanup);
+                }
+            }
+            throw e;
+        }
+    }
+
+    private Plan resolve(SandboxContext sandboxContext, RuntimeContext runtimeContext)
+            throws Exception {
         // Priority 1: user-supplied sandbox — guard does not apply
         if (sandboxContext.getExternalSandbox() != null) {
             Sandbox external = sandboxContext.getExternalSandbox();
             log.debug(
                     "[sandbox] Priority 1: using user-managed sandbox: {}",
                     external.getState() != null ? external.getState().getSessionId() : "?");
-            return SandboxAcquireResult.userManaged(external);
+            return new Plan(SandboxAcquireResult.userManaged(external));
         }
 
         SandboxReleasePolicy releasePolicy = sandboxContext.getReleasePolicy();
@@ -132,7 +249,8 @@ public class SandboxManager {
             log.debug(
                     "[sandbox] Priority 2: resuming from explicit state: {}",
                     sandboxContext.getExternalSandboxState().getSessionId());
-            return SandboxAcquireResult.selfManaged(sandbox, SandboxLease.noop(), releasePolicy);
+            return new Plan(
+                    SandboxAcquireResult.selfManaged(sandbox, SandboxLease.noop(), releasePolicy));
         }
 
         // Priority 3 / 4: harness-managed — apply guard when a scope key is present
@@ -188,7 +306,9 @@ public class SandboxManager {
                                     options == null
                                             ? client.resume(state)
                                             : typedClient.resume(state, options);
-                            return SandboxAcquireResult.selfManaged(sandbox, lease, releasePolicy);
+                            return new Plan(
+                                    SandboxAcquireResult.selfManaged(
+                                            sandbox, lease, releasePolicy));
                         } catch (SandboxException.SandboxNotAllocatedException e) {
                             // No existing allocation can be replaced. Reuse the normal create
                             // path with current options and carry over the saved snapshot id.
@@ -212,21 +332,7 @@ public class SandboxManager {
                 }
             }
 
-            log.debug("[sandbox] Priority 4: creating new sandbox");
-            WorkspaceSpec spec =
-                    sandboxContext.getWorkspaceSpec() != null
-                            ? sandboxContext.getWorkspaceSpec().copy()
-                            : new WorkspaceSpec();
-
-            Sandbox sandbox =
-                    typedClient.create(
-                            spec,
-                            sandboxContext.getSnapshotSpec(),
-                            sandboxContext.getClientOptions());
-            carryOverPersistedSnapshotId(
-                    sandbox, persistedSnapshotId, sandboxContext.getSnapshotSpec());
-            return SandboxAcquireResult.selfManaged(sandbox, lease, releasePolicy);
-
+            return new Plan(null, lease, persistedSnapshotId);
         } catch (Exception e) {
             // Guard must be released if acquire fails — the caller won't see the result
             lease.close();
