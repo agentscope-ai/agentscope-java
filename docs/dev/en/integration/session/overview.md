@@ -17,6 +17,8 @@ State is addressed by `(userId, sessionId)`:
 - `sessionId` — required, non-blank, identifies a session.
 - `userId` — optional. `null` means anonymous / single-tenant (CLI, tests, etc.).
 
+`JsonFileAgentStateStore` stores lists as JSON Lines, one record per line. If the last record has no final newline, the store adds a separator before appending more records.
+
 ## AgentStateStore and the Thread journal
 
 This page covers `AgentStateStore`. With journaling enabled, `HarnessAgent` recovers from its
