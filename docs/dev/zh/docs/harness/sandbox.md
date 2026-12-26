@@ -316,6 +316,8 @@ agent-sandbox 后端不通过 `kubectl exec` 进容器，而是访问运行时�
 
 **文件 API 根目录必须与工作区根一致**（推荐都用 `/workspace`）。Harness 通过 `/upload` / `/download` 传输两类内容：工作区快照 tar 包（临时文件放在根目录下的 `.agentscope-tmp/`），以及 `write_file` / 文件下载涉及的单文件字节（路径在根目录之下时；Linux 对单个命令行参数有约 128 KiB 上限，走文件 API 的原生传输不受此限制）。根目录通过 `KubernetesSandboxClientOptions.fileApiBaseDir` 配置（默认 `/workspace`）；置空则退回 base64-over-exec 传输。
 
+Harness 自身通过 `/execute` 执行的命令（如工作区打包、解包）默认 60 秒超时。工作区较大、快照打包超过这个时间时，用 `KubernetesFilesystemSpec.commandTimeoutSeconds(...)`（或 `KubernetesSandboxClientOptions.setCommandTimeoutSeconds(...)`）调大。取值不能超过运行时声明的最大执行超时，否则命令在提交前就会被拒绝。Agent 发起的 shell 命令仍使用各自的超时。
+
 > 注意：agent-sandbox 上游仓库的示例运行时（`examples/python-runtime-sandbox`）用 `shlex.split` 直接 `subprocess.run`、不经过 shell，且文件 API 根目录是 `/app`——**不满足本契约**，只能作为端点形状的参考。上游 KEP-539.2 正在推进运行时接口的正式标准化（REST/gRPC 规范 + 一致性测试），未来可对齐官方规范。
 
 ### 为什么这样设计
