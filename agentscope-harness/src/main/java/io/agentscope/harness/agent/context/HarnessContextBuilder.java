@@ -559,18 +559,17 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     /**
-     * Stable layout: system, skills, workspace knowledge, conversation, pending deliveries,
-     * state, references. Inside the system message, volatile framework state (the turn date and
-     * middleware-supplied state) merges into a trailing text block after the stable instruction
-     * prefix so both automatic prefix caches and explicit system-level cache breakpoints keep
-     * the stable instructions cacheable.
+     * Stable layout: system, skills, workspace knowledge, conversation, pending deliveries and
+     * state. Workspace references normally precede the latest user message. Volatile framework
+     * state (the turn date and middleware-supplied state) goes in a separate system text block
+     * after the stable instructions, preserving automatic and explicit prefix caching.
      */
     private static ModelCallInput layout(ModelCallInput input, List<Msg> canonical) {
         return layout(input, canonical, true);
     }
 
     private static ModelCallInput layout(
-            ModelCallInput input, List<Msg> canonical, boolean markTrailingCacheControl) {
+            ModelCallInput input, List<Msg> canonical, boolean markProjectionCacheControl) {
         List<Msg> ordered = new ArrayList<>();
         List<Msg> systems =
                 input.messages().stream().filter(msg -> msg.getRole() == MsgRole.SYSTEM).toList();
@@ -637,9 +636,13 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         List<Msg> references = new ArrayList<>();
         Msg catalog = null;
         Msg knowledge = null;
+        int latestUserIndex = -1;
         for (Msg msg : input.messages()) {
             if (msg.getRole() == MsgRole.SYSTEM) continue;
             if (!msg.isRequestProjection(canonical)) {
+                if (msg.getRole() == MsgRole.USER && !synthetic(msg)) {
+                    latestUserIndex = ordered.size();
+                }
                 ordered.add(msg);
             } else {
                 Object kind = msg.getMetadata().get(Msg.METADATA_REMINDER_KIND);
@@ -651,14 +654,23 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             }
         }
         int afterSystem = systems.isEmpty() ? 0 : 1;
-        int tailSize = deliveries.size() + state.size() + references.size();
+        int tailSize = deliveries.size() + state.size();
         ordered.addAll(deliveries);
         ordered.addAll(state);
-        ordered.addAll(references);
         // A trailing assistant message can be interpreted as a prefill.
         boolean trailingAssistant =
                 !ordered.isEmpty()
                         && ordered.get(ordered.size() - 1).getRole() == MsgRole.ASSISTANT;
+        if (latestUserIndex >= 0 && !trailingAssistant) {
+            if (markProjectionCacheControl) {
+                references.replaceAll(HarnessContextBuilder::markCacheProjection);
+            }
+            ordered.addAll(latestUserIndex, references);
+        } else {
+            ordered.addAll(references);
+            tailSize += references.size();
+            trailingAssistant &= references.isEmpty();
+        }
         if (!trailingAssistant) {
             int insertAt = afterSystem;
             if (catalog != null) ordered.add(insertAt++, catalog);
@@ -671,14 +683,14 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             ordered.add(catalog);
             tailSize++;
         }
-        if (markTrailingCacheControl) {
+        if (markProjectionCacheControl) {
             ordered.subList(ordered.size() - tailSize, ordered.size())
-                    .replaceAll(HarnessContextBuilder::markTailProjection);
+                    .replaceAll(HarnessContextBuilder::markCacheProjection);
         }
         return copy(input, List.copyOf(ordered));
     }
 
-    private static Msg markTailProjection(Msg msg) {
+    private static Msg markCacheProjection(Msg msg) {
         Map<String, Object> existing = msg.getMetadata();
         Map<String, Object> updated =
                 existing == null ? new LinkedHashMap<>() : new LinkedHashMap<>(existing);

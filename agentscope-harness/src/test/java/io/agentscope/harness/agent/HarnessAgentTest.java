@@ -1006,7 +1006,11 @@ class HarnessAgentTest {
             assertTrue(req.get(2).getTextContent().contains("Domain spec v1"));
             assertFalse(req.get(2).getTextContent().contains("Remembered user preference"));
             assertFalse(req.get(2).getTextContent().contains("Build "));
-            assertEquals(firstTurn.getId(), req.get(3).getId());
+            assertEquals(
+                    "workspace_materials",
+                    req.get(3).getMetadata().get(Msg.METADATA_REMINDER_KIND));
+            assertTrue(req.get(3).getTextContent().contains("Remembered user preference"));
+            assertEquals(firstTurn.getId(), req.get(4).getId());
         }
 
         // Prefix through workspace_knowledge is byte-identical across multi-step tool calls.
@@ -1022,16 +1026,13 @@ class HarnessAgentTest {
         assertTrue(req0Knowledge.indexOf(zGuidePath) > req0Knowledge.indexOf(apiPath));
 
         // Verify tool_use / tool_result adjacency with no reference message interleaved.
-        assertEquals(MsgRole.ASSISTANT, req2.get(4).getRole());
-        assertEquals(MsgRole.TOOL, req2.get(5).getRole());
-        assertEquals(MsgRole.ASSISTANT, req2.get(6).getRole());
-        assertEquals(MsgRole.TOOL, req2.get(7).getRole());
-        assertTrue(req2.get(8).getTextContent().contains("Build 3"));
+        assertEquals(MsgRole.ASSISTANT, req2.get(5).getRole());
+        assertEquals(MsgRole.TOOL, req2.get(6).getRole());
+        assertEquals(MsgRole.ASSISTANT, req2.get(7).getRole());
+        assertEquals(MsgRole.TOOL, req2.get(8).getRole());
+        assertTrue(req2.get(9).getTextContent().contains("Build 3"));
         assertTrue(req2.get(0).getTextContent().contains("harness:session-state"));
-        assertFalse(req2.get(8).getTextContent().contains("harness:session-state"));
-        assertEquals(
-                "workspace_materials", req2.get(9).getMetadata().get(Msg.METADATA_REMINDER_KIND));
-        assertTrue(req2.get(9).getTextContent().contains("Remembered user preference"));
+        assertFalse(req2.get(9).getTextContent().contains("harness:session-state"));
 
         // Next call immediately reflects updated knowledge without altering persisted history.
         assertEquals(req0.get(0).getTextContent(), req3.get(0).getTextContent());
@@ -1043,14 +1044,16 @@ class HarnessAgentTest {
         assertTrue(req3Knowledge.indexOf(bExtraPath) > req3Knowledge.indexOf(apiPath));
         assertTrue(req3Knowledge.indexOf(zGuidePath) > req3Knowledge.indexOf(bExtraPath));
 
-        // Conversation slice [3..8] in req2 matches [3..8] in req3 before secondTurn at index 9.
+        // Only the durable conversation carries over from the previous request.
         assertEquals(
-                req2.subList(3, 8).stream().map(Msg::getId).toList(),
+                req2.subList(4, 9).stream().map(Msg::getId).toList(),
                 req3.subList(3, 8).stream().map(Msg::getId).toList());
         assertEquals(MsgRole.ASSISTANT, req3.get(8).getRole());
-        assertEquals(secondTurn.getId(), req3.get(9).getId());
-        assertTrue(req3.get(10).getTextContent().contains("Build 4"));
-        assertTrue(req3.get(11).getTextContent().contains("Remembered user preference"));
+        assertEquals(
+                "workspace_materials", req3.get(9).getMetadata().get(Msg.METADATA_REMINDER_KIND));
+        assertTrue(req3.get(9).getTextContent().contains("Remembered user preference"));
+        assertEquals(secondTurn.getId(), req3.get(10).getId());
+        assertTrue(req3.get(11).getTextContent().contains("Build 4"));
 
         AgentState persisted =
                 stateStore
