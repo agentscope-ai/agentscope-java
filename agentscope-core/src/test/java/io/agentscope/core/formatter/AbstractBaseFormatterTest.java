@@ -52,6 +52,44 @@ import org.junit.jupiter.api.Test;
 @DisplayName("AbstractBaseFormatter Unit Tests")
 class AbstractBaseFormatterTest {
 
+    @Test
+    void hintsDoNotInterruptToolExchanges() {
+        var call =
+                io.agentscope.core.message.ToolUseBlock.builder()
+                        .id("call")
+                        .name("search")
+                        .input(java.util.Map.of())
+                        .build();
+        Msg assistant =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(call, new io.agentscope.core.message.HintBlock("id", "hint"))
+                        .build();
+        List<Msg> history = List.of(assistant, new ToolResultMessage("call", "search", "ok"));
+        assertSame(history, AbstractBaseFormatter.splitAssistantHints(history));
+    }
+
+    @Test
+    void adjacentHintsKeepOnlyOneCacheBreakpoint() {
+        var first = new io.agentscope.core.message.HintBlock("h", "one");
+        var last = new io.agentscope.core.message.HintBlock("j", "two");
+        var key = io.agentscope.core.message.MessageMetadataKeys.CACHE_CONTROL;
+        var msg =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(first, last)
+                        .metadata(java.util.Map.of(key, true, "tag", "keep"))
+                        .build();
+        var projected = AbstractBaseFormatter.splitAssistantHints(List.of(msg));
+        assertEquals(2, projected.size());
+        assertEquals(List.of(first), projected.get(0).getContent());
+        assertEquals(false, projected.get(0).getMetadata().get(key));
+        assertEquals("keep", projected.get(0).getMetadata().get("tag"));
+        assertEquals(true, projected.get(1).getMetadata().get(key));
+        assertEquals(List.of(first, last), msg.getContent());
+        assertSame(projected, AbstractBaseFormatter.splitAssistantHints(projected));
+    }
+
     private final TestFormatter formatter = new TestFormatter();
 
     @Test
