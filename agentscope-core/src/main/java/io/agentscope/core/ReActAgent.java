@@ -3007,11 +3007,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return resumeAgent();
             }
 
-            // Has pending tools + input -> check if user provided tool results
+            // Has pending tools + input -> check if user provided tool results. Only results
+            // the context has not already consumed count: a caller resending the full
+            // transcript includes earlier turns' results, which are history rather than a
+            // reply to the pending calls.
             List<ToolResultBlock> providedResults =
-                    msgs.stream()
-                            .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
-                            .toList();
+                    MessageUtils.newlyProvidedToolResults(msgs, state.contextMutable());
 
             if (!providedResults.isEmpty()) {
                 // User provided tool results -> validate and add. Correlate the pending
@@ -3454,10 +3455,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return;
             }
 
+            // As in the caller, only results not already consumed by the context are being
+            // provided now; historical results in a resent transcript are not validated
+            // against the pending calls again.
             List<ToolResultBlock> results =
-                    msgs.stream()
-                            .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
-                            .toList();
+                    MessageUtils.newlyProvidedToolResults(msgs, state.contextMutable());
 
             if (results.isEmpty()) {
                 throw new IllegalStateException(
@@ -3484,9 +3486,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                         "Invalid tool result IDs: " + invalidIds + ". Expected: " + pendingIds);
             }
 
-            // Check for non-ToolResultBlock content
+            // Check for non-ToolResultBlock content, but only in the messages carrying the
+            // newly provided results: text elsewhere in a resent transcript is history and
+            // must not make a partial reply look like it smuggles in a new user turn.
+            Set<String> newResultIds =
+                    results.stream().map(ToolResultBlock::getId).collect(Collectors.toSet());
             boolean hasTextContent =
                     msgs.stream()
+                            .filter(
+                                    m ->
+                                            m.getContentBlocks(ToolResultBlock.class).stream()
+                                                    .anyMatch(r -> newResultIds.contains(r.getId())))
                             .flatMap(m -> m.getContent().stream())
                             .anyMatch(block -> !(block instanceof ToolResultBlock));
 
