@@ -46,6 +46,38 @@ AgentScope Core includes Reactor Netty as its default HTTP transport. OpenAI use
 
 Use `OpenAIChatModel.httpTransportDefaults()` as a starting point for `.httpTransportConfig(...)`. A zero PING interval disables PING. For `.proxy(...)`, HTTP proxies must support CONNECT tunnels. An explicitly supplied `.httpTransport(...)` takes precedence, and application-wide factory overrides apply when the builder uses the default.
 
+## Generate an image
+
+`OpenAIMultiModalTool.openaiTextToImage` uses `gpt-image-2.6-flare` by default and generates one `1024x1024` image. For GPT Image, set `quality` to a value such as `low`, `medium`, or `high`, or pass `null` to use the [OpenAI Images API](https://developers.openai.com/api/reference/resources/images/methods/generate) default of `auto`.
+
+If you switch an existing call to GPT Image, the tool translates the legacy quality values `standard` and `hd` to `medium` and `high`, respectively.
+
+This command-line example saves the default PNG output to `lighthouse.png`.
+
+```java
+import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.ImageBlock;
+import io.agentscope.extensions.model.openai.tool.OpenAIMultiModalTool;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Base64;
+
+class GenerateImage {
+    public static void main(String[] args) throws java.io.IOException {
+        var tool = new OpenAIMultiModalTool(System.getenv("OPENAI_API_KEY"));
+        var result = tool.openaiTextToImage(
+            "A watercolor of a lighthouse at sunset", null, 1, "1024x1024", "high", null
+        ).block();
+        if (result.getOutput().get(0) instanceof ImageBlock image
+                && image.getSource() instanceof Base64Source source) {
+            Files.write(Path.of("lighthouse.png"), Base64.getDecoder().decode(source.getData()));
+        }
+    }
+}
+```
+
+GPT Image returns Base64 data. The tool omits `response_format` even if you pass `"url"` as the last argument. If a compatible endpoint returns a URL, `ImageBlock.getSource()` gives you a `URLSource` instead.
+
 ## Tool parameter schemas
 
 Before tools are sent, `OpenAIChatFormatter` checks each tool's parameter schema: when it contains `$defs` / `definitions` blocks, resolvable local `$ref` references are inlined and the definition blocks are removed, because many OpenAI-compatible endpoints reject schemas that contain references. Schemas without definition blocks are sent unchanged. Schemas generated from Java classes (for example by Jackson or victools) commonly use `$defs`, so no manual preprocessing is needed.
