@@ -47,6 +47,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
@@ -714,33 +717,92 @@ class ConversationCompactorTest {
                 Map.of("openai.response.incomplete_reason", "max_output_tokens"));
     }
 
-    /** Verifies that an "incomplete" summary without the output-limit cause stays accepted. */
+    /** Verifies that an explicitly incomplete summary cannot replace earlier messages. */
     @Test
-    void compactIfNeeded_acceptsIncompleteSummaryWithoutOutputLimitCause() {
-        Model noCause = scriptedSummary("INCOMPLETE_OK_SUMMARY", "incomplete", Map.of());
-        Model filtered =
-                scriptedSummary(
-                        "FILTERED_OK_SUMMARY",
-                        "incomplete",
-                        Map.of("openai.response.incomplete_reason", "content_filter"));
+    void compactIfNeeded_rejectsIncompleteSummaryWithoutOutputLimitCause() {
+        assertSummaryRejected("INCOMPLETE_SUMMARY", "incomplete", Map.of());
+        assertSummaryRejected(
+                "FILTERED_SUMMARY",
+                "incomplete",
+                Map.of("openai.response.incomplete_reason", "content_filter"));
+    }
 
-        for (Model model : List.of(noCause, filtered)) {
-            ConversationCompactor compactor =
-                    new ConversationCompactor(model, new MemoryFlushManager(null, null));
-            List<Msg> compacted =
-                    compactor
-                            .compactIfNeeded(
-                                    mock(RuntimeContext.class),
-                                    compactableMessages(),
-                                    config(true),
-                                    "agent",
-                                    "s")
-                            .block()
-                            .orElseThrow();
-            assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, compacted.get(0).getName());
-            assertEquals(
-                    List.of("TAIL_1", "TAIL_2"), texts(compacted.subList(1, compacted.size())));
-        }
+    /** Verifies that an explicit content-filter stop is also rejected. */
+    @Test
+    void compactIfNeeded_rejectsDirectContentFilterSummary() {
+        assertSummaryRejected("FILTERED_SUMMARY", "content_filter", Map.of());
+        assertSummaryRejected("FILTERED_SUMMARY", "CONTENT_FILTER", Map.of());
+    }
+
+    /**
+     * Verifies that rejecting an incomplete summary keeps lightweight reductions instead of
+     * replacing the conversation with partial text.
+     */
+    @Test
+    void compactIfNeeded_keepsLightweightReductionsWhenSummaryIsIncomplete() {
+        Model model = scriptedSummary("PARTIAL_SUMMARY", "incomplete", Map.of());
+        ConversationCompactor compactor =
+                new ConversationCompactor(model, new MemoryFlushManager(null, null));
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .triggerTokens(1)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .truncateArgs(null)
+                        .prune(
+                                CompactionConfig.PruneConfig.builder()
+                                        .protectTokens(0)
+                                        .minimumTokens(1)
+                                        .maxOutputChars(10)
+                                        .excludedTools(Set.of())
+                                        .build())
+                        .build();
+        List<Msg> input =
+                List.of(
+                        padded("M1"),
+                        padded("M2"),
+                        toolResult("bash", "x".repeat(100_000)),
+                        message("TAIL_1"));
+
+        List<Msg> kept =
+                compactor
+                        .compactIfNeeded(mock(RuntimeContext.class), input, config, "agent", "s")
+                        .block()
+                        .orElseThrow();
+
+        assertTrue(
+                kept.stream()
+                        .noneMatch(
+                                msg ->
+                                        ConversationCompactor.SUMMARY_MSG_NAME.equals(
+                                                msg.getName())));
+        assertEquals(4, kept.size());
+        assertTrue(text(kept.get(0)).startsWith("M1"));
+        assertTrue(text(kept.get(1)).startsWith("M2"));
+        assertEquals("TAIL_1", text(kept.get(3)));
+        assertTrue(TokenCounterUtil.calculateToken(kept) < TokenCounterUtil.calculateToken(input));
+    }
+
+    /** Verifies that providers which omit the finish reason keep working as before. */
+    @Test
+    void compactIfNeeded_acceptsSummaryWithoutFinishReason() {
+        Model model = scriptedSummary("VALID_SUMMARY", null);
+        ConversationCompactor compactor =
+                new ConversationCompactor(model, new MemoryFlushManager(null, null));
+        List<Msg> compacted =
+                compactor
+                        .compactIfNeeded(
+                                mock(RuntimeContext.class),
+                                compactableMessages(),
+                                config(true),
+                                "agent",
+                                "s")
+                        .block()
+                        .orElseThrow();
+        assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, compacted.get(0).getName());
+        assertTrue(text(compacted.get(0)).contains("VALID_SUMMARY"));
+        assertEquals(List.of("TAIL_1", "TAIL_2"), texts(compacted.subList(1, compacted.size())));
     }
 
     /** Verifies that summary output containing tool calls is rejected as a summary. */
@@ -1086,6 +1148,66 @@ class ConversationCompactorTest {
         assertEquals(latest, compacted.get(1));
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {8_192, 16_384, 20_000})
+    void standaloneReservationCannotConsumeTheEntireWindow(int window) {
+        var model = new RecordingModel(window);
+        var cfg = CompactionConfig.builder().build();
+        var effective = cfg.resolveForStandalone(window);
+        assertEquals((int) (window / 2 * 0.80), effective.getTriggerTokens());
+        assertEquals((int) (window / 2 * 0.10), effective.getKeepTokens());
+        var input = List.of(message("Hello"), message("How are you?"));
+        var result =
+                new ConversationCompactor(model, null)
+                        .compactIfNeeded(RuntimeContext.empty(), input, cfg, "agent", "s")
+                        .block();
+        assertTrue(result.isEmpty());
+        assertTrue(model.inputs.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1,content_filter", "2,incomplete", "3,content_filter"})
+    void rejectedBatchStopsSummarizationWithoutReplacingHistory(int rejectedBatch, String reason) {
+        var calls = new AtomicInteger();
+        var model = mock(Model.class);
+        when(model.getModelName()).thenReturn("small-summary");
+        when(model.getContextWindowSize()).thenReturn(1_000);
+        when(model.stream(any(), any(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            int batch = calls.incrementAndGet();
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("batch " + batch)
+                                                                    .build()))
+                                            .finishReason(batch == rejectedBatch ? reason : "stop")
+                                            .build());
+                        });
+        var cfg =
+                CompactionConfig.builder()
+                        .triggerTokens(10)
+                        .keepTokens(0)
+                        .keepMessages(1)
+                        .flushBeforeCompact(false)
+                        .summaryPrompt("{messages}")
+                        .build();
+        var history =
+                List.of(
+                        message("a".repeat(1_500)),
+                        message("b".repeat(1_500)),
+                        message("c".repeat(1_500)),
+                        message("tail"));
+        var result =
+                new ConversationCompactor(model, null)
+                        .compactIfNeeded(RuntimeContext.empty(), history, cfg, "agent", "s")
+                        .block();
+        assertEquals(rejectedBatch, calls.get());
+        assertTrue(result.isEmpty());
+    }
+
     @Test
     void oversizedSummaryUsesBatchesOnTheConfiguredModel() {
         var model = new RecordingModel(1_000);
@@ -1187,13 +1309,20 @@ class ConversationCompactorTest {
         assertEquals(1, model.inputs.size());
     }
 
-    @Test
-    void truncationFallbackChecksOnlyRemovedMessagesAndPreservesPriorSummary() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void truncationFallbackChecksOnlyRemovedMessagesAndPreservesPriorSummary(boolean carryUser) {
         InMemoryThreadJournalStore store = new InMemoryThreadJournalStore();
         Msg priorSummary = summary("Earlier summary kept verbatim");
         Msg removedRaw = padded("OLD_RAW");
         Msg latest = message("TAIL_KEEP");
-        List<Msg> input = List.of(priorSummary, removedRaw, latest);
+        Msg step = assistant("intermediate");
+        Msg tail = assistant("tail");
+        List<Msg> input =
+                carryUser
+                        ? List.of(priorSummary, removedRaw, latest, step, tail)
+                        : List.of(priorSummary, removedRaw, latest);
+        List<Msg> expectedRemoved = carryUser ? List.of(removedRaw, step) : List.of(removedRaw);
 
         Model truncatedModel =
                 new Model() {
@@ -1229,9 +1358,7 @@ class ConversationCompactorTest {
                         m -> 10L,
                         removed -> {
                             checked.set(List.copyOf(removed));
-                            return Mono.just(
-                                    removed.size() == 1
-                                            && removedRaw.getId().equals(removed.get(0).getId()));
+                            return Mono.just(expectedRemoved.equals(removed));
                         });
         RuntimeContext rc = RuntimeContext.builder().userId("u").sessionId("s").build();
         var journal = store.open(new ThreadKey("u", "agent", "s", "main"), rc);
@@ -1247,8 +1374,9 @@ class ConversationCompactorTest {
                             .build();
             List<Msg> result =
                     compactor.compactIfNeeded(rc, input, cfg, "agent", "s").block().orElseThrow();
-            assertEquals(List.of(removedRaw), checked.get());
-            assertEquals(3, result.size());
+            assertEquals(expectedRemoved, checked.get());
+            assertEquals(carryUser ? 4 : 3, result.size());
+            if (carryUser) assertEquals(tail, result.get(3));
             assertEquals(priorSummary, result.get(0));
             assertTrue(text(result.get(1)).contains("thread_history("));
             assertEquals(latest, result.get(2));

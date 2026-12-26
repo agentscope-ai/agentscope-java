@@ -21,7 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.Agent;
@@ -30,6 +33,9 @@ import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.ThreadHistory;
+import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -46,7 +52,9 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.builtin.TodoTools;
 import io.agentscope.core.tool.builtin.TodoTools.TodoItem;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
@@ -56,11 +64,13 @@ import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.PathPolicy;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
@@ -69,6 +79,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 class HarnessContextBudgetTest {
     private final Agent agent = mock(Agent.class);
@@ -494,6 +506,278 @@ class HarnessContextBudgetTest {
         assertTrue(manifests.get(0).transforms().contains("tool_result_offload"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void capsBothImageTypesInOrderEvenWithoutSummarizing(boolean summaryRequest) {
+        var first = image();
+        var second = data("image/png", "AQ==");
+        var audio = data("audio/wav", "Ag==");
+        var third = data("image/png", "Aw==");
+        var receipt =
+                new ToolResultBlock(
+                        "call", "read", List.of(second, audio, third), Map.of("preserve", true));
+        var response = Msg.builder().role(MsgRole.TOOL).content(receipt).build();
+        var request = input(List.of(first, toolCall("call", "read"), response));
+        ModelCallInput prepared =
+                prepare(
+                        imageCapBuilder(1, null),
+                        request,
+                        summaryRequest ? Purpose.SUMMARY : Purpose.REASONING);
+
+        Msg older = prepared.messages().get(0);
+        assertEquals(first.getId(), older.getId());
+        assertTrue(older.getTextContent().contains("removed to free context space"));
+        ToolResultBlock rewritten =
+                (ToolResultBlock) prepared.messages().get(2).getContent().get(0);
+        assertEquals(receipt.getId(), rewritten.getId());
+        assertEquals(receipt.getName(), rewritten.getName());
+        assertEquals(receipt.getMetadata(), rewritten.getMetadata());
+        assertEquals(receipt.getState(), rewritten.getState());
+        assertTrue(((TextBlock) rewritten.getOutput().get(0)).getText().contains("removed"));
+        assertSame(audio, rewritten.getOutput().get(1));
+        assertSame(third, rewritten.getOutput().get(2));
+        assertEquals(prepared.messages(), state.contextMutable());
+        assertEquals(0, summaryCalls.get());
+    }
+
+    @Test
+    void defaultImageCapDoesNotTouchStorageOrHistory() {
+        AbstractFilesystem filesystem = mock(AbstractFilesystem.class);
+        List<Msg> history = List.of(image(data("image/png", "AQ==")), image());
+        var prepared = prepare(imageCapBuilder(0, filesystem), input(history));
+        assertEquals(history, prepared.messages());
+        assertEquals(history, state.contextMutable());
+        verifyNoInteractions(filesystem);
+    }
+
+    @Test
+    void infersUrlImageTypeWithoutExposingOrFetchingItsSource() {
+        AbstractFilesystem filesystem = mock(AbstractFilesystem.class);
+        var reference =
+                image(
+                        DataBlock.builder()
+                                .source(new URLSource("file:///synthetic/private-image.png"))
+                                .build());
+        var unknown =
+                image(
+                        DataBlock.builder()
+                                .source(new URLSource("https://example.invalid/file.custom"))
+                                .build());
+        var keep = image();
+
+        var prepared =
+                prepare(imageCapBuilder(1, filesystem), input(List.of(unknown, reference, keep)));
+
+        assertSame(unknown, prepared.messages().get(0));
+        assertTrue(prepared.messages().get(1).getTextContent().contains("removed"));
+        assertFalse(prepared.messages().get(1).getTextContent().contains("private-image.png"));
+        assertSame(keep, prepared.messages().get(2));
+        verifyNoInteractions(filesystem);
+    }
+
+    @Test
+    void asyncContextSourceDoesNotRunWorkspaceUploadOnItsNonBlockingWorker() {
+        AbstractFilesystem filesystem = mock(AbstractFilesystem.class);
+        when(filesystem.uploadFiles(same(rc), anyList()))
+                .thenAnswer(
+                        invocation -> {
+                            assertFalse(Schedulers.isInNonBlockingThread());
+                            List<Map.Entry<String, byte[]>> files = invocation.getArgument(1);
+                            return List.of(FileUploadResponse.success(files.get(0).getKey()));
+                        });
+        ContextSources sources =
+                ContextSources.empty()
+                        .withSource(
+                                "async",
+                                request ->
+                                        Mono.delay(Duration.ofMillis(10))
+                                                .map(
+                                                        tick -> {
+                                                            assertTrue(
+                                                                    Schedulers
+                                                                            .isInNonBlockingThread());
+                                                            return List.<ContextBlock>of();
+                                                        }),
+                                ContextSourceOptions.defaults());
+        var newest = image();
+        var prepared =
+                prepare(
+                        imageCapBuilder(
+                                CompactionConfig.builder().maxImages(1).triggerMessages(0).build(),
+                                filesystem,
+                                sources),
+                        input(List.of(image(data("image/png", "AQ==")), newest)));
+
+        assertTrue(prepared.messages().get(0).getTextContent().contains("saved to workspace"));
+        assertSame(newest, prepared.messages().get(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedOffloadStillCompactsOriginalImages(boolean invalidBase64) {
+        AbstractFilesystem filesystem = mock(AbstractFilesystem.class);
+        AtomicInteger writes = new AtomicInteger();
+        when(filesystem.uploadFiles(same(rc), anyList()))
+                .thenAnswer(
+                        invocation -> {
+                            List<Map.Entry<String, byte[]>> files = invocation.getArgument(1);
+                            String path = files.get(0).getKey();
+                            return List.of(
+                                    writes.incrementAndGet() == 1
+                                            ? FileUploadResponse.success(path)
+                                            : FileUploadResponse.fail(
+                                                    path, "synthetic write failure"));
+                        });
+        List<Msg> history =
+                List.of(
+                        image(data("image/png", "AQ==")),
+                        image(data("image/png", invalidBase64 ? "!" : "Ag==")),
+                        image());
+        var compacted = List.of(message("compacted"));
+        var seen = new ArrayList<List<Msg>>();
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .maxImages(1)
+                        .triggerMessages(1)
+                        .flushBeforeCompact(false)
+                        .strategy(
+                                request -> {
+                                    seen.add(request.messages());
+                                    return Mono.just(Optional.of(compacted));
+                                })
+                        .build();
+
+        var prepared =
+                prepare(
+                        imageCapBuilder(config, filesystem, ContextSources.empty()),
+                        input(history));
+
+        assertEquals(invalidBase64 ? 1 : 2, writes.get());
+        assertEquals(1, seen.size());
+        for (int i = 0; i < history.size(); i++) assertSame(history.get(i), seen.get(0).get(i));
+        assertEquals(compacted, prepared.messages());
+        assertEquals(compacted, state.contextMutable());
+    }
+
+    @Test
+    void aPartialUploadFailureLeavesBothViewsUnchanged() {
+        AbstractFilesystem filesystem = mock(AbstractFilesystem.class);
+        AtomicInteger writes = new AtomicInteger();
+        when(filesystem.uploadFiles(same(rc), anyList()))
+                .thenAnswer(
+                        invocation -> {
+                            List<Map.Entry<String, byte[]>> files = invocation.getArgument(1);
+                            assertEquals(1, files.size());
+                            String path = files.get(0).getKey();
+                            return List.of(
+                                    writes.incrementAndGet() == 1
+                                            ? FileUploadResponse.success(path)
+                                            : FileUploadResponse.fail(
+                                                    path, "synthetic write failure"));
+                        });
+        List<Msg> history =
+                List.of(
+                        image(data("image/png", "AQ==")),
+                        image(data("image/png", "Ag==")),
+                        image());
+        var prepared = prepare(imageCapBuilder(1, filesystem), input(history));
+        assertEquals(2, writes.get());
+        assertEquals(history, prepared.messages());
+        assertEquals(history, state.contextMutable());
+    }
+
+    @Test
+    void interruptedUploadDoesNotReplaceDurableHistory() {
+        AbstractFilesystem filesystem = mock(AbstractFilesystem.class);
+        when(filesystem.uploadFiles(same(rc), anyList()))
+                .thenThrow(
+                        new IllegalStateException(new InterruptedException("synthetic interrupt")));
+        List<Msg> history = List.of(image(data("image/png", "AQ==")), image());
+        var request = input(history);
+        assertThrows(
+                IllegalStateException.class,
+                () -> prepare(imageCapBuilder(1, filesystem), request));
+        assertEquals(history, state.contextMutable());
+    }
+
+    @Test
+    void capsHookRewrittenViewWithoutPersistingIt() {
+        var first = image();
+        var second = image();
+        var history = List.of(first, second);
+        input(history);
+        var hookEdited = first.withContent(List.of(data("image/png", "AQ==")));
+        var request = new ModelCallInput(List.of(hookEdited, second), List.of(), null, primary);
+
+        var prepared = prepare(imageCapBuilder(1, null), request);
+
+        assertTrue(prepared.messages().get(0).getTextContent().contains("removed"));
+        assertEquals(history, state.contextMutable());
+    }
+
+    @Test
+    void compactorSeesTextForExcessImagesBeforeChoosingWhatToPreserve() {
+        List<List<Msg>> seenByCompactor = new ArrayList<>();
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .maxImages(1)
+                        .triggerMessages(1)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .strategy(
+                                request -> {
+                                    seenByCompactor.add(request.messages());
+                                    return Mono.just(Optional.empty());
+                                })
+                        .build();
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(
+                        new ContextPolicy(
+                                8000, 1, 1, ContextTokenEstimator.approximate(), manifests::add),
+                        new CompactionMiddleware(null, summary, config),
+                        null);
+        var retained = image();
+        var older = image(data("image/png", "AQ=="));
+
+        prepare(builder, input(List.of(older, retained)));
+
+        assertEquals(1, seenByCompactor.size());
+        Msg replacement = seenByCompactor.get(0).get(0);
+        assertEquals(older.getId(), replacement.getId());
+        assertTrue(replacement.getTextContent().contains("removed"));
+        assertSame(retained, seenByCompactor.get(0).get(1));
+    }
+
+    private HarnessContextBuilder imageCapBuilder(int maxImages, AbstractFilesystem filesystem) {
+        return imageCapBuilder(
+                CompactionConfig.builder()
+                        .maxImages(maxImages)
+                        .triggerMessages(0)
+                        .flushBeforeCompact(false)
+                        .build(),
+                filesystem,
+                ContextSources.empty());
+    }
+
+    private HarnessContextBuilder imageCapBuilder(
+            CompactionConfig config, AbstractFilesystem filesystem, ContextSources sources) {
+        return new HarnessContextBuilder(
+                new ContextPolicy(8000, 1, 1, ContextTokenEstimator.approximate(), manifests::add),
+                new CompactionMiddleware(null, summary, config, null, false, null, filesystem),
+                null,
+                sources,
+                ContextSelectionPolicy.defaults());
+    }
+
+    private static DataBlock data(String mediaType, String bytes) {
+        return DataBlock.builder().source(new Base64Source(mediaType, bytes)).build();
+    }
+
+    private static Msg image(ContentBlock content) {
+        return Msg.builder().role(MsgRole.USER).content(content).build();
+    }
+
     @Test
     void summaryPurposeIrreducibleHistoryStillRejects() {
         List<Msg> history = List.of(image());
@@ -696,6 +980,8 @@ class HarnessContextBudgetTest {
                                 .build(),
                         null,
                         false,
+                        null,
+                        null,
                         store,
                         "test-id");
         var builder = new HarnessContextBuilder(ContextPolicy.defaults(), compaction, null);

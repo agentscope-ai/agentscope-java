@@ -97,6 +97,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `triggerMessages` | `0` | 按条数触发（`0` 表示关闭；默认纯按 token 水印触发） |
 | `triggerTokens` | `0` | 正数指定历史 token 触发阈值，`0` 使用按整份输入计算的动态水位 |
 | `triggerRatio` | `0.80` | 当 `triggerTokens` 为 `0` 时，按模型窗口或更低的输入上限计算（范围 `(0, 1]`） |
+| `reserved` | `20_000` | 独立调用压缩器时，先从已知模型窗口扣除此值，再按比例计算水位和尾部。若预留量达到或超过窗口大小，则以半个窗口作为预算。Harness 构建完整请求时单独计算输出预留和安全余量。 |
 | `keepMessages` | `20` | 保留尾部条数 |
 | `keepTokens` | `-1` | `-1` 按比例保留尾部，`0` 使用 `keepMessages`，正数指定固定 token 目标 |
 | `keepTokensRatio` | `0.10` | 按模型窗口或更低的输入上限计算尾部，仍受可用空间和显式上下限约束 |

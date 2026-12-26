@@ -691,6 +691,9 @@ ReActAgent.builder()
 |---|---|
 | `enableMetaTool(true)` | Registers `list_tools` / `activate_group` meta tools — lets the LLM discover and switch tool groups |
 | `enableTaskList()` | Registers task-list tools — lets the LLM decompose complex tasks into steps and track progress |
+| `maxIncompleteTaskContinuations(int)` | Opt-in per-call cap on automatic continuation nudges when the model stops with text only while task-list items are still pending (`0` disables, default) |
+
+When `maxIncompleteTaskContinuations(n)` (`n > 0`) is set alongside `enableTaskList(true)` (or a `todo_write` tool in the toolkit), `ReActAgent` injects a synthetic continuation reminder and advances to the next reasoning iteration if the model emits a text-only stop after executing at least one real tool in the current call while tools remain allowed and the task list still has `pending` items alongside `in_progress` or `completed` items. Consecutive nudges without an intervening real tool execution are always capped at `1`, and calls that are interrupted, refused, using structured output, or at `maxIters` are never nudged. Custom middlewares and tools that legitimately end a turn early with open tasks can call `ReActAgent.suppressIncompleteTaskContinuation(ctx)` to suppress further nudges for the remainder of the current call. `HarnessAgent.Builder` forwards `maxIncompleteTaskContinuations(int)` to its delegate (including `Builder.fromAgent(...)`), while automatically constructed subagents keep the default `0`.
 
 ## Further reading
 

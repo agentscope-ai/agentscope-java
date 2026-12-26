@@ -18,8 +18,12 @@ package io.agentscope.extensions.mongodb.store;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoWriteException;
+import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.DeleteOptions;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.model.IndexOptions;
@@ -35,7 +39,10 @@ import io.agentscope.extensions.mongodb.MongoIndexUtils;
 import io.agentscope.extensions.mongodb.MongoKeyEscaper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -47,12 +54,16 @@ import org.bson.conversions.Bson;
  *
  * <p>Each item is stored as a separate MongoDB document. Namespace paths and keys are encoded
  * into a compound {@code _id} for uniqueness, using {@code \\u001F} (ASCII Unit Separator) as
- * the segment delimiter. The {@code namespace} field stores the full namespace path with a
- * trailing separator, enabling prefix-matching via range queries ({@code $gte}/{$lt}) on the
- * compound index — consistent with {@code PostgresBaseStore} and {@code JdbcStore}.
+ * the segment delimiter. A range on this immutable address provides binary prefix ordering.
  *
  * <p>Supports optimistic concurrency via a {@code version} field. Value serialization uses
  * {@link JsonCodec#convertValue} to avoid an intermediate JSON string round-trip.
+ *
+ * <p>Address comparisons use simple (binary) collation, independently of the collection default.
+ * Existing non-simple unique indexes may still reject case aliases; the collation overrides do
+ * not migrate stored data. A non-simple collection needs an auxiliary simple index on the
+ * immutable address. Conflicts on that index fail initialization; the existing namespace/key
+ * index retains its normal migration policy.
  */
 public class MongoBaseStore implements BaseStore {
 
@@ -62,12 +73,17 @@ public class MongoBaseStore implements BaseStore {
     private static final String FIELD_VALUE = "value";
     private static final String FIELD_VERSION = "version";
 
+    private static final Collation SIMPLE_COLLATION = Collation.builder().locale("simple").build();
+    private static final int MAX_BATCH_IDS = 500;
+    private static final int BATCH_BYTE_BUDGET = 8 * 1024 * 1024;
+
     static final char NS_SEPARATOR = '\u001F';
 
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
 
     private final MongoCollection<Document> collection;
     private final JsonCodec codec;
+    private final boolean collatedCollection;
 
     /**
      * Creates a new instance using the shared {@link JsonUtils#getJsonCodec()}.
@@ -91,7 +107,7 @@ public class MongoBaseStore implements BaseStore {
         Objects.requireNonNull(collectionName, "collectionName");
         this.collection = database.getCollection(collectionName);
         this.codec = codec;
-        ensureIndexes();
+        this.collatedCollection = ensureIndexes();
     }
 
     @Override
@@ -101,14 +117,13 @@ public class MongoBaseStore implements BaseStore {
         Document doc =
                 collection
                         .find(Filters.eq(id))
+                        .collation(SIMPLE_COLLATION)
                         .projection(Projections.include(FIELD_VALUE, FIELD_VERSION))
                         .first();
         if (doc == null) {
             return null;
         }
-        Map<String, Object> value = parseValue(doc.get(FIELD_VALUE));
-        long version = doc.containsKey(FIELD_VERSION) ? doc.getLong(FIELD_VERSION) : 0L;
-        return new StoreItem(key, value, version);
+        return toItem(key, doc);
     }
 
     @Override
@@ -124,9 +139,8 @@ public class MongoBaseStore implements BaseStore {
                         Updates.setOnInsert(FIELD_ID, id),
                         Updates.setOnInsert(FIELD_KEY, key),
                         Updates.setOnInsert(FIELD_NAMESPACE, nsKey));
-        // A duplicate-key error (11000) can only occur on the very first concurrent insert of a
-        // brand-new item — two writers upserting the same _id — so retry once; on the second
-        // attempt the document already exists and the upsert degrades to a plain update.
+        // Retry a concurrent first insert once so the loser can update the existing _id.
+        // A conflict from a non-simple unique index remains a duplicate-key error on retry.
         int attempt = 0;
         while (true) {
             try {
@@ -193,50 +207,124 @@ public class MongoBaseStore implements BaseStore {
                     collection.findOneAndUpdate(
                             filter,
                             update,
-                            new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER));
+                            new FindOneAndUpdateOptions()
+                                    .collation(SIMPLE_COLLATION)
+                                    .returnDocument(ReturnDocument.AFTER));
         }
 
         return result != null;
     }
 
     /**
-     * Searches for items within a namespace, including child namespaces (prefix matching).
+     * Searches for items in one namespace, by key order.
      *
-     * <p>The namespace path is encoded with a trailing separator so that a range query
-     * {@code gte(nsPrefix)} / {@code lt(nsPrefix + \uFFFF)} matches both the exact namespace
-     * and all descendant sub-namespaces, consistent with {@code InMemoryStore},
-     * {@code PostgresBaseStore}, and {@code JdbcStore}.
-     *
-     * <p><b>Note:</b> the upper bound uses {@code Character.MAX_VALUE} ({@code \uFFFF}), which
-     * does not match namespace segments containing Unicode supplementary characters (code points
-     * above {@code U+FFFF}, such as emoji). This is a theoretical limitation — supplementary
-     * characters are unlikely in namespace segments — and the range query preserves full B-tree
-     * index utilisation, which a {@code $regex} prefix match would not.
+     * <p>The namespace is matched exactly, so a child namespace is a different container and does
+     * not leak into the result. Sorting by {@code key} can use the {@code (namespace, key)} index
+     * when its collation matches.
      */
     @Override
     public List<StoreItem> search(List<String> namespace, int limit, int offset) {
         if (limit <= 0) {
             return List.of();
         }
-        String nsPrefix = namespacePath(namespace);
+        String nsKey = namespacePath(namespace);
         List<Document> docs =
-                collection
-                        .find(
-                                Filters.and(
-                                        Filters.gte(FIELD_NAMESPACE, nsPrefix),
-                                        Filters.lt(
-                                                FIELD_NAMESPACE, nsPrefix + Character.MAX_VALUE)))
-                        .sort(Sorts.ascending(FIELD_KEY))
-                        .skip(Math.max(offset, 0))
-                        .limit(limit)
-                        .projection(Projections.include(FIELD_KEY, FIELD_VALUE, FIELD_VERSION))
+                findPage(nsKey, null, limit, offset)
+                        .projection(Projections.include(FIELD_ID, FIELD_VALUE, FIELD_VERSION))
                         .into(new ArrayList<>());
         List<StoreItem> result = new ArrayList<>(docs.size());
         for (Document doc : docs) {
-            String key = doc.getString(FIELD_KEY);
-            Map<String, Object> value = parseValue(doc.get(FIELD_VALUE));
-            long version = doc.containsKey(FIELD_VERSION) ? doc.getLong(FIELD_VERSION) : 0L;
-            result.add(new StoreItem(key, value, version));
+            String key = doc.getString(FIELD_ID).substring(nsKey.length());
+            result.add(toItem(key, doc));
+        }
+        return result;
+    }
+
+    @Override
+    public boolean supportsNativeKeyListing() {
+        return true;
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String nsKey = namespacePath(namespace);
+        List<Document> docs =
+                findPage(nsKey, prefix == null ? "" : prefix, limit, offset)
+                        .projection(Projections.include(FIELD_ID))
+                        .into(new ArrayList<>());
+        return docs.stream().map(doc -> doc.getString(FIELD_ID).substring(nsKey.length())).toList();
+    }
+
+    private FindIterable<Document> findPage(String nsKey, String prefix, int limit, int offset) {
+        Bson scope = Filters.eq(FIELD_NAMESPACE, nsKey);
+        String sort = FIELD_KEY;
+        if (collatedCollection || prefix != null) {
+            String start = nsKey + (prefix == null ? "" : prefix);
+            String end = prefixUpperBound(start);
+            if (collatedCollection) {
+                // Old collated CAS updates could change both address fields, but never _id.
+                // Exclude descendants by checking for another delimiter after the namespace.
+                var nextSeparator =
+                        new Document(
+                                "$indexOfBytes",
+                                List.of(
+                                        "$_id",
+                                        String.valueOf(NS_SEPARATOR),
+                                        nsKey.getBytes(StandardCharsets.UTF_8).length));
+                scope = Filters.expr(new Document("$eq", List.of(nextSeparator, -1)));
+            }
+            Bson lower = Filters.gte(FIELD_ID, start);
+            scope =
+                    end == null
+                            ? Filters.and(scope, lower)
+                            : Filters.and(scope, lower, Filters.lt(FIELD_ID, end));
+            sort = FIELD_ID;
+        }
+        return collection
+                .find(scope)
+                .collation(SIMPLE_COLLATION)
+                .sort(Sorts.ascending(sort))
+                .skip(Math.max(offset, 0))
+                .limit(limit);
+    }
+
+    @Override
+    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return List.of();
+        }
+        String nsKey = namespacePath(namespace);
+        var distinct = new LinkedHashSet<String>();
+        for (String key : keys) {
+            validateKey(key);
+            distinct.add(key);
+        }
+        Map<String, StoreItem> found = new HashMap<>();
+        List<String> ids = new ArrayList<>();
+        long bytes = 0;
+        for (String key : distinct) {
+            String id = nsKey + key;
+            // Upper bound for UTF-8 plus BSON element overhead. Leave room for command metadata.
+            long size = 3L * id.length() + 16;
+            if (!ids.isEmpty()
+                    && (ids.size() == MAX_BATCH_IDS || bytes + size > BATCH_BYTE_BUDGET)) {
+                readIds(nsKey, ids, found);
+                ids = new ArrayList<>();
+                bytes = 0;
+            }
+            ids.add(id);
+            bytes += size;
+        }
+        readIds(nsKey, ids, found);
+        List<StoreItem> result = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            StoreItem item = found.get(key);
+            if (item != null) {
+                result.add(item);
+            }
         }
         return result;
     }
@@ -245,17 +333,56 @@ public class MongoBaseStore implements BaseStore {
     public void delete(List<String> namespace, String key) {
         validateKey(key);
         String id = itemDocId(namespace, key);
-        collection.deleteOne(Filters.eq(id));
+        collection.deleteOne(Filters.eq(id), new DeleteOptions().collation(SIMPLE_COLLATION));
     }
 
     // ────────────────── Internal Helpers ──────────────────
 
-    private void ensureIndexes() {
+    private void readIds(String nsKey, List<String> ids, Map<String, StoreItem> found) {
+        var docs =
+                collection
+                        .find(Filters.in(FIELD_ID, ids))
+                        .collation(SIMPLE_COLLATION)
+                        .projection(Projections.include(FIELD_ID, FIELD_VALUE, FIELD_VERSION))
+                        .into(new ArrayList<>());
+        for (Document doc : docs) {
+            String key = doc.getString(FIELD_ID).substring(nsKey.length());
+            found.put(key, toItem(key, doc));
+        }
+    }
+
+    private StoreItem toItem(String key, Document doc) {
+        long version = doc.containsKey(FIELD_VERSION) ? doc.getLong(FIELD_VERSION) : 0L;
+        return new StoreItem(key, parseValue(doc.get(FIELD_VALUE)), version);
+    }
+
+    private boolean ensureIndexes() {
         MongoIndexUtils.createIndexWithMigration(
                 collection,
                 Indexes.compoundIndex(
                         Indexes.ascending(FIELD_NAMESPACE), Indexes.ascending(FIELD_KEY)),
                 new IndexOptions());
+        try (MongoCursor<Document> indexes = collection.listIndexes().iterator()) {
+            while (indexes.hasNext()) {
+                Document index = indexes.next();
+                if (!"_id_".equals(index.getString("name"))) {
+                    continue;
+                }
+                Document collation = index.get("collation", Document.class);
+                if (collation != null && !"simple".equals(collation.getString("locale"))) {
+                    // A compound pattern avoids _id index restrictions. Do not migrate conflicts.
+                    collection.createIndex(
+                            Indexes.ascending(FIELD_ID, FIELD_NAMESPACE),
+                            new IndexOptions()
+                                    .name("store_simple_id_namespace")
+                                    .collation(SIMPLE_COLLATION));
+                    return true;
+                }
+                return false;
+            }
+        }
+        throw new IllegalStateException(
+                "Cannot determine store collection collation: missing _id_ index");
     }
 
     private static void validateKey(String key) {
@@ -271,21 +398,45 @@ public class MongoBaseStore implements BaseStore {
         return namespacePath(namespace) + key;
     }
 
+    /** Finds the first UTF-8 bytewise string after the entire prefix range, if one exists. */
+    private static String prefixUpperBound(String prefix) {
+        for (int end = prefix.length(); end > 0; ) {
+            int codePoint = prefix.codePointBefore(end);
+            end -= Character.charCount(codePoint);
+            if (codePoint == Character.MAX_CODE_POINT) {
+                continue;
+            }
+            int next = codePoint + 1;
+            if (next == Character.MIN_SURROGATE) {
+                next = Character.MAX_SURROGATE + 1;
+            }
+            return new StringBuilder(end + 2)
+                    .append(prefix, 0, end)
+                    .appendCodePoint(next)
+                    .toString();
+        }
+        return null;
+    }
+
     /**
-     * Encodes a namespace path into a string suitable for prefix matching. Segments are joined
-     * with {@code \\u001F} (ASCII Unit Separator), and a trailing separator is appended so that
-     * range queries ({@code gte}/{@code lt}) can match both the exact namespace and all
-     * descendant sub-namespaces — consistent with {@code PostgresBaseStore} and
-     * {@code JdbcStore}.
+     * Encodes a namespace path. Every segment is followed by the ASCII unit separator (0x1F).
+     * Historically the root namespace and one empty segment shared the same encoding. Keep that
+     * address for the root so existing documents remain readable. The singleton empty segment
+     * uses the empty encoding, which no historical namespace could produce.
      *
      * @throws NullPointerException if namespace is null
      * @throws IllegalArgumentException if any segment is null or contains the separator char
      */
     private static String namespacePath(List<String> namespace) {
         Objects.requireNonNull(namespace, "namespace must not be null");
+        if (namespace.isEmpty()) {
+            return String.valueOf(NS_SEPARATOR);
+        }
+        if (namespace.size() == 1 && "".equals(namespace.get(0))) {
+            return "";
+        }
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < namespace.size(); i++) {
-            String segment = namespace.get(i);
+        for (String segment : namespace) {
             if (segment == null) {
                 throw new IllegalArgumentException("namespace segment must not be null");
             }
@@ -293,12 +444,8 @@ public class MongoBaseStore implements BaseStore {
                 throw new IllegalArgumentException(
                         "namespace segment must not contain the unit separator (0x1F)");
             }
-            if (i > 0) {
-                sb.append(NS_SEPARATOR);
-            }
-            sb.append(segment);
+            sb.append(segment).append(NS_SEPARATOR);
         }
-        sb.append(NS_SEPARATOR);
         return sb.toString();
     }
 
@@ -321,6 +468,6 @@ public class MongoBaseStore implements BaseStore {
     }
 
     private static UpdateOptions upsert() {
-        return new UpdateOptions().upsert(true);
+        return new UpdateOptions().upsert(true).collation(SIMPLE_COLLATION);
     }
 }

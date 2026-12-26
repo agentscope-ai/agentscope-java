@@ -99,6 +99,7 @@ Common options:
 | `triggerMessages` | `0` | Trigger by message count (`0` = off; token-watermark driven by default) |
 | `triggerTokens` | `0` | A positive value sets the history-token threshold. `0` uses the dynamic full-input watermark. |
 | `triggerRatio` | `0.80` | Fraction in `(0, 1]` of the model window or a lower input cap when `triggerTokens` is `0` |
+| `reserved` | `20_000` | Standalone compaction deducts this amount from a known model window before applying the ratios. If it would consume the whole window, half the window is used as the budget instead. Harness request preparation uses its own output and safety reservations. |
 | `keepMessages` | `20` | Number of tail messages to keep |
 | `keepTokens` | `-1` | `-1` uses the proportional tail. `0` uses `keepMessages`. A positive value sets a fixed token target. |
 | `keepTokensRatio` | `0.10` | Fraction of the model window or a lower input cap kept as the dynamic tail, subject to available space and optional minimum and maximum |

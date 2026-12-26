@@ -40,6 +40,7 @@ import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonException;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.context.LearnedContextWindows;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
@@ -48,6 +49,7 @@ import io.agentscope.harness.agent.memory.compaction.TokenCounterUtil;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -78,7 +80,7 @@ import reactor.core.scheduler.Schedulers;
  * <p>When {@link CompactionConfig#getTriggerTokens()} is 0 (dynamic mode, the default), the
  * effective trigger scales the final request compiler's model window or input cap by {@link
  * CompactionConfig#getTriggerRatio()} (default {@value CompactionConfig#DEFAULT_TRIGGER_RATIO}).
- * Standalone middleware scales {@code model.getContextWindowSize() - reserved}.
+ * Standalone middleware scales the budget from {@link CompactionConfig#standaloneBudget(int)}.
  * A window learned from a previous overflow error (see {@link LearnedContextWindows}) is used
  * in place of an unreported one. Without either, standalone compaction uses
  * {@link CompactionConfig#FALLBACK_TRIGGER_TOKENS} as its budget before applying the ratio.
@@ -103,6 +105,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     private final LearnedContextWindows learnedWindows;
     private final boolean memoryEnabled;
     private final String flushPrompt;
+    private final AbstractFilesystem filesystem;
     private final ThreadJournalStore recoveryJournal;
     private final String journalAgentId;
 
@@ -126,7 +129,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             CompactionConfig config,
             LearnedContextWindows learnedWindows,
             boolean memoryEnabled) {
-        this(workspaceManager, model, config, learnedWindows, memoryEnabled, null, null, null);
+        this(workspaceManager, model, config, learnedWindows, memoryEnabled, null);
     }
 
     /**
@@ -140,37 +143,13 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             LearnedContextWindows learnedWindows,
             boolean memoryEnabled,
             String flushPrompt) {
-        this(
-                workspaceManager,
-                model,
-                config,
-                learnedWindows,
-                memoryEnabled,
-                flushPrompt,
-                null,
-                null);
+        this(workspaceManager, model, config, learnedWindows, memoryEnabled, flushPrompt, null);
     }
 
-    /** Uses the Harness thread journal to verify recoverability before truncating history. */
-    public CompactionMiddleware(
-            WorkspaceManager workspaceManager,
-            Model model,
-            CompactionConfig config,
-            LearnedContextWindows learnedWindows,
-            boolean memoryEnabled,
-            ThreadJournalStore recoveryJournal,
-            String journalAgentId) {
-        this(
-                workspaceManager,
-                model,
-                config,
-                learnedWindows,
-                memoryEnabled,
-                null,
-                recoveryJournal,
-                journalAgentId);
-    }
-
+    /**
+     * @param filesystem scoped workspace filesystem for image offload; {@code null} uses
+     *     pathless removal notices
+     */
     public CompactionMiddleware(
             WorkspaceManager workspaceManager,
             Model model,
@@ -178,6 +157,28 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             LearnedContextWindows learnedWindows,
             boolean memoryEnabled,
             String flushPrompt,
+            AbstractFilesystem filesystem) {
+        this(
+                workspaceManager,
+                model,
+                config,
+                learnedWindows,
+                memoryEnabled,
+                flushPrompt,
+                filesystem,
+                null,
+                null);
+    }
+
+    /** 使用与历史工具相同的日志和工作区，在截断前核验消息。 */
+    public CompactionMiddleware(
+            WorkspaceManager workspaceManager,
+            Model model,
+            CompactionConfig config,
+            LearnedContextWindows learnedWindows,
+            boolean memoryEnabled,
+            String flushPrompt,
+            AbstractFilesystem filesystem,
             ThreadJournalStore recoveryJournal,
             String journalAgentId) {
         this.workspaceManager = workspaceManager;
@@ -186,6 +187,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
         this.learnedWindows = learnedWindows;
         this.memoryEnabled = memoryEnabled;
         this.flushPrompt = flushPrompt;
+        this.filesystem = filesystem;
         this.recoveryJournal = recoveryJournal;
         this.journalAgentId = journalAgentId;
     }
@@ -314,12 +316,14 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             .triggerMessages(1)
                                                             .keepMessages(recoveryTailSize(before))
                                                             .keepTokens(0)
+                                                            .maxImages(config.getMaxImages())
                                                             .flushBeforeCompact(
                                                                     config.isFlushBeforeCompact())
                                                             .build(),
                                                     learnedWindows,
                                                     memoryEnabled,
                                                     flushPrompt,
+                                                    filesystem,
                                                     recoveryJournal,
                                                     journalAgentId);
                                     return forced.prepareCandidate(
@@ -483,12 +487,13 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                             conversation.add(msg);
                         }
                     }
-                    CompactionConfig effective =
+                    CompactionConfig budgeted =
                             config.resolveForRequestBudget(
                                     conversationBudget, ratioBudget, fixedTokens);
-                    if (effective.getPruneConfig() != null) {
-                        effective = effective.withPruneExclusions(nonPrunableToolNames(agent));
-                    }
+                    CompactionConfig effective =
+                            budgeted.getPruneConfig() == null
+                                    ? budgeted
+                                    : budgeted.withPruneExclusions(nonPrunableToolNames(agent));
                     // Dedicated compaction model when configured; otherwise the executing
                     // agent's per-call model (context pin or identity resolution, else its
                     // default), so the summary follows the model serving the conversation.
@@ -533,35 +538,55 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                     : rc.getSessionId() != null && !rc.getSessionId().isBlank()
                                             ? rc.getSessionId()
                                             : "default";
-                    return compactor
-                            .compactIfNeeded(
-                                    rc, conversation, effective, historyAgentId, historySessionId)
-                            .onErrorResume(
-                                    error -> {
-                                        if (ExceptionUtils.containsInterruptedException(error)
-                                                || JournalException.causedBy(error))
-                                            return Mono.error(error);
-                                        log.warn(
-                                                "Compaction failed; final request budget validation"
-                                                        + " still applies",
-                                                error);
-                                        return Mono.just(Optional.empty());
-                                    })
-                            .map(
-                                    result -> {
-                                        if (result.isEmpty())
-                                            return new Candidate(input, canonical);
-                                        List<Msg> compacted = result.get();
-                                        List<Msg> messages = new ArrayList<>(prefix);
-                                        messages.addAll(compacted);
-                                        return new Candidate(
-                                                new ModelCallInput(
-                                                        List.copyOf(messages),
-                                                        input.tools(),
-                                                        input.options(),
-                                                        input.model()),
-                                                canCommit ? compacted : canonical);
-                                    });
+                    return ContextImageOffloader.cap(
+                                    conversation, effective.getMaxImages(), filesystem, rc)
+                            .flatMap(
+                                    retained ->
+                                            compactor
+                                                    .compactIfNeeded(
+                                                            rc,
+                                                            retained,
+                                                            effective,
+                                                            historyAgentId,
+                                                            historySessionId)
+                                                    .onErrorResume(
+                                                            error -> {
+                                                                if (ExceptionUtils
+                                                                                .containsInterruptedException(
+                                                                                        error)
+                                                                        || JournalException
+                                                                                .causedBy(error))
+                                                                    return Mono.error(error);
+                                                                log.warn(
+                                                                        "Compaction failed; final"
+                                                                            + " request budget"
+                                                                            + " validation still"
+                                                                            + " applies",
+                                                                        error);
+                                                                return Mono.just(Optional.empty());
+                                                            })
+                                                    .map(
+                                                            result -> {
+                                                                if (result.isEmpty()
+                                                                        && retained == conversation)
+                                                                    return new Candidate(
+                                                                            input, canonical);
+                                                                List<Msg> compacted =
+                                                                        result.orElse(retained);
+                                                                List<Msg> messages =
+                                                                        new ArrayList<>(prefix);
+                                                                messages.addAll(compacted);
+                                                                return new Candidate(
+                                                                        new ModelCallInput(
+                                                                                List.copyOf(
+                                                                                        messages),
+                                                                                input.tools(),
+                                                                                input.options(),
+                                                                                input.model()),
+                                                                        canCommit
+                                                                                ? compacted
+                                                                                : canonical);
+                                                            }));
                 });
     }
 
@@ -599,18 +624,31 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
         if (recorder == null || key == null) {
             return Mono.just(false);
         }
+        // 图片卸载、参数截短和工具裁剪可保留 ID。核验原文，不能拿处理后的预览代替原件。
+        Set<String> removedIds = new HashSet<>();
+        for (Msg message : prefixToRemove) {
+            if (!removedIds.add(message.getId())) return Mono.just(false);
+        }
+        List<Msg> originals =
+                canonical.stream().filter(msg -> removedIds.contains(msg.getId())).toList();
+        if (originals.size() != prefixToRemove.size()) return Mono.just(false);
         Mono<Boolean> archived =
                 Mono.fromCallable(
                                 () -> {
                                     var journal =
                                             WorkspaceThreadJournalStore.openForHistory(
                                                     recoveryJournal, key, rc);
-                                    Set<String> archivedIds = new HashSet<>();
+                                    var byId = new HashMap<String, Msg>();
                                     for (Msg msg : ThreadHistory.transcript(journal).messages()) {
-                                        archivedIds.add(msg.getId());
+                                        if (removedIds.contains(msg.getId()))
+                                            byId.put(msg.getId(), msg);
                                     }
-                                    return prefixToRemove.stream()
-                                            .allMatch(msg -> archivedIds.contains(msg.getId()));
+                                    if (byId.size() != originals.size()) return false;
+                                    return sameSerializedHistory(
+                                            originals,
+                                            originals.stream()
+                                                    .map(msg -> byId.get(msg.getId()))
+                                                    .toList());
                                 })
                         .subscribeOn(Schedulers.boundedElastic());
         return archived.flatMap(

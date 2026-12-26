@@ -193,6 +193,7 @@ public class CompactionConfig {
     private final double triggerRatio;
     private final int reserved;
     private final int keepMessages;
+    private final int maxImages;
     private final int keepTokens;
     private final int keepTokensMin;
     private final int keepTokensMax;
@@ -210,6 +211,7 @@ public class CompactionConfig {
         this.triggerRatio = b.triggerRatio;
         this.reserved = b.reserved;
         this.keepMessages = b.keepMessages;
+        this.maxImages = b.maxImages;
         this.keepTokens = b.keepTokens;
         this.keepTokensMin = b.keepTokensMin;
         this.keepTokensMax = b.keepTokensMax;
@@ -272,6 +274,11 @@ public class CompactionConfig {
         return keepTokens;
     }
 
+    /** Maximum images retained inline in Harness conversation history; 0 means unlimited. */
+    public int getMaxImages() {
+        return maxImages;
+    }
+
     public int getKeepTokensMin() {
         return keepTokensMin;
     }
@@ -331,6 +338,7 @@ public class CompactionConfig {
         b.triggerRatio = this.triggerRatio;
         b.reserved = this.reserved;
         b.keepMessages = this.keepMessages;
+        b.maxImages = this.maxImages;
         b.keepTokens = this.keepTokens;
         b.keepTokensMin = this.keepTokensMin;
         b.keepTokensMax = this.keepTokensMax;
@@ -410,9 +418,13 @@ public class CompactionConfig {
         return withEffective(effectiveTrigger, effectiveKeep);
     }
 
-    /** Available conversation budget when there is no final request compiler. */
+    /**
+     * Available conversation budget when there is no final request compiler.
+     * If the reservation would consume the entire window, use half the window instead.
+     */
     public int standaloneBudget(int modelWindow) {
-        return modelWindow > 0 ? Math.max(1, modelWindow - reserved) : FALLBACK_TRIGGER_TOKENS;
+        if (modelWindow <= 0) return FALLBACK_TRIGGER_TOKENS;
+        return modelWindow <= reserved ? Math.max(1, modelWindow / 2) : modelWindow - reserved;
     }
 
     /**
@@ -449,6 +461,7 @@ public class CompactionConfig {
         private double triggerRatio = DEFAULT_TRIGGER_RATIO;
         private int reserved = 20_000;
         private int keepMessages = 20;
+        private int maxImages;
         private int keepTokens = -1;
         private int keepTokensMin = 0;
         private int keepTokensMax = Integer.MAX_VALUE;
@@ -514,6 +527,15 @@ public class CompactionConfig {
         /** Number of recent messages to keep verbatim after compaction. */
         public Builder keepMessages(int keepMessages) {
             this.keepMessages = keepMessages;
+            return this;
+        }
+
+        /** Caps retained images at this count; 0 leaves images unlimited (the default). */
+        public Builder maxImages(int maxImages) {
+            if (maxImages < 0) {
+                throw new IllegalArgumentException("maxImages must be non-negative");
+            }
+            this.maxImages = maxImages;
             return this;
         }
 

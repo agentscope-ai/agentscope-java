@@ -29,7 +29,6 @@ import io.agentscope.harness.agent.gateway.Gateway;
 import io.agentscope.harness.agent.gateway.channel.Channel;
 import io.agentscope.harness.agent.gateway.channel.ChannelConfig;
 import io.agentscope.harness.agent.gateway.channel.chatui.ChatUiChannel;
-import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
@@ -466,8 +465,6 @@ public final class CodingBootstrap {
                         // autonomous-safe planning primitive — no HITL gate, unlike the harness
                         // Plan Mode whose plan_exit ASK has no confirmation handler in this app.
                         b.enableTaskList();
-                        // Keep long issue->PR sessions from overflowing the context window.
-                        configureCompaction(b);
                         configureSandbox(b);
                         registerOpenSweHooks(b, store);
                     });
@@ -488,27 +485,10 @@ public final class CodingBootstrap {
                                                 CodingAgentFactory.resolveSandboxWorkingDir()));
                         b.maxIters(30);
                         b.disableSubagents();
-                        // Large PR diffs can blow the context window; compact long reviews too.
-                        configureCompaction(b);
                         configureSandbox(b);
                         registerOpenSweHooks(b, store);
                     });
             return this;
-        }
-
-        /**
-         * Configures conversation compaction for long-running sessions, mirroring opencode's
-         * automatic overflow handling. Was previously only wired in the unused {@link
-         * CodingAgentFactory}; this brings it onto the production {@link #withDualCodingAgents}
-         * path.
-         */
-        private static void configureCompaction(HarnessAgent.Builder b) {
-            b.compaction(
-                    CompactionConfig.builder()
-                            .triggerMessages(40)
-                            .keepMessages(15)
-                            .flushBeforeCompact(true)
-                            .build());
         }
 
         /**

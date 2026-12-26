@@ -37,7 +37,9 @@ import io.agentscope.core.interruption.InterruptContext;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.ThreadHistory;
+import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -56,6 +58,8 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import java.time.Duration;
@@ -228,6 +232,95 @@ class CompactionMiddlewareTest {
         assertEquals("answer", run.stream().blockLast(Duration.ofSeconds(10)).getTextContent());
         assertEquals(2, calls.get());
         assertEquals(AgentRun.Status.COMPLETED, run.status());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void overflowOffloadsImagesAndTruncatesOnlyWhenOriginalContentIsReadable(boolean stale) {
+        var store = new InMemoryThreadJournalStore();
+        var image = DataBlock.builder().source(new Base64Source("image/png", "AQ==")).build();
+        var old = userMessage("initial");
+        var revised =
+                old.withContent(List.of(TextBlock.builder().text("revised" + PAD).build(), image));
+        var latest = userMessage("latest").withContent(List.of(image));
+        var history = List.of(revised, latest);
+        var state = AgentState.builder().context(history).build();
+        var rc =
+                RuntimeContext.builder()
+                        .userId("user")
+                        .sessionId("session")
+                        .agentState(state)
+                        .build();
+        var key = new ThreadKey("user", "compaction-test-agent", "session", "main");
+        var journal = store.open(key, rc);
+        var recorder = new InvocationRecorder(journal, "turn");
+        try {
+            rc.put(InvocationRecorder.CONTEXT_KEY, recorder);
+            if (stale) {
+                recorder.checkpoint(
+                                AgentState.builder().context(List.of(old, latest)).build(), "first")
+                        .block();
+            }
+            recorder.checkpoint(state, "current").block();
+            var model = mock(Model.class);
+            when(model.getModelName()).thenReturn("summary");
+            when(model.stream(any(), any(), any()))
+                    .thenReturn(Flux.just(ChatResponse.builder().finishReason("length").build()));
+            var agent = agent();
+            when(agent.getModel(rc)).thenReturn(model);
+            when(agent.threadKey(rc)).thenReturn(key);
+            var cfg = CompactionConfig.builder().maxImages(1).flushBeforeCompact(false).build();
+            var filesystem = mock(AbstractFilesystem.class);
+            when(filesystem.uploadFiles(any(), any()))
+                    .thenReturn(List.of(FileUploadResponse.success("saved")));
+            var recovery =
+                    new CompactionMiddleware(
+                            null, model, cfg, null, false, null, filesystem, store, null);
+            var attempts = new AtomicInteger();
+            StepVerifier.create(
+                            recovery.overflowRecovery()
+                                    .onReasoning(
+                                            agent,
+                                            rc,
+                                            new ReasoningInput(history, List.of(), null),
+                                            input -> {
+                                                if (attempts.getAndIncrement() == 0)
+                                                    return Flux.error(
+                                                            new IllegalStateException(
+                                                                    "context_length_exceeded"));
+                                                assertEquals(2, input.messages().size());
+                                                assertSame(latest, input.messages().get(1));
+                                                var first = input.messages().get(0);
+                                                if (stale) {
+                                                    assertEquals(
+                                                            old,
+                                                            ThreadHistory.transcript(journal)
+                                                                    .messages()
+                                                                    .get(0));
+                                                    assertTrue(
+                                                            first.getTextContent()
+                                                                    .contains("revised"));
+                                                    assertFalse(
+                                                            first.hasContentBlocks(
+                                                                    DataBlock.class));
+                                                } else {
+                                                    assertEquals(
+                                                            revised,
+                                                            ThreadHistory.transcript(journal)
+                                                                    .messages()
+                                                                    .get(0));
+                                                    assertTrue(
+                                                            first.getTextContent()
+                                                                    .contains("thread_history("));
+                                                }
+                                                return Flux.empty();
+                                            }))
+                    .verifyComplete();
+            assertEquals(2, attempts.get());
+            org.mockito.Mockito.verify(filesystem).uploadFiles(any(), any());
+        } finally {
+            recorder.close();
+        }
     }
 
     @Test
@@ -1198,7 +1291,7 @@ class CompactionMiddlewareTest {
                         .flushBeforeCompact(false)
                         .build();
 
-        // 1. Public 7-arg constructor with journalAgentId == null falls back to agent.getName().
+        // 1. A null journalAgentId falls back to agent.getName().
         Msg oldMsg = userMessage("old-" + PAD);
         Msg latestMsg = userMessage("latest");
         List<Msg> history = List.of(oldMsg, latestMsg);
@@ -1217,7 +1310,8 @@ class CompactionMiddlewareTest {
             mockRecorder.captureState(mockState, "test");
             mockRecorder.flush().block();
             CompactionMiddleware middleware =
-                    new CompactionMiddleware(null, truncatedSummary, cfg, null, false, store, null);
+                    new CompactionMiddleware(
+                            null, truncatedSummary, cfg, null, false, null, null, store, null);
             CompactionMiddleware.Candidate candidate =
                     middleware
                             .prepareCandidate(
@@ -1282,7 +1376,8 @@ class CompactionMiddlewareTest {
             reactRecorder.captureState(reactState, "test");
             reactRecorder.flush().block();
             CompactionMiddleware middleware =
-                    new CompactionMiddleware(null, truncatedSummary, cfg, null, false, store, null);
+                    new CompactionMiddleware(
+                            null, truncatedSummary, cfg, null, false, null, null, store, null);
             CompactionMiddleware.Candidate candidate =
                     middleware
                             .prepareCandidate(
@@ -1343,7 +1438,9 @@ class CompactionMiddlewareTest {
                         .keepMessages(1)
                         .flushBeforeCompact(false)
                         .build();
-        var middleware = new CompactionMiddleware(null, summary, config, null, false, store, null);
+        var middleware =
+                new CompactionMiddleware(
+                        null, summary, config, null, false, null, null, store, null);
         var recorder = new InvocationRecorder(journal, "turn");
         try {
             rc.put(InvocationRecorder.CONTEXT_KEY, recorder);
