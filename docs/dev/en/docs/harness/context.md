@@ -281,6 +281,18 @@ To keep a synthetic message out of the built-in compaction summary and pre-compa
 
 Compaction changes the conversation list, not the independently stored task, plan, or permission state. Background subagent work has its own task lifecycle; see [Subagent](/dev/en/docs/harness/subagent) for result delivery and recovery.
 
+### Request compaction at a subtask boundary
+
+To let the model request an earlier summary, add `.enableCompactContext(0.2)` to the `CompactionConfig.builder()` chain. Harness registers `compact_context` only when you opt in and compaction is enabled. The buffer must be greater than 0 and less than 1. Only the token trigger moves earlier. The automatic message trigger stays at its configured count (50 by default). A batch with 42 messages cannot qualify on message count alone. At 50 messages automatic compaction can still run even below the token threshold.
+
+Java reduces the effective conversation token trigger by a fraction of that trigger. For a 100,000-token window and an effective trigger of 80,000, a buffer of 0.2 gives 64,000 (80,000 × 0.8). Python subtracts the buffer from the trigger ratio, giving 60,000 with the same numbers ((0.8 − 0.2) × 100,000). Java caps a positive `triggerTokens` at the available conversation budget. The default (0) uses that budget directly. Without a declared or learned window, Harness starts with a fallback input budget of 64,000 tokens before accounting for fixed inputs.
+
+For example, `not_long_enough estimated_tokens=11400 threshold_tokens=64000` reports the conversation estimate after lightweight reductions and the buffered trigger. Even above the trigger a safe cutoff is required. Keep the full context during an investigation or when exact earlier details still matter.
+
+The tool returns `pending: compact_context` immediately. After the batch completes, Harness processes requests from that batch together while preparing the next model call. The original journal keeps the pending receipt. The validated request and active history show `compressed` with message counts before and after, `not_long_enough` if the threshold or safe cutoff prevented summarization, or `failed` if the summary failed validation or generation. If no further request is prepared, the pending receipt does not imply success.
+
+Inbox notifications after the tool results stay with the batch. If a middleware edits only the model request or the iteration limit adds a final instruction, Harness reports `failed` for the proactive request and keeps those edits out of active history. Automatic compaction can still reduce the model input.
+
 <span id="3-overflow-safety-net" />
 
 ### Recover from provider overflow

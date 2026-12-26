@@ -23,6 +23,7 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.JournalException;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -38,6 +39,7 @@ import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.context.LearnedContextWindows;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
+import io.agentscope.harness.agent.memory.compaction.CompactContextTool;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.memory.compaction.TokenCounterUtil;
@@ -473,9 +475,25 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                     // Copies may retain message IDs. Only an unchanged view can become durable;
                     // matching IDs alone must not persist hook-edited content or metadata.
                     boolean canCommit = sameSerializedHistory(canonical, conversation);
+                    var batch =
+                            effective.isCompactContextEnabled()
+                                    ? CompactContextTool.currentBatch(canonical, canCommit)
+                                    : CompactContextTool.Batch.NONE;
+                    // With no auxiliary model call, the first before_model checkpoint would
+                    // otherwise record only the settled receipt. Stage the real tool results first.
+                    if (batch != CompactContextTool.Batch.NONE) {
+                        var recorder = InvocationRecorder.from(rc);
+                        if (recorder != null) {
+                            AgentState state = RuntimeContext.resolveAgentState(rc, agent);
+                            if (state != null)
+                                recorder.captureState(state, "before_compact_context");
+                        }
+                    }
+                    // On a divergent request, only the matched receipt may change in history.
+                    List<Msg> view = batch.failProjectedIfUncommittable(conversation);
+                    List<Msg> durable = batch.failIfUncommittable(canonical);
                     // Cap before the shared compactor decides what to preserve or summarize.
-                    return ContextImageOffloader.cap(
-                                    conversation, effective.getMaxImages(), filesystem, rc)
+                    return ContextImageOffloader.cap(view, effective.getMaxImages(), filesystem, rc)
                             .flatMap(
                                     retained ->
                                             compactor
@@ -486,7 +504,8 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             agent.getName(),
                                                             rc.getSessionId() == null
                                                                     ? "default"
-                                                                    : rc.getSessionId())
+                                                                    : rc.getSessionId(),
+                                                            batch)
                                                     .onErrorResume(
                                                             error -> {
                                                                 if (ExceptionUtils
@@ -523,7 +542,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                                                 input.model()),
                                                                         canCommit
                                                                                 ? compacted
-                                                                                : canonical);
+                                                                                : durable);
                                                             }));
                 });
     }
