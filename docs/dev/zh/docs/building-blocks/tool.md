@@ -743,3 +743,7 @@ agent.streamEvents(messages, ctx).subscribe(this::handleEvent);
 `Toolkit.callTool` 和 `callTools` 同样读取显式传入的 RuntimeContext。无配置的 `getTool(name)` 查看原始注册表；需要请求视图时使用 `getTool(name, config)`。工具组激活状态保存在会话的 `ToolContextState`，流式工具回调绑定本次调用。
 
 需要按用户或会话加载技能的仓库实现 Core 中的 `io.agentscope.core.skill.repository.RuntimeContextSkillRepository`。Core 和 Harness 都将当前上下文传给仓库。动态 Skill 视图按内容签名缓存，并发缓存未命中共享一次完整的资源物化；淘汰后重建视图使用新目录，保留运行中执行所引用的文件。缓存淘汰只限制保留的 SkillBox 数量，不限制磁盘占用：自动生成的目录保留到 JVM 退出时清理。调用方指定的工作目录由调用方负责清理；不要在仍有执行引用资源时删除它。
+
+## 临时媒体引用
+
+基础格式化器将工具返回的内联媒体转换为本地文件引用时，按块 ID（如有）、媒体类型及Base64 数据的 SHA-256 在同一格式化器实例内复用文件。请将文件视为只读。文件丢失时会按需重建。缓存条目随格式化器实例释放。JVM 正常关闭时会尝试清理文件，异常退出可能留下临时文件。
