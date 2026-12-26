@@ -67,6 +67,8 @@ The `io.agentscope.core.rag.reader` package contains readers for common formats;
 
 The resulting `Document` objects already carry metadata; pair with `TextChunker` and `SplitStrategy` for chunking.
 
+Character budgets in `TextChunker` count UTF-16 code units; the `TOKEN` strategy estimates four code units per token. Chunk and overlap boundaries preserve surrogate pairs, including emoji and supplementary CJK characters. A chunk may exceed its target by one code unit, and an overlap may be one code unit shorter, to avoid splitting a pair. This also applies when paragraph and semantic strategies split long paragraphs.
+
 ## Built-in embedding providers
 
 | Class | Service | Mode |
