@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.event.AgentEndEvent;
+import io.agentscope.core.event.AgentErrorCode;
+import io.agentscope.core.event.AgentErrorEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventType;
 import io.agentscope.core.event.AgentResultEvent;
@@ -97,6 +99,13 @@ class RemoteEventCodecPassthroughTest {
         Map<AgentEventType, AgentEvent> events = new LinkedHashMap<>();
         events.put(AgentEventType.AGENT_START, new AgentStartEvent("sess", "reply", "researcher"));
         events.put(AgentEventType.AGENT_END, new AgentEndEvent("reply"));
+        events.put(
+                AgentEventType.AGENT_ERROR,
+                new AgentErrorEvent(
+                        "reply",
+                        AgentErrorCode.MODEL_ERROR,
+                        "provider unavailable",
+                        "ModelException"));
         events.put(
                 AgentEventType.AGENT_RESULT,
                 new AgentResultEvent(
