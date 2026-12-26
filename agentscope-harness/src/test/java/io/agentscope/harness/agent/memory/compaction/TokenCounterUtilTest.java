@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.memory.compaction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
@@ -81,6 +82,36 @@ class TokenCounterUtilTest {
                         .build();
 
         assertEquals(2077, TokenCounterUtil.calculateToken(List.of(message)));
+    }
+
+    @Test
+    void calculateToken_cjkDominantContent_countsNearOneTokenPerCharacter() {
+        // #2985: a CJK-dominant message of 1000 characters was estimated at ~400 tokens under
+        // the flat 2.5-chars-per-token ratio, half the real BPE count, so compaction never
+        // fired until the provider rejected the request. Wide scripts now count near 1:1.
+        Msg message =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .textContent("测试".repeat(500)) // 1000 CJK characters
+                        .build();
+
+        long estimate = TokenCounterUtil.calculateToken(List.of(message));
+
+        assertTrue(
+                estimate >= 950 && estimate <= 1_100,
+                "1000 CJK characters must estimate near 1000 tokens, got " + estimate);
+    }
+
+    @Test
+    void calculateToken_latinDominantContent_keepsTheLegacyRatio() {
+        Msg message = Msg.builder().role(MsgRole.USER).textContent("a".repeat(2_500)).build();
+
+        long estimate = TokenCounterUtil.calculateToken(List.of(message));
+
+        assertEquals(
+                1_012,
+                estimate,
+                "ASCII text keeps the 2.5-chars-per-token ratio (1000 + 12 overhead)");
     }
 
     @Test

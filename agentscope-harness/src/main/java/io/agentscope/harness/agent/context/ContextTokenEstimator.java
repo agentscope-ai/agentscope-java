@@ -57,7 +57,9 @@ public interface ContextTokenEstimator {
             @Override
             public Estimate estimate(ModelCallInput input) {
                 return new Estimate(
-                        messages(input) + tools(input), "mixed-text-2.5chars-media-2048-v1", false);
+                        messages(input) + tools(input),
+                        "mixed-text-wide-aware-media-2048-v2",
+                        false);
             }
 
             @Override
@@ -89,7 +91,39 @@ public interface ContextTokenEstimator {
     }
 
     private static long text(String value) {
-        return value == null ? 0 : (long) Math.ceil(value.length() / 2.5);
+        if (value == null || value.isEmpty()) {
+            return 0;
+        }
+        // #2985: CJK and other wide scripts cost close to one token per character on BPE
+        // tokenizers, while Latin text averages ~2.5 characters per token. Counting every
+        // script at 2.5 underestimated CJK-dominant content by ~2x, which silently prevented
+        // compaction from ever firing until the provider rejected the request. Latin-heavy
+        // strings keep the legacy estimate; mixed strings are charged per script.
+        long wide = 0;
+        long narrow = 0;
+        for (int i = 0; i < value.length(); ) {
+            int cp = value.codePointAt(i);
+            i += Character.charCount(cp);
+            if (isWideScript(cp)) {
+                wide++;
+            } else {
+                narrow++;
+            }
+        }
+        return (long) Math.ceil(wide + narrow / 2.5);
+    }
+
+    /** wcwidth-style wide-script classification (CJK, kana, hangul, fullwidth, emoji). */
+    private static boolean isWideScript(int cp) {
+        return cp >= 0x1100
+                && (cp <= 0x115F
+                        || (cp >= 0x2E80 && cp <= 0xA4CF)
+                        || (cp >= 0xAC00 && cp <= 0xD7A3)
+                        || (cp >= 0xF900 && cp <= 0xFAFF)
+                        || (cp >= 0xFE30 && cp <= 0xFE4F)
+                        || (cp >= 0xFF00 && cp <= 0xFF60)
+                        || (cp >= 0xFFE0 && cp <= 0xFFE6)
+                        || (cp >= 0x20000 && cp <= 0x3FFFD));
     }
 
     private static long block(ContentBlock block) {
