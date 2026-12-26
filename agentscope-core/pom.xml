@@ -82,6 +82,14 @@
             <artifactId>jsonschema-module-jackson</artifactId>
         </dependency>
 
+        <!-- Jackson constructor parameter names: lets immutable value objects (single
+             all-args constructor, no default constructor) be deserialized, e.g. as
+             user-defined tool parameter types (#4813) -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.module</groupId>
+            <artifactId>jackson-module-parameter-names</artifactId>
+        </dependency>
+
         <!-- Jackson Java 8 Date/Time support -->
         <dependency>
             <groupId>com.fasterxml.jackson.datatype</groupId>
