@@ -26,6 +26,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.sandbox.SandboxState;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
+import io.agentscope.harness.agent.sandbox.impl.bubblewrap.BubblewrapSandboxState;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerSandboxClient;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerSandboxState;
 import io.agentscope.harness.agent.sandbox.snapshot.LocalSandboxSnapshot;
@@ -82,6 +83,17 @@ class HarnessSandboxJacksonModuleTest {
         assertInstanceOf(DockerSandboxState.class, parsed);
         assertEquals("sess-1", parsed.getSessionId());
         assertEquals(true, parsed.isWorkspaceRootReady());
+
+        BubblewrapSandboxState bwrapOriginal = new BubblewrapSandboxState();
+        bwrapOriginal.setSessionId("bwrap-1");
+        bwrapOriginal.setAllowNetwork(true);
+        bwrapOriginal.setWorkspaceRoot("/workspace");
+        SandboxState bwrapParsed =
+                mapper.readValue(mapper.writeValueAsString(bwrapOriginal), SandboxState.class);
+        BubblewrapSandboxState bwrapRestored =
+                assertInstanceOf(BubblewrapSandboxState.class, bwrapParsed);
+        assertEquals("bwrap-1", bwrapRestored.getSessionId());
+        assertTrue(bwrapRestored.isAllowNetwork());
     }
 
     @Test

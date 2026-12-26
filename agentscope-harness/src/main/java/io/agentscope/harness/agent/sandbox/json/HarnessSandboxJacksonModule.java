@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.sandbox.json;
 
 import com.fasterxml.jackson.databind.jsontype.NamedType;
 import com.fasterxml.jackson.databind.module.SimpleModule;
+import io.agentscope.harness.agent.sandbox.impl.bubblewrap.BubblewrapSandboxState;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerSandboxState;
 
 /**
@@ -29,6 +30,8 @@ public final class HarnessSandboxJacksonModule extends SimpleModule {
 
     public HarnessSandboxJacksonModule() {
         super("agentscope-harness-sandbox");
-        registerSubtypes(new NamedType(DockerSandboxState.class, "docker"));
+        registerSubtypes(
+                new NamedType(DockerSandboxState.class, "docker"),
+                new NamedType(BubblewrapSandboxState.class, "bubblewrap"));
     }
 }
