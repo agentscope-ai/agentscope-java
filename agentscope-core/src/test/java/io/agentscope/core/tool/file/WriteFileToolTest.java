@@ -48,6 +48,51 @@ class WriteFileToolTest {
     }
 
     @Test
+    void rangeReplacementStripsCompleteCrlfAtEndOfFile() throws IOException {
+        Files.writeString(file, "one\ntwo");
+
+        tool.writeTextFile(file.toString(), "NEW\r\n", "2,2").block();
+
+        assertEquals("one\nNEW", readFile());
+    }
+
+    @Test
+    void rangeReplacementPreservesCrlfAndTrailingNewline() throws IOException {
+        Files.writeString(file, "one\r\ntwo\r\nthree\r\n");
+
+        tool.writeTextFile(file.toString(), "A\nB\r\n", "2,2").block();
+
+        assertEquals("one\r\nA\r\nB\r\nthree\r\n", readFile());
+    }
+
+    @Test
+    void insertPreservesLfWithoutAddingFinalNewline() throws IOException {
+        Files.writeString(file, "one\ntwo");
+
+        tool.insertTextFile(file.toString(), "NEW", 2).block();
+
+        assertEquals("one\nNEW\ntwo", readFile());
+    }
+
+    @Test
+    void appendPreservesCrlfAndTrailingNewline() throws IOException {
+        Files.writeString(file, "one\r\ntwo\r\n");
+
+        tool.insertTextFile(file.toString(), "A\nB", 3).block();
+
+        assertEquals("one\r\ntwo\r\nA\r\nB\r\n", readFile());
+    }
+
+    @Test
+    void insertLeavesMixedLineEndingsIntact() throws IOException {
+        Files.writeString(file, "one\r\ntwo\nthree");
+
+        tool.insertTextFile(file.toString(), "NEW", 2).block();
+
+        assertEquals("one\r\nNEW\r\ntwo\nthree", readFile());
+    }
+
+    @Test
     void replacesSpecifiedRangeAndPreservesTrailingNewline() {
         ToolResultBlock result = tool.writeTextFile(file.toString(), "NEW", "2,3").block();
 
