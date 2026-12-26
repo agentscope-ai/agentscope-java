@@ -156,6 +156,8 @@ workspace/skills/
         └── run-checks.sh
 ```
 
+Workspace skill discovery is recursive, so skills can also live in nested category directories below `skills/`. Resources are resolved relative to the manifest's parent directory. Directories starting with `.` or `_` are treated as metadata and ignored at any depth. Pass `maxScanDepth` to the `WorkspaceSkillRepository` constructor to exclude skills deeper than that many directory levels below the skills root (a direct child skill is depth `1`); the default is unlimited, and the limit filters discovery results rather than the backend's glob traversal.
+
 Best for project-specific rules, internal conventions.
 
 ### Per-user

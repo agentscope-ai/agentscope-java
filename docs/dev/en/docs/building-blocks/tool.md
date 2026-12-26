@@ -494,6 +494,8 @@ ReActAgent agent =
 
 Multiple `skillRepository(...)` calls append in order (low → high priority); when two repositories expose a skill with the same name, the later entry wins. Use `skillRepositories(List<AgentSkillRepository>)` to replace the list.
 
+`FileSystemSkillRepository` scans only direct child directories by default. To discover nested category layouts such as `skills/<category>/<my-skill>/SKILL.md`, use the constructor with `scanSubdir=true` and optionally set `maxScanDepth` (default `5`; it counts skill directories below the base directory, so a direct child skill is depth `1`). Recursive scans sort results by relative path, skip dot-prefixed directories, do not descend into nested symbolic links, and stop descending once a directory contains a manifest. Lookup, save, delete, eager/lazy loading, and the mtime+size cache follow the same nested directories. With recursive discovery enabled, `save(..., true)` only overwrites a directory already identified as the matching skill; if the fallback path exists but was not identified, the save is skipped and the existing directory is left untouched.
+
 If you use `DynamicSkillMiddleware.toolOnly(...)` to read resources on demand through the loader, pass all repositories to that single middleware in low-to-high priority order. The agent builder rejects a second dynamic skill middleware that contributes to the prompt, including one installed by `skillRepository(...)`.
 
 In `toolOnly` mode, keep `load_skill_through_path` local and ungrouped. The first prompt pass rejects presets for `skillId` or `path` because they override the model’s choice. Use `toolkit.hasToolPresetParameter(toolName, parameterName)` to check for a preset without reading its value.

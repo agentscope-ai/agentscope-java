@@ -494,6 +494,8 @@ ReActAgent agent =
 
 多次调用 `skillRepository(...)` 按调用顺序追加（低 → 高优先级），同名 skill 后者覆盖前者；如需替换整批，调用 `skillRepositories(List<AgentSkillRepository>)`。
 
+`FileSystemSkillRepository` 默认只扫描直接子目录。如需发现 `skills/<category>/<my-skill>/SKILL.md` 这类嵌套分类布局，可使用带 `scanSubdir=true` 的构造器，并按需设置 `maxScanDepth`（默认 `5`；深度按 baseDir 下的技能目录层数计算，直接子目录中的技能为 `1`）。递归扫描按相对路径排序，跳过点开头的目录，不继续下钻嵌套符号链接，并在目录命中 manifest 后停止下钻。查询、保存、删除、eager/lazy 加载以及 mtime+size 缓存都会使用同一批嵌套目录。启用递归发现后，`save(..., true)` 只会覆盖已经被识别为同名技能的目录；如果回退路径已存在但未被识别为同名技能，则跳过保存并保持原目录不变。
+
 如果使用 `DynamicSkillMiddleware.toolOnly(...)` 通过加载器按需读取资源，请将所有仓库按优先级从低到高传给这一个中间件。Agent 构建时会拒绝第二个参与生成提示词的动态技能中间件，包括由 `skillRepository(...)` 自动安装的中间件。
 
 在 `toolOnly` 模式下，请让 `load_skill_through_path` 在本地执行且不加入工具组。首次生成提示词时，中间件会拒绝预设了 `skillId` 或 `path` 的加载器，因为预设值会覆盖模型的选择。可用 `toolkit.hasToolPresetParameter(toolName, parameterName)` 检查参数是否已预设，无需读取参数值。
