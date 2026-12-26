@@ -94,7 +94,7 @@ public interface MiddlewareBase {
      * grouping mechanism stays unchanged. A middleware participates at a new
      * point only when it declares the point or implements the new hook.
      *
-     * <p>{@link #ON_FINAL_ANSWER} is the first mode-switching point — activating
+     * <p>{@link ExtensionPoint#ON_FINAL_ANSWER} is the first mode-switching point — activating
      * it changes the whole agent's delivery behavior (live answer content is
      * withheld until the gate chain certifies it). This is safe exactly
      * because participation is never vacuous: the point is reached only by a
