@@ -372,14 +372,59 @@ The `subagentId` is persisted in the store, and the subagent's own conversation 
 
 ## Let the agent author new subagent specs
 
-The `agent_generate` tool (**off by default**) lets the LLM draft a new subagent spec and write it to `workspace/subagents/<name>.md`:
+`HarnessAgent` leaves `agent_generate` off by default. Its builder manages `DynamicSubagentsMiddleware` internally and has no switch for this tool. Register the tool on the parent after `build()`. The example looks up the current user's subagent catalog in `RuntimeContext` on each tool call so `AgentGenerateTool` can check for duplicate names and write to the same workspace.
+
+Run `SubagentExample.run(model, workspace)` from a command-line application with a model that supports tool calls and a writable workspace. Replace the sample user and session IDs with those of the current caller.
 
 ```java
-// Opt-in (at build time):
-// Grab the builder's internal SubagentsMiddleware reference and call enableAgentGenerateTool
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.tool.Tool;
+import io.agentscope.core.tool.ToolParam;
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.subagent.DefaultAgentManager;
+import io.agentscope.harness.agent.subagent.SubagentSpecGenerator;
+import io.agentscope.harness.agent.tool.AgentGenerateTool;
+import io.agentscope.harness.agent.tool.AgentSpawnTool;
+import java.nio.file.Path;
+import reactor.core.publisher.Mono;
+
+public class SubagentExample {
+    public record Tools(SubagentSpecGenerator generator, boolean dryRun) {
+        @Tool(name = "agent_generate",
+              description = "Generate a subagent spec. The application decides whether to save it.")
+        public Mono<ToolResultBlock> generate(
+                RuntimeContext ctx,
+                @ToolParam(name = "name", description = "New ID such as code-reviewer") String name,
+                @ToolParam(name = "description") String description) {
+            var manager = ctx.get(AgentSpawnTool.CTX_AGENT_MANAGER, DefaultAgentManager.class);
+            var fs = manager.getWorkspaceManager().getFilesystem();
+            return new AgentGenerateTool(generator, manager, fs)
+                    .agentGenerate(ctx, name, description, dryRun);
+        }
+    }
+
+    public static void run(Model model, Path workspace) {
+        try (HarnessAgent parent = HarnessAgent.builder()
+                .name("orchestrator").model(model).workspace(workspace).build()) {
+            boolean dryRun = true;
+            parent.getToolkit().registerTool(new Tools(new SubagentSpecGenerator(model), dryRun));
+            var ctx = RuntimeContext.builder().userId("user-1").sessionId("demo").build();
+            var reply = parent.call(
+                    "Use agent_generate with name=code-reviewer and description='Review patches "
+                    + "for defects'. Show me the generated Markdown.", ctx).block();
+            System.out.println(reply.getTextContent());
+        }
+    }
+}
 ```
 
-Useful when "halfway through, the agent realizes it needs a new kind of helper". Use with care in production — usually you'd have the agent draft the spec and have a human review before writing the file.
+The application controls whether the tool saves the spec. With `dryRun = true`, the tool only returns Markdown for review. To create the subagent automatically, change the flag to `false` and run the example again. This generates a **new** draft and saves it as `subagents/code-reviewer.md` in the user's workspace. With the default local filesystem, the full path is `<workspace>/user-1/subagents/code-reviewer.md`. If you need to keep the exact text you reviewed, save the preview yourself.
+
+The parent reloads declarations before the next reasoning step. It can then call `agent_spawn` with `agent_id="code-reviewer"`, `reusable=false` and a self-contained task. Generating the spec alone does not run the child.
+
+If you assemble your own `SubagentsMiddleware`, call `enableAgentGenerateTool(new SubagentSpecGenerator(model))` before registering the objects returned by `getTools()`. This method has no effect in session mode with an external subagent tool.
 
 ## Behavior notes
 

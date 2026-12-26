@@ -370,14 +370,59 @@ ChatUiChannel chat = agent.channel(ChatUiChannel.create());  // 恢复能力自�
 
 ## 让 agent 自己写新的子 agent spec
 
-`agent_generate` 工具（**默认关闭**）可以让 LLM 起草一份新的子 agent spec 并直接写到 `workspace/subagents/<name>.md`：
+`HarnessAgent` 默认不开启 `agent_generate`。构建器在内部管理 `DynamicSubagentsMiddleware`，没有提供这个工具的开关。可以在 `build()` 后把工具注册到父 agent。下面的示例每次调用工具时都从 `RuntimeContext` 取出当前用户的子 agent 列表，让 `AgentGenerateTool` 检查名称是否重复，并把生成的文件写到同一个工作区。
+
+在命令行程序中调用 `SubagentExample.run(model, workspace)`，传入支持工具调用的模型和可写的工作区路径。实际使用时，请将示例中的用户 ID 和会话 ID 换成当前调用者的值。
 
 ```java
-// 开启方法（构建期）：
-// 拿到 builder 内部的 SubagentsMiddleware 引用，调一下 enableAgentGenerateTool
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.tool.Tool;
+import io.agentscope.core.tool.ToolParam;
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.subagent.DefaultAgentManager;
+import io.agentscope.harness.agent.subagent.SubagentSpecGenerator;
+import io.agentscope.harness.agent.tool.AgentGenerateTool;
+import io.agentscope.harness.agent.tool.AgentSpawnTool;
+import java.nio.file.Path;
+import reactor.core.publisher.Mono;
+
+public class SubagentExample {
+    public record Tools(SubagentSpecGenerator generator, boolean dryRun) {
+        @Tool(name = "agent_generate",
+              description = "Generate a subagent spec. The application decides whether to save it.")
+        public Mono<ToolResultBlock> generate(
+                RuntimeContext ctx,
+                @ToolParam(name = "name", description = "New ID such as code-reviewer") String name,
+                @ToolParam(name = "description") String description) {
+            var manager = ctx.get(AgentSpawnTool.CTX_AGENT_MANAGER, DefaultAgentManager.class);
+            var fs = manager.getWorkspaceManager().getFilesystem();
+            return new AgentGenerateTool(generator, manager, fs)
+                    .agentGenerate(ctx, name, description, dryRun);
+        }
+    }
+
+    public static void run(Model model, Path workspace) {
+        try (HarnessAgent parent = HarnessAgent.builder()
+                .name("orchestrator").model(model).workspace(workspace).build()) {
+            boolean dryRun = true;
+            parent.getToolkit().registerTool(new Tools(new SubagentSpecGenerator(model), dryRun));
+            var ctx = RuntimeContext.builder().userId("user-1").sessionId("demo").build();
+            var reply = parent.call(
+                    "Use agent_generate with name=code-reviewer and description='Review patches "
+                    + "for defects'. Show me the generated Markdown.", ctx).block();
+            System.out.println(reply.getTextContent());
+        }
+    }
+}
 ```
 
-适合"agent 跑到一半发现自己需要一类新的助手"。生产环境慎用——通常先让 agent 把方案写出来人工 review 再写文件。
+应用代码决定工具是否保存声明。`dryRun = true` 时，工具只返回 Markdown 草稿，供人工审核。要自动创建子 agent，请把 `dryRun` 改为 `false` 后再次运行示例。工具会**重新生成**一份草稿，写入用户工作区的 `subagents/code-reviewer.md`。使用默认的本地文件系统时，完整路径为 `<workspace>/user-1/subagents/code-reviewer.md`。如果需要保留审核过的原文，请自行保存预览内容。
+
+父 agent 会在下一次推理前重新加载声明，届时就能调用 `agent_spawn`，传入 `agent_id="code-reviewer"`、`reusable=false` 和完整的任务描述。生成声明本身不会启动子 agent。
+
+如果你自行组装 `SubagentsMiddleware`，请先调用 `enableAgentGenerateTool(new SubagentSpecGenerator(model))`，再注册 `getTools()` 返回的工具。使用外部子 agent 工具的会话模式下，调用此方法不会生效。
 
 ## 一些行为细节
 
