@@ -69,6 +69,7 @@ import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -1279,12 +1280,12 @@ class ReActAgentStructuredOutputTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
+    @CsvSource({"false, true", "true, true", "false, false", "true, false"})
     @DisplayName(
             "Structured-output fallback retry appends generate_response without exposing other"
                     + " tools when whitelist omits internal tool")
     void testStructuredOutputFallbackRetryAppendsInternalToolWithoutExpandingBusinessTools(
-            boolean modelLevel) {
+            boolean modelLevel, boolean supportsSpecific) {
         ToolChoice domainOnlyChoice = new ToolChoice.Auto(List.of("weather"));
         GenerateOptions modelDefaults =
                 modelLevel
@@ -1305,10 +1306,10 @@ class ReActAgentStructuredOutputTest {
                                 ToolChoice.validateAndFilterTools(
                                         tools, effective.getToolChoice(), true);
                         choicesPerRound.add(effective.getToolChoice());
-                        filteredToolNamesPerRound.add(
-                                filtered.stream().map(ToolSchema::getName).toList());
-                        int round = calls.getAndIncrement();
-                        if (round == 0) {
+                        List<String> names = filtered.stream().map(ToolSchema::getName).toList();
+                        filteredToolNamesPerRound.add(names);
+                        calls.incrementAndGet();
+                        if (!names.contains("generate_response")) {
                             return Flux.just(textResponse("msg_plain", "Plain text answer."));
                         }
                         return Flux.just(structuredToolResponse("msg_retry", weatherToolInput()));
@@ -1321,7 +1322,7 @@ class ReActAgentStructuredOutputTest {
 
                     @Override
                     public boolean supportsToolChoiceSpecific() {
-                        return true;
+                        return supportsSpecific;
                     }
 
                     @Override
@@ -1374,8 +1375,10 @@ class ReActAgentStructuredOutputTest {
         assertEquals(List.of("weather"), filteredToolNamesPerRound.get(0));
         assertEquals(List.of("weather", "generate_response"), filteredToolNamesPerRound.get(1));
         assertEquals(
-                new ToolChoice.Specific(
-                        "generate_response", List.of("weather", "generate_response")),
+                supportsSpecific
+                        ? new ToolChoice.Specific(
+                                "generate_response", List.of("weather", "generate_response"))
+                        : new ToolChoice.Auto(List.of("weather", "generate_response")),
                 choicesPerRound.get(1));
     }
 

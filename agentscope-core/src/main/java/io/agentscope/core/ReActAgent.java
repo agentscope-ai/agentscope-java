@@ -3654,44 +3654,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 // above: soForceToolChoiceCount is only set on the fallback path
                                 // (soTool != null), where nativeResponseFormat is always null.
                                 if (soForceToolChoiceCount > 0 && soTool != null) {
-                                    Model reasoningModel = getModel(rc);
-                                    if (reasoningModel.supportsToolChoiceSpecific()) {
-                                        ToolChoice baseChoice =
-                                                options.getToolChoice() != null
-                                                        ? options.getToolChoice()
-                                                        : reasoningModel.getDefaultToolChoice();
-                                        List<String> allowedTools =
-                                                baseChoice != null
-                                                        ? baseChoice.allowedTools()
-                                                        : List.of();
-                                        ToolChoice forcedChoice;
-                                        if (allowedTools.isEmpty()) {
-                                            forcedChoice =
-                                                    new ToolChoice.Specific(
-                                                            STRUCTURED_OUTPUT_TOOL_NAME);
-                                        } else if (allowedTools.contains(
-                                                STRUCTURED_OUTPUT_TOOL_NAME)) {
-                                            forcedChoice =
-                                                    new ToolChoice.Specific(
-                                                            STRUCTURED_OUTPUT_TOOL_NAME,
-                                                            allowedTools);
-                                        } else {
-                                            List<String> retryAllowedTools =
-                                                    new ArrayList<>(allowedTools.size() + 1);
-                                            retryAllowedTools.addAll(allowedTools);
-                                            retryAllowedTools.add(STRUCTURED_OUTPUT_TOOL_NAME);
-                                            forcedChoice =
-                                                    new ToolChoice.Specific(
-                                                            STRUCTURED_OUTPUT_TOOL_NAME,
-                                                            retryAllowedTools);
-                                        }
-                                        options =
-                                                GenerateOptions.mergeOptions(
-                                                        GenerateOptions.builder()
-                                                                .toolChoice(forcedChoice)
-                                                                .build(),
-                                                        options);
-                                    }
+                                    options = structuredOutputRetryOptions(options);
                                 }
                                 List<Msg> modelInput =
                                         MessageUtils.prependSystemMessage(
@@ -3938,6 +3901,38 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 return applied.then(checkInterrupted())
                                         .thenReturn(new ActingStep(iter));
                             });
+        }
+
+        private GenerateOptions structuredOutputRetryOptions(GenerateOptions options) {
+            Model model = getModel(rc);
+            ToolChoice choice =
+                    options.getToolChoice() != null
+                            ? options.getToolChoice()
+                            : model.getDefaultToolChoice();
+            List<String> allowed = choice == null ? List.of() : choice.allowedTools();
+            boolean force = model.supportsToolChoiceSpecific();
+            boolean missing = !allowed.isEmpty() && !allowed.contains(STRUCTURED_OUTPUT_TOOL_NAME);
+            if (!force && (!missing || choice instanceof ToolChoice.None)) {
+                return options;
+            }
+
+            // A prompt reminder also needs the internal tool to be visible on the retry.
+            if (missing) {
+                allowed = new ArrayList<>(allowed);
+                allowed.add(STRUCTURED_OUTPUT_TOOL_NAME);
+            }
+            ToolChoice retryChoice;
+            if (force) {
+                retryChoice = new ToolChoice.Specific(STRUCTURED_OUTPUT_TOOL_NAME, allowed);
+            } else if (choice instanceof ToolChoice.Required) {
+                retryChoice = new ToolChoice.Required(allowed);
+            } else if (choice instanceof ToolChoice.Specific specific) {
+                retryChoice = new ToolChoice.Specific(specific.toolName(), allowed);
+            } else {
+                retryChoice = new ToolChoice.Auto(allowed);
+            }
+            return GenerateOptions.mergeOptions(
+                    GenerateOptions.builder().toolChoice(retryChoice).build(), options);
         }
 
         private Mono<Void> reasoningApplied(int iteration, Msg answer) {
@@ -5910,19 +5905,26 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
 
             List<Msg> messageList = prepareSummaryMessages();
-            // Summarization sends no tool schemas; explicitly force ToolChoice.None so neither
-            // agent-level nor model-level allowedTools whitelists fail validation against empty
-            // tools, matching Python's max-iterations finalization behavior.
-            GenerateOptions generateOptions =
-                    GenerateOptions.mergeOptions(
-                            GenerateOptions.builder().toolChoice(new ToolChoice.None()).build(),
-                            buildGenerateOptions());
+            GenerateOptions generateOptions = buildGenerateOptions();
             ReasoningContext context = new ReasoningContext(getName());
             Model summaryModel =
                     modelForCall(
                             rc,
                             ModelRequestPreparer.Purpose.SUMMARY,
                             finalAnswerGateEngine::publishEvent);
+            // Only suppress subsets for the tool-less summary. Legacy choices are part of
+            // the Durable replay digest, including an unset choice.
+            ToolChoice choice = generateOptions.getToolChoice();
+            ToolChoice modelChoice = summaryModel.getDefaultToolChoice();
+            boolean modelSubset = modelChoice != null && !modelChoice.allowedTools().isEmpty();
+            boolean summarySubset = choice != null ? !choice.allowedTools().isEmpty() : modelSubset;
+            GenerateOptions noTools =
+                    summarySubset || modelSubset
+                            ? GenerateOptions.builder().toolChoice(new ToolChoice.None()).build()
+                            : null;
+            if (summarySubset) {
+                generateOptions = GenerateOptions.mergeOptions(noTools, generateOptions);
+            }
             publishEvent(new ExceedMaxItersEvent("", maxIters, maxIters));
 
             return hookDispatcher
@@ -5944,10 +5946,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         (hookOptions != null && hookOptions.getToolChoice() != null)
                                                 ? hookOptions
                                                 : GenerateOptions.mergeOptions(
-                                                        hookOptions,
-                                                        GenerateOptions.builder()
-                                                                .toolChoice(new ToolChoice.None())
-                                                                .build());
+                                                        hookOptions, noTools);
 
                                 return summaryStream(
                                                 context,

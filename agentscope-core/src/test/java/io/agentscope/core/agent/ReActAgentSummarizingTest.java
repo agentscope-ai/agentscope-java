@@ -62,6 +62,7 @@ import java.util.function.Function;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -909,14 +910,14 @@ class ReActAgentSummarizingTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    @DisplayName(
-            "Should override toolChoice to None during summarizing for agent and model whitelists")
-    void shouldOverrideToolChoiceToNoneWhenSummarizingWithAllowedTools(boolean modelLevel) {
+    @CsvSource({"false, true", "true, true", "false, false"})
+    @DisplayName("Only suppress agent or model whitelists during summarization")
+    void shouldSuppressOnlyWhitelistedSummaryChoices(boolean modelLevel, boolean withSubset) {
         AtomicInteger callCount = new AtomicInteger();
         AtomicReference<GenerateOptions> preSummaryOptions = new AtomicReference<>();
         AtomicReference<GenerateOptions> summaryCallOptions = new AtomicReference<>();
-        ToolChoice allowedChoice = new ToolChoice.Auto(List.of("weather"));
+        ToolChoice allowedChoice = withSubset ? new ToolChoice.Auto(List.of("weather")) : null;
+        ToolChoice expected = withSubset ? new ToolChoice.None() : null;
         GenerateOptions modelDefaults =
                 modelLevel
                         ? GenerateOptions.builder().toolChoice(allowedChoice).build()
@@ -955,6 +956,11 @@ class ReActAgentSummarizingTest {
                                                                 .build()))
                                         .usage(new ChatUsage(5, 10, 15))
                                         .build());
+                    }
+
+                    @Override
+                    public ToolChoice getDefaultToolChoice() {
+                        return modelDefaults.getToolChoice();
                     }
 
                     @Override
@@ -1018,11 +1024,11 @@ class ReActAgentSummarizingTest {
             assertEquals(GenerateReason.MAX_ITERATIONS, result.getGenerateReason());
             assertEquals("Final summary text", TestUtils.extractTextContent(result));
             assertNotNull(preSummaryOptions.get());
-            assertEquals(new ToolChoice.None(), preSummaryOptions.get().getToolChoice());
+            assertEquals(expected, preSummaryOptions.get().getToolChoice());
             assertEquals(0.3, preSummaryOptions.get().getTemperature());
             assertEquals(256, preSummaryOptions.get().getMaxTokens());
             assertNotNull(summaryCallOptions.get());
-            assertEquals(new ToolChoice.None(), summaryCallOptions.get().getToolChoice());
+            assertEquals(expected, summaryCallOptions.get().getToolChoice());
             assertEquals(0.3, summaryCallOptions.get().getTemperature());
             assertEquals(256, summaryCallOptions.get().getMaxTokens());
         }
@@ -1073,6 +1079,11 @@ class ReActAgentSummarizingTest {
                                                                 .build()))
                                         .usage(new ChatUsage(5, 10, 15))
                                         .build());
+                    }
+
+                    @Override
+                    public ToolChoice getDefaultToolChoice() {
+                        return modelDefaults.getToolChoice();
                     }
 
                     @Override
