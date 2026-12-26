@@ -93,6 +93,14 @@ Agent target = agentRegistry.lookup(model);
 return adapter.stream(target, req);
 ```
 
+## Request sampling options
+
+For JSON and streaming requests, you can set `temperature`, `top_p`, `max_tokens`,
+`max_completion_tokens`, `presence_penalty`, `frequency_penalty`, `seed`, and `stop`
+(one string or an array of strings). Overrides apply only to that request; omitted
+options use the configured defaults. Support at inference time depends on the model.
+Unrecognized top-level request properties are ignored.
+
 ## Pairs well with
 
 - **AG-UI** for fine-grained UI rendering with event semantics.

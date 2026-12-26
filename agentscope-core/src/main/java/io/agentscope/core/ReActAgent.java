@@ -3722,7 +3722,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 GenerateOptions options =
                                         event.getEffectiveGenerateOptions() != null
                                                 ? event.getEffectiveGenerateOptions()
-                                                : buildGenerateOptions();
+                                                : buildGenerateOptions(rc);
                                 if (nativeResponseFormat != null && soTool == null) {
                                     options =
                                             GenerateOptions.mergeOptions(
@@ -6009,7 +6009,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
 
             List<Msg> messageList = prepareSummaryMessages();
-            GenerateOptions generateOptions = buildGenerateOptions();
+            GenerateOptions generateOptions = buildGenerateOptions(rc);
             ReasoningContext context = new ReasoningContext(getName());
             Model summaryModel =
                     modelForCall(
@@ -6502,6 +6502,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             && pendingIds.contains(call.getId()))
                     .toList();
         }
+    }
+
+    /** Overlay the caller's optional generation settings for this invocation only. */
+    private GenerateOptions buildGenerateOptions(RuntimeContext context) {
+        return GenerateOptions.mergeOptions(
+                context == null ? null : context.get(GenerateOptions.class),
+                buildGenerateOptions());
     }
 
     protected GenerateOptions buildGenerateOptions() {
