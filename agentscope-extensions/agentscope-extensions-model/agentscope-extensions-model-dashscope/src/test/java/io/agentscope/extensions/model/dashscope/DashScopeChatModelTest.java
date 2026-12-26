@@ -105,6 +105,19 @@ class DashScopeChatModelTest {
     }
 
     @Test
+    @DisplayName("Tracing provider name defaults to dashscope and can be overridden")
+    void testTracingProviderNameDefaultAndOverride() {
+        assertEquals("dashscope", model.getTracingProviderName());
+        DashScopeChatModel gateway =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen-plus")
+                        .providerName("custom-gateway")
+                        .build();
+        assertEquals("custom-gateway", gateway.getTracingProviderName());
+    }
+
+    @Test
     @DisplayName("Should create model with valid configuration")
     void testBasicModelCreation() {
         assertNotNull(model, "Model should be created");

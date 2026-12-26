@@ -91,7 +91,8 @@ public final class SiliconFlowModelProvider implements ModelProvider {
                         .endpointPath(endpointPath)
                         .formatter(new SiliconFlowFormatter())
                         .nativeStructuredOutput(false)
-                        .supportsToolChoiceSpecific(false);
+                        .supportsToolChoiceSpecific(false)
+                        .providerName("siliconflow");
 
         GenerateOptions userOptions = effectiveContext.component(GenerateOptions.class);
         GenerateOptions siliconFlowDefaults = siliconFlowDefaultOptions(effectiveContext);

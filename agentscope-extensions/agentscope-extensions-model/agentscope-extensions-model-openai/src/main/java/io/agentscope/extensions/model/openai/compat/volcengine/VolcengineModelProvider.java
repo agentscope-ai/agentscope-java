@@ -74,7 +74,8 @@ public final class VolcengineModelProvider implements ModelProvider {
                         .endpointPath(endpointPath)
                         .formatter(new VolcengineFormatter())
                         .nativeStructuredOutput(false)
-                        .supportsToolChoiceSpecific(false);
+                        .supportsToolChoiceSpecific(false)
+                        .providerName("volcengine");
 
         GenerateOptions userOptions = context.component(GenerateOptions.class);
         GenerateOptions volcengineDefaults = volcengineDefaultOptions(context);

@@ -20,6 +20,10 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
+import io.agentscope.core.event.TextBlockDeltaEvent;
+import io.agentscope.core.event.ToolCallDeltaEvent;
+import io.agentscope.core.event.ToolCallEndEvent;
+import io.agentscope.core.event.ToolCallStartEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ActingInput;
@@ -27,6 +31,7 @@ import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.tracing.OtelGenAiMessages.ToolCallSnapshot;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Span;
@@ -34,7 +39,11 @@ import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.instrumentation.reactor.v3_1.ContextPropagationOperator;
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -70,7 +79,12 @@ import reactor.util.context.ContextView;
  * <p>The no-argument constructor reads {@link GlobalOpenTelemetry} lazily when a hook runs.
  * Pass an application-owned SDK to {@link #OtelTracingMiddleware(OpenTelemetry)} when spans must
  * be recorded on that SDK instead. The caller owns that SDK's lifecycle; the global SDK is not
- * replaced.
+ * replaced. Use {@link Builder#tracer(Tracer)} to record spans on an application-owned tracer.
+ *
+ * <p>Chat spans record {@code gen_ai.provider.name} when the model reports a tracing provider
+ * name. Conversation content is omitted by default because message bodies may contain sensitive
+ * data; enable {@link Builder#captureMessageContent(boolean)} to emit {@code gen_ai.user.message},
+ * {@code gen_ai.assistant.message}, and {@code gen_ai.system.message} span events.
  *
  * <p>Usage:
  * <pre>{@code
@@ -98,18 +112,18 @@ public class OtelTracingMiddleware implements MiddlewareBase {
 
     private static volatile boolean hookRegistered = false;
 
-    private final OpenTelemetry openTelemetry;
-
     private final Tracer tracer;
+
+    private final boolean captureMessageContent;
+
+    private final String providerName;
 
     /**
      * Creates middleware that reads {@link GlobalOpenTelemetry} lazily at hook execution, so the
      * SDK may be registered after construction.
      */
     public OtelTracingMiddleware() {
-        this.openTelemetry = null;
-        this.tracer = null;
-        registerReactorHook();
+        this(null, false, null);
     }
 
     /**
@@ -123,10 +137,29 @@ public class OtelTracingMiddleware implements MiddlewareBase {
      * @throws NullPointerException if {@code openTelemetry} is null
      */
     public OtelTracingMiddleware(OpenTelemetry openTelemetry) {
-        this.openTelemetry =
-                Objects.requireNonNull(openTelemetry, "openTelemetry must not be null");
-        this.tracer = this.openTelemetry.getTracer(INSTRUMENTATION_NAME);
+        this(
+                Objects.requireNonNull(openTelemetry, "openTelemetry must not be null")
+                        .getTracer(INSTRUMENTATION_NAME),
+                false,
+                null);
+    }
+
+    private OtelTracingMiddleware(
+            Tracer tracer, boolean captureMessageContent, String providerName) {
+        this.tracer = tracer;
+        this.captureMessageContent = captureMessageContent;
+        this.providerName = providerName;
         registerReactorHook();
+    }
+
+    /**
+     * Creates a builder for tracing middleware with optional SDK, tracer, provider, and message
+     * capture settings.
+     *
+     * @return a new builder
+     */
+    public static Builder builder() {
+        return new Builder();
     }
 
     private static void registerReactorHook() {
@@ -148,10 +181,17 @@ public class OtelTracingMiddleware implements MiddlewareBase {
     }
 
     private Tracer getTracer() {
-        if (openTelemetry != null) {
+        if (tracer != null) {
             return tracer;
         }
         return GlobalOpenTelemetry.getTracer(INSTRUMENTATION_NAME);
+    }
+
+    private void setProviderName(Span span, Model model) {
+        String resolved = OtelGenAiMessages.resolveProviderName(model, providerName);
+        if (resolved != null && !resolved.isBlank()) {
+            span.setAttribute(OtelGenAiMessages.GEN_AI_PROVIDER_NAME, resolved);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -167,7 +207,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
         return Flux.deferContextual(
                 ctxView -> {
                     Context parentContext = resolveOtelContext(ctxView);
-                    Span span =
+                    var spanBuilder =
                             getTracer()
                                     .spanBuilder("invoke_agent " + agent.getName())
                                     .setParent(parentContext)
@@ -178,8 +218,9 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                             agent.getAgentId() != null ? agent.getAgentId() : "")
                                     .setAttribute(
                                             "gen_ai.request.messages.count",
-                                            (long) input.msgs().size())
-                                    .startSpan();
+                                            (long) input.msgs().size());
+                    Span span = spanBuilder.startSpan();
+                    setProviderName(span, null);
 
                     Context otelCtx = span.storeInContext(parentContext);
                     AtomicReference<Boolean> ended = new AtomicReference<>(false);
@@ -246,21 +287,32 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                     .setAttribute("gen_ai.request.model", modelName)
                                     .setAttribute(
                                             "gen_ai.request.messages.count",
-                                            (long) input.messages().size())
+                                            input.messages() != null
+                                                    ? (long) input.messages().size()
+                                                    : 0L)
                                     .setAttribute(
                                             "gen_ai.request.tools.count",
                                             input.tools() != null
                                                     ? (long) input.tools().size()
                                                     : 0L)
                                     .startSpan();
+                    setProviderName(span, model);
+                    if (captureMessageContent) {
+                        OtelGenAiMessages.addInputMessageEvents(span, input.messages());
+                    }
 
                     Context otelCtx = span.storeInContext(parentContext);
                     AtomicReference<Boolean> ended = new AtomicReference<>(false);
+                    AssistantCapture assistantCapture =
+                            captureMessageContent ? new AssistantCapture() : null;
 
                     return ContextPropagationOperator.runWithContext(
                             next.apply(input)
                                     .doOnNext(
                                             event -> {
+                                                if (assistantCapture != null) {
+                                                    assistantCapture.accept(event);
+                                                }
                                                 if (event instanceof ModelCallEndEvent mce) {
                                                     setModelResponseAttributes(span, mce);
                                                 }
@@ -268,6 +320,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                     .doOnComplete(
                                             () -> {
                                                 if (ended.compareAndSet(false, true)) {
+                                                    emitAssistantMessage(span, assistantCapture);
                                                     span.setStatus(StatusCode.OK);
                                                     span.end();
                                                 }
@@ -275,6 +328,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                     .doOnError(
                                             e -> {
                                                 if (ended.compareAndSet(false, true)) {
+                                                    emitAssistantMessage(span, assistantCapture);
                                                     span.setStatus(
                                                             StatusCode.ERROR, e.getMessage());
                                                     span.recordException(e);
@@ -284,6 +338,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                     .doOnCancel(
                                             () -> {
                                                 if (ended.compareAndSet(false, true)) {
+                                                    emitAssistantMessage(span, assistantCapture);
                                                     span.setStatus(StatusCode.ERROR, "cancelled");
                                                     span.end();
                                                 }
@@ -325,6 +380,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                                     ? (long) input.toolCalls().size()
                                                     : 0L)
                                     .startSpan();
+                    setProviderName(span, null);
 
                     Context otelCtx = span.storeInContext(parentContext);
                     AtomicReference<Boolean> ended = new AtomicReference<>(false);
@@ -412,6 +468,152 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                     GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, (long) usage.getReasoningTokens());
             span.setAttribute(
                     AGENTSCOPE_USAGE_TOOL_USE_PROMPT_TOKENS, (long) usage.getToolUsePromptTokens());
+        }
+    }
+
+    private void emitAssistantMessage(Span span, AssistantCapture assistantCapture) {
+        if (assistantCapture == null) {
+            return;
+        }
+        OtelGenAiMessages.addAssistantMessageEvent(
+                span, assistantCapture.content(), assistantCapture.toolCallsJson());
+    }
+
+    /**
+     * Builder for {@link OtelTracingMiddleware}.
+     *
+     * <p>When both {@link #tracer(Tracer)} and {@link #openTelemetry(OpenTelemetry)} are set, the
+     * tracer is used.
+     */
+    public static final class Builder {
+        private OpenTelemetry openTelemetry;
+        private Tracer tracer;
+        private boolean captureMessageContent;
+        private String providerName;
+
+        private Builder() {}
+
+        /**
+         * Records spans on an application-owned OpenTelemetry SDK.
+         *
+         * @param openTelemetry application-owned SDK
+         * @return this builder
+         */
+        public Builder openTelemetry(OpenTelemetry openTelemetry) {
+            this.openTelemetry =
+                    Objects.requireNonNull(openTelemetry, "openTelemetry must not be null");
+            return this;
+        }
+
+        /**
+         * Records spans on an application-owned tracer.
+         *
+         * @param tracer application-owned tracer
+         * @return this builder
+         */
+        public Builder tracer(Tracer tracer) {
+            this.tracer = Objects.requireNonNull(tracer, "tracer must not be null");
+            return this;
+        }
+
+        /**
+         * Enables emission of conversation content as GenAI span events. Disabled by default.
+         *
+         * @param captureMessageContent {@code true} to record message events
+         * @return this builder
+         */
+        public Builder captureMessageContent(boolean captureMessageContent) {
+            this.captureMessageContent = captureMessageContent;
+            return this;
+        }
+
+        /**
+         * Overrides {@code gen_ai.provider.name} for spans produced by this middleware.
+         *
+         * @param providerName provider name, or {@code null} to derive it from the model
+         * @return this builder
+         */
+        public Builder providerName(String providerName) {
+            this.providerName = providerName;
+            return this;
+        }
+
+        /**
+         * Builds the middleware.
+         *
+         * @return configured middleware
+         */
+        public OtelTracingMiddleware build() {
+            Tracer resolvedTracer = tracer;
+            if (resolvedTracer == null && openTelemetry != null) {
+                resolvedTracer = openTelemetry.getTracer(INSTRUMENTATION_NAME);
+            }
+            return new OtelTracingMiddleware(resolvedTracer, captureMessageContent, providerName);
+        }
+    }
+
+    private static final class AssistantCapture {
+        private final StringBuilder content = new StringBuilder();
+        private final Map<String, ToolCallBuffer> toolCalls = new LinkedHashMap<>();
+
+        void accept(AgentEvent event) {
+            if (event instanceof TextBlockDeltaEvent delta) {
+                if (delta.getDelta() != null) {
+                    content.append(delta.getDelta());
+                }
+            } else if (event instanceof ToolCallStartEvent start) {
+                toolCalls.put(
+                        toolCallKey(start.getToolCallId(), start.getToolCallName()),
+                        new ToolCallBuffer(start.getToolCallId(), start.getToolCallName()));
+            } else if (event instanceof ToolCallDeltaEvent delta) {
+                ToolCallBuffer buffer =
+                        toolCalls.computeIfAbsent(
+                                toolCallKey(delta.getToolCallId(), delta.getToolCallName()),
+                                ignored ->
+                                        new ToolCallBuffer(
+                                                delta.getToolCallId(), delta.getToolCallName()));
+                if (delta.getDelta() != null) {
+                    buffer.arguments.append(delta.getDelta());
+                }
+            } else if (event instanceof ToolCallEndEvent end) {
+                toolCalls.computeIfAbsent(
+                        toolCallKey(end.getToolCallId(), end.getToolCallName()),
+                        ignored -> new ToolCallBuffer(end.getToolCallId(), end.getToolCallName()));
+            }
+        }
+
+        String content() {
+            return content.toString();
+        }
+
+        String toolCallsJson() {
+            if (toolCalls.isEmpty()) {
+                return null;
+            }
+            List<ToolCallSnapshot> snapshots = new ArrayList<>();
+            for (ToolCallBuffer buffer : toolCalls.values()) {
+                snapshots.add(
+                        new ToolCallSnapshot(buffer.id, buffer.name, buffer.arguments.toString()));
+            }
+            return OtelGenAiMessages.serializeToolCalls(snapshots);
+        }
+
+        private static String toolCallKey(String id, String name) {
+            if (id != null && !id.isBlank()) {
+                return id;
+            }
+            return name != null ? name : "";
+        }
+    }
+
+    private static final class ToolCallBuffer {
+        private final String id;
+        private final String name;
+        private final StringBuilder arguments = new StringBuilder();
+
+        ToolCallBuffer(String id, String name) {
+            this.id = id;
+            this.name = name;
         }
     }
 }

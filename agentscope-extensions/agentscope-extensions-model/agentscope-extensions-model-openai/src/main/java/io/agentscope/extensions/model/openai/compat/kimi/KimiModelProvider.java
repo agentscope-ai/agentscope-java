@@ -118,7 +118,8 @@ public final class KimiModelProvider implements ModelProvider {
                         .formatter(new KimiFormatter())
                         .nativeStructuredOutput(true)
                         .nativeStructuredOutputWithTools(false)
-                        .supportsToolChoiceSpecific(specificUsable);
+                        .supportsToolChoiceSpecific(specificUsable)
+                        .providerName("kimi");
 
         GenerateOptions userOptions = context.component(GenerateOptions.class);
         applyAdvancedOptions(builder, context, userOptions);

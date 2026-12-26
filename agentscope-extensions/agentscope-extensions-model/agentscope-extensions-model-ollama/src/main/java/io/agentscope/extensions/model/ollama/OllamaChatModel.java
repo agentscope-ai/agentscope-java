@@ -141,6 +141,11 @@ public class OllamaChatModel extends ChatModelBase {
     }
 
     @Override
+    protected String defaultTracingProviderName() {
+        return "ollama";
+    }
+
+    @Override
     public boolean supportsToolChoiceSpecific() {
         return true;
     }
@@ -286,9 +291,22 @@ public class OllamaChatModel extends ChatModelBase {
         private boolean stream = true;
         private boolean nativeStructuredOutput = true;
         private boolean nativeStructuredOutputWithTools = false;
+        private String providerName;
 
         public Builder modelName(String modelName) {
             this.modelName = modelName;
+            return this;
+        }
+
+        /**
+         * Overrides the provider name recorded as {@code gen_ai.provider.name}.
+         *
+         * @param providerName provider name for custom gateways, or {@code null} to use {@code
+         *     ollama}
+         * @return this builder
+         */
+        public Builder providerName(String providerName) {
+            this.providerName = providerName;
             return this;
         }
 
@@ -431,6 +449,7 @@ public class OllamaChatModel extends ChatModelBase {
             if (contextWindowSize >= 0) {
                 model.setContextWindowSize(contextWindowSize);
             }
+            model.setTracingProviderName(providerName);
             return model;
         }
 

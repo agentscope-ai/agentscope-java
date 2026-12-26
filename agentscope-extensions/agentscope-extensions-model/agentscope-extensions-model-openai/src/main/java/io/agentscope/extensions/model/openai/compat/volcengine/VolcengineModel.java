@@ -47,6 +47,11 @@ final class VolcengineModel implements Model {
     }
 
     @Override
+    public String getTracingProviderName() {
+        return delegate.getTracingProviderName();
+    }
+
+    @Override
     public boolean observesProviderAttempts() {
         return delegate.observesProviderAttempts();
     }

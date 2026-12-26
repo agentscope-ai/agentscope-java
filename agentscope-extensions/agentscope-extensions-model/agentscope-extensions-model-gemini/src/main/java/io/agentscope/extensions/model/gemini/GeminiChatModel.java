@@ -432,6 +432,11 @@ public class GeminiChatModel extends ChatModelBase {
         return modelName;
     }
 
+    @Override
+    protected String defaultTracingProviderName() {
+        return "gcp.gemini";
+    }
+
     /**
      * Close the Gemini client.
      */
@@ -474,6 +479,7 @@ public class GeminiChatModel extends ChatModelBase {
         private List<GeminiServerTool> serverTools;
         private ProxyConfig proxyConfig;
         private int contextWindowSize = -1;
+        private String providerName;
 
         /**
          * Sets the API key (for Gemini API).
@@ -505,6 +511,18 @@ public class GeminiChatModel extends ChatModelBase {
          */
         public Builder modelName(String modelName) {
             this.modelName = modelName;
+            return this;
+        }
+
+        /**
+         * Overrides the provider name recorded as {@code gen_ai.provider.name}.
+         *
+         * @param providerName provider name for custom gateways, or {@code null} to use {@code
+         *     gcp.gemini}
+         * @return this builder
+         */
+        public Builder providerName(String providerName) {
+            this.providerName = providerName;
             return this;
         }
 
@@ -695,6 +713,7 @@ public class GeminiChatModel extends ChatModelBase {
                     contextWindowSize >= 0
                             ? contextWindowSize
                             : ModelContextWindows.resolve(modelName, ModelContextWindows.GEMINI));
+            model.setTracingProviderName(providerName);
             return model;
         }
 

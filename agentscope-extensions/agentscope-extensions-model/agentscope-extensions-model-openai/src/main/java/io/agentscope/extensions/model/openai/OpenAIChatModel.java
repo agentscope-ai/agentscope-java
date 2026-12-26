@@ -343,6 +343,11 @@ public class OpenAIChatModel extends ChatModelBase {
     }
 
     @Override
+    protected String defaultTracingProviderName() {
+        return OpenAIReasoningReplayPolicy.PROVIDER_OPENAI;
+    }
+
+    @Override
     protected String getEndpointFingerprint(GenerateOptions options) {
         GenerateOptions effective = GenerateOptions.mergeOptions(options, configuredOptions);
         return OpenAIReasoningReplayPolicy.endpointFingerprint(effective);
@@ -384,6 +389,7 @@ public class OpenAIChatModel extends ChatModelBase {
         private Boolean nativeStructuredOutputWithTools;
         private Boolean supportsToolChoiceSpecific;
         private Boolean strictJsonSchema;
+        private String providerName;
 
         /**
          * Sets the API key for OpenAI authentication.
@@ -404,6 +410,18 @@ public class OpenAIChatModel extends ChatModelBase {
          */
         public Builder modelName(String modelName) {
             this.modelName = modelName;
+            return this;
+        }
+
+        /**
+         * Overrides the provider name recorded as {@code gen_ai.provider.name}.
+         *
+         * @param providerName provider name for custom gateways, or {@code null} to use {@code
+         *     openai}
+         * @return this builder instance
+         */
+        public Builder providerName(String providerName) {
+            this.providerName = providerName;
             return this;
         }
 
@@ -663,6 +681,7 @@ public class OpenAIChatModel extends ChatModelBase {
             if (supportsToolChoiceSpecific != null) {
                 model.setSupportsToolChoiceSpecific(supportsToolChoiceSpecific);
             }
+            model.setTracingProviderName(providerName);
             return model;
         }
 
