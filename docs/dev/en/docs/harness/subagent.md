@@ -449,6 +449,8 @@ When the remote agent pauses for tool confirmation (`awaiting_confirm`):
 
 While awaiting confirmation, task status stays `RUNNING` (`awaitingConfirm=true`). Barriers such as `wait_async_results` therefore keep waiting until the task is resumed and reaches a terminal status.
 
+When a remote worker reports `cancelled` or `canceled`, a synchronous `agent_spawn` returns `ToolResultState.INTERRUPTED` with `status: cancelled` and the task ID. For a background task, `task_output` and `wait_async_results` also report `INTERRUPTED` when checking that task alone. A successful task can still have an empty reply.
+
 ## Background task storage
 
 Background task state is written by default to `workspace/agents/<parentAgentId>/tasks/<sessionId>.json`. So:

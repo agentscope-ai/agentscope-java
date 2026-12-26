@@ -373,9 +373,10 @@ class AgentSpawnToolResultStateTest {
         failed.completeExceptionally(new IllegalStateException("remote failed"));
         CompletableFuture<String> cancelled = new CompletableFuture<>();
         cancelled.cancel(false);
+        var taskId = ArgumentCaptor.forClass(String.class);
         when(repository.putTask(
                         eq(context),
-                        anyString(),
+                        taskId.capture(),
                         eq("worker"),
                         eq("parent"),
                         any(TaskRunSpec.class)))
@@ -398,9 +399,12 @@ class AgentSpawnToolResultStateTest {
                                         .block(),
                                 ToolResultState.ERROR)
                         .contains("remote failed"));
-        assertText(
-                tool.agentSpawn(context, null, "worker", "go", true, null, 1, null).block(),
-                ToolResultState.INTERRUPTED);
+        String result =
+                assertText(
+                        tool.agentSpawn(context, null, "worker", "go", true, null, 1, null).block(),
+                        ToolResultState.INTERRUPTED);
+        assertTrue(result.endsWith("\nstatus: cancelled\ntask_id: " + taskId.getValue()));
+        assertFalse(result.contains("status: ok"));
     }
 
     @Test
