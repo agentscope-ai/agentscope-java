@@ -872,6 +872,88 @@ class AgentSpawnToolLifecycleTest {
         assertEquals(1, closed.get());
     }
 
+    @Test
+    void factoryReceivesDistinctSpawnIdentitiesAndTheSameIdentityAfterRestore() {
+        var received = new ArrayList<io.agentscope.harness.agent.subagent.SubagentSpawnContext>();
+        List<RuntimeContext> fallbackCalls = new ArrayList<>();
+        var factory =
+                io.agentscope.harness.agent.subagent.SubagentFactory.withSpawnContext(
+                        rc -> {
+                            fallbackCalls.add(rc);
+                            return closeableAgent(
+                                    "fallback", new AtomicInteger(), Mono.just(reply("done")));
+                        },
+                        spawn -> {
+                            received.add(spawn);
+                            return closeableAgent(
+                                    "worker", new AtomicInteger(), Mono.just(reply("done")));
+                        });
+        DefaultAgentManager manager = manager(factory, true);
+        RuntimeContext context = context("owner", "parent");
+        AgentState state = context.getAgentState();
+        AgentSpawnTool tool = new AgentSpawnTool(manager, new StartingTaskRepository(), 0);
+
+        String first =
+                textOf(
+                        tool.agentSpawn(context, state, "worker", null, true, " first ", 1, null)
+                                .block(BLOCK_TIMEOUT));
+        String second =
+                textOf(
+                        tool.agentSpawn(context, state, "worker", null, true, "second", 1, null)
+                                .block(BLOCK_TIMEOUT));
+
+        assertEquals(2, received.size());
+        var firstIdentity = received.get(0);
+        var secondIdentity = received.get(1);
+        assertEquals(context, firstIdentity.parentRuntimeContext());
+        assertEquals("worker", firstIdentity.agentId());
+        assertEquals("first", firstIdentity.label());
+        assertEquals("second", secondIdentity.label());
+        assertEquals(valueAfter(first, "agent_key: "), firstIdentity.agentKey());
+        assertEquals(valueAfter(second, "agent_key: "), secondIdentity.agentKey());
+        assertNotEquals(firstIdentity.agentKey(), secondIdentity.agentKey());
+        assertNotEquals(firstIdentity.sessionId(), secondIdentity.sessionId());
+
+        AgentSpawnTool restarted = new AgentSpawnTool(manager, new StartingTaskRepository(), 0);
+        String result =
+                textOf(
+                        restarted
+                                .agentSend(
+                                        context,
+                                        state,
+                                        firstIdentity.agentKey(),
+                                        null,
+                                        "continue",
+                                        1)
+                                .block(BLOCK_TIMEOUT));
+        assertTrue(result.contains("done"), result);
+        assertEquals(List.of(firstIdentity, secondIdentity, firstIdentity), received);
+        assertTrue(fallbackCalls.isEmpty());
+        assertTrue(manager.createAgentIfPresent("worker", context).isPresent());
+        assertEquals(List.of(context), fallbackCalls);
+
+        List<RuntimeContext> legacyCalls = new ArrayList<>();
+        AgentSpawnTool legacy =
+                new AgentSpawnTool(
+                        manager(
+                                rc -> {
+                                    legacyCalls.add(rc);
+                                    return closeableAgent(
+                                            "legacy",
+                                            new AtomicInteger(),
+                                            Mono.just(reply("done")));
+                                },
+                                false),
+                        new StartingTaskRepository(),
+                        0);
+        String legacySpawn =
+                textOf(
+                        legacy.agentSpawn(context, state, "worker", null, true, "legacy", 1, null)
+                                .block(BLOCK_TIMEOUT));
+        assertTrue(legacySpawn.contains("agent_id: worker"), legacySpawn);
+        assertEquals(List.of(context), legacyCalls);
+    }
+
     private static DefaultAgentManager manager(
             io.agentscope.harness.agent.subagent.SubagentFactory factory, boolean persistent) {
         if (!persistent) {

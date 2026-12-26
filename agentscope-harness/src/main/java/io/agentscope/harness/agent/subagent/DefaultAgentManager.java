@@ -116,6 +116,16 @@ public final class DefaultAgentManager {
      * {@link RuntimeContext#empty()} when no parent context is available.
      */
     public Optional<Agent> createAgentIfPresent(String agentId, RuntimeContext parentRc) {
+        return createAgentIfPresent(agentId, parentRc, null);
+    }
+
+    /** Creates an agent for a spawn or restore with the given instance identity. */
+    public Optional<Agent> createSpawnedAgentIfPresent(SubagentSpawnContext context) {
+        return createAgentIfPresent(context.agentId(), context.parentRuntimeContext(), context);
+    }
+
+    private Optional<Agent> createAgentIfPresent(
+            String agentId, RuntimeContext parentRc, SubagentSpawnContext context) {
         if (agentId == null) {
             return Optional.empty();
         }
@@ -127,7 +137,10 @@ public final class DefaultAgentManager {
         if (decl != null && decl.getMode() == SubagentDeclaration.Mode.PRIMARY) {
             return Optional.empty();
         }
-        return Optional.of(factory.create(parentRc != null ? parentRc : RuntimeContext.empty()));
+        return Optional.of(
+                context == null
+                        ? factory.create(parentRc != null ? parentRc : RuntimeContext.empty())
+                        : factory.createForSpawn(context));
     }
 
     /**

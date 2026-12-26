@@ -131,6 +131,7 @@ import io.agentscope.harness.agent.subagent.DefaultAgentManager;
 import io.agentscope.harness.agent.subagent.SubagentDeclaration;
 import io.agentscope.harness.agent.subagent.SubagentExecution;
 import io.agentscope.harness.agent.subagent.SubagentFactory;
+import io.agentscope.harness.agent.subagent.SubagentSpawnContext;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
 import io.agentscope.harness.agent.tool.ArtifactDeliveryTool;
@@ -2459,6 +2460,19 @@ public class HarnessAgent implements Agent, AutoCloseable {
                             factory,
                             declaration));
             return this;
+        }
+
+        /**
+         * Registers a local custom subagent with declaration metadata and a spawn-aware factory.
+         * The fallback handles materialization without a spawn identity. Construction options
+         * from the declaration are supplied by the factories.
+         */
+        public Builder subagentSpawnFactory(
+                SubagentDeclaration declaration,
+                SubagentFactory fallback,
+                Function<SubagentSpawnContext, Agent> factory) {
+            return subagentFactory(
+                    declaration, SubagentFactory.withSpawnContext(fallback, factory));
         }
 
         /** Sets a custom {@link TaskRepository} for background subagent execution. */
