@@ -129,6 +129,11 @@
             <artifactId>agentscope-extensions-rag-haystack</artifactId>
         </dependency>
 
+        <dependency>
+            <groupId>io.agentscope</groupId>
+            <artifactId>agentscope-extensions-drift</artifactId>
+        </dependency>
+
         <!-- Simple RAG Extension (includes PgVectorStore, DashScopeTextEmbedding, etc.) -->
         <dependency>
             <groupId>io.agentscope</groupId>

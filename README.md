@@ -205,6 +205,7 @@ Messages, events, and the extension model are smaller, more orthogonal — HITL 
 - **Message model** — text / files / images / audio / video / tool results unified into `ContentBlock`, role-strict validation at construction
 - **Middleware** — `onAgent` / `onReasoning` / `onActing` / `onModelCall` / `onSystemPrompt` / `onAgentStateReady` six stages replace v1's flat hooks
 - **HITL first class** — confirm tool arguments, approve sensitive actions, hand off to external systems, agent pauses and resumes exactly
+- **Optional session topic observations** — [Session Drift Meter](https://java.agentscope.io/dev/en/docs/building-blocks/session-drift-meter) reports embedding-based deviation and continuity without writing analysis back into agent context
 
 For the complete architecture overview, see the [documentation](https://java.agentscope.io/dev/en/docs/index.html).
 
