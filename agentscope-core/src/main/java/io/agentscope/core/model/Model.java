@@ -21,6 +21,10 @@ import java.util.List;
 import reactor.core.publisher.Flux;
 
 public interface Model {
+    /** Estimate input tokens locally, including optional tool schemas. Providers may override this with their tokenizer. */
+    default long countTokens(List<Msg> messages, List<ToolSchema> tools) {
+        return TokenEstimator.estimate(messages, tools);
+    }
 
     /**
      * Stream chat completion responses.
