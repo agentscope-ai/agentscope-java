@@ -278,4 +278,64 @@ public class SqliteDialect extends AbstractJdbcDialect {
     public boolean supports(DatabaseMetaData metaData) throws SQLException {
         return metaData.getDatabaseProductName().toLowerCase(Locale.ROOT).contains("sqlite");
     }
+
+    @Override
+    public String durableName() {
+        return "sqlite";
+    }
+
+    @Override
+    public String durableInsertSql() {
+        return "INSERT INTO durable_records(record_key,payload) VALUES (?,NULL) ON"
+                + " CONFLICT(record_key) DO NOTHING";
+    }
+
+    @Override
+    public String durablePartSql() {
+        return "INSERT INTO durable_parts(record_key,part_key,payload) VALUES (?,?,?) ON"
+                + " CONFLICT(record_key,part_key) DO UPDATE SET payload=excluded.payload";
+    }
+
+    @Override
+    public String durableWorkSql() {
+        return "INSERT INTO durable_work(queue,record_key,work_id,ready_at,payload) VALUES"
+                + " (?,?,?,?,?) ON CONFLICT(queue,record_key,work_id) DO UPDATE SET"
+                + " ready_at=excluded.ready_at,payload=excluded.payload WHERE"
+                + " durable_work.ready_at<>excluded.ready_at OR"
+                + " durable_work.payload<>excluded.payload";
+    }
+
+    private static final String SQLITE_TIME =
+            "CAST((julianday('now') - 2440587.5)*86400000 AS INTEGER)";
+
+    @Override
+    public boolean durableShared() {
+        return false;
+    }
+
+    @Override
+    public String durableClock() {
+        return SQLITE_TIME;
+    }
+
+    @Override
+    public void configureDurableConnection(java.sql.Connection c) throws java.sql.SQLException {
+        try (var s = c.createStatement()) {
+            s.execute("PRAGMA busy_timeout=10000");
+            s.execute("PRAGMA synchronous=FULL");
+        }
+    }
+
+    @Override
+    public void prepareDurableTransaction(java.sql.Connection c, boolean writable) {}
+
+    @Override
+    public boolean durableLockReturnsClock() {
+        return true;
+    }
+
+    @Override
+    public String durableLockSql() {
+        return "SELECT payload, " + SQLITE_TIME + " FROM durable_records WHERE record_key=?";
+    }
 }
