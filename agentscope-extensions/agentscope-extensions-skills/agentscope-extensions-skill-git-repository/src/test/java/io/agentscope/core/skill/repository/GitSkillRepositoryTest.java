@@ -17,6 +17,7 @@ package io.agentscope.core.skill.repository;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,6 +27,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.transport.SshTransport;
+import org.eclipse.jgit.transport.Transport;
+import org.eclipse.jgit.transport.URIish;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -94,6 +98,16 @@ class GitSkillRepositoryTest {
     void testConstructor_WithBranch() {
         repository = new GitSkillRepository("https://github.com/test/repo.git", "develop");
         assertNotNull(repository);
+    }
+
+    @Test
+    @DisplayName("Should discover an SSH session factory for Git skill URLs")
+    void sshTransportHasSessionFactory() throws Exception {
+        // Opening the transport selects the provider without contacting the remote.
+        try (Transport transport = Transport.open(new URIish("git@example.org:team/skills.git"))) {
+            SshTransport ssh = assertInstanceOf(SshTransport.class, transport);
+            assertNotNull(ssh.getSshSessionFactory());
+        }
     }
 
     // ==================== Local Git Repository Tests ====================

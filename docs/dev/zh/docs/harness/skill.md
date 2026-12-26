@@ -74,6 +74,8 @@ HarnessAgent agent = HarnessAgent.builder()
 .skillRepository(new GitSkillRepository("https://github.com/your-org/team-skills.git"))
 ```
 
+使用 SSH 时，传入 `git@github.com:your-org/team-skills.git` 这样的地址。扩展已包含 JGit 的 Apache SSH 客户端。请为运行智能体的系统账号配置有仓库读取权限的密钥，并将核验过的服务器主机密钥写入该账号的 `~/.ssh/known_hosts`。
+
 默认每次读取做轻量化的远端检查，HEAD 变了才 pull。仓库根下如果有 `skills/` 子目录会优先读它，否则读根目录。想自己控制同步节奏：`new GitSkillRepository(url, false)`，然后手动 `repo.sync()`。
 
 ### Nacos
