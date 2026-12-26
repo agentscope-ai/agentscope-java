@@ -59,7 +59,7 @@ Distinct `SESSION` keys use separate slots, but concurrent calls with the same k
 
 ## Retaining a sandbox between calls
 
-`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Docker, Kubernetes, E2B, AgentRun, and OpenSandbox support explicitly selecting `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
+`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Docker, Kubernetes, E2B, AgentRun, OpenSandbox, and Apple Container support explicitly selecting `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
 
 ```java
 AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
@@ -78,6 +78,8 @@ When `RETAIN` is enabled, release still runs `stop()` and persists the configure
 Docker resumes only the container ID recorded in `SandboxState`, restarting it when it is stopped; it never discovers or attaches a container by name. If a create response is lost or ambiguous, start fails without attaching or deleting the same-name container, leaving it for manual or external reconciliation. A later retry may fail with a name conflict until that container is resolved. Docker provides no provider-side idle timeout: a retained container remains allocated until you explicitly delete it or an external cleanup process removes it. Kubernetes closes only the SDK connection and reattaches to the same `SandboxClaim` on the next call. Its optional `shutdownAfterSeconds(...)` is an absolute claim lifetime, not an idle timeout, and resume does not renew it.
 
 When sharing a Kubernetes client, connection options supplied through `KubernetesFilesystemSpec` or `SandboxContext.clientOptions` (such as `namespace`, `apiUrl`, and gateway settings) apply to both creation and framework-managed resume. The existing claim is still located using the `claimName` and namespace in persisted state. Supply connection options on each call; they are not serialized into sandbox state. Direct `client.resume(state)` and `externalSandboxState` continue to use client defaults; call `client.resume(state, options)` yourself when explicitly resuming with call-specific options. Framework-managed resume without call options keeps the original single-argument entry point. Subclasses customizing resume with call options should override the two-argument method.
+
+Apple Container resumes the local container by ID and restarts it if stopped. Route calls for the same isolation key to the same Mac. A retained container keeps its original `image` and `workspaceRoot`. Before changing either setting, make one call with the original settings and the `DELETE` release policy. The next call creates a container with the new settings and can restore workspace files from a persistent snapshot.
 
 - Allow one writer per isolation key, including the same `SESSION`; configure `executionGuard(...)` or serialize calls externally.
 - Use durable state storage and configure external cleanup or a finite backend lifetime where available (such as `sandboxIdleTimeoutSeconds` on AgentRun or `shutdownAfterSeconds` on Kubernetes). If a state record is lost or the isolation key changes, the SDK does not discover or reconcile abandoned instances; explicitly delete sandboxes before removing their state records.
@@ -248,6 +250,7 @@ Pass the same `externalSandbox` to each agent's `call()`, then `shutdown()` it y
 | **E2B** | Generic managed sandbox + native platform snapshots |
 | **OpenSandbox** | Self-hosted or managed sandbox service |
 | **AgentRun** | Aliyun-managed sandbox (Function Compute FC 3.0); per-instance NAS / OSS auto-mount; mainland-China low latency. Treated as a regular `SandboxFilesystemSpec` — full setup details (templates, RAM permissions, NAS-first config) live in the integration docs |
+| **Apple Container** | Local development on Apple silicon Macs (macOS 26+) |
 
 All stores implement the same interface; agent code, toolkit, and `AGENTS.md` don't change.
 
@@ -304,9 +307,10 @@ from an empty page beyond the last line.
 truncates the output used by file reads, listings, or searches, those file operations fail
 explicitly; narrow the directory or read fewer lines before retrying. Plain `execute`
 continues to expose its output and truncation flag separately.
-Docker retains at most 512 KiB per output stream, measured in UTF-8 bytes, and continues
-draining output after the limit so a large response cannot block the command. The flag
-is set only when additional bytes are discarded, including when a command exits nonzero.
+Docker and Apple Container retain up to 512 KiB per stream (`stdout` and `stderr`), measured
+in UTF-8 bytes. Both continue draining output after the limit so a large response cannot
+block the command. The flag is set only when additional bytes are discarded, including
+when a command exits nonzero.
 Line offsets must be less than `Integer.MAX_VALUE`, since sandbox `sed` commands use
 one-based signed 32-bit addresses.
 
@@ -324,6 +328,10 @@ The agent-sandbox backend does not `kubectl exec` into the container; it talks t
 **The file-API base directory must match the workspace root** (recommended: `/workspace` for both). Harness transfers two kinds of content through `/upload` / `/download`: workspace snapshot tarballs (temp files under `.agentscope-tmp/` inside that directory), and single-file bytes for `write_file` / file downloads when the path lies under the base directory (Linux caps a single command-line argument at about 128 KiB; native file-API transfer has no such limit). The base directory is configured via `KubernetesSandboxClientOptions.fileApiBaseDir` (default `/workspace`); setting it blank falls back to base64-over-exec transfer.
 
 > Note: the example runtime in the upstream agent-sandbox repo (`examples/python-runtime-sandbox`) runs commands via `shlex.split` + `subprocess.run` without a shell, and roots its file API at `/app` — it does **not** conform to this contract and should only be used as a reference for endpoint shapes. Upstream KEP-539.2 is standardizing the runtime interface (REST/gRPC spec + conformance tests); this contract can converge on the official spec once it lands.
+
+### Additional contract for Apple Container
+
+In addition to the baseline tools, custom images must provide `cat`, `chmod`, `mktemp`, `wc`, and `sleep`. The container's temporary directory (`/tmp` by default) must be writable.
 
 ### Why it works this way
 
@@ -381,6 +389,8 @@ One more reminder: the `SandboxState` identity layer is never optional — in mu
 Host-side key files under `workspace/` (`AGENTS.md`, `skills/`, `subagents/`, `knowledge/`) are synced into the sandbox at each start, content-hash-gated — unchanged content is skipped.
 
 To bind a host directory into the sandbox (e.g. a code repo), use `BindMountEntry` (Docker only; for Kubernetes, declare mounts in the cluster-side `SandboxTemplate` pod template instead; remote sandboxes such as Daytona, E2B, and OpenSandbox cannot mount host paths).
+
+Apple Container accepts only workspace projections in `WorkspaceSpec.entries` and does not support bind mounts. Use the file upload API to copy other files into the container.
 
 File changes inside the sandbox don't sync back to the host — to retrieve sandbox-produced artifacts, have the agent `read_file` them.
 
