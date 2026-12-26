@@ -331,6 +331,32 @@ class AgentScopeToolExecutorTest {
     }
 
     @Test
+    void nativeReadOnlyComesFromTheImplementationAndIsVerifiedOnHands() {
+        var hands = new Toolkit();
+        var job = tool(new AtomicInteger(), false);
+        hands.registerAgentTool(job);
+        var target = DurableJson.value(Map.of("readOnly", true));
+        var binding = AgentScopeToolExecutor.binding(job, "v1", "hands", target);
+        assertFalse(binding.target().path("readOnly").booleanValue());
+        assertFalse(binding.schema().has("readOnly"));
+
+        var mismatched =
+                new ToolBinding(
+                        binding.name(),
+                        binding.version(),
+                        binding.executor(),
+                        binding.schema(),
+                        DurableJson.value(Map.of("kind", "native", "readOnly", true)));
+        var failure =
+                assertThrows(
+                        DurableException.class,
+                        () ->
+                                new AgentScopeToolExecutor(
+                                        hands, List.of(mismatched), Duration.ofSeconds(1)));
+        assertEquals(DurableException.Code.INCOMPATIBLE, failure.code());
+    }
+
+    @Test
     void bindingDriftIsRejectedBeforeDispatchAndUncertainNativeCallsAreNeverRepeated()
             throws Exception {
         var calls = new AtomicInteger();

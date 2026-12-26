@@ -112,7 +112,7 @@ Keep existing `@Tool` methods in the Harness `Toolkit`. This product lookup is r
 var model = demoModel("lookup", Map.of("sku", "A42"));
 
 class CatalogTools {
-    @Tool(name = "lookup", description = "Look up a product name by SKU")
+    @Tool(name = "lookup", description = "Look up a product name by SKU", readOnly = true)
     public String lookup(@ToolParam(name = "sku", description = "Product SKU") String sku) {
         return Map.of("A42", "Camera").getOrDefault(sku, "Unknown SKU");
     }
@@ -948,6 +948,8 @@ var resolver = new HandsToolResolver(Map.of(lookup, r -> catalogExecutor));
 ```
 
 </Accordion>
+
+`onHands` records the native tool's `readOnly` declaration in the binding. This lets the Brain admit `lookup` in plan mode while Hands still executes it. A schema alone defaults to non-read-only. Normal permission checks still apply.
 
 `AgentScopeToolExecutor` checks the implementation against the deployed schema at startup. Java methods stop with the worker process. For operations that must remain queryable after restart, use a job service or sandbox with that capability.
 
