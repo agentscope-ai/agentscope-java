@@ -1,5 +1,5 @@
 ---
-title: 上下文与 AgentState
+title: 会话上下文与 AgentState
 description: 无状态 Agent 引擎、AgentState 生命周期、状态持久化与 RuntimeContext
 en_link: /dev/en/docs/building-blocks/context
 ---
@@ -112,7 +112,7 @@ call(msgs, RuntimeContext(userId, sessionId, threadId))
 | 实现 | 模块 | 适用场景 |
 |---|---|---|
 | `InMemoryAgentStateStore` | `agentscope-core` | 单元测试 / 单进程演示;进程退出全部丢失 |
-| `JsonFileAgentStateStore` | `agentscope-core` | 单机开发、文件落盘即可恢复;不能跨节点共享。**`HarnessAgent` 快照模式 模式默认值**,落在 `~/.agentscope/state/<agentId>/`(可通过 `agentscope.state.home` 系统属性改根目录);**单机** |
+| `JsonFileAgentStateStore` | `agentscope-core` | 单机开发、文件落盘即可恢复;不能跨节点共享。**`HarnessAgent` 快照模式默认值**,落在 `~/.agentscope/state/<agentId>/`(可通过 `agentscope.state.home` 系统属性改根目录);**单机** |
 | `RedisAgentStateStore` | `agentscope-extensions-redis` | **生产首选**,多副本共享;支持 Jedis / Lettuce / Redisson(Standalone / Cluster / Sentinel) |
 | `JdbcAgentStateStore` | `agentscope-extensions-jdbc` | 需要把状态沉淀进关系型库(审计、报表)时使用 |
 
@@ -142,7 +142,7 @@ HarnessAgent agent = HarnessAgent.builder()
 
 <Warning>
 
-内置的 `JsonFileAgentStateStore` / `InMemoryAgentStateStore` 仅适合单机。如果你已经在用 `filesystem(SandboxFilesystemSpec)` 或 `filesystem(RemoteFilesystemSpec)`(分布式工作区),快照模式 模式的 HarnessAgent 会**强制要求**状态存储也换成分布式后端,否则 `build()` 直接抛 `IllegalStateException`——因为 sandbox 状态必须跨副本共享。请通过 `.distributedStore(...)` 或 `.stateStore(...)` 配置分布式后端(例如 `RedisDistributedStore`)。
+内置的 `JsonFileAgentStateStore` / `InMemoryAgentStateStore` 仅适合单机。如果你已经在用 `filesystem(SandboxFilesystemSpec)` 或 `filesystem(RemoteFilesystemSpec)`(分布式工作区),快照模式的 HarnessAgent 在使用 `RemoteFilesystemSpec` 时会**强制要求**状态存储也换成分布式后端,否则 `build()` 直接抛 `IllegalStateException`;使用沙箱 spec 时则打印一条警告——因为 sandbox 状态必须跨副本共享。请通过 `.distributedStore(...)` 或 `.stateStore(...)` 配置分布式后端(例如 `RedisDistributedStore`)。
 
 </Warning>
 
@@ -225,7 +225,7 @@ AgentState restored = AgentState.fromJsonString(json);
 
 ### 清空会话对话上下文
 
-日志模式 模式下，`getAgentState()` 返回原生日志投影的独立快照；`clearContext()`、权限修改和 `saveAgentState()` 均以 writer 租约和版本检查提交原生 checkpoint。旧的 get→修改→save 调用可继续使用，但过期快照会被拒绝；并发管理操作推荐 `updateAgentState(rc, reason, mutation)`。清空的是工作上下文，完整 Thread 日志 历史仍然保留；直接改 AgentStateStore 不影响原生会话。
+日志模式下，`getAgentState()` 返回原生日志投影的独立快照；`clearContext()`、权限修改和 `saveAgentState()` 均以 writer 租约和版本检查提交原生 checkpoint。旧的 get→修改→save 调用可继续使用，但过期快照会被拒绝；并发管理操作推荐 `updateAgentState(rc, reason, mutation)`。清空的是工作上下文，完整 Thread 日志 历史仍然保留；直接改 AgentStateStore 不影响原生会话。
 
 若要让用户在不创建新会话的情况下开始新话题，可调用 `clearContext`。该方法保留相同的
 `(userId, sessionId)`，也保留权限、工具、任务和 Plan Mode 等非对话状态；它会清空模型可见的

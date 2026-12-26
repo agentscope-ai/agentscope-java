@@ -36,7 +36,7 @@ en_link: /dev/en/docs/harness/workspace
 
 这些进化数据默认长期有效：记忆无限累积，会话日志只追加不自动清除。每条通道如何产生与维护，详见下文 [智能体如何进化](#智能体如何进化)。
 
-`AgentState` 描述当前工作状态；默认日志模式 模式将它保存为原生日志中的 checkpoint。关闭日志时，AgentStateStore 保存当前工作状态，详见 [会话日志与恢复](/dev/zh/docs/harness/session-log)。
+`AgentState` 描述当前工作状态；默认日志模式将它保存为原生日志中的 checkpoint。关闭日志时，AgentStateStore 保存当前工作状态，详见 [会话日志与恢复](/dev/zh/docs/harness/session-log)。
 
 **2. 内容按生命周期分三类，互不混淆。**
 
@@ -48,7 +48,7 @@ en_link: /dev/en/docs/harness/workspace
 
 混在一棵树里只是为了部署方便（一个目录拷贝走就是完整 agent），框架内部走不同的读写路径。
 
-> **区分文件产物和恢复状态。** 计划、技能和记忆是 Workspace 文件；AgentState 是结构化运行状态。默认日志模式 模式将状态 checkpoint 放进原生 Thread 日志，日志复用 Filesystem 的保留分区或自定义后端。快照模式 才以独立 AgentStateStore 为恢复来源。
+> **区分文件产物和恢复状态。** 计划、技能和记忆是 Workspace 文件；AgentState 是结构化运行状态。默认日志模式将状态 checkpoint 放进原生 Thread 日志，日志复用 Filesystem 的保留分区或自定义后端。快照模式 才以独立 AgentStateStore 为恢复来源。
 
 **3. 原生多租户隔离。** 工作区数据（记忆、会话、任务、技能、沙箱状态）由单一的 `IsolationScope` 分桶——无需应用层手写任何分区逻辑。Scope 决定谁和谁共享一个桶：
 
@@ -225,7 +225,7 @@ workspace/
         └── researcher.md             ← 只对 alice 生效
 ```
 
-调用时只要 `RuntimeContext.userId="alice"`，框架就会先看 `alice/skills/code-reviewer/`，没有再退到 `skills/code-reviewer/`。下层独有的 skill 仍然可见，只在重名时被上层挡住。完整优先级表参考 [技能 — 同名冲突谁说了算](/dev/zh/docs/harness/skill#同名冲突谁说了算)。
+调用时只要 `RuntimeContext.userId="alice"`，框架就会先看 `alice/skills/code-reviewer/`，没有再退到 `skills/code-reviewer/`。下层独有的 skill 仍然可见，只在重名时被上层挡住。完整优先级表参考 [技能 — 同名冲突谁说了算](/dev/zh/docs/harness/skill#同名技能的优先级)。
 
 #### 同一套 agent 逻辑，按用户定制
 

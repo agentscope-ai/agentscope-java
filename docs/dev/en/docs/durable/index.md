@@ -6,6 +6,12 @@ zh_link: /dev/zh/docs/durable/index
 
 AgentScope Durable adds durable execution to Harness. Once accepted, a request becomes a **Turn** that the application can query and control independently. Durable records its progress, wait conditions and received results. Clients can disconnect and return to the same task. A compatible instance can take over after the original agent process exits.
 
+## Find a guide
+
+- Follow the [quickstart](/dev/en/docs/durable/quickstart) to submit a task and inspect its result.
+- After a client disconnects, use the cursor rules in [Session events](/dev/en/docs/durable/features/session-events) to resume delivery. If the execution process exits, check the task using [Interruption and recovery](/dev/en/docs/durable/features/interruption-recovery).
+- To run tools in a separate environment, see [Deploy Brain and Hands separately](/dev/en/docs/durable/deployment/brain-and-hands).
+
 ## Architecture
 
 The application embeds `DurableRuntime` as a Java component alongside the Harness. `HarnessAgent` handles model reasoning, tool selection and permission checks. The runtime accepts and schedules Turns and persists execution records through `SessionBackend`. `AgentScopeAdapter` connects the two. It builds the agent from the definition bound to its Thread and connects the native execution journal so the agent can continue from a committed position.
