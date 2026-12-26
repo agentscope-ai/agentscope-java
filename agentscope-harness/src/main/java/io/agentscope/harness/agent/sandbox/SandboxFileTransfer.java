@@ -15,6 +15,11 @@
  */
 package io.agentscope.harness.agent.sandbox;
 
+import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.Objects;
+
 /**
  * Optional capability for {@link Sandbox} backends that support native (non-exec) file
  * transfer, e.g. a dedicated HTTP upload/download API exposed by the sandbox runtime.
@@ -53,6 +58,24 @@ public interface SandboxFileTransfer {
     void uploadFile(String path, byte[] content) throws Exception;
 
     /**
+     * Uploads a file from a caller-owned stream. The default implementation buffers the file and
+     * delegates to the legacy byte-array method. Backends can override it for bounded-memory
+     * transfer.
+     *
+     * <p>The method completes synchronously and does not close {@code content}. Its length must
+     * match {@code contentLength} exactly. Failure may leave a partially written destination;
+     * uploads are not guaranteed to be atomic.
+     *
+     * @param path destination path accepted by {@link #supportsFileTransfer}
+     * @param content file content, consumed through EOF
+     * @param contentLength exact number of bytes, must be nonnegative
+     * @throws Exception when length validation or the transfer fails
+     */
+    default void uploadFile(String path, InputStream content, long contentLength) throws Exception {
+        uploadFile(path, FilesystemUtils.readUpload(content, contentLength));
+    }
+
+    /**
      * Reads a file from the sandbox.
      *
      * @param path path inside the sandbox — absolute, or a form the implementation resolves
@@ -61,4 +84,22 @@ public interface SandboxFileTransfer {
      *     is not retried through the exec strategy
      */
     byte[] downloadFile(String path) throws Exception;
+
+    /**
+     * Downloads a file to a caller-owned stream. The default implementation delegates to the
+     * legacy byte-array method and buffers the entire file. Backends can override it for
+     * bounded-memory transfer.
+     *
+     * <p>The method completes synchronously and does not close or flush {@code sink}. Failure
+     * may leave partial content in the sink; callers must not automatically retry into the same
+     * stream.
+     *
+     * @param path source path accepted by {@link #supportsFileTransfer}
+     * @param sink destination for file bytes
+     * @throws Exception when reading the file or writing the sink fails
+     */
+    default void downloadFile(String path, OutputStream sink) throws Exception {
+        Objects.requireNonNull(sink, "sink");
+        sink.write(downloadFile(path));
+    }
 }

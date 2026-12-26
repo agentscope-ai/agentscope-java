@@ -21,8 +21,10 @@ import io.agentscope.extensions.sandbox.kubernetes.client.exceptions.SandboxPort
 import io.fabric8.kubernetes.api.model.EndpointAddress;
 import io.fabric8.kubernetes.api.model.EndpointSubset;
 import io.fabric8.kubernetes.api.model.Endpoints;
+import io.fabric8.kubernetes.client.DefaultKubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.LocalPortForward;
+import java.net.InetAddress;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,6 +40,7 @@ public class PortForwardStrategy implements ConnectionStrategy {
     private final KubernetesClient client;
     private final LocalTunnelConnectionConfig config;
     private volatile LocalPortForward portForward;
+    private KubernetesClient forwardingClient;
     private volatile String baseUrl;
 
     public PortForwardStrategy(KubernetesClient client, LocalTunnelConnectionConfig config) {
@@ -64,11 +67,21 @@ public class PortForwardStrategy implements ConnectionStrategy {
         }
 
         log.debug("[sandbox-client] Establishing port-forward to pod: {}", podName);
-        portForward =
-                client.pods()
-                        .inNamespace(config.routerNamespace())
-                        .withName(podName)
-                        .portForward(Constants.ROUTER_PORT, 0);
+        // Fabric8's default pumper does not bound queued WebSocket writes. Keep its
+        // forwarding protocol and lifecycle, but backpressure the caller's local socket.
+        try {
+            forwardingClient = createForwardingClient();
+            portForward =
+                    forwardingClient
+                            .pods()
+                            .inNamespace(config.routerNamespace())
+                            .withName(podName)
+                            .portForward(
+                                    Constants.ROUTER_PORT, InetAddress.getByName("127.0.0.1"), 0);
+        } catch (Exception e) {
+            close();
+            throw e;
+        }
 
         int localPort = portForward.getLocalPort();
         baseUrl = "http://127.0.0.1:" + localPort;
@@ -89,7 +102,21 @@ public class PortForwardStrategy implements ConnectionStrategy {
             }
             portForward = null;
         }
+        if (forwardingClient != null) {
+            forwardingClient.close();
+            forwardingClient = null;
+        }
         baseUrl = null;
+    }
+
+    @SuppressWarnings("deprecation")
+    private KubernetesClient createForwardingClient() {
+        // This public Fabric8 constructor accepts an already-configured transport. The adapter
+        // borrows that transport, so closing this client's forwarding resources leaves the
+        // caller-owned Kubernetes client, credentials, and HTTP connections intact.
+        return new DefaultKubernetesClient(
+                new BoundedPortForwardHttpClient(client.getHttpClient()),
+                client.getConfiguration());
     }
 
     private String resolveRouterPod() {
