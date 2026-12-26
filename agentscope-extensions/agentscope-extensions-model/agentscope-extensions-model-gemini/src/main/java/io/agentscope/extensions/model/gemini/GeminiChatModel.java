@@ -23,7 +23,6 @@ import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponse;
 import com.google.genai.types.HttpOptions;
-import com.google.genai.types.ProxyOptions;
 import com.google.genai.types.ThinkingConfig;
 import io.agentscope.core.formatter.Formatter;
 import io.agentscope.core.message.Msg;
@@ -135,7 +134,7 @@ public class GeminiChatModel extends ChatModelBase {
         this.project = project;
         this.location = location;
         this.vertexAI = vertexAI;
-        this.httpOptions = resolveHttpOptions(baseUrl, httpOptions);
+        this.httpOptions = GeminiClientFactory.resolveHttpOptions(baseUrl, httpOptions);
         this.credentials = credentials;
         this.clientOptions = clientOptions;
         this.defaultOptions =
@@ -143,37 +142,15 @@ public class GeminiChatModel extends ChatModelBase {
         this.formatter = formatter != null ? formatter : new GeminiChatFormatter();
         this.serverTools = serverTools != null ? List.copyOf(serverTools) : List.of();
 
-        // Initialize Gemini client
-        Client.Builder clientBuilder = Client.builder();
-
-        // Configure API key (for Gemini API)
-        if (apiKey != null) {
-            clientBuilder.apiKey(apiKey);
-        }
-
-        // Configure Vertex AI parameters
-        if (project != null) {
-            clientBuilder.project(project);
-        }
-        if (location != null) {
-            clientBuilder.location(location);
-        }
-        if (vertexAI != null) {
-            clientBuilder.vertexAI(vertexAI);
-        }
-        if (credentials != null) {
-            clientBuilder.credentials(credentials);
-        }
-
-        // Configure HTTP and client options
-        if (this.httpOptions != null) {
-            clientBuilder.httpOptions(this.httpOptions);
-        }
-        if (clientOptions != null) {
-            clientBuilder.clientOptions(clientOptions);
-        }
-
-        this.client = clientBuilder.build();
+        this.client =
+                GeminiClientFactory.createClient(
+                        apiKey,
+                        project,
+                        location,
+                        vertexAI,
+                        this.httpOptions,
+                        credentials,
+                        clientOptions);
     }
 
     /**
@@ -274,16 +251,6 @@ public class GeminiChatModel extends ChatModelBase {
                 defaultOptions,
                 formatter,
                 null);
-    }
-
-    private static HttpOptions resolveHttpOptions(String baseUrl, HttpOptions httpOptions) {
-        if (baseUrl == null) {
-            return httpOptions;
-        }
-        if (httpOptions == null) {
-            return HttpOptions.builder().baseUrl(baseUrl).build();
-        }
-        return httpOptions.toBuilder().baseUrl(baseUrl).build();
     }
 
     /**
@@ -675,7 +642,9 @@ public class GeminiChatModel extends ChatModelBase {
         }
 
         public GeminiChatModel build() {
-            ClientOptions resolvedClientOptions = resolveClientOptions();
+            ClientOptions resolvedClientOptions =
+                    GeminiClientFactory.resolveClientOptions(
+                            proxyConfig, clientOptions, "GeminiChatModel");
             GeminiChatModel model =
                     new GeminiChatModel(
                             apiKey,
@@ -696,67 +665,6 @@ public class GeminiChatModel extends ChatModelBase {
                             ? contextWindowSize
                             : ModelContextWindows.resolve(modelName, ModelContextWindows.GEMINI));
             return model;
-        }
-
-        /**
-         * Resolves the final ClientOptions by merging proxy() and clientOptions().
-         *
-         * @return the resolved ClientOptions
-         */
-        private ClientOptions resolveClientOptions() {
-            if (proxyConfig == null) {
-                // No proxy set, return clientOptions as-is
-                return clientOptions;
-            }
-
-            ProxyOptions googleProxy = toGoogleProxy(proxyConfig);
-
-            if (clientOptions == null) {
-                // Only proxy() called, create new ClientOptions with proxy
-                return ClientOptions.builder().proxyOptions(googleProxy).build();
-            }
-
-            if (clientOptions.proxyOptions().isEmpty()) {
-                // clientOptions set but no proxy configured → merge proxy into it
-                return clientOptions.toBuilder().proxyOptions(googleProxy).build();
-            }
-
-            // Both have proxy settings → clientOptions takes precedence, warn user
-            log.warn(
-                    "GeminiChatModel: both proxy() and clientOptions.proxyOptions() are set. "
-                            + "clientOptions.proxyOptions() takes precedence, proxy() is ignored.");
-            return clientOptions;
-        }
-
-        /**
-         * Converts agentscope ProxyConfig to Google SDK ProxyOptions.
-         *
-         * <p><b>Note:</b> The {@code nonProxyHosts} field from ProxyConfig is not supported
-         * by the Google GenAI SDK and will be lost during conversion.
-         *
-         * @param config the agentscope proxy configuration
-         * @return the Google SDK ProxyOptions
-         */
-        private static ProxyOptions toGoogleProxy(ProxyConfig config) {
-            ProxyOptions.Builder builder =
-                    ProxyOptions.builder().host(config.getHost()).port(config.getPort());
-
-            // Map proxy type using ProxyType.Known enum
-            switch (config.getType()) {
-                case SOCKS4:
-                case SOCKS5:
-                    builder.type(com.google.genai.types.ProxyType.Known.SOCKS);
-                    break;
-                default:
-                    builder.type(com.google.genai.types.ProxyType.Known.HTTP);
-            }
-
-            // Add authentication if present
-            if (config.hasAuthentication()) {
-                builder.username(config.getUsername()).password(config.getPassword());
-            }
-
-            return builder.build();
         }
     }
 }
