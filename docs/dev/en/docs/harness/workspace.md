@@ -162,9 +162,9 @@ Opt-out switches (rare in production, useful for debugging or self-management):
 
 | Method | What it disables |
 |--------|------------------|
-| `disableWorkspaceContext()` | workspace instruction and reference loading (`AGENTS.md` / `MEMORY.md` / `knowledge/`) |
-| `disableMemoryHooks()` | memory flush + background maintenance; also drops the "automatically extracted" Persistence line from the system prompt. Combined with `disableMemoryTools()`, also skips memory material in `HARNESS_CONTEXT` (`MEMORY.md`) injection. Meaningful only after `enableLongTermMemory()` |
-| `disableMemoryTools()` | `memory_search` / `memory_get` / `memory_save` / `thread_search` tools; also omits Memory Recall and tool-based Persistence guidance from the system prompt. `memory_*` is already absent unless `enableLongTermMemory()`; the Thread tools are opt-out regardless |
+| `disableWorkspaceContext()` | automatic memory retrieval and loading of workspace instructions and references (`AGENTS.md` / `MEMORY.md` / `knowledge/`) |
+| `disableMemoryHooks()` | automatic memory retrieval, memory flush and background maintenance; also drops the "automatically extracted" Persistence line from the system prompt. Combined with `disableMemoryTools()`, also skips memory material in `HARNESS_CONTEXT` (`MEMORY.md`) injection. Applies when long-term memory is enabled |
+| `disableMemoryTools()` | automatic memory retrieval and the `memory_search` / `memory_get` / `memory_save` / `thread_search` tools; also omits Memory Recall and tool-based Persistence guidance from the system prompt. `memory_*` is absent when long-term memory is disabled; the Thread tools are opt-out regardless |
 | `disableSubagents()` | the entire subagent subsystem |
 | `disableDynamicSkills()` | per-turn skill re-merge; falls back to one-shot merge at build time |
 | `disableToolsConfig()` | reading `tools.json` |

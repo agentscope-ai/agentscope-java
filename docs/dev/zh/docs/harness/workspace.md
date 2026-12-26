@@ -157,9 +157,9 @@ env:
 
 | 方法 | 关掉的是 |
 |------|---------|
-| `disableWorkspaceContext()` | 工作区指令和参考材料加载（`AGENTS.md` / `MEMORY.md` / `knowledge/`） |
-| `disableMemoryHooks()` | 记忆 flush + 后台维护；同时去掉 Persistence 段里「对话结束自动抽取」的文案。与 `disableMemoryTools()` 一起用时，也不再注入 `HARNESS_CONTEXT` 中的 memory 材料（`MEMORY.md`）。只在 `enableLongTermMemory()` 之后有意义 |
-| `disableMemoryTools()` | `memory_search` / `memory_get` / `memory_save` / `thread_search` 工具；同时去掉 Memory Recall 与依赖这些工具的 Persistence 引导。`memory_*` 在未开启长期记忆时本就不注册；Thread 工具则始终可单独关掉 |
+| `disableWorkspaceContext()` | 自动记忆检索、工作区指令和参考材料加载（`AGENTS.md` / `MEMORY.md` / `knowledge/`） |
+| `disableMemoryHooks()` | 自动记忆检索、记忆 flush 和后台维护；同时去掉 Persistence 段里「对话结束自动抽取」的文案。与 `disableMemoryTools()` 一起用时，也不再注入 `HARNESS_CONTEXT` 中的 memory 材料（`MEMORY.md`）。仅在开启长期记忆时生效 |
+| `disableMemoryTools()` | 自动记忆检索和 `memory_search` / `memory_get` / `memory_save` / `thread_search` 工具；同时去掉 Memory Recall 与依赖这些工具的 Persistence 引导。`memory_*` 在未开启长期记忆时本就不注册；Thread 工具则始终可单独关掉 |
 | `disableSubagents()` | 整个子 agent 子系统 |
 | `disableDynamicSkills()` | 每轮重新合并技能；改成 build 时一次 |
 | `disableToolsConfig()` | 不读 `tools.json` |

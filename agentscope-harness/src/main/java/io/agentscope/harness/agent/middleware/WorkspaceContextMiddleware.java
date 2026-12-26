@@ -38,7 +38,6 @@ import java.nio.CharBuffer;
 import java.nio.charset.CharsetEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.EnumSet;
 import java.util.List;
@@ -269,13 +268,14 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                         + estimateTokens(agentsContent)
                         + estimateTokens(knowledgeBlock)
                         + estimateTokens(additionalBlock);
+        rc.put(MemoryWindow.class, null);
         if (includeMemoryContext) {
             int memoryTokens = estimateTokens(memoryContent);
             int available = maxContextTokens - fixedTokens;
             if (available <= 0) {
                 memoryContent = "";
             } else if (memoryTokens > available) {
-                memoryContent = truncateToTokenBudget(memoryContent, available);
+                memoryContent = truncateToTokenBudget(rc, memoryContent, available);
             }
         }
 
@@ -299,7 +299,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                                 "session_state",
                                 HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
                                 false,
-                                buildTurnDateSection()),
+                                buildTurnDateSection(rc)),
                         new ContextItem("memory", "workspace:MEMORY.md", memoryContent),
                         new ContextItem(
                                 "knowledge",
@@ -602,8 +602,10 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
     }
 
     /** Keep the store key in RuntimeContext so it cannot split the model's shared prefix. */
-    private static String buildTurnDateSection() {
-        String today = LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE MMM d, yyyy"));
+    private static String buildTurnDateSection(RuntimeContext rc) {
+        String today =
+                ContextConventionsMiddleware.turnDate(rc)
+                        .format(DateTimeFormatter.ofPattern("EEEE MMM d, yyyy"));
         return "Today's date: " + today + " (resolved at the start of this conversation turn)\n";
     }
 
@@ -632,19 +634,23 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
         return text == null || text.isEmpty() ? 0 : text.length() / 4;
     }
 
-    private String truncateToTokenBudget(String text, int maxTokens) {
+    /** Lengths of the two parts of MEMORY.md retained in this turn's workspace projection. */
+    public record MemoryWindow(int headChars, int tailChars) {}
+
+    String truncateToTokenBudget(RuntimeContext rc, String text, int maxTokens) {
         int maxChars = maxTokens * 4;
-        if (text.length() <= maxChars) {
-            return text;
-        }
+        if (text.length() <= maxChars) return text;
         String notice =
                 disableMemoryTools ? TRUNCATION_NOTICE_PLAIN : TRUNCATION_NOTICE_WITH_SEARCH;
-        if (maxChars <= notice.length()) {
-            return text.substring(text.length() - maxChars);
-        }
+        if (maxChars <= notice.length()) notice = "";
         int kept = maxChars - notice.length();
-        int head = kept / MEMORY_HEAD_SHARE;
-        return text.substring(0, head) + notice + text.substring(text.length() - (kept - head));
+        int head = notice.isEmpty() ? 0 : kept / MEMORY_HEAD_SHARE;
+        int tailStart = text.length() - (kept - head);
+        if (head > 0 && Character.isLowSurrogate(text.charAt(head))) head--;
+        if (tailStart < text.length() && Character.isLowSurrogate(text.charAt(tailStart)))
+            tailStart++;
+        rc.put(MemoryWindow.class, new MemoryWindow(head, text.length() - tailStart));
+        return text.substring(0, head) + notice + text.substring(tailStart);
     }
 
     private String buildKnowledgeBlock(

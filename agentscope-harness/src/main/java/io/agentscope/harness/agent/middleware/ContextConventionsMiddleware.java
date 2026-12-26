@@ -21,6 +21,8 @@ import io.agentscope.harness.agent.context.ContextItem;
 import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.LocalDate;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
@@ -34,6 +36,19 @@ public final class ContextConventionsMiddleware implements HarnessRuntimeMiddlew
     private static final Logger LOGGER =
             LoggerFactory.getLogger(ContextConventionsMiddleware.class);
     private static final String INSTRUCTIONS = load();
+
+    private record TurnDate(LocalDate date) {}
+
+    /** The workspace prompt and asynchronous memory selection share the turn's date. */
+    public static LocalDate turnDate(RuntimeContext rc) {
+        var turn = rc.get(TurnDate.class);
+        return turn == null ? today(rc) : turn.date();
+    }
+
+    private static LocalDate today(RuntimeContext rc) {
+        Clock clock = rc.get(Clock.class);
+        return LocalDate.now(clock == null ? Clock.systemDefaultZone() : clock);
+    }
 
     private static String load() {
         try (var stream =
@@ -71,6 +86,7 @@ public final class ContextConventionsMiddleware implements HarnessRuntimeMiddlew
                     // fresh snapshot, even when the caller reuses a RuntimeContext or a child
                     // inherits one. Disabled providers must not retain a previous agent's data.
                     RuntimeContext rc = context == null ? RuntimeContext.empty() : context;
+                    rc.put(TurnDate.class, new TurnDate(today(rc)));
                     // The reset intentionally drops a previous call's leftovers — but if a
                     // non-framework item is present here it was registered by another
                     // middleware that ran before us (e.g. registration order placed it

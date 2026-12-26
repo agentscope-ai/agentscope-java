@@ -308,6 +308,7 @@ final class HarnessAgentBuilderSupport {
         final var capturedSkillFilter = b.skillFilter;
         final var capturedPermissions = b.permissionContextOverride;
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
+        final var capturedScope = b.filesystemIsolationScope();
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
         final var capturedRoutes = Map.copyOf(b.filesystemRoutes);
@@ -369,7 +370,7 @@ final class HarnessAgentBuilderSupport {
                             .model(capturedModel)
                             .toolkit(capturedParentToolkit.copy())
                             .workspace(workspace)
-                            .asLeafSubagent()
+                            .asLeafSubagent(capturedScope)
                             .maxIters(capturedMaxIters)
                             .environmentMemory(capturedEnvMemory)
                             .contextPolicy(capturedContextPolicy)
@@ -461,6 +462,7 @@ final class HarnessAgentBuilderSupport {
         final var capturedSkillFilter = b.skillFilter;
         final var capturedPermissions = b.permissionContextOverride;
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
+        final var capturedScope = b.filesystemIsolationScope();
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
 
@@ -483,6 +485,7 @@ final class HarnessAgentBuilderSupport {
         final boolean capturedMemoryEnabled = b.enableLongTermMemory || b.memoryConfigured;
         final boolean capturedDisableMemoryTools = b.disableMemoryTools;
         final boolean capturedDisableMemoryHooks = b.disableMemoryHooks;
+        final boolean capturedDisableWorkspaceContext = b.disableWorkspaceContext;
         final var capturedWebHttpClient = b.webHttpClient;
         final boolean capturedPlanModeEnabled = b.planModeEnabled;
         final boolean capturedPlanModeAllowShell = b.planModeAllowShell;
@@ -542,7 +545,7 @@ final class HarnessAgentBuilderSupport {
                             .workspace(runtimeWorkspace)
                             .defaultSessionId(childSessionId)
                             .maxIters(decl.getSteps())
-                            .asLeafSubagent()
+                            .asLeafSubagent(capturedScope)
                             .contextPolicy(capturedContextPolicy)
                             .sysPrompt(buildSubagentSysPrompt(sysPromptBase));
 
@@ -605,6 +608,7 @@ final class HarnessAgentBuilderSupport {
             if (capturedDisableRepeatedFailureGuard) sub.disableRepeatedFailureGuard();
             if (capturedDisableMemoryTools) sub.disableMemoryTools();
             if (capturedDisableMemoryHooks) sub.disableMemoryHooks();
+            if (capturedDisableWorkspaceContext) sub.disableWorkspaceContext();
             if (capturedWebHttpClient != null) sub.webHttpClient(capturedWebHttpClient);
             configurePlanMode(
                     sub, capturedPlanModeEnabled, capturedPlanModeAllowShell, capturedPlanFileDir);

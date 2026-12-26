@@ -20,17 +20,18 @@ Three companion mechanisms:
 
 **Long-term memory is opt-in.** Without `.enableLongTermMemory()` (or an explicit `.memory(MemoryConfig)`), Harness registers no `memory_*` tools, runs no flush or consolidation, and does not inject `MEMORY.md`. The native Thread journal (`thread_search` / `thread_history` / `thread_list`) is independent of this switch and stays available while journaling is enabled.
 
-## The three LLM calls at a glance
+## Memory model calls
 
-The memory pipeline runs **three independent LLM calls**, each with its own prompt and triggering rules. This is the easiest place to get confused when customizing:
+Flush, consolidation and compaction have separate triggers. You can also opt into a fourth operation, asynchronous retrieval.
 
 | # | Operation | Writes to | Default prompt | Customize via |
 |---|------|----------|---------------|----------|
 | 1 | **Flush** — extracts long-term facts from a conversation window | `memory/YYYY-MM-DD.md` (append) | `MemoryFlushManager.DEFAULT_FLUSH_PROMPT` | `MemoryConfig.builder().flushPrompt(...)` |
 | 2 | **Consolidation** — merges daily ledgers into `MEMORY.md` | `MEMORY.md` (full rewrite) | `MemoryConsolidator.DEFAULT_CONSOLIDATION_PROMPT` | `MemoryConfig.builder().consolidationPrompt(...)` |
 | 3 | **Compaction summary** — distills the conversation prefix into one summary message | Injected into the current context | `CompactionConfig.DEFAULT_SUMMARY_PROMPT` | `CompactionConfig.builder().summaryPrompt(...)` |
+| 4 | **Retrieval** — selects relevant memory excerpts | One reasoning request | Built-in file selection prompt | `MemoryConfig.builder().retrievalEnabled(true)` |
 
-The first two are "long-term memory settling" and live on `MemoryConfig`; the third is "in-context compression" and lives on `CompactionConfig`. All three LLM calls share the agent's primary model by default, but `MemoryConfig` and `CompactionConfig` each support a `.model(...)` override so you can use a lighter model for these auxiliary operations.
+Flush, consolidation and retrieval use `MemoryConfig`. Compaction uses `CompactionConfig`. Both configurations support a `.model(...)` override. Use `.retrievalModel(...)` to choose a separate selector.
 
 ## How the two layers work
 
@@ -49,7 +50,7 @@ graph LR
 Key points:
 
 - Layer 1 only appends, never dedupes; Layer 2 is periodically rewritten as a whole; **the two layers never overwrite each other**.
-- Layer 2 is the only one injected into the prompt; Layer 1 waits to be merged.
+- By default, only Layer 2 is injected. Optional retrieval can surface daily entries before consolidation.
 - Native Thread journal already records messages and execution facts. Compaction changes working context only; `thread_history` / `thread_search` read full history without duplicate offloading.
 
 ## When flush fires
@@ -211,7 +212,27 @@ HarnessAgent.builder()
 
 `model(String)` resolves via `ModelRegistry.resolve()`; you can also pass a `Model` instance. When not set, falls back to the agent's primary model.
 
-### `MemoryConfig` field reference
+## Asynchronous memory retrieval
+
+Enable retrieval to let a model select relevant excerpts while the agent works on a reply. This can add one model call per reply with user text and nonempty memory. The selector receives up to the last 4,000 UTF-16 code units of user text, the date and file descriptions. Choose a model that may process that data. The selector has a 512-token output budget. A lightweight model that can return short JSON responses works well.
+
+```java
+.memory(MemoryConfig.builder()
+    .retrievalEnabled(true)
+    .retrievalModel("openai:gpt-4.1-mini")
+    .retrievalMaxSelectedFiles(3)
+    .build())
+```
+
+Harness considers `MEMORY.md` first, then the newest daily ledgers in the current workspace scope. The selector can only choose listed paths. Daily excerpts come from the end of each ledger and include the entry date and today's date.
+
+Harness skips `MEMORY.md` if the workspace context already contains the entire file. If the workspace truncated it, retrieval applies `retrievalMaxFileChars` to the omitted section, starting at its first character. If the retained text no longer matches the file, retrieval starts at the beginning of the current file.
+
+The first reasoning request after selection receives the excerpts as optional reference material, at most once. They stay out of conversation history, compaction summaries and memory flushes. A reply never waits for selection. If the budget is tight, selection fails or the reply ends first, the agent can continue without the excerpts. Ending the reply or closing the agent cancels pending work.
+
+Any of `disableWorkspaceContext()`, `disableMemoryHooks()`, or `disableMemoryTools()` disables automatic retrieval. General-purpose and declared local subagents inherit these settings and the parent's filesystem isolation scope. With `IsolationScope.SESSION`, each session retrieves its own memories even for the same user. Disabling workspace context alone leaves manual memory tools available.
+
+## `MemoryConfig` field reference
 
 | Field | Default | Purpose |
 |------|------|------|
@@ -222,6 +243,12 @@ HarnessAgent.builder()
 | `consolidationMinGap` | `30 min` | Gap between background maintenance runs; the first eligible call runs immediately |
 | `dailyFileRetentionDays` | `90` | Days before a daily log moves to `memory/archive/` |
 | `flushTrigger` | `FlushTrigger.always()` | `ALWAYS` / `NEVER` / `THROTTLED(Duration)` |
+| `retrievalEnabled` | `false` | Enable asynchronous selection |
+| `retrievalModel` | `null` | Selector instance or model ID. Falls back to the memory model, then the current turn model |
+| `retrievalMaxFiles` | `30` | Maximum candidate files, including `MEMORY.md` |
+| `retrievalMaxSelectedFiles` | `5` | Maximum distinct selections (1–5) |
+| `retrievalMaxFileChars` | `4_000` | Excerpt limit per file in UTF-16 code units |
+| `retrievalMaxDescriptorChars` | `200` | Description limit per file in UTF-16 code units |
 
 ## Large tool-result offloading
 
