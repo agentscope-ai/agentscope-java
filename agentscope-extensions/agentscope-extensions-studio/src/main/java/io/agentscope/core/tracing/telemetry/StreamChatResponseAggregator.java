@@ -44,6 +44,7 @@ final class StreamChatResponseAggregator {
     private int inputTokens;
     private int outputTokens;
     private int cachedTokens;
+    private boolean cachedTokensReported;
     private int cacheCreationTokens;
     private int reasoningTokens;
     private int toolUsePromptTokens;
@@ -78,7 +79,13 @@ final class StreamChatResponseAggregator {
         if (usage != null) {
             inputTokens = Math.max(inputTokens, usage.getInputTokens());
             outputTokens = Math.max(outputTokens, usage.getOutputTokens());
-            cachedTokens = Math.max(cachedTokens, usage.getCachedTokens());
+            int reportedCount = usage.getCachedTokens();
+            if (reportedCount > cachedTokens) {
+                cachedTokens = reportedCount;
+                cachedTokensReported = usage.hasCachedTokens();
+            } else if (reportedCount == cachedTokens) {
+                cachedTokensReported |= usage.hasCachedTokens();
+            }
             cacheCreationTokens = Math.max(cacheCreationTokens, usage.getCacheCreationTokens());
             reasoningTokens = Math.max(reasoningTokens, usage.getReasoningTokens());
             toolUsePromptTokens = Math.max(toolUsePromptTokens, usage.getToolUsePromptTokens());
@@ -104,7 +111,7 @@ final class StreamChatResponseAggregator {
                         ChatUsage.builder()
                                 .inputTokens(inputTokens)
                                 .outputTokens(outputTokens)
-                                .cachedTokens(cachedTokens)
+                                .cachedTokens(cachedTokens, cachedTokensReported)
                                 .cacheCreationTokens(cacheCreationTokens)
                                 .reasoningTokens(reasoningTokens)
                                 .toolUsePromptTokens(toolUsePromptTokens)

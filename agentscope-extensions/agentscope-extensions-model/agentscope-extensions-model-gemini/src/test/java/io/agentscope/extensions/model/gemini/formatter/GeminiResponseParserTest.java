@@ -356,6 +356,26 @@ class GeminiResponseParserTest {
     }
 
     @Test
+    void cacheReadPresenceDistinguishesMissingFromZero() {
+        var usageBuilder =
+                GenerateContentResponseUsageMetadata.builder()
+                        .promptTokenCount(100)
+                        .candidatesTokenCount(50);
+        var response =
+                GenerateContentResponse.builder().usageMetadata(usageBuilder.build()).build();
+        assertFalse(parser.parseResponse(response, startTime).getUsage().hasCachedTokens());
+
+        var responseWithZero =
+                GenerateContentResponse.builder()
+                        .usageMetadata(usageBuilder.cachedContentTokenCount(0).build())
+                        .build();
+        var usage = parser.parseResponse(responseWithZero, startTime).getUsage();
+        assertTrue(usage.hasCachedTokens());
+        assertEquals(0, usage.getCachedTokens());
+        assertEquals(150, usage.getTotalTokens());
+    }
+
+    @Test
     void testParseUsageMetadataReadsCachedContentTokenCount() {
         // Gemini 报告的 cachedContentTokenCount 必须透传到 ChatUsage.cachedTokens,
         // 否则下游记账无法识别缓存命中、定价会按全量 prompt 估算。
