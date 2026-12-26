@@ -336,6 +336,7 @@ final class HarnessAgentBuilderSupport {
         final boolean capturedDisableMemoryTools = b.disableMemoryTools;
         final boolean capturedDisableMemoryHooks = b.disableMemoryHooks;
         final var capturedWebHttpClient = b.webHttpClient;
+        final var capturedWebSearchProvider = b.webSearchProvider;
         final boolean capturedDisableWorkspaceContext = b.disableWorkspaceContext;
         final boolean capturedPlanModeEnabled = b.planModeEnabled;
         final boolean capturedPlanModeAllowShell = b.planModeAllowShell;
@@ -399,6 +400,7 @@ final class HarnessAgentBuilderSupport {
             if (capturedDisableMemoryTools) sub.disableMemoryTools();
             if (capturedDisableMemoryHooks) sub.disableMemoryHooks();
             if (capturedWebHttpClient != null) sub.webHttpClient(capturedWebHttpClient);
+            if (capturedWebSearchProvider != null) sub.webSearchProvider(capturedWebSearchProvider);
             if (capturedDisableWorkspaceContext) sub.disableWorkspaceContext();
             configurePlanMode(
                     sub, capturedPlanModeEnabled, capturedPlanModeAllowShell, capturedPlanFileDir);
@@ -484,6 +486,7 @@ final class HarnessAgentBuilderSupport {
         final boolean capturedDisableMemoryTools = b.disableMemoryTools;
         final boolean capturedDisableMemoryHooks = b.disableMemoryHooks;
         final var capturedWebHttpClient = b.webHttpClient;
+        final var capturedWebSearchProvider = b.webSearchProvider;
         final boolean capturedPlanModeEnabled = b.planModeEnabled;
         final boolean capturedPlanModeAllowShell = b.planModeAllowShell;
         final String capturedPlanFileDir = b.planFileDir;
@@ -606,6 +609,7 @@ final class HarnessAgentBuilderSupport {
             if (capturedDisableMemoryTools) sub.disableMemoryTools();
             if (capturedDisableMemoryHooks) sub.disableMemoryHooks();
             if (capturedWebHttpClient != null) sub.webHttpClient(capturedWebHttpClient);
+            if (capturedWebSearchProvider != null) sub.webSearchProvider(capturedWebSearchProvider);
             configurePlanMode(
                     sub, capturedPlanModeEnabled, capturedPlanModeAllowShell, capturedPlanFileDir);
 

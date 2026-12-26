@@ -16,14 +16,16 @@
 package io.agentscope.harness.agent.tool;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.message.ToolErrorKind;
 import io.agentscope.core.message.ToolErrorMetadata;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
+import io.agentscope.harness.agent.tool.search.WebSearchException;
+import io.agentscope.harness.agent.tool.search.WebSearchProvider;
+import io.agentscope.harness.agent.tool.search.WebSearchProviderFactory;
+import io.agentscope.harness.agent.tool.search.WebSearchResult;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -31,14 +33,16 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /**
  * Builtin web tools ({@code web_fetch}, {@code web_search}) for Managed Agents / Harness.
  *
- * <p>{@code web_search} uses the Tavily API when {@code TAVILY_API_KEY} (or vault-injected env) is
- * present; otherwise returns a clear configuration error.
+ * <p>{@code web_search} delegates to an explicitly injected provider or lazily selects a
+ * service-loaded provider from dedicated search credentials.
  */
 public final class WebTools {
 
@@ -69,6 +73,39 @@ public final class WebTools {
     /** The shared default client (see {@link #SHARED_DEFAULT_CLIENT}). */
     static HttpClient sharedDefaultHttpClient() {
         return SHARED_DEFAULT_CLIENT;
+    }
+
+    /**
+     * Sends a JSON search request using a borrowed client, or the shared client when null.
+     * Neither client is closed by this method.
+     */
+    public static HttpResponse<String> sendSearchRequest(
+            HttpClient client, URI endpoint, Duration timeout, String apiKey, String json) {
+        // JDK 的非法请求头异常会包含完整的值，必须先校验凭证。
+        if (apiKey == null
+                || apiKey.isEmpty()
+                || apiKey.chars().anyMatch(c -> c <= 32 || c >= 127)) {
+            throw WebSearchException.configurationError("Invalid search API key");
+        }
+        HttpRequest request =
+                HttpRequest.newBuilder(endpoint)
+                        .timeout(timeout)
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", "Bearer " + apiKey)
+                        .POST(HttpRequest.BodyPublishers.ofString(json))
+                        .build();
+        HttpClient transport = client == null ? sharedDefaultHttpClient() : client;
+        String scope = endpoint.getHost();
+        try {
+            return transport.send(request, HttpResponse.BodyHandlers.ofString());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw WebSearchException.internalError(scope, "Web search was interrupted", null);
+        } catch (HttpTimeoutException e) {
+            throw WebSearchException.timeout(scope, "Web search timed out");
+        } catch (IOException e) {
+            throw WebSearchException.upstreamError(scope, true, "Web search transport failed");
+        }
     }
 
     private static String hostScope(String url) {
@@ -234,9 +271,7 @@ public final class WebTools {
     }
 
     public static final class WebSearchTool {
-        private static final String TAVILY_API = "https://api.tavily.com/search";
-        private final ObjectMapper mapper = new ObjectMapper();
-        private final HttpClient client;
+        private final WebSearchProvider provider;
 
         public WebSearchTool() {
             this(sharedDefaultHttpClient());
@@ -244,15 +279,34 @@ public final class WebTools {
 
         /** Creates a tool that uses a caller-supplied client (custom proxy, SSL, HTTP version, ...). */
         public WebSearchTool(HttpClient client) {
-            this.client = Objects.requireNonNull(client, "client");
+            this(client, System::getenv);
+        }
+
+        WebSearchTool(HttpClient client, Function<String, String> envLookup) {
+            this(WebSearchProviderResolver.lazy(client, envLookup), true);
+        }
+
+        WebSearchTool(
+                HttpClient client,
+                Function<String, String> envLookup,
+                List<WebSearchProviderFactory> factories) {
+            this(WebSearchProviderResolver.lazy(client, envLookup, factories), true);
+        }
+
+        private WebSearchTool(WebSearchProvider provider, boolean explicit) {
+            this.provider = Objects.requireNonNull(provider, "provider");
+        }
+
+        public static WebSearchTool withProvider(WebSearchProvider provider) {
+            return new WebSearchTool(provider, true);
         }
 
         @Tool(
                 name = "web_search",
                 readOnly = true,
                 description =
-                        "Search the web for information. Requires TAVILY_API_KEY. Returns titles,"
-                                + " URLs and snippets.")
+                        "Search the web for information using the configured search provider."
+                                + " Returns titles, URLs and snippets.")
         public ToolResultBlock webSearch(
                 @ToolParam(name = "query", description = "Search query") String query,
                 @ToolParam(
@@ -264,60 +318,37 @@ public final class WebTools {
                 return ToolResultBlock.error("query is required")
                         .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
             }
-            String apiKey = System.getenv("TAVILY_API_KEY");
-            if (apiKey == null || apiKey.isBlank()) {
-                return ToolResultBlock.error(
-                                "TAVILY_API_KEY is not set. Configure the key via Environment"
-                                        + " vault credentials or process env to enable web_search.")
-                        .withMetadata(ToolErrorMetadata.of(ToolErrorKind.CONFIGURATION_ERROR));
-            }
             int limit = maxResults != null && maxResults > 0 ? Math.min(maxResults, 10) : 5;
-            String body =
-                    "{\"query\":"
-                            + mapper.valueToTree(query)
-                            + ",\"max_results\":"
-                            + limit
-                            + ",\"search_depth\":\"basic\"}";
             try {
-                HttpRequest request =
-                        HttpRequest.newBuilder()
-                                .uri(URI.create(TAVILY_API))
-                                .timeout(Duration.ofSeconds(30))
-                                .header("Content-Type", "application/json")
-                                .header("Authorization", "Bearer " + apiKey)
-                                .POST(HttpRequest.BodyPublishers.ofString(body))
-                                .build();
-                HttpResponse<String> response =
-                        client.send(request, HttpResponse.BodyHandlers.ofString());
-                if (response.statusCode() != 200) {
-                    int status = response.statusCode();
-                    return ToolResultBlock.error("Tavily API returned " + status)
-                            .withMetadata(
-                                    ToolErrorMetadata.of(
-                                            statusKind(status),
-                                            hostScope(TAVILY_API),
-                                            statusRetriable(status)));
-                }
-                JsonNode root = mapper.readTree(response.body());
-                JsonNode results = root.path("results");
-                if (!results.isArray() || results.isEmpty()) {
+                List<WebSearchResult> results = provider.search(query, limit);
+                if (results == null || results.isEmpty()) {
                     return ToolResultBlock.success("No results.");
                 }
                 StringBuilder sb = new StringBuilder();
-                int i = 1;
-                for (JsonNode r : results) {
-                    sb.append(i++)
+                int count = 0;
+                for (WebSearchResult result : results) {
+                    if (result == null) {
+                        continue;
+                    }
+                    if (count == limit) {
+                        break;
+                    }
+                    sb.append(++count)
                             .append(". ")
-                            .append(r.path("title").asText(""))
+                            .append(result.title())
                             .append("\n   ")
-                            .append(r.path("url").asText(""))
+                            .append(result.url())
                             .append("\n   ")
-                            .append(r.path("content").asText(""))
+                            .append(result.snippet())
                             .append("\n\n");
                 }
-                return ToolResultBlock.success(sb.toString().strip());
+                return ToolResultBlock.success(count == 0 ? "No results." : sb.toString().strip());
+            } catch (WebSearchException e) {
+                return ToolResultBlock.error(e.getMessage())
+                        .withMetadata(
+                                ToolErrorMetadata.of(e.getKind(), e.getScope(), e.isRetriable()));
             } catch (Exception e) {
-                return requestError("web_search failed: " + e.getMessage(), TAVILY_API, e);
+                return requestError("web_search failed", "", e);
             }
         }
     }
