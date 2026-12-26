@@ -333,6 +333,8 @@ AgentScope 集成 [Model Context Protocol (MCP)](https://modelcontextprotocol.io
 
 MCP tool 在 toolkit 中以 `mcp__{server_name}__{tool_name}` 命名，避免冲突；标注了 `readOnlyHint` 的 tool 会被权限系统自动放行。
 
+对于不受信任的服务，可在创建连接前设置 `McpClientBuilder.create("server").trustAnnotations(false)`。即使服务声明工具只读，工具的权限自检仍会请求授权；已有的显式授权和权限规则继续生效。默认值仍为 `true`。如果修改已有 wrapper 的设置，应刷新已注册工具后再依赖新的权限分类。
+
 ### 注册 MCP Tool
 
 通过 `McpClientBuilder` 构建 `McpClientWrapper`，再注册到 `Toolkit`：

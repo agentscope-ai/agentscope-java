@@ -60,6 +60,27 @@ public abstract class McpClientWrapper implements AutoCloseable {
      */
     protected volatile boolean propagateMeta = true;
 
+    private volatile boolean trustAnnotations = true;
+
+    /**
+     * Whether server read-only annotations are trusted when tools are registered.
+     *
+     * @return true if read-only hints are trusted
+     */
+    public boolean isTrustAnnotations() {
+        return trustAnnotations;
+    }
+
+    /**
+     * Sets whether read-only hints are trusted for subsequent tool registrations. Existing
+     * registered tools retain their classification; refresh them to apply a change.
+     *
+     * @param trustAnnotations true to trust read-only hints (the default)
+     */
+    public void setTrustAnnotations(boolean trustAnnotations) {
+        this.trustAnnotations = trustAnnotations;
+    }
+
     /** Ordered result-metadata customizers fixed when this wrapper is constructed. */
     protected final List<McpToolResultCustomizer> resultCustomizers;
 
