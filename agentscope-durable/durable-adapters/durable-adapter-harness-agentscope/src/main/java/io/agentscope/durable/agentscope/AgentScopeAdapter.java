@@ -17,6 +17,7 @@
 package io.agentscope.durable.agentscope;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.AgentExecutionHost;
@@ -33,6 +34,7 @@ import io.agentscope.core.journal.ThreadJournalStore;
 import io.agentscope.core.journal.ThreadRecovery;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolCallState;
 import io.agentscope.core.message.ToolResultBlock;
@@ -44,7 +46,9 @@ import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolValidator;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.util.JsonSchemaUtils;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.core.util.MessageUtils;
 import io.agentscope.durable.DelegationExecutor;
@@ -61,6 +65,7 @@ import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.JournalAppend;
 import io.agentscope.durable.DurableTypes.Signal;
 import io.agentscope.durable.DurableTypes.ThreadBinding;
+import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.WaitCondition;
@@ -83,8 +88,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import reactor.core.publisher.Flux;
@@ -130,7 +137,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
         ToolResultBlock replay(ToolUseBlock call, RuntimeContext context);
 
-        Flux<AgentEvent> stream(List<Msg> input, RuntimeContext context);
+        Flux<AgentEvent> stream(List<Msg> input, JsonNode schema, RuntimeContext context);
 
         @Override
         void close();
@@ -174,6 +181,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     private final Duration replyTimeout;
     private final Map<String, DurableTool> durableTools;
     private final AgentScopeToolHooks toolHooks;
+    private final BiFunction<ThreadKey, String, Optional<JsonNode>> outputSchemaResolver;
 
     private AgentScopeAdapter(
             Function<InvocationBinding, NativeAgent> factory,
@@ -190,7 +198,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 ThinkingPolicy.DISABLED,
                 Map.of(),
                 null,
-                Map.of());
+                Map.of(),
+                null);
     }
 
     private AgentScopeAdapter(
@@ -204,7 +213,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             ThinkingPolicy thinking,
             Map<String, NativeToolRecovery.Replay> replay,
             NativeToolRecovery.ModelCheck modelCheck,
-            Map<String, DurableTool> durableTools) {
+            Map<String, DurableTool> durableTools,
+            BiFunction<ThreadKey, String, Optional<JsonNode>> outputSchemaResolver) {
+        this.outputSchemaResolver = outputSchemaResolver;
         this.durableTools = Map.copyOf(durableTools);
         this.replay = Map.copyOf(replay);
         this.modelCheck = modelCheck;
@@ -216,6 +227,31 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         this.executors = Map.copyOf(executors);
         this.bindings = Map.copyOf(bindings);
         this.toolHooks = Objects.requireNonNull(toolHooks);
+    }
+
+    /**
+     * Resolve a trusted JSON Schema for each turn, or return {@link Optional#empty()} for plain
+     * output. Throw if a required schema cannot be loaded. The adapter journals the selection
+     * before invoking the agent and reuses it on recovery. Resolution must be safe to retry until
+     * that write succeeds. Both Harness and ReAct agents use their native structured call path.
+     * Successful structured turns add {@code structuredOutput} and {@code schemaDigest} to the
+     * result, without exposing other message metadata.
+     */
+    public AgentScopeAdapter withStructuredOutput(
+            BiFunction<ThreadKey, String, Optional<JsonNode>> resolver) {
+        return new AgentScopeAdapter(
+                factory,
+                executors,
+                bindings,
+                modelExecutions,
+                modelRoute,
+                replyTimeout,
+                toolHooks,
+                thinking,
+                replay,
+                modelCheck,
+                durableTools,
+                Objects.requireNonNull(resolver));
     }
 
     /** Register tools that re-enter their own code after a durable wait. */
@@ -239,7 +275,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 thinking,
                 replay,
                 modelCheck,
-                tools);
+                tools,
+                outputSchemaResolver);
     }
 
     /** Configure durable tool hooks for this adapter's pinned Harness definition. */
@@ -255,7 +292,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 thinking,
                 replay,
                 modelCheck,
-                durableTools);
+                durableTools,
+                outputSchemaResolver);
     }
 
     public AgentScopeAdapter withThinking(ThinkingPolicy policy) {
@@ -270,7 +308,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 policy,
                 replay,
                 modelCheck,
-                durableTools);
+                durableTools,
+                outputSchemaResolver);
     }
 
     /** Configure native dispatches by tool name. Unlisted tools default to NEVER. */
@@ -290,7 +329,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 thinking,
                 policies,
                 check,
-                durableTools);
+                durableTools,
+                outputSchemaResolver);
     }
 
     /** Hand off reasoning to a lease-based Model Worker. */
@@ -313,7 +353,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 thinking,
                 replay,
                 modelCheck,
-                durableTools);
+                durableTools,
+                outputSchemaResolver);
     }
 
     /**
@@ -452,8 +493,11 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                             return replayNative(agent.getToolkit(), agent, call, context);
                         }
 
-                        public Flux<AgentEvent> stream(List<Msg> input, RuntimeContext context) {
-                            return agent.streamEvents(input, context);
+                        public Flux<AgentEvent> stream(
+                                List<Msg> input, JsonNode schema, RuntimeContext context) {
+                            return schema == null
+                                    ? agent.streamEvents(input, context)
+                                    : agent.streamEvents(input, schema, context);
                         }
 
                         public void close() {
@@ -511,8 +555,11 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                             return replayNative(agent.getToolkit(), agent, call, context);
                         }
 
-                        public Flux<AgentEvent> stream(List<Msg> input, RuntimeContext context) {
-                            return agent.streamEvents(input, context);
+                        public Flux<AgentEvent> stream(
+                                List<Msg> input, JsonNode schema, RuntimeContext context) {
+                            return schema == null
+                                    ? agent.streamEvents(input, context)
+                                    : agent.streamEvents(input, schema, context);
                         }
 
                         public void close() {
@@ -558,6 +605,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     new BackendThreadJournal(
                             context, executors, bindings, thinking, replay, durableTools);
         }
+        var schema = log.outputSchema(outputSchemaResolver);
         var nativeCalls = new HashSet<String>();
         var dispatches = new ArrayList<NativeToolRecovery.Dispatch>();
         if (log.hasUnsettledNativeTools(turnId)) {
@@ -592,7 +640,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 new AgentScopeExecutionHost(
                         context, log, modelExecutions, modelRoute, replyTimeout, hooks);
         if (host.pending()) host.restoreEntry();
-        else if (completeInvocation(context, log, false)) return;
+        else if (completeInvocation(context, log, schema, false)) return;
         var input = new ArrayList<Msg>();
         var results = new ArrayList<ToolResultBlock>();
         var confirmations = new ArrayList<ConfirmResult>();
@@ -818,7 +866,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             }
             // A view fixed by the claim can recover without a separate native start commit.
             host.deferInvocationStart(workspace.pinInvocationWorkspace());
-            agent.stream(List.copyOf(input), runtimeContext).blockLast();
+            agent.stream(List.copyOf(input), schema, runtimeContext).blockLast();
         } catch (DurableException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -853,7 +901,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         if (host.pending())
             throw new DurableException(
                     DurableException.Code.UNAVAILABLE, "Native finalization is incomplete");
-        if (completeInvocation(context, log, true)) return;
+        if (completeInvocation(context, log, schema, true)) return;
         var pending =
                 ThreadInteractions.pending(log).values().stream()
                         .filter(e -> context.lease().turnId().equals(e.turnId()))
@@ -964,7 +1012,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     }
 
     private static boolean completeInvocation(
-            HarnessContext context, BackendThreadJournal log, boolean continueIfPending) {
+            HarnessContext context,
+            BackendThreadJournal log,
+            JsonNode schema,
+            boolean continueIfPending) {
         var turnId = context.lease().turnId();
         var invocation = latestInvocation(log, turnId);
         if (invocation == null) return false;
@@ -977,7 +1028,42 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 && !GenerateReason.MAX_ITERATIONS.name().equals(outcome.reason())
                 && !GenerateReason.ALL_TOOLS_DENIED.name().equals(outcome.reason())) return false;
         boolean succeeded = outcome.status() == RunOutcome.Status.COMPLETED;
-        var status = succeeded ? TurnStatus.SUCCEEDED : TurnStatus.FAILED;
+        var message = invocation.output();
+        JsonNode output =
+                DurableJson.value(
+                        message == null
+                                ? null
+                                : AgentScopeMessages.output(
+                                        message,
+                                        log.messageId(turnId, message),
+                                        log.savesThinking()));
+        String error = succeeded ? null : outcome.reason();
+        if (succeeded && schema != null) {
+            var value =
+                    message != null && message.hasStructuredData()
+                            ? DurableJson.value(
+                                    message.getMetadata()
+                                            .get(MessageMetadataKeys.STRUCTURED_OUTPUT))
+                            : null;
+            String structuredError = null;
+            if (value == null || value.isNull()) {
+                structuredError = "Missing structured output";
+            } else {
+                String invalid =
+                        ToolValidator.validateJsonOutput(
+                                value, JsonSchemaUtils.generateSchemaFromJsonNode(schema));
+                if (invalid != null) structuredError = "Invalid structured output: " + invalid;
+            }
+            if (structuredError != null) {
+                succeeded = false;
+                output = DurableJson.value(null);
+                error = structuredError;
+            } else {
+                var result = (ObjectNode) output;
+                result.set("structuredOutput", value);
+                result.put("schemaDigest", DurableJson.hash(schema));
+            }
+        }
         long revision = context.commitRevision();
         try {
             context.commit(
@@ -989,16 +1075,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                             List.of(),
                             List.of(),
                             List.of(),
-                            status,
+                            succeeded ? TurnStatus.SUCCEEDED : TurnStatus.FAILED,
                             null,
-                            DurableJson.value(
-                                    invocation.output() == null
-                                            ? null
-                                            : AgentScopeMessages.output(
-                                                    invocation.output(),
-                                                    log.messageId(turnId, invocation.output()),
-                                                    log.savesThinking())),
-                            status == TurnStatus.FAILED ? outcome.reason() : null,
+                            output,
+                            error,
                             preserveCheckpoint(log)));
         } catch (DurableException conflict) {
             if (conflict.code() != DurableException.Code.CONFLICT) throw conflict;

@@ -98,6 +98,24 @@ var adapter = AgentScopeAdapter.forReAct(
 
 The name `support` and version `v1` identify this agent definition. Keep definitions compatible with their bound Threads. When switching agent types or changing the state format, register a new version for new Threads and keep the original available for existing work.
 
+## Select structured output per Turn
+
+The adapter can select a platform-validated JSON Schema for each Turn. The selection is written to the current Turn's native Durable journal before the model call, so normal execution and recovery use the same Schema. Return `Optional.empty()` for a plain-output Turn.
+
+```java
+import java.util.Optional;
+
+var adapter = AgentScopeAdapter.forHarness(
+        binding -> HarnessAgent.builder().name("support").workspace(data.resolve("workspace")).model(model),
+        List.of())
+    .withStructuredOutput((thread, turnId) ->
+        Optional.ofNullable(schemaRegistry.schemaFor(thread, turnId)));
+```
+
+After a structured Turn succeeds, `TurnView.output` and `Turn.status().output()` preserve the original message and add `structuredOutput` and `schemaDigest`. A missing Schema, a result without the structured marker, or a result that fails Schema validation settles the Turn as failed.
+
+`withStructuredOutput` works with both `forHarness` and `forReAct`. Recovery does not recreate the Agent or resolve the Schema again to decide the contract for the current Turn.
+
 ## Reconnect to the same Turn
 
 Save `key` and `turnId`. After a restart, reopen the same data directory, register the same definition and start the runtime. The following code retrieves the original Turn on the main Thread. For other Threads use `session.getThread(threadId).getTurn(turnId)`.
