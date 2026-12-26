@@ -52,6 +52,19 @@
             <scope>provided</scope>
         </dependency>
 
+        <!-- Durable is optional for existing Harness / state-store applications. -->
+        <dependency>
+            <groupId>io.agentscope</groupId>
+            <artifactId>agentscope-durable-runtime</artifactId>
+            <version>${revision}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- SQLite driver (optional at runtime, used for SQLite dialect) -->
         <dependency>
             <groupId>org.xerial</groupId>
@@ -126,11 +139,7 @@
                     <artifactId>mysql-connector-j</artifactId>
                     <scope>test</scope>
                 </dependency>
-                <dependency>
-                    <groupId>org.postgresql</groupId>
-                    <artifactId>postgresql</artifactId>
-                    <scope>test</scope>
-                </dependency>
+
             </dependencies>
         </profile>
     </profiles>

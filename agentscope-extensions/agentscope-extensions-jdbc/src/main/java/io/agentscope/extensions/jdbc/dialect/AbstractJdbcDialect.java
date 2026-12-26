@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.jdbc.dialect;
 
+import io.agentscope.extensions.jdbc.dialect.table.DurableRecordDialect;
 import io.agentscope.extensions.jdbc.dialect.table.SessionStateDialect;
 import io.agentscope.extensions.jdbc.dialect.table.SkillDialect;
 import io.agentscope.extensions.jdbc.dialect.table.SkillResourcesDialect;
@@ -65,7 +66,8 @@ import org.slf4j.LoggerFactory;
  * @author shanhongyu
  */
 public abstract class AbstractJdbcDialect
-        implements StoreDialect,
+        implements DurableRecordDialect,
+                StoreDialect,
                 SessionStateDialect,
                 SnapshotDialect,
                 SkillDialect,
@@ -86,6 +88,8 @@ public abstract class AbstractJdbcDialect
 
     /** Whether the skill table group (skills, skill_resources) joins schema work; default false. */
     private boolean skillTablesEnabled;
+
+    private boolean durableTablesEnabled;
 
     private DataSource dataSource;
 
@@ -166,6 +170,9 @@ public abstract class AbstractJdbcDialect
         if (skillTablesEnabled) {
             putDdls(ddls, skillTableName(), skillCreateTableDdls());
             putDdls(ddls, skillResourcesTableName(), skillResourcesCreateTableDdls());
+        }
+        if (durableTablesEnabled) {
+            durableTableDdls().forEach((name, statements) -> putDdls(ddls, name, statements));
         }
         return ddls;
     }
@@ -367,7 +374,7 @@ public abstract class AbstractJdbcDialect
                 ps.setString(1, lockName);
                 ps.executeUpdate();
                 LOG.debug("[table-lock] Acquired '{}'", lockName);
-                return new TableLease(ds, lockTableName(), lockName);
+                return TableLease.acquire(ds, lockTableName(), lockName);
             } catch (SQLException e) {
                 if (!isDuplicateKey(e)) {
                     throw new RuntimeException(
@@ -426,6 +433,11 @@ public abstract class AbstractJdbcDialect
         private final String lockTableName;
         private final String lockName;
 
+        // Keep the optional Harness lease implementation out of dialect class verification.
+        static SandboxLease acquire(DataSource dataSource, String lockTableName, String lockName) {
+            return new TableLease(dataSource, lockTableName, lockName);
+        }
+
         TableLease(DataSource dataSource, String lockTableName, String lockName) {
             this.dataSource = dataSource;
             this.lockTableName = lockTableName;
@@ -458,5 +470,14 @@ public abstract class AbstractJdbcDialect
             throw new IllegalArgumentException("dataSource cannot be null");
         }
         return new AbstractJdbcDialectBuilder(dataSource);
+    }
+
+    final void durableTablesEnabled(boolean enabled) {
+        durableTablesEnabled = enabled;
+    }
+
+    /** Whether the fixed-name Durable tables were initialized or validated. */
+    public boolean isDurableTablesEnabled() {
+        return durableTablesEnabled;
     }
 }

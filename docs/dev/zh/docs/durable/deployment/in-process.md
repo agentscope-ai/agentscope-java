@@ -36,23 +36,23 @@ en_link: /dev/en/docs/durable/deployment/in-process
 
 ## 将应用部署为多个副本
 
-沿用[快速开始](/dev/zh/docs/durable/quickstart)的 Harness 适配器和 JDBC 扩展，额外引入 PostgreSQL 驱动 `org.postgresql:postgresql`。应用提供连接池和 `DataSource`。下面的 `dataSource` 指向各副本共用的数据库和 schema。切换后端不会自动迁移原 SQLite 数据。
+沿用[快速开始](/dev/zh/docs/durable/quickstart)的 Harness 适配器，引入 `agentscope-extensions-jdbc`、`agentscope-durable-runtime` 和 PostgreSQL 驱动 `org.postgresql:postgresql`。应用提供连接池和 `DataSource`。下面的 `dataSource` 指向各副本共用的数据库和 schema。切换后端不会自动迁移原 SQLite 数据。
 
 **部署时初始化表结构。** 首次部署时使用有建表权限的账号执行一次。
 
 ```java
-import io.agentscope.extensions.durable.jdbc.PostgresBackend;
+import io.agentscope.extensions.jdbc.durable.JdbcDurableBackend;
 
-PostgresBackend.initializeSchema(dataSource);
+JdbcDurableBackend.initializeSchema(dataSource);
 ```
 
 **启动每个执行副本。** 下面的 `adapter` 是快速开始中由 `AgentScopeAdapter.forHarness` 创建的适配器。常规启动只检查表结构。每个副本创建自己的 Runtime，调用 `start()` 后开始发现并认领就绪任务。默认使用数据库扫描，无需消息队列。
 
 ```java
 import io.agentscope.durable.DurableRuntime;
-import io.agentscope.extensions.durable.jdbc.PostgresBackend;
+import io.agentscope.extensions.jdbc.durable.JdbcDurableBackend;
 
-var backend = PostgresBackend.builder().dataSource(dataSource).build();
+var backend = JdbcDurableBackend.from(dataSource);
 var runtime = DurableRuntime.builder()
         .backend(backend)
         .harness("quickstart-demo", "v1", adapter)
@@ -71,3 +71,33 @@ runtime.start();
 3. 由授权用户通过另一个副本[答复原审批](/dev/zh/docs/durable/features/interruption-recovery#在已授权的处理器中回答审批)。确认原 Turn 继续执行并返回结果，同一 Thread 没有多出一条用户请求。
 
 查询原 Turn 只会读取进度。接管由已启动的 Runtime 自动完成。滚动发布和故障排查见[部署配置参考](/dev/zh/docs/durable/deployment/sse-and-mq#滚动发布与故障排查)。
+
+## 注册数据库提供商
+
+JDBC 扩展通过 `ServiceLoader` 发现 `AbstractJdbcDialect` 实现。该基类已实现 `DurableRecordDialect`。只有数据库兼容内置方言的 SQL、加锁行为和时钟语义时，才应继承对应方言。下面的例子假设数据库完全兼容 PostgreSQL，包括数组绑定、批量 CTE 和 `SKIP LOCKED`。
+
+```java
+package example;
+
+import io.agentscope.extensions.jdbc.dialect.vendor.PostgresDialect;
+import java.sql.DatabaseMetaData;
+import java.sql.SQLException;
+
+public final class ExampleDialect extends PostgresDialect {
+    @Override
+    public boolean supports(DatabaseMetaData metadata) throws SQLException {
+        return "ExampleDB".equalsIgnoreCase(metadata.getDatabaseProductName());
+    }
+
+    @Override
+    public String durableName() {
+        return "example";
+    }
+}
+```
+
+在提供商 JAR 内创建 `META-INF/services/io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect`，文件中只写一行 `example.ExampleDialect`。将 JAR 和驱动放入应用类路径。使用 `JdbcDurableBackend.from(dataSource)` 自动发现，或通过 `JdbcDurableBackend.builder().dataSource(dataSource).dialect(new ExampleDialect()).build()` 显式指定。
+
+如果数据库的 SQL 不同，请继承 `AbstractJdbcDialect`，实现厂商方法并覆盖 Durable 的建表、插入、更新或插入、锁、时钟和有序范围查询方法。每张表的第一条 DDL 建表，后续语句建索引。写入时先锁定作用域再检查版本，等待锁后再读取数据库时间。键和范围边界均按 UTF-8 字节序比较。驱动未支持相应协议时，保持 `durableBatch()` 返回 null、`durablePush()` 返回 false。部署前在目标数据库上运行会话和用户 API 契约测试。
+
+`initializeSchema` 仅创建 `durable_records`、`durable_parts`、`durable_work` 及其索引。普通 JDBC 构建器默认不启用 Durable。先关闭运行时和后端，再关闭连接池。旧模块 `agentscope-extensions-durable-jdbc` 的入口已弃用。用 `JdbcDurableBackend.local(path)` 替换 `LocalBackend.open(path)`，用 `JdbcDurableBackend.builder()` 替换 `PostgresBackend.builder()`，原有表和对象文件可继续使用。
