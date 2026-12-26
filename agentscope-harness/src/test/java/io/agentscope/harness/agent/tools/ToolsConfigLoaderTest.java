@@ -107,6 +107,7 @@ class ToolsConfigLoaderTest {
                     },
                     "http": {
                       "transport": "http",
+                      "protocol": "modern",
                       "url": "https://mcp.example.com/http",
                       "headers": { "X-Tenant": "acme" },
                       "queryParams": { "region": "us" }
@@ -133,6 +134,7 @@ class ToolsConfigLoaderTest {
 
         McpServerConfig http = cfg.getMcpServers().get("http");
         assertEquals("http", http.getTransport());
+        assertEquals("modern", http.getProtocol());
         assertEquals("https://mcp.example.com/http", http.getUrl());
         assertEquals("acme", http.getHeaders().get("X-Tenant"));
         assertEquals("us", http.getQueryParams().get("region"));

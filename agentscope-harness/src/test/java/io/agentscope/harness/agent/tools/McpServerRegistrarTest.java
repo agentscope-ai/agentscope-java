@@ -42,6 +42,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import reactor.core.publisher.Mono;
 
@@ -138,6 +140,7 @@ class McpServerRegistrarTest {
         verify(fixture.registration()).apply();
         verify(fixture.wrapper(), never()).close();
         verify(fixture.builder(), never()).propagateMeta(anyBoolean());
+        verify(fixture.builder(), never()).modernProtocol();
         verify(fixture.registration(), never()).propagateMeta(anyBoolean());
         verify(fixture.registration(), never()).propagateMeta(anyString(), anyBoolean());
     }
@@ -346,6 +349,38 @@ class McpServerRegistrarTest {
                                 }));
 
         assertEquals(List.of("first", "second"), notified);
+    }
+
+    @Test
+    void register_appliesModernProtocol() {
+        McpServerConfig config = new McpServerConfig();
+        config.setTransport("stdio");
+        config.setCommand("test-command");
+        config.setProtocol("modern");
+        RegistrationFixture fixture = registrationFixture();
+        List<McpServerRegistrationResult> results = new ArrayList<>();
+
+        registerServer("modern", config, fixture, results);
+
+        assertEquals(McpServerRegistrationResult.Status.SUCCESS, results.get(0).status());
+        verify(fixture.builder()).modernProtocol();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"future", "", " "})
+    void register_rejectsUnsupportedProtocol(String protocol) {
+        McpServerConfig config = new McpServerConfig();
+        config.setTransport("stdio");
+        config.setCommand("test-command");
+        config.setProtocol(protocol);
+        RegistrationFixture fixture = registrationFixture();
+        List<McpServerRegistrationResult> results = new ArrayList<>();
+
+        registerServer("unknown-protocol", config, fixture, results);
+
+        assertEquals(McpServerRegistrationResult.Status.FAILED, results.get(0).status());
+        assertInstanceOf(IllegalArgumentException.class, results.get(0).cause());
+        verify(fixture.builder(), never()).buildAsync();
     }
 
     /**
