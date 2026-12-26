@@ -69,7 +69,10 @@ public class ThinkingAccumulator implements ContentAccumulator<ThinkingBlock> {
         }
         ThinkingBlock.Builder builder = ThinkingBlock.builder().thinking(accumulated.toString());
         if (!metadata.isEmpty()) {
-            builder.metadata(new HashMap<>(metadata));
+            Map<String, Object> snapshot = new HashMap<>(metadata);
+            snapshot.replaceAll(
+                    (key, value) -> value instanceof List<?> list ? new ArrayList<>(list) : value);
+            builder.metadata(snapshot);
         }
         return builder.build();
     }
@@ -93,15 +96,15 @@ public class ThinkingAccumulator implements ContentAccumulator<ThinkingBlock> {
         for (Map.Entry<String, Object> entry : incoming.entrySet()) {
             String key = entry.getKey();
             Object newValue = entry.getValue();
-            Object existing = metadata.get(key);
-            if (existing instanceof List<?> existingList && newValue instanceof List<?> newList) {
-                // Both are lists: concatenate in stream order
-                List<Object> combined = new ArrayList<>(existingList);
-                combined.addAll(newList);
-                metadata.put(key, combined);
-            } else if (newValue instanceof List<?> newList) {
-                // First list for this key: copy to prevent caller mutation
-                metadata.put(key, new ArrayList<>(newList));
+            if (newValue instanceof List<?> newList) {
+                if (metadata.get(key) instanceof List<?> existing) {
+                    // All lists in metadata are private ArrayList<Object> buffers created below.
+                    @SuppressWarnings("unchecked")
+                    List<Object> buffer = (List<Object>) existing;
+                    buffer.addAll(newList);
+                } else {
+                    metadata.put(key, new ArrayList<Object>(newList));
+                }
             } else {
                 // Scalar value: last-write-wins
                 metadata.put(key, newValue);

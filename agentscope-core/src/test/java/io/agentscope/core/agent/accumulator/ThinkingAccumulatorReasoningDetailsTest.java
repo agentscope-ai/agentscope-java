@@ -134,6 +134,20 @@ class ThinkingAccumulatorReasoningDetailsTest {
         assertEquals(List.of("c"), details(accumulator.buildAggregated()));
     }
 
+    @Test
+    void mutatingCurrentSnapshotDoesNotChangeAccumulatedDetails() {
+        ThinkingAccumulator accumulator = new ThinkingAccumulator();
+        accumulator.add(block(List.of("a")));
+        ContentBlock first = accumulator.buildAggregated();
+        ContentBlock second = accumulator.buildAggregated();
+
+        details(first).clear();
+
+        assertEquals(List.of("a"), details(second));
+        accumulator.add(block(List.of("b")));
+        assertEquals(List.of("a", "b"), details(accumulator.buildAggregated()));
+    }
+
     private static ThinkingBlock block(List<String> details) {
         return ThinkingBlock.builder()
                 .metadata(Map.of(ThinkingBlock.METADATA_REASONING_DETAILS, details))
