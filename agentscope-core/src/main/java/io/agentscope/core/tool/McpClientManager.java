@@ -48,6 +48,7 @@ class McpClientManager {
         private final List<AgentTool> registeredTools = new ArrayList<>();
         private boolean completed;
         private int inFlight;
+        private boolean closed;
 
         private ClientClaim(McpClientWrapper wrapper) {
             this.wrapper = wrapper;
@@ -55,6 +56,19 @@ class McpClientManager {
 
         private synchronized void enter() {
             inFlight++;
+        }
+
+        /**
+         * Marks the claim closed, returning {@code true} for the first caller only. Claims are
+         * shared between a toolkit and its copies (#5133), so exactly one closer must shut the
+         * wrapper down while the others skip it.
+         */
+        private synchronized boolean closeOnce() {
+            if (closed) {
+                return false;
+            }
+            closed = true;
+            return true;
         }
 
         private synchronized void complete() {
@@ -528,14 +542,35 @@ class McpClientManager {
             return Mono.empty();
         }
 
-        logger.info("Removing MCP client: {}", mcpClientName);
-
         removeToolsOfClient(mcpClientName);
+
+        // Claims are shared between a toolkit and its copies (#5133): the first closer shuts
+        // the wrapper down, every later closer has only bindings left to clean.
+        if (!claim.closeOnce()) {
+            logger.info(
+                    "MCP client '{}' already closed by another toolkit sharing it", mcpClientName);
+            return Mono.empty();
+        }
+
+        logger.info("Removing MCP client: {}", mcpClientName);
 
         return Mono.fromRunnable(wrapper::close)
                 .then()
                 .doOnSuccess(
                         v -> logger.info("MCP client '{}' removed successfully", mcpClientName));
+    }
+
+    /**
+     * Shares the source's client claims with this manager so a toolkit copy closes the clients
+     * its registered (shared-instance) MCP tools actually use. Claims are shared by reference
+     * and closed exactly once — the first {@code removeMcpClient} on any toolkit holding the
+     * claim shuts the wrapper down, later closers only clean their own bindings (#5133).
+     */
+    void shareClientsFrom(McpClientManager source) {
+        if (source == null || source == this) {
+            return;
+        }
+        source.mcpClients.forEach(mcpClients::putIfAbsent);
     }
 
     /** Removes current client bindings and their group memberships. */
