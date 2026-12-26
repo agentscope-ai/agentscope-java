@@ -19,6 +19,7 @@ import io.agentscope.core.interruption.InterruptControl;
 import io.agentscope.core.interruption.InterruptSource;
 import io.agentscope.core.message.Msg;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
 import org.reactivestreams.Publisher;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -120,6 +121,25 @@ public final class RunControl {
 
     synchronized void result(RunOutcome value) {
         if (!status.isTerminal()) result = value;
+    }
+
+    /** A cooperative user cancellation arrives as an error after recovery has settled. */
+    public void finishError(Throwable error) {
+        finish(isUserCancellation(error) ? AgentRun.Status.CANCELLED : AgentRun.Status.FAILED);
+    }
+
+    boolean isUserCancellation(Throwable error) {
+        return userCancellation(error) != null;
+    }
+
+    // Tracers may bridge a completion stage. Other wrappers can represent a new failure.
+    AgentBase.UserCancellation userCancellation(Throwable error) {
+        while (error instanceof CompletionException) {
+            error = error.getCause();
+        }
+        return error instanceof AgentBase.UserCancellation signal && signal.owner == interruption
+                ? signal
+                : null;
     }
 
     public void finish(AgentRun.Status terminal) {

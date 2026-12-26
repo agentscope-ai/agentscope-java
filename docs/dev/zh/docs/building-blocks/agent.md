@@ -298,7 +298,7 @@ run.cancel();
 ```
 
 - `cancel()` 立即取消响应式执行，支持订阅前和 session 排队期间取消。订阅者收到 `CancellationException`。取消排队中的 B 不会中断正在执行的 A，也不会让 C 越过 A 提前执行。
-- `interrupt()` / `interrupt(message)` 请求已获得执行位置的调用在协作检查点中断。ReActAgent 返回中断恢复消息后，句柄正常完成；若尚未获得执行位置，则只取消这次排队调用。
+- `interrupt()` / `interrupt(message)` 请求已获得执行位置的调用在协作检查点中断。默认情况下，ReActAgent 返回中断恢复消息后，句柄正常完成。开启 `interruptionRaiseCancelledError(true)` 后，回复流和事件流都会在恢复处理结束后发出 `CancellationException`，句柄的 `status()`、`termination()` 和 `outcome()` 返回的结果状态均为 `CANCELLED`。若尚未获得执行位置，则只取消这次排队调用。
 - `status()` 返回 `CREATED`、`QUEUED`、`RUNNING`、`COMPLETED`、`FAILED` 或 `CANCELLED`。`QUEUED` 包含进入 Core 生命周期前的准备阶段。`termination()` 可观察终态而不启动执行。订阅者主动取消订阅也会取消句柄。
 - `outcome()` 提供可重复观察的 `RunOutcome`。正常完成和错误会等待状态提交与清理；显式取消立即报告 `CANCELLED`，不表示外部操作已经结清。其状态为 `COMPLETED`、`SUSPENDED`、`INTERRUPTED`、`FAILED` 或 `CANCELLED`，并携带 `TOOL_SUSPENDED`、`MAX_ITERATIONS` 等原因。Publisher 正常结束时，调用仍可能处于挂起或业务失败；状态提交失败会得到失败 outcome。观察 outcome 不会启动或取消执行。Durable 还会结合待消费输入和外部操作，单独决定 Turn 状态。
 - 一个句柄只允许一次订阅；下一次执行需要新句柄，重复订阅会被拒绝。已结束的句柄不能中断后续调用。
@@ -308,6 +308,21 @@ run.cancel();
 </Accordion>
 
 ## 中断执行（Interrupt）
+
+用户中断后，Agent 默认返回一条标记为 `GenerateReason.INTERRUPTED` 的助手消息。用 `interruptionMessage` 可以自定义这条消息，传入 `null` 或空白字符串会恢复默认文案。开启 `interruptionRaiseCancelledError(true)` 后，Agent 会先补齐未完成的工具调用结果，记录恢复消息，等状态保存操作结束后再向调用方抛出 `CancellationException`。系统关闭时仍会抛出 `AgentShuttingDownException`。
+
+开启取消传播后，`streamEvents()` 以错误信号结束。`onAgent` 中间件可通过 `doOnError` 观察到该信号。用户中断不会触发 Agent 的 `ErrorEvent` 钩子。
+
+`ReactConfig` 对应的 JSON 字段为 `interruption_message` 和 `interruption_raise_cancelled_error`。省略这两个字段时，Agent 会使用默认文案并向调用方返回恢复消息。
+
+```java
+ReActAgent agent = ReActAgent.builder()
+        .name("assistant")
+        .model(model)
+        .interruptionMessage("已暂停。")
+        .interruptionRaiseCancelledError(true)
+        .build();
+```
 
 下面针对 `call` / `streamEvents`。定位正在执行的 Agent 实例或 AgentRun 来中断该次调用，并在结束后释放自有资源。Durable 任务取消使用 `DurableTurn.cancel(requestId)`；中断某次原生调用不等于取消持久任务。
 
@@ -331,8 +346,8 @@ agent.interrupt(target, new UserMessage("用户已取消操作"));
 
 **中断后的行为：**
 - 当前推理/工具执行在下一个检查点（reasoning 开始、acting 开始、streaming 每个 chunk）被拦截
-- agent 返回一个带 `GenerateReason.INTERRUPTED` 标记的 Msg
-- 按已配置的后端保存状态；下次调用读取已保存的上下文。继续挂起的工具请求仍需提供相应答案，不会恢复工具内部的执行进度
+- Agent 尝试保存状态。无论保存是否成功，默认返回恢复消息。开启 `interruptionRaiseCancelledError(true)` 后，调用方会收到 `CancellationException`
+- 下次调用读取已保存的上下文。继续挂起的工具请求仍需提供相应答案，不会恢复工具内部的执行进度
 
 也可以直接用 `(userId, sessionId)` 字符串：
 
