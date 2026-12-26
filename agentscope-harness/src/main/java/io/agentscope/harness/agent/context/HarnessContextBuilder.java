@@ -47,6 +47,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import org.slf4j.Logger;
@@ -78,6 +79,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static final String SKILL_CATALOG = "skill_catalog";
     private static final String SESSION_STATE = "session_state";
     private static final String KNOWLEDGE_MATERIALS = "workspace_knowledge";
+    private static final String COMPACTION_WARNING = "compaction_warning";
     private static final List<String> MATERIAL_KINDS =
             List.of(
                     "harness_instructions",
@@ -326,8 +328,8 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                                 || msg.isRequestProjection(canonical))
                         .toList();
         Mono<CompactionMiddleware.Candidate> compiled;
+        MessagePrices prices = new MessagePrices(policy.estimator(), before);
         if (reducible && compaction != null) {
-            MessagePrices prices = new MessagePrices(policy.estimator(), before);
             long fixedMessageTokens = prices.price(fixed);
             compiled =
                     compaction.prepareCandidate(
@@ -357,10 +359,30 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                     ModelCallInput result = candidate.input();
                     if (!result.messages().equals(before.messages()))
                         transforms.add("history_compaction");
-                    ModelCallInput prepared =
+                    ModelCallInput request =
                             layout(
                                     withRequestProjections(result, snapshot, purpose),
                                     candidate.history());
+                    // A pending final-answer retry continues a reply that already has a draft.
+                    boolean canWarn =
+                            purpose == Purpose.REASONING
+                                    && compaction != null
+                                    && (state == null || state.getFinalAnswerRetry() == null);
+                    ModelCallInput prepared =
+                            !canWarn
+                                    ? request
+                                    : withCompactionWarning(
+                                            request,
+                                            candidate.history(),
+                                            compaction.warning(
+                                                    canonical,
+                                                    () ->
+                                                            Math.max(
+                                                                    0,
+                                                                    prices.price(request.messages())
+                                                                            - prices.price(fixed)),
+                                                    result.messages().size() - prefix.size(),
+                                                    conversationBudget));
                     var estimate = policy.estimator().estimate(prepared);
                     long finalLimit = inputLimit(prepared);
                     RuntimeException validationError = null;
@@ -485,12 +507,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             } else messages.add(msg);
         }
         messages.removeIf(
-                msg ->
-                        synthetic(msg)
-                                && MATERIAL_KINDS.contains(
-                                        String.valueOf(
-                                                msg.getMetadata()
-                                                        .get(Msg.METADATA_REMINDER_KIND))));
+                msg -> {
+                    if (!synthetic(msg)) return false;
+                    String kind = String.valueOf(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND));
+                    return MATERIAL_KINDS.contains(kind) || COMPACTION_WARNING.equals(kind);
+                });
         for (String kind : MATERIAL_KINDS) {
             String text =
                     ContextRenderer.render(
@@ -732,6 +753,28 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                             .build());
         }
         return copy(input, List.copyOf(rebuilt));
+    }
+
+    /** Adds the advisory notice as a request projection, unless it would exceed the budget. */
+    private ModelCallInput withCompactionWarning(
+            ModelCallInput input, List<Msg> canonical, Optional<String> warning) {
+        if (warning.isEmpty()) return input;
+        List<Msg> messages = new ArrayList<>(input.messages());
+        messages.add(
+                Msg.builder()
+                        .id("harness:" + COMPACTION_WARNING)
+                        .role(MsgRole.USER)
+                        .name("system")
+                        .textContent("<RUNTIME_STATE>\n" + warning.get() + "\n</RUNTIME_STATE>")
+                        .metadata(
+                                Map.of(
+                                        Msg.METADATA_SYNTHETIC,
+                                        true,
+                                        Msg.METADATA_REMINDER_KIND,
+                                        COMPACTION_WARNING))
+                        .build());
+        ModelCallInput warned = layout(copy(input, messages), canonical);
+        return policy.estimator().estimate(warned).tokens() > inputLimit(warned) ? input : warned;
     }
 
     private long inputLimit(ModelCallInput input) {
