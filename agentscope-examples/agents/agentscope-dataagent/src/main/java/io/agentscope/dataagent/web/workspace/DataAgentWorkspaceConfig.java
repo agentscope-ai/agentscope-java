@@ -18,6 +18,8 @@ package io.agentscope.dataagent.web.workspace;
 import io.agentscope.harness.agent.sandbox.SandboxClient;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerSandboxClient;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerSandboxClientOptions;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -58,6 +60,9 @@ public class DataAgentWorkspaceConfig {
     @Value("${dataagent.sandbox.eviction-poll-sec:60}")
     private long evictionPollSeconds;
 
+    @Value("${dataagent.sandbox.snapshot-dir:}")
+    private String snapshotDir = "";
+
     /**
      * Same property {@code DataAgentConfig} reads for {@code cwd}. Resolved independently here so
      * {@link #userSandboxRegistry} does not have to inject {@code DataAgentBootstrap} — the
@@ -80,7 +85,8 @@ public class DataAgentWorkspaceConfig {
     @Bean
     public UserSandboxRegistry userSandboxRegistry(
             SandboxClient<DockerSandboxClientOptions> sandboxClient) {
-        Path sharedRoot = resolveCwd().resolve("shared");
+        Path cwd = resolveCwd();
+        Path sharedRoot = cwd.resolve("shared");
         Duration idleTtl = Duration.ofMinutes(idleTtlMinutes);
         Duration evictionPoll = Duration.ofSeconds(evictionPollSeconds);
         log.info(
@@ -88,7 +94,32 @@ public class DataAgentWorkspaceConfig {
                 sharedRoot,
                 idleTtl,
                 evictionPoll);
-        return new UserSandboxRegistry(sandboxClient, sharedRoot, idleTtl, evictionPoll);
+        return new UserSandboxRegistry(
+                sandboxClient,
+                sharedRoot,
+                idleTtl,
+                evictionPoll,
+                resolveSnapshotDir(cwd, sharedRoot));
+    }
+
+    private Path resolveSnapshotDir(Path cwd, Path sharedRoot) {
+        if (snapshotDir.isBlank()) {
+            return null;
+        }
+        Path path = cwd.resolve(snapshotDir).normalize();
+        try {
+            Path directory = Files.createDirectories(path).toRealPath();
+            if (Files.exists(sharedRoot) && directory.startsWith(sharedRoot.toRealPath())) {
+                throw new IllegalArgumentException(
+                        "dataagent.sandbox.snapshot-dir must be outside the shared workspace");
+            }
+            if (!Files.isWritable(directory)) {
+                throw new IllegalStateException("Snapshot directory is not writable: " + directory);
+            }
+            return directory;
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot prepare snapshot directory " + path, e);
+        }
     }
 
     private Path resolveCwd() {

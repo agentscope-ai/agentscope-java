@@ -114,6 +114,8 @@ Docker 只根据 `SandboxState` 中记录的容器 ID 恢复，容器已停止�
 
 `AGENTS.md` / `skills/` / `subagents/` / `knowledge/` 等宿主侧的工作区文件会在每次沙箱启动时同步进沙箱（按内容哈希增量）。你改了 `skills/` 里的脚本，下次 `call()` 沙箱里就是新版。
 
+**单机 DataAgent 示例。** 设置 `dataagent.sandbox.snapshot-dir=snapshots` 后，快照会保存在 `dataagent.workspace` 下的 `snapshots/` 目录。请选择 `shared/` 以外的私有持久化目录。DataAgent 在多次调用间复用沙箱，在沙箱空闲回收或应用正常关闭时保存工作区。即使 Docker 会话 ID 改变，新沙箱也会按用户和 Agent 恢复对应的快照。默认留空，禁用快照。
+
 ### 恢复已丢失的 Kubernetes claim
 
 对于 SDK 自有的已保留 claim，可以使用现有状态和快照 API 恢复工作区：
