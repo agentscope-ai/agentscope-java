@@ -43,6 +43,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -69,6 +70,12 @@ import reactor.core.publisher.Flux;
 public class GeminiChatModel extends ChatModelBase {
 
     private static final Logger log = LoggerFactory.getLogger(GeminiChatModel.class);
+
+    private static final Set<String> GEMINI_4_MODELS =
+            Set.of("gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon");
+    private static final Set<String> GEMINI_4_XHIGH_MODELS =
+            Set.of("gemini-4-hydrogen", "gemini-4-neon");
+    private static final int GEMINI_4_MAX_OUTPUT_TOKENS = 65536;
 
     private final String apiKey;
     private final String modelName;
@@ -292,19 +299,95 @@ public class GeminiChatModel extends ChatModelBase {
     GenerateContentConfig buildGenerateContentConfig(
             List<ToolSchema> tools, GenerateOptions options) {
         GenerateContentConfig.Builder configBuilder = GenerateContentConfig.builder();
+        GenerateOptions effectiveOptions = GenerateOptions.mergeOptions(options, defaultOptions);
 
         if (tools != null && !tools.isEmpty()) {
             formatter.applyTools(configBuilder, tools);
-            GenerateOptions effectiveOptions =
-                    GenerateOptions.mergeOptions(options, defaultOptions);
             if (effectiveOptions.getToolChoice() != null) {
                 formatter.applyToolChoice(configBuilder, effectiveOptions.getToolChoice());
             }
         }
 
-        formatter.applyOptions(configBuilder, options, defaultOptions);
-        applyThinkingConfig(configBuilder, GenerateOptions.mergeOptions(options, defaultOptions));
+        if (isGemini4Model(modelName)) {
+            effectiveOptions = prepareGemini4Options(effectiveOptions);
+            formatter.applyOptions(configBuilder, effectiveOptions, null);
+        } else {
+            formatter.applyOptions(configBuilder, options, defaultOptions);
+        }
+        applyThinkingConfig(configBuilder, effectiveOptions);
         return GeminiToolsHelper.mergeServerTools(configBuilder.build(), serverTools);
+    }
+
+    /**
+     * Whether the model belongs to the Gemini 4 family ({@code argon}, {@code carbon},
+     * {@code hydrogen}, {@code neon}), including qualified API names such as
+     * {@code models/gemini-4-argon}.
+     */
+    static boolean isGemini4Model(String modelName) {
+        if (modelName == null) {
+            return false;
+        }
+        String baseName = modelName.substring(modelName.lastIndexOf('/') + 1);
+        return GEMINI_4_MODELS.contains(baseName);
+    }
+
+    /**
+     * Validates and sanitizes effective options for Gemini 4 models.
+     *
+     * <p>Gemini 4 rejects {@code thinkingBudget}, only accepts {@code thinkingLevel} values
+     * {@code low}/{@code medium}/{@code high} (plus {@code xhigh} on {@code hydrogen} and
+     * {@code neon}), caps {@code maxOutputTokens} at 65536, and ignores sampling parameters.
+     */
+    private GenerateOptions prepareGemini4Options(GenerateOptions options) {
+        if (options.getThinkingBudget() != null) {
+            throw new IllegalArgumentException(
+                    "Gemini 4 models require thinking_level instead of thinking_budget.");
+        }
+        String reasoningEffort = options.getReasoningEffort();
+        if (reasoningEffort != null) {
+            String normalized = normalizeReasoningEffort(reasoningEffort);
+            List<String> allowedLevels = allowedGemini4ThinkingLevels();
+            if (!allowedLevels.contains(normalized.toLowerCase(Locale.ROOT))) {
+                throw new IllegalArgumentException(
+                        modelName
+                                + " thinking_level must be one of "
+                                + String.join(", ", allowedLevels)
+                                + ".");
+            }
+        }
+
+        Integer maxTokens = options.getMaxTokens();
+        if (maxTokens != null && maxTokens > GEMINI_4_MAX_OUTPUT_TOKENS) {
+            log.warn(
+                    "Gemini 4 max_output_tokens must not exceed {}; clamping {} to {}.",
+                    GEMINI_4_MAX_OUTPUT_TOKENS,
+                    maxTokens,
+                    GEMINI_4_MAX_OUTPUT_TOKENS);
+            maxTokens = GEMINI_4_MAX_OUTPUT_TOKENS;
+        }
+        if (options.getTemperature() != null) {
+            log.warn("Gemini 4 models ignore temperature; the parameter will not be sent.");
+        }
+        if (options.getTopP() != null) {
+            log.warn("Gemini 4 models ignore top_p; the parameter will not be sent.");
+        }
+        if (options.getTopK() != null) {
+            log.warn("Gemini 4 models ignore top_k; the parameter will not be sent.");
+        }
+
+        return options.toBuilder()
+                .temperature(null)
+                .topP(null)
+                .topK(null)
+                .maxTokens(maxTokens)
+                .build();
+    }
+
+    private List<String> allowedGemini4ThinkingLevels() {
+        String baseName = modelName.substring(modelName.lastIndexOf('/') + 1);
+        return GEMINI_4_XHIGH_MODELS.contains(baseName)
+                ? List.of("low", "medium", "high", "xhigh")
+                : List.of("low", "medium", "high");
     }
 
     /** Maps thinking options directly to the Gemini request configuration. */

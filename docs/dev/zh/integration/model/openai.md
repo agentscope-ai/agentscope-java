@@ -52,6 +52,17 @@ AgentScope Core 自带 Reactor Netty 作为默认 HTTP 传输。OpenAI 通过它
 
 如果 schema 在根节点或嵌套节点声明了 `$id`，或使用了 `$dynamicRef`、`$recursiveRef` 或锚点，格式化器会原样发送该 schema，以保留引用目标。普通 `$ref` 形成循环时，重复出现的引用会替换为普通 object schema，该处的校验约束会放宽。实例值（`default`、`const`、`enum`、`example`、`examples`）与 `dependentRequired` 原样保留。继承 `OpenAIChatFormatter` 的格式化器（DeepSeek、Kimi、GLM、MiniMax）自动获得同样行为。
 
+## 思考与输出长度
+
+在 OpenAI 官方 Chat Completions 端点，`includeThoughts(false)` 只会对已验证的模型 ID（如 `gpt-5.1` 和
+`gpt-5.1-2025-11-13`）发送 `reasoning_effort="none"`。不会推定 `gpt-5`、o 系列或未知模型 ID 支持该值。
+对于其他模型或端点，格式化器会保留显式设置的 `reasoningEffort`，不会自动添加该字段。各供应商专用格式化器仍会应用各自的规则。
+
+官方端点使用 `max_completion_tokens`。通用兼容端点（包括自定义 base URL）仍将 `maxTokens` 发送为
+`max_tokens`，仅在显式设置 `maxCompletionTokens` 时才发送 `max_completion_tokens`。单次调用的长度限制优先于默认配置，
+与使用哪个选项无关。若在同一配置层级同时设置两者，官方端点优先使用 `maxCompletionTokens`；GLM 发送 `max_tokens`
+并优先使用 `maxTokens`。
+
 ## 拒绝响应
 
 当 Chat Completions 响应包含 `message.refusal` 或流式 `delta.refusal` 时，拒绝文本会保留为助手文本，流式片段按顺序拼接。如果普通 `content` 和 `refusal` 同时出现，两者都会保留，同一响应或分片内先放 `content`。

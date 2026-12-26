@@ -289,6 +289,47 @@ class OpenAIChatModelTest {
     }
 
     @Test
+    void testPerCallCompatibleEndpointKeepsLegacyTokensAndExplicitEffort() throws Exception {
+        OpenAIChatModel nativeModel =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("gpt-5.1").stream(false)
+                        .generateOptions(
+                                GenerateOptions.builder()
+                                        .maxCompletionTokens(128)
+                                        .includeThoughts(false)
+                                        .build())
+                        .httpTransport(transport)
+                        .build();
+        GenerateOptions call =
+                GenerateOptions.builder()
+                        .baseUrl(mockServer.url("/v1").toString())
+                        .maxTokens(64)
+                        .reasoningEffort("high")
+                        .build();
+        enqueueCompletionResponse();
+
+        StepVerifier.create(
+                        nativeModel.stream(
+                                List.of(
+                                        Msg.builder()
+                                                .role(MsgRole.USER)
+                                                .content(TextBlock.builder().text("Hello").build())
+                                                .build()),
+                                null,
+                                call))
+                .expectNextCount(1)
+                .verifyComplete();
+
+        RecordedRequest request = mockServer.takeRequest(1, TimeUnit.SECONDS);
+        assertNotNull(request);
+        JsonNode body =
+                JsonUtils.getJsonCodec().fromJson(request.getBody().readUtf8(), JsonNode.class);
+        assertEquals("/v1/chat/completions", request.getPath());
+        assertEquals(64, body.path("max_tokens").asInt());
+        assertFalse(body.has("max_completion_tokens"));
+        assertEquals("high", body.path("reasoning_effort").asText());
+    }
+
+    @Test
     @DisplayName("Model-level strict JSON schema default respects request-scoped strict")
     void testStrictJsonSchemaDefault() throws Exception {
         List<Msg> messages =

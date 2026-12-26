@@ -17,8 +17,11 @@ package io.agentscope.extensions.model.openai.dto;
 
 import com.fasterxml.jackson.annotation.JsonAnyGetter;
 import com.fasterxml.jackson.annotation.JsonAnySetter;
+import com.fasterxml.jackson.annotation.JsonGetter;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -67,11 +70,9 @@ public class OpenAIRequest {
     private Double topP;
 
     /** Maximum tokens to generate. */
-    @JsonProperty("max_tokens")
     private Integer maxTokens;
 
     /** Maximum completion tokens (alternative to max_tokens). */
-    @JsonProperty("max_completion_tokens")
     private Integer maxCompletionTokens;
 
     /** Frequency penalty (-2.0 to 2.0). */
@@ -240,20 +241,37 @@ public class OpenAIRequest {
         this.topP = topP;
     }
 
+    @JsonIgnore
     public Integer getMaxTokens() {
         return maxTokens;
     }
 
+    @JsonSetter("max_tokens")
     public void setMaxTokens(Integer maxTokens) {
         this.maxTokens = maxTokens;
     }
 
+    @JsonIgnore
     public Integer getMaxCompletionTokens() {
         return maxCompletionTokens;
     }
 
+    @JsonSetter("max_completion_tokens")
     public void setMaxCompletionTokens(Integer maxCompletionTokens) {
         this.maxCompletionTokens = maxCompletionTokens;
+    }
+
+    // A matching raw body parameter is written by the any-getter instead.
+    @JsonGetter("max_tokens")
+    private Integer wireMaxTokens() {
+        return extraParams != null && extraParams.containsKey("max_tokens") ? null : maxTokens;
+    }
+
+    @JsonGetter("max_completion_tokens")
+    private Integer wireMaxCompletionTokens() {
+        return extraParams != null && extraParams.containsKey("max_completion_tokens")
+                ? null
+                : maxCompletionTokens;
     }
 
     public Double getFrequencyPenalty() {

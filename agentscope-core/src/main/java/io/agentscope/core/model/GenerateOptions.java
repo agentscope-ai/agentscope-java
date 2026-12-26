@@ -103,6 +103,39 @@ public class GenerateOptions {
     }
 
     /**
+     * Creates a builder initialized with these options, so selected values can be changed or cleared.
+     *
+     * @return a new builder
+     */
+    public Builder toBuilder() {
+        return builder()
+                .apiKey(apiKey)
+                .baseUrl(baseUrl)
+                .endpointPath(endpointPath)
+                .modelName(modelName)
+                .stream(stream)
+                .temperature(temperature)
+                .topP(topP)
+                .maxTokens(maxTokens)
+                .maxCompletionTokens(maxCompletionTokens)
+                .frequencyPenalty(frequencyPenalty)
+                .presencePenalty(presencePenalty)
+                .thinkingBudget(thinkingBudget)
+                .reasoningEffort(reasoningEffort)
+                .includeThoughts(includeThoughts)
+                .executionConfig(executionConfig)
+                .toolChoice(toolChoice)
+                .topK(topK)
+                .seed(seed)
+                .cacheControl(cacheControl)
+                .parallelToolCalls(parallelToolCalls)
+                .responseFormat(responseFormat)
+                .additionalHeaders(additionalHeaders)
+                .additionalBodyParams(additionalBodyParams)
+                .additionalQueryParams(additionalQueryParams);
+    }
+
+    /**
      * Gets the API key for authentication.
      *
      * <p>This is the API key used to authenticate with the LLM provider.

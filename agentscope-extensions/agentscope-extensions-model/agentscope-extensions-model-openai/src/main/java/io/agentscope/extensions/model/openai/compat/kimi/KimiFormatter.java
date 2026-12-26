@@ -103,6 +103,24 @@ public class KimiFormatter extends OpenAIChatFormatter {
     }
 
     @Override
+    protected void applyMaxTokens(
+            OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
+        applyKimiMaxTokens(request, resolveTokenLimitOptions(options, defaultOptions));
+    }
+
+    static void applyKimiMaxTokens(OpenAIRequest request, GenerateOptions limits) {
+        if (limits != null) {
+            Integer limit = limits.getMaxCompletionTokens();
+            if (limit == null) {
+                limit = limits.getMaxTokens();
+            }
+            if (limit != null) {
+                request.setMaxCompletionTokens(limit);
+            }
+        }
+    }
+
+    @Override
     public void applyToolChoice(OpenAIRequest request, ToolChoice toolChoice) {
         applyKimiToolChoice(request, toolChoice);
     }

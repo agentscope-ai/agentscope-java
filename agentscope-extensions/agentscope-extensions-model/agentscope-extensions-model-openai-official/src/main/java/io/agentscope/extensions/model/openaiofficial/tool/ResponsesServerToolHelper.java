@@ -99,6 +99,23 @@ public final class ResponsesServerToolHelper {
         }
 
         Set<ResponseIncludable> includes = new LinkedHashSet<>();
+        collectIncludes(includes, serverTools);
+        if (!includes.isEmpty()) {
+            builder.include(List.copyOf(includes));
+        }
+    }
+
+    /**
+     * Adds the {@code include} values required by the configured server tools.
+     *
+     * @param includes the set to merge into
+     * @param serverTools the provider-executed built-in tools, or null
+     */
+    public static void collectIncludes(
+            Set<ResponseIncludable> includes, List<OpenAIServerTool> serverTools) {
+        if (serverTools == null || serverTools.isEmpty()) {
+            return;
+        }
         for (OpenAIServerTool serverTool : serverTools) {
             switch (serverTool.getType()) {
                 case OpenAIServerTool.WEB_SEARCH -> {
@@ -109,9 +126,6 @@ public final class ResponsesServerToolHelper {
                         includes.add(ResponseIncludable.CODE_INTERPRETER_CALL_OUTPUTS);
                 default -> {}
             }
-        }
-        if (!includes.isEmpty()) {
-            builder.include(List.copyOf(includes));
         }
     }
 

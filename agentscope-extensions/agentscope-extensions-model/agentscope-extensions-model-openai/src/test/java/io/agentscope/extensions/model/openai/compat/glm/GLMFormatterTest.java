@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.Msg;
@@ -33,6 +34,7 @@ import io.agentscope.extensions.model.openai.dto.OpenAIStreamOptions;
 import io.agentscope.extensions.model.openai.dto.OpenAITool;
 import io.agentscope.extensions.model.openai.dto.OpenAIToolFunction;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -392,6 +394,211 @@ class GLMFormatterTest {
             formatter.applyOptions(request, options, null);
 
             assertEquals(0.01, request.getTopP());
+        }
+    }
+
+    @Nested
+    @DisplayName("Thinking version gating Tests")
+    class ThinkingVersionGatingTests {
+
+        @Test
+        @DisplayName("Should resolve thinking support by GLM version")
+        void testThinkingSupportByVersion() {
+            assertEquals(
+                    GLMFormatter.ThinkingSupport.UNSUPPORTED,
+                    GLMFormatter.thinkingSupport("glm-4.4"));
+            assertEquals(
+                    GLMFormatter.ThinkingSupport.UNSUPPORTED,
+                    GLMFormatter.thinkingSupport("glm-4-flash"));
+            assertEquals(
+                    GLMFormatter.ThinkingSupport.UNSUPPORTED,
+                    GLMFormatter.thinkingSupport("glm-3-turbo"));
+            assertEquals(
+                    GLMFormatter.ThinkingSupport.OPTIONAL, GLMFormatter.thinkingSupport("glm-4.5"));
+            assertEquals(
+                    GLMFormatter.ThinkingSupport.OPTIONAL, GLMFormatter.thinkingSupport("glm-4.7"));
+            assertEquals(
+                    GLMFormatter.ThinkingSupport.OPTIONAL, GLMFormatter.thinkingSupport("glm-5.2"));
+            assertEquals(
+                    GLMFormatter.ThinkingSupport.REQUIRED, GLMFormatter.thinkingSupport("glm-5.3"));
+            assertEquals(
+                    GLMFormatter.ThinkingSupport.REQUIRED, GLMFormatter.thinkingSupport("glm-5.4"));
+            assertEquals(
+                    GLMFormatter.ThinkingSupport.OPTIONAL,
+                    GLMFormatter.thinkingSupport("glm-custom"));
+            assertEquals(GLMFormatter.ThinkingSupport.OPTIONAL, GLMFormatter.thinkingSupport(null));
+        }
+
+        @Test
+        @DisplayName("Should gate reasoning_effort at GLM-5.2")
+        void testReasoningEffortVersionGate() {
+            assertFalse(GLMFormatter.acceptsReasoningEffort("glm-4.7"));
+            assertFalse(GLMFormatter.acceptsReasoningEffort("glm-5.1"));
+            assertFalse(GLMFormatter.acceptsReasoningEffort("glm-custom"));
+            assertFalse(GLMFormatter.acceptsReasoningEffort(null));
+            assertTrue(GLMFormatter.acceptsReasoningEffort("glm-5.2"));
+            assertTrue(GLMFormatter.acceptsReasoningEffort("glm-5.3"));
+            assertTrue(GLMFormatter.acceptsReasoningEffort("glm-6.0"));
+        }
+
+        @Test
+        @DisplayName("Should strip thinking and reasoning_effort on models before GLM-4.5")
+        void testUnsupportedStripsThinkingAndReasoningEffort() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("glm-4.4").messages(List.of()).build();
+
+            GenerateOptions options =
+                    GenerateOptions.builder()
+                            .additionalBodyParam("thinking", Map.of("type", "enabled"))
+                            .reasoningEffort("high")
+                            .build();
+
+            formatter.applyOptions(request, options, null);
+
+            assertTrue(request.getExtraParams() == null || request.getExtraParams().isEmpty());
+            assertNull(request.getReasoningEffort());
+        }
+
+        @Test
+        @DisplayName("Should keep thinking on optional models and strip old reasoning_effort")
+        void testOptionalKeepsThinkingStripsOldReasoningEffort() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("glm-4.7").messages(List.of()).build();
+
+            GenerateOptions options =
+                    GenerateOptions.builder()
+                            .additionalBodyParam("thinking", Map.of("type", "disabled"))
+                            .reasoningEffort("high")
+                            .build();
+
+            formatter.applyOptions(request, options, null);
+
+            assertEquals(Map.of("type", "disabled"), request.getExtraParams().get("thinking"));
+            assertNull(request.getReasoningEffort());
+        }
+
+        @Test
+        @DisplayName("Should keep reasoning_effort from GLM-5.2")
+        void testReasoningEffortKeptFromGlm52() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("glm-5.2").messages(List.of()).build();
+
+            GenerateOptions options = GenerateOptions.builder().reasoningEffort("max").build();
+
+            formatter.applyOptions(request, options, null);
+
+            assertEquals("max", request.getReasoningEffort());
+        }
+
+        @Test
+        @DisplayName("Should reject disabling thinking on GLM-5.3 and GLM-5.4")
+        void testRequiredModelsRejectDisable() {
+            for (String model : new String[] {"glm-5.3", "glm-5.4"}) {
+                OpenAIRequest request =
+                        OpenAIRequest.builder().model(model).messages(List.of()).build();
+                GenerateOptions options =
+                        GenerateOptions.builder()
+                                .additionalBodyParam("thinking", Map.of("type", "disabled"))
+                                .build();
+
+                IllegalArgumentException error =
+                        assertThrows(
+                                IllegalArgumentException.class,
+                                () -> formatter.applyOptions(request, options, null));
+                assertTrue(error.getMessage().contains("always thinks"), model);
+
+                OpenAIRequest includeRequest =
+                        OpenAIRequest.builder().model(model).messages(List.of()).build();
+                IllegalArgumentException includeError =
+                        assertThrows(
+                                IllegalArgumentException.class,
+                                () ->
+                                        formatter.applyOptions(
+                                                includeRequest,
+                                                GenerateOptions.builder()
+                                                        .includeThoughts(false)
+                                                        .build(),
+                                                null));
+                assertTrue(includeError.getMessage().contains("always thinks"), model);
+            }
+        }
+
+        @Test
+        @DisplayName("Should allow enabled thinking on GLM-5.3")
+        void testRequiredModelsAllowEnabledThinking() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("glm-5.3").messages(List.of()).build();
+            GenerateOptions options =
+                    GenerateOptions.builder()
+                            .additionalBodyParam("thinking", Map.of("type", "enabled"))
+                            .reasoningEffort("high")
+                            .build();
+
+            formatter.applyOptions(request, options, null);
+
+            assertEquals(Map.of("type", "enabled"), request.getExtraParams().get("thinking"));
+            assertEquals("high", request.getReasoningEffort());
+        }
+
+        @Test
+        @DisplayName("Should translate includeThoughts into the thinking body parameter")
+        void testIncludeThoughtsMappedToThinking() {
+            OpenAIRequest enabled =
+                    OpenAIRequest.builder().model("glm-4.7").messages(List.of()).build();
+            formatter.applyOptions(
+                    enabled, GenerateOptions.builder().includeThoughts(true).build(), null);
+            assertEquals(Map.of("type", "enabled"), enabled.getExtraParams().get("thinking"));
+
+            OpenAIRequest disabled =
+                    OpenAIRequest.builder().model("glm-4.7").messages(List.of()).build();
+            formatter.applyOptions(
+                    disabled, GenerateOptions.builder().includeThoughts(false).build(), null);
+            assertEquals(Map.of("type", "disabled"), disabled.getExtraParams().get("thinking"));
+        }
+
+        @Test
+        @DisplayName("Should preserve extra thinking fields when translating includeThoughts")
+        void testIncludeThoughtsMergesExistingThinking() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("glm-4.7").messages(List.of()).build();
+            GenerateOptions options =
+                    GenerateOptions.builder()
+                            .includeThoughts(false)
+                            .additionalBodyParam("thinking", Map.of("keep", "all"))
+                            .build();
+
+            formatter.applyOptions(request, options, null);
+
+            assertEquals(
+                    Map.of("type", "disabled", "keep", "all"),
+                    request.getExtraParams().get("thinking"));
+        }
+
+        @Test
+        @DisplayName("Should strip includeThoughts-derived thinking on unsupported models")
+        void testIncludeThoughtsStrippedOnUnsupportedModel() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("glm-4.4").messages(List.of()).build();
+
+            formatter.applyOptions(
+                    request, GenerateOptions.builder().includeThoughts(true).build(), null);
+
+            assertTrue(request.getExtraParams() == null || request.getExtraParams().isEmpty());
+        }
+
+        @Test
+        @DisplayName("Should keep GLM max_tokens precedence after base formatter changes")
+        void testMaxTokensPrecedencePreserved() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("glm-5.2").messages(List.of()).build();
+
+            GenerateOptions options =
+                    GenerateOptions.builder().maxTokens(1024).maxCompletionTokens(4096).build();
+
+            formatter.applyOptions(request, options, null);
+
+            assertEquals(1024, request.getMaxTokens());
+            assertNull(request.getMaxCompletionTokens());
         }
     }
 

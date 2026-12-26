@@ -54,6 +54,11 @@ GenerateOptions.builder()
 
 不支持的取值和组合由 Gemini API 拒绝。
 
+对于 Gemini 4 模型（`gemini-4-argon`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`），
+`GeminiChatModel` 会在发送请求前做校验：拒绝 `thinkingBudget`，`reasoningEffort` 只能是
+`low`、`medium`、`high`（`hydrogen` 和 `neon` 额外支持 `xhigh`）。超过 65536 的 `maxTokens`
+会被钳制为 65536，采样参数（`temperature`、`topP`、`topK`）会被忽略且不再发送。
+
 ## 服务端工具
 
 Gemini 内置工具由模型服务商执行，不会通过 AgentScope 本地 Toolkit 执行。使用显式 model

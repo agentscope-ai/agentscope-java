@@ -71,6 +71,13 @@ public class KimiMultiAgentFormatter extends OpenAIMultiAgentFormatter {
     }
 
     @Override
+    protected void applyMaxTokens(
+            OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
+        KimiFormatter.applyKimiMaxTokens(
+                request, resolveTokenLimitOptions(options, defaultOptions));
+    }
+
+    @Override
     public void applyToolChoice(OpenAIRequest request, ToolChoice toolChoice) {
         KimiFormatter.applyKimiToolChoice(request, toolChoice);
     }

@@ -21,6 +21,7 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelProvenance;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.extensions.model.openai.OpenAIClient;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
 import io.agentscope.extensions.model.openai.dto.OpenAITool;
@@ -29,6 +30,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,6 +49,26 @@ import org.slf4j.LoggerFactory;
 public class OpenAIChatFormatter extends OpenAIBaseFormatter {
 
     private static final Logger log = LoggerFactory.getLogger(OpenAIChatFormatter.class);
+
+    // OpenAI's model pages must document both Chat Completions and the "none" effort.
+    private static final Set<String> CHAT_MODELS_SUPPORTING_EFFORT_NONE =
+            Set.of(
+                    "gpt-5.1",
+                    "gpt-5.1-2025-11-13",
+                    "gpt-5.2",
+                    "gpt-5.2-2025-12-11",
+                    "gpt-5.4",
+                    "gpt-5.4-2026-03-05",
+                    "gpt-5.4-mini",
+                    "gpt-5.4-mini-2026-03-17",
+                    "gpt-5.4-nano",
+                    "gpt-5.4-nano-2026-03-17",
+                    "gpt-5.5",
+                    "gpt-5.5-2026-04-23",
+                    "gpt-5.6",
+                    "gpt-5.6-sol",
+                    "gpt-5.6-terra",
+                    "gpt-5.6-luna");
 
     public OpenAIChatFormatter() {
         super();
@@ -104,7 +126,13 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
         // Apply reasoning effort
         String reasoningEffort =
                 getOptionOrDefault(options, defaultOptions, GenerateOptions::getReasoningEffort);
-        if (reasoningEffort != null) {
+        Boolean includeThoughts =
+                getOptionOrDefault(options, defaultOptions, GenerateOptions::getIncludeThoughts);
+        if (Boolean.FALSE.equals(includeThoughts)
+                && supportsReasoningEffortNone(request.getModel())
+                && isOfficialChatEndpoint(options, defaultOptions)) {
+            request.setReasoningEffort("none");
+        } else if (reasoningEffort != null) {
             request.setReasoningEffort(reasoningEffort);
         }
         // Apply thinking budget
@@ -166,18 +194,58 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
 
     protected void applyMaxTokens(
             OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
-        Integer maxTokens =
-                getOptionOrDefault(options, defaultOptions, GenerateOptions::getMaxTokens);
-        if (maxTokens != null) {
-            request.setMaxTokens(maxTokens);
+        GenerateOptions limits = resolveTokenLimitOptions(options, defaultOptions);
+        if (limits == null) {
+            return;
         }
-
-        Integer maxCompletionTokens =
-                getOptionOrDefault(
-                        options, defaultOptions, GenerateOptions::getMaxCompletionTokens);
+        Integer maxTokens = limits.getMaxTokens();
+        Integer maxCompletionTokens = limits.getMaxCompletionTokens();
+        if (maxTokens != null) {
+            if (isOfficialChatEndpoint(options, defaultOptions)) {
+                if (maxCompletionTokens == null) {
+                    maxCompletionTokens = maxTokens;
+                }
+            } else {
+                request.setMaxTokens(maxTokens);
+            }
+        }
         if (maxCompletionTokens != null) {
             request.setMaxCompletionTokens(maxCompletionTokens);
         }
+    }
+
+    /** Selects the options supplying the token limit before applying provider field precedence. */
+    protected static GenerateOptions resolveTokenLimitOptions(
+            GenerateOptions options, GenerateOptions defaultOptions) {
+        return options != null
+                        && (options.getMaxTokens() != null
+                                || options.getMaxCompletionTokens() != null)
+                ? options
+                : defaultOptions;
+    }
+
+    /** Whether this formatter uses native options when targeting OpenAI Chat Completions. */
+    protected boolean usesOfficialChatOptions() {
+        return true;
+    }
+
+    private boolean isOfficialChatEndpoint(
+            GenerateOptions options, GenerateOptions defaultOptions) {
+        return usesOfficialChatOptions()
+                && OpenAIClient.isOfficialChatCompletionsEndpoint(
+                        getOptionOrDefault(options, defaultOptions, GenerateOptions::getBaseUrl),
+                        getOptionOrDefault(
+                                options, defaultOptions, GenerateOptions::getEndpointPath));
+    }
+
+    /**
+     * Whether the exact model ID supports {@code reasoning_effort="none"} in OpenAI Chat Completions.
+     *
+     * @param model the model name from the request (may be null)
+     * @return true for a verified model ID or snapshot
+     */
+    protected boolean supportsReasoningEffortNone(String model) {
+        return model != null && CHAT_MODELS_SUPPORTING_EFFORT_NONE.contains(model);
     }
 
     @Override
