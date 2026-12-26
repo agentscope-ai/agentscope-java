@@ -56,10 +56,28 @@ GitSkillRepository repo = new GitSkillRepository(
 
 ## Auth for private repos
 
-`GitSkillRepository` reuses system-level Git config; it doesn't manage credentials in Java:
+For a private HTTPS repository, pass a JGit `CredentialsProvider` to the constructor. This example reads a username and a token with read access to the repository from the environment.
 
-- **HTTPS**: uses the credential helper from `~/.gitconfig` (osxkeychain, libsecret, ...).
-- **SSH**: uses keys under `~/.ssh/` and `ssh-agent`.
+```java
+import io.agentscope.core.skill.repository.GitSkillRepository;
+import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
+
+var credentials = new UsernamePasswordCredentialsProvider(
+        System.getenv("GIT_USERNAME"), System.getenv("GIT_TOKEN"));
+GitSkillRepository repo = new GitSkillRepository(
+        "https://github.com/my-org/private-skills.git",
+        "main", null, null, true, null, credentials);
+try {
+    System.out.println(repo.getAllSkillNames());
+} finally {
+    repo.close();
+    credentials.clear();
+}
+```
+
+Clone, remote ref checks and pull use this provider for the configured repository URL. Use separate providers and checkout directories for different repositories. Keep tokens out of URLs because logs, repository metadata and the saved remote all include the URL. The application owns the provider and can clear it after its last use.
+
+Omit the provider to keep JGit's default authentication. SSH setup is unchanged.
 
 ```java
 // Private SSH repository

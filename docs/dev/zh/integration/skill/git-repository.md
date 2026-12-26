@@ -56,10 +56,28 @@ GitSkillRepository repo = new GitSkillRepository(
 
 ## 私有仓库的鉴权
 
-`GitSkillRepository` 复用系统级 Git 配置，不在 Java 侧管理凭证：
+访问私有 HTTPS 仓库时，可以在构造函数中传入 JGit 的 `CredentialsProvider`。下面的示例从环境变量读取用户名和访问令牌。令牌需要有该仓库的读取权限。
 
-- **HTTPS**：使用 `~/.gitconfig` 里的 credential helper（osxkeychain、libsecret 等）。
-- **SSH**：使用 `~/.ssh/` 下的密钥与 ssh-agent。
+```java
+import io.agentscope.core.skill.repository.GitSkillRepository;
+import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
+
+var credentials = new UsernamePasswordCredentialsProvider(
+        System.getenv("GIT_USERNAME"), System.getenv("GIT_TOKEN"));
+GitSkillRepository repo = new GitSkillRepository(
+        "https://github.com/my-org/private-skills.git",
+        "main", null, null, true, null, credentials);
+try {
+    System.out.println(repo.getAllSkillNames());
+} finally {
+    repo.close();
+    credentials.clear();
+}
+```
+
+克隆、检查远端引用和拉取更新时，都会对配置的仓库地址使用同一个凭据提供方。不同仓库应分别配置凭据和本地目录。仓库地址会出现在日志、仓库元数据和本地 Git 配置中，请勿把令牌写进地址。凭据由应用管理，在最后一次使用后清除。
+
+未传入凭据时，仍使用 JGit 的默认认证方式。SSH 的用法保持不变。
 
 ```java
 // SSH 私有仓库
