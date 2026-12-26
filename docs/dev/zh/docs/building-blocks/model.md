@@ -397,6 +397,82 @@ model.stream(
 
 实际开发中通常不需要直接调模型，而是通过 `ReActAgent` 调度；要直连模型做轻量调用时，推荐参考 `agentscope-examples/documentation/.../model/ModelRegistryExample.java`。
 
+#### DashScope 联网搜索来源
+
+通过 `enableSearch(true)` 开启联网搜索，并通过 `additionalBodyParam("search_options", searchOptions)` 传入 `DashScopeSearchOptions.builder().enableSource(true).build()` 请求返回来源：
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.extensions.model.dashscope.DashScopeChatModel;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeOutput;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeSearchOptions;
+import java.util.List;
+import java.util.Map;
+
+DashScopeSearchOptions searchOptions =
+        DashScopeSearchOptions.builder()
+                .enableSource(true)
+                .enableCitation(true)
+                .citationFormat("[ref_<number>]")
+                .build();
+
+DashScopeChatModel model =
+        DashScopeChatModel.builder()
+                .apiKey(System.getenv("DASHSCOPE_API_KEY"))
+                .modelName("qwen-plus")
+                .stream(true)
+                .enableSearch(true)
+                .defaultOptions(
+                        GenerateOptions.builder()
+                                .additionalBodyParam("search_options", searchOptions)
+                                .build())
+                .build();
+
+// 直接流式调用模型：必须检查每个分片，因为 search_info 可能单独出现在首包
+// （content 为空），后续正文或结束分片不会重复注入该键。
+model.stream(
+                List.of(new UserMessage("Summarize recent news with citations.")),
+                List.of(),
+                GenerateOptions.builder().build())
+        .doOnNext(chunk -> {
+            Map<String, Object> metadata = chunk.getMetadata();
+            if (metadata != null
+                    && metadata.containsKey(DashScopeOutput.SEARCH_INFO_METADATA_KEY)) {
+                String url = findSourceUrlByIndex(metadata, 7); // 对应 [ref_7]
+                System.out.println("Source [ref_7]: " + url);
+            }
+        })
+        .blockLast();
+
+@SuppressWarnings("unchecked")
+static String findSourceUrlByIndex(Map<String, Object> metadata, int citationIndex) {
+    Object raw = metadata.get(DashScopeOutput.SEARCH_INFO_METADATA_KEY);
+    if (!(raw instanceof Map<?, ?> searchInfo)) {
+        return null;
+    }
+    Object results = searchInfo.get("search_results");
+    if (!(results instanceof List<?> items)) {
+        return null;
+    }
+    for (Object item : items) {
+        if (item instanceof Map<?, ?> entry
+                && entry.get("index") instanceof Number num
+                && num.intValue() == citationIndex) {
+            return (String) entry.get("url");
+        }
+    }
+    return null;
+}
+```
+
+通过 Agent 调用时，直接从本轮最终 assistant 消息的元数据（`msg.getMetadata()`）中读取同一个 `DashScopeOutput.SEARCH_INFO_METADATA_KEY`（`"dashscope.search_info"`）即可。在单次 `DashScopeChatModel` 流式订阅内，合并以当前分片传入的 `search_info` 为底（避免旧快照的无关字段残留），同时在后续分片省略、`null` 或返回空数组 `[]` 时保留本流已获得的非空 `search_results` 和 `extra_tool_info`；新的非空列表会直接替换旧值，不会累加数组。开启模型重试时，每次 HTTP 尝试在首个有效内容前的 `search_info` 分片会暂存到收到首个有效内容或流正常结束时再按序释放（超时计时器仍随每个原始分片重置），失败或取消尝试中未释放的来源不会泄漏到重试后的结果。如果整轮只有来源而没有正文、思考或工具调用，仍遵循原有空响应规则，不会伪造 assistant 消息。绕过 `DashScopeChatModel` 直接调用 `formatter.parseResponse(...)` 时，拿到的是单包原始 `search_info`。
+
+- 请按每条结果的数值字段 `index` 匹配 `[ref_7]` 等引用标记，不要按数组下标读取。
+- 开启搜索并不保证模型一定执行搜索，也不保证服务端返回 `output.search_info`。字段缺失、`null` 或非对象时不会写入该元数据键；非流式响应或当前流尚无此前非空结果时，`{}` 和 `{"search_results":[]}` 等空结果会原样保留，已有非空结果时则遵循上述流式快照合并规则。
+- `search_info` 来自外部网页结果，在渲染或跳转前应先校验链接（例如限制允许的协议）。
+- 来源元数据不会写回后续提示词，也不会被后续无来源的轮次继承。
+
 ### 生成结构化输出
 
 Agent 层提供把模型输出绑定到 Java POJO 的便捷重载，由 `ReActAgent.call(msgs, structuredOutputClass, runtimeContext)` 暴露：

@@ -21,6 +21,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelException;
@@ -34,16 +35,23 @@ import io.agentscope.core.model.transport.HttpTransportFactory;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeOutput;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeRequest;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeResponse;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeSkill;
 import io.agentscope.extensions.model.dashscope.formatter.DashScopeChatFormatter;
 import io.agentscope.extensions.model.dashscope.formatter.DashScopeMultiAgentFormatter;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -69,6 +77,8 @@ import reactor.core.publisher.Flux;
 public class DashScopeChatModel extends ChatModelBase {
 
     private static final Logger log = LoggerFactory.getLogger(DashScopeChatModel.class);
+    private static final String SEARCH_RESULTS_KEY = "search_results";
+    private static final String EXTRA_TOOL_INFO_KEY = "extra_tool_info";
 
     private final String modelName;
     private final boolean stream;
@@ -316,6 +326,19 @@ public class DashScopeChatModel extends ChatModelBase {
 
         Flux<ChatResponse> responseFlux = streamWithHttpClient(messages, tools, options);
 
+        ExecutionConfig executionConfig =
+                GenerateOptions.mergeOptions(options, defaultOptions).getExecutionConfig();
+        if (stream && isRetryEnabled(executionConfig) && executionConfig.getTimeout() != null) {
+            // streamWithHttpClient already applied per-attempt timeout before source buffering;
+            // pass only retry settings to ModelUtils so timeout still resets on raw frames.
+            GenerateOptions retryOnlyOptions =
+                    GenerateOptions.builder()
+                            .executionConfig(withoutTimeout(executionConfig))
+                            .build();
+            return ModelUtils.applyTimeoutAndRetry(
+                    responseFlux, retryOnlyOptions, null, modelName, "dashscope");
+        }
+
         // Apply timeout and retry if configured
         return ModelUtils.applyTimeoutAndRetry(
                 responseFlux, options, defaultOptions, modelName, "dashscope");
@@ -391,13 +414,45 @@ public class DashScopeChatModel extends ChatModelBase {
             boolean skillActive =
                     DashScopeHttpClient.isSkillConfigured(
                             request, effectiveOptions.getAdditionalBodyParams());
-            return httpClient.stream(
-                            request,
-                            effectiveOptions.getAdditionalHeaders(),
-                            effectiveOptions.getAdditionalBodyParams(),
-                            effectiveOptions.getAdditionalQueryParams())
-                    .map(response -> formatter.parseResponse(response, start))
-                    .map(chatResponse -> annotateSkillOutput(chatResponse, skillActive));
+            ExecutionConfig executionConfig = effectiveOptions.getExecutionConfig();
+            boolean retryEnabled = isRetryEnabled(executionConfig);
+            Duration timeout = executionConfig != null ? executionConfig.getTimeout() : null;
+            return Flux.defer(
+                    () -> {
+                        AtomicReference<Map<String, Object>> latestSearchInfo =
+                                new AtomicReference<>();
+                        Flux<ChatResponse> attempt =
+                                httpClient.stream(
+                                                request,
+                                                effectiveOptions.getAdditionalHeaders(),
+                                                effectiveOptions.getAdditionalBodyParams(),
+                                                effectiveOptions.getAdditionalQueryParams())
+                                        .map(response -> formatter.parseResponse(response, start))
+                                        .map(
+                                                chatResponse ->
+                                                        mergeStreamSearchInfo(
+                                                                chatResponse, latestSearchInfo))
+                                        .map(
+                                                chatResponse ->
+                                                        annotateSkillOutput(
+                                                                chatResponse, skillActive));
+                        if (!retryEnabled) {
+                            return attempt;
+                        }
+                        if (timeout != null) {
+                            String message = "Model request timeout after " + timeout;
+                            attempt =
+                                    attempt.timeout(
+                                            timeout,
+                                            Flux.error(
+                                                    new ModelException(
+                                                            message,
+                                                            new TimeoutException(message),
+                                                            modelName,
+                                                            "dashscope")));
+                        }
+                        return deferPreContentFrames(attempt);
+                    });
         } else {
             // Non-streaming mode
             return Flux.defer(
@@ -441,6 +496,124 @@ public class DashScopeChatModel extends ChatModelBase {
         if (DashScopeHttpClient.isSkillConfigured(request, options.getAdditionalBodyParams())) {
             throw new IllegalStateException(DashScopeHttpClient.SKILL_STREAM_REQUIREMENT_MESSAGE);
         }
+    }
+
+    /**
+     * Merges streaming {@code dashscope.search_info} snapshots within a single subscription.
+     *
+     * <p>DashScope may emit {@code search_results} in an early packet and follow with packets
+     * carrying {@code search_results: []} alongside {@code extra_tool_info}. Using the incoming
+     * object as the base avoids carrying stale unknown fields across distinct snapshots, while
+     * preserving earlier non-empty {@code search_results} and {@code extra_tool_info} lists when
+     * later packets omit them or send null/empty lists.
+     *
+     * @param response the parsed response chunk
+     * @param latestSearchInfo per-subscription holder for the merged {@code search_info} object
+     * @return the response with merged search metadata, or unchanged when absent or non-object
+     */
+    private static ChatResponse mergeStreamSearchInfo(
+            ChatResponse response, AtomicReference<Map<String, Object>> latestSearchInfo) {
+        Map<String, Object> existingMetadata = response.getMetadata();
+        if (existingMetadata == null) {
+            return response;
+        }
+        Object rawSearchInfo = existingMetadata.get(DashScopeOutput.SEARCH_INFO_METADATA_KEY);
+        if (!(rawSearchInfo instanceof Map<?, ?> incomingRaw)) {
+            return response;
+        }
+
+        Map<String, Object> merged = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : incomingRaw.entrySet()) {
+            merged.put(String.valueOf(entry.getKey()), entry.getValue());
+        }
+
+        Map<String, Object> previous = latestSearchInfo.get();
+        if (previous == null) {
+            latestSearchInfo.set(merged);
+            return response;
+        }
+
+        preserveNonEmptyList(merged, previous, SEARCH_RESULTS_KEY);
+        preserveNonEmptyList(merged, previous, EXTRA_TOOL_INFO_KEY);
+        latestSearchInfo.set(merged);
+
+        Map<String, Object> metadata = new HashMap<>(existingMetadata);
+        metadata.put(DashScopeOutput.SEARCH_INFO_METADATA_KEY, merged);
+        return ChatResponse.builder()
+                .id(response.getId())
+                .content(response.getContent())
+                .usage(response.getUsage())
+                .metadata(metadata)
+                .finishReason(response.getFinishReason())
+                .build();
+    }
+
+    private static void preserveNonEmptyList(
+            Map<String, Object> merged, Map<String, Object> previous, String key) {
+        Object prevValue = previous.get(key);
+        if (!(prevValue instanceof List<?> prevList) || prevList.isEmpty()) {
+            return;
+        }
+        Object incomingValue = merged.get(key);
+        if (incomingValue == null || (incomingValue instanceof List<?> list && list.isEmpty())) {
+            merged.put(key, prevValue);
+        }
+    }
+
+    private static boolean isRetryEnabled(ExecutionConfig config) {
+        return config != null && config.getMaxAttempts() != null && config.getMaxAttempts() > 1;
+    }
+
+    private static ExecutionConfig withoutTimeout(ExecutionConfig config) {
+        return ExecutionConfig.builder()
+                .maxAttempts(config.getMaxAttempts())
+                .initialBackoff(config.getInitialBackoff())
+                .maxBackoff(config.getMaxBackoff())
+                .backoffMultiplier(config.getBackoffMultiplier())
+                .retryOn(config.getRetryOn())
+                .build();
+    }
+
+    /**
+     * Holds pre-content {@code search_info} frames of a single HTTP attempt until its first visible
+     * content block or normal completion, so a failed attempt that emitted only sources cannot leave
+     * metadata in downstream aggregators before {@code ModelUtils} resubscribes. Frames without
+     * {@code search_info} pass through unbuffered. Per-attempt timeout is applied upstream of this
+     * operator so raw frames still reset its timer. Once visible content is emitted, retry no longer
+     * runs and chunks flow through unbuffered.
+     */
+    private static Flux<ChatResponse> deferPreContentFrames(Flux<ChatResponse> attempt) {
+        return Flux.defer(
+                () -> {
+                    List<ChatResponse> pending = new ArrayList<>();
+                    AtomicBoolean released = new AtomicBoolean(false);
+                    Flux<ChatResponse> streaming =
+                            attempt.concatMapIterable(
+                                    chunk -> {
+                                        if (released.get()) {
+                                            return List.of(chunk);
+                                        }
+                                        List<ContentBlock> content = chunk.getContent();
+                                        if (content != null && !content.isEmpty()) {
+                                            released.set(true);
+                                            List<ChatResponse> drained =
+                                                    new ArrayList<>(pending.size() + 1);
+                                            drained.addAll(pending);
+                                            drained.add(chunk);
+                                            pending.clear();
+                                            return drained;
+                                        }
+                                        Map<String, Object> metadata = chunk.getMetadata();
+                                        if (metadata != null
+                                                && metadata.containsKey(
+                                                        DashScopeOutput.SEARCH_INFO_METADATA_KEY)) {
+                                            pending.add(chunk);
+                                            return List.of();
+                                        }
+                                        return List.of(chunk);
+                                    });
+                    return Flux.concat(streaming, Flux.defer(() -> Flux.fromIterable(pending)));
+                });
     }
 
     /**

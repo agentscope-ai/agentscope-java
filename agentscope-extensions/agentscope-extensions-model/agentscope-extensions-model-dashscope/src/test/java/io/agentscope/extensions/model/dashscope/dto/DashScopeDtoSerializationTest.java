@@ -544,4 +544,37 @@ class DashScopeDtoSerializationTest {
         assertNull(part.getMaxPixels());
         assertNull(part.getTotalPixels());
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testDashScopeOutputSearchInfoDeserialization() {
+        String json =
+                """
+                {
+                  "request_id": "r1",
+                  "output": {
+                    "search_info": {
+                      "search_results": [
+                        {"index": 7, "url": "https://example.org/a"},
+                        {"index": 2, "url": "https://example.org/b"}
+                      ],
+                      "extension": null
+                    }
+                  }
+                }
+                """;
+        DashScopeResponse response = jsonCodec.fromJson(json, DashScopeResponse.class);
+        Map<String, Object> searchInfo = (Map<String, Object>) response.getOutput().getSearchInfo();
+        assertTrue(searchInfo.containsKey("extension"));
+        assertNull(searchInfo.get("extension"));
+        List<Map<String, Object>> results =
+                (List<Map<String, Object>>) searchInfo.get("search_results");
+        assertEquals(List.of(7, 2), results.stream().map(item -> item.get("index")).toList());
+
+        DashScopeResponse nonObject =
+                jsonCodec.fromJson(
+                        "{\"request_id\":\"r2\",\"output\":{\"search_info\":\"raw\"}}",
+                        DashScopeResponse.class);
+        assertEquals("raw", nonObject.getOutput().getSearchInfo());
+    }
 }
