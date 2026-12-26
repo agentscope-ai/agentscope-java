@@ -93,12 +93,24 @@ public class ChatResponse {
     }
 
     /**
-     * Gets the reason the model stopped generating tokens.
+     * Gets the raw reason the model stopped generating tokens, as reported by the provider.
      *
      * @return the finish reason
      * */
     public String getFinishReason() {
         return finishReason;
+    }
+
+    /**
+     * Gets the normalized termination reason derived from the raw provider finish reason and
+     * response metadata.
+     *
+     * <p>Missing and unrecognized provider values normalize to {@link FinishedReason#COMPLETED}.
+     *
+     * @return the normalized finished reason; never {@code null}
+     */
+    public FinishedReason getFinishedReason() {
+        return FinishReasons.normalize(finishReason, metadata);
     }
 
     /**

@@ -26,6 +26,7 @@ import io.agentscope.core.agent.test.TestConstants;
 import io.agentscope.core.agent.test.TestUtils;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.ModelCallEndEvent;
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.HookEvent;
 import io.agentscope.core.hook.PostSummaryEvent;
@@ -41,6 +42,7 @@ import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
+import io.agentscope.core.model.FinishedReason;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
@@ -802,6 +804,7 @@ class ReActAgentSummarizingTest {
                                                                                 + " confirmation"
                                                                                 + " needed")
                                                                     .build()))
+                                            .finishReason("STOP_SEQUENCE")
                                             .build());
                         });
         Toolkit toolkit = new Toolkit();
@@ -857,12 +860,21 @@ class ReActAgentSummarizingTest {
             RunOutcome outcome;
             if (streaming) {
                 AgentRun<AgentEvent> run = agent.prepareRun(List.of(), ctx);
+                List<ModelCallEndEvent> ends = new java.util.ArrayList<>();
                 result =
                         run.stream()
+                                .doOnNext(
+                                        event -> {
+                                            if (event instanceof ModelCallEndEvent end)
+                                                ends.add(end);
+                                        })
                                 .ofType(AgentResultEvent.class)
                                 .map(AgentResultEvent::getResult)
                                 .single()
                                 .block(Duration.ofSeconds(10));
+                assertEquals(3, ends.size());
+                assertEquals("STOP_SEQUENCE", ends.get(2).getFinishReason());
+                assertEquals(FinishedReason.COMPLETED, ends.get(2).getFinishedReason());
                 outcome = run.outcome().block(Duration.ofSeconds(10));
             } else {
                 AgentRun<Msg> run = agent.prepareCall(List.of(), ctx);
