@@ -106,6 +106,30 @@ HarnessAgent.builder()
 
 框架自动构建的本地子 Agent 也继承父级 `disableWebTools()` 配置。默认工厂和按声明构建的工厂都会应用该设置，`general-purpose` 也不例外，因此委派任务不会重新启用父级关闭的 Web 工具。若任务需要联网，应在已授权的父级配置中解决限制，而不是通过子 Agent 绕过。
 
+### 让业务工具仅供子 Agent 使用
+
+如果查订单必须通过 `orders` 子 Agent，请在 `subagentFactory` 内为它创建独立的 `Toolkit`。不要在父 Agent 的工具集里注册 `OrderTools`。
+
+```java
+HarnessAgent parent = HarnessAgent.builder()
+        .name("orchestrator")
+        .model(model)
+        .subagentFactory("orders", "Checks the current order", name -> {
+            Toolkit childTools = new Toolkit();
+            childTools.registerTool(new OrderTools());
+            return ReActAgent.builder()
+                    .name(name)
+                    .model(model)
+                    .toolkit(childTools)
+                    .build();
+        })
+        .build();
+```
+
+父 Agent 调用 `agent_spawn` 并指定 `agent_id="orders"`，只有子 Agent 能调用 `lookup_order`。声明中的 `tools` 白名单仅筛选自动构建的子 Agent 从父级继承的工具，无法对父级隐藏已注册的工具。将同一工具注册为父级的未分组工具，或将它放进父级已激活的 [`EXTERNAL` 组](/dev/zh/docs/building-blocks/tool#自我管理-tool)，父级仍能直接调用它。
+
+离线运行 [SubagentToolExample.java](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/documentation/src/main/java/io/agentscope/examples/documentation2/harness/subagent/SubagentToolExample.java)，即可看到从父级委派查询到子级返回订单状态的完整流程。
+
 ### 内置 `general-purpose`
 
 不需要写声明文件，总是可用。它的角色是"通用兜底"——能力和主 agent 一致（同样的模型、工具、技能），共享主工作区。适合"主 agent 想隔离上下文跑一个子任务但又懒得专门写 spec"。

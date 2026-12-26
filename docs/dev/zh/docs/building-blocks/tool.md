@@ -23,7 +23,7 @@ toolkit.registerTool(new TodoTools());
 toolkit.registerTool(new MyCustomTools());
 ```
 
-只调用 `registerTool(Object)` 时，被注册对象上所有 `@Tool` 方法都进入特殊的 `"basic"` 组 —— 该组始终激活。追加 MCP 客户端、tool group 或 skill 即可拓展 agent 的能力 —— 见下文各节。
+仅通过 `registerTool(Object)` 注册的工具不属于任何组，默认处于激活状态。
 
 ## Java Tool
 
@@ -74,7 +74,7 @@ toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
 
 <Note>
 
-Toolkit 在出现额外 tool group 或 skill 时会自动注册 `reset_tools` meta tool 与 skill 查看器工具 `load_skill_through_path`，开发者无需手动实例化。详见 [自我管理 Tool](#自我管理-tool) 与 [Skill](#skill)。
+通过 `enableMetaTool(true)` 注册 `reset_equipped_tools`。工具组的激活方式见[自我管理 Tool](#自我管理-tool)，`load_skill_through_path` 的用法见 [Skill](#skill)。
 
 </Note>
 
@@ -605,79 +605,47 @@ ReActAgent agent =
                 .build();
 ```
 
-当 agent 通过 `load_skill_through_path` 加载名为 `data-analysis` 的 skill 时，`analysis-tools` group 自动激活，其中的 tool 立即可用。配合 `enableMetaTool(true)`，模型还可以通过 `reset_tools` 主动管理 tool group 的激活状态。
+当 agent 通过 `load_skill_through_path` 加载名为 `data-analysis` 的 skill 时，`analysis-tools` group 自动激活，其中的 tool 立即可用。配合 `enableMetaTool(true)`，模型还可以通过 `reset_equipped_tools` 主动管理 tool group 的激活状态。
 
 参考实现：`agentscope-examples/documentation/.../skill/SkillWithToolGroupExample.java`。
 
 ## 自我管理 Tool
 
-内置 **meta tool**（`reset_tools`）让 agent 在运行时自我管理哪些 tool group 处于激活状态，从而保持上下文聚焦 —— 只有与当前任务相关的 tool 暴露给模型。
+内置 **meta tool**（`reset_equipped_tools`）让 agent 在运行时自我管理哪些 tool group 处于激活状态，从而保持上下文聚焦 —— 只有与当前任务相关的 tool 暴露给模型。
 
 ### 定义 Tool Group
 
-`ToolGroup` 是带名称的 tool / MCP / skill 集合。把 group 注册到 `Toolkit` 后再用 builder 启用 meta tool：
+创建工具组时，第三个参数指定初始激活状态。注册工具时直接指定所属组。
 
 ```java
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.tool.Toolkit;
-import io.agentscope.core.tool.ToolGroup;
 import io.agentscope.core.tool.ToolGroupScope;
 
 Toolkit toolkit = new Toolkit();
-toolkit.registerTool(new BasicTools());
+toolkit.createToolGroup("database", "Database queries", false, ToolGroupScope.META);
+toolkit.registration().tool(new DatabaseTools()).group("database").apply();
 
-ToolGroup database =
-        ToolGroup.builder()
-                .name("database")
-                .description("Tools for database operations.")
-                .scope(ToolGroupScope.SESSION)
-                .active(false)
-                .build();
-database.addTool("db_query");
-database.addTool("db_migrate");
-toolkit.registerTool(new DatabaseTools());
-toolkit.registerToolGroup(database);
-
-ToolGroup deployment =
-        ToolGroup.builder()
-                .name("deployment")
-                .description("Tools for deploying services.")
-                .scope(ToolGroupScope.SESSION)
-                .active(false)
-                .build();
-deployment.addTool("deploy");
-deployment.addTool("rollback");
-toolkit.registerTool(new DeploymentTools());
-toolkit.registerToolGroup(deployment);
+toolkit.createToolGroup("deployment", "Deploy services", true, ToolGroupScope.EXTERNAL);
+toolkit.registration().tool(new DeploymentTools()).group("deployment").apply();
 
 ReActAgent agent =
         ReActAgent.builder()
                 .name("router")
+                .model(model)
                 .toolkit(toolkit)
                 .enableMetaTool(true)
                 .build();
 ```
 
-`ToolGroup` 接收名称、描述、作用域（`ToolGroupScope`）以及初始激活态。保留名 `"basic"` 由 `Toolkit#registerTool(Object)` 自动构成，且始终激活。
-
 ### 使用 Meta Tool
 
-只要存在至少一个非 basic 的 tool group，并通过 `enableMetaTool(true)` 打开开关，`Toolkit` 就会自动注册 `reset_tools` 并把其 schema 暴露给 agent。每个非 basic group 在 schema 中表示为一个布尔字段，agent 调用 meta tool 时声明期望的最终状态。
+`ToolGroupScope` 决定谁能控制工具组的激活状态。
 
-运行时行为：
+- `META` 允许模型调用 `reset_equipped_tools`。`to_activate` 数组会替换当前会话中已激活的 `META` 组列表。例如，`{"to_activate":["database"]}` 会激活数据库组，`{"to_activate":[]}` 会停用所有 `META` 组。
+- `EXTERNAL` 由应用代码控制。元工具看不到这个组，但**模型仍能看到组内已激活的工具**。在上例中，两次调用都不会停用部署工具。
 
-- `"basic"` 组中的 tool 始终暴露，meta tool 不会影响它们。
-- 每次调用 `reset_tools` 都会**整体覆盖**激活集合 —— 任何未显式置为 `true` 的非 basic group 都会被停用，无论之前的状态。
-- 对每个本次切换为激活的 group，其 description 与（若提供的）使用说明会被拼接进 meta tool 的返回值，告诉 agent 如何正确使用该组。
-- 未激活 group 中的 tool 不会出现在 agent 的工具 schema 中，从而把上下文留给当前激活的工具集。
-
-
-<Warning>
-
-Meta tool 的输入表示所有 group 的**最终状态**而非增量。任何未显式置为 `true` 的 group 都会被停用，无论之前的状态如何。
-
-</Warning>
-
+如果只想让[子 Agent](/dev/zh/docs/harness/subagent) 使用某个工具，请仅将它注册到子 Agent 的工具集。
 
 ## 延伸阅读
 
