@@ -4131,7 +4131,27 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             Object manifest = rc.get(key);
             rc.put(key, null);
             ModelCallStartEvent event = new ModelCallStartEvent(replyId);
-            return manifest == null ? event : event.withMetadataEntry("contextManifest", manifest);
+            if (manifest == null) return event;
+            event.withMetadataEntry("contextManifest", manifest);
+            // Scalar views of the manifest for observers that cannot reach the manifest type
+            // (core-side tracing middleware): they describe the prepared context, i.e. the
+            // post-compaction view the provider actually receives (#4269). withMetadataEntry
+            // mutates the event in place.
+            String tokensKey = ModelRequestPreparer.PREPARED_TOKENS_ATTRIBUTE_PREFIX + replyId;
+            Object tokens = rc.get(tokensKey);
+            rc.put(tokensKey, null);
+            if (tokens != null) event.withMetadataEntry("contextTokens", tokens);
+            String transformsKey =
+                    ModelRequestPreparer.PREPARED_TRANSFORMS_ATTRIBUTE_PREFIX + replyId;
+            Object transforms = rc.get(transformsKey);
+            rc.put(transformsKey, null);
+            if (transforms != null) event.withMetadataEntry("contextTransforms", transforms);
+            String validationKey =
+                    ModelRequestPreparer.PREPARED_VALIDATION_ATTRIBUTE_PREFIX + replyId;
+            Object validation = rc.get(validationKey);
+            rc.put(validationKey, null);
+            if (validation != null) event.withMetadataEntry("contextValidation", validation);
+            return event;
         }
 
         private static String soToolReminderText() {
@@ -6626,6 +6646,32 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     if (manifest != null)
                                                         start.withMetadataEntry(
                                                                 "contextManifest", manifest);
+                                                    // Scalar manifest view for core-side tracing
+                                                    // middleware (#4269).
+                                                    for (String prefix :
+                                                            new String[] {
+                                                                ModelRequestPreparer
+                                                                        .PREPARED_TOKENS_ATTRIBUTE_PREFIX,
+                                                                ModelRequestPreparer
+                                                                        .PREPARED_TRANSFORMS_ATTRIBUTE_PREFIX,
+                                                                ModelRequestPreparer
+                                                                        .PREPARED_VALIDATION_ATTRIBUTE_PREFIX
+                                                            }) {
+                                                        Object scalar = rc.get(prefix + callId);
+                                                        rc.put(prefix + callId, null);
+                                                        if (scalar == null) continue;
+                                                        String name =
+                                                                switch (prefix) {
+                                                                    case ModelRequestPreparer
+                                                                                    .PREPARED_TOKENS_ATTRIBUTE_PREFIX ->
+                                                                            "contextTokens";
+                                                                    case ModelRequestPreparer
+                                                                                    .PREPARED_TRANSFORMS_ATTRIBUTE_PREFIX ->
+                                                                            "contextTransforms";
+                                                                    default -> "contextValidation";
+                                                                };
+                                                        start.withMetadataEntry(name, scalar);
+                                                    }
                                                     events.accept(start);
                                                     return Flux.defer(
                                                                     () ->

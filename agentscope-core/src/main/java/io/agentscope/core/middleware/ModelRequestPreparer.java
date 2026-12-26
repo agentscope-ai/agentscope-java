@@ -29,6 +29,17 @@ public interface ModelRequestPreparer {
     String MANIFEST_ATTRIBUTE_PREFIX = "agentscope.model_request_manifest.";
     String BUILD_EVENT_NAME = "context_build";
 
+    /**
+     * Scalar views of the prepared request, stored next to the manifest so observers that cannot
+     * reach the manifest type (e.g. core-side tracing middleware) can still see the
+     * post-preparation context — the view the provider actually receives (#4269). The harness
+     * preparer writes them; {@code ModelCallStartEvent} carries them as metadata.
+     */
+    String PREPARED_TOKENS_ATTRIBUTE_PREFIX = "agentscope.prepared_context_tokens.";
+
+    String PREPARED_TRANSFORMS_ATTRIBUTE_PREFIX = "agentscope.prepared_context_transforms.";
+    String PREPARED_VALIDATION_ATTRIBUTE_PREFIX = "agentscope.prepared_context_validation.";
+
     /** Emit one independent build outcome, including rejection before any provider call. */
     default Mono<ModelCallInput> prepareObserved(
             Agent agent,
