@@ -49,12 +49,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
 /**
  * Middleware that performs conversation compaction before each LLM reasoning call.
@@ -174,19 +176,32 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                 window > 0
                         ? Math.max(1, window - config.getReserved())
                         : CompactionConfig.FALLBACK_TRIGGER_TOKENS;
-        return prepare(
-                        agent,
-                        ctx,
-                        new ModelCallInput(
-                                input.messages(), input.tools(), input.options(), executionModel),
-                        budget)
-                .flatMapMany(
-                        prepared ->
-                                next.apply(
-                                        new ReasoningInput(
-                                                prepared.messages(),
-                                                prepared.tools(),
-                                                prepared.options())));
+        return Flux.defer(
+                () -> {
+                    Sinks.Many<AgentEvent> compactionEvents =
+                            Sinks.many().unicast().onBackpressureBuffer();
+                    return prepare(
+                                    agent,
+                                    ctx,
+                                    new ModelCallInput(
+                                            input.messages(),
+                                            input.tools(),
+                                            input.options(),
+                                            executionModel),
+                                    budget,
+                                    compactionEvents::tryEmitNext)
+                            .flatMapMany(
+                                    prepared -> {
+                                        compactionEvents.tryEmitComplete();
+                                        return Flux.concat(
+                                                compactionEvents.asFlux(),
+                                                next.apply(
+                                                        new ReasoningInput(
+                                                                prepared.messages(),
+                                                                prepared.tools(),
+                                                                prepared.options())));
+                                    });
+                });
     }
 
     /**
@@ -361,12 +376,32 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     /** Compact at the final model boundary, using the actual request's conversation allowance. */
     public Mono<ModelCallInput> prepare(
             Agent agent, RuntimeContext ctx, ModelCallInput input, int conversationBudget) {
+        return prepare(agent, ctx, input, conversationBudget, null);
+    }
+
+    /**
+     * Same as {@link #prepare(Agent, RuntimeContext, ModelCallInput, int)}, additionally
+     * forwarding compaction lifecycle events ({@code COMPACTION_START} /
+     * {@code COMPACTION_END}) to {@code compactionEvents} when compaction actually runs.
+     */
+    public Mono<ModelCallInput> prepare(
+            Agent agent,
+            RuntimeContext ctx,
+            ModelCallInput input,
+            int conversationBudget,
+            Consumer<AgentEvent> compactionEvents) {
         return Mono.defer(
                 () -> {
                     AgentState state = RuntimeContext.resolveAgentState(ctx, agent);
                     List<Msg> original =
                             state == null ? List.of() : List.copyOf(state.contextMutable());
-                    return prepareCandidate(agent, ctx, input, conversationBudget, original)
+                    return prepareCandidate(
+                                    agent,
+                                    ctx,
+                                    input,
+                                    conversationBudget,
+                                    original,
+                                    compactionEvents)
                             .map(
                                     candidate -> {
                                         if (state != null
@@ -401,6 +436,25 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                 message -> TokenCounterUtil.calculateToken(List.of(message)));
     }
 
+    /** Same as the five-argument form, forwarding compaction lifecycle events. */
+    public Mono<Candidate> prepareCandidate(
+            Agent agent,
+            RuntimeContext ctx,
+            ModelCallInput input,
+            int conversationBudget,
+            List<Msg> canonical,
+            Consumer<AgentEvent> compactionEvents) {
+        return prepareCandidate(
+                agent,
+                ctx,
+                input,
+                conversationBudget,
+                canonical,
+                TokenCounterUtil::calculateToken,
+                message -> TokenCounterUtil.calculateToken(List.of(message)),
+                compactionEvents);
+    }
+
     /**
      * Prepares a candidate using the final request compiler's conversation token counter.
      * The counter excludes fixed inputs already deducted from {@code conversationBudget}.
@@ -415,6 +469,32 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             List<Msg> canonical,
             ToLongFunction<List<Msg>> tokenCounter,
             ToLongFunction<Msg> toolResultTokenCounter) {
+        return prepareCandidate(
+                agent,
+                ctx,
+                input,
+                conversationBudget,
+                canonical,
+                tokenCounter,
+                toolResultTokenCounter,
+                null);
+    }
+
+    /**
+     * Same as {@link #prepareCandidate(Agent, RuntimeContext, ModelCallInput, int, List,
+     * ToLongFunction, ToLongFunction)}, additionally forwarding compaction lifecycle events
+     * ({@code COMPACTION_START} / {@code COMPACTION_END}) to {@code compactionEvents} when
+     * compaction actually runs.
+     */
+    public Mono<Candidate> prepareCandidate(
+            Agent agent,
+            RuntimeContext ctx,
+            ModelCallInput input,
+            int conversationBudget,
+            List<Msg> canonical,
+            ToLongFunction<List<Msg>> tokenCounter,
+            ToLongFunction<Msg> toolResultTokenCounter,
+            Consumer<AgentEvent> compactionEvents) {
         return Mono.defer(
                 () -> {
                     RuntimeContext rc = ctx == null ? RuntimeContext.empty() : ctx;
@@ -486,7 +566,8 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             agent.getName(),
                                                             rc.getSessionId() == null
                                                                     ? "default"
-                                                                    : rc.getSessionId())
+                                                                    : rc.getSessionId(),
+                                                            compactionEvents)
                                                     .onErrorResume(
                                                             error -> {
                                                                 if (ExceptionUtils

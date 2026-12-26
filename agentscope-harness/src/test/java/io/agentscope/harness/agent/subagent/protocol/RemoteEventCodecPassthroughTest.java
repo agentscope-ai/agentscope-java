@@ -27,6 +27,8 @@ import io.agentscope.core.event.AgentEventType;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AgentStartEvent;
 import io.agentscope.core.event.AllToolsDeniedEvent;
+import io.agentscope.core.event.CompactionEndEvent;
+import io.agentscope.core.event.CompactionStartEvent;
 import io.agentscope.core.event.ConfirmResult;
 import io.agentscope.core.event.CustomEvent;
 import io.agentscope.core.event.DataBlockDeltaEvent;
@@ -167,6 +169,13 @@ class RemoteEventCodecPassthroughTest {
                 AgentEventType.HINT_BLOCK,
                 new HintBlockEvent("reply", "b4", "tool_output", "note"));
         events.put(AgentEventType.ALL_TOOLS_DENIED, new AllToolsDeniedEvent(List.of(toolUse)));
+        events.put(
+                AgentEventType.COMPACTION_START,
+                new CompactionStartEvent(
+                        CompactionStartEvent.TriggerReason.TOKEN_THRESHOLD, 1000, 1200, 12));
+        events.put(
+                AgentEventType.COMPACTION_END,
+                new CompactionEndEvent(CompactionEndEvent.Outcome.COMPACTED, 12, 4, 1200, 300));
         events.put(AgentEventType.CUSTOM, new CustomEvent("my_event", Map.of("k", "v")));
         return events;
     }

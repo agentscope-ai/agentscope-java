@@ -365,6 +365,25 @@ sequenceDiagram
     |------|------|------|
     | `getDeniedToolCalls()` | `List<ToolUseBlock>` | 被拒绝的工具调用列表 |
 
+    **CompactionStartEvent** — Harness 的 `CompactionMiddleware` 在真正开始会话压缩前（已触发阈值且存在安全切分点）发出，必定与一个 `CompactionEndEvent` 配对。用于让界面在摘要调用期间展示压缩进度，而不是看起来卡住。
+
+    | 方法 | 类型 | 说明 |
+    |------|------|------|
+    | `getTriggerReason()` | `TriggerReason` | 触发的阈值维度：`TOKEN_THRESHOLD` 或 `MESSAGE_THRESHOLD` |
+    | `getThresholdValue()` | `int` | 该维度配置的上限（token 数或消息数） |
+    | `getEstimatedTokens()` | `int` | 触发时估算的会话 token 数 |
+    | `getMessageCount()` | `int` | 触发时的会话消息数 |
+
+    **CompactionEndEvent** — 由 `CompactionStartEvent` 发起的压缩完成或失败时发出。`outcome` 为 `FAILED` 时，消息数和 token 数与压缩前相同，agent 继续使用原始会话。
+
+    | 方法 | 类型 | 说明 |
+    |------|------|------|
+    | `getOutcome()` | `Outcome` | `COMPACTED` 或 `FAILED` |
+    | `getOriginalMessageCount()` | `int` | 压缩前的会话消息数 |
+    | `getCompactedMessageCount()` | `int` | 压缩后的会话消息数 |
+    | `getBeforeTokens()` | `int` | 压缩前估算的 token 数 |
+    | `getAfterTokens()` | `int` | 压缩后估算的 token 数 |
+
 </Accordion>
 
 

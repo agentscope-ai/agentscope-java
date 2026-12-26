@@ -16,6 +16,10 @@
 package io.agentscope.harness.agent.memory.compaction;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.CompactionEndEvent;
+import io.agentscope.core.event.CompactionStartEvent;
+import io.agentscope.core.event.CompactionStartEvent.TriggerReason;
 import io.agentscope.core.formatter.DocumentReferenceRenderer;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.JournalException;
@@ -46,6 +50,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -152,6 +157,26 @@ public class ConversationCompactor {
             CompactionConfig config,
             String agentId,
             String sessionId) {
+        return compactIfNeeded(rc, conversationMessages, config, agentId, sessionId, null);
+    }
+
+    /**
+     * Same as {@link #compactIfNeeded(RuntimeContext, List, CompactionConfig, String, String)},
+     * additionally reporting the compaction lifecycle to {@code events}: a
+     * {@link CompactionStartEvent} is emitted right before compaction work (pruning, memory
+     * flush, summarization) begins, followed by a matching {@link CompactionEndEvent} when the
+     * work completes or fails. Neither event is emitted when the trigger is not crossed or no
+     * compaction work would run.
+     *
+     * @param events optional sink for lifecycle events; {@code null} disables reporting
+     */
+    public Mono<Optional<List<Msg>>> compactIfNeeded(
+            RuntimeContext rc,
+            List<Msg> conversationMessages,
+            CompactionConfig config,
+            String agentId,
+            String sessionId,
+            Consumer<AgentEvent> events) {
         var recorder = InvocationRecorder.from(rc);
         int beforeMsgCount = conversationMessages == null ? 0 : conversationMessages.size();
         long beforeTokenCount = tokenCounter.applyAsLong(conversationMessages);
@@ -160,7 +185,7 @@ public class ConversationCompactor {
                         && !conversationMessages.isEmpty()
                         && shouldCompact(conversationMessages, beforeTokenCount, config);
         if (recorder == null || !triggered)
-            return compactCandidate(rc, conversationMessages, config, agentId, sessionId);
+            return compactCandidate(rc, conversationMessages, config, agentId, sessionId, events);
         String id = UUID.randomUUID().toString();
         return Mono.usingWhen(
                 recorder.record(
@@ -168,7 +193,13 @@ public class ConversationCompactor {
                                 Map.of("compactionId", id, "inputMessages", conversationMessages))
                         .thenReturn(new CompactionExecution(id)),
                 execution ->
-                        compactCandidate(rc, conversationMessages, config, agentId, sessionId)
+                        compactCandidate(
+                                        rc,
+                                        conversationMessages,
+                                        config,
+                                        agentId,
+                                        sessionId,
+                                        events)
                                 .doOnSuccess(execution.result::set),
                 execution ->
                         recorder.record(
@@ -241,7 +272,8 @@ public class ConversationCompactor {
             List<Msg> conversationMessages,
             CompactionConfig config,
             String agentId,
-            String sessionId) {
+            String sessionId,
+            Consumer<AgentEvent> events) {
 
         if (conversationMessages == null || conversationMessages.isEmpty()) {
             return Mono.just(Optional.empty());
@@ -275,9 +307,10 @@ public class ConversationCompactor {
                                                     conversationMessages,
                                                     config,
                                                     agentId,
-                                                    sessionId));
+                                                    sessionId,
+                                                    events));
         }
-        return compactStandard(rc, conversationMessages, config, agentId, sessionId);
+        return compactStandard(rc, conversationMessages, config, agentId, sessionId, events);
     }
 
     private Mono<Optional<List<Msg>>> compactStandard(
@@ -285,7 +318,8 @@ public class ConversationCompactor {
             List<Msg> conversationMessages,
             CompactionConfig config,
             String agentId,
-            String sessionId) {
+            String sessionId,
+            Consumer<AgentEvent> events) {
         // Step 1a: Lightweight arg truncation (non-LLM).
         // Step 1b: Aggregate tool-result pruning (non-LLM).
         List<Msg> messages =
@@ -359,6 +393,21 @@ public class ConversationCompactor {
                                 + JsonUtils.getJsonCodec().toJson(rc.getThreadId())
                                 + ")";
 
+        final CompactionEventEmitter emitter;
+        if (events == null) {
+            emitter = null;
+        } else {
+            TriggerReason reason = detectTriggerReason(messages, totalTokens, config);
+            int thresholdValue =
+                    reason == TriggerReason.MESSAGE_THRESHOLD
+                            ? config.getTriggerMessages()
+                            : config.getTriggerTokens();
+            emitter =
+                    new CompactionEventEmitter(events, messages.size(), totalTokens, tokenCounter);
+            emitter.started(
+                    reason == null ? TriggerReason.TOKEN_THRESHOLD : reason, thresholdValue);
+        }
+
         // Step 4: LLM summarization of prior summaries plus the newly compacted prefix. Only a
         // complete summary whose full candidate actually shrinks the conversation may replace
         // history; anything else keeps the lightweight reductions alone.
@@ -410,6 +459,18 @@ public class ConversationCompactor {
                                     tail.size(),
                                     compacted.size());
                             return Optional.of(compacted);
+                        })
+                .doOnSuccess(
+                        result -> {
+                            if (emitter != null) {
+                                emitter.completed(result.orElse(conversationMessages));
+                            }
+                        })
+                .doOnError(
+                        error -> {
+                            if (emitter != null) {
+                                emitter.failed();
+                            }
                         });
     }
 
@@ -418,27 +479,89 @@ public class ConversationCompactor {
         return messages.equals(original) ? Optional.empty() : Optional.of(messages);
     }
 
+    /**
+     * Emits one balanced {@link CompactionStartEvent}/{@link CompactionEndEvent} pair for a
+     * single compaction run, using the compactor's token counter so reported numbers agree with
+     * the trigger math.
+     */
+    private static final class CompactionEventEmitter {
+        private final Consumer<AgentEvent> sink;
+        private final int messageCount;
+        private final long tokenCount;
+        private final ToLongFunction<List<Msg>> tokenCounter;
+
+        private CompactionEventEmitter(
+                Consumer<AgentEvent> sink,
+                int messageCount,
+                long tokenCount,
+                ToLongFunction<List<Msg>> tokenCounter) {
+            this.sink = sink;
+            this.messageCount = messageCount;
+            this.tokenCount = tokenCount;
+            this.tokenCounter = tokenCounter;
+        }
+
+        void started(TriggerReason reason, int thresholdValue) {
+            sink.accept(
+                    new CompactionStartEvent(
+                            reason, thresholdValue, saturate(tokenCount), messageCount));
+        }
+
+        void completed(List<Msg> afterMessages) {
+            sink.accept(
+                    new CompactionEndEvent(
+                            CompactionEndEvent.Outcome.COMPACTED,
+                            messageCount,
+                            afterMessages.size(),
+                            saturate(tokenCount),
+                            saturate(tokenCounter.applyAsLong(afterMessages))));
+        }
+
+        void failed() {
+            sink.accept(
+                    new CompactionEndEvent(
+                            CompactionEndEvent.Outcome.FAILED,
+                            messageCount,
+                            messageCount,
+                            saturate(tokenCount),
+                            saturate(tokenCount)));
+        }
+
+        private static int saturate(long value) {
+            return (int) Math.max(0, Math.min(Integer.MAX_VALUE, value));
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Trigger logic
     // -------------------------------------------------------------------------
 
     private static boolean shouldCompact(
             List<Msg> messages, long totalTokens, CompactionConfig config) {
+        return detectTriggerReason(messages, totalTokens, config) != null;
+    }
+
+    /**
+     * Returns which threshold caused the trigger, or {@code null} when neither dimension is
+     * crossed. Message count wins when both cross simultaneously.
+     */
+    private static TriggerReason detectTriggerReason(
+            List<Msg> messages, long totalTokens, CompactionConfig config) {
         if (config.getTriggerMessages() > 0 && messages.size() >= config.getTriggerMessages()) {
             log.debug(
                     "Compaction trigger: message count {} >= {}",
                     messages.size(),
                     config.getTriggerMessages());
-            return true;
+            return TriggerReason.MESSAGE_THRESHOLD;
         }
         if (config.getTriggerTokens() > 0 && totalTokens >= config.getTriggerTokens()) {
             log.debug(
                     "Compaction trigger: token count {} >= {}",
                     totalTokens,
                     config.getTriggerTokens());
-            return true;
+            return TriggerReason.TOKEN_THRESHOLD;
         }
-        return false;
+        return null;
     }
 
     // -------------------------------------------------------------------------
