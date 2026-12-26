@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.skill.curator.SkillUsageRecord.State;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -113,5 +114,45 @@ class SkillUsageStoreBaseStoreTest {
                 1000,
                 SkillUsageStore.baseStore(stale).load().size(),
                 "the walk returns the delivered page and stops instead of looping");
+    }
+
+    @Test
+    void loadAll_shortPageWithMalformedRecordStillWalks() {
+        // A backend that returns one item per page must not stall on a
+        // malformed record: the walk tracks the keys the backend returned,
+        // so a page of undecodable entries still advances and the valid
+        // record on the next page loads (#5192).
+        io.agentscope.harness.agent.filesystem.remote.store.BaseStore paged =
+                org.mockito.Mockito.mock(
+                        io.agentscope.harness.agent.filesystem.remote.store.BaseStore.class);
+        InMemoryStore store = new InMemoryStore();
+        SkillUsageStore writer = SkillUsageStore.baseStore(store);
+        writer.markAgentDraft("good", "session-1");
+
+        var malformed =
+                new io.agentscope.harness.agent.filesystem.remote.store.StoreItem(
+                        "bad", java.util.Map.of("state", 12345), 1L);
+        var good =
+                store.search(List.of("skills", "usage"), 10, 0).stream()
+                        .filter(item -> "good".equals(item.key()))
+                        .findFirst()
+                        .orElseThrow();
+        var pages = List.of(List.of(malformed), List.of(good), List.<StoreItem>of());
+        var pagesSeen = new int[] {0};
+        org.mockito.Mockito.when(
+                        paged.search(
+                                org.mockito.ArgumentMatchers.anyList(),
+                                org.mockito.ArgumentMatchers.anyInt(),
+                                org.mockito.ArgumentMatchers.anyInt()))
+                .thenAnswer(
+                        inv -> {
+                            int index = Math.min(pagesSeen[0]++, pages.size() - 1);
+                            return pages.get(index);
+                        });
+
+        var loaded = SkillUsageStore.baseStore(paged).load();
+
+        assertEquals(java.util.Set.of("good"), loaded.keySet());
+        assertEquals("session-1", loaded.get("good").sourceSessionId());
     }
 }
