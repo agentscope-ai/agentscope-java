@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.dashscope;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.agentscope.core.Version;
+import io.agentscope.core.model.ModelHttpException;
 import io.agentscope.core.model.transport.HttpRequest;
 import io.agentscope.core.model.transport.HttpResponse;
 import io.agentscope.core.model.transport.HttpTransport;
@@ -982,7 +983,8 @@ public class DashScopeHttpClient {
     /**
      * Exception thrown when DashScope HTTP operations fail.
      */
-    public static class DashScopeHttpException extends RuntimeException {
+    public static class DashScopeHttpException extends RuntimeException
+            implements ModelHttpException {
         private final Integer statusCode;
         private final String errorCode;
         private final String responseBody;
@@ -1010,11 +1012,65 @@ public class DashScopeHttpClient {
 
         public DashScopeHttpException(String message, String errorCode, String responseBody) {
             super(message);
-            this.statusCode = null;
+            this.statusCode = statusCodeForErrorCode(errorCode);
             this.errorCode = errorCode;
             this.responseBody = responseBody;
         }
 
+        public DashScopeHttpException(
+                String message, Integer statusCode, String errorCode, String responseBody) {
+            super(message);
+            this.statusCode = statusCode;
+            this.errorCode = errorCode;
+            this.responseBody = responseBody;
+        }
+
+        /**
+         * Derives an HTTP status from a DashScope API error code delivered in a 200 response
+         * body, so retry classification sees the same 429/5xx signal as on the transport path.
+         * Content-inspection blocks map to 400: they must never be retried as transient errors.
+         * Unknown codes stay {@code null} (not retryable by default).
+         */
+        private static Integer statusCodeForErrorCode(String errorCode) {
+            if (errorCode == null || errorCode.isBlank()) {
+                return null;
+            }
+            String code = errorCode.trim();
+            try {
+                int parsed = Integer.parseInt(code);
+                if (parsed >= 400 && parsed <= 599) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                // Non-numeric provider code; fall through to the name-based mapping.
+            }
+            String normalized = code.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z]", "");
+            if (normalized.contains("datainspection")
+                    || normalized.contains("contentfilter")
+                    || normalized.contains("inappropriatecontent")) {
+                return 400;
+            }
+            if (normalized.contains("throttl")
+                    || normalized.contains("ratelimit")
+                    || normalized.contains("toomanyrequests")
+                    || normalized.contains("quotaexceeded")) {
+                return 429;
+            }
+            if (normalized.contains("invalidapikey")
+                    || normalized.contains("unauthorized")
+                    || normalized.contains("authentication")) {
+                return 401;
+            }
+            if (normalized.contains("internalerror")
+                    || normalized.contains("servererror")
+                    || normalized.contains("serviceunavailable")
+                    || normalized.contains("systemerror")) {
+                return 503;
+            }
+            return null;
+        }
+
+        @Override
         public Integer getStatusCode() {
             return statusCode;
         }
