@@ -637,7 +637,8 @@ public class ConversationCompactor {
      * Summarizes the prefix and validates the output can replace history.
      *
      * <p>The summary is rejected when the model emitted tool calls, stopped at an output-token
-     * limit, or produced no text. A missing or unrecognized finish reason is accepted so
+     * limit, reported an incomplete or content-filtered response, or produced no text. A missing
+     * or unrecognized finish reason is accepted so
      * providers that do not report one keep working. Rejection yields {@code Optional.empty()}
      * rather than an error, so already-successful lightweight reductions still apply.
      */
@@ -691,6 +692,12 @@ public class ConversationCompactor {
         Optional<String> toValidatedSummary() {
             if (FinishReasons.indicatesOutputLimit(finishReason, finishMetadata)) {
                 log.warn("Rejected summary: output stopped at the provider token limit");
+                return Optional.empty();
+            }
+            if ("incomplete".equalsIgnoreCase(finishReason)
+                    || "content_filter".equalsIgnoreCase(finishReason)) {
+                log.warn(
+                        "Rejected summary: provider reported incomplete output ({})", finishReason);
                 return Optional.empty();
             }
             if (sawToolUse) {
