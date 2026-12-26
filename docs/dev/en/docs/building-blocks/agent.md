@@ -305,6 +305,35 @@ Run managers own lookup, authorization and terminal cleanup. The Agent does not 
 
 </Accordion>
 
+## Error Classification
+
+`agentscope-core` provides a provider-agnostic reply error classification API in `io.agentscope.core.exception`: `ErrorClassifier`, `ErrorType`, `ErrorInfo`, and the audience exception base classes `DeveloperOrientedException` and `AgentOrientedException`. When model resolution or the internal `ReActAgent` reply lifecycle fails, `streamEvents()` emits an `AgentEndEvent` with `ReplyFinishedReason.ERROR` and a sanitized `ErrorInfo` before propagating the original exception. Both `call()` and `streamEvents()` signal the failure through `onError`. Neither returns a synthetic reply message.
+
+An exception thrown by an outer `onAgent` middleware can reach `onError` without an `AgentEndEvent`. Always handle `onError` so you can release resources and update the UI when an error occurs.
+
+If model resolution, initial state loading, or `onAgentStateReady` fails, the classifier preserves recognized error types and uses `SETUP` for unrecognized errors. During reply execution the fallback is `UNKNOWN`. You can also classify exceptions directly.
+
+```java
+import io.agentscope.core.exception.ErrorClassifier;
+import io.agentscope.core.exception.ErrorInfo;
+import io.agentscope.core.exception.ErrorType;
+
+// Classify a failure during a reply (unclassified errors fall back to UNKNOWN)
+ErrorInfo replyError = ErrorClassifier.classify(throwable);
+
+// Classify a failure before the reply starts (unclassified errors fall back to SETUP)
+ErrorInfo setupError = ErrorClassifier.classifySetup(throwable);
+
+if (replyError.type() == ErrorType.RATE_LIMIT) {
+    // Branch or localize off the stable enum / JSON key ("rate_limit")
+}
+```
+
+- **Stable `ErrorType` keys (lowercase JSON values)**: `AUTHENTICATION` (`authentication`, 401), `PERMISSION` (`permission`, 403), `RATE_LIMIT` (`rate_limit`, 429), `INVALID_REQUEST` (`invalid_request`, 400/404/422/other 4xx), `UPSTREAM` (`upstream`, 5xx), `CONNECTION` (`connection`, network/timeout/transport failures without an HTTP status), `INTERNAL` (`internal`, `DeveloperOrientedException`), `SETUP` (`setup`, unclassified pre-reply failures via `classifySetup`), and `UNKNOWN` (`unknown`, fallback).
+- **Cause-chain inspection without provider SDK imports**: `ErrorClassifier` looks for HTTP status codes (`400`–`599`) and transport failures while guarding against cycles. It treats members of `CompositeAgentException` and Reactor multiple errors as primary causes. A suppressed cleanup failure is considered only if the primary causes cannot be classified.
+- **Sanitized UI messages vs. raw exceptions**: `ErrorClassifier.classify(...)` and `ErrorClassifier.classifySetup(...)` always populate `ErrorInfo.message()` with fixed generic text per `ErrorType` so credentials, internal URLs, and stack details never leak from raw `Throwable.getMessage()`. Constructing `new ErrorInfo(type, message)` directly stores the caller-supplied string as-is and does not sanitize arbitrary text.
+- **Audience exception bases**: Extend `DeveloperOrientedException` for framework or contract errors intended for developers (classified as `INTERNAL` when no HTTP status or connection cause takes precedence), and `AgentOrientedException` for runtime errors intended to be surfaced back to the agent loop (orthogonal to `ToolErrorKind`).
+
 ## Interrupt
 
 The following applies to `call` / `streamEvents`. Locate the running Agent instance or AgentRun to interrupt that invocation, and release owned resources after it ends. Durable task cancellation targets `DurableTurn.cancel(requestId)`; interrupting one native invocation does not cancel the persistent task.

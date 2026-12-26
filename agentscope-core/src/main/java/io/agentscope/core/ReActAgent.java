@@ -63,6 +63,7 @@ import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.event.ToolResultStartEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
 import io.agentscope.core.event.UserConfirmResultEvent;
+import io.agentscope.core.exception.ErrorClassifier;
 import io.agentscope.core.formatter.JsonSchema;
 import io.agentscope.core.formatter.ResponseFormat;
 import io.agentscope.core.hook.Hook;
@@ -92,6 +93,7 @@ import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ReplyFinishedReason;
 import io.agentscope.core.message.SystemMessage;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
@@ -782,11 +784,19 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         if (ExceptionUtils.containsInterruptedException(callFailure)) {
             return Mono.error(callFailure);
         }
-        // A failed call ends its turn; a host pause is a suspension and keeps it.
-        if (!(callFailure instanceof AgentExecutionHost.Paused)) {
-            scope.state.setFinalAnswerRetry(null);
-        }
-        return saveStateToSession(scope)
+        return Mono.defer(
+                        () -> {
+                            // A host pause keeps the turn and its pending tools for recovery.
+                            if (!(callFailure instanceof AgentExecutionHost.Paused)) {
+                                scope.state.setFinalAnswerRetry(null);
+                                // A failed journal/observer write can leave executed tools awaiting
+                                // recovery.
+                                if (!scope.toolRecoveryRequired && canReconcileTools(callFailure)) {
+                                    scope.synthesizeErrorResultsForPendingToolCalls(true);
+                                }
+                            }
+                            return saveStateToSession(scope);
+                        })
                 .onErrorResume(
                         saveFailure -> {
                             if (saveFailure != callFailure) {
@@ -1024,8 +1034,24 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return slotKey(rc);
     }
 
+    private static final Object SETUP_FAILURE_KEY = new Object();
+
     @Override
     protected Mono<Object> acquireCallExecution(
+            List<Msg> msgs, RuntimeContext rc, RunControl control) {
+        return prepareCallExecution(msgs, rc, control)
+                .doOnEach(
+                        signal -> {
+                            if (signal.isOnError()) {
+                                AtomicBoolean failed =
+                                        signal.getContextView()
+                                                .getOrDefault(SETUP_FAILURE_KEY, null);
+                                if (failed != null) failed.set(true);
+                            }
+                        });
+    }
+
+    private Mono<Object> prepareCallExecution(
             List<Msg> msgs, RuntimeContext rc, RunControl control) {
         if (threadJournalStore == null || !journalEnabled) {
             if (rc != null && rc.get(ModelInvocation.class) != null)
@@ -1692,22 +1718,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     }
                     Flux<AgentEvent> events =
                             resolveModelAtEntry(
-                                    effective,
-                                    buildIdentifiedAgentStream(msgs, effective, doCallFn)
-                                            .doOnNext(
-                                                    event -> {
-                                                        if (event.getSource() == null
-                                                                || event.getSource().isBlank())
-                                                            event.withExecution(identity);
-                                                    })
-                                            .doOnEach(
-                                                    signal -> {
-                                                        if (signal.isOnComplete()
-                                                                || signal.isOnError())
-                                                            source.setAgentState(
-                                                                    effective.getAgentState());
-                                                    })
-                                            .contextWrite(control::attach));
+                                            effective,
+                                            buildIdentifiedAgentStream(msgs, effective, doCallFn))
+                                    .doOnNext(
+                                            event -> {
+                                                if (event.getSource() == null
+                                                        || event.getSource().isBlank())
+                                                    event.withExecution(identity);
+                                            })
+                                    .doOnEach(
+                                            signal -> {
+                                                if (signal.isOnComplete() || signal.isOnError())
+                                                    source.setAgentState(effective.getAgentState());
+                                            })
+                                    .contextWrite(control::attach);
                     if (inherited != null) return events;
                     return events.doOnComplete(() -> control.finish(AgentRun.Status.COMPLETED))
                             .doOnError(error -> control.finish(AgentRun.Status.FAILED))
@@ -1730,21 +1754,71 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
         return Mono.fromCallable(() -> getModel(effective))
                 .subscribeOn(ModelSchedulers.requests())
-                .thenMany(events);
+                // Map only resolution errors; the subscribed reply owns its own terminal event.
+                .flatMapMany(
+                        model -> events,
+                        error -> {
+                            AgentStartEvent start = newReplyStart(effective);
+                            return Flux.<AgentEvent>just(
+                                            start, failureEvent(start.getReplyId(), error, true))
+                                    .concatWith(Flux.error(error));
+                        },
+                        Flux::empty);
+    }
+
+    private AgentStartEvent newReplyStart(RuntimeContext context) {
+        return new AgentStartEvent(
+                threadKey(context).sessionId(),
+                UUID.randomUUID().toString().replace("-", ""),
+                getName());
+    }
+
+    private static void completeInvocation(FluxSink<AgentEvent> sink, String replyId, Msg result) {
+        if (result == null) {
+            sink.next(new AgentEndEvent(replyId));
+        } else {
+            sink.next(new AgentResultEvent(result));
+            sink.next(
+                    AgentEndEvent.forReply(replyId, result.getFinishedReason(), result.getError()));
+        }
+        sink.complete();
+    }
+
+    private void failInvocation(
+            FluxSink<AgentEvent> sink, String replyId, Throwable error, boolean setup) {
+        if (sink.isCancelled()) return;
+        // RunControl can signal cancellation before it reaches the sink.
+        RunControl control = RunControl.current(sink.contextView(), getAgentId());
+        if (control == null || control.status() != AgentRun.Status.CANCELLED) {
+            sink.next(failureEvent(replyId, error, setup));
+        }
+        sink.error(error);
+    }
+
+    private static boolean canReconcileTools(Throwable failure) {
+        return !(failure instanceof AgentExecutionHost.Paused)
+                && !ExceptionUtils.containsInterruptedException(failure)
+                && !JournalException.causedBy(failure)
+                && !ActionObservationException.causedBy(failure);
+    }
+
+    private static AgentEndEvent failureEvent(String replyId, Throwable error, boolean setup) {
+        return AgentEndEvent.forReply(
+                replyId,
+                ReplyFinishedReason.ERROR,
+                setup ? ErrorClassifier.classifySetup(error) : ErrorClassifier.classify(error));
     }
 
     private Flux<AgentEvent> buildIdentifiedAgentStream(
             List<Msg> msgs, RuntimeContext context, Function<List<Msg>, Mono<Msg>> doCallFn) {
-        String replyId = UUID.randomUUID().toString().replace("-", "");
         Function<AgentInput, Flux<AgentEvent>> core =
                 input ->
                         Flux.<AgentEvent>create(
                                 sink -> {
-                                    sink.next(
-                                            new AgentStartEvent(
-                                                    threadKey(context).sessionId(),
-                                                    replyId,
-                                                    getName()));
+                                    // onAgent can resubscribe within the same run.
+                                    AgentStartEvent start = newReplyStart(context);
+                                    String replyId = start.getReplyId();
+                                    sink.next(start);
                                     reactor.util.context.Context subscriberCtx =
                                             reactor.util.context.Context.of(sink.contextView());
 
@@ -1766,6 +1840,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     // filtered out by callInternal before reaching the caller.
                                     boolean isSubagentBusPath =
                                             subscriberCtx.hasKey(SubagentEventBus.CONTEXT_KEY);
+                                    // State acquisition runs after AgentStartEvent and may switch
+                                    // schedulers.
+                                    AtomicBoolean setupFailure = new AtomicBoolean();
                                     Disposable lifecycleDisposable =
                                             lifecycle
                                                     .contextWrite(c -> c.put(EVENT_SINK_KEY, sink))
@@ -1779,19 +1856,23 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                                     (AgentEventEmitter)
                                                                                             sink
                                                                                                     ::next))
-                                                    .doFinally(
-                                                            signal -> {
-                                                                sink.next(
-                                                                        new AgentEndEvent(replyId));
-                                                                sink.complete();
-                                                            })
-                                                    .contextWrite(subscriberCtx)
+                                                    .contextWrite(
+                                                            subscriberCtx.put(
+                                                                    SETUP_FAILURE_KEY,
+                                                                    setupFailure))
+                                                    .singleOptional()
                                                     .subscribe(
-                                                            finalMsg ->
-                                                                    sink.next(
-                                                                            new AgentResultEvent(
-                                                                                    finalMsg)),
-                                                            sink::error);
+                                                            result ->
+                                                                    completeInvocation(
+                                                                            sink,
+                                                                            replyId,
+                                                                            result.orElse(null)),
+                                                            error ->
+                                                                    failInvocation(
+                                                                            sink,
+                                                                            replyId,
+                                                                            error,
+                                                                            setupFailure.get()));
                                     sink.onCancel(lifecycleDisposable);
                                 },
                                 FluxSink.OverflowStrategy.BUFFER);
@@ -2236,10 +2317,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     scope.finalAnswerGateEngine.structuredOutputTool(true);
 
                     return scope.doCallInner(msgs)
-                            .onErrorResume(error -> saveStateAfterCallFailure(scope, error))
                             .flatMap(
                                     result -> {
-                                        Msg out = result;
                                         // Gate the structured answer only when the loop
                                         // ended via the acting stop of a successful
                                         // generate_response — that terminal never passes
@@ -2251,20 +2330,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 && scope.soResultMsg != null
                                                 && result.getGenerateReason()
                                                         == GenerateReason.ACTING_STOP_REQUESTED) {
-                                            // The completed structured answer passes the
-                                            // final-answer gate before delivery: this is a
-                                            // completion exit, not an interrupt-like stop —
-                                            // memory write and any certified projection land
-                                            // inside the gate. A veto re-enters reasoning,
-                                            // so the session is saved only after the gate.
-                                            return certifyFallbackCompletion(scope, jsonSchema)
-                                                    .flatMap(
-                                                            gated ->
-                                                                    saveStateToSession(scope)
-                                                                            .thenReturn(gated));
+                                            return certifyFallbackCompletion(scope, jsonSchema);
                                         }
-                                        return saveStateToSession(scope).thenReturn(out);
+                                        return Mono.just(result);
                                     })
+                            // A gate veto re-enters reasoning and can leave new tool calls pending.
+                            .onErrorResume(error -> saveStateAfterCallFailure(scope, error))
+                            .flatMap(result -> saveStateToSession(scope).thenReturn(result))
                             .switchIfEmpty(
                                     Mono.defer(
                                             () ->
@@ -2364,6 +2436,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 new HashMap<>(result.getMetadata() != null ? result.getMetadata() : Map.of());
         metadata.put(MessageMetadataKeys.STRUCTURED_OUTPUT, parsed);
         return Msg.builderForRole(result.getRole())
+                .finishedReason(result.getFinishedReason())
+                .error(result.getError())
                 .id(result.getId())
                 .name(result.getName())
                 .content(result.getContent())
@@ -2628,6 +2702,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             metadata.put(MessageMetadataKeys.STRUCTURED_OUTPUT, responseData);
             metadata.remove("response");
             return Msg.builderForRole(responseMsg.getRole())
+                    .finishedReason(responseMsg.getFinishedReason())
+                    .error(responseMsg.getError())
                     .id(responseMsg.getId())
                     .name(responseMsg.getName())
                     .content(responseMsg.getContent())
@@ -2659,6 +2735,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         return Msg.builderForRole(msg.getRole())
+                .finishedReason(msg.getFinishedReason())
+                .error(msg.getError())
                 .id(msg.getId())
                 .name(msg.getName())
                 .content(newContent)
@@ -2696,6 +2774,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         private static final String INVALID_TOOL_ARGUMENTS =
                 "Tool call not executed: its arguments were not a valid JSON object. Reissue"
                         + " the call with corrected JSON object arguments.";
+
+        // Leave suspended calls and results awaiting journal recovery open during failure cleanup.
+        private final Set<String> deferredToolIds = new HashSet<>();
+        private boolean toolRecoveryRequired;
 
         InterruptControl interruption = new InterruptControl();
         AgentState state;
@@ -3367,24 +3449,44 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * message becomes the last assistant message and pending-tool detection no longer
          * detects the pending calls.
          */
-        private void synthesizeErrorResultsForPendingToolCalls() {
+        private void synthesizeErrorResultsForPendingToolCalls(boolean replyFailed) {
+            // A parked batch belongs to the caller until a valid confirmation or external result
+            // arrives.
+            if (replyFailed
+                    && (!resolvePendingRequestReplyId(Msg.METADATA_CONFIRM_REQUEST_REPLY_ID)
+                                    .isEmpty()
+                            || !resolvePendingRequestReplyId(
+                                            Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID)
+                                    .isEmpty())) {
+                return;
+            }
             List<ToolUseBlock> pendingToolCalls =
                     MessageUtils.extractPendingToolCalls(state.contextMutable(), getName());
             if (pendingToolCalls.isEmpty()) {
                 return;
             }
             for (ToolUseBlock toolCall : pendingToolCalls) {
+                if (replyFailed
+                        && (deferredToolIds.contains(toolCall.getId())
+                                || toolCall.getState() == ToolCallState.ASKING
+                                || toolCall.getState() == ToolCallState.SUBMITTED)) {
+                    continue;
+                }
                 ToolResultBlock errorResult =
                         ToolResultBlock.error(
                                 toolCall.getId(),
-                                "Tool execution was interrupted before it could run. Tool: "
-                                        + toolCall.getName());
+                                replyFailed
+                                        ? "reply_failed: Tool execution did not complete because"
+                                                + " the reply failed."
+                                        : "Tool execution was interrupted before it could run."
+                                                + " Tool: "
+                                                + toolCall.getName());
                 Msg toolResultMsg =
                         ToolResultMessageBuilder.buildToolResultMsg(
                                 errorResult, toolCall, getName());
                 state.contextMutable().add(toolResultMsg);
                 log.info(
-                        "Synthesized interrupted-result for pending tool call: {} ({})",
+                        "Synthesized error result for pending tool call: {} ({})",
                         toolCall.getName(),
                         toolCall.getId());
             }
@@ -3512,7 +3614,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 } else {
                     recordEvent(event);
                 }
-                clearPendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
+                // Keep the remaining calls parked if acting fails before it can suspend again.
+                if (!isPartialResults) {
+                    clearPendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
+                }
             }
             state.contextMutable().addAll(msgsToPersist);
             // Capture the acting continuation before the next iteration advances its Step.
@@ -4568,7 +4673,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 })
                                         .then(Mono.defer(() -> Mono.just(resultHolder.get())));
                             })
-                    .flatMap(
+                    .<LoopState>flatMap(
                             results -> {
                                 // A stop must not discard results or repeat executed side effects.
                                 // Persist completed results before returning; suspended calls stay
@@ -4674,7 +4779,41 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                     return Mono.just(
                                                             new ReasoningStep(iter + 1, false));
                                                 });
-                            });
+                            })
+                    .onErrorResume(error -> preserveActingResults(resultHolder.get(), error));
+        }
+
+        // Middleware or a post-acting hook can fail before the batch is fully recorded.
+        // Apply only settled results still missing from the conversation.
+        private Mono<LoopState> preserveActingResults(
+                List<Map.Entry<ToolUseBlock, ToolResultBlock>> results, Throwable failure) {
+            if (results.isEmpty() || !canReconcileTools(failure)) {
+                return Mono.error(failure);
+            }
+            // A middleware can terminate acting before the batch publishes its suspension.
+            for (var entry : results) {
+                if (entry.getValue().isSuspended()) deferredToolIds.add(entry.getKey().getId());
+            }
+            Set<String> pending = MessageUtils.pendingToolUseIds(state.contextMutable());
+            return Flux.fromIterable(results)
+                    .filter(
+                            entry ->
+                                    pending.contains(entry.getKey().getId())
+                                            && !deferredToolIds.contains(entry.getKey().getId()))
+                    .concatMap(
+                            entry ->
+                                    notifyPostActingHook(entry, false)
+                                            .onErrorResume(
+                                                    cleanup -> {
+                                                        if (cleanup != failure)
+                                                            failure.addSuppressed(cleanup);
+                                                        if (!canReconcileTools(cleanup)) {
+                                                            toolRecoveryRequired = true;
+                                                            return Mono.error(failure);
+                                                        }
+                                                        return Mono.empty();
+                                                    }))
+                    .then(Mono.error(failure));
         }
 
         /**
@@ -5685,10 +5824,34 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             ToolUseBlock toolUse = entry.getKey();
             ToolResultBlock result = entry.getValue();
             var host = rc.get(AgentExecutionHost.class);
-            return host == null
-                    ? applyToolResult(toolUse, result, returnDirect)
-                    : host.normalizeToolResult(rc, toolUse, result)
-                            .flatMap(value -> applyToolResult(toolUse, value, returnDirect));
+            Mono<ToolResultBlock> normalized =
+                    host == null
+                            ? Mono.just(result)
+                            : Mono.defer(() -> host.normalizeToolResult(rc, toolUse, result))
+                                    .doOnError(
+                                            error -> {
+                                                if (InvocationRecorder.from(rc) != null) {
+                                                    deferredToolIds.add(toolUse.getId());
+                                                }
+                                            });
+            return normalized
+                    .flatMap(value -> applyToolResult(toolUse, value, returnDirect))
+                    .doOnError(
+                            error -> {
+                                if (!canReconcileTools(error)
+                                        || deferredToolIds.contains(toolUse.getId())) return;
+                                // Keep the settled state without exposing raw output or
+                                // invoking the failed filter twice.
+                                var fact =
+                                        ToolResultBlock.text(
+                                                        "Tool result unavailable after"
+                                                                + " post-processing failed.")
+                                                .withState(result.completedState());
+                                state.contextMutable()
+                                        .add(
+                                                ToolResultMessageBuilder.buildToolResultMsg(
+                                                        fact, toolUse, getName()));
+                            });
         }
 
         private Mono<PostActingEvent> applyToolResult(
@@ -6246,7 +6409,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             .build())
                             .metadata(Map.of(MessageMetadataKeys.SUMMARY_FAILED, true))
                             .generateReason(GenerateReason.MAX_ITERATIONS)
-                            .build();
+                            .build()
+                            .asReplyResult();
             state.contextMutable().add(errorMsg);
             return Mono.just(errorMsg);
         }
@@ -6703,7 +6867,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     // Reconcile any pending tool calls before appending the recovery message.
                     // The tool_use written during reasoning would otherwise be persisted with no
                     // matching tool result, leaving the AgentState inconsistent for the next run.
-                    scope.synthesizeErrorResultsForPendingToolCalls();
+                    scope.synthesizeErrorResultsForPendingToolCalls(false);
                     scope.state.setFinalAnswerRetry(null);
                     String recoveryText =
                             "I noticed that you have interrupted me. What can I do for you?";
@@ -6712,7 +6876,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     .name(getName())
                                     .content(TextBlock.builder().text(recoveryText).build())
                                     .generateReason(GenerateReason.INTERRUPTED)
-                                    .build();
+                                    .build()
+                                    .asReplyResult();
                     scope.state.contextMutable().add(recoveryMsg);
                     return saveStateToSession(scope)
                             .thenReturn(recoveryMsg)

@@ -307,6 +307,35 @@ run.cancel();
 
 </Accordion>
 
+## 错误分类（Error Classification）
+
+`agentscope-core` 在 `io.agentscope.core.exception` 中提供了与模型提供商解耦的错误分类契约，包括 `ErrorClassifier`、`ErrorType`、`ErrorInfo` 以及受众异常基类 `DeveloperOrientedException` 和 `AgentOrientedException`。当模型解析或 `ReActAgent` 内部回复流程失败时，`streamEvents()` 先发出带有 `ReplyFinishedReason.ERROR` 和脱敏 `ErrorInfo` 的 `AgentEndEvent`，随后传播原始异常。`call()` 和 `streamEvents()` 都通过 `onError` 报告失败，不会返回合成的回复消息。
+
+外层 `onAgent` 中间件抛出的异常可能直接触发 `onError`，而不产生 `AgentEndEvent`。请始终处理 `onError`，以便在异常情况下释放资源并更新界面状态。
+
+模型解析、初始状态加载或 `onAgentStateReady` 失败时，分类器保留可识别的错误类型，仅对未识别的异常使用 `SETUP`。回复执行期间的兜底类型为 `UNKNOWN`。调用方也可以直接对异常分类。
+
+```java
+import io.agentscope.core.exception.ErrorClassifier;
+import io.agentscope.core.exception.ErrorInfo;
+import io.agentscope.core.exception.ErrorType;
+
+// 对回复过程中的异常分类（未识别错误兜底为 UNKNOWN）
+ErrorInfo replyError = ErrorClassifier.classify(throwable);
+
+// 对回复开始前的准备阶段异常分类（未识别错误兜底为 SETUP）
+ErrorInfo setupError = ErrorClassifier.classifySetup(throwable);
+
+if (replyError.type() == ErrorType.RATE_LIMIT) {
+    // 基于稳定的枚举或 JSON 键（"rate_limit"）做分支处理与前端本地化
+}
+```
+
+- **稳定的 `ErrorType` 分类键（小写 JSON 值）**：`AUTHENTICATION`（`authentication`，401）、`PERMISSION`（`permission`，403）、`RATE_LIMIT`（`rate_limit`，429）、`INVALID_REQUEST`（`invalid_request`，400/404/422 及其他 4xx）、`UPSTREAM`（`upstream`，5xx）、`CONNECTION`（`connection`，无 HTTP 状态码的网络/超时/传输故障）、`INTERNAL`（`internal`，`DeveloperOrientedException`）、`SETUP`（`setup`，`classifySetup` 对未识别准备阶段错误的兜底）和 `UNKNOWN`（`unknown`，默认兜底）。
+- **无 Provider SDK 依赖的异常链探测**：`ErrorClassifier` 遍历异常链，检测 HTTP 状态码（`400`–`599`）和网络传输故障，并防止循环引用。`CompositeAgentException` 和 Reactor 聚合异常的成员都视为主因。只有主因无法分类时，才会检查通过 `addSuppressed` 附加的清理异常。
+- **固定安全提示与原始异常边界**：`ErrorClassifier.classify(...)` 与 `ErrorClassifier.classifySetup(...)` 仅返回按 `ErrorType` 预置的固定通用文案，不会复制原始 `Throwable.getMessage()`，避免凭据、内部地址或堆栈泄漏；直接调用 `new ErrorInfo(type, message)` 不会对调用方传入的任意字符串做清洗。
+- **受众异常基类**：`DeveloperOrientedException` 用于面向开发者的框架/契约异常（在无更高优先级 HTTP 状态码或连接错误时归类为 `INTERNAL`）；`AgentOrientedException` 用于面向 Agent 运行时自恢复的异常，与工具层的 `ToolErrorKind` 保持正交。
+
 ## 中断执行（Interrupt）
 
 下面针对 `call` / `streamEvents`。定位正在执行的 Agent 实例或 AgentRun 来中断该次调用，并在结束后释放自有资源。Durable 任务取消使用 `DurableTurn.cancel(requestId)`；中断某次原生调用不等于取消持久任务。

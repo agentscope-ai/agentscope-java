@@ -34,6 +34,7 @@ import io.agentscope.core.event.TextBlockStartEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.ReplyFinishedReason;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.subagent.protocol.RemoteAgentEvent;
@@ -82,6 +83,54 @@ class AgentProtocolStreamDetailTest {
                 new AgentResultEvent(
                         Msg.builder().role(MsgRole.ASSISTANT).textContent("done").build()),
                 new AgentEndEvent("reply"));
+    }
+
+    @Test
+    void explicitErrorResultStillCompletesNormally() {
+        var result =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .textContent("result")
+                        .finishedReason(ReplyFinishedReason.ERROR)
+                        .build();
+        when(agent.streamEvents(any(Msg.class), any(RuntimeContext.class)))
+                .thenReturn(
+                        Flux.just(
+                                new AgentStartEvent("sess", "reply", "worker"),
+                                new AgentResultEvent(result),
+                                AgentEndEvent.forReply("reply", ReplyFinishedReason.ERROR, null)));
+        var types = typesFor("status", "t-result");
+        assertTrue(types.contains(RemoteEventType.RUN_FINISHED));
+        assertFalse(types.contains(RemoteEventType.RUN_ERROR));
+    }
+
+    @Test
+    void failedReplyDoesNotForwardAFinishToTheParent() {
+        when(agent.streamEvents(any(Msg.class), any(RuntimeContext.class)))
+                .thenReturn(
+                        Flux.<AgentEvent>just(
+                                        new AgentStartEvent("sess", "reply", "worker"),
+                                        new AgentResultEvent(
+                                                        Msg.builder()
+                                                                .role(MsgRole.ASSISTANT)
+                                                                .textContent("child result")
+                                                                .build())
+                                                .withSource("child"),
+                                        AgentEndEvent.forReply(
+                                                "reply", ReplyFinishedReason.ERROR, null))
+                                .concatWith(Flux.error(new IllegalStateException("failure"))));
+        var events = collect("status", "t-error");
+        var terminal =
+                events.stream()
+                        .filter(
+                                event ->
+                                        event.getType() == RemoteEventType.RUN_ERROR
+                                                || event.getType() == RemoteEventType.RUN_FINISHED)
+                        .toList();
+        assertEquals(1, terminal.size());
+        assertEquals(RemoteEventType.RUN_ERROR, terminal.get(0).getType());
+        assertEquals("failure", terminal.get(0).getError());
+        assertTrue(RemoteEventCodec.toAgentEvent(terminal.get(0)).isEmpty());
     }
 
     @Test
