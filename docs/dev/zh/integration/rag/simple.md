@@ -67,6 +67,8 @@ List<Document> hits = knowledge.retrieve(
 
 读取出来的 `Document` 已经带有元数据，配合 `TextChunker` 与 `SplitStrategy` 做分块。
 
+读取本地图片时，应通过 `ReaderInput.fromString(path)` 或 `ReaderInput.fromPath(path)` 传入路径，不要用 `fromFile` 把图片字节当作文本读取。`ImageReader` 会相对工作目录解析普通相对路径，并生成经过转义的绝对 `file:` URI，确保空格、`#`、`%` 和非 ASCII 文件名字符仍属于路径。它只创建引用，不打开图片；最终使用该引用的组件必须支持本地文件 URI，并能够访问该文件。已有的 HTTP(S) URL 和 `file://` 引用保持不变。文档 ID 仍根据原始输入字符串生成，不使用解析后的 URI。
+
 ## 内置 Embedding 提供方
 
 | 类 | 服务 | 模式 |
