@@ -38,6 +38,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -214,7 +215,10 @@ class ToolExecutor {
      * @return the denial result, or {@code null} when the call proceeds
      */
     private Mono<ToolResultBlock> requireToolGranted(
-            ToolCallParam param, AgentTool tool, boolean fromRequestConfig) {
+            ToolCallParam param,
+            AgentTool tool,
+            RegisteredToolFunction registered,
+            boolean fromRequestConfig) {
         if (fromRequestConfig) {
             return null;
         }
@@ -224,7 +228,11 @@ class ToolExecutor {
             surface = CapabilitySurface.ALLOW_ALL;
         }
         String toolName = param.getToolUseBlock().getName();
-        if (surface.allowsTool(tool, groupManager.getGroupsOfTool(toolName))) {
+        Set<String> groups = groupManager.getGroupsOfTool(toolName);
+        if (!isCurrentBackendBinding(toolName, tool, registered)) {
+            return Mono.just(toolNotFound(toolName));
+        }
+        if (surface.allowsTool(tool, groups)) {
             return null;
         }
         logger.warn(
@@ -292,7 +300,14 @@ class ToolExecutor {
         }
 
         boolean fromRequestConfig = requestConfig.overrides(toolCall.getName());
-        Mono<ToolResultBlock> denial = requireToolGranted(param, tool, fromRequestConfig);
+        RegisteredToolFunction registered =
+                fromRequestConfig ? null : toolRegistry.getRegisteredTool(toolCall.getName());
+        if (!fromRequestConfig && !isCurrentBackendBinding(toolCall.getName(), tool, registered)) {
+            return Mono.just(toolNotFound(toolCall.getName()));
+        }
+
+        Mono<ToolResultBlock> denial =
+                requireToolGranted(param, tool, registered, fromRequestConfig);
         if (denial != null) {
             return denial;
         }
@@ -302,9 +317,7 @@ class ToolExecutor {
         // backend tool must not reject it (the model was shown the external override and the call
         // must be honoured). The activation gate is orthogonal to the grant gate above: both must
         // pass for a backend tool.
-        RegisteredToolFunction registered = toolRegistry.getRegisteredTool(toolCall.getName());
         if (!fromRequestConfig
-                && registered != null
                 && !groupManager.isActiveTool(toolCall.getName(), resolveActiveGroups(param))) {
             String errorMsg =
                     String.format(
@@ -315,6 +328,9 @@ class ToolExecutor {
                             .withMetadata(
                                     ToolErrorMetadata.of(
                                             ToolErrorKind.PERMISSION_DENIED, toolCall.getName())));
+        }
+        if (!fromRequestConfig && !isCurrentBackendBinding(toolCall.getName(), tool, registered)) {
+            return Mono.just(toolNotFound(toolCall.getName()));
         }
 
         // Validate input against schema. Resolve the effective arguments the same way the
@@ -347,6 +363,11 @@ class ToolExecutor {
             return applyResultErrorMapping(
                             Mono.fromSupplier(
                                     () -> {
+                                        if (!fromRequestConfig
+                                                && !isCurrentBackendBinding(
+                                                        toolCall.getName(), tool, registered)) {
+                                            return toolNotFound(toolCall.getName());
+                                        }
                                         config.getBeforeToolCall().accept(param);
                                         return ToolResultBlock.suspended(toolCall);
                                     }),
@@ -443,7 +464,14 @@ class ToolExecutor {
                                     toolCall,
                                     mergedInput,
                                     tool.isReturnDirect())
-                            .then(Mono.defer(() -> invokeTool(tool, executionParam))),
+                            .then(
+                                    Mono.defer(
+                                            () ->
+                                                    invokeTool(
+                                                            tool,
+                                                            registered,
+                                                            fromRequestConfig,
+                                                            executionParam))),
                     toolCall,
                     param.isPropagateErrors());
         }
@@ -468,6 +496,8 @@ class ToolExecutor {
                                                 () ->
                                                         invokeTool(
                                                                 tool,
+                                                                registered,
+                                                                fromRequestConfig,
                                                                 ToolCallParam.builder(
                                                                                 executionParam)
                                                                         .input(iv.input())
@@ -497,11 +527,26 @@ class ToolExecutor {
                                         : result);
     }
 
-    private Mono<ToolResultBlock> invokeTool(AgentTool tool, ToolCallParam param) {
+    private Mono<ToolResultBlock> invokeTool(
+            AgentTool tool,
+            RegisteredToolFunction registered,
+            boolean fromRequestConfig,
+            ToolCallParam param) {
+        String toolName = param.getToolUseBlock().getName();
+        if (!fromRequestConfig && !isCurrentBackendBinding(toolName, tool, registered)) {
+            return Mono.just(toolNotFound(toolName));
+        }
         if (config.getBeforeToolCall() != null) {
             config.getBeforeToolCall().accept(param);
         }
         return tool.callAsync(param);
+    }
+
+    private boolean isCurrentBackendBinding(
+            String toolName, AgentTool tool, RegisteredToolFunction registered) {
+        return registered != null
+                && registered.getTool() == tool
+                && toolRegistry.isCurrentRegistration(toolName, registered);
     }
 
     /**
