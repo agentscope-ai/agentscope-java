@@ -31,9 +31,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /** Immutable commit chain made visible by one fenced CAS of its head. No listing-based recovery. */
 public final class AtomicThreadJournal implements ThreadJournal {
+    private static final long TAIL_DIRECT_SCAN_EVENTS = 256;
     private final AtomicJournalStorage storage;
     private final String prefix;
     private final Clock clock;
@@ -267,7 +269,10 @@ public final class AtomicThreadJournal implements ThreadJournal {
     private Commit readCommit(String id, Map<String, AtomicJournalStorage.Value> batch) {
         var value = committedSegment(id, batch);
         if (value == null) throw new JournalException("Missing committed segment: " + id);
-        var c = parse(value.bytes(), Commit.class);
+        return hydrateAndVerify(parse(value.bytes(), Commit.class));
+    }
+
+    private Commit hydrateAndVerify(Commit c) {
         if (c.payloadBlobs() != null && !c.payloadBlobs().isEmpty()) {
             var hydrated = new ArrayList<JournalEvent>();
             for (var event : c.events()) {
@@ -339,14 +344,15 @@ public final class AtomicThreadJournal implements ThreadJournal {
         var head = head();
         if (after < 0 || through < after || through > head.seq())
             throw new IllegalArgumentException("Invalid committed prefix");
-        // One round-trip per journal instead of one per segment: bulk-load the committed
-        // segments up front when the backend can list and batch-read, and walk the commit
-        // chain in memory. Backends without discovery fall back to per-segment reads.
-        Map<String, AtomicJournalStorage.Value> loadedSegments = loadCommitSegments();
-        var ids = new ArrayDeque<String>();
+        if (after == through) return List.of();
+        boolean tail = after > 0 && head.seq() - after <= TAIL_DIRECT_SCAN_EVENTS;
+        var loadedSegments = tail ? null : loadCommitSegments();
+        // 短尾部保留已解析的提交。全量读取仍按需解析，避免同时持有所有反序列化对象。
+        var commits = new ArrayDeque<Supplier<Commit>>();
         var seen = new HashSet<String>();
         long expected = head.seq();
-        for (String id = head.commitId(); id != null && expected > after; ) {
+        String id = head.commitId();
+        while (id != null && expected > after) {
             if (!seen.add(id)) throw new JournalException("Commit chain cycle");
             var stored = committedSegment(id, loadedSegments);
             if (stored == null) throw new JournalException("Missing committed segment");
@@ -355,44 +361,61 @@ public final class AtomicThreadJournal implements ThreadJournal {
                     || commit.firstSeq() + commit.events().size() - 1 != expected
                     || commit.events().isEmpty())
                 throw new JournalException("Broken committed prefix");
-            if (commit.firstSeq() <= through) ids.addFirst(id);
+            if (commit.firstSeq() <= through) {
+                String current = id;
+                commits.addFirst(
+                        tail
+                                ? () -> hydrateAndVerify(commit)
+                                : () -> readCommit(current, loadedSegments));
+            }
             expected = commit.firstSeq() - 1;
             id = commit.parent();
         }
         if (expected > after) throw new JournalException("Incomplete committed chain");
-        return () ->
-                new Iterator<JournalEvent>() {
-                    final Iterator<String> segments = ids.iterator();
-                    Iterator<JournalEvent> batch = List.<JournalEvent>of().iterator();
-                    JournalEvent next;
-                    long cursor = after;
+        Iterable<JournalEvent> events =
+                () ->
+                        new Iterator<JournalEvent>() {
+                            final Iterator<Supplier<Commit>> segments = commits.iterator();
+                            Iterator<JournalEvent> batch = List.<JournalEvent>of().iterator();
+                            JournalEvent next;
+                            long cursor = after;
 
-                    public boolean hasNext() {
-                        if (next != null) return true;
-                        if (cursor >= through) return false;
-                        while (true) {
-                            while (batch.hasNext()) {
-                                var candidate = batch.next();
-                                if (candidate.seq() <= cursor) continue;
-                                if (candidate.seq() != cursor + 1)
-                                    throw new JournalException("Non-contiguous event sequence");
-                                next = candidate;
-                                return true;
+                            public boolean hasNext() {
+                                if (next != null) return true;
+                                if (cursor >= through) return false;
+                                while (true) {
+                                    while (batch.hasNext()) {
+                                        var candidate = batch.next();
+                                        if (candidate.seq() <= cursor) continue;
+                                        if (candidate.seq() != cursor + 1)
+                                            throw new JournalException(
+                                                    "Non-contiguous event sequence");
+                                        next = candidate;
+                                        return true;
+                                    }
+                                    if (!segments.hasNext())
+                                        throw new JournalException("Missing committed events");
+                                    batch = segments.next().get().events().iterator();
+                                }
                             }
-                            if (!segments.hasNext())
-                                throw new JournalException("Missing committed events");
-                            batch = readCommit(segments.next(), loadedSegments).events().iterator();
-                        }
-                    }
 
-                    public JournalEvent next() {
-                        if (!hasNext()) throw new NoSuchElementException();
-                        var event = next;
-                        next = null;
-                        cursor = event.seq();
-                        return event;
-                    }
-                };
+                            public JournalEvent next() {
+                                if (!hasNext()) throw new NoSuchElementException();
+                                var event = next;
+                                next = null;
+                                cursor = event.seq();
+                                return event;
+                            }
+                        };
+        return new Scan(expected == after ? id : null, events);
+    }
+
+    // 复用本次遍历的边界，避免额外读取或把另一条提交链的尾部接到旧缓存上。
+    record Scan(String parent, Iterable<JournalEvent> events) implements Iterable<JournalEvent> {
+        @Override
+        public Iterator<JournalEvent> iterator() {
+            return events.iterator();
+        }
     }
 
     @Override

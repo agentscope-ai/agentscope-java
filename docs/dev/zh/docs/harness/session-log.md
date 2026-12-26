@@ -48,6 +48,12 @@ var events = journal.readAfter(0, 100);
 
 `ThreadHistory.Transcript` 包含完整消息和 `asOfSeq`，不是包含任务控制、流式片段和工具进度的公共页面快照。Durable 应用通过 Session/Thread/Turn 的 `snapshot()`、`history()` 和事件接口恢复页面；不要由业务层解析原生日志来推断 Turn 状态。可运行示例见[可恢复聊天](/dev/zh/blogs/best-practices/session-chat)。
 
+### 复用历史投影
+
+反复读取同一条只追加的日志时，可复用线程安全的 `ThreadHistory.Projection`。调用 `advanceAndSlice(journal, 20, null)` 读取最近一页，或通过 `advanceAndFindMessage(journal, id)` 获取单条消息。这些操作会阻塞，每次查询以当时已提交的日志头为准，返回的消息与缓存隔离。替换日志或切换存储命名空间时应新建投影，尤其是在新旧日志可能复用提交 ID 的情况下。
+
+同一历史工具实例内的查询共享有容量限制的缓存。自定义存储可通过 `ThreadJournalStore.cacheScope` 返回稳定的存储分区标识。文件系统包装器应通过 `storageNamespace` 报告实际日志后端的命名空间。无法确定路由时保留默认的 null 返回值，禁用跨调用复用。首次读取仍需回放日志，搜索仍需检查消息内容。
+
 ## 通过工具分页读取历史
 
 Agent 可以用 `thread_search` 和 `thread_list` 查找早期证据，不必一次请求全部结果。两者都接受可选的非负 `offset`，默认值为 `0`。还有后续结果时，应使用返回的 `nextOffset` 继续，不要根据请求上限或数组长度自行计算。`thread_search` 仍返回纯命中数组，续读信息附在最后一条实际返回的命中上；`thread_list` 则放在已有尾注中。搜索续页时保持 `query`、`matchMode` 和 `agentId` 不变，列表续页时保持 `agentId` 不变。

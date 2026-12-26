@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.tool;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.journal.ThreadHistory;
+import io.agentscope.core.journal.ThreadJournal;
 import io.agentscope.core.journal.ThreadJournalStore;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
@@ -33,10 +34,12 @@ import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /** Read-only Thread discovery and full conversation views from the authoritative native log. */
@@ -74,14 +77,207 @@ public class ThreadHistoryTool {
      */
     static final int TRAILER_RESERVE = 400;
 
+    static final int DEFAULT_MAX_CACHED_THREADS = 64;
+
+    static final int DEFAULT_MAX_CACHED_MESSAGES = 50_000;
+
     private final ThreadJournalStore store;
+    private final int maxCachedThreads;
+    private final int maxCachedMessages;
+    private final Object cacheLock = new Object();
+    private final LinkedHashMap<CacheKey, CacheEntry> projections =
+            new LinkedHashMap<>(16, 0.75f, true);
+    private long totalCachedMessages;
+
+    private record CacheKey(Object scope, ThreadKey threadKey) {}
+
+    private static final class CacheEntry {
+        private final ThreadHistory.Projection projection = new ThreadHistory.Projection();
+        private long ioVersion;
+        private long appliedVersion;
+        private int accountedMessages;
+        private boolean inCache;
+    }
 
     public ThreadHistoryTool(WorkspaceManager workspace) {
         this(new WorkspaceThreadJournalStore(workspace));
     }
 
     public ThreadHistoryTool(ThreadJournalStore store) {
+        this(store, DEFAULT_MAX_CACHED_THREADS, DEFAULT_MAX_CACHED_MESSAGES);
+    }
+
+    ThreadHistoryTool(ThreadJournalStore store, int maxCachedThreads, int maxCachedMessages) {
         this.store = Objects.requireNonNull(store);
+        if (maxCachedThreads < 1) {
+            throw new IllegalArgumentException("maxCachedThreads must be >= 1");
+        }
+        if (maxCachedMessages < 1) {
+            throw new IllegalArgumentException("maxCachedMessages must be >= 1");
+        }
+        this.maxCachedThreads = maxCachedThreads;
+        this.maxCachedMessages = maxCachedMessages;
+    }
+
+    private CacheEntry cacheEntry(CacheKey key) {
+        synchronized (cacheLock) {
+            CacheEntry entry = projections.get(key);
+            if (entry == null) {
+                entry = new CacheEntry();
+                entry.inCache = true;
+                projections.put(key, entry);
+            }
+            return entry;
+        }
+    }
+
+    private void removeFailedEntry(CacheKey key, CacheEntry entry, boolean neverSucceeded) {
+        synchronized (cacheLock) {
+            if (!neverSucceeded
+                    || !entry.inCache
+                    || entry.appliedVersion != 0
+                    || entry.accountedMessages != 0) {
+                return;
+            }
+            projections.remove(key);
+            entry.inCache = false;
+        }
+    }
+
+    private void cacheAfterQuery(
+            CacheKey key, CacheEntry entry, long version, long asOfSeq, int totalMessages) {
+        synchronized (cacheLock) {
+            if (version <= entry.appliedVersion) {
+                return;
+            }
+            entry.appliedVersion = version;
+            if (!entry.inCache) {
+                return;
+            }
+            if (asOfSeq == 0 || totalMessages > maxCachedMessages) {
+                projections.remove(key);
+                entry.inCache = false;
+                totalCachedMessages -= entry.accountedMessages;
+                entry.accountedMessages = 0;
+                return;
+            }
+            projections.get(key);
+            totalCachedMessages += totalMessages - entry.accountedMessages;
+            entry.accountedMessages = totalMessages;
+            evictEldest(key);
+        }
+    }
+
+    private void evictEldest(CacheKey protectedKey) {
+        var iterator = projections.entrySet().iterator();
+        while ((projections.size() > maxCachedThreads || totalCachedMessages > maxCachedMessages)
+                && iterator.hasNext()) {
+            var eldest = iterator.next();
+            if (eldest.getKey().equals(protectedKey)) {
+                continue;
+            }
+            iterator.remove();
+            eldest.getValue().inCache = false;
+            totalCachedMessages -= eldest.getValue().accountedMessages;
+            eldest.getValue().accountedMessages = 0;
+        }
+    }
+
+    private ThreadHistory.MessageView cachedFindMessage(
+            ThreadKey key, RuntimeContext sessionContext, ThreadJournal log, String messageId) {
+        Object scope = store.cacheScope(sessionContext);
+        if (scope == null) {
+            return new ThreadHistory.Projection().advanceAndFindMessage(log, messageId);
+        }
+        CacheKey cacheKey = new CacheKey(scope, key);
+        CacheEntry entry = cacheEntry(cacheKey);
+        ThreadHistory.MessageView view;
+        int totalMessages;
+        long version;
+        synchronized (entry.projection) {
+            try {
+                view = entry.projection.advanceAndFindMessage(log, messageId);
+                totalMessages = entry.projection.totalMessages();
+                version = ++entry.ioVersion;
+            } catch (RuntimeException | Error error) {
+                removeFailedEntry(cacheKey, entry, entry.ioVersion == 0);
+                throw error;
+            }
+        }
+        cacheAfterQuery(cacheKey, entry, version, view.asOfSeq(), totalMessages);
+        return view;
+    }
+
+    private ThreadHistory.HistorySlice cachedSlice(
+            ThreadKey key,
+            RuntimeContext sessionContext,
+            ThreadJournal log,
+            int limit,
+            String beforeMessageId) {
+        Object scope = store.cacheScope(sessionContext);
+        if (scope == null) {
+            return new ThreadHistory.Projection().advanceAndSlice(log, limit, beforeMessageId);
+        }
+        CacheKey cacheKey = new CacheKey(scope, key);
+        CacheEntry entry = cacheEntry(cacheKey);
+        ThreadHistory.HistorySlice slice;
+        long version;
+        synchronized (entry.projection) {
+            try {
+                slice = entry.projection.advanceAndSlice(log, limit, beforeMessageId);
+                version = ++entry.ioVersion;
+            } catch (RuntimeException | Error error) {
+                removeFailedEntry(cacheKey, entry, entry.ioVersion == 0);
+                throw error;
+            }
+        }
+        cacheAfterQuery(cacheKey, entry, version, slice.asOfSeq(), slice.totalMessages());
+        return slice;
+    }
+
+    private ThreadHistory.SearchSnapshot cachedSnapshot(
+            ThreadKey key, RuntimeContext sessionContext, ThreadJournal log) {
+        Object scope = store.cacheScope(sessionContext);
+        if (scope == null) {
+            return new ThreadHistory.Projection().advanceAndSearchSnapshot(log);
+        }
+        CacheKey cacheKey = new CacheKey(scope, key);
+        CacheEntry entry = cacheEntry(cacheKey);
+        ThreadHistory.SearchSnapshot transcript;
+        long version;
+        synchronized (entry.projection) {
+            try {
+                transcript = entry.projection.advanceAndSearchSnapshot(log);
+                version = ++entry.ioVersion;
+            } catch (RuntimeException | Error error) {
+                removeFailedEntry(cacheKey, entry, entry.ioVersion == 0);
+                throw error;
+            }
+        }
+        cacheAfterQuery(cacheKey, entry, version, transcript.asOfSeq(), transcript.size());
+        return transcript;
+    }
+
+    int cachedThreadCount() {
+        synchronized (cacheLock) {
+            return projections.size();
+        }
+    }
+
+    long cachedMessageCount() {
+        synchronized (cacheLock) {
+            return totalCachedMessages;
+        }
+    }
+
+    Set<ThreadKey> cachedThreadKeys() {
+        synchronized (cacheLock) {
+            var keys = new LinkedHashSet<ThreadKey>();
+            for (CacheKey key : projections.keySet()) {
+                keys.add(key.threadKey());
+            }
+            return keys;
+        }
     }
 
     public ToolResultBlock threadSearch(
@@ -180,9 +376,9 @@ public class ThreadHistoryTool {
                             .sessionId(key.sessionId())
                             .threadId(key.threadId())
                             .build();
-            var view = ThreadHistory.transcript(store.open(key, sessionContext));
-            for (var message : view.messages()) {
-                String text = JsonUtils.getJsonCodec().toJson(message.getContent());
+            var view = cachedSnapshot(key, sessionContext, store.open(key, sessionContext));
+            for (int i = 0; i < view.size(); i++) {
+                String text = view.contentJson(i);
                 if (!matcher.test(text.toLowerCase(Locale.ROOT))) {
                     continue;
                 }
@@ -195,6 +391,7 @@ public class ThreadHistoryTool {
                     limitReached = true;
                     break search;
                 }
+                Msg message = view.message(i);
                 Map<String, Object> match = new LinkedHashMap<>();
                 match.put("agentId", key.agentId());
                 match.put("sessionId", key.sessionId());
@@ -387,27 +584,12 @@ public class ThreadHistoryTool {
         ThreadKey key =
                 new ThreadKey(rc.getUserId(), agentId, sessionId, sessionContext.getThreadId());
         var log = store.open(key, sessionContext);
-        if (log.head().seq() == 0) {
-            return ToolResultBlock.error(
-                            "Thread not found: agentId="
-                                    + agentId
-                                    + ", sessionId="
-                                    + sessionId
-                                    + ", threadId="
-                                    + key.threadId()
-                                    + ". Run thread_list agentId=\""
-                                    + agentId
-                                    + "\" to see existing sessions.")
-                    .withMetadata(ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, threadScope(key)));
-        }
-        var view = ThreadHistory.transcript(log);
-        var messages = view.messages();
         if (messageId != null && !messageId.isBlank()) {
-            Msg found =
-                    messages.stream()
-                            .filter(message -> messageId.equals(message.getId()))
-                            .findFirst()
-                            .orElse(null);
+            ThreadHistory.MessageView view = cachedFindMessage(key, sessionContext, log, messageId);
+            if (view.asOfSeq() == 0) {
+                return threadNotFound(agentId, sessionId, key);
+            }
+            Msg found = view.message();
             if (found == null) {
                 return ToolResultBlock.error(
                                 "Message not found: messageId="
@@ -425,36 +607,36 @@ public class ThreadHistoryTool {
                     JsonUtils.getJsonCodec()
                             .toJson(Map.of("asOfSeq", view.asOfSeq(), "message", found)));
         }
-        int end = messages.size();
-        if (beforeMessageId != null) {
-            end = -1;
-            for (int i = 0; i < messages.size(); i++) {
-                if (beforeMessageId.equals(messages.get(i).getId())) {
-                    end = i;
-                    break;
-                }
-            }
-            if (end < 0) {
-                return ToolResultBlock.error(
-                                "Anchor not found in this Thread. Use an original message ID from"
-                                        + " thread_history or thread_search in this Thread.")
-                        .withMetadata(
-                                ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, threadScope(key)));
-            }
-        }
         int limit = positiveLimit(lastN, 20);
-        int windowStart = Math.max(0, end - limit);
+        ThreadHistory.HistorySlice slice =
+                cachedSlice(key, sessionContext, log, limit, beforeMessageId);
+        if (slice.asOfSeq() == 0) {
+            return threadNotFound(agentId, sessionId, key);
+        }
+        if (slice.endIndex() < 0) {
+            return ToolResultBlock.error(
+                            "Anchor not found in this Thread. Use an original message ID from"
+                                    + " thread_history or thread_search in this Thread.")
+                    .withMetadata(ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, threadScope(key)));
+        }
+        var messages = slice.messages();
         var selected = new ArrayList<Msg>();
         int totalChars = 2;
         int budget = MAX_RESULT_CHARS - TRAILER_RESERVE;
-        for (int i = end - 1; i >= windowStart; i--) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            int globalIndex = slice.windowStart() + i;
             Msg message = bounded(messages.get(i), key);
             int size = JsonUtils.getJsonCodec().toJson(message).length();
             selected.add(0, message);
             // Include the actual escaped anchor and trailer in the serialized budget, not
             // just the messages. A rejected candidate remains before the next page's anchor.
             Map<String, Object> candidate =
-                    historyPage(view.asOfSeq(), messages.size(), selected, i, windowStart);
+                    historyPage(
+                            slice.asOfSeq(),
+                            slice.totalMessages(),
+                            selected,
+                            globalIndex,
+                            slice.windowStart());
             if (totalChars + size + 1 > budget || matchSize(candidate) > MAX_RESULT_CHARS) {
                 selected.remove(0);
                 if (selected.isEmpty()) {
@@ -468,11 +650,25 @@ public class ThreadHistoryTool {
                 JsonUtils.getJsonCodec()
                         .toJson(
                                 historyPage(
-                                        view.asOfSeq(),
-                                        messages.size(),
+                                        slice.asOfSeq(),
+                                        slice.totalMessages(),
                                         selected,
-                                        end - selected.size(),
-                                        windowStart)));
+                                        slice.endIndex() - selected.size(),
+                                        slice.windowStart())));
+    }
+
+    private static ToolResultBlock threadNotFound(String agentId, String sessionId, ThreadKey key) {
+        return ToolResultBlock.error(
+                        "Thread not found: agentId="
+                                + agentId
+                                + ", sessionId="
+                                + sessionId
+                                + ", threadId="
+                                + key.threadId()
+                                + ". Run thread_list agentId=\""
+                                + agentId
+                                + "\" to see existing sessions.")
+                .withMetadata(ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, threadScope(key)));
     }
 
     private static Map<String, Object> historyPage(

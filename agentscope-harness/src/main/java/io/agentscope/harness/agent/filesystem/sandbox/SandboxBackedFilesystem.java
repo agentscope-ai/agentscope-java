@@ -88,6 +88,11 @@ public class SandboxBackedFilesystem extends BaseSandboxFilesystem implements Sa
     }
 
     @Override
+    public List<String> storageNamespace(RuntimeContext runtimeContext) {
+        return journalBackend != null ? journalBackend.storageNamespace(runtimeContext) : null;
+    }
+
+    @Override
     public synchronized void setSandbox(Sandbox sandbox) {
         this.sandbox = sandbox;
     }
