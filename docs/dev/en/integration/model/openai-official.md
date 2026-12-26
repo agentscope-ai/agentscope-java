@@ -55,7 +55,7 @@ import io.agentscope.extensions.model.openaiofficial.tool.OpenAIServerTool;
 
 OpenAIResponsesChatModel model = OpenAIResponsesChatModel.builder()
     .apiKey(System.getenv("OPENAI_API_KEY"))
-    .modelName("gpt-5")
+    .modelName("gpt-5.4")
     .serverTools(List.of(OpenAIServerTool.of(
         Tool.ofWebSearch(WebSearchTool.builder()
             .type(WebSearchTool.Type.WEB_SEARCH)

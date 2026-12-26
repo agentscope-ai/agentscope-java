@@ -30,7 +30,7 @@ import java.util.Map;
  * {@code 1_000_000} rather than the binary approximation {@code 1_048_576}. Entries are
  * matched via prefix: a model name {@code "qwen3.8-max-latest"} matches the
  * {@code "qwen3.8"} entry. Longer prefixes are checked first so {@code "gpt-5.4-mini"}
- * matches before {@code "gpt-5"}.
+ * matches before {@code "gpt-5.4"}.
  *
  * <p>{@link #resolve(String, Map)} additionally tolerates provider namespaces such as
  * {@code "deepseek/deepseek-v4.1-flash"}, {@code "anthropic.claude-opus-5-5"} or
