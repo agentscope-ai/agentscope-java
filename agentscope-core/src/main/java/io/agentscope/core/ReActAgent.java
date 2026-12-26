@@ -74,11 +74,13 @@ import io.agentscope.core.interruption.InterruptSource;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.JournalException;
 import io.agentscope.core.journal.JournalExportSink;
+import io.agentscope.core.journal.JournalProjection;
 import io.agentscope.core.journal.JournalSchedulers;
 import io.agentscope.core.journal.ModelInvocation;
 import io.agentscope.core.journal.RecordedModels;
 import io.agentscope.core.journal.ThreadJournal;
 import io.agentscope.core.journal.ThreadJournalStore;
+import io.agentscope.core.journal.ThreadRecovery;
 import io.agentscope.core.journal.ThreadStateAccess;
 import io.agentscope.core.memory.AgentStateMemoryView;
 import io.agentscope.core.memory.LongTermMemory;
@@ -1044,6 +1046,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     var host = rc == null ? null : rc.get(AgentExecutionHost.class);
                     Callable<Object> acquire =
                             () -> {
+                                // A previous run interrupted mid-tool leaves journal-uncertain
+                                // calls that refuse every state write; resolve the abandoned
+                                // local outcomes before the recorder enforces the gate (#4448).
+                                reconcileAbandonedInternalToolOutcomes(rc);
                                 RuntimeContext callContext =
                                         rc == null
                                                 ? RuntimeContext.empty()
@@ -6724,6 +6730,78 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         return Mono.just(recoveryMsg);
                                     });
                 });
+    }
+
+    /**
+     * Resolves the journal-side uncertain tool outcomes a previously interrupted run left behind
+     * (dispatched without a result). Without this, every later state write on the session is
+     * refused until an explicit {@link ThreadRecovery#reconcile} runs — an application holding
+     * only the agent has no way to trigger that, so one interrupted tool call bricked the
+     * session (#4448).
+     *
+     * <p>Only calls for tools this agent resolves locally are reconciled: their outcome can
+     * never arrive after the cancelling user walked away, so a synthesized interrupted-result is
+     * the truthful record. Calls for tools the agent does not resolve locally (external tools
+     * whose result may still be supplied) keep the gate exactly as before.
+     */
+    private void reconcileAbandonedInternalToolOutcomes(RuntimeContext rc) {
+        if (!journalEnabled() || rc == null) {
+            return;
+        }
+        try {
+            ThreadJournal journal = threadJournalStore.open(threadKey(rc), rc);
+            JournalProjection projection = JournalProjection.read(journal);
+            var uncertain = projection.uncertainToolCalls();
+            if (uncertain.isEmpty()) {
+                return;
+            }
+            AgentState durable = projection.restore();
+            if (durable == null) {
+                return;
+            }
+            Map<String, ToolUseBlock> pending = new java.util.LinkedHashMap<>();
+            for (Msg message : durable.getContext()) {
+                for (ToolUseBlock call : message.getContentBlocks(ToolUseBlock.class)) {
+                    if (uncertain.contains(call.getId())) {
+                        pending.put(call.getId(), call);
+                    }
+                }
+            }
+            if (!pending.keySet().equals(uncertain)) {
+                log.warn(
+                        "Interrupt reconciliation skipped: journal-uncertain calls {} do not"
+                                + " match the pending calls in the durable context {}",
+                        uncertain,
+                        pending.keySet());
+                return;
+            }
+            Map<String, ToolResultBlock> outcomes = new java.util.LinkedHashMap<>();
+            for (ToolUseBlock call : pending.values()) {
+                AgentTool tool = toolkit.getTool(call.getName());
+                if (tool == null || tool instanceof io.agentscope.core.tool.SchemaOnlyTool) {
+                    log.info(
+                            "Tool '{}' has no local resolution or is external; its outcome may"
+                                    + " still arrive — the session stays gated",
+                            call.getName());
+                    return;
+                }
+                outcomes.put(
+                        call.getId(),
+                        ToolResultBlock.error(
+                                call.getId(),
+                                "Tool execution was interrupted before its result was recorded."
+                                        + " Tool: "
+                                        + call.getName()));
+            }
+            ThreadRecovery.reconcile(journal, outcomes, "interrupt");
+            log.info(
+                    "Reconciled {} interrupted tool call outcome(s) in the journal",
+                    outcomes.size());
+        } catch (Exception error) {
+            log.warn(
+                    "Failed to reconcile interrupted tool outcomes in the journal: {}",
+                    error.getMessage());
+        }
     }
 
     @Override
