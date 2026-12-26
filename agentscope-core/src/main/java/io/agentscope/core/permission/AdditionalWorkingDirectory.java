@@ -18,6 +18,7 @@ package io.agentscope.core.permission;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * A directory included in a permission context's working scope.
@@ -27,13 +28,28 @@ import java.util.Objects;
  *
  * @param path absolute directory path (never {@code null})
  * @param source provenance (e.g. {@code "userSettings"}, {@code "session"})
+ * @param editTools names of the file-edit tools {@link PermissionMode#ACCEPT_EDITS} may
+ *     auto-approve inside this directory. The mode's contract covers file edits only — a
+ *     path-shaped argument cannot establish a tool's capability — so a tool is auto-approved
+ *     only when it is named here, and an empty set keeps the directory ask-only for everyone
+ *     (default, off for other tools). List only tools whose writes go to the file named by
+ *     their own path argument on this filesystem, resolved as a plain path: containment is
+ *     judged on that target (#2870 review).
  */
 public record AdditionalWorkingDirectory(
-        @JsonProperty("path") String path, @JsonProperty("source") String source) {
+        @JsonProperty("path") String path,
+        @JsonProperty("source") String source,
+        @JsonProperty("edit_tools") Set<String> editTools) {
 
     @JsonCreator
     public AdditionalWorkingDirectory {
         Objects.requireNonNull(path, "path must not be null");
         Objects.requireNonNull(source, "source must not be null");
+        editTools = editTools == null ? Set.of() : Set.copyOf(editTools);
+    }
+
+    /** Compatibility constructor for entries that opt no tool in ({@link #editTools()} empty). */
+    public AdditionalWorkingDirectory(String path, String source) {
+        this(path, source, Set.of());
     }
 }
