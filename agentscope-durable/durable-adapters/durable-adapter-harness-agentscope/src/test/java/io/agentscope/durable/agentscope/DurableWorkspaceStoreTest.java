@@ -62,6 +62,31 @@ class DurableWorkspaceStoreTest {
     @TempDir Path directory;
 
     @Test
+    void workspaceBindingSurvivesReconstructionAndIsolatesSessionsOnOneBackend() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var first = start(backend);
+            var other = new ThreadKey(new SessionKey("user", "other"), "main");
+            backend.create(
+                    new SessionSpec(
+                            other.session(),
+                            new ThreadBinding("test", "v1", "1"),
+                            DurableJson.value(null)));
+            backend.submit(other, "input", DurableJson.value("hello"));
+            var lease = backend.claim(other, "owner", Duration.ofMinutes(1)).orElseThrow();
+            var second = new HarnessContext(backend, lease, new AtomicBoolean());
+            var rc = RuntimeContext.empty();
+            var original = new RemoteFilesystem(new DurableWorkspaceStore(first), NAMESPACE);
+            var isolated = new RemoteFilesystem(new DurableWorkspaceStore(second), NAMESPACE);
+            assertTrue(original.write(rc, "note.txt", "alpha").isSuccess());
+            assertFalse(isolated.read(rc, "note.txt", 0, 0).isSuccess());
+            assertTrue(isolated.write(rc, "note.txt", "beta").isSuccess());
+            var rebuilt = new RemoteFilesystem(new DurableWorkspaceStore(first), NAMESPACE);
+            assertEquals("alpha", rebuilt.read(rc, "note.txt", 0, 0).fileData().content());
+            assertEquals("beta", isolated.read(rc, "note.txt", 0, 0).fileData().content());
+        }
+    }
+
+    @Test
     void readsExactKeysAndVersionsFromThePinnedInvocationSnapshot() throws Exception {
         try (var backend = spy(LocalBackend.open(directory))) {
             var context = start(backend);

@@ -507,6 +507,7 @@ operations are not promised exactly-once execution.
 
 - [Java usage guide](../docs/dev/en/docs/durable/index.md): reconnect, control tasks,
   configure independent Threads and diagnose recovery.
+- [Harness and Durable storage configuration](design/shared-storage.md) (proposal for discussion).
 - [Public interaction contract](protocol/public-interaction-contract.en.md): lifecycle,
   controls, messages and events.
 - [Protocol reference](protocol/README.md): schema, transport boundaries and conformance fixtures.
