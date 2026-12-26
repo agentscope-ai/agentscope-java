@@ -1118,7 +1118,18 @@ public class WorkspaceManager implements AutoCloseable {
         if (filesystem == null) {
             return "";
         }
-        ReadResult r = filesystem.read(rc, filePath, 0, 0);
+        ReadResult r;
+        try {
+            r = filesystem.read(rc, filePath, 0, 0);
+        } catch (Exception e) {
+            // The filesystem layer is best-effort (e.g. a sandbox backend outside its call
+            // context): a throwing read counts as empty so the host-side fallback engages.
+            log.debug(
+                    "Filesystem read of {} failed, falling back to host copy: {}",
+                    filePath,
+                    e.getMessage());
+            return "";
+        }
         if (!r.isSuccess() || r.fileData() == null) {
             return "";
         }
