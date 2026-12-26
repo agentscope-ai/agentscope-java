@@ -318,6 +318,47 @@ public class TenantAwareTool extends ToolBase {
 
 `ToolCallParam` also exposes `getAgent()`, `getInput()`, `getEmitter()`, `getToolUseBlock()`, and the deprecated `getContext()`. Prefer `getRuntimeContext()` in new code.
 
+### Per-tool interceptors and progress interception
+
+`ToolCallInterceptor` wraps a tool call after schema validation and before execution: pass through, deny, rewrite the input, or transform the result. Besides global interceptors on `ToolkitConfig.builder().interceptor(...)`, an interceptor can be attached to one tool:
+
+- on the tool instance via `ToolBase.Builder.interceptor(...)` / `interceptors(List)`;
+- at registration via `toolkit.registration().interceptor(...)` / `interceptors(List)` — it applies to the registered tool, or to every tool registered from an MCP client.
+
+Interceptors compose as an onion ordered by `order()` (higher runs outermost). For equal orders, global interceptors run outside registration interceptors, which run outside tool-instance interceptors.
+
+An interceptor can also wrap the `ToolEmitter` the tool receives through `wrapEmitter(invocation, emitter)`. Progress chunks emitted through the returned emitter reach `ToolProgressEvent` subscribers and `onActingChunk` hooks only after the wrapper forwards them, so they can be inspected, rewritten, or dropped per tool:
+
+```java
+ToolCallInterceptor redactProgress =
+        new ToolCallInterceptor() {
+            @Override
+            public Mono<ToolResultBlock> intercept(
+                    ToolInvocation invocation,
+                    Function<ToolInvocation, Mono<ToolResultBlock>> next) {
+                return next.apply(invocation);
+            }
+
+            @Override
+            public ToolEmitter wrapEmitter(ToolInvocation invocation, ToolEmitter emitter) {
+                return new ToolEmitter() {
+                    @Override
+                    public void emit(ToolResultBlock chunk) {
+                        // Inspect, rewrite, or drop `chunk` before forwarding it.
+                        emitter.emit(chunk);
+                    }
+
+                    @Override
+                    public String getToolCallId() {
+                        return emitter.getToolCallId();
+                    }
+                };
+            }
+        };
+
+toolkit.registration().tool(reportTools).interceptor(redactProgress).apply();
+```
+
 ### Coordinating between hooks and tools
 
 The `RuntimeContext` string layer (`put(String, Object)` / `get(String)`) is a short-lived channel between middleware and tools during a single `call` — a middleware can write at `onActing`/`onReasoning` and a tool that injects a `RuntimeContext` parameter reads it. The instance is unbound from the agent (along with all hooks) when the call finishes.

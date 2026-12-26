@@ -370,9 +370,25 @@ class ToolExecutor {
         }
         final RuntimeContext effectiveRuntimeContext = runtimeContext;
 
+        // Merge input with preset parameters. Preset values win so framework-controlled
+        // parameters remain immutable from the caller/LLM perspective.
+        Map<String, Object> mergedInput = new HashMap<>();
+        if (!param.getInput().isEmpty()) {
+            mergedInput.putAll(param.getInput());
+        } else if (!toolCall.getInput().isEmpty()) {
+            mergedInput.putAll(toolCall.getInput());
+        }
+        if (registered != null) {
+            mergedInput.putAll(registered.getPresetParameters());
+        }
+
+        // Effective chain: global config interceptors, registration-level interceptors, then
+        // tool-instance interceptors, ordered by order() (stable for equal orders).
+        List<ToolCallInterceptor> effectiveInterceptors = resolveInterceptors(tool, registered);
+
         // Preserve an emitter supplied for this call alongside the Toolkit callbacks.
         var callerEmitter = param.getEmitter();
-        ToolEmitter toolEmitter =
+        ToolEmitter baseEmitter =
                 new DefaultToolEmitter(
                         toolCall,
                         (use, chunk) -> {
@@ -401,18 +417,6 @@ class ToolExecutor {
                                 invokeChunkCallback("user", userChunkCallback, use, chunk);
                         });
 
-        // Merge input with preset parameters. Preset values win so framework-controlled
-        // parameters remain immutable from the caller/LLM perspective.
-        Map<String, Object> mergedInput = new HashMap<>();
-        if (!param.getInput().isEmpty()) {
-            mergedInput.putAll(param.getInput());
-        } else if (!toolCall.getInput().isEmpty()) {
-            mergedInput.putAll(toolCall.getInput());
-        }
-        if (registered != null) {
-            mergedInput.putAll(registered.getPresetParameters());
-        }
-
         // Hosts needing durable call identity opt in; ordinary tools keep their shared context.
         if (runtimeContext != null
                 && Boolean.TRUE.equals(runtimeContext.get(ToolCallParam.CALL_CONTEXT_KEY)))
@@ -428,62 +432,51 @@ class ToolExecutor {
                         .input(mergedInput)
                         .agent(param.getAgent())
                         .runtimeContext(runtimeContext)
-                        .emitter(toolEmitter)
+                        .emitter(baseEmitter)
                         .propagateErrors(param.isPropagateErrors())
                         .build();
 
         InvocationRecorder recorder = InvocationRecorder.from(runtimeContext);
 
-        // Without interceptors, retain the dispatch path with an optional final check.
-        if (interceptors.isEmpty()) {
+        // Without interceptors, reuse the original execution param.
+        if (effectiveInterceptors.isEmpty()) {
             return applyResultErrorMapping(
-                    dispatchRecord(
-                                    recorder,
-                                    executionParam,
-                                    toolCall,
-                                    mergedInput,
-                                    tool.isReturnDirect())
-                            .then(Mono.defer(() -> invokeTool(tool, executionParam))),
+                    dispatchAndInvoke(tool, recorder, executionParam, mergedInput, null),
                     toolCall,
                     param.isPropagateErrors());
         }
 
-        // The interceptor chain wraps dispatch logging + real execution: the dispatch record
-        // captures the post-interception arguments, and interceptor denials produce no
-        // allowed/dispatch
-        // records. Agent identity travels as agentId/agentName only, null on agentless calls.
-        Agent callingAgent = param.getAgent();
-        String agentId = callingAgent != null ? callingAgent.getAgentId() : null;
-        String agentName = callingAgent != null ? callingAgent.getName() : null;
+        // Dispatch only after the chain allows execution, using post-interception arguments.
         Function<ToolInvocation, Mono<ToolResultBlock>> terminal =
                 iv ->
-                        dispatchRecord(
-                                        recorder,
-                                        executionParam,
-                                        toolCall,
-                                        iv.input(),
-                                        tool.isReturnDirect())
-                                .then(
-                                        Mono.defer(
-                                                () ->
-                                                        invokeTool(
-                                                                tool,
-                                                                ToolCallParam.builder(
-                                                                                executionParam)
-                                                                        .input(iv.input())
-                                                                        .build())));
+                        Mono.defer(
+                                () -> {
+                                    ToolEmitter toolEmitter =
+                                            applyEmitterChain(
+                                                    effectiveInterceptors, iv, baseEmitter);
+                                    return dispatchAndInvoke(
+                                            tool,
+                                            recorder,
+                                            executionParam,
+                                            iv.input(),
+                                            toolEmitter);
+                                });
         return applyResultErrorMapping(
                         Mono.defer(
                                 () ->
                                         applyInterceptorChain(
-                                                interceptors,
+                                                effectiveInterceptors,
                                                 new ToolInvocation(
                                                         toolCall.getName(),
                                                         tool,
                                                         mergedInput,
                                                         effectiveRuntimeContext,
-                                                        agentId,
-                                                        agentName),
+                                                        param.getAgent() != null
+                                                                ? param.getAgent().getAgentId()
+                                                                : null,
+                                                        param.getAgent() != null
+                                                                ? param.getAgent().getName()
+                                                                : null),
                                                 terminal)),
                         toolCall,
                         param.isPropagateErrors())
@@ -497,11 +490,87 @@ class ToolExecutor {
                                         : result);
     }
 
-    private Mono<ToolResultBlock> invokeTool(AgentTool tool, ToolCallParam param) {
-        if (config.getBeforeToolCall() != null) {
-            config.getBeforeToolCall().accept(param);
+    /**
+     * Resolves the effective interceptor chain for one call: global config interceptors,
+     * registration-level interceptors, then tool-instance interceptors, ordered by {@link
+     * ToolCallInterceptor#order()} descending (stable for equal orders, so the broader scope stays
+     * outer). Returns the pre-sorted global list unchanged when the tool adds none.
+     */
+    private List<ToolCallInterceptor> resolveInterceptors(
+            AgentTool tool, RegisteredToolFunction registered) {
+        List<ToolCallInterceptor> toolInterceptors = tool.getInterceptors();
+        List<ToolCallInterceptor> registrationInterceptors =
+                registered != null ? registered.getInterceptors() : List.of();
+        if ((toolInterceptors == null || toolInterceptors.isEmpty())
+                && registrationInterceptors.isEmpty()) {
+            return interceptors;
         }
-        return tool.callAsync(param);
+        List<ToolCallInterceptor> merged =
+                new ArrayList<>(
+                        interceptors.size()
+                                + registrationInterceptors.size()
+                                + (toolInterceptors != null ? toolInterceptors.size() : 0));
+        merged.addAll(interceptors);
+        merged.addAll(registrationInterceptors);
+        if (toolInterceptors != null) {
+            merged.addAll(toolInterceptors);
+        }
+        return merged.stream().sorted(INTERCEPTOR_ORDER).toList();
+    }
+
+    /**
+     * Wraps the terminal emitter through the interceptor chain in onion order (outermost
+     * interceptor first, matching {@link #applyInterceptorChain}).
+     */
+    private static ToolEmitter applyEmitterChain(
+            List<ToolCallInterceptor> interceptors,
+            ToolInvocation invocation,
+            ToolEmitter terminal) {
+        ToolEmitter emitter = terminal;
+        for (int i = interceptors.size() - 1; i >= 0; i--) {
+            ToolCallInterceptor current = interceptors.get(i);
+            ToolEmitter downstream = emitter;
+            emitter = current.wrapEmitter(invocation, downstream);
+            if (emitter == null) {
+                throw new IllegalStateException(
+                        "ToolCallInterceptor "
+                                + current.getClass().getName()
+                                + " returned a null ToolEmitter for tool '"
+                                + invocation.toolName()
+                                + "'");
+            }
+        }
+        return emitter;
+    }
+
+    /** Persists dispatch before invoking the tool. A null wrapper reuses the original param. */
+    private Mono<ToolResultBlock> dispatchAndInvoke(
+            AgentTool tool,
+            InvocationRecorder recorder,
+            ToolCallParam executionParam,
+            Map<String, Object> arguments,
+            ToolEmitter wrappedEmitter) {
+        return dispatchRecord(
+                        recorder,
+                        executionParam,
+                        executionParam.getToolUseBlock(),
+                        arguments,
+                        tool.isReturnDirect())
+                .then(
+                        Mono.defer(
+                                () -> {
+                                    ToolCallParam invocationParam =
+                                            wrappedEmitter == null
+                                                    ? executionParam
+                                                    : ToolCallParam.builder(executionParam)
+                                                            .input(arguments)
+                                                            .emitter(wrappedEmitter)
+                                                            .build();
+                                    if (config.getBeforeToolCall() != null) {
+                                        config.getBeforeToolCall().accept(invocationParam);
+                                    }
+                                    return tool.callAsync(invocationParam);
+                                }));
     }
 
     /**

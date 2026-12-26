@@ -318,6 +318,47 @@ public class TenantAwareTool extends ToolBase {
 
 `ToolCallParam` 同时暴露 `getAgent()`、`getInput()`、`getEmitter()`、`getToolUseBlock()` 以及（已 deprecated 的）`getContext()`。新代码使用 `getRuntimeContext()`。
 
+### 单工具拦截器与进度拦截
+
+`ToolCallInterceptor` 在参数校验之后、真正执行之前包裹一次工具调用：放行、拒绝、改写入参或转换结果。除 `ToolkitConfig.builder().interceptor(...)` 上的全局拦截器外，还可以把拦截器挂到单个工具上：
+
+- 工具实例上：`ToolBase.Builder.interceptor(...)` / `interceptors(List)`；
+- 注册时：`toolkit.registration().interceptor(...)` / `interceptors(List)` —— 作用于本次注册的工具，或从该 MCP 客户端注册的所有工具。
+
+拦截器按 `order()` 以洋葱顺序组合（值越大越靠外层）；`order()` 相同时，全局拦截器在注册级拦截器外层，注册级又在工具实例拦截器外层。
+
+拦截器还可以通过 `wrapEmitter(invocation, emitter)` 包裹工具收到的 `ToolEmitter`。工具通过返回的 emitter 发出的进度分片，只有经包装器转发后才会到达 `ToolProgressEvent` 订阅者与 `onActingChunk` hook，因此可以按工具查看、改写或丢弃这些分片：
+
+```java
+ToolCallInterceptor redactProgress =
+        new ToolCallInterceptor() {
+            @Override
+            public Mono<ToolResultBlock> intercept(
+                    ToolInvocation invocation,
+                    Function<ToolInvocation, Mono<ToolResultBlock>> next) {
+                return next.apply(invocation);
+            }
+
+            @Override
+            public ToolEmitter wrapEmitter(ToolInvocation invocation, ToolEmitter emitter) {
+                return new ToolEmitter() {
+                    @Override
+                    public void emit(ToolResultBlock chunk) {
+                        // 先检查、改写或丢弃 chunk，再决定是否转发。
+                        emitter.emit(chunk);
+                    }
+
+                    @Override
+                    public String getToolCallId() {
+                        return emitter.getToolCallId();
+                    }
+                };
+            }
+        };
+
+toolkit.registration().tool(reportTools).interceptor(redactProgress).apply();
+```
+
 ### 协调 hook 与 tool
 
 `RuntimeContext` 的 string 层（`put(String, Object)` / `get(String)`）是同一次 `call` 内 middleware 与 tool 之间的临时通信通道——middleware 在 `onActing`/`onReasoning` 等位置写入，tool 通过注入 `RuntimeContext` 参数读取；调用结束后该实例与 hook 一并解绑。

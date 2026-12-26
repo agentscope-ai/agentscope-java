@@ -93,7 +93,8 @@ class McpClientManager {
             Map<String, Map<String, Object>> presetParametersMapping,
             String toolNamePrefix,
             Boolean propagateMetaOverride,
-            Map<String, Boolean> toolPropagateMetaOverrides) {
+            Map<String, Boolean> toolPropagateMetaOverrides,
+            List<ToolCallInterceptor> interceptors) {
 
         private Map<String, Object> presetParameters(String toolName) {
             return presetParametersMapping == null ? null : presetParametersMapping.get(toolName);
@@ -116,7 +117,7 @@ class McpClientManager {
     private final ToolRegistrationCallback registrationCallback;
 
     /**
-     * Callback interface for tool registration.
+     * Registers an MCP tool together with its per-registration interceptors.
      */
     @FunctionalInterface
     interface ToolRegistrationCallback {
@@ -124,7 +125,8 @@ class McpClientManager {
                 AgentTool tool,
                 String groupName,
                 String mcpClientName,
-                Map<String, Object> presetParameters);
+                Map<String, Object> presetParameters,
+                List<ToolCallInterceptor> interceptors);
     }
 
     McpClientManager(
@@ -300,6 +302,46 @@ class McpClientManager {
             String toolNamePrefix,
             Boolean propagateMetaOverride,
             Map<String, Boolean> toolPropagateMetaOverrides) {
+        return registerMcpClient(
+                mcpClientWrapper,
+                enableTools,
+                disableTools,
+                groupName,
+                presetParametersMapping,
+                toolNamePrefix,
+                propagateMetaOverride,
+                toolPropagateMetaOverrides,
+                List.of());
+    }
+
+    /**
+     * Registers an MCP client with per-registration interceptors applied to every tool registered
+     * from this client.
+     *
+     * @param mcpClientWrapper the MCP client wrapper
+     * @param enableTools list of tool names to enable (null means enable all)
+     * @param disableTools list of tool names to disable (null means disable none)
+     * @param groupName the group name to assign MCP tools to
+     * @param presetParametersMapping map from tool name to preset parameters for that tool
+     * @param toolNamePrefix optional namespace prefix for model-facing tool names
+     * @param propagateMetaOverride registration-level default for metadata propagation on the
+     *     registered tools; {@code null} means {@code true}
+     * @param toolPropagateMetaOverrides per-tool metadata propagation overrides keyed by the
+     *     remote MCP tool name (before any {@code toolNamePrefix})
+     * @param interceptors interceptors applied to every tool registered from this client (null or
+     *     empty for none)
+     * @return Mono that completes when registration is finished
+     */
+    Mono<Void> registerMcpClient(
+            McpClientWrapper mcpClientWrapper,
+            List<String> enableTools,
+            List<String> disableTools,
+            String groupName,
+            Map<String, Map<String, Object>> presetParametersMapping,
+            String toolNamePrefix,
+            Boolean propagateMetaOverride,
+            Map<String, Boolean> toolPropagateMetaOverrides,
+            List<ToolCallInterceptor> interceptors) {
         if (mcpClientWrapper == null) {
             return Mono.error(new IllegalArgumentException("MCP client wrapper cannot be null"));
         }
@@ -321,7 +363,8 @@ class McpClientManager {
                         presetParametersMapping,
                         toolNamePrefix,
                         propagateMetaOverride,
-                        toolPropagateMetaOverrides);
+                        toolPropagateMetaOverrides,
+                        interceptors != null ? interceptors : List.of());
         // Release failed claims before downstream recovery reuses the name.
         return Mono.using(
                 () -> admitClientName(mcpClientWrapper),
@@ -400,7 +443,11 @@ class McpClientManager {
                 options.groupName());
         try {
             registrationCallback.registerAgentToolWithMcpClient(
-                    tool, options.groupName(), clientName, presetParameters);
+                    tool,
+                    options.groupName(),
+                    clientName,
+                    presetParameters,
+                    options.interceptors());
         } finally {
             // A callback may publish before throwing or finish after cancellation cleanup.
             claim.record(tool, toolRegistry);
