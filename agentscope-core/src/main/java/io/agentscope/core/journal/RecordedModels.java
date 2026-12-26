@@ -52,6 +52,11 @@ public final class RecordedModels {
             return delegate.getModelName();
         }
 
+        @Override
+        public boolean supportsToolChoiceSpecific() {
+            return delegate.supportsToolChoiceSpecific();
+        }
+
         public boolean supportsNativeStructuredOutput() {
             return delegate.supportsNativeStructuredOutput();
         }

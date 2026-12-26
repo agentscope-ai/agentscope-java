@@ -901,7 +901,12 @@ public final class InvocationRecorder {
     }
 
     public synchronized void step(int iteration) {
-        executionPosition = new AgentExecutionPosition(iteration, Math.max(0, iteration - 1));
+        executionPosition =
+                new AgentExecutionPosition(
+                        iteration,
+                        Math.max(0, iteration - 1),
+                        executionPosition.structuredOutputRetries(),
+                        executionPosition.structuredOutputRetryPending());
         startStep(iteration, "REASONING", stepId == null ? interruptedStep : null);
     }
 
@@ -912,7 +917,18 @@ public final class InvocationRecorder {
 
     /** Preserve a terminal model answer until this Run finishes. */
     public synchronized void reasoningCompleted(int iteration, Msg answer) {
-        executionPosition = new AgentExecutionPosition(Math.addExact(iteration, 1), iteration);
+        reasoningCompleted(iteration, answer, executionPosition.structuredOutputRetries(), false);
+    }
+
+    /** Record the retry state computed by the reasoning loop with its decision. */
+    public synchronized void reasoningCompleted(
+            int iteration, Msg answer, int structuredOutputRetries, boolean retryStructuredOutput) {
+        executionPosition =
+                new AgentExecutionPosition(
+                        Math.addExact(iteration, 1),
+                        iteration,
+                        structuredOutputRetries,
+                        retryStructuredOutput);
         if (answer != null) modelAnswerId = answer.getId();
         pendingModelCallId = null;
     }
@@ -942,7 +958,12 @@ public final class InvocationRecorder {
 
     /** A new Step in this Run continues the prior acting phase without another model decision. */
     public synchronized void resumeStep(int iteration) {
-        executionPosition = new AgentExecutionPosition(Math.addExact(iteration, 1), iteration);
+        executionPosition =
+                new AgentExecutionPosition(
+                        Math.addExact(iteration, 1),
+                        iteration,
+                        executionPosition.structuredOutputRetries(),
+                        false);
         startStep(iteration, "ACTING", interruptedStep);
     }
 

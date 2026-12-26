@@ -1013,7 +1013,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 b.flatStopOnReject != null
                         ? b.flatStopOnReject
                         : ReactConfig.DEFAULT_STOP_ON_REJECT;
-        return new ReactConfig(b.maxIters, stop);
+        return new ReactConfig(b.maxIters, stop, b.structuredOutputGraceIters);
     }
 
     // ==================== RuntimeContext ====================
@@ -2230,11 +2230,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 .ifPresent(ae -> scope.externalEventEmitter = ae);
                     }
 
-                    scope.soTool = createStructuredOutputTool(jsonSchema);
-                    // On this path the tool's call arguments are the final-answer candidate:
-                    // under a gate its lifecycle stays off the public stream.
-                    scope.finalAnswerGateEngine.structuredOutputTool(true);
-
+                    scope.initStructuredOutput(createStructuredOutputTool(jsonSchema));
                     return scope.doCallInner(msgs)
                             .onErrorResume(error -> saveStateAfterCallFailure(scope, error))
                             .flatMap(
@@ -2813,7 +2809,28 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * output). Lives on this scope rather than the shared toolkit so concurrent
          * structured-output calls do not collide.
          */
-        AgentTool soTool;
+        private AgentTool soTool;
+
+        private ToolSchema soSchema;
+
+        private void initStructuredOutput(AgentTool tool) {
+            soTool = tool;
+            soSchema =
+                    ToolSchema.builder()
+                            .name(soTool.getName())
+                            .description(soTool.getDescription())
+                            .parameters(soTool.getParameters())
+                            .strict(soTool.getStrict())
+                            .outputSchema(soTool.getOutputSchema())
+                            .build();
+            AgentExecutionPosition position = rc.get(AgentExecutionPosition.class);
+            if (position != null) {
+                soEarlyRetries = position.structuredOutputRetries();
+                soForceNext = position.structuredOutputRetryPending();
+            }
+            // Tool arguments carry the final answer. Keep them behind the gate.
+            finalAnswerGateEngine.structuredOutputTool(true);
+        }
 
         /** Set to {@code true} when the {@code generate_response} tool completes successfully. */
         boolean soCompleted;
@@ -2821,13 +2838,41 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         /** The tool result message from the successful {@code generate_response} call. */
         Msg soResultMsg;
 
-        /**
-         * Cumulative count of forced {@code generate_response} calls. {@code 0} = never forced;
-         * when greater than {@code 0} the next reasoning round consumes the flag to force
-         * {@code tool_choice} (or a prompt reminder), and the value doubles as the retry cap: at
-         * {@code 3} we stop forcing and finish without structured data to avoid a deadlock loop.
-         */
-        int soForceToolChoiceCount;
+        // Only pre-limit prose retries need a separate counter. Past maxIters the
+        // durable iteration itself tells us how many recovery rounds were consumed.
+        private int soEarlyRetries;
+        private boolean soForceNext;
+        private boolean structuredToolOnly;
+        private static final String SO_ITERATION = "_structured_output_iteration";
+        private static final String RESTRICTED_ITERATION = "_structured_output_only_iteration";
+        private static final String EARLY_RETRIES = "_structured_output_early_retries";
+
+        /** A plain session can resume pending calls without a journal execution position. */
+        private Msg pendingReasoning(Msg msg) {
+            if (soTool == null
+                    || msg == null
+                    || msg.getContentBlocks(ToolUseBlock.class).stream()
+                            .allMatch(ToolUseBlock::isServerTool)) return msg;
+            Map<String, Object> metadata = new HashMap<>(msg.getMetadata());
+            metadata.put(
+                    structuredToolOnly ? RESTRICTED_ITERATION : SO_ITERATION, lastSessionIteration);
+            metadata.put(EARLY_RETRIES, soEarlyRetries);
+            return msg.withMetadata(metadata);
+        }
+
+        private boolean shouldSummarize(int iter, boolean ignoreMaxIters) {
+            if (soTool == null) return !ignoreMaxIters && iter >= maxIters;
+            // A committed decision needs a representable next journal position.
+            if (iter == Integer.MAX_VALUE) return true;
+            if (iter < maxIters) return false;
+            // Neither hooks nor gate retries can extend the structured budget.
+            int remaining = reactConfig.structuredOutputGraceIters() - soEarlyRetries;
+            return iter - maxIters >= remaining;
+        }
+
+        private boolean structuredOutputGrace(int iter) {
+            return soTool != null && !soCompleted && iter >= maxIters;
+        }
 
         /**
          * Per-call referee of the {@code ON_FINAL_ANSWER} chain: consultation protocol,
@@ -2961,7 +3006,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 }
             }
 
-            if (opensNewUserTurn(msgs)) {
+            boolean newUserTurn = opensNewUserTurn(msgs);
+            if (newUserTurn) {
                 // A user message starts a fresh turn: a retry transcript an earlier call left
                 // pending belonged to the previous one. Tool results and confirmations go on
                 // with the turn instead, wherever the call enters below.
@@ -2976,24 +3022,57 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return coreAgent();
             }
 
+            Msg pending = MessageUtils.lastAssistantMessage(state.contextMutable());
+            Map<String, Object> metadata = pending == null ? Map.of() : pending.getMetadata();
+            boolean restricted = metadata.get(RESTRICTED_ITERATION) instanceof Number;
+            Object iteration = metadata.get(restricted ? RESTRICTED_ITERATION : SO_ITERATION);
+
+            // Only a structured turn can leave a grace budget to discard. Ordinary
+            // calls keep the original acting continuation and its iteration limit.
+            List<ToolUseBlock> asking = askingToolCalls(pendingIds);
+            boolean repairBeforeResume =
+                    enablePendingToolRecovery
+                            && asking.isEmpty()
+                            && newUserTurn
+                            && (soTool != null || iteration instanceof Number);
+            if (repairBeforeResume) {
+                maybePatchPendingToolCalls(msgs, pendingIds);
+                pendingIds = MessageUtils.pendingToolUseIds(state.contextMutable());
+                if (pendingIds.isEmpty()) {
+                    soEarlyRetries = 0;
+                    soForceNext = false;
+                    if (recorder != null)
+                        recorder.executionPosition(new AgentExecutionPosition(0, 0));
+                    addToContext(msgs);
+                    return executeIteration(0);
+                }
+            }
+
             // Applying caller-supplied results is also an acting continuation. Record it before
             // consuming results, including returnDirect paths that never enter acting().
             AgentExecutionPosition position = rc.get(AgentExecutionPosition.class);
             lastSessionIteration = position == null ? 0 : position.actingIteration();
+            structuredToolOnly = restricted;
+            if (restricted || soTool != null) {
+                if (iteration instanceof Number iter) {
+                    lastSessionIteration = Math.max(lastSessionIteration, iter.intValue());
+                }
+                if (metadata.get(EARLY_RETRIES) instanceof Number retries) {
+                    soEarlyRetries = Math.max(soEarlyRetries, retries.intValue());
+                }
+            }
+            // The pending tool call already consumed any forced reasoning retry.
+            soForceNext = false;
             if (recorder != null) recorder.resumeStep(lastSessionIteration);
 
             // Permission HITL: if any pending tool is ASKING, the caller MUST supply
             // ConfirmResults (via Msg.METADATA_CONFIRM_RESULTS) before we can proceed.
-            List<ToolUseBlock> asking = askingToolCalls(pendingIds);
             if (!asking.isEmpty()) {
                 validateAndAcceptConfirmResults(msgs, asking);
                 return resumeAgent();
             }
 
-            // Pending-tool-call recovery: auto-patch orphaned pending tool calls with synthetic
-            // error results so the agent can continue instead of crashing. This must happen after
-            // the permission HITL flow so ASKING tool calls are handled by confirmation first.
-            if (enablePendingToolRecovery) {
+            if (enablePendingToolRecovery && !repairBeforeResume) {
                 maybePatchPendingToolCalls(msgs, pendingIds);
                 pendingIds = MessageUtils.pendingToolUseIds(state.contextMutable());
                 if (pendingIds.isEmpty()) {
@@ -3639,8 +3718,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         /**
          * Re-enters the loop at a reasoning step for a final-answer gate retry and runs it to
-         * this call's terminal message. The step ignores {@code maxIters}, so a retry is never
-         * cut short by the iteration budget; the steps after a tool call are bounded again.
+         * this call's terminal message. A veto may bypass the ordinary iteration limit.
+         * Once structured recovery is exhausted, only the summary can be retried.
          * Package-private on purpose — the per-call {@code FinalAnswerGateEngine} reaches the
          * loop only through here, because {@link #reasoning(int, boolean)} yields the phase
          * that follows, not the terminal message a retry caller needs. A retry consulted
@@ -3651,6 +3730,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * @return the terminal message of the re-entered loop
          */
         Mono<Msg> retryFromReasoning(int iter) {
+            // A gate veto of a summary at MAX_VALUE must not wrap a restored
+            // structured turn to a negative position and reopen business tools.
+            if (soTool != null && iter == Integer.MIN_VALUE) iter = Integer.MAX_VALUE;
             return runLoop(new ReasoningStep(iter, true));
         }
 
@@ -3686,8 +3768,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * decides whether to continue to acting or return early (HITL stop, gotoReasoning, or finished).
          *
          * @param iter Current iteration number
-         * @param ignoreMaxIters If true, skip maxIters check (for gotoReasoning and the
-         * structured-output forced retries)
+         * @param ignoreMaxIters If true, skip the limit for a gate veto or an ordinary hook jump
          * @return Mono containing the next phase or terminal result
          */
         private Mono<LoopState> reasoning(int iter, boolean ignoreMaxIters) {
@@ -3697,8 +3778,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         private Mono<LoopState> reasoningAtBoundary(int iter, boolean ignoreMaxIters) {
             lastSessionIteration = iter;
-            // Check maxIters unless ignoreMaxIters is set
-            if (!ignoreMaxIters && iter >= maxIters) {
+            boolean grace = structuredOutputGrace(iter);
+            structuredToolOnly = grace;
+            if (shouldSummarize(iter, ignoreMaxIters)) {
                 InvocationRecorder recorder = InvocationRecorder.from(rc);
                 if (recorder != null) recorder.finalizationStep();
                 return summarizing().map(LoopDone::new);
@@ -3706,6 +3788,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
             InvocationRecorder recorder = InvocationRecorder.from(rc);
             if (recorder != null) recorder.step(iter);
+            boolean forceStructuredOutput = grace || soForceNext;
+            soForceNext = false;
             ReasoningContext context = new ReasoningContext(getName());
             toolsAllowedInRound = false;
 
@@ -3731,21 +3815,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                             .build(),
                                                     options);
                                 }
-                                // Force generate_response when the previous round finished
-                                // without calling it. Mutually exclusive with nativeResponseFormat
-                                // above: soForceToolChoiceCount is only set on the fallback path
-                                // (soTool != null), where nativeResponseFormat is always null.
-                                if (soForceToolChoiceCount > 0
-                                        && soTool != null
-                                        && getModel(rc).supportsToolChoiceSpecific()) {
-                                    options =
-                                            GenerateOptions.mergeOptions(
-                                                    GenerateOptions.builder()
-                                                            .toolChoice(
-                                                                    new ToolChoice.Specific(
-                                                                            STRUCTURED_OUTPUT_TOOL_NAME))
-                                                            .build(),
-                                                    options);
+                                if (forceStructuredOutput) {
+                                    options = forceStructuredChoice(options, getModel(rc));
                                 }
                                 List<Msg> modelInput =
                                         MessageUtils.prependSystemMessage(
@@ -3758,15 +3829,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 // Per-call structured-output tool: expose generate_response to the
                                 // model for this call only (not registered on the shared toolkit).
                                 if (soTool != null) {
-                                    tools = new ArrayList<>(tools);
-                                    tools.add(
-                                            ToolSchema.builder()
-                                                    .name(soTool.getName())
-                                                    .description(soTool.getDescription())
-                                                    .parameters(soTool.getParameters())
-                                                    .strict(soTool.getStrict())
-                                                    .outputSchema(soTool.getOutputSchema())
-                                                    .build());
+                                    tools = structuredTools(tools);
                                 }
                                 Function<ReasoningInput, Flux<AgentEvent>> reasoningCore =
                                         ri ->
@@ -3774,7 +3837,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         context,
                                                         ri.messages(),
                                                         ri.tools(),
-                                                        ri.options());
+                                                        ri.options(),
+                                                        forceStructuredOutput);
                                 Flux<AgentEvent> stream =
                                         MiddlewareChain.build(
                                                         middlewaresAt(
@@ -3815,7 +3879,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                 // resume
                                                                 // from pending tool calls.
                                                                 state.contextMutable()
-                                                                        .add(finalMsg);
+                                                                        .add(
+                                                                                pendingReasoning(
+                                                                                        finalMsg));
                                                                 return reasoningApplied(iter, null)
                                                                         .thenReturn(
                                                                                 finalMsg
@@ -3838,7 +3904,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                     .partialReasoningPolicy()
                                                             == PartialReasoningPolicy.DISCARD;
                                     if (!discard) {
-                                        state.contextMutable().add(msg);
+                                        state.contextMutable().add(pendingReasoning(msg));
                                     }
                                 }
                                 return Mono.error(error);
@@ -3883,7 +3949,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     if (eventMsg == null) {
                                         return Mono.empty();
                                     }
-                                    state.contextMutable().add(eventMsg);
+                                    state.contextMutable().add(pendingReasoning(eventMsg));
                                     Msg stopped =
                                             eventMsg.withGenerateReason(
                                                     GenerateReason.REASONING_STOP_REQUESTED);
@@ -3893,7 +3959,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 // gotoReasoning requested (e.g., by a PostReasoning hook)
                                 if (event.isGotoReasoningRequested()) {
                                     if (eventMsg != null) {
-                                        state.contextMutable().add(eventMsg);
+                                        state.contextMutable().add(pendingReasoning(eventMsg));
                                     }
                                     List<Msg> gotoMsgs = event.getGotoReasoningMsgs();
                                     if (gotoMsgs != null) {
@@ -3904,41 +3970,30 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
                                 // Check finish conditions
                                 if (isFinished(eventMsg)) {
-                                    // Structured output still pending: force the model to call
-                                    // generate_response. Retry up to 3 times, then give up to
-                                    // avoid a deadlock loop when the model refuses to call it.
-                                    // The final-answer gate only fires on the attempt that is
-                                    // actually returned, so an accept is never undone by a
-                                    // forced retry.
+                                    // Charge an early retry only if the *next* round is still
+                                    // below maxIters. At the boundary (also on the final prose
+                                    // refusal), let the normal limit check recover or summarize.
                                     if (soTool != null && !soCompleted) {
-                                        if (soForceToolChoiceCount < 3) {
-                                            soForceToolChoiceCount++;
-                                            log.debug(
-                                                    "Structured output still pending after finish;"
-                                                            + " forcing retry {} (agent={}#{})",
-                                                    soForceToolChoiceCount,
-                                                    getAgentId(),
-                                                    getName());
-                                            // Persist this round's refusal like any other
-                                            // finished round, so the forced retry sees the
-                                            // model's own prior answer in context.
+                                        boolean atLimit = iter >= maxIters - 1;
+                                        int earlyLimit =
+                                                Math.min(
+                                                        3,
+                                                        reactConfig.structuredOutputGraceIters());
+                                        if (!atLimit && soEarlyRetries < earlyLimit) {
+                                            soEarlyRetries++;
+                                            soForceNext = true;
+                                        }
+                                        if (atLimit || soForceNext) {
                                             if (eventMsg != null) {
                                                 state.contextMutable().add(eventMsg);
                                             }
-                                            // ignoreMaxIters is deliberate: a forced retry
-                                            // must not be cut short by maxIters (e.g. a
-                                            // maxIters=1 caller still gets the pending
-                                            // generate_response), and the total extra model
-                                            // calls stay bounded by the 3-retry ceiling above.
                                             return applied.thenReturn(
-                                                    new ReasoningStep(iter + 1, true));
+                                                    new ReasoningStep(iter + 1, false));
                                         }
                                         log.warn(
-                                                "Structured output tool '{}' not called after {} "
-                                                        + "forced retries; finishing without "
-                                                        + "structured data (agent={}#{})",
-                                                STRUCTURED_OUTPUT_TOOL_NAME,
-                                                soForceToolChoiceCount,
+                                                "Structured output not returned after {} early"
+                                                        + " retries (agent={}#{})",
+                                                soEarlyRetries,
                                                 getAgentId(),
                                                 getName());
                                     }
@@ -3996,7 +4051,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
                                 // Non-terminal round: persist the reasoning message, then act.
                                 if (eventMsg != null) {
-                                    state.contextMutable().add(eventMsg);
+                                    state.contextMutable().add(pendingReasoning(eventMsg));
                                 }
 
                                 // Empty final response: no tool calls and no visible content
@@ -4024,7 +4079,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             boolean deferred = recorder.pendingModelCallId() != null;
             // Only a host that implements model recovery can consume this continuation.
             recorder.reasoningCompleted(
-                    iteration, rc.get(ModelInvocation.class) == null ? null : answer);
+                    iteration,
+                    rc.get(ModelInvocation.class) == null ? null : answer,
+                    soEarlyRetries,
+                    soForceNext);
             return deferred ? recorder.checkpoint(state, "model_result_applied") : Mono.empty();
         }
 
@@ -4039,19 +4097,26 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * @param messages  the messages to send to the model
          * @param tools     the tool schemas available
          * @param options   generation options
+         * @param forceStructuredOutput whether this is a forced retry before or after the limit
          * @return event stream from a single model call
          */
         Flux<AgentEvent> reasoningStream(
                 ReasoningContext context,
                 List<Msg> messages,
                 List<ToolSchema> tools,
-                GenerateOptions options) {
+                GenerateOptions options,
+                boolean forceStructuredOutput) {
 
             Function<ModelCallInput, Flux<AgentEvent>> modelCallCore =
                     mci ->
                             hostBoundary(rc, state, AgentExecutionHost.Boundary.MODEL)
                                     .thenMany(
-                                            Flux.defer(() -> modelCallStream(context, mci, true)));
+                                            Flux.defer(
+                                                    () ->
+                                                            modelCallStream(
+                                                                    context,
+                                                                    mci,
+                                                                    forceStructuredOutput)));
 
             StringBuilder transformedText = new StringBuilder();
             AtomicBoolean sawTransformedTextDelta = new AtomicBoolean(false);
@@ -4069,7 +4134,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     modelForCall(
                                             rc,
                                             ModelRequestPreparer.Purpose.REASONING,
-                                            finalAnswerGateEngine::publishEvent)))
+                                            finalAnswerGateEngine::publishEvent,
+                                            forceStructuredOutput)))
                     .doOnNext(
                             event -> {
                                 if (event instanceof TextBlockDeltaEvent textDelta) {
@@ -4089,19 +4155,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         }
 
         private Flux<AgentEvent> modelCallStream(
-                ReasoningContext context, ModelCallInput mci, boolean withToolEvents) {
+                ReasoningContext context, ModelCallInput mci, boolean forceStructuredOutput) {
 
             return Flux.defer(
                     () -> {
                         String callId = UUID.randomUUID().toString().replace("-", "");
                         return prepareRequest(
-                                        appendTransientSoToolReminder(appendPendingRetry(mci)),
+                                        prepareStructuredRequest(
+                                                appendPendingRetry(mci), forceStructuredOutput),
                                         callId,
                                         ModelRequestPreparer.Purpose.REASONING)
                                 .flatMapMany(
                                         prepared ->
                                                 preparedModelCallStream(
-                                                        context, prepared, withToolEvents, callId));
+                                                        context, prepared, true, callId));
                     });
         }
 
@@ -4134,6 +4201,45 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             return manifest == null ? event : event.withMetadataEntry("contextManifest", manifest);
         }
 
+        private List<ToolSchema> structuredTools(List<ToolSchema> tools) {
+            if (!structuredToolOnly
+                    && tools.stream()
+                            .anyMatch(t -> STRUCTURED_OUTPUT_TOOL_NAME.equals(t.getName()))) {
+                return tools;
+            }
+            if (structuredToolOnly) return List.of(soSchema);
+            List<ToolSchema> result = new ArrayList<>(tools);
+            result.add(soSchema);
+            return result;
+        }
+
+        private GenerateOptions forceStructuredChoice(GenerateOptions options, Model model) {
+            // Remember None before replacing it. A provider can ignore a named choice.
+            if (options != null && options.getToolChoice() instanceof ToolChoice.None) {
+                structuredToolOnly = true;
+            }
+            return withStructuredToolChoice(options, model);
+        }
+
+        private static GenerateOptions withStructuredToolChoice(
+                GenerateOptions options, Model model) {
+            // A router or failover may replace a provider after we chose a named tool.
+            // Do not carry that provider-specific constraint into a reminder-only model.
+            ToolChoice current = options == null ? null : options.getToolChoice();
+            ToolChoice choice;
+            if (model.supportsToolChoiceSpecific()) {
+                choice = new ToolChoice.Specific(STRUCTURED_OUTPUT_TOOL_NAME);
+            } else if (current instanceof ToolChoice.Specific
+                    || current instanceof ToolChoice.None) {
+                choice = new ToolChoice.Auto();
+            } else {
+                return options;
+            }
+            if (choice.equals(current)) return options;
+            return GenerateOptions.mergeOptions(
+                    GenerateOptions.builder().toolChoice(choice).build(), options);
+        }
+
         private static String soToolReminderText() {
             return "<system-reminder>\n"
                     + "You MUST call the `"
@@ -4150,7 +4256,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * With final preparation enabled, keep the reminder separate so canonical history remains
          * unchanged for compaction's history comparison.
          */
-        private ModelCallInput appendTransientSoToolReminder(ModelCallInput input) {
+        private ModelCallInput prepareStructuredRequest(
+                ModelCallInput input, boolean forceStructuredOutput) {
             if (soTool == null) {
                 return input;
             }
@@ -4179,24 +4286,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 messages.add(reminderBuilder.build());
             }
 
-            List<ToolSchema> tools = input.tools();
-            boolean soToolPresent =
-                    tools.stream()
-                            .anyMatch(tool -> STRUCTURED_OUTPUT_TOOL_NAME.equals(tool.getName()));
-            if (!soToolPresent) {
-                tools = new ArrayList<>(tools);
-                tools.add(
-                        ToolSchema.builder()
-                                .name(soTool.getName())
-                                .description(soTool.getDescription())
-                                .parameters(soTool.getParameters())
-                                .strict(soTool.getStrict())
-                                .outputSchema(soTool.getOutputSchema())
-                                .build());
-            }
-
+            // Middleware may replace the model, tool catalog or generation options.
+            GenerateOptions options =
+                    forceStructuredOutput
+                            ? forceStructuredChoice(input.options(), input.model())
+                            : input.options();
             return new ModelCallInput(
-                    List.copyOf(messages), List.copyOf(tools), input.options(), input.model());
+                    List.copyOf(messages),
+                    List.copyOf(structuredTools(input.tools())),
+                    options,
+                    input.model());
         }
 
         /**
@@ -5168,6 +5267,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * @return the denial wording, or {@code null} when the call proceeds
          */
         private String grantDenialFor(ToolUseBlock use) {
+            // Hiding tools is not enough: a provider may ignore tool_choice, even
+            // for a mixed batch. Pair each out-of-scope call with a normal error
+            // before asking permission, suspending or executing a business tool.
+            if ((structuredToolOnly || structuredOutputGrace(lastSessionIteration))
+                    && !STRUCTURED_OUTPUT_TOOL_NAME.equals(use.getName())) {
+                return "Tool not found: " + use.getName();
+            }
             // Same check as ToolExecutor's fromRequestConfig (overrides() is package-private
             // there): a name shadowed by an external tool is caller-controlled, never
             // grant-trimmed.
@@ -6009,13 +6115,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
 
             List<Msg> messageList = prepareSummaryMessages();
-            GenerateOptions generateOptions = buildGenerateOptions();
+            GenerateOptions generateOptions = summaryOptions(buildGenerateOptions());
             ReasoningContext context = new ReasoningContext(getName());
             Model summaryModel =
                     modelForCall(
                             rc,
                             ModelRequestPreparer.Purpose.SUMMARY,
-                            finalAnswerGateEngine::publishEvent);
+                            finalAnswerGateEngine::publishEvent,
+                            false);
             publishEvent(new ExceedMaxItersEvent("", maxIters, maxIters));
 
             return hookDispatcher
@@ -6097,14 +6204,36 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     .doOnNext(finalAnswerGateEngine::publishEvent);
         }
 
+        private GenerateOptions summaryOptions(GenerateOptions options) {
+            if (soTool != null
+                    && options != null
+                    && (options.getToolChoice() instanceof ToolChoice.Specific
+                            || options.getToolChoice() instanceof ToolChoice.Required)) {
+                return GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().toolChoice(new ToolChoice.None()).build(),
+                        options);
+            }
+            return options;
+        }
+
         private Flux<AgentEvent> summaryModelCallStream(
                 ReasoningContext context, ModelCallInput mci, GenerateOptions hookOptions) {
 
             return Flux.defer(
                     () -> {
                         String callId = UUID.randomUUID().toString().replace("-", "");
+                        // Model-call middleware may have restored the caller's tools or
+                        // forced choice. Keep the exhausted fallback summary tool-free.
+                        ModelCallInput summary =
+                                soTool == null
+                                        ? mci
+                                        : new ModelCallInput(
+                                                mci.messages(),
+                                                List.of(),
+                                                summaryOptions(mci.options()),
+                                                mci.model());
                         return prepareRequest(
-                                        appendPendingRetry(mci),
+                                        appendPendingRetry(summary),
                                         callId,
                                         ModelRequestPreparer.Purpose.SUMMARY)
                                 .flatMapMany(
@@ -6533,7 +6662,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     private Model modelForCall(
             RuntimeContext callContext,
             ModelRequestPreparer.Purpose purpose,
-            Consumer<AgentEvent> events) {
+            Consumer<AgentEvent> events,
+            boolean forceStructuredOutput) {
         // Per-call selection: the context's modelId when set (fails fast on unresolvable ids),
         // otherwise the build-time default. Runtime provider failures of the selected model are
         // still covered by the configured fallback model below.
@@ -6589,10 +6719,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         fallbackModel.getModelName(),
                                         error);
                                 notifyFailover(failoverListener, callModel, error);
+                                GenerateOptions fallbackOptions =
+                                        forceStructuredOutput
+                                                ? CallExecution.withStructuredToolChoice(
+                                                        options, fallbackModel)
+                                                : options;
                                 if (modelRequestPreparer == null) {
                                     return RecordedModels.wrap(
                                             fallbackModel, callContext, purpose.name())
-                                            .stream(messages, tools, options);
+                                            .stream(messages, tools, fallbackOptions);
                                 }
                                 RuntimeContext rc =
                                         callContext == null ? RuntimeContext.empty() : callContext;
@@ -6607,7 +6742,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                                 new ModelCallInput(
                                                                         messages,
                                                                         tools,
-                                                                        options,
+                                                                        fallbackOptions,
                                                                         fallbackModel),
                                                                 callId,
                                                                 purpose,
@@ -6657,6 +6792,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             @Override
             public String getModelName() {
                 return activeModel.get().getModelName();
+            }
+
+            @Override
+            public boolean supportsToolChoiceSpecific() {
+                return activeModel.get().supportsToolChoiceSpecific();
             }
 
             @Override
@@ -7289,7 +7429,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return modelConfig;
     }
 
-    /** Returns the reasoning-loop configuration (maxIters, stopOnReject). */
+    /** Returns the reasoning-loop configuration. */
     public ReactConfig getReactConfig() {
         return reactConfig;
     }
@@ -7400,6 +7540,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         Toolkit toolkit = new Toolkit();
 
         int maxIters = 10;
+        private int structuredOutputGraceIters = ReactConfig.DEFAULT_STRUCTURED_OUTPUT_GRACE_ITERS;
         ExecutionConfig modelExecutionConfig;
         ExecutionConfig toolExecutionConfig;
         GenerateOptions generateOptions;
@@ -7521,6 +7662,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             copy.modelIdentity = this.modelIdentity;
             copy.toolkit = this.toolkit;
             copy.maxIters = this.maxIters;
+            copy.structuredOutputGraceIters = this.structuredOutputGraceIters;
             copy.modelExecutionConfig = this.modelExecutionConfig;
             copy.toolExecutionConfig = this.toolExecutionConfig;
             copy.generateOptions = this.generateOptions;
@@ -7672,6 +7814,18 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         public Builder maxIters(int maxIters) {
             this.maxIters = maxIters;
+            return this;
+        }
+
+        /**
+         * Sets the shared retry budget for tool-based structured output. Early prose retries
+         * consume the same budget as recovery rounds after {@link #maxIters(int)}.
+         *
+         * @param iters positive retry budget, default 5
+         * @return this builder
+         */
+        public Builder structuredOutputGraceIters(int iters) {
+            this.structuredOutputGraceIters = iters;
             return this;
         }
 
@@ -8208,6 +8362,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             b.model = agent.getModel();
             b.modelIdentity = agent.getModelIdentity();
             b.maxIters = agent.getMaxIters();
+            b.structuredOutputGraceIters = agent.getReactConfig().structuredOutputGraceIters();
             b.generateOptions = agent.getGenerateOptions();
             ModelConfig srcModelConfig = agent.getModelConfig();
             if (srcModelConfig != null) {
