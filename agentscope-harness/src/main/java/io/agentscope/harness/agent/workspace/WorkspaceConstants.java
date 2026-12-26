@@ -30,6 +30,7 @@ public final class WorkspaceConstants {
     public static final String SKILLS_DIR = "skills";
     public static final String KNOWLEDGE_DIR = "knowledge";
     public static final String KNOWLEDGE_MD = "KNOWLEDGE.md";
+    public static final String DEFAULT_KNOWLEDGE_FILE = KNOWLEDGE_DIR + "/" + KNOWLEDGE_MD;
 
     public static final String AGENTS_DIR = "agents";
     public static final String SESSIONS_DIR = "sessions";

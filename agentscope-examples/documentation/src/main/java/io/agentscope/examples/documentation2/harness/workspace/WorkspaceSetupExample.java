@@ -25,16 +25,16 @@ import java.nio.file.Path;
 
 /**
  * WorkspaceSetupExample — Demonstrates the workspace directory layout and how each file is
- * loaded into the agent's system prompt.
+ * loaded into the agent's context.
  *
  * <p>What this example shows:
  * <ol>
  *   <li><b>Workspace layout</b> — creates a full workspace with {@code AGENTS.md},
- *       {@code knowledge/KNOWLEDGE.md}, {@code subagents/researcher.md}, and a custom
+ *       {@code handbook/overview.md}, {@code subagents/researcher.md}, and a custom
  *       {@code PREFERENCES.md}.</li>
  *   <li><b>{@code AGENTS.md} injection</b> — the persona file is injected into the system
  *       prompt every reasoning step.</li>
- *   <li><b>Knowledge directory</b> — {@code KNOWLEDGE.md} is injected in full; other files
+ *   <li><b>Knowledge entry</b> — {@code knowledgeFile} selects the overview. Files
  *       under {@code knowledge/} are listed by path and read on demand.</li>
  *   <li><b>{@code additionalContextFile}</b> — custom files injected alongside the standard
  *       workspace content.</li>
@@ -75,10 +75,11 @@ public class WorkspaceSetupExample {
                 - Refer to PREFERENCES.md for response formatting rules.
                 """);
 
-        // knowledge/KNOWLEDGE.md — domain knowledge entry point
-        Path knowledgeDir = Files.createDirectories(workspace.resolve("knowledge"));
+        // Use an existing handbook in place of the default knowledge/KNOWLEDGE.md.
+        String overview = "handbook/overview.md";
+        Files.createDirectories(workspace.resolve("handbook"));
         Files.writeString(
-                knowledgeDir.resolve("KNOWLEDGE.md"),
+                workspace.resolve(overview),
                 """
                 # Phoenix Project Knowledge Base
 
@@ -99,6 +100,7 @@ public class WorkspaceSetupExample {
                 """);
 
         // knowledge/api-conventions.md — additional reference (listed but not injected)
+        Path knowledgeDir = Files.createDirectories(workspace.resolve("knowledge"));
         Files.writeString(
                 knowledgeDir.resolve("api-conventions.md"),
                 """
@@ -154,6 +156,7 @@ public class WorkspaceSetupExample {
                         .sysPrompt("You are the Phoenix project assistant.")
                         .model("dashscope:qwen-plus")
                         .workspace(workspace)
+                        .knowledgeFile(overview)
                         .additionalContextFile("PREFERENCES.md")
                         .maxContextTokens(4000)
                         .build();

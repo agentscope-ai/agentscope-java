@@ -17,8 +17,8 @@ package io.agentscope.harness.agent.workspace;
 
 import static io.agentscope.harness.agent.workspace.WorkspaceConstants.AGENTS_DIR;
 import static io.agentscope.harness.agent.workspace.WorkspaceConstants.AGENTS_MD;
+import static io.agentscope.harness.agent.workspace.WorkspaceConstants.DEFAULT_KNOWLEDGE_FILE;
 import static io.agentscope.harness.agent.workspace.WorkspaceConstants.KNOWLEDGE_DIR;
-import static io.agentscope.harness.agent.workspace.WorkspaceConstants.KNOWLEDGE_MD;
 import static io.agentscope.harness.agent.workspace.WorkspaceConstants.MEMORY_DIR;
 import static io.agentscope.harness.agent.workspace.WorkspaceConstants.MEMORY_MD;
 import static io.agentscope.harness.agent.workspace.WorkspaceConstants.SESSIONS_DIR;
@@ -134,6 +134,7 @@ public class WorkspaceManager implements AutoCloseable {
     private final AbstractFilesystem filesystem;
     private final NamespaceFactory namespaceFactory;
     private final WorkspaceIndex legacyIndex;
+    private final String knowledgeFile;
 
     public WorkspaceManager(Path workspace) {
         this(workspace, null, null, null);
@@ -149,6 +150,29 @@ public class WorkspaceManager implements AutoCloseable {
         return new WorkspaceManager(workspace, filesystem, null, namespaceFactory);
     }
 
+    /**
+     * Creates a workspace with an explicit namespace resolver and a workspace-relative
+     * knowledge entry file. The reference catalog remains under {@code knowledge/}.
+     */
+    public static WorkspaceManager withNamespace(
+            Path workspace,
+            AbstractFilesystem filesystem,
+            NamespaceFactory namespaceFactory,
+            String knowledgeFile) {
+        String path = knowledgeFile == null ? "" : knowledgeFile.strip().replace('\\', '/');
+        AbstractFilesystem.validatePath(path);
+        if (path.startsWith("/")
+                || path.matches("^[A-Za-z]:.*")
+                || path.endsWith("/")
+                || path.equals(".")
+                || path.endsWith("/.")) {
+            throw new IllegalArgumentException(
+                    "Expected a workspace-relative knowledge file: " + path);
+        }
+        String normalized = Path.of(path).normalize().toString().replace('\\', '/');
+        return new WorkspaceManager(workspace, filesystem, null, namespaceFactory, normalized);
+    }
+
     /** @deprecated The caller's index is no longer used by workspace operations. */
     @Deprecated(since = "2.1.0")
     public WorkspaceManager(Path workspace, AbstractFilesystem filesystem, WorkspaceIndex index) {
@@ -162,6 +186,16 @@ public class WorkspaceManager implements AutoCloseable {
             AbstractFilesystem filesystem,
             WorkspaceIndex index,
             NamespaceFactory namespaceFactory) {
+        this(workspace, filesystem, index, namespaceFactory, DEFAULT_KNOWLEDGE_FILE);
+    }
+
+    private WorkspaceManager(
+            Path workspace,
+            AbstractFilesystem filesystem,
+            WorkspaceIndex index,
+            NamespaceFactory namespaceFactory,
+            String knowledgeFile) {
+        this.knowledgeFile = knowledgeFile;
         this.workspace = workspace;
         this.filesystem = filesystem;
         this.namespaceFactory = namespaceFactory;
@@ -255,9 +289,9 @@ public class WorkspaceManager implements AutoCloseable {
         return readWithOverride(rc, AGENTS_MD);
     }
 
-    /** Reads KNOWLEDGE.md content from the knowledge directory. */
+    /** Reads the configured knowledge entry, defaulting to {@code knowledge/KNOWLEDGE.md}. */
     public String readKnowledgeMd(RuntimeContext rc) {
-        return readWithOverride(rc, KNOWLEDGE_DIR + "/" + KNOWLEDGE_MD);
+        return readWithOverride(rc, knowledgeFile);
     }
 
     /**
