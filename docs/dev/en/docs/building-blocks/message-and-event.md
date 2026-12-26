@@ -452,6 +452,15 @@ agent.streamEvents(new UserMessage("user", "Help me fix this bug"))
         .blockLast();
 ```
 
+### Show retrieved sources before the answer
+
+For a RAG interface, the application can send sources and answer text over a single stream. [ApplicationLayerRagExample](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/documentation/src/main/java/io/agentscope/examples/documentation2/rag/ApplicationLayerRagExample.java) defines two application events:
+
+- `RetrievalResult` arrives first, even when the match list is empty. Each match carries a score and a document with `docId`, `chunkId`, content and metadata. The prompt uses the same matches.
+- `AgentUpdate` wraps each original `AgentEvent` from `agent.streamEvents(...)` in order. Render the answer from `TextBlockDeltaEvent` as above.
+
+Subscribe once per question. Cancelling after the retrieval result skips generation. When forwarding sources to a browser, check the user's access and send only the fields that the UI needs.
+
 ## Further reading
 
 
