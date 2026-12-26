@@ -379,6 +379,16 @@ Toolkit toolkit = new Toolkit();
 toolkit.registerMcpClient(weather).block();
 ```
 
+**无状态模式**。如果服务端明确允许跳过 MCP 握手直接发送 `tools/list` 和 `tools/call`，可在构建客户端前加上 `.stateless(true)`。每次操作创建独立的 MCP 会话和传输对象，跳过 `initialize` 和 `notifications/initialized`。需要协议协商或用户交互（elicitation）的服务端请保留默认的有状态模式。无状态模式仅支持 Streamable HTTP。端点必须是完整的 HTTP 或 HTTPS URL，`timeout` 必须为正值。客户端可以接收 POST 返回的 JSON 或 SSE 事件流，不会另发 GET 建立事件流。
+
+每个无状态客户端复用一个 JDK HTTP 客户端和连接池。`customizeStreamableHttpClient` 在构建每个客户端时执行一次。`buildSync()` 在调用线程上执行该回调，`buildAsync()` 在 Reactor 的 `boundedElastic` 调度器上执行。请通过 `httpRequestCustomizer` 为每次请求设置身份凭证，避免在共享的 Cookie 存储中保存租户身份。无论使用 `buildSync()` 还是 `buildAsync()`，POST 和会话清理 DELETE 的请求回调都在 Reactor 的 `boundedElastic` 调度器上执行。回调可能并发运行，需保证线程安全。
+
+使用同一个 `McpTransportContext` 实例的并发工具发现请求可以共享一次查询。单个订阅者取消不会影响其他订阅者。不同凭证请使用独立的上下文，工具集不同时还应分别创建 `Toolkit`。如果配置了 HTTP 自定义回调但未提供身份上下文，客户端会分别查询。查询完成后，客户端不缓存工具列表。
+
+无状态工具发现的所有分页共用 `timeout` 设置的时限。游标重复时，查询会报错并停止。传输清理单独计时，最长为 2 秒，且不超过 `timeout`。清理失败时，客户端记录警告并保留原始结果或异常。DELETE 返回 404（会话已不存在）或 405（服务端不支持 DELETE）时不记录警告。最后一个等待者取消后，客户端会释放本次查询的传输资源。注册失败或取消后可复用客户端。
+
+多个 `Toolkit` 共享同一个客户端时，任意一个调用 `removeMcpClient(name)` 移除它或调用 `closeMcpClients()` 都会关闭该客户端，影响所有共享方。如果需要独立关闭，请分别构建客户端。
+
 </Tab>
 
 
