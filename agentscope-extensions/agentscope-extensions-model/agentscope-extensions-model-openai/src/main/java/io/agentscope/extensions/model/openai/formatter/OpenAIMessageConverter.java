@@ -215,16 +215,15 @@ public class OpenAIMessageConverter {
                         }
                         contentParts.add(OpenAIContentPart.inputAudio(audioData, format));
                     } else if (source instanceof URLSource urlSource) {
-                        // For URL-based audio, we need to add as text since OpenAI
-                        // input_audio requires base64
+                        // OpenAI input_audio requires base64; download/read URL sources when the
+                        // format is wav/mp3, otherwise keep a text reference.
                         String url = urlSource.getUrl();
                         if (url == null || url.isEmpty()) {
                             log.warn("URLSource has null or empty URL, using placeholder");
                             contentParts.add(OpenAIContentPart.text("[Audio URL - missing]"));
                             continue;
                         }
-                        log.warn("URL-based audio not directly supported, using text reference");
-                        contentParts.add(OpenAIContentPart.text("[Audio URL: " + url + "]"));
+                        contentParts.add(convertUrlAudioToContentPart(urlSource));
                     } else {
                         log.warn(
                                 "Unknown audio source type: {}", source.getClass().getSimpleName());
@@ -278,13 +277,14 @@ public class OpenAIMessageConverter {
                         if (source instanceof Base64Source b64) {
                             String format = detectAudioFormat(b64.getMediaType());
                             contentParts.add(OpenAIContentPart.inputAudio(b64.getData(), format));
+                        } else if (source instanceof URLSource urlSource) {
+                            contentParts.add(convertUrlAudioToContentPart(urlSource));
                         } else {
                             log.warn(
-                                    "URL-based audio DataBlock not supported by OpenAI input_audio;"
-                                            + " using text reference");
+                                    "Unsupported audio DataBlock source type: {}",
+                                    source.getClass().getSimpleName());
                             contentParts.add(
-                                    OpenAIContentPart.text(
-                                            "[Audio URL: " + ((URLSource) source).getUrl() + "]"));
+                                    OpenAIContentPart.text("[Audio - unsupported source type]"));
                         }
                     } else {
                         log.warn("DataBlock has unroutable MIME type '{}', skipping", mimeType);
@@ -598,6 +598,54 @@ public class OpenAIMessageConverter {
      */
     private String detectAudioFormat(String mediaType) {
         return OpenAIConverterUtils.detectAudioFormat(mediaType);
+    }
+
+    /**
+     * Convert a URL-sourced audio payload to an OpenAI content part.
+     *
+     * <p>Promotes only wav/mp3 to {@code input_audio} after loading via shared {@link MediaUtils}
+     * readers. Unsupported formats, unreadable/oversized payloads, and download failures keep the
+     * existing text-reference fallback.
+     *
+     * @param urlSource audio URL / local path source
+     * @return {@code input_audio} part or a text reference
+     */
+    private OpenAIContentPart convertUrlAudioToContentPart(URLSource urlSource) {
+        String url = urlSource.getUrl();
+        String mimeType;
+        try {
+            mimeType = MediaUtils.resolveMimeType(urlSource);
+        } catch (IllegalArgumentException e) {
+            log.warn(
+                    "Cannot resolve audio MIME type for URL '{}', using text reference: {}",
+                    url,
+                    e.getMessage());
+            return OpenAIContentPart.text("[Audio URL: " + url + "]");
+        }
+
+        String format = OpenAIConverterUtils.resolveOpenAiInputAudioFormat(mimeType);
+        if (format == null) {
+            log.warn(
+                    "OpenAI input_audio supports wav/mp3 only; got '{}' for URL '{}', using text"
+                            + " reference",
+                    mimeType,
+                    url);
+            return OpenAIContentPart.text("[Audio URL: " + url + "]");
+        }
+
+        try {
+            String data = OpenAIConverterUtils.loadUrlToBase64(url);
+            if (data == null || data.isEmpty()) {
+                log.warn("Empty audio data from URL '{}', using text reference", url);
+                return OpenAIContentPart.text("[Audio URL: " + url + "]");
+            }
+            return OpenAIContentPart.inputAudio(data, format);
+        } catch (Exception e) {
+            String errorMsg =
+                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            log.warn("Failed to load URL audio '{}': {}; using text reference", url, errorMsg, e);
+            return OpenAIContentPart.text("[Audio URL: " + url + "]");
+        }
     }
 
     /** Sanitizes a message name to satisfy OpenAI's {@code ^[a-zA-Z0-9_-]{1,64}$} constraint. */
