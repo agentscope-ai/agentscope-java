@@ -28,6 +28,7 @@ import io.agentscope.core.a2a.server.transport.DeploymentProperties;
 import io.agentscope.spring.boot.AgentscopeAutoConfiguration;
 import io.agentscope.spring.boot.a2a.controller.A2aJsonRpcController;
 import io.agentscope.spring.boot.a2a.controller.AgentCardController;
+import io.agentscope.spring.boot.a2a.controller.NamedAgentController;
 import io.agentscope.spring.boot.a2a.listener.ServerReadyListener;
 import io.agentscope.spring.boot.a2a.properties.A2aAgentCardProperties;
 import io.agentscope.spring.boot.a2a.properties.A2aCommonProperties;
@@ -76,6 +77,7 @@ import org.springframework.core.env.Environment;
     JSONRPCProperties.class
 })
 @ConditionalOnClass({AgentScopeA2aServer.class})
+@ConditionalOnMissingBean(NamedAgentController.class)
 @ConditionalOnWebApplication
 @ConditionalOnProperty(
         prefix = Constants.A2A_SERVER_PREFIX,

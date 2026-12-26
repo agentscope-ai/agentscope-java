@@ -47,11 +47,10 @@ Msg result = remote.call(new UserMessage("Translate to English: 你好")).block(
 ```java
 import io.agentscope.core.a2a.agent.card.WellKnownAgentCardResolver;
 
-WellKnownAgentCardResolver resolver = new WellKnownAgentCardResolver(
-    "http://127.0.0.1:8080",
-    "/.well-known/agent-card.json",
-    Map.of()
-);
+WellKnownAgentCardResolver resolver = WellKnownAgentCardResolver.builder()
+    .baseUrl("http://127.0.0.1:8080")
+    .relativeCardPath("/.well-known/agent-card.json")
+    .build();
 
 A2aAgent remote = A2aAgent.builder()
     .name("remote")
@@ -104,6 +103,56 @@ server.postEndpointReady();   // Web 服务监听端口后再调用，触发注�
 - `TaskStore` / `QueueManager`：任务和事件队列存储，默认是内存实现，生产可换成持久化版本。
 - `PushNotificationConfigStore` / `PushNotificationSender`：推送通知。
 - `AgentRegistry`：把 `AgentCard` 注册到外部注册中心（如 Nacos，见 [Nacos](/dev/zh/integration/infrastructure/nacos)）。
+
+## 在一个 Spring Boot 服务中暴露多个 Agent
+
+使用 `agentscope-a2a-spring-boot-starter` 时，注册一个 `NamedAgentController` Bean 即可把单 Agent 端点换成按名称区分的路由。下面的应用在 8080 端口提供两个 Agent，分别使用应用提供的 `orderRunner` 和 `billingRunner` 两个 `AgentRunner` Bean。
+
+```java
+import io.agentscope.core.a2a.server.AgentScopeA2aServer;
+import io.agentscope.core.a2a.server.executor.runner.AgentRunner;
+import io.agentscope.core.a2a.server.transport.DeploymentProperties;
+import io.agentscope.spring.boot.a2a.controller.NamedAgentController;
+import java.util.Map;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration(proxyBeanMethods = false)
+class AgentRoutes {
+    @Bean
+    AgentScopeA2aServer orders(@Qualifier("orderRunner") AgentRunner runner) {
+        return server("orders", runner);
+    }
+
+    @Bean
+    AgentScopeA2aServer billing(@Qualifier("billingRunner") AgentRunner runner) {
+        return server("billing", runner);
+    }
+
+    private AgentScopeA2aServer server(String name, AgentRunner runner) {
+        return AgentScopeA2aServer.builder(runner)
+                .deploymentProperties(new DeploymentProperties(
+                        "127.0.0.1", 8080, "/agents/" + name))
+                .build();
+    }
+
+    @Bean
+    NamedAgentController routes(@Qualifier("orders") AgentScopeA2aServer orders,
+                                @Qualifier("billing") AgentScopeA2aServer billing) {
+        return new NamedAgentController(Map.of("orders", orders, "billing", billing));
+    }
+}
+```
+
+控制器只公开映射表中列出的服务。每个服务默认使用独立的任务存储。Spring 在应用就绪后触发注册，并在应用关闭时关闭各个服务 Bean。
+
+| Agent | 获取卡片（GET） | JSON-RPC 和流式调用（POST） |
+| --- | --- | --- |
+| 订单 | `/agents/orders/.well-known/agent-card.json` | `/agents/orders` |
+| 账单 | `/agents/billing/.well-known/agent-card.json` | `/agents/billing` |
+
+路由名可使用英文字母、数字、下划线和连字符。未知路由返回 HTTP 404。请在 `DeploymentProperties` 中填写客户端可访问的主机、端口和路径，并包含应用的上下文路径。要调用订单 Agent，在上文的解析器构建器中设置 `.relativeCardPath("/agents/orders/.well-known/agent-card.json")`。客户端将向卡片中公布的地址发送请求。
 
 ## Spring Boot Starter
 
