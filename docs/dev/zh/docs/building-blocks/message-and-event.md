@@ -53,7 +53,9 @@ en_link: /dev/en/docs/building-blocks/message-and-event
 `getFinishedReason()` 返回 `null`。普通消息、旧数据以及没有对应终止原因的
 `ALL_TOOLS_DENIED` 也可能返回 `null`。请使用 `getGenerateReason()` 判断如何恢复执行。
 
-当 `ReActAgent` 内部回复流程失败时，可以读取终止事件 `AgentEndEvent` 的 `getError()` 获取可展示的安全提示。仍需单独处理随后的 `onError`，原始异常可能包含敏感信息。
+当 `ReActAgent` 内部回复流程失败时，可以读取终止事件 `AgentEndEvent` 的 `getError()` 获取可展示的安全提示。请单独处理传到调用方的 `onError`，原始异常可能包含敏感信息。
+
+如果 `onAgent` 中间件通过重新订阅来重试，每次尝试的 `AgentStartEvent` 和 `AgentEndEvent` 共享一个新的 `replyId`。同一次运行的 `runId` 保持不变。重试成功时，调用方仍可能看到前一次尝试的 `ERROR` 事件。
 
 若回复在工具执行期间失败，Agent 会保留已有结果，并在保存状态前为缺失的结果补写 `reply_failed` 错误。若工具执行后的 Hook 失败，Agent 会保留工具的完成状态，用占位提示替代未经处理的输出。若 Durable 的结果归一化失败，恢复时可以从日志重新归一化，无需再次执行工具。等待审批或外部执行的调用仍可恢复，分批回填时尚未收到结果的调用也会保留。
 

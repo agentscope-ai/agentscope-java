@@ -54,7 +54,9 @@ The reply remains open and `getFinishedReason()` returns `null`. Ordinary messag
 legacy payloads, and unmapped stops such as `ALL_TOOLS_DENIED` can also return `null`.
 Use `getGenerateReason()` to decide how to resume.
 
-If the `ReActAgent` reply lifecycle fails, read `getError()` on the terminal `AgentEndEvent` for a safe message to display. Handle the subsequent `onError` separately. The original exception may contain sensitive details.
+If the `ReActAgent` reply lifecycle fails, read `getError()` on the terminal `AgentEndEvent` for a safe message to display. Handle any `onError` that reaches the caller separately. The original exception may contain sensitive details.
+
+If `onAgent` middleware retries by resubscribing, each attempt gets a new `replyId` shared by its `AgentStartEvent` and `AgentEndEvent`. The `runId` stays the same. You may see an earlier attempt’s `ERROR` event even when the retry succeeds.
 
 If the reply fails during tool execution, the agent preserves completed results and records a `reply_failed` error for missing results before saving state. If a post-acting hook fails, the agent retains the completion status and uses a placeholder for unprocessed output. If a Durable result normalizer fails, recovery can retry normalization from the journal without rerunning the tool. Calls awaiting approval or external execution remain open, including those still outstanding after partial results arrive.
 

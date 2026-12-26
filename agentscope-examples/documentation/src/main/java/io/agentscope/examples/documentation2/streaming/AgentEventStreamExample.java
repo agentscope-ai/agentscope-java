@@ -128,8 +128,7 @@ public class AgentEventStreamExample {
      */
     private static void handleEvent(AgentEvent event) {
         if (event instanceof AgentStartEvent e) {
-            // Emitted once at the very beginning of an invocation.
-            // replyId correlates all subsequent events to this invocation.
+            // Match this attempt's start and end by replyId. An onAgent retry gets a new ID.
             System.out.printf(
                     "[AGENT_START]        agent=%s  replyId=%s%n", e.getName(), e.getReplyId());
 
@@ -172,7 +171,7 @@ public class AgentEventStreamExample {
                     "[TOOL_RESULT_END]    callId=%s  state=%s%n", e.getToolCallId(), e.getState());
 
         } else if (event instanceof AgentEndEvent e) {
-            // A failed reply still propagates the original exception after this event.
+            // A failed attempt emits its end before onAgent can retry the error.
             System.out.printf(
                     "[AGENT_END]          replyId=%s  reason=%s%n",
                     e.getReplyId(), e.getFinishedReason());

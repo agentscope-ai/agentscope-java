@@ -18,6 +18,7 @@ package io.agentscope.core.agent;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -43,7 +44,9 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.middleware.ActingInput;
+import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ModelHttpException;
@@ -111,6 +114,75 @@ class ReActAgentReplyFailureTest {
             StepVerifier.create(agent.call("retry"))
                     .expectErrorMatches(e -> e == failure)
                     .verify(TIMEOUT);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void onAgentRetryPairsEachAttemptWithItsOwnEnd(boolean exhaustRetries) {
+        var attempts = new AtomicInteger();
+        var failure = new IllegalStateException("model failed");
+        var retry =
+                new MiddlewareBase() {
+                    @Override
+                    public Flux<AgentEvent> onAgent(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            AgentInput input,
+                            Function<AgentInput, Flux<AgentEvent>> next) {
+                        return next.apply(input).retry(1);
+                    }
+
+                    @Override
+                    public void onAgentStateReady(
+                            Agent agent, RuntimeContext ctx, AgentState state, List<Msg> msgs) {
+                        if (attempts.incrementAndGet() == 1) {
+                            throw new IllegalStateException("setup failed");
+                        }
+                    }
+                };
+        var model =
+                exhaustRetries
+                        ? new MockModel(
+                                msgs -> {
+                                    throw failure;
+                                })
+                        : new MockModel("ok");
+        try (var agent = ReActAgent.builder().name("test").model(model).middleware(retry).build()) {
+            var run = agent.prepareRun(List.of(new UserMessage("hi")), RuntimeContext.empty());
+            var lifecycle = new ArrayList<AgentEvent>();
+            var verifier =
+                    StepVerifier.create(
+                                    run.stream()
+                                            .filter(
+                                                    e ->
+                                                            e instanceof AgentStartEvent
+                                                                    || e instanceof AgentEndEvent)
+                                            .doOnNext(lifecycle::add))
+                            .expectNextCount(4);
+            if (exhaustRetries) {
+                verifier.expectErrorMatches(e -> e == failure).verify(TIMEOUT);
+            } else {
+                verifier.expectComplete().verify(TIMEOUT);
+            }
+            var first = assertInstanceOf(AgentStartEvent.class, lifecycle.get(0));
+            var failed = assertInstanceOf(AgentEndEvent.class, lifecycle.get(1));
+            var second = assertInstanceOf(AgentStartEvent.class, lifecycle.get(2));
+            var last = assertInstanceOf(AgentEndEvent.class, lifecycle.get(3));
+            assertEquals(first.getReplyId(), failed.getReplyId());
+            assertEquals(second.getReplyId(), last.getReplyId());
+            assertNotEquals(first.getReplyId(), second.getReplyId());
+            assertTrue(
+                    lifecycle.stream().allMatch(e -> run.runId().equals(e.getExecution().runId())));
+            assertEquals(ReplyFinishedReason.ERROR, failed.getFinishedReason());
+            assertEquals(ErrorType.SETUP, failed.getError().type());
+            assertEquals(
+                    exhaustRetries ? ReplyFinishedReason.ERROR : ReplyFinishedReason.COMPLETED,
+                    last.getFinishedReason());
+            if (exhaustRetries) assertEquals(ErrorType.UNKNOWN, last.getError().type());
+            assertEquals(
+                    exhaustRetries ? RunOutcome.Status.FAILED : RunOutcome.Status.COMPLETED,
+                    run.outcome().block(TIMEOUT).status());
         }
     }
 

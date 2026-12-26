@@ -1716,13 +1716,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     } else if (effective.get(ContinuationSuppression.class) != null) {
                         effective.put(ContinuationSuppression.class, null);
                     }
-                    String replyId = UUID.randomUUID().toString().replace("-", "");
                     Flux<AgentEvent> events =
                             resolveModelAtEntry(
                                             effective,
-                                            replyId,
-                                            buildIdentifiedAgentStream(
-                                                    msgs, effective, doCallFn, replyId))
+                                            buildIdentifiedAgentStream(msgs, effective, doCallFn))
                                     .doOnNext(
                                             event -> {
                                                 if (event.getSource() == null
@@ -1751,7 +1748,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
      * {@link Model} instance, skip the scheduler hop — there is nothing to resolve.
      */
     private Flux<AgentEvent> resolveModelAtEntry(
-            RuntimeContext effective, String replyId, Flux<AgentEvent> events) {
+            RuntimeContext effective, Flux<AgentEvent> events) {
         if (modelIdentity == null || effective.get(Model.class) != null) {
             return events;
         }
@@ -1760,15 +1757,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 // Map only resolution errors; the subscribed reply owns its own terminal event.
                 .flatMapMany(
                         model -> events,
-                        error ->
-                                Flux.<AgentEvent>just(
-                                                new AgentStartEvent(
-                                                        threadKey(effective).sessionId(),
-                                                        replyId,
-                                                        getName()),
-                                                failureEvent(replyId, error, true))
-                                        .concatWith(Flux.error(error)),
+                        error -> {
+                            AgentStartEvent start = newReplyStart(effective);
+                            return Flux.<AgentEvent>just(
+                                            start, failureEvent(start.getReplyId(), error, true))
+                                    .concatWith(Flux.error(error));
+                        },
                         Flux::empty);
+    }
+
+    private AgentStartEvent newReplyStart(RuntimeContext context) {
+        return new AgentStartEvent(
+                threadKey(context).sessionId(),
+                UUID.randomUUID().toString().replace("-", ""),
+                getName());
     }
 
     private static void completeInvocation(FluxSink<AgentEvent> sink, String replyId, Msg result) {
@@ -1808,19 +1810,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     }
 
     private Flux<AgentEvent> buildIdentifiedAgentStream(
-            List<Msg> msgs,
-            RuntimeContext context,
-            Function<List<Msg>, Mono<Msg>> doCallFn,
-            String replyId) {
+            List<Msg> msgs, RuntimeContext context, Function<List<Msg>, Mono<Msg>> doCallFn) {
         Function<AgentInput, Flux<AgentEvent>> core =
                 input ->
                         Flux.<AgentEvent>create(
                                 sink -> {
-                                    sink.next(
-                                            new AgentStartEvent(
-                                                    threadKey(context).sessionId(),
-                                                    replyId,
-                                                    getName()));
+                                    // onAgent can resubscribe within the same run.
+                                    AgentStartEvent start = newReplyStart(context);
+                                    String replyId = start.getReplyId();
+                                    sink.next(start);
                                     reactor.util.context.Context subscriberCtx =
                                             reactor.util.context.Context.of(sink.contextView());
 
@@ -2319,10 +2317,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     scope.finalAnswerGateEngine.structuredOutputTool(true);
 
                     return scope.doCallInner(msgs)
-                            .onErrorResume(error -> saveStateAfterCallFailure(scope, error))
                             .flatMap(
                                     result -> {
-                                        Msg out = result;
                                         // Gate the structured answer only when the loop
                                         // ended via the acting stop of a successful
                                         // generate_response — that terminal never passes
@@ -2334,20 +2330,13 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                 && scope.soResultMsg != null
                                                 && result.getGenerateReason()
                                                         == GenerateReason.ACTING_STOP_REQUESTED) {
-                                            // The completed structured answer passes the
-                                            // final-answer gate before delivery: this is a
-                                            // completion exit, not an interrupt-like stop —
-                                            // memory write and any certified projection land
-                                            // inside the gate. A veto re-enters reasoning,
-                                            // so the session is saved only after the gate.
-                                            return certifyFallbackCompletion(scope, jsonSchema)
-                                                    .flatMap(
-                                                            gated ->
-                                                                    saveStateToSession(scope)
-                                                                            .thenReturn(gated));
+                                            return certifyFallbackCompletion(scope, jsonSchema);
                                         }
-                                        return saveStateToSession(scope).thenReturn(out);
+                                        return Mono.just(result);
                                     })
+                            // A gate veto re-enters reasoning and can leave new tool calls pending.
+                            .onErrorResume(error -> saveStateAfterCallFailure(scope, error))
+                            .flatMap(result -> saveStateToSession(scope).thenReturn(result))
                             .switchIfEmpty(
                                     Mono.defer(
                                             () ->

@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.event.AgentEndEvent;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.ConfirmResult;
@@ -61,6 +62,7 @@ import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.FinalAnswerDecision;
 import io.agentscope.core.middleware.FinalAnswerInput;
@@ -83,6 +85,7 @@ import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.core.util.MessageUtils;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -100,10 +103,13 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
+import reactor.test.StepVerifier;
 
 /**
  * Behavior tests for the final-answer gate chain: gates are consulted
@@ -2799,6 +2805,74 @@ class ReActAgentFinalAnswerGateTest {
         assertEquals(2, gate.inputs.size(), "completion + retry-round consultations");
         assertEquals(List.of(0, 1), gate.retryCounts(), "the completion path consulted the gate");
         assertEquals(FinishReason.FINAL_ANSWER, gate.finishReasons().get(0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedFallbackRetryReconcilesTheJournalBeforeTheNextTurn(boolean stream) {
+        var payload =
+                Map.<String, Object>of(
+                        "response", Map.of("location", "Paris", "temperature", "21C"));
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(soToolResponse("so1", payload)),
+                                () -> Flux.just(soToolResponse("so2", payload)),
+                                () -> Flux.just(textResponse("next"))));
+        var failure = new IllegalStateException("acting failed on retry");
+        var failOnRetry =
+                new MiddlewareBase() {
+                    @Override
+                    public Flux<AgentEvent> onActing(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            ActingInput input,
+                            Function<ActingInput, Flux<AgentEvent>> next) {
+                        return "so2".equals(input.toolCalls().get(0).getId())
+                                ? Flux.error(failure)
+                                : next.apply(input);
+                    }
+                };
+        var builder =
+                baseBuilder(model)
+                        .middlewares(List.of(GateRecorder.rejecting("Paris", 1), failOnRetry))
+                        .threadJournalStore(new InMemoryThreadJournalStore());
+        var context = rc("user", "session");
+        try (var agent = builder.build()) {
+            if (stream) {
+                StepVerifier.create(
+                                agent.streamEvents("hi", WeatherResponse.class, context)
+                                        .ofType(AgentEndEvent.class))
+                        .assertNext(
+                                end ->
+                                        assertEquals(
+                                                ReplyFinishedReason.ERROR, end.getFinishedReason()))
+                        .expectErrorMatches(error -> error == failure)
+                        .verify(TIMEOUT);
+            } else {
+                StepVerifier.create(agent.call("hi", WeatherResponse.class, context))
+                        .expectErrorMatches(error -> error == failure)
+                        .verify(TIMEOUT);
+            }
+        }
+        try (var reopened = builder.build()) {
+            var saved = reopened.getAgentState(rc("user", "session"));
+            assertTrue(MessageUtils.pendingToolUseIds(saved.getContext()).isEmpty());
+            assertNull(saved.getFinalAnswerRetry());
+            var results =
+                    saved.getContext().stream()
+                            .flatMap(msg -> msg.getContentBlocks(ToolResultBlock.class).stream())
+                            .filter(result -> "so2".equals(result.getId()))
+                            .toList();
+            assertEquals(1, results.size());
+            assertEquals(ToolResultState.ERROR, results.get(0).getState());
+            assertTrue(JsonUtils.getJsonCodec().toJson(results).contains("reply_failed"));
+            assertEquals(
+                    "next",
+                    reopened.call("continue", rc("user", "session"))
+                            .block(TIMEOUT)
+                            .getTextContent());
+        }
     }
 
     @Test
