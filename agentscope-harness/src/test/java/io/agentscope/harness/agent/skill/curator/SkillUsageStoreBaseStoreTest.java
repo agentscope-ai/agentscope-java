@@ -77,4 +77,41 @@ class SkillUsageStoreBaseStoreTest {
         assertEquals(1, report.size());
         assertEquals("d1", report.get(0).getKey());
     }
+
+    @Test
+    void loadAll_walksPastTheFirstPage() {
+        InMemoryStore store = new InMemoryStore();
+        SkillUsageStore writer = SkillUsageStore.baseStore(store);
+        for (int i = 1000; i <= 2000; i++) {
+            writer.markAgentDraft("skill-" + i, "session-1");
+        }
+        SkillUsageStore reader = SkillUsageStore.baseStore(store);
+        assertTrue(reader.get("skill-2000").isPresent());
+        assertEquals(1001, reader.load().size(), "records after the first page must load");
+        assertEquals(1001, reader.agentCreatedReport().size());
+    }
+
+    @Test
+    void loadAll_terminatesWhenABackendIgnoresTheOffset() {
+        InMemoryStore store = new InMemoryStore();
+        SkillUsageStore writer = SkillUsageStore.baseStore(store);
+        for (int i = 0; i < 1200; i++) {
+            writer.markAgentDraft("skill-" + i, "session-1");
+        }
+        // A backend that answers every offset with the same first page must not loop
+        // forever: the walk stops once a page yields no new keys.
+        io.agentscope.harness.agent.filesystem.remote.store.BaseStore stale =
+                org.mockito.Mockito.mock(
+                        io.agentscope.harness.agent.filesystem.remote.store.BaseStore.class);
+        org.mockito.Mockito.when(
+                        stale.search(
+                                org.mockito.ArgumentMatchers.anyList(),
+                                org.mockito.ArgumentMatchers.anyInt(),
+                                org.mockito.ArgumentMatchers.anyInt()))
+                .thenAnswer(inv -> store.search(inv.getArgument(0), inv.getArgument(1), 0));
+        assertEquals(
+                1000,
+                SkillUsageStore.baseStore(stale).load().size(),
+                "the walk returns the delivered page and stops instead of looping");
+    }
 }

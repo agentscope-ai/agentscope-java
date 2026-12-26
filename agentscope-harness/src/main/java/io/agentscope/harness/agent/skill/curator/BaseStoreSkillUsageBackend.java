@@ -59,15 +59,29 @@ final class BaseStoreSkillUsageBackend implements SkillUsageBackend {
     public Map<String, SkillUsageRecord> loadAll() {
         Map<String, SkillUsageRecord> out = new LinkedHashMap<>();
         try {
-            List<StoreItem> items = store.search(NAMESPACE, SCAN_PAGE_SIZE, 0);
-            if (items == null) {
-                return out;
-            }
-            for (StoreItem item : items) {
-                SkillUsageRecord record = recordFromItem(item);
-                if (record != null && item.key() != null) {
-                    out.put(item.key(), record);
+            // Page through the whole namespace: one 1000-item page misses every later record
+            // (#5191). A short page is still followed (a backend may cap its own page below the
+            // requested size); the walk advances by the returned size and stops on an empty
+            // page, on a page that yields no new keys (a backend that ignores the offset), or
+            // on the safety guard. Missing/malformed records are skipped as before.
+            for (int offset = 0, sweeps = 0; sweeps < 10_000; sweeps++) {
+                List<StoreItem> items = store.search(NAMESPACE, SCAN_PAGE_SIZE, offset);
+                if (items == null || items.isEmpty()) {
+                    break;
                 }
+                int newKeys = 0;
+                for (StoreItem item : items) {
+                    SkillUsageRecord record = recordFromItem(item);
+                    if (record != null && item.key() != null) {
+                        if (out.put(item.key(), record) == null) {
+                            newKeys++;
+                        }
+                    }
+                }
+                if (newKeys == 0) {
+                    break;
+                }
+                offset += items.size();
             }
         } catch (RuntimeException e) {
             log.debug("BaseStoreSkillUsageBackend.loadAll() failed: {}", e.getMessage());
