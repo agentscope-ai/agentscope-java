@@ -10,6 +10,8 @@ An order-support agent has two registered tools, `lookup_order` and `issue_refun
 
 `CapabilitySurface` is the immutable grant list for one invocation. It can grant skills, tool groups, or individual tools. Your application determines the grants from the authenticated caller's identity. The agent uses them when preparing tool schemas and skill catalogs and when activating or executing capabilities. The order service still checks which orders the caller may access.
 
+> **Deployment boundary**: the file-system boundary of the grant layer is the sandbox projection — a restricted user's reach ends at what the current call projects into their sandbox. Local-with-shell deployments (no sandbox) have no such boundary: the shared host `.skills-cache` residue and workspace files remain directly readable by any caller holding shell or file-read tools. Serve restricted users from a sandboxed deployment.
+
 | Order-support requirement | What to configure |
 | --- | --- |
 | Staff can look up orders. Supervisors can also refund, with no extra confirmation. | Grant only. Supply a surface or configure `capabilityResolver`. |
@@ -123,7 +125,7 @@ Whitelists only — matching **any set dimension** grants:
 - Granting a **ToolGroup** implicitly grants every tool in it;
 - Granting a **tool** by name grants exactly that tool (grouping is ignored, and it does not amplify to sibling tools in the same group).
 
-**Grant skills by name, not by skillId.** The name is the business identity and the industry-standard unique locator: one entry covers every copy of that name in the catalog (catalogs use the standard merge semantics — same name keeps the higher-priority repository's copy). The skillId (`name + "_" + source`) remains the framework-internal registration and addressing key: loading takes a skillId, and because the standard naming rule forbids underscores in names, the first underscore in a skillId is always the separator — the split is unambiguous.
+**Grant skills by name, not by skillId.** The name is the business identity and the industry-standard unique locator: one entry covers every copy of that name in the catalog (catalogs use the standard merge semantics — same name keeps the higher-priority repository's copy), and — by design — **every version of that name**: a version pinned by the skill version policy, a historical version still resident in the mirror cache, and the current latest are all covered by the same entry, because version references never participate in grant matching (per-version authorization is a future requirement, not a current behavior). The skillId (`name + "_" + source`) remains the framework-internal registration and addressing key: loading takes a skillId, and because the standard naming rule forbids underscores in names, the first underscore in a skillId is always the separator — the split is unambiguous.
 
 Only whitelists are provided; there is no deny (reverse-ban) capability. Default is deny — anything not reachable from the enumeration does not exist.
 
