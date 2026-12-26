@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.model.openai.compat.deepseek;
 
+import static io.agentscope.core.model.ModelProviderSupport.booleanOption;
 import static io.agentscope.core.model.ModelProviderSupport.firstNonBlank;
 import static io.agentscope.core.model.ModelProviderSupport.trimToNull;
 import static io.agentscope.extensions.model.openai.OpenAIModelProviderSupport.applyAdvancedOptions;
@@ -66,12 +67,13 @@ public final class DeepSeekModelProvider implements ModelProvider {
         String endpointPath = trimToNull(context.getEndpointPath());
         boolean stream = context.getStream() != null ? context.getStream() : true;
         boolean officialEndpoint = DEFAULT_BASE_URL.equals(baseUrl);
+        boolean webSearch = Boolean.TRUE.equals(booleanOption(context, "webSearch"));
 
         OpenAIChatModel.Builder builder =
                 OpenAIChatModel.builder().apiKey(apiKey).modelName(modelName).stream(stream)
                         .baseUrl(baseUrl)
                         .endpointPath(endpointPath)
-                        .formatter(new DeepSeekFormatter())
+                        .formatter(new DeepSeekFormatter(false, webSearch))
                         .nativeStructuredOutput(false)
                         .supportsToolChoiceSpecific(officialEndpoint);
 
