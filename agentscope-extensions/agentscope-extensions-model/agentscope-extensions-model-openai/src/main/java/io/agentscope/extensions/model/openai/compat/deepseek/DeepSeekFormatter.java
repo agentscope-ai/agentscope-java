@@ -16,14 +16,24 @@
 package io.agentscope.extensions.model.openai.compat.deepseek;
 
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.ModelProvenance;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
+import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
+import io.agentscope.extensions.model.openai.dto.OpenAIResponse;
+import io.agentscope.extensions.model.openai.dto.OpenAITool;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
- * Formatter for DeepSeek Chat models (deepseek-v4-flash, deepseek-v4-pro).
+ * Formatter for DeepSeek Chat models (deepseek-flash, deepseek-v4-pro).
  *
  * <p>DeepSeek API has the following specific requirements:
  * <ul>
@@ -37,7 +47,7 @@ import java.util.List;
  * <pre>{@code
  * OpenAIChatModel.builder()
  *     .formatter(new DeepSeekFormatter())
- *     .modelName("deepseek-v4-flash")
+ *     .modelName("deepseek-flash")
  *     .baseUrl("https://api.deepseek.com")
  *     .apiKey(apiKey)
  *     .build();
@@ -47,7 +57,19 @@ import java.util.List;
  */
 public class DeepSeekFormatter extends OpenAIChatFormatter {
 
+    /** Response metadata containing server-side steps and their sources, including image URLs. */
+    public static final String SERVER_TOOL_CALLS = "deepseek.server_tool_calls";
+
+    /** Response metadata containing URL citations and their ranges in the answer. */
+    public static final String ANNOTATIONS = "deepseek.annotations";
+
+    /** Response metadata containing search, image search and fetch counts. */
+    public static final String SERVER_TOOL_USE = "deepseek.server_tool_use";
+
+    private static final String WEB_SEARCH = "deepseek_web_search";
+    private static final String STREAMED_STEPS = "deepseek.streamed_steps";
     private final boolean appendEmptyUserIfEndsWithAssistant;
+    private final boolean webSearch;
 
     public DeepSeekFormatter() {
         this(false);
@@ -60,8 +82,98 @@ public class DeepSeekFormatter extends OpenAIChatFormatter {
      *     conversation ends with an assistant message to avoid API errors
      */
     public DeepSeekFormatter(boolean appendEmptyUserIfEndsWithAssistant) {
-        super();
+        this(appendEmptyUserIfEndsWithAssistant, false);
+    }
+
+    /**
+     * @param appendEmptyUserIfEndsWithAssistant append a user message after a final assistant turn
+     * @param webSearch allow DeepSeek to search the web or search by image on the server
+     */
+    public DeepSeekFormatter(boolean appendEmptyUserIfEndsWithAssistant, boolean webSearch) {
         this.appendEmptyUserIfEndsWithAssistant = appendEmptyUserIfEndsWithAssistant;
+        this.webSearch = webSearch;
+    }
+
+    @Override
+    public void applyOptions(
+            OpenAIRequest request, GenerateOptions options, GenerateOptions defaultOptions) {
+        super.applyOptions(request, options, defaultOptions);
+        addWebSearch(request);
+    }
+
+    @Override
+    public void applyTools(OpenAIRequest request, List<ToolSchema> tools) {
+        super.applyTools(request, tools);
+        addWebSearch(request);
+    }
+
+    // The model and the formatter's buildRequest helper apply tools and options in opposite
+    // orders. The model also skips applyTools entirely when there are no local tools.
+    private void addWebSearch(OpenAIRequest request) {
+        if (!webSearch) {
+            return;
+        }
+        if (request.getExtraParams() != null && request.getExtraParams().containsKey("tools")) {
+            throw new IllegalArgumentException(
+                    "Use either webSearch or a custom tools body parameter");
+        }
+        List<OpenAITool> tools = request.getTools();
+        if (tools != null && tools.stream().anyMatch(tool -> WEB_SEARCH.equals(tool.getType()))) {
+            return;
+        }
+        tools = tools == null ? new ArrayList<>() : new ArrayList<>(tools);
+        OpenAITool search = new OpenAITool();
+        search.setType(WEB_SEARCH);
+        tools.add(search);
+        request.setTools(tools);
+    }
+
+    @Override
+    public ChatResponse parseResponse(OpenAIResponse response, Instant startTime) {
+        ChatResponse parsed = super.parseResponse(response, startTime);
+        // The last delta carries the complete steps and citations. Usage can arrive separately.
+        var choice = response.getFirstChoice();
+        var message = choice == null ? null : choice.getEffectiveMessage();
+        var usage = response.getUsage();
+        Map<String, Object> metadata = new HashMap<>();
+        if (message != null && message.getServerToolCalls() != null) {
+            metadata.put(SERVER_TOOL_CALLS, message.getServerToolCalls());
+            if (response.isChunk()) {
+                metadata.put(STREAMED_STEPS, true);
+            }
+        }
+        if (message != null && message.getAnnotations() != null) {
+            metadata.put(ANNOTATIONS, message.getAnnotations());
+        }
+        if (usage != null && usage.getServerToolUse() != null) {
+            metadata.put(SERVER_TOOL_USE, usage.getServerToolUse());
+        }
+        return ModelProvenance.attachMetadata(parsed, metadata);
+    }
+
+    @Override
+    protected OpenAIMessage convertMessage(Msg msg, boolean hasMedia) {
+        OpenAIMessage message = super.convertMessage(msg, hasMedia);
+        if (msg.getRole() == MsgRole.ASSISTANT
+                && msg.getMetadata() != null
+                && msg.getMetadata().get(SERVER_TOOL_CALLS) instanceof List<?> steps) {
+            message.setServerToolCalls(steps);
+            // Streaming concatenates all steps. Only the final reasoning belongs at the top
+            // level on replay. Prior steps already carry their own reasoning_content.
+            String thinking = message.getReasoningContent();
+            if (thinking != null && Boolean.TRUE.equals(msg.getMetadata().get(STREAMED_STEPS))) {
+                int offset = 0;
+                for (Object step : steps) {
+                    if (step instanceof Map<?, ?> fields
+                            && fields.get("reasoning_content") instanceof String prefix
+                            && thinking.startsWith(prefix, offset)) {
+                        offset += prefix.length();
+                    }
+                }
+                message.setReasoningContent(thinking.substring(offset));
+            }
+        }
+        return message;
     }
 
     @Override

@@ -208,6 +208,7 @@ class DeepSeekModelProviderTest {
         Map<String, Object> body = parseBody(transport.request.getBody());
         assertEquals("deepseek-v4-flash", body.get("model"));
         assertEquals(false, body.get("stream"));
+        assertFalse(body.containsKey("tools"));
         assertEquals(Map.of("type", "enabled"), body.get("thinking"));
     }
 
