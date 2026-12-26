@@ -15,6 +15,7 @@
  */
 package io.agentscope.durable.examples.superagent;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -50,19 +51,42 @@ record TicketModel(String role) implements Model {
     }
 
     private List<ContentBlock> work(List<Msg> messages) {
+        // A follow-up uses the original evidence, but only the current Turn's tool result.
+        String original = null;
+        Msg assignment = null;
+        ToolResultBlock latest = null;
         for (var message : messages) {
-            for (var result : message.getContentBlocks(ToolResultBlock.class)) {
-                String value = resultText(result);
-                return say(DurableJson.value(Map.of("worker", role, "value", value)).toString());
+            if (message.getRole() == MsgRole.USER) {
+                assignment = message;
+                if (original == null) original = message.getTextContent();
+                latest = null;
             }
+            for (var result : message.getContentBlocks(ToolResultBlock.class)) latest = result;
         }
-        String task =
-                messages.stream()
-                        .filter(m -> m.getRole() == MsgRole.USER)
-                        .map(Msg::getTextContent)
-                        .findFirst()
-                        .orElseThrow();
-        return List.of(new ToolUseBlock("work-" + role, role, Map.of("task", task)));
+        if (assignment == null) throw new IllegalStateException("Missing assignment");
+        String task = original;
+        boolean draft = false;
+        if (role.equals("fix")) {
+            var evidence = (ObjectNode) DurableJson.parse(original);
+            if (SuperAgentExample.FINANCE.equals(assignment.getTextContent())) {
+                evidence.put("constraint", SuperAgentExample.FINANCE);
+                task = evidence.toString();
+            }
+            draft = evidence.required("constraint").asText().isEmpty();
+        }
+        if (latest != null) {
+            return say(
+                    DurableJson.value(
+                                    Map.of(
+                                            "worker",
+                                            role,
+                                            "value",
+                                            resultText(latest),
+                                            "draft",
+                                            draft))
+                            .toString());
+        }
+        return List.of(new ToolUseBlock("work-" + assignment.getId(), role, Map.of("task", task)));
     }
 
     private static List<ContentBlock> route(List<Msg> messages) {
@@ -71,6 +95,8 @@ record TicketModel(String role) implements Model {
         var notifications = new ArrayList<BackgroundCompletion>();
         var reports = new HashMap<String, String>();
         String finance = "";
+        String draftJob = null;
+        boolean revisionRequested = false;
         for (var message : messages) {
             if (message.getRole() == MsgRole.USER
                     && SuperAgentExample.FINANCE.equals(message.getTextContent()))
@@ -82,14 +108,16 @@ record TicketModel(String role) implements Model {
             if (notice != null)
                 notifications.add(
                         DurableJson.convert(DurableJson.value(notice), BackgroundCompletion.class));
-            for (var call : message.getContentBlocks(ToolUseBlock.class))
+            for (var call : message.getContentBlocks(ToolUseBlock.class)) {
                 if (call.getName().equals("start_job"))
                     dispatched.add((String) call.getInput().get("agent"));
+                if (call.getName().equals("update_job")) revisionRequested = true;
+            }
             for (var result : message.getContentBlocks(ToolResultBlock.class)) {
                 String value = resultText(result);
                 if (!result.getName().equals("get_job")) continue;
                 var job = DurableJson.parse(value);
-                completed.add(job.required("jobId").asText());
+                completed.add(job.required("child").required("turnId").asText());
                 if (!"SUCCEEDED".equals(job.required("status").asText()))
                     throw new IllegalStateException("Worker did not succeed: " + job);
                 var report =
@@ -99,17 +127,25 @@ record TicketModel(String role) implements Model {
                                         .required(0)
                                         .required("text")
                                         .asText());
+                if (report.path("draft").asBoolean()) {
+                    draftJob = job.required("jobId").asText();
+                    continue;
+                }
                 reports.put(report.required("worker").asText(), report.required("value").asText());
             }
         }
         var reads = new ArrayList<ContentBlock>();
         for (var notice : notifications) {
-            if (completed.add(notice.jobId()))
+            if (completed.add(notice.child().turnId()))
                 reads.add(
                         new ToolUseBlock(
-                                "read-" + notice.jobId(),
+                                "read-" + notice.child().turnId(),
                                 "get_job",
-                                Map.of("jobId", notice.jobId())));
+                                Map.of(
+                                        "jobId",
+                                        notice.jobId(),
+                                        "turnId",
+                                        notice.child().turnId())));
         }
         if (!reads.isEmpty()) return reads;
         if (dispatched.isEmpty())
@@ -123,9 +159,16 @@ record TicketModel(String role) implements Model {
                             + ". Awaiting maintainer approval.");
         if (reports.containsKey("fix") && !dispatched.contains("review"))
             return List.of(start("review", reports.get("fix")));
+        if (draftJob != null && !reports.containsKey("fix") && !revisionRequested) {
+            if (finance.isEmpty()) return say(SuperAgentExample.DRAFT);
+            return List.of(
+                    new ToolUseBlock(
+                            "revise-fix",
+                            "update_job",
+                            Map.of("jobId", draftJob, "mode", "ENQUEUE", "message", finance)));
+        }
         if (reports.containsKey("reproduce")
                 && reports.containsKey("compatibility")
-                && !finance.isEmpty()
                 && !dispatched.contains("fix"))
             return List.of(
                     start(
@@ -139,6 +182,7 @@ record TicketModel(String role) implements Model {
                                                     "constraint",
                                                     finance))
                                     .toString()));
+        if (revisionRequested) return say("Revision requested. Waiting for the updated candidate.");
         return say(
                 finance.isEmpty()
                         ? "Reproduction and compatibility checks are in progress."

@@ -16,7 +16,7 @@ The diagram shows delegation within a Session. The main agent can wait for child
 | --- | --- | --- |
 | [Local Personal Agent](/dev/en/docs/durable/applications/personal-agent/local) | Define roles in `workers`. Use `/delegate` with the offline model | Follow child Threads with `tasks` and check outstanding work across sessions with `inbox --pending` |
 | [Managed Agents](/dev/en/docs/durable/applications/managed-agents) | Publish team roles. The main agent can call role tools in parallel or launch background work with `start_job` | View the task tree in Web Chat or the CLI. The platform uses child Sessions for roles and queues a reporting Turn in the original session when a background job finishes |
-| Embedded Durable SDK | The application creates child Threads and chooses whether to wait for results or receive a notification | Use parent-child links to query, cancel and combine work as in the example below |
+| Embedded Durable SDK | Declare the available workers. The router decides when to delegate and Durable creates child Threads | Use parent-child links to query, cancel and combine work as in the example below |
 
 On the platform, cancelling a parent Turn propagates to active role calls that the parent is waiting for. Cancel independent background jobs separately.
 
@@ -43,6 +43,22 @@ The script runs two JVMs in sequence against the same data directory. Watch how 
 | `review` | Check the digest, rerun the export and inspect every row | `1001/1001` orders, correct amounts and the original header |
 
 The final `Awaiting maintainer approval` is the router's report. The example ends there. In a ticketing application, send the result to the original channel and connect your approval, release and ticket closure processes. See the [complete example and source](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/super-agent).
+
+### When finance sends its instructions
+
+The default run calls `submit` with two different request IDs. The example deliberately finishes the first Turn before submitting the finance message. If the second request arrives earlier, `submit` still returns a new Turn handle immediately. The new Turn queues behind the first on the main Thread. The two background Jobs can run independently.
+
+Use the following commands in separate temporary directories and compare the Turn and Job IDs in the output.
+
+```sh
+bash agentscope-examples/super-agent/run.sh --steer
+bash agentscope-examples/super-agent/run.sh --late
+```
+
+- **During the first Turn.** `--steer` calls `opened.steer(requestId, text)`. Both messages refer to the same main Turn. The router reads the instruction at its next opportunity to accept input. Workers already dispatched keep their original instructions.
+- **After the initial fix.** `--late` first produces `draft.sql`. When finance follows up, the router retrieves the repair Job ID and calls `update_job` with `ENQUEUE`. The worker produces `candidate.sql` on the same Thread. The two versions share a Job ID and have distinct child Turn IDs. The router passes both IDs from each notification to `get_job` and sends only the revision for review.
+
+The [offline model](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/super-agent/src/main/java/io/agentscope/durable/examples/superagent/TicketModel.java) chooses its next tool call from the conversation, completion notices and tool results. The application declares roles and permissions. Durable creates the Job, child Thread and Turn at delegation time.
 
 ## Decide when the parent should continue
 
@@ -89,17 +105,37 @@ Durable saves a terminal result and a pending notification together. Delivery to
 
 ### Follow up, revise and approve
 
-The router can use `update_job` to steer an active child Turn or add a follow-up on the same child Thread. Each Turn has its own `turnId` and completion notice under the same `jobId`. A ticket UI can also query the parent `DurableThread` directly.
+The router can use `update_job` to guide an active child Turn or enqueue another Turn in the same Job. After a `steer` on the main Turn, the router decides whether to pass new requirements to the worker.
+
+### View and control Jobs from an application
+
+When the user opens the ticket’s task list, the service checks access and uses the ticket’s `SessionKey key` to list jobs dispatched by the router.
 
 ```java
-var session = runtime.getSession(new SessionKey("customer-service", "CS-0317"));
-var job = session.mainThread().getJob(jobId, null);
-var child = job.child();
-var childTurn = session.getThread(child.thread().threadId()).getTurn(child.turnId());
+var owner = runtime.getSession(key).mainThread();
+var page = owner.listJobs(null, null, 20);
+```
+
+Each row supplies `job.jobId()` and `job.child().turnId()` for its most recently admitted Turn. Use `page.cursor()` for pagination. Pass the IDs from the selected row back to the service.
+
+```java
+var selected = owner.getJob(jobId, turnId);
+var child = selected.child();
+var childTurn = owner.session().getThread(child.thread().threadId()).getTurn(child.turnId());
 var progress = childTurn.progress();
 ```
 
-Use the `jobId` from the receipt. `getJob(jobId, null)` selects the latest admitted child Turn. For an earlier approval, pass that interaction's child `turnId` instead. Verify `job.interactionIds()`, arguments and the caller's permissions before calling `respond(...)` on the matching `childTurn`. Use `listJobs` and `commandJob` on the parent Thread to list and control jobs.
+`getJob(jobId, null)` returns the latest admitted Turn. For an earlier approval, use the child `turnId` saved with that request. Check `selected.interactionIds()`, arguments and permissions before calling `respond(...)` on the matching `childTurn`.
+
+When a user explicitly requests a revision, the service checks the selected version and action permissions. Reuse the same `actionId` and content when retrying that action. `ENQUEUE` targets the Job, so pass `null` for the target Turn. The receipt identifies the new Turn.
+
+```java
+var receipt = owner.commandJob(new JobCommand(
+        actionId, jobId, JobAction.ENQUEUE, null, Input.text(instruction)));
+var revisionTurnId = receipt.child().turnId();
+```
+
+[Run the manual revision example](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/super-agent/README.en.md) with `--manual`. Select the `fix (draft)` row and invoke `revise`. The application issues this command directly. Sending the same instruction through the router as well could queue a second revision. The router still handles review when the revision finishes.
 
 <Accordion title="Six job tools available to the router">
 
