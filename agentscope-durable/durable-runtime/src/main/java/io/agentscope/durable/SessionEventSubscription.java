@@ -17,11 +17,8 @@
 package io.agentscope.durable;
 
 import io.agentscope.durable.DurableTypes.EventFilter;
-import io.agentscope.durable.DurableTypes.LiveEvent;
-import io.agentscope.durable.DurableTypes.PublicEvent;
 import java.time.Duration;
 import java.util.Objects;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -56,9 +53,7 @@ public final class SessionEventSubscription implements AutoCloseable {
     private long generation;
     private long retryAfter;
     private ScheduledFuture<?> scheduled;
-    private final ArrayBlockingQueue<LiveEvent> live =
-            new ArrayBlockingQueue<>(EventStreamOptions.LIVE_BUFFER_CAPACITY);
-    private final LivePreviewState previews = new LivePreviewState();
+    private final PreviewBuffer live = new PreviewBuffer();
     private AutoCloseable liveSubscription;
 
     SessionEventSubscription(
@@ -152,10 +147,9 @@ public final class SessionEventSubscription implements AutoCloseable {
                                 initialCursor,
                                 snapshot -> {
                                     live.clear();
-                                    if (!options.deltas().isEmpty()) previews.seed(snapshot);
                                     events.accept(new SessionStreamEvent.SnapshotReset(snapshot));
                                 },
-                                this::durable,
+                                event -> events.accept(new SessionStreamEvent.Committed(event)),
                                 this::changed);
                 if (closed) {
                     reader.close();
@@ -169,7 +163,12 @@ public final class SessionEventSubscription implements AutoCloseable {
             if (closed) return;
             String before = reader.cursor();
             if (reader.poll() > 0 || !Objects.equals(before, reader.cursor())) delay = 0;
-            if (reader.replayCaughtUp() && drainLive() > 0) delay = 0;
+            if (reader.replayCaughtUp()
+                    && live.drain(
+                                    session,
+                                    event -> events.accept(SessionStreamEvent.from(event)),
+                                    this::isClosed)
+                            > 0) delay = 0;
             lastFailure = null;
         } catch (RuntimeException error) {
             failed = true;
@@ -189,23 +188,6 @@ public final class SessionEventSubscription implements AutoCloseable {
                 }
             }
         }
-    }
-
-    private int drainLive() {
-        int delivered = 0;
-        for (int i = 0; i < EventStreamOptions.LIVE_BUFFER_CAPACITY; i++) {
-            LiveEvent event = live.poll();
-            if (event == null || closed) break;
-            if (!previews.accepts(event)) continue;
-            events.accept(SessionStreamEvent.from(event));
-            delivered++;
-        }
-        return delivered;
-    }
-
-    private void durable(PublicEvent event) {
-        previews.committed(event);
-        events.accept(new SessionStreamEvent.Committed(event));
     }
 
     /** Last successfully acknowledged cursor; persist event/snapshot cursors inside callbacks. */

@@ -107,6 +107,8 @@ var subscription = session.subscribeEvents(options, listener);
 
 例如，工具通过 `tool.progress.delta` 推送了“已完成 75%”，最近一次持久事件 `tool.progress` 记录的状态是 `RUNNING`。此时刷新页面，客户端可以先显示“运行中”，等新的预览或最终结果到达后再更新。
 
+每个订阅最多缓存 128 条预览，编码为 JSON 后超过 64 KiB 的预览会被丢弃。每轮最多检查 32 条待发送预览，检查依据包括恢复游标之前已提交的状态。
+
 <Accordion title="如何选择预览类型，避免重连后重复拼接文字？">
 
 Java SDK 默认只订阅持久事件。可以给 `deltas(...)` 传入多个 `EventDeltaType`。只有执行端实际发布的内容才会送达。

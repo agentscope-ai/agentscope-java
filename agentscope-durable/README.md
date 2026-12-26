@@ -503,6 +503,11 @@ behavior and recovery under host replacement in your deployment environment.
 Unqueryable or unverifiable external effects remain `UNKNOWN`; arbitrary external
 operations are not promised exactly-once execution.
 
+To verify subscriber recovery against PostgreSQL with independent subscriber processes, run
+`agentscope-durable/scripts/subscriber-regression/run.sh`. The regression covers reconnecting with a
+Thread cursor after an acknowledged range is pruned, callbacks blocked during reset or preview
+backpressure, and suppression of stale previews for completed tools and long histories.
+
 ## Usage and reference
 
 - [Java usage guide](../docs/dev/en/docs/durable/index.md): reconnect, control tasks,
