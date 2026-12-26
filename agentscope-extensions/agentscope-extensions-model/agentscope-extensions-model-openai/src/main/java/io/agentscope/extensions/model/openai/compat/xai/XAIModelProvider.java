@@ -81,7 +81,8 @@ public final class XAIModelProvider implements ModelProvider {
                         .endpointPath(endpointPath)
                         .formatter(new OpenAIChatFormatter())
                         .nativeStructuredOutput(officialEndpoint)
-                        .supportsToolChoiceSpecific(officialEndpoint);
+                        .supportsToolChoiceSpecific(officialEndpoint)
+                        .providerName("xai");
 
         GenerateOptions userOptions = context.component(GenerateOptions.class);
         applyAdvancedOptions(builder, context, userOptions);

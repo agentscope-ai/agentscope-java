@@ -100,6 +100,21 @@ class OpenAIChatModelTest {
     }
 
     @Test
+    @DisplayName("Tracing provider name defaults to openai and can be overridden")
+    void testTracingProviderNameDefaultAndOverride() {
+        OpenAIChatModel defaults = OpenAIChatModel.builder().apiKey("k").modelName("gpt-4").build();
+        assertEquals("openai", defaults.getTracingProviderName());
+
+        OpenAIChatModel gateway =
+                OpenAIChatModel.builder()
+                        .apiKey("k")
+                        .modelName("gpt-4")
+                        .providerName("custom-gateway")
+                        .build();
+        assertEquals("custom-gateway", gateway.getTracingProviderName());
+    }
+
+    @Test
     @DisplayName("Default builder enables native structured output")
     void testNativeStructuredOutputDefaultTrue() {
         OpenAIChatModel m = OpenAIChatModel.builder().apiKey("k").modelName("gpt-4").build();

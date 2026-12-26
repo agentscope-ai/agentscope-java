@@ -108,6 +108,11 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
     }
 
     @Override
+    protected String defaultTracingProviderName() {
+        return "openai";
+    }
+
+    @Override
     public boolean supportsToolChoiceSpecific() {
         return true;
     }
@@ -304,6 +309,7 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
         private List<OpenAIServerTool> serverTools;
         private Map<String, String> additionalHeaders;
         private ProxyConfig proxyConfig;
+        private String providerName;
 
         public Builder apiKey(String apiKey) {
             this.apiKey = apiKey;
@@ -317,6 +323,18 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
 
         public Builder modelName(String modelName) {
             this.modelName = modelName;
+            return this;
+        }
+
+        /**
+         * Overrides the provider name recorded as {@code gen_ai.provider.name}.
+         *
+         * @param providerName provider name for custom gateways, or {@code null} to use {@code
+         *     openai}
+         * @return this builder
+         */
+        public Builder providerName(String providerName) {
+            this.providerName = providerName;
             return this;
         }
 
@@ -429,6 +447,7 @@ public class OpenAIResponsesChatModel extends ChatModelBase {
                             : ModelContextWindows.resolve(modelName, ModelContextWindows.OPENAI));
 
             model.applyNativeStructuredOutputDefaults();
+            model.setTracingProviderName(providerName);
 
             return model;
         }

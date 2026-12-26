@@ -99,7 +99,8 @@ public final class GLMModelProvider implements ModelProvider {
                         .endpointPath(endpointPath)
                         .formatter(new GLMFormatter())
                         .nativeStructuredOutput(false)
-                        .supportsToolChoiceSpecific(false);
+                        .supportsToolChoiceSpecific(false)
+                        .providerName("glm");
 
         GenerateOptions userOptions = context.component(GenerateOptions.class);
         GenerateOptions glmDefaults = glmDefaultOptions(context);

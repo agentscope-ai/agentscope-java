@@ -556,6 +556,11 @@ public class DashScopeChatModel extends ChatModelBase {
     }
 
     @Override
+    protected String defaultTracingProviderName() {
+        return "dashscope";
+    }
+
+    @Override
     public boolean supportsNativeStructuredOutput() {
         if (Boolean.TRUE.equals(enableThinking)) {
             return false;
@@ -581,6 +586,7 @@ public class DashScopeChatModel extends ChatModelBase {
         private Boolean nativeStructuredOutput;
         private Boolean nativeStructuredOutputWithTools;
         private Collection<String> multimodalModelPatterns;
+        private String providerName;
 
         /**
          * Sets the API key for DashScope authentication.
@@ -604,6 +610,18 @@ public class DashScopeChatModel extends ChatModelBase {
          */
         public Builder modelName(String modelName) {
             this.modelName = modelName;
+            return this;
+        }
+
+        /**
+         * Overrides the provider name recorded as {@code gen_ai.provider.name}.
+         *
+         * @param providerName provider name for custom gateways, or {@code null} to use {@code
+         *     dashscope}
+         * @return this builder instance
+         */
+        public Builder providerName(String providerName) {
+            this.providerName = providerName;
             return this;
         }
 
@@ -951,6 +969,7 @@ public class DashScopeChatModel extends ChatModelBase {
             if (nativeStructuredOutputWithTools != null) {
                 model.setNativeStructuredOutputWithTools(nativeStructuredOutputWithTools);
             }
+            model.setTracingProviderName(providerName);
             return model;
         }
 
