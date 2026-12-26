@@ -404,6 +404,8 @@ toolkit.registerMcpClient(search).block();
 </Tabs>
 
 
+For SSE and Streamable HTTP, pass the encoded endpoint URL directly to the builder. In `https://example.com/mcp/a%2Fb?label=x%26y`, `a%2Fb` stays in one path segment and `label` has the value `x&y`. Parameters set with `queryParam` or `queryParams` override URL parameters with the same name.
+
 Runnable examples: `agentscope-examples/documentation/.../mcp/McpStdioExample.java`, `mcp/McpSseExample.java`, `mcp/McpStreamableHttpExample.java`.
 
 ### Request-scoped HTTP authentication

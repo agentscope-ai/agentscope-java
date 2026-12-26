@@ -811,14 +811,14 @@ public class McpClientBuilder {
                 throw new IllegalArgumentException("Invalid URL format: " + url, e);
             }
 
-            String endpoint = uri.getPath();
+            String endpoint = uri.getRawPath();
             if (endpoint == null || endpoint.isEmpty()) {
                 endpoint = "/";
             }
 
-            // Parse existing query parameters from URL
+            // Split before decoding so escaped delimiters remain part of the key or value.
             Map<String, String> mergedParams = new HashMap<>();
-            String existingQuery = uri.getQuery();
+            String existingQuery = uri.getRawQuery();
             if (existingQuery != null && !existingQuery.isEmpty()) {
                 for (String param : existingQuery.split("&")) {
                     // Skip empty parameters
