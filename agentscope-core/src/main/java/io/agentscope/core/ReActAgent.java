@@ -2688,6 +2688,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     final class CallExecution {
         private static final String PERMISSION_DENIED_BY_USER = "Permission denied by user";
         private static final String PERMISSION_DENIED_BY_RULES = "Permission denied by rules";
+        private static final String ORPHANED_ASKING_CANCELLED =
+                "Tool call was left in ASKING state by an interrupted run and is cancelled;"
+                        + " the agent continues with the caller's new message (#3135).";
         private static final String OUTPUT_LIMIT_TOOL_ARGUMENTS =
                 "Tool call not executed: the response stopped at its output token limit before"
                         + " complete arguments could be parsed. Do not repeat the same large"
@@ -2986,6 +2989,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             // ConfirmResults (via Msg.METADATA_CONFIRM_RESULTS) before we can proceed.
             List<ToolUseBlock> asking = askingToolCalls(pendingIds);
             if (!asking.isEmpty()) {
+                if (carriesPlainUserMessage(msgs)) {
+                    // Orphaned ASKING state from an interrupted previous run: the caller is
+                    // continuing the conversation with a fresh instruction, not resuming the
+                    // confirmation. Cancel the abandoned calls (denied results + events) and
+                    // re-reason on the caller's message instead of wedging the session on this
+                    // hard error forever (#3135).
+                    cancelOrphanedAskingCalls(asking);
+                    addToContext(msgs);
+                    return executeIteration(lastSessionIteration + 1);
+                }
                 validateAndAcceptConfirmResults(msgs, asking);
                 return resumeAgent();
             }
@@ -3306,6 +3319,58 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             replyId, toolCall.getId(), toolCall.getName(), reason),
                     new ToolResultEndEvent(
                             replyId, toolCall.getId(), toolCall.getName(), ToolResultState.DENIED));
+        }
+
+        /**
+         * Whether the incoming messages carry a plain user text message — a fresh instruction
+         * rather than a confirmation resume payload. A message carrying {@link
+         * Msg#METADATA_CONFIRM_RESULTS} is a resume, whatever its text says.
+         */
+        private static boolean carriesPlainUserMessage(List<Msg> msgs) {
+            return msgs != null
+                    && msgs.stream()
+                            .anyMatch(
+                                    m ->
+                                            m.getRole() == MsgRole.USER
+                                                    && (m.getMetadata() == null
+                                                            || !m.getMetadata()
+                                                                    .containsKey(
+                                                                            Msg
+                                                                                    .METADATA_CONFIRM_RESULTS))
+                                                    && m.getTextContent() != null
+                                                    && !m.getTextContent().isBlank());
+        }
+
+        /**
+         * Cancels orphaned ASKING tool calls left behind by an interrupted run: a denied
+         * tool-result message with the cancellation reason is appended per call (mirroring the
+         * confirmation-denied flow), and the DENIED lifecycle is published. The caller's fresh
+         * instruction then re-enters reasoning instead of wedging the session on the resume
+         * error (#3135).
+         */
+        private void cancelOrphanedAskingCalls(List<ToolUseBlock> asking) {
+            String replyId = resolvePendingRequestReplyId(Msg.METADATA_CONFIRM_REQUEST_REPLY_ID);
+            if (replyId.isEmpty()) {
+                replyId = UUID.randomUUID().toString().replace("-", "");
+            }
+            clearPendingRequestReplyId(Msg.METADATA_CONFIRM_REQUEST_REPLY_ID);
+            log.warn(
+                    "Orphaned ASKING tool call(s) from a previous run are cancelled by the new"
+                            + " user message: {}",
+                    asking.stream()
+                            .map(t -> t.getName() + " (id=" + t.getId() + ")")
+                            .collect(Collectors.joining(", ")));
+            for (ToolUseBlock toolCall : asking) {
+                ToolResultBlock cancelled =
+                        ToolResultBlock.text(ORPHANED_ASKING_CANCELLED)
+                                .withIdAndName(toolCall.getId(), toolCall.getName())
+                                .withState(ToolResultState.DENIED);
+                Msg cancelledMsg =
+                        ToolResultMessageBuilder.buildToolResultMsg(cancelled, toolCall, getName());
+                state.contextMutable().add(cancelledMsg);
+                deniedToolResultEvents(toolCall, replyId, ORPHANED_ASKING_CANCELLED)
+                        .forEach(this::publishEvent);
+            }
         }
 
         private void maybePatchPendingToolCalls(List<Msg> msgs, Set<String> pendingIds) {
