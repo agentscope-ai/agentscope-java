@@ -179,6 +179,27 @@ apps (dataagent, claw):
 - **Config**: hard-coded in `CodingChatCli` — the CLI ignores any `.agentscope/agentscope.json`
   in your project root so a stale file from a different harness app won't override it.
 
+### Render JavaScript pages with Moli (optional)
+
+By default, `fetch_url` reads the initial HTTP response. If a page only shows “Loading” until
+JavaScript runs, install [Moli](https://github.com/lexmount/moli) and set the absolute path to
+its executable before starting CodingAgent. This command works when `moli` is on your `PATH`.
+
+```bash
+export CODING_MOLI_PATH="$(command -v moli)"
+```
+
+With rendering enabled, `fetch_url` waits for network activity to settle before extracting
+text, with the same cleanup and 20,000-character limit. If rendering fails, takes more than
+30 seconds or produces over 8 MiB of HTML, the tool returns an error without retrying over
+plain HTTP. To restore plain HTTP, unset `CODING_MOLI_PATH` or leave it empty, then restart
+CodingAgent.
+
+Use this option only for trusted workloads. Moli runs on the application host and uses its
+network, even when sessions use Docker. Rendering supports public HTTP(S) pages only.
+The example uses Moli 1.1.33's `--block-host-file-access` and `--block-private-networks`
+flags to block local files, localhost and private networks.
+
 ### Optional: review a real GitHub PR
 
 ```bash

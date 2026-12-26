@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.sandbox.agentrun;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -24,12 +25,30 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import java.io.ByteArrayInputStream;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 class AgentRunSandboxHydrateCommandTest {
+
+    @Test
+    void failedExecPreservesTruncation() throws Exception {
+        AgentRunMcpChannel mcp = mock(AgentRunMcpChannel.class);
+        when(mcp.exec(anyString(), anyString(), anyInt()))
+                .thenReturn(
+                        new AgentRunMcpChannel.ExecResult(7, "x".repeat(512 * 1024 + 1), "failed"));
+        AgentRunSandbox sandbox =
+                new AgentRunSandbox(state(), options(), mock(AgentRunDataPlaneHttp.class), mcp);
+
+        SandboxException.ExecException exception =
+                assertThrows(
+                        SandboxException.ExecException.class,
+                        () -> sandbox.exec(null, "large command", 1));
+
+        assertTrue(exception.isTruncated());
+    }
 
     @Test
     void hydratePreservesArchivePermissions() throws Exception {

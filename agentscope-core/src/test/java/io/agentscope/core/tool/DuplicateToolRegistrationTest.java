@@ -347,6 +347,63 @@ class DuplicateToolRegistrationTest {
     }
 
     @Test
+    @DisplayName("Same-name MCP refresh exposes the last successfully listed input schema")
+    void sameMcpClientRefreshUpdatesRequiredParametersWithoutRenamingTool() {
+        McpClientWrapper wrapper = mock(McpClientWrapper.class);
+        when(wrapper.getName()).thenReturn("catalog");
+        when(wrapper.initialize()).thenReturn(Mono.empty());
+        McpSchema.Tool optional = searchTool(List.of());
+        McpSchema.Tool required = searchTool(List.of("scope"));
+        when(wrapper.listTools())
+                .thenReturn(Mono.just(List.of(optional)))
+                .thenReturn(Mono.just(List.of(required)))
+                .thenReturn(Mono.error(new IllegalStateException("tools/list failed")))
+                .thenReturn(Mono.just(List.of(required)))
+                .thenReturn(Mono.just(List.of(optional)));
+
+        toolkit.registerMcpClient(wrapper).block();
+        assertSearchSchema(List.of());
+        toolkit.registerMcpClient(wrapper).block();
+        assertSearchSchema(List.of("scope"));
+
+        // A failed listing must not clear the last schema visible to the model.
+        assertThrows(IllegalStateException.class, () -> toolkit.registerMcpClient(wrapper).block());
+        assertSearchSchema(List.of("scope"));
+
+        // Replay the same listing, then restore the original contract.
+        toolkit.registerMcpClient(wrapper).block();
+        assertSearchSchema(List.of("scope"));
+        toolkit.registerMcpClient(wrapper).block();
+        assertSearchSchema(List.of());
+        verify(wrapper, never()).close();
+    }
+
+    private static McpSchema.Tool searchTool(List<String> required) {
+        return McpSchema.Tool.builder(
+                        "search",
+                        Map.of(
+                                "type",
+                                "object",
+                                "properties",
+                                Map.of("scope", Map.of("type", "string")),
+                                "required",
+                                required))
+                .description("Search")
+                .build();
+    }
+
+    private void assertSearchSchema(List<String> required) {
+        List<ToolSchema> schemas = toolkit.getToolSchemas();
+        assertEquals(1, schemas.size());
+        ToolSchema schema = schemas.get(0);
+        assertEquals("search", schema.getName());
+        assertEquals(
+                Map.of("scope", Map.of("type", "string")),
+                schema.getParameters().get("properties"));
+        assertEquals(required, schema.getParameters().get("required"));
+    }
+
+    @Test
     @DisplayName("A different MCP client claiming the same tool name still fails fast")
     void differentMcpClientSameToolNameThrows() {
         toolkit.registerMcpClient(mcpWrapperServing("client-a", "dup")).block();

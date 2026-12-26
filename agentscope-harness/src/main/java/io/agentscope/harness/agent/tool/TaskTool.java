@@ -183,22 +183,25 @@ public class TaskTool {
     @Tool(
             name = "task_list",
             description =
-                    "List all background tasks for the current session with their current statuses."
-                        + " Reads from durable workspace storage — always accurate even after"
-                        + " conversation compaction or node migration. Optionally filter by status"
-                        + " (running, completed, failed, cancelled). Use this to recover task IDs"
-                        + " and state after compaction.")
+                    "List background tasks and their current statuses for this session, optionally"
+                            + " filtered by status. Use this to recover task IDs after compaction.")
     public ToolResultBlock taskList(
             RuntimeContext runtimeContext,
             @ToolParam(
                             name = "status_filter",
                             description =
                                     "Filter by status: running, completed, failed, cancelled, or"
-                                            + " omit for all tasks",
+                                            + " pending if the repository exposes it. Use all or"
+                                            + " omit for all tasks.",
                             required = false)
                     String statusFilter) {
 
-        TaskStatus filter = parseStatusFilter(statusFilter);
+        TaskStatus filter;
+        try {
+            filter = TaskStatus.parseFilter(statusFilter);
+        } catch (IllegalArgumentException e) {
+            return ToolResultBlock.error("status: invalid_request\n" + e.getMessage());
+        }
         String sessionId = runtimeContext != null ? runtimeContext.getSessionId() : null;
         Collection<BackgroundTask> tasks =
                 taskRepository.listTasks(runtimeContext, sessionId, filter);
@@ -221,17 +224,6 @@ public class TaskTool {
             sb.append('\n');
         }
         return ToolResultBlock.success(sb.toString().trim());
-    }
-
-    private static TaskStatus parseStatusFilter(String filter) {
-        if (filter == null || filter.isBlank() || "all".equalsIgnoreCase(filter.trim())) {
-            return null;
-        }
-        try {
-            return TaskStatus.valueOf(filter.trim().toUpperCase());
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
     }
 
     private static ToolResultState taskResultState(BackgroundTask task) {

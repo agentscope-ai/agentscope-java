@@ -140,7 +140,7 @@ public interface MiddlewareBase {
      * participation switch, not a statement about which methods are
      * overridden: a point declared active but not overridden simply runs its
      * default (pass-through / no-op), and a point omitted is never invoked —
-     * even if overridden. {@link #ON_FINAL_ANSWER} is the exception: being
+     * even if overridden. {@link ExtensionPoint#ON_FINAL_ANSWER} is the exception: being
      * mode-switching, it is reached only by a middleware that implements its
      * hook, declaration or not.
      *

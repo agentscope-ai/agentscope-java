@@ -56,6 +56,51 @@ class ConversationCompactorTest {
      */
     private static final String PAD = " earlier conversation detail".repeat(40);
 
+    @Test
+    void optedOutSyntheticMessageIsNotSentToSummaryOrMemoryFlush() {
+        Fixture fixture = new Fixture();
+        Msg excluded = excludedMessage();
+        Msg reminder =
+                message("ordinary synthetic reminder")
+                        .withMetadata(Map.of(Msg.METADATA_SYNTHETIC, true));
+        Msg human =
+                padded("user said <temporary-state> literally")
+                        .withMetadata(
+                                Map.of(
+                                        ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY,
+                                        true));
+
+        fixture.compact(List.of(excluded, reminder, human, message("TAIL_1"), message("TAIL_2")));
+
+        String prompt = fixture.model.prompt(0);
+        assertFalse(prompt.contains("private temporary material"));
+        assertTrue(prompt.contains("FrameworkMessage: ordinary synthetic reminder"));
+        assertTrue(prompt.contains("Human: user said <temporary-state> literally"));
+        assertEquals(List.of(List.of(reminder, human)), fixture.flushInputs);
+    }
+
+    @Test
+    void prefixContainingOnlyExcludedMessagesDoesNotInvokeAuxiliaryModels() {
+        Fixture fixture = new Fixture();
+
+        List<Msg> compacted =
+                fixture.compact(List.of(excludedMessage(), message("TAIL_1"), message("TAIL_2")));
+
+        assertTrue(fixture.model.inputs.isEmpty());
+        assertTrue(fixture.flushInputs.isEmpty());
+        assertEquals(List.of("TAIL_1", "TAIL_2"), texts(compacted.subList(1, compacted.size())));
+    }
+
+    private static Msg excludedMessage() {
+        return message("private temporary material" + PAD)
+                .withMetadata(
+                        Map.of(
+                                Msg.METADATA_SYNTHETIC,
+                                true,
+                                ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY,
+                                true));
+    }
+
     /** Verifies that a prior summary is summarized again but is neither flushed nor retained. */
     @Test
     void compactIfNeeded_routesPriorSummaryToSummaryInputButNotFlushOrTail() {
@@ -120,7 +165,7 @@ class ConversationCompactorTest {
                                 message("TAIL_2")));
 
         assertTrue(fixture.model.prompt(0).contains("ONLY_OLD_SUMMARY"));
-        assertTrue(fixture.flushInputs.get(0).isEmpty());
+        assertTrue(fixture.flushInputs.isEmpty());
         assertTrue(text(compacted.get(0)).contains("ROUND_1"));
         assertFalse(text(compacted.get(0)).contains("No previous conversation history."));
     }
@@ -665,33 +710,92 @@ class ConversationCompactorTest {
                 Map.of("openai.response.incomplete_reason", "max_output_tokens"));
     }
 
-    /** Verifies that an "incomplete" summary without the output-limit cause stays accepted. */
+    /** Verifies that an explicitly incomplete summary cannot replace earlier messages. */
     @Test
-    void compactIfNeeded_acceptsIncompleteSummaryWithoutOutputLimitCause() {
-        Model noCause = scriptedSummary("INCOMPLETE_OK_SUMMARY", "incomplete", Map.of());
-        Model filtered =
-                scriptedSummary(
-                        "FILTERED_OK_SUMMARY",
-                        "incomplete",
-                        Map.of("openai.response.incomplete_reason", "content_filter"));
+    void compactIfNeeded_rejectsIncompleteSummaryWithoutOutputLimitCause() {
+        assertSummaryRejected("INCOMPLETE_SUMMARY", "incomplete", Map.of());
+        assertSummaryRejected(
+                "FILTERED_SUMMARY",
+                "incomplete",
+                Map.of("openai.response.incomplete_reason", "content_filter"));
+    }
 
-        for (Model model : List.of(noCause, filtered)) {
-            ConversationCompactor compactor =
-                    new ConversationCompactor(model, new MemoryFlushManager(null, null));
-            List<Msg> compacted =
-                    compactor
-                            .compactIfNeeded(
-                                    mock(RuntimeContext.class),
-                                    compactableMessages(),
-                                    config(true),
-                                    "agent",
-                                    "s")
-                            .block()
-                            .orElseThrow();
-            assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, compacted.get(0).getName());
-            assertEquals(
-                    List.of("TAIL_1", "TAIL_2"), texts(compacted.subList(1, compacted.size())));
-        }
+    /** Verifies that an explicit content-filter stop is also rejected. */
+    @Test
+    void compactIfNeeded_rejectsDirectContentFilterSummary() {
+        assertSummaryRejected("FILTERED_SUMMARY", "content_filter", Map.of());
+        assertSummaryRejected("FILTERED_SUMMARY", "CONTENT_FILTER", Map.of());
+    }
+
+    /**
+     * Verifies that rejecting an incomplete summary keeps lightweight reductions instead of
+     * replacing the conversation with partial text.
+     */
+    @Test
+    void compactIfNeeded_keepsLightweightReductionsWhenSummaryIsIncomplete() {
+        Model model = scriptedSummary("PARTIAL_SUMMARY", "incomplete", Map.of());
+        ConversationCompactor compactor =
+                new ConversationCompactor(model, new MemoryFlushManager(null, null));
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .triggerTokens(1)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .truncateArgs(null)
+                        .prune(
+                                CompactionConfig.PruneConfig.builder()
+                                        .protectTokens(0)
+                                        .minimumTokens(1)
+                                        .maxOutputChars(10)
+                                        .excludedTools(Set.of())
+                                        .build())
+                        .build();
+        List<Msg> input =
+                List.of(
+                        padded("M1"),
+                        padded("M2"),
+                        toolResult("bash", "x".repeat(100_000)),
+                        message("TAIL_1"));
+
+        List<Msg> kept =
+                compactor
+                        .compactIfNeeded(mock(RuntimeContext.class), input, config, "agent", "s")
+                        .block()
+                        .orElseThrow();
+
+        assertTrue(
+                kept.stream()
+                        .noneMatch(
+                                msg ->
+                                        ConversationCompactor.SUMMARY_MSG_NAME.equals(
+                                                msg.getName())));
+        assertEquals(4, kept.size());
+        assertTrue(text(kept.get(0)).startsWith("M1"));
+        assertTrue(text(kept.get(1)).startsWith("M2"));
+        assertEquals("TAIL_1", text(kept.get(3)));
+        assertTrue(TokenCounterUtil.calculateToken(kept) < TokenCounterUtil.calculateToken(input));
+    }
+
+    /** Verifies that providers which omit the finish reason keep working as before. */
+    @Test
+    void compactIfNeeded_acceptsSummaryWithoutFinishReason() {
+        Model model = scriptedSummary("VALID_SUMMARY", null);
+        ConversationCompactor compactor =
+                new ConversationCompactor(model, new MemoryFlushManager(null, null));
+        List<Msg> compacted =
+                compactor
+                        .compactIfNeeded(
+                                mock(RuntimeContext.class),
+                                compactableMessages(),
+                                config(true),
+                                "agent",
+                                "s")
+                        .block()
+                        .orElseThrow();
+        assertEquals(ConversationCompactor.SUMMARY_MSG_NAME, compacted.get(0).getName());
+        assertTrue(text(compacted.get(0)).contains("VALID_SUMMARY"));
+        assertEquals(List.of("TAIL_1", "TAIL_2"), texts(compacted.subList(1, compacted.size())));
     }
 
     /** Verifies that summary output containing tool calls is rejected as a summary. */
