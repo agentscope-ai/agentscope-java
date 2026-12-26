@@ -17,26 +17,35 @@ package io.agentscope.harness.agent.subagent.task;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.ToolResultState;
+import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
 import io.agentscope.harness.agent.subagent.protocol.RemoteAgentEvent;
 import io.agentscope.harness.agent.subagent.protocol.RemoteConfirmDecision;
 import io.agentscope.harness.agent.subagent.protocol.RemotePendingConfirm;
+import io.agentscope.harness.agent.tool.TaskTool;
+import io.agentscope.harness.agent.tool.WaitAsyncResultsTool;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.io.Closeable;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -49,6 +58,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Remote polling + HITL awaiting_confirm toggle for {@link WorkspaceTaskRepository}, using a fake
@@ -102,6 +112,70 @@ class WorkspaceTaskRepositoryRemoteStreamingTest {
         assertEquals(TaskStatus.FAILED, delivery.status());
         assertEquals("remote execution error", delivery.errorMessage());
         assertNull(delivery.result());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cancelled", "canceled"})
+    void remoteCancellationReachesTheSubmittedHandleAndTools(String status) throws Exception {
+        var transport = mock(RemoteSubagentTransport.class);
+        when(transport.getStatus(any(), anyString()))
+                .thenReturn(new RemoteTaskStatus(status, null));
+        repo.setTransport(transport);
+        var ctx = RuntimeContext.builder().sessionId("session").build();
+        var task = repo.putTask(ctx, "job", "worker", "session", remoteSpec());
+
+        // Synchronous agent_spawn waits on this original handle without calling getTask again.
+        assertTrue(task.waitForCompletion(5000));
+        assertEquals(TaskStatus.CANCELLED, task.getTaskStatus());
+        assertEquals(
+                TaskStatus.CANCELLED, repo.findPendingDeliveries(ctx, "session").get(0).status());
+        assertEquals(
+                ToolResultState.INTERRUPTED,
+                new TaskTool(repo).taskOutput(ctx, "job", false, null).getState());
+        var barrier = new WaitAsyncResultsTool(mock(MessageBus.class), repo);
+        assertEquals(
+                ToolResultState.INTERRUPTED,
+                barrier.waitForResults(1, "job", false, ctx).getState());
+        verify(transport, never()).cancel(any(), anyString());
+    }
+
+    @Test
+    void reattachedHandleIsCancelledWhenTheRemoteWorkerCancels() throws Exception {
+        var ctx = RuntimeContext.empty();
+        var record = new TaskRecord("job", "worker", "test-agent", "session", null);
+        record.setStatus(TaskStatus.RUNNING);
+        record.setTransportType("agent-protocol");
+        record.setRemoteBaseUrl("http://remote.test");
+        workspaceManager.writeTaskRecord(ctx, "test-agent", "session", record);
+        var transport = mock(RemoteSubagentTransport.class);
+        when(transport.getStatus(any(), anyString()))
+                .thenReturn(new RemoteTaskStatus("cancelled", null));
+        repo.setTransport(transport);
+
+        var task = repo.getTask(ctx, "session", "job");
+        var completion = new CompletableFuture<Throwable>();
+        task.whenComplete((result, error) -> completion.complete(error));
+        assertInstanceOf(CancellationException.class, completion.get(5, TimeUnit.SECONDS));
+        assertEquals(TaskStatus.CANCELLED, task.getTaskStatus());
+        verify(transport, never()).submit(any(), anyString(), anyString(), anyString(), any());
+    }
+
+    @Test
+    void remoteSuccessWithNullOutputStillCompletesNormally() throws Exception {
+        var transport = mock(RemoteSubagentTransport.class);
+        when(transport.getStatus(any(), anyString()))
+                .thenReturn(new RemoteTaskStatus("success", null));
+        when(transport.waitForResult(any(), anyString(), anyLong())).thenReturn(null);
+        repo.setTransport(transport);
+
+        var task = repo.putTask(RuntimeContext.empty(), "job", "worker", "session", remoteSpec());
+        assertTrue(task.waitForCompletion(5000));
+        assertEquals(TaskStatus.COMPLETED, task.getTaskStatus());
+        assertNull(task.getResult());
+    }
+
+    private static TaskRunSpec.RemoteTaskRunSpec remoteSpec() {
+        return new TaskRunSpec.RemoteTaskRunSpec("http://remote.test", Map.of(), "worker", "go");
     }
 
     @Test

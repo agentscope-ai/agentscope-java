@@ -445,6 +445,8 @@ Standalone 父端将 Session 固定在同一个持续运行的实例上，可保
 
 等待确认期间任务状态保持 `RUNNING`（`awaitingConfirm=true`）。因此 `wait_async_results` 等 barrier 会继续等待，直到任务被 resume 并进入终态。
 
+当远程子 agent 返回 `cancelled` 或 `canceled` 时，同步调用 `agent_spawn` 会返回 `ToolResultState.INTERRUPTED`，并在结果中显示 `status: cancelled` 和任务 ID。对于后台任务，单独查询或等待该任务时，`task_output` 和 `wait_async_results` 也会返回 `INTERRUPTED`。执行成功的任务可以返回空内容。
+
 ## 异步任务的存储位置
 
 后台任务的状态默认写到 `workspace/agents/<parentAgentId>/tasks/<sessionId>.json`。这意味着：
