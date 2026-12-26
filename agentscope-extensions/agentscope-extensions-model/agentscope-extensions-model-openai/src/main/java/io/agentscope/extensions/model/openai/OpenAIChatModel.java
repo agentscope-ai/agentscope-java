@@ -287,18 +287,21 @@ public class OpenAIChatModel extends ChatModelBase {
                     .map(response -> formatter.parseResponse(response, start))
                     .filter(Objects::nonNull);
         }
-        try {
-            OpenAIResponse response = client.call(apiKey, baseUrl, request, effectiveOptions);
-            ChatResponse chatResponse = formatter.parseResponse(response, start);
-            return chatResponse != null ? Flux.just(chatResponse) : Flux.empty();
-        } catch (Exception e) {
-            return Flux.error(
-                    new ModelException(
-                            "Failed to call OpenAI API: " + e.getMessage(),
-                            e,
-                            modelName,
-                            OpenAIReasoningReplayPolicy.PROVIDER_OPENAI));
-        }
+        return ModelUtils.fromBlockingCallable(
+                        () -> {
+                            try {
+                                OpenAIResponse response =
+                                        client.call(apiKey, baseUrl, request, effectiveOptions);
+                                return formatter.parseResponse(response, start);
+                            } catch (Exception e) {
+                                throw new ModelException(
+                                        "Failed to call OpenAI API: " + e.getMessage(),
+                                        e,
+                                        modelName,
+                                        OpenAIReasoningReplayPolicy.PROVIDER_OPENAI);
+                            }
+                        })
+                .flux();
     }
 
     /**

@@ -376,51 +376,44 @@ public class GeminiChatModel extends ChatModelBase {
                                 GenerateContentConfig config =
                                         buildGenerateContentConfig(tools, options);
 
-                                // Choose API based on streaming flag
                                 if (streamEnabled) {
-                                    // Use streaming API
-                                    ResponseStream<GenerateContentResponse> responseStream =
-                                            client.models.generateContentStream(
-                                                    modelName, formattedMessages, config);
-
-                                    // Convert ResponseStream to Flux
-                                    return Flux.fromIterable(responseStream)
-                                            .map(
-                                                    response ->
-                                                            formatter.parseResponse(
-                                                                    response, startTime))
-                                            .doFinally(
-                                                    signalType -> {
-                                                        // Close the stream
-                                                        // when done
-                                                        try {
-                                                            responseStream.close();
-                                                        } catch (Exception e) {
-                                                            log.warn(
-                                                                    "Error closing"
-                                                                            + " response"
-                                                                            + " stream: {}",
-                                                                    e.getMessage());
-                                                        }
-                                                    });
-                                } else {
-                                    // Use non-streaming API
-                                    GenerateContentResponse response =
-                                            client.models.generateContent(
-                                                    modelName, formattedMessages, config);
-
-                                    // Parse response using formatter
-                                    ChatResponse chatResponse =
-                                            formatter.parseResponse(response, startTime);
-
-                                    return Flux.just(chatResponse);
+                                    return ModelUtils.fromBlockingCallable(
+                                                    () ->
+                                                            client.models.generateContentStream(
+                                                                    modelName,
+                                                                    formattedMessages,
+                                                                    config),
+                                                    ModelSchedulers.streams())
+                                            .onErrorMap(this::apiFailure)
+                                            .flatMapMany(
+                                                    stream ->
+                                                            Flux.fromIterable(stream)
+                                                                    .map(
+                                                                            response ->
+                                                                                    formatter
+                                                                                            .parseResponse(
+                                                                                                    response,
+                                                                                                    startTime))
+                                                                    .doFinally(
+                                                                            signal ->
+                                                                                    closeStream(
+                                                                                            stream)))
+                                            .doOnDiscard(ResponseStream.class, this::closeStream);
                                 }
-
+                                return ModelUtils.fromBlockingCallable(
+                                                () ->
+                                                        Objects.requireNonNull(
+                                                                formatter.parseResponse(
+                                                                        client.models
+                                                                                .generateContent(
+                                                                                        modelName,
+                                                                                        formattedMessages,
+                                                                                        config),
+                                                                        startTime)))
+                                        .onErrorMap(this::apiFailure)
+                                        .flux();
                             } catch (Exception e) {
-                                log.error("Gemini API call failed: {}", e.getMessage(), e);
-                                return Flux.error(
-                                        new ModelException(
-                                                "Gemini API call failed: " + e.getMessage(), e));
+                                return Flux.error(apiFailure(e));
                             }
                         })
                 .subscribeOn(streamEnabled ? ModelSchedulers.streams() : ModelSchedulers.requests())
@@ -757,6 +750,19 @@ public class GeminiChatModel extends ChatModelBase {
             }
 
             return builder.build();
+        }
+    }
+
+    private ModelException apiFailure(Throwable e) {
+        log.error("Gemini API call failed: {}", e.getMessage(), e);
+        return new ModelException("Gemini API call failed: " + e.getMessage(), e);
+    }
+
+    private void closeStream(ResponseStream<?> stream) {
+        try {
+            stream.close();
+        } catch (Exception e) {
+            log.warn("Error closing response stream: {}", e.getMessage());
         }
     }
 }
