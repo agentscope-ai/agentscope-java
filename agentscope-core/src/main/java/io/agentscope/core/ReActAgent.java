@@ -4053,8 +4053,6 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                     .thenMany(
                                             Flux.defer(() -> modelCallStream(context, mci, true)));
 
-            StringBuilder transformedText = new StringBuilder();
-            AtomicBoolean sawTransformedTextDelta = new AtomicBoolean(false);
             return MiddlewareChain.build(
                             middlewaresAt(MiddlewareBase.ExtensionPoint.ON_MODEL_CALL),
                             ReActAgent.this,
@@ -4070,22 +4068,22 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             rc,
                                             ModelRequestPreparer.Purpose.REASONING,
                                             finalAnswerGateEngine::publishEvent)))
-                    .doOnNext(
+                    .transform(events -> accumulateModelCallText(events, context));
+        }
+
+        private Flux<AgentEvent> accumulateModelCallText(
+                Flux<AgentEvent> events, ReasoningContext context) {
+            // Share the context's lifetime across retries by an outer onReasoning middleware.
+            StringBuilder text = new StringBuilder();
+            return events.doOnNext(
                             event -> {
-                                if (event instanceof TextBlockDeltaEvent textDelta) {
-                                    sawTransformedTextDelta.set(true);
-                                    if (textDelta.getDelta() != null) {
-                                        transformedText.append(textDelta.getDelta());
-                                    }
+                                if (event instanceof TextBlockDeltaEvent delta
+                                        && delta.getDelta() != null) {
+                                    text.append(delta.getDelta());
                                 }
                             })
-                    .doOnTerminate(
-                            () -> {
-                                if (sawTransformedTextDelta.get()
-                                        || !context.getAccumulatedText().isEmpty()) {
-                                    context.replaceAccumulatedText(transformedText.toString());
-                                }
-                            });
+                    // Replace even when middleware filtered out every raw text delta.
+                    .doOnTerminate(() -> context.replaceAccumulatedText(text.toString()));
         }
 
         private Flux<AgentEvent> modelCallStream(
@@ -6094,6 +6092,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             MiddlewareBase::onModelCall,
                             summaryModelCallCore)
                     .apply(new ModelCallInput(messages, List.of(), options, model))
+                    .transform(events -> accumulateModelCallText(events, context))
                     .doOnNext(finalAnswerGateEngine::publishEvent);
         }
 
