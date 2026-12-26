@@ -185,6 +185,7 @@ public class CompactionConfig {
 
     private final int triggerMessages;
     private final int triggerTokens;
+    private final int warningBufferTokens;
     private final int reserved;
     private final int keepMessages;
     private final int maxImages;
@@ -202,6 +203,7 @@ public class CompactionConfig {
     private CompactionConfig(Builder b) {
         this.triggerMessages = b.triggerMessages;
         this.triggerTokens = b.triggerTokens;
+        this.warningBufferTokens = b.warningBufferTokens;
         this.reserved = b.reserved;
         this.keepMessages = b.keepMessages;
         this.maxImages = b.maxImages;
@@ -228,6 +230,11 @@ public class CompactionConfig {
      */
     public int getTriggerTokens() {
         return triggerTokens;
+    }
+
+    /** Width of the pre-compaction warning zone in tokens. Zero disables the warning. */
+    public int getWarningBufferTokens() {
+        return warningBufferTokens;
     }
 
     /**
@@ -322,6 +329,7 @@ public class CompactionConfig {
         Builder b = new Builder();
         b.triggerMessages = this.triggerMessages;
         b.triggerTokens = this.triggerTokens;
+        b.warningBufferTokens = this.warningBufferTokens;
         b.reserved = this.reserved;
         b.keepMessages = this.keepMessages;
         b.maxImages = this.maxImages;
@@ -376,6 +384,7 @@ public class CompactionConfig {
 
         private int triggerMessages = 50;
         private int triggerTokens = 0;
+        private int warningBufferTokens;
         private int reserved = 20_000;
         private int keepMessages = 20;
         private int maxImages;
@@ -409,6 +418,21 @@ public class CompactionConfig {
          */
         public Builder triggerTokens(int triggerTokens) {
             this.triggerTokens = triggerTokens;
+            return this;
+        }
+
+        /**
+         * Warn the model on the first reasoning request when fewer than this many tokens
+         * remain before the effective conversation trigger. Zero (default) disables warnings.
+         * This does not change when compaction runs.
+         *
+         * @throws IllegalArgumentException if the buffer is negative
+         */
+        public Builder warningBufferTokens(int tokens) {
+            if (tokens < 0) {
+                throw new IllegalArgumentException("warningBufferTokens must be nonnegative");
+            }
+            this.warningBufferTokens = tokens;
             return this;
         }
 

@@ -283,12 +283,17 @@ import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 
 builder.compaction(CompactionConfig.builder()
         .triggerMessages(30)
+        .warningBufferTokens(2000)
         .keepTokens(0)       // 使用消息条数决定保留范围
         .keepMessages(10)
         .build());
 ```
 
 在图片较多的会话中，可通过 `CompactionConfig.builder().maxImages(4)` 设置上限。请求准备时，Harness 会在消息和工具结果中保留最近的四张内联图片；更早的 Base64 图片保存到当前隔离工作区的 `large_tool_results/context-images/` 下，并用带文件路径的文字替换。不会主动读取 URL 或提供商文件 ID 指向的图片；超出上限的此类图片，或未配置文件系统时的图片，会替换为不带路径的提示。如果任一图片解码或上传失败，本轮不会替换任何图片。若达到压缩阈值，仍会对原始消息执行常规压缩。默认值 `maxImages(0)` 不限制图片数量。
+
+设置 `warningBufferTokens` 后，Agent 只在每次回复的第一轮推理前检查是否需要预警。默认值为 `0`，即关闭预警。例如，扣除固定输入后，对话的实际压缩阈值为 10,000 个 token，预警缓冲设为 2,000，则估算用量超过 8,000 且低于 10,000 时会提醒模型。预警不会改变压缩时机。
+
+提示会列出估算用量和压缩阈值。仅当 `compact_context` 工具可用且没有正在执行的任务时，才会建议模型调用该工具。如果加入提示会超出输入预算，系统会跳过本次提示。提示不会写入对话历史，也不会参与压缩摘要或记忆提取。
 
 如需让一条合成消息不进入内置压缩摘要和压缩前记忆提取的模型输入，请在消息元数据中将 `Msg.METADATA_SYNTHETIC` 和 `ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY` 都设为布尔值 `true`。常规压缩和超窗恢复都遵守此标记。消息仍在工作历史中时，可继续用于正常推理；此标记不会删除旧摘要里已复述的文字。
 

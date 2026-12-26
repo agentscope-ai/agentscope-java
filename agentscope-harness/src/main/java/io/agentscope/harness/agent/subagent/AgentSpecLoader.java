@@ -387,6 +387,8 @@ public final class AgentSpecLoader {
             switch (key) {
                 case "triggerMessages" -> config.triggerMessages(compactionInt(key, setting));
                 case "triggerTokens" -> config.triggerTokens(compactionInt(key, setting));
+                case "warningBufferTokens" ->
+                        config.warningBufferTokens(compactionInt(key, setting));
                 case "reserved" -> config.reserved(compactionInt(key, setting));
                 case "keepMessages" -> config.keepMessages(compactionInt(key, setting));
                 case "keepTokens" -> config.keepTokens(compactionInt(key, setting));

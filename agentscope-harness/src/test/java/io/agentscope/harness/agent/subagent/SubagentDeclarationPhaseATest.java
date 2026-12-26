@@ -39,6 +39,7 @@ class SubagentDeclarationPhaseATest {
                         compaction:
                           triggerMessages: 9
                           triggerTokens: 12000
+                          warningBufferTokens: 800
                           reserved: 1000
                           keepMessages: 3
                           keepTokens: 0
@@ -57,6 +58,7 @@ class SubagentDeclarationPhaseATest {
         assertNotNull(config);
         assertEquals(9, config.getTriggerMessages());
         assertEquals(12000, config.getTriggerTokens());
+        assertEquals(800, config.getWarningBufferTokens());
         assertEquals(1000, config.getReserved());
         assertEquals(3, config.getKeepMessages());
         assertEquals(0, config.getKeepTokens());
@@ -98,6 +100,7 @@ class SubagentDeclarationPhaseATest {
                     "{keepMessages: -1}",
                     "{triggerMessages: -1}",
                     "{triggerTokens: -1}",
+                    "{warningBufferTokens: -1}",
                     "{reserved: -1}",
                     "{keepTokens: -2}",
                     "{keepTokensMin: -1}",

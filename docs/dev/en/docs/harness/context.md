@@ -259,6 +259,7 @@ import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 
 agentBuilder.compaction(CompactionConfig.builder()
         .triggerMessages(30)
+        .warningBufferTokens(2000)
         .keepTokens(0) // Use message count for the tail instead of a token allowance.
         .keepMessages(10)
         .truncateArgs(CompactionConfig.TruncateArgsConfig.builder()
@@ -266,6 +267,10 @@ agentBuilder.compaction(CompactionConfig.builder()
                 .build())
         .build());
 ```
+
+Set `warningBufferTokens` to warn the model on the first reasoning request of each reply. The default is `0` (off). For example, if the effective conversation threshold is 10,000 tokens after accounting for fixed inputs, a buffer of 2,000 warns when the estimate is above 8,000 and below 10,000. The warning does not change when compaction runs.
+
+The hint reports the estimate and threshold. It suggests calling `compact_context` only when the tool is available and no task is in progress. The hint is skipped if it would exceed the input budget. It stays out of conversation history, compaction summaries, and memory extraction.
 
 The standard summary records session intent, user preferences and corrections, every genuine user message, decisions, artifacts, commands and errors, pending tasks, and the current work with an optional next step; still-active constraints — including security-relevant rules — are kept in the user's wording, and earlier compaction summaries and framework-injected messages are never treated as user speech. The working conversation becomes the summary plus recent messages, and the summary message notes that preserved post-cutoff messages are newer than the summary itself (while clarifying when a carried-forward latest user message was already included in the summary); exact tail boundaries can expand to keep tool exchanges intact. Summarization and truncation are lossy. Keep critical requirements in explicit state, store important artifacts, and retrieve original evidence when needed.
 

@@ -26,12 +26,15 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.AgentExecutionPosition;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Base64Source;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.ImageBlock;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -886,6 +889,167 @@ class HarnessContextBudgetTest {
         assertEquals(64_000, manifests.get(0).inputLimit());
         // 2000 - min(4096, 2000 / 8) - 2000 / 50
         assertEquals(1_710, manifests.get(1).inputLimit());
+    }
+
+    @Test
+    void warningIsOptInAndSurvivesConfigCopies() {
+        assertEquals(0, CompactionConfig.builder().build().getWarningBufferTokens());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> CompactionConfig.builder().warningBufferTokens(-1));
+        var config = CompactionConfig.builder().warningBufferTokens(100).build();
+        assertEquals(
+                100,
+                config.withEffective(1000, 50)
+                        .withPruneExclusions(Set.of("read"))
+                        .getWarningBufferTokens());
+    }
+
+    @Test
+    void disabledWarningsAndResumedIterationsLeaveTheRequestUnchanged() {
+        var request = input(List.of(message("x".repeat(850))));
+        assertEquals(
+                request.messages(), prepare(warningBuilder(1000, 0, null), request).messages());
+        rc.put(AgentExecutionPosition.class, new AgentExecutionPosition(1, 0));
+        assertEquals(
+                request.messages(), prepare(warningBuilder(1000, 200, null), request).messages());
+    }
+
+    @Test
+    void eachReplyCanWarnWhenCallAndStreamReuseTheSameContext() {
+        try (var realAgent =
+                ReActAgent.builder()
+                        .name("test")
+                        .model(summary)
+                        .modelRequestPreparer(warningBuilder(10000, 9950, null))
+                        .build()) {
+            var context = RuntimeContext.builder().sessionId("same-session").build();
+            realAgent.call("x".repeat(100), context).block();
+            realAgent.streamEvents("y".repeat(100), context).collectList().block();
+            assertEquals(2, manifests.size());
+            assertTrue(
+                    manifests.stream()
+                            .allMatch(m -> m.transforms().contains("compaction_warning")));
+        }
+    }
+
+    @Test
+    void warningIsRequestOnlyAndCountedOnceEvenWhenRebuildingTheRequest() {
+        var builder = warningBuilder(1000, 200, null);
+        var request = input(List.of(message("x".repeat(801))));
+        var prepared = prepare(builder, request);
+        assertEquals(2, prepared.messages().size());
+        Msg hint = prepared.messages().get(1);
+        assertTrue(hint.getTextContent().contains("801"));
+        assertTrue(hint.getTextContent().contains("1000"));
+        assertFalse(hint.getTextContent().contains("compact_context"));
+        assertEquals(true, hint.getMetadata().get(Msg.METADATA_SYNTHETIC));
+        assertEquals(
+                true,
+                hint.getMetadata()
+                        .get(ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY));
+        assertEquals(false, hint.getMetadata().get(MessageMetadataKeys.CACHE_CONTROL));
+        assertEquals(801 + hint.getTextContent().length(), manifests.get(0).estimatedInputTokens());
+        assertEquals(request.messages(), state.contextMutable());
+        assertEquals(request.messages(), prepare(builder, prepared).messages());
+        assertEquals(request.messages(), prepare(builder, request).messages());
+        assertEquals(0, summaryCalls.get());
+    }
+
+    @Test
+    void crossingTheBufferAfterTheFirstReasoningRequestDoesNotWarn() {
+        var builder = warningBuilder(1000, 200, null);
+        var boundary = input(List.of(message("x".repeat(800))));
+        assertEquals(boundary.messages(), prepare(builder, boundary).messages());
+        var later = new ModelCallInput(List.of(message("x".repeat(850))), List.of(), null, primary);
+        assertEquals(later.messages(), prepare(builder, later).messages());
+        var nextRun = RuntimeContext.builder().agentState(state).build();
+        assertEquals(
+                2,
+                builder.prepare(agent, nextRun, later, "next", Purpose.REASONING)
+                        .block()
+                        .messages()
+                        .size());
+    }
+
+    @Test
+    void learnedWindowAndFixedToolCostsSetTheDynamicWarningThreshold() {
+        when(primary.getContextWindowSize()).thenReturn(0);
+        var windows = new LearnedContextWindows();
+        windows.recordOverflow(
+                primary, new IllegalArgumentException("maximum context length is 1202 tokens"));
+        var builder = warningBuilder(0, 200, windows);
+        var request =
+                new ModelCallInput(
+                        input(List.of(message("x".repeat(810)))).messages(),
+                        List.of(tool("compact_context", "compact")),
+                        null,
+                        primary);
+        assertEquals(request.messages(), prepare(builder, request, Purpose.SUMMARY).messages());
+        var prepared = prepare(builder, request);
+        assertEquals(2, prepared.messages().size());
+        String text = prepared.messages().get(1).getTextContent();
+        assertTrue(text.contains("1000"));
+        assertTrue(text.contains("compact_context"));
+        assertTrue(manifests.get(1).estimatedInputTokens() <= 1200);
+    }
+
+    @Test
+    void activeTaskSuppressesOnlyTheManualCompactionSuggestion() {
+        new TodoTools().write(List.of(new TodoItem("working", "in_progress", null)), state);
+        var request =
+                new ModelCallInput(
+                        input(List.of(message("x".repeat(810)))).messages(),
+                        List.of(tool("compact_context", "compact")),
+                        null,
+                        primary);
+        var prepared = prepare(warningBuilder(1000, 200, null), request);
+        var hint =
+                prepared.messages().stream()
+                        .filter(
+                                m ->
+                                        "compaction_warning"
+                                                .equals(
+                                                        m.getMetadata()
+                                                                .get(Msg.METADATA_REMINDER_KIND)))
+                        .findFirst()
+                        .orElseThrow();
+        assertFalse(hint.getTextContent().contains("compact_context"));
+    }
+
+    @Test
+    void warningNeverMakesAnOtherwiseValidRequestExceedTheInputLimit() {
+        var request = input(List.of(message("x".repeat(9997))));
+        var prepared = prepare(warningBuilder(0, 200, null), request);
+        assertEquals(request.messages(), prepared.messages());
+        assertEquals(9997, manifests.get(0).estimatedInputTokens());
+    }
+
+    private HarnessContextBuilder warningBuilder(
+            int trigger, int buffer, LearnedContextWindows windows) {
+        var config =
+                CompactionConfig.builder()
+                        .triggerMessages(0)
+                        .triggerTokens(trigger)
+                        .warningBufferTokens(buffer)
+                        .flushBeforeCompact(false)
+                        .build();
+        ContextTokenEstimator estimator =
+                request ->
+                        new ContextTokenEstimator.Estimate(
+                                request.messages().stream()
+                                                .mapToLong(m -> m.getTextContent().length())
+                                                .sum()
+                                        + 200L * request.tools().size(),
+                                "fixture",
+                                false);
+        return new HarnessContextBuilder(
+                new ContextPolicy(0, 1, 1, estimator, manifests::add),
+                new CompactionMiddleware(null, summary, config),
+                null,
+                ContextSources.empty(),
+                ContextSelectionPolicy.defaults(),
+                windows);
     }
 
     private HarnessContextBuilder builder(
