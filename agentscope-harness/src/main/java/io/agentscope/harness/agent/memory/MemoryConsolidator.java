@@ -71,8 +71,11 @@ import reactor.core.publisher.Mono;
  * projection, no recursive compaction). Its result replaces {@code MEMORY.md} and
  * advances the watermark only when it is a <em>complete</em> (not length-truncated),
  * text-only (no tool-call blocks), non-empty body within the configured body-text
- * target. Truncation, tool-call output, an empty or over-budget body, a model error,
- * a pre-commit cancellation, or a rejected auxiliary input leaves the existing
+ * target. An output-limit response can trigger one smaller merge of the oldest pending
+ * entry. With the default prompt and a large existing memory, the retry can replace a
+ * range of lines without regenerating the rest. An unsuccessful retry, tool-call output,
+ * an empty or over-budget body, a model error, a pre-commit cancellation, or a rejected
+ * auxiliary input leaves the existing
  * {@code MEMORY.md} and the watermark untouched. The watermark advances only after
  * the write is confirmed by reading the file back. An unconfirmed write leaves the
  * watermark unchanged so the next run retries on the same ledgers; the memory body
@@ -93,13 +96,7 @@ public class MemoryConsolidator {
     /** Hidden state file inside {@code memory/} tracking the last consolidation Instant. */
     public static final String STATE_FILE = ".consolidation_state";
 
-    /**
-     * Default prompt for the consolidation step. Exposed publicly so callers can extend
-     * (e.g. append project-specific guidelines) when constructing
-     * {@link io.agentscope.harness.agent.memory.MemoryConfig}. The prompt contains exactly
-     * two {@code %d} placeholders (max-tokens, max-chars) that are filled in at call time.
-     */
-    public static final String DEFAULT_CONSOLIDATION_PROMPT =
+    private static final String CONSOLIDATION_RULES =
             """
             You are a memory consolidation assistant. You own the curated long-term memory \
             file MEMORY.md. Your job is to merge new daily ledger entries into MEMORY.md while \
@@ -127,8 +124,29 @@ public class MemoryConsolidator {
             - Keep total output within %d tokens (approximately %d characters); prioritize \
             recent and frequently-referenced information when trimming.
 
-            Output the COMPLETE new MEMORY.md content (not just a diff). Use markdown.\
             """;
+
+    /**
+     * Default prompt for the consolidation step. Exposed publicly so callers can extend
+     * (e.g. append project-specific guidelines) when constructing
+     * {@link io.agentscope.harness.agent.memory.MemoryConfig}. The prompt contains exactly
+     * two {@code %d} placeholders (max-tokens, max-chars) that are filled in at call time.
+     */
+    public static final String DEFAULT_CONSOLIDATION_PROMPT =
+            CONSOLIDATION_RULES
+                    + "Output the COMPLETE new MEMORY.md content (not just a diff). Use markdown.";
+
+    private static final String EDIT_PROMPT =
+            CONSOLIDATION_RULES
+                    + """
+                    The full rewrite hit the output limit. Merge the supplied entry by replacing one
+                    contiguous range of the numbered lines shown from MEMORY.md. All other lines are
+                    preserved verbatim. The size target applies to the whole resulting file.
+                    Return REPLACE <first> <last> on the first line (inclusive line numbers), followed
+                    by only the replacement Markdown, without line numbers, fences, or commentary.
+                    If the entry adds nothing, repeat one existing line as its own replacement.
+                    If a safe edit is impossible, return no text.
+                    """;
 
     private static final List<String> WATERMARK_NAMESPACE = List.of("memory", "consolidation");
     private static final String WATERMARK_KEY = "watermark";
@@ -203,20 +221,48 @@ public class MemoryConsolidator {
 
         String currentMemory = workspaceManager.readMemoryMd(rc);
         DailyBatch batch = readDailyBatch(rc, watermark, state.progress());
-        String dailyEntries = batch.entries();
 
-        if (dailyEntries.isBlank()) {
+        if (batch.entries().isBlank()) {
             log.debug("No fresh daily entries since {} — skipping consolidation", watermark);
             return Mono.empty();
         }
 
+        return mergeBatch(rc, state, runStart, currentMemory, batch, false);
+    }
+
+    private Mono<Void> mergeBatch(
+            RuntimeContext rc,
+            ConsolidationState state,
+            Instant runStart,
+            String originalMemory,
+            DailyBatch batch,
+            boolean recovery) {
+        Instant watermark = state.watermark();
         int maxChars = maxMemoryTokens * 4;
-        String systemPrompt = String.format(consolidationPrompt, maxMemoryTokens, maxChars);
+        // If copying the old body alone takes most of the target, shrinking the ledger
+        // does little. A custom prompt retains its full-body output contract on retry.
+        boolean preferEdit =
+                DEFAULT_CONSOLIDATION_PROMPT.equals(consolidationPrompt)
+                        && originalMemory.length() > maxChars / 2;
+        int inputCap = Math.max(maxChars, INPUT_CAP_FLOOR_CHARS);
+        MemoryConsolidationEdit edit =
+                recovery && preferEdit
+                        ? new MemoryConsolidationEdit(originalMemory, inputCap)
+                        : null;
+        if (edit != null && edit.numbered().isEmpty()) {
+            return Mono.empty();
+        }
+        String systemPrompt =
+                String.format(
+                        edit == null ? consolidationPrompt : EDIT_PROMPT,
+                        maxMemoryTokens,
+                        maxChars);
 
         // A consolidated MEMORY.md never exceeds maxChars, so only an oversized one is cut.
-        currentMemory =
-                MemoryInputBudget.head(
-                        "MEMORY.md", currentMemory, Math.max(maxChars, INPUT_CAP_FLOOR_CHARS));
+        String currentMemory =
+                edit == null
+                        ? MemoryInputBudget.head("MEMORY.md", originalMemory, inputCap)
+                        : edit.numbered();
 
         StringBuilder userContent = new StringBuilder();
         userContent.append("Current MEMORY.md:\n");
@@ -225,7 +271,7 @@ public class MemoryConsolidator {
                 .append("\n\nNew daily ledger entries to merge")
                 .append(watermark == Instant.EPOCH ? "" : " (since " + watermark + ")")
                 .append(":\n");
-        userContent.append(dailyEntries);
+        userContent.append(batch.entries());
 
         List<Msg> messages = new ArrayList<>();
         messages.add(
@@ -243,12 +289,49 @@ public class MemoryConsolidator {
         // (no parent history, tools, or task projection, no recursive compaction) and the
         // existing session model-record entry — the same one the flush and compaction
         // summary use.
-        return ContextModelCalls.auxiliary(model, messages)
-                .collect(ConsolidationOutput::new, ConsolidationOutput::accept)
+        long responseLimit =
+                recovery
+                        ? (long) maxChars
+                                + (edit == null ? 0 : MemoryConsolidationEdit.MAX_HEADER_CHARS)
+                        : Long.MAX_VALUE;
+        return Mono.defer(
+                        () -> {
+                            ConsolidationOutput output = new ConsolidationOutput(responseLimit);
+                            return ContextModelCalls.auxiliary(model, messages)
+                                    .takeUntil(
+                                            chunk -> {
+                                                output.accept(chunk);
+                                                return output.overLimit;
+                                            })
+                                    .then(Mono.just(output));
+                        })
                 .flatMap(
                         acc -> {
-                            String consolidated = acc.text().strip();
+                            if (acc.overLimit) {
+                                log.warn(
+                                        "Consolidation retry exceeded its text budget; keeping"
+                                                + " memory and progress");
+                                return Mono.empty();
+                            }
                             if (acc.incomplete()) {
+                                if (!recovery
+                                        && acc.outputLimited()
+                                        && !acc.sawToolBlock()
+                                        && batch.firstEntryEnd() > 0
+                                        && (preferEdit
+                                                || batch.firstEntryEnd()
+                                                        < batch.entries().length())) {
+                                    log.warn(
+                                            "Consolidation reached the output limit; retrying the"
+                                                    + " oldest pending entry");
+                                    return mergeBatch(
+                                            rc,
+                                            state,
+                                            runStart,
+                                            originalMemory,
+                                            batch.oldestOnly(),
+                                            true);
+                                }
                                 log.warn(
                                         "Consolidation output incomplete (last finish reason {}) —"
                                                 + " keeping existing MEMORY.md and watermark",
@@ -261,8 +344,12 @@ public class MemoryConsolidator {
                                                 + " keeping existing MEMORY.md and watermark");
                                 return Mono.empty();
                             }
-                            if (consolidated.isBlank()) {
-                                log.warn("Consolidation produced empty output, skipping");
+                            String body = acc.text().strip();
+                            String consolidated = edit == null ? body : edit.apply(body, maxChars);
+                            if (consolidated == null || consolidated.isBlank()) {
+                                log.warn(
+                                        "Consolidation produced empty text or an invalid memory"
+                                                + " edit, skipping");
                                 return Mono.empty();
                             }
                             if (consolidated.length() > maxChars) {
@@ -272,6 +359,14 @@ public class MemoryConsolidator {
                                                 + " watermark",
                                         consolidated.length(),
                                         maxChars);
+                                return Mono.empty();
+                            }
+                            if (recovery
+                                    && (!originalMemory.equals(workspaceManager.readMemoryMd(rc))
+                                            || !state.equals(readState(rc)))) {
+                                log.warn(
+                                        "Memory or consolidation progress changed during recovery;"
+                                                + " discarding the stale result");
                                 return Mono.empty();
                             }
                             writeConsolidatedMemory(rc, consolidated);
@@ -318,6 +413,16 @@ public class MemoryConsolidator {
         private boolean sawToolBlock;
         private boolean outputLimited;
         private boolean sawIncomplete;
+        private final long textLimit;
+        private boolean overLimit;
+
+        ConsolidationOutput() {
+            this(Long.MAX_VALUE);
+        }
+
+        private ConsolidationOutput(long textLimit) {
+            this.textLimit = textLimit;
+        }
 
         void accept(ChatResponse chunk) {
             if (chunk.getFinishReason() != null) {
@@ -334,7 +439,11 @@ public class MemoryConsolidator {
             if (chunk.getContent() != null) {
                 for (var block : chunk.getContent()) {
                     if (block instanceof TextBlock tb && tb.getText() != null) {
-                        text.append(tb.getText());
+                        if ((long) text.length() + tb.getText().length() > textLimit) {
+                            overLimit = true;
+                        } else if (!overLimit) {
+                            text.append(tb.getText());
+                        }
                     } else if (block instanceof ToolUseBlock || block instanceof ToolResultBlock) {
                         sawToolBlock = true;
                     }
@@ -365,9 +474,17 @@ public class MemoryConsolidator {
     }
 
     /** The selected ledger entries, and the reading progress to keep when the cap cut the batch. */
-    record DailyBatch(String entries, Progress progress) {
+    record DailyBatch(String entries, Progress progress, int firstEntryEnd, Progress afterFirst) {
 
-        static final DailyBatch EMPTY = new DailyBatch("", Progress.NONE);
+        static final DailyBatch EMPTY = new DailyBatch("", Progress.NONE, 0, Progress.NONE);
+
+        DailyBatch oldestOnly() {
+            if (firstEntryEnd == entries.length()) {
+                return this;
+            }
+            return new DailyBatch(
+                    entries.substring(0, firstEntryEnd), afterFirst, firstEntryEnd, afterFirst);
+        }
     }
 
     /**
@@ -458,7 +575,9 @@ public class MemoryConsolidator {
 
         StringBuilder sb = new StringBuilder();
         String headedFile = null;
-        Map<String, Integer> consumed = new LinkedHashMap<>();
+        Map<String, Integer> consumed = new LinkedHashMap<>(progress.consumed());
+        int firstEntryEnd = 0;
+        Progress afterFirst = Progress.NONE;
         for (FileInfo fi : eligible) {
             String name = fileName(fi.path());
             String rel = toRelative(fi.path());
@@ -485,8 +604,10 @@ public class MemoryConsolidator {
                 int cost = entry.length() + 2 + (needsHeading ? name.length() + 5 : 0);
                 if (sb.length() > 0 && sb.length() + cost > INPUT_CAP_FLOOR_CHARS) {
                     consumed.put(rel, start);
-                    return new DailyBatch(sb.toString(), new Progress(consumed));
+                    return new DailyBatch(
+                            sb.toString(), new Progress(consumed), firstEntryEnd, afterFirst);
                 }
+                boolean completeFirst = sb.isEmpty() && entry.length() <= INPUT_CAP_FLOOR_CHARS;
                 if (entry.length() > INPUT_CAP_FLOOR_CHARS) {
                     entry = MemoryInputBudget.head(name, entry, INPUT_CAP_FLOOR_CHARS);
                 }
@@ -495,10 +616,16 @@ public class MemoryConsolidator {
                     headedFile = rel;
                 }
                 sb.append(entry).append("\n\n");
+                if (completeFirst) {
+                    firstEntryEnd = sb.length();
+                    Map<String, Integer> firstOffsets = new LinkedHashMap<>(consumed);
+                    firstOffsets.put(rel, end);
+                    afterFirst = new Progress(firstOffsets);
+                }
             }
             consumed.put(rel, content.length());
         }
-        return new DailyBatch(sb.toString(), Progress.NONE);
+        return new DailyBatch(sb.toString(), Progress.NONE, firstEntryEnd, afterFirst);
     }
 
     /**
