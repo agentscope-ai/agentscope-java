@@ -357,6 +357,68 @@ class ScopedWorkStoreTest {
     }
 
     @Test
+    void reversePagesUseExclusiveCursorsAndUtf8OrderWithinThePrefix() {
+        // U+E000 sorts before U+1F680 in UTF-8, but after its high surrogate in UTF-16.
+        var keys = List.of("p:🚀", "p:\uE000", "p:a", "p:%", "p:");
+        for (var key : List.of("p:a", "p;", "p:🚀", "p:%", "p:", "p:\uE000", "p")) {
+            store.transaction(
+                    key,
+                    tx -> {
+                        tx.put("", DurableJson.value(true));
+                        tx.scope("scope").put(key, DurableJson.value(key));
+                        return null;
+                    });
+        }
+        var parts = keys.stream().map(k -> new RecordStore.Part(k, DurableJson.value(k))).toList();
+        String before = null;
+        for (int start = 0; start < keys.size(); start += 2) {
+            int end = Math.min(start + 2, keys.size());
+            String cursor = before;
+            var page = store.keysBefore("p:", cursor, 2);
+            assertEquals(keys.subList(start, end), page);
+            assertEquals(page, store.snapshot("scope", tx -> tx.keysBefore("p:", cursor, 2)));
+            assertEquals(
+                    parts.subList(start, end), store.readPartsBefore("scope", "p:", cursor, 2));
+            before = page.get(page.size() - 1);
+        }
+        assertTrue(store.keysBefore("p:", before, 2).isEmpty());
+        assertTrue(store.readPartsBefore("scope", "p:", before, 2).isEmpty());
+        assertEquals(keys, store.keysBefore("p:", "q", 10));
+        assertEquals(parts.subList(3, 5), store.readPartsBefore("scope", "p:", "p:A", 10));
+        assertTrue(store.keysBefore("p:", "", 10).isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> store.keysBefore("", null, 0));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> store.readPartsBefore("scope", "", null, 1001));
+    }
+
+    @Test
+    void reverseScansSeePendingChangesAndHandlePrefixesWithoutAnUpperBound() {
+        var max = Character.toString(Character.MAX_CODE_POINT);
+        store.transaction(
+                "scope",
+                tx -> {
+                    tx.put("", DurableJson.value("root"));
+                    tx.put("a", DurableJson.value(1));
+                    tx.put(max, DurableJson.value(2));
+                    tx.put(max + "x", DurableJson.value(3));
+                    assertEquals(List.of(max + "x", max), tx.keysBefore(max, null, 10));
+                    tx.put(max + "x", null);
+                    tx.put(max, DurableJson.value(4));
+                    assertEquals(
+                            List.of(new RecordStore.Part(max, DurableJson.value(4))),
+                            tx.partsBefore(max, max + "x", 10));
+                    assertEquals(List.of(max, "a"), tx.keysBefore("", null, 10));
+                    assertEquals(List.of("a", max), tx.keys("", null, 10));
+                    return null;
+                });
+        assertEquals(List.of("scope"), store.keysBefore("", null, 10));
+        assertEquals(
+                List.of(new RecordStore.Part("a", DurableJson.value(1))),
+                store.readPartsBefore("scope", "", max, 10));
+    }
+
+    @Test
     void siblingsRetainIndependentPayloadsOrderingAndDeadlinesAfterReopen() {
         store.transaction(
                 "session",
