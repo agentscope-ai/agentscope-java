@@ -17,7 +17,12 @@ package io.agentscope.core.shutdown;
 
 import io.agentscope.core.agent.RunControl;
 import io.agentscope.core.interruption.InterruptSource;
+import io.agentscope.core.message.Msg;
 import io.agentscope.core.state.AgentState;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,6 +52,15 @@ final class ActiveRequestContext {
      */
     private volatile AgentState boundState;
 
+    /** IDs of the input messages accepted by this request, in caller order. */
+    // Null means nothing was applied; an empty list is a real batch.
+    private List<String> inputMessageIds;
+
+    private List<String> unappliedInputIds;
+
+    private List<Msg> appliedMessages;
+    private Map<Msg, String> callbackDigests = Map.of();
+
     ActiveRequestContext(String requestId, ShutdownStateSaver saver, RunControl control) {
         this.requestId = requestId;
         this.control = control;
@@ -68,15 +82,64 @@ final class ActiveRequestContext {
         }
     }
 
+    /**
+     * Capture the current request inputs so a shutdown checkpoint can identify a true retry.
+     *
+     * <p>Capture the pre-hook batch when the agent accepts it. Null message IDs are retained
+     * deliberately: they make the checkpoint non-deduplicable instead of falling back to
+     * content comparison and accidentally dropping a distinct multimodal or batched request.
+     */
+    synchronized void bindInputs(List<Msg> inputs) {
+        this.inputMessageIds = GracefulShutdownManager.inputMessageIds(inputs);
+    }
+
+    synchronized void bindPendingInputs(List<Msg> inputs) {
+        unappliedInputIds = GracefulShutdownManager.inputMessageIds(inputs);
+    }
+
+    synchronized void applyInputs(
+            List<Msg> inputs, List<Msg> applied, Map<Msg, String> digests, Runnable apply) {
+        apply.run();
+        bindInputs(inputs);
+        appliedMessages = List.copyOf(applied);
+        callbackDigests = new IdentityHashMap<>(digests);
+    }
+
     private AgentState resolveState() {
         return boundState;
     }
 
-    void saveState() {
+    synchronized void saveState() {
         AgentState state = resolveState();
         if (state == null) return;
         // Native sessions persist this flag through their owning recorder's final checkpoint.
         // A missing standalone saver must not suppress the runtime interruption marker.
+        List<String> boundIds = inputMessageIds;
+        if (boundIds != null) {
+            state.setShutdownInputMessageIds(boundIds);
+            if (appliedMessages == null) {
+                state.setShutdownAppliedInputs(null);
+            } else {
+                List<Msg> context = state.getContext();
+                Map<Msg, Integer> positions = new IdentityHashMap<>();
+                for (int i = 0; i < context.size(); i++) positions.put(context.get(i), i);
+                List<AgentState.AppliedInputRef> refs = new ArrayList<>();
+                for (Msg applied : appliedMessages) {
+                    Integer index = positions.get(applied);
+                    if (index != null) {
+                        refs.add(
+                                new AgentState.AppliedInputRef(
+                                        index, applied.getId(), callbackDigests.get(applied)));
+                    }
+                }
+                state.setShutdownAppliedInputs(refs);
+            }
+        } else if (!state.isShutdownInterrupted()) {
+            // Keep first-attempt identity for diagnostics, but no messages qualify for dedup.
+            // A second stop before application must not replace the prior retry marker.
+            state.setShutdownInputMessageIds(unappliedInputIds);
+            state.setShutdownAppliedInputs(unappliedInputIds == null ? null : List.of());
+        }
         state.setShutdownInterrupted(true);
         if (saver == null) return;
         try {

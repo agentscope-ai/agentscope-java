@@ -403,6 +403,10 @@ HarnessAgent.builder()
 | 可观测 | `OtelTracingMiddleware` + OpenTelemetry SDK + OTLP exporter |
 | 限流 | 自写 `MiddlewareBase`（onModelCall）；参考 [Middleware — 限速 middleware](/dev/zh/docs/building-blocks/middleware#限速-middleware) |
 
+优雅停机中断后，请按原顺序重发原批次，并保留原来的非空白消息 ID。即使文本相同，使用新 ID 重建消息也会被视为新输入。恢复时只跳过已在检查点中确认的相同消息；新增或改变的消息仍会保留。如果旧检查点没有可用的调用方消息 ID，则保留收到的输入。
+
+恢复时，调用前钩子新增的文本或图片上下文会等待待处理工具执行完成。空输入恢复或精确重试不会再次加入中断批次中已记录且内容未变的钩子输出，即使没有待处理工具。
+
 ## 7. 一个完整的生产 builder 模板
 
 应用启动时配置共享 Builder 和外部依赖；每次请求用 `agentBuilder.build()` 获得新的实例，并在执行结束后关闭。Builder 不保存本次请求的用户或会话参数，身份通过 `RuntimeContext` 传入。完整生命周期约定见[智能体](/dev/zh/docs/building-blocks/agent#实例生命周期)。

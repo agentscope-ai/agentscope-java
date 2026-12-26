@@ -89,6 +89,7 @@ import io.agentscope.core.memory.StaticLongTermMemoryHook;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -168,16 +169,23 @@ import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonSchemaUtils;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.core.util.MessageUtils;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -647,6 +655,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 .replyId(state.getReplyId())
                 .curIter(state.getCurIter())
                 .shutdownInterrupted(state.isShutdownInterrupted())
+                .shutdownInputMessageIds(state.getShutdownInputMessageIds())
+                .shutdownAppliedInputs(state.getShutdownAppliedInputs())
                 .permissionContext(state.getPermissionContext())
                 .toolContext(state.getToolContext())
                 .tasksContext(state.getTasksContext())
@@ -1334,12 +1344,30 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     }
 
     @Override
+    protected void bindShutdownInputs(Object scope, String requestId, List<Msg> inputs) {
+        if (scope instanceof CallExecution execution) {
+            execution.shutdownRequestId = requestId;
+            shutdownManager.bindPendingRequestInputs(requestId, execution.preHookInputs);
+        } else {
+            super.bindShutdownInputs(scope, requestId, inputs);
+        }
+    }
+
+    @Override
     protected List<Msg> inputsForCall(Object scope, List<Msg> inputs) {
-        if (!(scope instanceof CallExecution ce)
-                || InvocationRecorder.from(ce.rc) == null
-                || inputs == null) return inputs;
-        Set<String> accepted = InvocationRecorder.from(ce.rc).acceptedMessageIds();
-        return inputs.stream().filter(message -> !accepted.contains(message.getId())).toList();
+        if (!(scope instanceof CallExecution ce)) return inputs;
+        var recorder = InvocationRecorder.from(ce.rc);
+        List<Msg> candidates = inputs == null ? List.of() : inputs;
+        ce.preHookInputs = candidates;
+        if (recorder != null) {
+            Set<String> accepted = recorder.acceptedMessageIds();
+            candidates =
+                    candidates.stream()
+                            .filter(message -> !accepted.contains(message.getId()))
+                            .toList();
+        }
+        ce.hookCallerInputs = candidates;
+        return candidates;
     }
 
     @Override
@@ -2766,6 +2794,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          */
         Msg systemMsg;
 
+        /** Accepted inputs before pre-call hooks inject or transform messages. */
+        List<Msg> preHookInputs = List.of();
+
+        List<Msg> hookCallerInputs = List.of();
+
+        String shutdownRequestId;
+        List<Msg> restoredRetryInputs = List.of();
+        final Map<Msg, String> restoredCallbackDigests = new IdentityHashMap<>();
+        List<Msg> deferredRetryEnrichment = List.of();
+
         /**
          * Per-call event sink for {@code streamEvents}. Bound in {@link ReActAgent#doCall(List)}
          * from the per-subscription Reactor Context ({@code EVENT_SINK_KEY}) and read by
@@ -2909,23 +2947,256 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     });
         }
 
+        private static boolean sameRetryMessage(Msg input, Msg saved) {
+            // A reconstructed retry may have a fresh timestamp. Compare fields used by the
+            // call, not the timestamp; a hook's changed payload with an old ID is not a retry.
+            return input.equalsIgnoringTimestamp(saved);
+        }
+
+        private static List<Msg> findInputsInOrder(List<Msg> inputs, List<Msg> context) {
+            if (inputs.isEmpty()) return List.of();
+            List<Msg> found = new ArrayList<>(inputs.size());
+            for (Msg message : context) {
+                if (sameRetryMessage(inputs.get(found.size()), message)) {
+                    found.add(message);
+                    if (found.size() == inputs.size()) return found;
+                }
+            }
+            return List.of();
+        }
+
+        private List<Msg> removePersistedRetryInputs(List<Msg> messages) {
+            if (!shutdownManager.matchesShutdownInputs(state, preHookInputs)) return messages;
+            var refs = state.getShutdownAppliedInputs();
+            if (refs == null) {
+                // Legacy marker: match only raw caller messages confirmed in the restored buffer.
+                restoredRetryInputs = findInputsInOrder(preHookInputs, state.contextMutable());
+                if (restoredRetryInputs.size() != preHookInputs.size()) return messages;
+            } else {
+                List<Msg> restored = new ArrayList<>(refs.size());
+                for (var ref : refs) {
+                    Msg saved = referencedRetryInput(ref);
+                    if (saved == null) continue;
+                    restored.add(saved);
+                    if (ref.callbackDigest() != null) {
+                        restoredCallbackDigests.put(saved, ref.callbackDigest());
+                    }
+                }
+                restoredRetryInputs = restored;
+            }
+            List<Msg> previous = restoredRetryInputs;
+            boolean[] used = new boolean[previous.size()];
+            List<Msg> remaining = new ArrayList<>(messages.size());
+            for (Msg message : messages) {
+                int i = 0;
+                for (; i < previous.size(); i++) {
+                    Msg saved = previous.get(i);
+                    if (!used[i]
+                            && (sameRetryMessage(message, saved)
+                                    || matchesAppliedCallback(message, saved))) {
+                        used[i] = true;
+                        break;
+                    }
+                }
+                if (i == previous.size()) {
+                    if (message.hasContentBlocks(ToolResultBlock.class)
+                            && restoredCallbackDigests.keySet().stream()
+                                    .anyMatch(
+                                            saved ->
+                                                    Objects.equals(
+                                                            saved.getId(), message.getId()))) {
+                        throw new IllegalStateException(
+                                "The retry conflicts with an already applied external tool"
+                                        + " result.");
+                    }
+                    remaining.add(message);
+                }
+            }
+            return remaining;
+        }
+
+        private Msg referencedRetryInput(AgentState.AppliedInputRef ref) {
+            List<Msg> context = state.contextMutable();
+            int index = ref.contextIndex();
+            if (index < 0 || index >= context.size()) return null;
+            Msg saved = context.get(index);
+            return ref.messageId() != null && ref.messageId().equals(saved.getId()) ? saved : null;
+        }
+
+        private boolean matchesAppliedCallback(Msg message, Msg saved) {
+            String digest = restoredCallbackDigests.get(saved);
+            return digest != null
+                    && Objects.equals(message.getId(), saved.getId())
+                    && digest.equals(callbackDigest(message))
+                    && sameRetryMessage(placeholderToolResultMsgs(List.of(message)).get(0), saved);
+        }
+
+        private static String callbackDigest(Msg message) {
+            Map<String, Object> value = new LinkedHashMap<>();
+            value.put("id", message.getId());
+            value.put("name", message.getName());
+            value.put("role", message.getRole());
+            value.put("content", message.getContent());
+            value.put("metadata", message.getMetadata());
+            value.put("usage", message.getUsage());
+            var codec = JsonUtils.getJsonCodec();
+            JsonNode json = codec.fromJson(codec.toJson(value), JsonNode.class);
+            String canonical = codec.toJson(canonicalJson(json));
+            try {
+                return HexFormat.of()
+                        .formatHex(
+                                MessageDigest.getInstance("SHA-256")
+                                        .digest(canonical.getBytes(StandardCharsets.UTF_8)));
+            } catch (NoSuchAlgorithmException ex) {
+                throw new IllegalStateException("SHA-256 is not available", ex);
+            }
+        }
+
+        private static Object canonicalJson(JsonNode node) {
+            if (node.isObject()) {
+                Map<String, Object> sorted = new TreeMap<>();
+                node.fields()
+                        .forEachRemaining(e -> sorted.put(e.getKey(), canonicalJson(e.getValue())));
+                return sorted;
+            }
+            if (node.isArray()) {
+                List<Object> ordered = new ArrayList<>();
+                node.forEach(child -> ordered.add(canonicalJson(child)));
+                return ordered;
+            }
+            return node;
+        }
+
+        private void applyCallInputs(List<Msg> messages) {
+            List<Msg> applied = new ArrayList<>(restoredRetryInputs);
+            applied.addAll(messages);
+            shutdownManager.applyRequestInputs(
+                    shutdownRequestId,
+                    preHookInputs,
+                    applied,
+                    restoredCallbackDigests,
+                    () -> {
+                        state.contextMutable().addAll(messages);
+                        shutdownManager.checkAndClearShutdownInterruptedForState(state);
+                    });
+        }
+
+        private boolean isShutdownResumeEnrichment(List<Msg> messages, List<Msg> effectiveInputs) {
+            if (messages.isEmpty() || !state.isShutdownInterrupted()) {
+                return false;
+            }
+            if (!preHookInputs.isEmpty()
+                    && (findInputsInOrder(preHookInputs, restoredRetryInputs).isEmpty()
+                            || (!hookCallerInputs.isEmpty()
+                                    && findInputsInOrder(hookCallerInputs, effectiveInputs)
+                                            .isEmpty()))) {
+                return false;
+            }
+            // Caller inputs must match the checkpoint, but the native journal may have
+            // removed already-accepted inputs before the hooks saw them. Any caller inputs
+            // that did reach the hooks must still be present unchanged.
+            return messages.stream()
+                    .allMatch(
+                            message ->
+                                    isTextOrImageEnrichment(message)
+                                            && preHookInputs.stream()
+                                                    .noneMatch(
+                                                            input ->
+                                                                    Objects.equals(
+                                                                            input.getId(),
+                                                                            message.getId())));
+        }
+
+        private static boolean isTextOrImageEnrichment(Msg message) {
+            return (message.getRole() == MsgRole.USER || message.getRole() == MsgRole.ASSISTANT)
+                    && (message.getMetadata() == null || message.getMetadata().isEmpty())
+                    && message.getContent().stream()
+                            .allMatch(
+                                    block ->
+                                            block instanceof TextBlock
+                                                    || block instanceof ImageBlock);
+        }
+
+        private List<Msg> restoreEmptyResumeEnrichment() {
+            var callerIds = state.getShutdownInputMessageIds();
+            var refs = state.getShutdownAppliedInputs();
+            if (callerIds == null
+                    || refs == null
+                    || callerIds.stream().anyMatch(id -> id == null || id.isBlank())) {
+                return List.of();
+            }
+            // An empty resume can reuse hook output from the interrupted batch, but it must
+            // not bind that batch's caller messages or external results to the empty caller.
+            List<Msg> appliedEnrichment = new ArrayList<>();
+            for (var ref : refs) {
+                if (ref.messageId() == null
+                        || ref.callbackDigest() != null
+                        || callerIds.contains(ref.messageId())) continue;
+                Msg saved = referencedRetryInput(ref);
+                if (saved != null && isTextOrImageEnrichment(saved)) {
+                    appliedEnrichment.add(saved);
+                }
+            }
+            return appliedEnrichment;
+        }
+
+        private List<Msg> newRetryEnrichment(List<Msg> messages) {
+            if (preHookInputs.isEmpty()) {
+                restoredRetryInputs = restoreEmptyResumeEnrichment();
+            }
+            // Only applied output referenced by this shutdown checkpoint qualifies, not
+            // arbitrary equal content from history or messages supplied by the caller.
+            List<Msg> appliedHookOutput = new ArrayList<>();
+            for (Msg saved : restoredRetryInputs) {
+                if (!restoredCallbackDigests.containsKey(saved)
+                        && preHookInputs.stream()
+                                .noneMatch(input -> Objects.equals(input.getId(), saved.getId()))) {
+                    appliedHookOutput.add(saved);
+                }
+            }
+            List<Msg> fresh = new ArrayList<>();
+            for (Msg message : messages) {
+                int i = 0;
+                while (i < appliedHookOutput.size()
+                        && !sameEnrichmentValue(message, appliedHookOutput.get(i))) {
+                    i++;
+                }
+                if (i < appliedHookOutput.size()) {
+                    appliedHookOutput.remove(i);
+                } else {
+                    fresh.add(message);
+                }
+            }
+            return List.copyOf(fresh);
+        }
+
+        private static boolean sameEnrichmentValue(Msg message, Msg saved) {
+            // The persisted message may deserialize as a role-specific Msg subclass.
+            return message.getRole() == saved.getRole()
+                    && Objects.equals(message.getName(), saved.getName())
+                    && Objects.equals(message.getContent(), saved.getContent())
+                    && Objects.equals(message.getUsage(), saved.getUsage())
+                    && (saved.getMetadata() == null || saved.getMetadata().isEmpty());
+        }
+
+        private void applyDeferredRetryEnrichment() {
+            if (!deferredRetryEnrichment.isEmpty()
+                    && !interruption.isInterrupted()
+                    && MessageUtils.pendingToolUseIds(state.contextMutable()).isEmpty()) {
+                var enrichment = deferredRetryEnrichment;
+                deferredRetryEnrichment = List.of();
+                applyCallInputs(enrichment);
+            }
+        }
+
         private Mono<Msg> doCallInner(List<Msg> msgs) {
             var recorder = InvocationRecorder.from(rc);
             if (recorder != null) {
                 var answer = recorder.modelAnswer(state);
                 if (answer != null) return Mono.just(answer);
             }
-            // Graceful-shutdown deduplication: if the agent's session was previously interrupted
-            // by shutdown, the client is likely retrying with the same user prompt that already
-            // exists in memory. Discard the duplicate input so the agent resumes purely from its
-            // saved memory context.
-            if (shutdownManager.checkAndClearShutdownInterruptedForState(state)) {
-                log.info(
-                        "Detected shutdown-interrupted session for agent {}, discarding duplicate"
-                                + " input",
-                        getName());
-                msgs = List.of();
-            }
+            List<Msg> effectiveInputs = msgs;
+            msgs = removePersistedRetryInputs(msgs);
 
             if (state.getReturnDirectTurn() != null) {
                 boolean resume = state.getReturnDirectTurn().equals(rc.getTurnId());
@@ -2961,18 +3232,19 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 }
             }
 
-            if (opensNewUserTurn(msgs)) {
+            Set<String> pendingIds = MessageUtils.pendingToolUseIds(state.contextMutable());
+            boolean resumeEnrichment =
+                    msgs != null && isShutdownResumeEnrichment(msgs, effectiveInputs);
+            if (!resumeEnrichment && opensNewUserTurn(msgs)) {
                 // A user message starts a fresh turn: a retry transcript an earlier call left
                 // pending belonged to the previous one. Tool results and confirmations go on
                 // with the turn instead, wherever the call enters below.
                 state.setFinalAnswerRetry(null);
             }
 
-            Set<String> pendingIds = MessageUtils.pendingToolUseIds(state.contextMutable());
-
             // No pending tools -> normal processing
             if (pendingIds.isEmpty()) {
-                addToContext(msgs);
+                addToContext(resumeEnrichment ? newRetryEnrichment(msgs) : msgs);
                 return coreAgent();
             }
 
@@ -2990,6 +3262,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return resumeAgent();
             }
 
+            if (resumeEnrichment) {
+                deferredRetryEnrichment = newRetryEnrichment(msgs);
+                msgs = List.of();
+            }
+
             // Pending-tool-call recovery: auto-patch orphaned pending tool calls with synthetic
             // error results so the agent can continue instead of crashing. This must happen after
             // the permission HITL flow so ASKING tool calls are handled by confirmation first.
@@ -3004,7 +3281,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
             // Has pending tools but no input -> resume (execute pending tools directly)
             if (msgs == null || msgs.isEmpty()) {
-                return resumeAgent();
+                return resumeAgent()
+                        .doOnNext(
+                                result -> {
+                                    if (!interruption.isInterrupted()
+                                            && RunOutcome.fromResult(result).status()
+                                                    == RunOutcome.Status.COMPLETED) {
+                                        applyDeferredRetryEnrichment();
+                                        shutdownManager.checkAndClearShutdownInterruptedForState(
+                                                state);
+                                    }
+                                });
             }
 
             // Has pending tools + input -> check if user provided tool results
@@ -3514,7 +3801,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 }
                 clearPendingRequestReplyId(Msg.METADATA_EXTERNAL_EXECUTION_REQUEST_REPLY_ID);
             }
-            state.contextMutable().addAll(msgsToPersist);
+            if (msgsToPersist != msgs) {
+                for (int i = 0; i < msgsToPersist.size(); i++) {
+                    if (msgs.get(i).hasContentBlocks(ToolResultBlock.class)) {
+                        String digest = callbackDigest(msgs.get(i));
+                        if (digest != null)
+                            restoredCallbackDigests.put(msgsToPersist.get(i), digest);
+                    }
+                }
+            }
+            applyCallInputs(msgsToPersist);
             // Capture the acting continuation before the next iteration advances its Step.
             // The host commits this checkpoint with result application, never just receipt.
             var recorder = InvocationRecorder.from(rc);
@@ -3600,9 +3896,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * @param msgs The messages to add
          */
         private void addToContext(List<Msg> msgs) {
-            if (msgs != null) {
-                state.contextMutable().addAll(msgs);
-            }
+            applyCallInputs(msgs == null ? List.of() : msgs);
         }
 
         // ==================== Core ReAct Loop ====================
@@ -3671,6 +3965,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         private Mono<LoopState> runPhase(LoopState phase) {
             if (phase instanceof ReasoningStep step) {
+                applyDeferredRetryEnrichment();
                 return reasoning(step.iteration(), step.ignoreMaxIters());
             }
             if (phase instanceof ActingStep step) {
@@ -7083,9 +7378,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
         }
         if (state == null) return;
-        state.contextMutable().clear();
-        state.setFinalAnswerRetry(null);
-        state.setSummary("");
+        clearConversationState(state);
         saveAgentState(context);
     }
 
@@ -7113,14 +7406,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
     }
 
     private void clearNativeContext(RuntimeContext context) {
-        updateAgentState(
-                context,
-                "context_cleared",
-                state -> {
-                    state.contextMutable().clear();
-                    state.setFinalAnswerRetry(null);
-                    state.setSummary("");
-                });
+        updateAgentState(context, "context_cleared", ReActAgent::clearConversationState);
+    }
+
+    private static void clearConversationState(AgentState state) {
+        state.contextMutable().clear();
+        state.setFinalAnswerRetry(null);
+        state.setSummary("");
+        state.setShutdownInterrupted(false);
+        state.setShutdownInputMessageIds(null);
+        state.setShutdownAppliedInputs(null);
     }
 
     /**
