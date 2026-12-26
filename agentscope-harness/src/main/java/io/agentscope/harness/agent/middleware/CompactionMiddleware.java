@@ -287,6 +287,9 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                             .maxImages(config.getMaxImages())
                                                             .flushBeforeCompact(
                                                                     config.isFlushBeforeCompact())
+                                                            .summaryGenerateOptions(
+                                                                    config
+                                                                            .getSummaryGenerateOptions())
                                                             .build(),
                                                     learnedWindows,
                                                     memoryEnabled,
