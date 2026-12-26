@@ -42,6 +42,18 @@ public interface Model {
     String getModelName();
 
     /**
+     * Whether the configured request formatter can send this MIME type as native content in a
+     * client tool result. Support in ordinary user messages does not imply support here.
+     * Callers must also check that the selected model accepts the MIME type.
+     *
+     * @param mimeType concrete, lowercase MIME type (not a glob)
+     * @return {@code true} if the formatter can deliver the media, not just a text reference
+     */
+    default boolean supportsToolResultMedia(String mimeType) {
+        return false;
+    }
+
+    /**
      * Whether every provider attempt uses the call-scoped {@link ModelRequestObserver}.
      * Implementations opting in must defer all provider effects until the observed publisher is
      * subscribed, including retries and the first invocation of {@link #stream}.

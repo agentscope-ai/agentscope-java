@@ -1511,6 +1511,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         boolean checkRunning = true;
         boolean enablePendingToolRecovery = false;
         Model model;
+        private Model fallbackModel;
         Toolkit toolkit = newDefaultToolkit();
         private boolean enableMetaTool;
         int maxIters = 10;
@@ -1593,6 +1594,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         ArtifactDeliveryTarget artifactDeliveryTarget;
         boolean disableFilesystemTools = false;
         int readFileMaxChars = FilesystemTool.DEFAULT_MAX_READ_CHARS;
+        List<String> modelInputTypes;
         boolean disableShellTool = false;
         boolean disableWebTools = false;
 
@@ -1749,7 +1751,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
          *   <li>Workspace &amp; filesystem: {@link #workspace(Path)}, {@link #filesystem(SandboxFilesystemSpec)},
          *       {@link #filesystem(LocalFilesystemSpec)}, {@link #filesystem(RemoteFilesystemSpec)},
          *       {@link #abstractFilesystem(AbstractFilesystem)},
-         *       {@link #environmentMemory(String)}, {@link #readFileMaxChars(int)}</li>
+         *       {@link #environmentMemory(String)}, {@link #readFileMaxChars(int)},
+         *       {@link #modelInputTypes(List)}</li>
          *   <li>Subagents: {@link #subagent(SubagentDeclaration)}, {@link #subagents(List)},
          *       {@link #subagentFactory(String, Function)},
          *       {@link #subagentFactory(SubagentDeclaration, SubagentFactory)},
@@ -2135,13 +2138,13 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
 
         public Builder fallbackModel(Model fallbackModel) {
+            this.fallbackModel = fallbackModel;
             inner.fallbackModel(fallbackModel);
             return this;
         }
 
         public Builder fallbackModel(String modelId) {
-            inner.fallbackModel(modelId);
-            return this;
+            return fallbackModel(ModelRegistry.resolve(modelId));
         }
 
         /**
@@ -2603,6 +2606,28 @@ public class HarnessAgent implements Agent, AutoCloseable {
                         "readFileMaxChars must be at least " + FilesystemTool.DEFAULT_READ_CHARS);
             }
             this.readFileMaxChars = maxChars;
+            return this;
+        }
+
+        /**
+         * Declares the media types the configured model accepts as input, gating image and PDF
+         * handling in {@code read_file} and the capabilities advertised in its description.
+         * Native reads additionally require the model's formatter to support that MIME type in
+         * tool results.
+         *
+         * <p>Values are MIME types or glob patterns such as {@code image/*}; for example {@code
+         * List.of("image/png", "application/pdf")}. When unset, the conservative image set
+         * ({@link FilesystemTool#DEFAULT_MODEL_INPUT_TYPES}) is used and PDFs fall back to text
+         * extraction. An empty list disables image and native PDF reads. Automatically
+         * constructed subagents inherit this setting only when they use the same model instance.
+         * A different per-run or failover model uses the default types with its own formatter.
+         * A request with a different wire model name cannot use this declaration.
+         *
+         * @param modelInputTypes accepted input media types, or {@code null} for defaults
+         * @return this builder
+         */
+        public Builder modelInputTypes(List<String> modelInputTypes) {
+            this.modelInputTypes = modelInputTypes == null ? null : List.copyOf(modelInputTypes);
             return this;
         }
 
@@ -3255,14 +3280,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 inner.middleware(new io.agentscope.harness.agent.middleware.RepeatedFailureGuard());
             }
             inner.enableTaskRequirements(contextSources.taskContext().requirementProposals());
-            inner.modelRequestPreparer(
-                    new HarnessContextBuilder(
-                            contextPolicy,
-                            compactionHook,
-                            contextEviction,
-                            contextSources,
-                            contextSelectionPolicy,
-                            learnedWindows));
             InboxMiddleware inboxMw = null;
             if (messageBus != null) {
                 inboxMw = new InboxMiddleware(messageBus, 100, asyncToolRegistry, null);
@@ -3384,11 +3401,30 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     !disableCompaction && compactionConfig != null
                             ? compactionConfig.getTruncateArgsConfig()
                             : null;
+            FilesystemTool filesystemTool = null;
             if (!disableFilesystemTools) {
-                agentToolkit.registerTool(
+                filesystemTool =
                         new FilesystemTool(
-                                filesystem, pathNormalizer, readFileMaxChars, activeTruncateArgs));
+                                filesystem,
+                                pathNormalizer,
+                                readFileMaxChars,
+                                activeTruncateArgs,
+                                modelInputTypes,
+                                model,
+                                fallbackModel);
+                agentToolkit.registerTool(filesystemTool);
             }
+            HarnessContextBuilder requestPreparer =
+                    new HarnessContextBuilder(
+                            contextPolicy,
+                            compactionHook,
+                            contextEviction,
+                            contextSources,
+                            contextSelectionPolicy,
+                            learnedWindows,
+                            filesystemTool);
+            inner.modelRequestPreparer(requestPreparer);
+            if (filesystemTool != null) inner.middleware(requestPreparer);
             if (artifactDeliveryEnabled) {
                 agentToolkit.registerTool(
                         new ArtifactDeliveryTool(

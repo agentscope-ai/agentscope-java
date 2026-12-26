@@ -256,6 +256,11 @@ public class AnthropicChatModel extends ChatModelBase {
         this.client = clientBuilder.build();
     }
 
+    @Override
+    public boolean supportsToolResultMedia(String mimeType) {
+        return formatter.supportsToolResultMedia(mimeType);
+    }
+
     /**
      * Stream chat completion responses from Anthropic's API.
      *

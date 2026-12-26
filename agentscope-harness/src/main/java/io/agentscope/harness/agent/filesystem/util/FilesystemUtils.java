@@ -90,10 +90,11 @@ public final class FilesystemUtils {
     private static final Set<String> BINARY_EXTENSIONS =
             Set.of(
                     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".bmp", ".ico",
-                    ".svg", ".mp4", ".mpeg", ".mov", ".avi", ".flv", ".mpg", ".webm", ".wmv",
-                    ".3gpp", ".wav", ".mp3", ".aiff", ".aac", ".ogg", ".flac", ".pdf", ".ppt",
-                    ".pptx", ".doc", ".docx", ".xls", ".xlsx", ".zip", ".tar", ".gz", ".bz2", ".7z",
-                    ".rar", ".class", ".jar", ".war", ".ear", ".so", ".dll", ".dylib", ".exe");
+                    ".tif", ".tiff", ".svg", ".mp4", ".mpeg", ".mov", ".avi", ".flv", ".mpg",
+                    ".webm", ".wmv", ".3gpp", ".wav", ".mp3", ".aiff", ".aac", ".ogg", ".flac",
+                    ".pdf", ".ppt", ".pptx", ".doc", ".docx", ".xls", ".xlsx", ".zip", ".tar",
+                    ".gz", ".bz2", ".7z", ".rar", ".class", ".jar", ".war", ".ear", ".so", ".dll",
+                    ".dylib", ".exe");
 
     /**
      * Classify a file as "text" or "binary" based on extension.
@@ -102,8 +103,9 @@ public final class FilesystemUtils {
         if (path == null) {
             return "text";
         }
+        int basenameStart = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1;
         int dot = path.lastIndexOf('.');
-        if (dot < 0) {
+        if (dot <= basenameStart) {
             return "text";
         }
         String ext = path.substring(dot).toLowerCase();

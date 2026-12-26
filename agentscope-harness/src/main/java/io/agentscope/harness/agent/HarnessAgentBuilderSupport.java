@@ -330,6 +330,7 @@ final class HarnessAgentBuilderSupport {
         final Path capturedProjectGlobalSkillsDir = b.projectGlobalSkillsDir;
         final boolean capturedDisableFilesystemTools = b.disableFilesystemTools;
         final int capturedReadFileMaxChars = b.readFileMaxChars;
+        final List<String> capturedModelInputTypes = b.modelInputTypes;
         final boolean capturedDisableShellTool = b.disableShellTool;
         final boolean capturedDisableWebTools = b.disableWebTools;
         final boolean capturedMemoryEnabled = b.enableLongTermMemory || b.memoryConfigured;
@@ -375,6 +376,7 @@ final class HarnessAgentBuilderSupport {
                             .contextPolicy(capturedContextPolicy)
                             .enableAgentTracingLog(capturedAgentTracingLogEnabled)
                             .readFileMaxChars(capturedReadFileMaxChars)
+                            .modelInputTypes(capturedModelInputTypes)
                             .maxContextTokens(capturedMaxContextTokens);
 
             // Long-term memory is opt-in: only pass the config when the parent opted in, because
@@ -478,6 +480,7 @@ final class HarnessAgentBuilderSupport {
         final var capturedContextPolicy = b.contextPolicy;
         final boolean capturedDisableFilesystemTools = b.disableFilesystemTools;
         final int capturedReadFileMaxChars = b.readFileMaxChars;
+        final List<String> capturedModelInputTypes = b.modelInputTypes;
         final boolean capturedDisableShellTool = b.disableShellTool;
         final boolean capturedDisableWebTools = b.disableWebTools;
         final boolean capturedMemoryEnabled = b.enableLongTermMemory || b.memoryConfigured;
@@ -599,6 +602,9 @@ final class HarnessAgentBuilderSupport {
             }
 
             sub.readFileMaxChars(capturedReadFileMaxChars);
+            if (effectiveModel == capturedModel) {
+                sub.modelInputTypes(capturedModelInputTypes);
+            }
             if (capturedDisableFilesystemTools) sub.disableFilesystemTools();
             if (capturedDisableShellTool) sub.disableShellTool();
             if (capturedDisableWebTools) sub.disableWebTools();
