@@ -33,6 +33,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Base64;
 import java.util.List;
+import java.util.regex.Pattern;
 import javax.imageio.ImageIO;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,6 +45,9 @@ import org.slf4j.LoggerFactory;
 public class MediaUtils {
 
     private static final Logger log = LoggerFactory.getLogger(MediaUtils.class);
+
+    private static final Pattern URL_PREFIX =
+            Pattern.compile("(?:https?|ftp|file|oss)://", Pattern.CASE_INSENSITIVE);
 
     // File size limits
     private static final long WARN_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
@@ -62,7 +66,7 @@ public class MediaUtils {
 
     /**
      * Check if a URL is a local file path (not a URL with protocol scheme).
-     * Returns true for paths without http://, https://, ftp://, file:// or oss:// prefixes.
+     * Returns true for paths without http://, https://, ftp://, file:// or oss:// prefixes, ignoring case.
      * Used to distinguish local files from remote URLs for different processing paths.
      *
      * @param url The URL or file path to check
@@ -72,11 +76,7 @@ public class MediaUtils {
         if (url == null || url.isBlank()) {
             return false;
         }
-        return !url.startsWith("http://")
-                && !url.startsWith("https://")
-                && !url.startsWith("ftp://")
-                && !url.startsWith("file://")
-                && !url.startsWith("oss://");
+        return !URL_PREFIX.matcher(url).lookingAt();
     }
 
     /**
