@@ -305,10 +305,13 @@ Harness 把本轮可见的技能渲染成 `<available_skills>` 块，放在临�
 
 | Skill 来源 | path 解析方式 |
 |-----------|--------------|
-| 项目全局目录（Layer 1） | 注册时预载到内存 |
-| 市场——Git / MySQL / Nacos / classpath（Layer 2） | 由后端预载到内存 |
-| `workspace/skills/` 共用（Layer 3） | 注册时预载到内存 |
-| `<userId>/skills/` 用户隔离（Layer 4） | SKILL.md 预载；其它文件按需通过 `AbstractFilesystem` 读取（自动遵循 per-user namespace + sandbox 路由） |
+| 项目全局目录（Layer 1） | 注册时只留元数据；正文和资源文件按需从磁盘读取 |
+| 市场——Git / MySQL / Nacos（Layer 2） | 由后端预载到内存 |
+| 市场——classpath（Layer 2） | 注册时只留元数据；正文和资源文件按需从磁盘读取 |
+| `workspace/skills/` 共用（Layer 3） | 注册时只留元数据；正文和资源文件按需通过 `AbstractFilesystem` 读取 |
+| `<userId>/skills/` 用户隔离（Layer 4） | 只留元数据；正文和其它文件按需通过 `AbstractFilesystem` 读取（自动遵循 per-user namespace + sandbox 路由） |
+
+注册时每个 skill 只驻留 frontmatter 元数据；读取遵循真实路径 containment 边界（解析到 skill 目录之外的 SKILL.md 或资源链接在注册和每次读取时都会被拒绝），超过 512KB 的资源永不内联——load 工具改为返回文件路径供 `shell` / `read_file` 使用。
 
 agent 感知不到这种差异，`load_skill_through_path` 调起来都一样。底层查找顺序是"内存命中 → 文件系统读取 → 找不到时返回所有真正可用的路径列表"，所以传错 path 也只会拿到清单而不是死路。
 
