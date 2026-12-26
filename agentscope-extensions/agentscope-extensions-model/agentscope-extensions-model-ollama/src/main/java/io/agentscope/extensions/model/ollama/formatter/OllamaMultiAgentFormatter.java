@@ -36,7 +36,6 @@ import io.agentscope.extensions.model.ollama.dto.OllamaResponse;
 import io.agentscope.extensions.model.ollama.options.OllamaOptions;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -59,6 +58,7 @@ public class OllamaMultiAgentFormatter
                     + " history\n";
 
     private final OllamaMessageConverter messageConverter;
+    private final OllamaMediaConverter mediaConverter = new OllamaMediaConverter();
     private final OllamaResponseParser responseParser;
     private final OllamaToolsHelper toolsHelper;
     private final OllamaConversationMerger conversationMerger;
@@ -181,66 +181,64 @@ public class OllamaMultiAgentFormatter
      * @return The OllamaMessage with image promotion information, or null if creation fails
      */
     private OllamaMessage createImagePromotionMessage(Msg originalMsg, OllamaMessage convertedMsg) {
-        // Extract image paths from the tool result content
-        String content = convertedMsg.getContent();
-
-        // Find image paths in the format "image can be found at: ./path"
-        Pattern pattern = Pattern.compile("can be found at: ([^\s\n]+)");
-        Matcher matcher = pattern.matcher(content);
-
-        if (matcher.find()) {
-            String imagePath = matcher.group(1);
-
-            // Try to convert the image to base64
-            try {
-                ImageBlock imageBlock = extractImageBlockFromMsg(originalMsg);
-                if (imageBlock != null) {
-                    String base64Image =
-                            new OllamaMediaConverter().convertImageBlockToBase64(imageBlock);
-
-                    OllamaMessage imageMsg = new OllamaMessage();
-                    imageMsg.setRole("user");
-                    imageMsg.setContent(
-                            "<system-info>The following are "
-                                    + "the image contents from the tool "
-                                    + "result of '"
-                                    + convertedMsg.getName()
-                                    + "':\n\n"
-                                    + "- The image from '"
-                                    + imagePath
-                                    + "': \n</system-info>");
-                    imageMsg.setImages(Collections.singletonList(base64Image));
-                    return imageMsg;
-                }
-            } catch (Exception e) {
-                // Log error but don't fail the whole request
-                log.warn("Failed to promote image from tool result", e);
-            }
+        Matcher marker =
+                Pattern.compile("can be found at: ([^\s\n]+)").matcher(convertedMsg.getContent());
+        if (!marker.find()) {
+            return null;
         }
-
-        return null;
-    }
-
-    /**
-     * Extracts an ImageBlock from the given message's content.
-     *
-     * @param msg The message to extract the image block from
-     * @return The ImageBlock if found, null otherwise
-     */
-    private ImageBlock extractImageBlockFromMsg(Msg msg) {
-        for (ContentBlock block : msg.getContent()) {
-            if (block instanceof ImageBlock) {
-                return (ImageBlock) block;
-            } else if (block instanceof ToolResultBlock) {
-                ToolResultBlock toolResult = (ToolResultBlock) block;
-                for (ContentBlock outputBlock : toolResult.getOutput()) {
-                    if (outputBlock instanceof ImageBlock) {
-                        return (ImageBlock) outputBlock;
+        // Legacy TOOL messages may place an ImageBlock beside their textual path hint.
+        // Only use hints for labels; read image bytes from the actual blocks.
+        boolean hasNestedImages =
+                originalMsg.getContentBlocks(ToolResultBlock.class).stream()
+                        .flatMap(result -> result.getOutput().stream())
+                        .anyMatch(ImageBlock.class::isInstance);
+        String legacyLabel = hasNestedImages ? null : marker.group(1);
+        List<String> data = new ArrayList<>();
+        StringBuilder labels = new StringBuilder();
+        for (ContentBlock block : originalMsg.getContent()) {
+            if (block instanceof ImageBlock image) {
+                appendPromotedImage(image, legacyLabel, data, labels);
+                legacyLabel = !hasNestedImages && marker.find() ? marker.group(1) : null;
+            } else if (block instanceof ToolResultBlock toolResult) {
+                for (ContentBlock output : toolResult.getOutput()) {
+                    if (output instanceof ImageBlock image) {
+                        appendPromotedImage(image, null, data, labels);
                     }
                 }
             }
         }
-        return null;
+        if (data.isEmpty()) {
+            return null;
+        }
+        OllamaMessage message =
+                new OllamaMessage(
+                        "user",
+                        "<system-info>The following are the image contents from the tool result of"
+                                + " '"
+                                + convertedMsg.getName()
+                                + "':\n\n"
+                                + labels
+                                + "</system-info>");
+        message.setImages(data);
+        return message;
+    }
+
+    private void appendPromotedImage(
+            ImageBlock image, String label, List<String> data, StringBuilder labels) {
+        try {
+            String encoded = mediaConverter.convertImageBlockToBase64(image);
+            String displayLabel = label != null ? label : imageSourceLabel(image);
+            data.add(encoded);
+            labels.append("- The image from '").append(displayLabel).append("': \n");
+        } catch (Exception e) {
+            log.warn("Failed to promote image from tool result", e);
+        }
+    }
+
+    private static String imageSourceLabel(ImageBlock image) {
+        return image.getSource() instanceof URLSource source
+                ? source.getUrl()
+                : image.getSource().toString();
     }
 
     @Override
@@ -438,10 +436,7 @@ public class OllamaMultiAgentFormatter
                             for (ContentBlock multimodalBlock : multimodalOutputs) {
                                 if (multimodalBlock instanceof ImageBlock) {
                                     ImageBlock imageBlock = (ImageBlock) multimodalBlock;
-                                    String imageUrl = imageBlock.getSource().toString();
-                                    if (imageBlock.getSource() instanceof URLSource) {
-                                        imageUrl = ((URLSource) imageBlock.getSource()).getUrl();
-                                    }
+                                    String imageUrl = imageSourceLabel(imageBlock);
                                     ollamaMsg.setContent(
                                             ollamaMsg.getContent()
                                                     + "\nimage can be found at: "
