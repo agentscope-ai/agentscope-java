@@ -288,7 +288,7 @@ class OpenAIMessageConverterTest {
     void testAudioBlockWithValidBase64Source() {
         String base64Data = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAAB9AAACABAAZGF0YQAAAAA=";
         Base64Source source =
-                Base64Source.builder().data(base64Data).mediaType("audio/wav").build();
+                Base64Source.builder().data(base64Data).mediaType("Audio/WAV").build();
         AudioBlock audioBlock = AudioBlock.builder().source(source).build();
 
         Msg msg =
@@ -313,6 +313,7 @@ class OpenAIMessageConverterTest {
         assertEquals("Listen to this", parts.get(0).getText());
         assertNotNull(parts.get(1).getInputAudio());
         assertEquals(base64Data, parts.get(1).getInputAudio().getData());
+        assertEquals("wav", parts.get(1).getInputAudio().getFormat());
     }
 
     @Test
