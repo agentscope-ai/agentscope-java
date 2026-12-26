@@ -71,6 +71,7 @@ Toolkit toolkit = new Toolkit();
 toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
 ```
 
+`todo_write` accepts `high`, `medium`, and `low` regardless of case or JVM locale. For example, updating a task's priority from `low` to `HIGH` stores `high`.
 
 <Note>
 
