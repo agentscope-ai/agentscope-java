@@ -164,6 +164,14 @@ final class HarnessAgentBuilderSupport {
         if (b.localFilesystemSpec != null) {
             return b.localFilesystemSpec.toFilesystem(workspace, nsFactory);
         }
+        if (b.disableLocalWorkspace) {
+            // No default local filesystem: nothing to materialise under the working directory.
+            // Workspace-backed components (WorkspaceMessageBus, WorkspaceAsyncToolRegistry,
+            // workspace task repository, on-disk thread journal, skills staging…) are consequently
+            // skipped or require an explicit custom implementation — exactly the intent for
+            // SaaS/sandboxed builds that never want a .agentscope directory locally.
+            return null;
+        }
         // Default: route through LocalFilesystemSpec so the default project (= ${user.dir})
         // is overlaid below the agent workspace, matching the Claude-Code-style two-layer model.
         return new LocalFilesystemSpec().toFilesystem(workspace, nsFactory);
@@ -335,6 +343,7 @@ final class HarnessAgentBuilderSupport {
         final boolean capturedMemoryEnabled = b.enableLongTermMemory || b.memoryConfigured;
         final boolean capturedDisableMemoryTools = b.disableMemoryTools;
         final boolean capturedDisableMemoryHooks = b.disableMemoryHooks;
+        final boolean capturedDisableLocalWorkspace = b.disableLocalWorkspace;
         final var capturedWebHttpClient = b.webHttpClient;
         final boolean capturedDisableWorkspaceContext = b.disableWorkspaceContext;
         final boolean capturedPlanModeEnabled = b.planModeEnabled;
@@ -398,6 +407,7 @@ final class HarnessAgentBuilderSupport {
             // Thread tools are independent of long-term memory; inherit their disable flag too.
             if (capturedDisableMemoryTools) sub.disableMemoryTools();
             if (capturedDisableMemoryHooks) sub.disableMemoryHooks();
+            if (capturedDisableLocalWorkspace) sub.disableLocalWorkspace();
             if (capturedWebHttpClient != null) sub.webHttpClient(capturedWebHttpClient);
             if (capturedDisableWorkspaceContext) sub.disableWorkspaceContext();
             configurePlanMode(
@@ -483,6 +493,7 @@ final class HarnessAgentBuilderSupport {
         final boolean capturedMemoryEnabled = b.enableLongTermMemory || b.memoryConfigured;
         final boolean capturedDisableMemoryTools = b.disableMemoryTools;
         final boolean capturedDisableMemoryHooks = b.disableMemoryHooks;
+        final boolean capturedDisableLocalWorkspace = b.disableLocalWorkspace;
         final var capturedWebHttpClient = b.webHttpClient;
         final boolean capturedPlanModeEnabled = b.planModeEnabled;
         final boolean capturedPlanModeAllowShell = b.planModeAllowShell;
@@ -605,6 +616,7 @@ final class HarnessAgentBuilderSupport {
             if (capturedDisableRepeatedFailureGuard) sub.disableRepeatedFailureGuard();
             if (capturedDisableMemoryTools) sub.disableMemoryTools();
             if (capturedDisableMemoryHooks) sub.disableMemoryHooks();
+            if (capturedDisableLocalWorkspace) sub.disableLocalWorkspace();
             if (capturedWebHttpClient != null) sub.webHttpClient(capturedWebHttpClient);
             configurePlanMode(
                     sub, capturedPlanModeEnabled, capturedPlanModeAllowShell, capturedPlanFileDir);
@@ -879,6 +891,13 @@ final class HarnessAgentBuilderSupport {
             if (distributed != null) {
                 return distributed;
             }
+        }
+        if (b.disableLocalWorkspace) {
+            throw new IllegalStateException(
+                    "disableLocalWorkspace() prevents the workspace-backed default TaskRepository"
+                            + " (which would materialise agents/<agentId>/tasks under the working"
+                            + " directory). Pass an explicit .taskRepository(...), or configure a"
+                            + " DistributedStore that supplies one.");
         }
         Objects.requireNonNull(
                 wsManager,
