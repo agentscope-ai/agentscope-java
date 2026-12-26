@@ -132,17 +132,20 @@ public final class McpServerRegistrar {
             Toolkit toolkit, String name, McpServerConfig cfg, McpClientWrapper wrapper) {
         try {
             wrapper.initialize().block();
-            List<String> selected =
-                    wrapper.listTools().block().stream()
-                            .map(tool -> tool.name())
-                            .filter(tool -> isToolEnabled(tool, cfg))
-                            .toList();
-            if (selected.isEmpty()) {
+            if (wrapper.listTools().block().stream()
+                    .noneMatch(tool -> isToolEnabled(tool.name(), cfg))) {
                 wrapper.close();
                 return;
             }
-            Toolkit.ToolRegistration reg =
-                    toolkit.registration().mcpClient(wrapper).enableTools(selected);
+            // Toolkit lists tools again. Apply the configured policy to that catalog, including
+            // names that appeared after discovery. Harness gives disableTools precedence.
+            Toolkit.ToolRegistration reg = toolkit.registration().mcpClient(wrapper);
+            List<String> allow = cfg.getEnableTools();
+            if (allow != null && !allow.isEmpty()) {
+                reg.enableTools(allow.stream().filter(tool -> isToolEnabled(tool, cfg)).toList());
+            } else if (cfg.getDisableTools() != null) {
+                reg.disableTools(cfg.getDisableTools());
+            }
             if (cfg.isPrefixToolNames()) reg.mcpToolNamePrefix(name + "__");
             validatePropagateMetaOverrides(name, cfg.getPropagateMetaOverrides());
             if (cfg.getPropagateMetaDefault() != null) {
