@@ -104,6 +104,10 @@ UserMessage msg =
                 .build();
 ```
 
+### 图片预处理
+
+如果在创建媒体块前使用 `MediaUtils.urlToRgbaImageInputStream(...)` 将本地或远程图片转换为 RGBA PNG，工具方法会在解码完成或失败时关闭原始输入流。返回的 PNG 流独立于原始流，调用方应在读取完成后通过 try-with-resources 将其关闭。
+
 ### 访问内容
 
 `Msg` 提供了一组辅助方法用于提取特定块类型：

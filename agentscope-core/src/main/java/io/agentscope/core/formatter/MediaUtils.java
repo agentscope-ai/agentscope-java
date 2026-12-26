@@ -200,13 +200,18 @@ public class MediaUtils {
 
     /**
      * Convert a file or web URL to an InputStream with RGBA image.
+     * The source stream is closed after decoding, including on failure. The caller must
+     * close the returned, independent PNG stream.
      * @param url a local file path or web URL
      * @return an InputStream with RGBA image
      * @throws IOException if the resource convert failed
      * @throws IllegalArgumentException if the resource read failed
      */
     public static InputStream urlToRgbaImageInputStream(String url) throws IOException {
-        BufferedImage img = ImageIO.read(urlToInputStream(url));
+        BufferedImage img;
+        try (InputStream source = urlToInputStream(url)) {
+            img = ImageIO.read(source);
+        }
         if (img == null) {
             throw new IllegalArgumentException("Unable to read image from: " + url);
         }
