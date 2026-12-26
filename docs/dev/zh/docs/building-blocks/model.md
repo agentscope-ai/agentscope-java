@@ -20,9 +20,7 @@ CredentialBase/
     └── OllamaChatModel
 ```
 
-**Credential** 承载某个提供商的 API 认证字段（`apiKey`、`baseUrl` 等）。从一个凭证出发，可以通过 `listModels()` 获取该提供商支持的模型列表（`List<ModelCard>`）。
-
-这种分层与前端的自然交互流程一致 —— 先注册凭证，再从凭证下挑选模型 —— 让界面只需鉴权一次，就能展示该提供商支持的所有模型。
+**Credential** 承载提供商的 API 认证字段（`apiKey`、`baseUrl` 等）。调用 `listModels()` 返回本地模型目录（`Mono<List<ModelCard>>`），并不会实时查询账户可以访问的模型。
 
 ## 模型扩展模块
 
@@ -650,44 +648,42 @@ class TicketRouting {
 
 `ModelCard`（`credential/ModelCard.java`）是对模型能力与约束的声明式描述，用于驱动前端 —— 模型选择器、参数表单、能力开关都可以基于它动态渲染，无需在前端硬编码任何提供商相关的逻辑。
 
-当前 `ModelCard` 是一个最小化的 record，包含：
+三参数构造器和原有 JSON 字段 `model_name`、`display_name`、`context_size` 仍然可用。模型卡还可以声明 `label`、生命周期信息（`status` 取 `active`、`deprecated` 或 `sunset`，以及 `release_date` 和 `deprecated_at`）、输入和输出的 MIME 类型、输出 token 上限。参数 schema 由提供商的参数定义和模型能力合成。提供商如需定义自己的生成参数，可以通过 `ModelProvider.parameterSchema()` 提供基础 schema。
 
-| 字段 | 类型 | 说明 |
-|------|------|------|
-| `modelName()` | `String` | 模型标识符（例如 `"claude-sonnet-4-6"`） |
-| `displayName()` | `String` | 用于展示的可读名称（例如 `"Claude Sonnet 4.6"`） |
-| `contextSize()` | `Integer` | 最大上下文窗口（token 数） |
+在 `src/main/resources/models/<providerId>/` 下直接放置 YAML 或 JSON 文件，每个文件包含一张模型卡，目录名使用 SPI 提供商 ID。例如 `models/glm/example.yaml`：
 
+```yaml
+name: example-chat
+label: Example Chat
+status: active
+context_size: 8192
+output_size: 1024
+input_types: [text/plain, image/png]
+output_types: [text/plain]
+```
 
-<Note>
+`name` 是 `model_name` 的别名。未指定 `display_name` 时使用 `label`。模型名和正整数 `context_size` 必填。也可以用 `parameter_schema` 为该模型提供基础 schema。合成时会移除输出能力不支持的思考和语音参数，并用 `output_size` 限制 `max_tokens` 的最大值。
 
-ModelCard 字段当前最小化；能力标记（输入/输出 MIME 类型）与参数 schema 将随模型发现基础设施完善而扩展。
-
-</Note>
-
+用 `parameters_overrides`（也可写作 `parameter_overrides`）调整已有参数的 schema。映射按键覆盖；`null` 或 `hidden: true` 会移除参数。覆盖项不会新增不受支持的参数。
 
 ### 获取 ModelCard
 
-通过 `CredentialBase#listModels()` 获取 Model Card，返回 `Mono<List<ModelCard>>`：
+调用 `credential.listModels()`，或在没有凭证类时直接按提供商 ID 查询。两种方式都返回 `Mono<List<ModelCard>>`，只读取类路径中的资源，不构造模型，也不发送 API 请求。
 
 ```java
 import io.agentscope.core.credential.ModelCard;
-import io.agentscope.extensions.model.anthropic.credential.AnthropicCredential;
+import io.agentscope.core.model.ModelRegistry;
 import java.util.List;
 
-AnthropicCredential cred = new AnthropicCredential(System.getenv("ANTHROPIC_API_KEY"));
-List<ModelCard> cards = cred.listModels().block();
-
+List<ModelCard> cards = ModelRegistry.listModels("glm").block();
 for (ModelCard card : cards) {
-    System.out.println(
-            card.modelName() + ": context=" + card.contextSize());
+    System.out.println(card.modelName() + ": context=" + card.contextSize());
 }
 ```
 
-`getChatModelClass()` 返回对应的 `ChatModelBase` 子类，可用于反向构造默认 model：
+结果按模型名排序。同名卡片以首次读取到的有效卡片为准。无效文件会被跳过并记录警告；找不到目录时返回空列表。模型发现不依赖 `getChatModelClass()`。
 
-```java
-Class<? extends io.agentscope.core.model.ChatModelBase> modelCls = cred.getChatModelClass();
-```
 
-这种设计让前端只需一个 credential，就能发现该模型提供商下的可用模型 —— 无需任何硬编码的提供商逻辑。
+构造模型时，显式指定的上下文窗口优先，其次是匹配模型卡的 `context_size`；没有匹配的卡片时，仍使用适配器原有的回退值。`parameters_overrides` 中有效且受支持的 `default` 只补充未设置的生成参数，不会覆盖构造模型时或本次请求中显式传入的选项，也不会改变 API 密钥或端点。`max_continuations` 只描述续写次数上限，不会开启 Java 端的自动续写。
+
+自定义格式化器可以从模型的格式化调用中读取模型卡声明的输入 MIME 类型。没有这项元数据时，格式化行为保持不变。

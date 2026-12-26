@@ -112,7 +112,11 @@ public final class KimiModelProvider implements ModelProvider {
                         && !KimiFormatter.hasConfigurableThinking(modelName);
 
         OpenAIChatModel.Builder builder =
-                OpenAIChatModel.builder().apiKey(apiKey).modelName(modelName).stream(stream)
+                OpenAIChatModel.builder()
+                        .catalogProviderId(providerId())
+                        .apiKey(apiKey)
+                        .modelName(modelName)
+                        .stream(stream)
                         .baseUrl(baseUrl)
                         .endpointPath(endpointPath)
                         .formatter(new KimiFormatter())

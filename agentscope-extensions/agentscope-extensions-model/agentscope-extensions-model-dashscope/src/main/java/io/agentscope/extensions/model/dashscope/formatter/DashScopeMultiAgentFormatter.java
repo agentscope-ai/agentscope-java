@@ -187,6 +187,12 @@ public class DashScopeMultiAgentFormatter
         toolsHelper.applyToolChoice(params, toolChoice);
     }
 
+    /** Format multimodal messages with the model card's input MIME types, if known. */
+    public List<DashScopeMessage> formatMultiModal(
+            List<Msg> messages, GenerateOptions options, List<String> inputTypes) {
+        return formatMultiModal(messages, options);
+    }
+
     /**
      * Format AgentScope Msg objects to DashScope MultiModal message format.
      * This method is used for vision models that require the MultiModalConversation API.

@@ -118,7 +118,7 @@ public class OpenAIChatModel extends ChatModelBase {
     @Override
     protected Flux<ChatResponse> doStream(
             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
-        var effective = GenerateOptions.mergeOptions(options, configuredOptions);
+        var effective = mergeModelOptions(options, configuredOptions);
         var retryOn = effective.getExecutionConfig().getRetryOn();
         var retryGuard =
                 GenerateOptions.builder()
@@ -158,7 +158,7 @@ public class OpenAIChatModel extends ChatModelBase {
             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
 
         // Merge provided options with configured options (provided takes precedence)
-        GenerateOptions effectiveOptions = GenerateOptions.mergeOptions(options, configuredOptions);
+        GenerateOptions effectiveOptions = mergeModelOptions(options, configuredOptions);
 
         if (effectiveOptions == null || effectiveOptions.getModelName() == null) {
             throw new IllegalArgumentException(
@@ -174,7 +174,8 @@ public class OpenAIChatModel extends ChatModelBase {
         Instant start = Instant.now();
 
         // Format messages using formatter (handles provider-specific transformations)
-        List<OpenAIMessage> openaiMessages = formatter.format(messages, effectiveOptions);
+        List<OpenAIMessage> openaiMessages =
+                formatter.format(messages, effectiveOptions, modelInputTypes(effectiveOptions));
         OpenAIRequest request =
                 buildRequest(modelName, openaiMessages, stream, tools, effectiveOptions);
         boolean canRepairReasoning =
@@ -380,6 +381,7 @@ public class OpenAIChatModel extends ChatModelBase {
         private HttpTransportConfig httpTransportConfig;
         private ProxyConfig proxyConfig;
         private int contextWindowSize = -1;
+        private String catalogProviderId = "openai";
         private Boolean nativeStructuredOutput;
         private Boolean nativeStructuredOutputWithTools;
         private Boolean supportsToolChoiceSpecific;
@@ -613,6 +615,15 @@ public class OpenAIChatModel extends ChatModelBase {
         }
 
         /**
+         * Selects the model catalog for an OpenAI-compatible provider. Defaults to "openai".
+         * This affects local metadata only, not the endpoint or authentication.
+         */
+        public Builder catalogProviderId(String providerId) {
+            this.catalogProviderId = Objects.requireNonNull(providerId, "providerId");
+            return this;
+        }
+
+        /**
          * Builds the OpenAIChatModel instance.
          *
          * @return configured OpenAIChatModel instance
@@ -651,10 +662,10 @@ public class OpenAIChatModel extends ChatModelBase {
 
             OpenAIChatModel model =
                     new OpenAIChatModel(client, fmt, effectiveOptions, strictJsonSchema);
-            model.setContextWindowSize(
-                    contextWindowSize >= 0
-                            ? contextWindowSize
-                            : ModelContextWindows.resolve(modelName, ModelContextWindows.OPENAI));
+            model.configureModelCard(catalogProviderId, modelName);
+            model.configureContextWindow(
+                    contextWindowSize,
+                    ModelContextWindows.resolve(modelName, ModelContextWindows.OPENAI));
             model.setNativeStructuredOutput(
                     nativeStructuredOutput != null ? nativeStructuredOutput : true);
             if (nativeStructuredOutputWithTools != null) {
