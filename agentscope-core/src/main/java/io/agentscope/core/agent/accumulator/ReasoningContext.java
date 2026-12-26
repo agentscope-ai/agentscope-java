@@ -17,6 +17,7 @@ package io.agentscope.core.agent.accumulator;
 
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
@@ -28,6 +29,7 @@ import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.FinishReasons;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -53,6 +55,7 @@ public class ReasoningContext {
     private final ToolCallsAccumulator toolCallsAcc = new ToolCallsAccumulator();
     private final ServerToolResultAccumulator serverToolResults = new ServerToolResultAccumulator();
 
+    private final Map<String, DataBlockAccumulator> dataBlocks = new LinkedHashMap<>();
     private String finishReason;
 
     // ChatUsage
@@ -111,7 +114,12 @@ public class ReasoningContext {
         List<Msg> streamingMsgs = new ArrayList<>();
 
         for (ContentBlock block : chunk.getContent()) {
-            if (block instanceof TextBlock tb) {
+            if (block instanceof DataBlock data) {
+                dataBlocks
+                        .computeIfAbsent(data.getId(), key -> new DataBlockAccumulator())
+                        .add(data);
+                streamingMsgs.add(buildChunkMsg(data));
+            } else if (block instanceof TextBlock tb) {
                 textAcc.add(tb);
 
                 // Emit text block immediately
@@ -182,6 +190,7 @@ public class ReasoningContext {
             blocks.add(textAcc.buildAggregated());
         }
 
+        for (var data : dataBlocks.values()) blocks.add(data.build());
         // Add all tool calls, placing server tool results right after their calls
         boolean outputLimitReached = isTruncated();
         List<ToolUseBlock> toolCalls = toolCallsAcc.buildAllToolCalls(outputLimitReached);

@@ -17,6 +17,9 @@ package io.agentscope.core;
 
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.CustomEvent;
+import io.agentscope.core.event.DataBlockDeltaEvent;
+import io.agentscope.core.event.DataBlockEndEvent;
+import io.agentscope.core.event.DataBlockStartEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.event.TextBlockEndEvent;
 import io.agentscope.core.event.TextBlockStartEvent;
@@ -32,6 +35,8 @@ import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.event.ToolResultStartEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
 import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
@@ -228,7 +233,10 @@ final class FinalAnswerGateEngine {
      * @param event the event to test
      */
     private static boolean isLiveAnswerContent(AgentEvent event) {
-        return event instanceof TextBlockStartEvent
+        return event instanceof DataBlockStartEvent
+                || event instanceof DataBlockDeltaEvent
+                || event instanceof DataBlockEndEvent
+                || event instanceof TextBlockStartEvent
                 || event instanceof TextBlockDeltaEvent
                 || event instanceof TextBlockEndEvent
                 || event instanceof ThinkingBlockStartEvent
@@ -711,6 +719,18 @@ final class FinalAnswerGateEngine {
             }
             execution.publishEvent(delta);
             execution.publishEvent(new TextBlockEndEvent(effectiveReplyId, blockId));
+        }
+        for (DataBlock block : certified.getContentBlocks(DataBlock.class)) {
+            if (block.getSource() instanceof Base64Source source) {
+                String id = block.getId();
+                execution.publishEvent(
+                        new DataBlockStartEvent(effectiveReplyId, id, source.getMediaType()));
+                DataBlockDeltaEvent delta =
+                        new DataBlockDeltaEvent(effectiveReplyId, id, source.getData());
+                if (deltaMetadata != null) delta.withMetadata(deltaMetadata);
+                execution.publishEvent(delta);
+                execution.publishEvent(new DataBlockEndEvent(effectiveReplyId, id));
+            }
         }
     }
 

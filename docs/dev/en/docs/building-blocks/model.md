@@ -24,6 +24,10 @@ A **Credential** carries a provider's API auth fields (`apiKey`, `baseUrl`, …)
 
 This layering matches the natural UX in a frontend — register the credential first, then pick a model under it — so the UI authenticates once and shows everything that provider supports.
 
+## Stream model audio
+
+Adapters can send independently base64-encoded audio chunks as `DataBlock` values with a stable ID and MIME type. Decode each delta separately. For PCM, prepend `WavUtils.buildStreamingWavHeader()` once (24 kHz mono, 16 bit). The final message contains the completed WAV. Images and videos with the same ID use the latest value.
+
 ## Model extension modules
 
 Provider-specific model implementations have been moved out of `agentscope-core` into independent extension modules. Each provider module owns its chat model, credential, formatter, DTO, exception, and SDK/API client, etc.
