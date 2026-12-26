@@ -395,6 +395,10 @@ model.stream(
 
 `ChatResponse` 包含若干 content block（`TextBlock`、`ThinkingBlock`、`ToolUseBlock`、`DataBlock`）以及记录 token 数与耗时的 `ChatUsage`。
 
+`ChatUsage` 可通过可选的 `metadata` 映射携带供应商特有信息。标准用量以类型化的
+token 字段为准。合并用量时会保留元数据键，键冲突时采用后一个值，不对值求和。
+构造时会复制映射本身，但不会深度复制嵌套对象；空元数据不会写入 JSON。
+
 实际开发中通常不需要直接调模型，而是通过 `ReActAgent` 调度；要直连模型做轻量调用时，推荐参考 `agentscope-examples/documentation/.../model/ModelRegistryExample.java`。
 
 ### 生成结构化输出

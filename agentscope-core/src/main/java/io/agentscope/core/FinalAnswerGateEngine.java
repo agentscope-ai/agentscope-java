@@ -736,6 +736,8 @@ final class FinalAnswerGateEngine {
         if (total == null) {
             return addend;
         }
+        Map<String, Object> usageMetadata = new HashMap<>(total.getMetadata());
+        usageMetadata.putAll(addend.getMetadata());
         return ChatUsage.builder()
                 .inputTokens(total.getInputTokens() + addend.getInputTokens())
                 .outputTokens(total.getOutputTokens() + addend.getOutputTokens())
@@ -746,6 +748,7 @@ final class FinalAnswerGateEngine {
                 .toolUsePromptTokens(
                         total.getToolUsePromptTokens() + addend.getToolUsePromptTokens())
                 .time(total.getTime() + addend.getTime())
+                .metadata(usageMetadata)
                 .build();
     }
 

@@ -642,6 +642,11 @@ public class Msg implements State {
         if (metaUsage instanceof Map) {
             @SuppressWarnings("unchecked")
             Map<String, Object> map = (Map<String, Object>) metaUsage;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> usageMetadata =
+                    map.get("metadata") instanceof Map
+                            ? (Map<String, Object>) map.get("metadata")
+                            : null;
             ChatUsage chatUsage =
                     ChatUsage.builder()
                             .inputTokens(toInt(map.get("inputTokens")))
@@ -651,6 +656,7 @@ public class Msg implements State {
                             .reasoningTokens(toInt(map.get("reasoningTokens")))
                             .toolUsePromptTokens(toInt(map.get("toolUsePromptTokens")))
                             .time(toDouble(map.get("time")))
+                            .metadata(usageMetadata)
                             .build();
             return chatUsage;
         }
