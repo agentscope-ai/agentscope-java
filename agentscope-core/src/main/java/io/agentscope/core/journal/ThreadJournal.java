@@ -49,6 +49,20 @@ public interface ThreadJournal {
 
     record Writer(String owner, long epoch) {}
 
+    /** Hosted thread identity, or {@code null} when the backend cannot expose one. */
+    default String threadId() {
+        return null;
+    }
+
+    /**
+     * The journal branch captured by this instance, or {@code null} when the backend has no
+     * branch concept. Export cursors for hosted journals are scoped to this branch so a
+     * restore/fork cannot silently continue exporting a different history at the same position.
+     */
+    default String journalBranch() {
+        return null;
+    }
+
     /** A runtime observation that does not occupy a recoverable log position. */
     record Observation(
             String eventId,
@@ -66,6 +80,26 @@ public interface ThreadJournal {
     default boolean observe(Writer writer, Observation observation) {
         return false;
     }
+
+    /**
+     * Registers a sink that must also receive committed events written outside an invocation
+     * (settlement, recovery facts). Invocation-driven exports already reach it through the
+     * recorder; this lets a host observe the closing writes too.
+     */
+    default void registerExportSink(JournalExportSink sink) {}
+
+    /**
+     * Whether this journal drives export itself through {@link #requestExport()}. When true the
+     * caller must not create an exporter: it registers the sink with {@link #registerExportSink}
+     * and relies on {@link #requestExport()} instead, so the invocation journal and the settlement
+     * journal share one serialized path and one cursor.
+     */
+    default boolean ownsExport() {
+        return false;
+    }
+
+    /** Requests an asynchronous export drain; no-op for journals that do not own export. */
+    default void requestExport() {}
 
     default long exportCursor(String sink) {
         return 0;

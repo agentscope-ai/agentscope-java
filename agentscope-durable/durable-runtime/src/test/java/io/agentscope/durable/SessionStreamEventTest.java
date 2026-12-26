@@ -271,6 +271,15 @@ class SessionStreamEventTest {
     }
 
     @Test
+    void liveQueueHoldsAFullReplayWindowWhileDrainingInSmallBatches() {
+        // A reconnect replays the per-Thread window in one burst. The queue must hold the whole
+        // window, while delivery is budgeted so one burst cannot monopolize the scheduler.
+        assertEquals(2048, EventStreamOptions.LIVE_BUFFER_CAPACITY);
+        assertEquals(128, EventStreamOptions.LIVE_DRAIN_BATCH);
+        assertTrue(EventStreamOptions.LIVE_DRAIN_BATCH < EventStreamOptions.LIVE_BUFFER_CAPACITY);
+    }
+
+    @Test
     void slowStreamDropsOnlyExcessPreviews() {
         var handle = mock(DurableSession.class);
         var transport = LiveEvents.local();

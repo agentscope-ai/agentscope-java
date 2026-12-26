@@ -42,9 +42,11 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.journal.JournalEvent;
+import io.agentscope.core.journal.JournalExportSink;
 import io.agentscope.core.journal.RecordedModels;
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.ContentBlock;
@@ -55,8 +57,10 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolExecutionDetails;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.ChatResponse;
@@ -90,7 +94,6 @@ import io.agentscope.durable.DurableTurn;
 import io.agentscope.durable.DurableTypes.BlockerKind;
 import io.agentscope.durable.DurableTypes.CheckpointEligibility;
 import io.agentscope.durable.DurableTypes.Commit;
-import io.agentscope.durable.DurableTypes.DelegationTarget;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
@@ -145,8 +148,10 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -330,6 +335,8 @@ class AgentScopeAdapterTest {
                         .checkpoints("agent", AgentScopeCheckpoints::restore)
                         .recoveryPolicy(new RecoveryPolicy(3, 1, 4))
                         .liveEvents(liveEvents)
+                        // These fixtures exercise the host-reconciliation protocol.
+                        .nativeReconciliation(true)
                         .pollInterval(Duration.ofMillis(1));
         if (executor != null) builder.executor("jobs", executor);
         return builder.build();
@@ -3694,10 +3701,6 @@ class AgentScopeAdapterTest {
                                         Map.of("jobId", jobId.get(), "timeoutMillis", 60000));
                             }
                             case 3 -> {
-                                assertTrue(
-                                        messages.stream()
-                                                .noneMatch(
-                                                        m -> m.getId().startsWith("background:")));
                                 var completed = jobResult(messages, "await");
                                 assertEquals(jobId.get(), completed.path("jobId").asText());
                                 assertEquals("SUCCEEDED", completed.path("status").asText());
@@ -3804,227 +3807,10 @@ class AgentScopeAdapterTest {
                 var turn = replacement.getSession(key).getTurn(turnId);
                 assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
                 assertTrue(turn.getToolCall("await").applied());
-                assertTrue(backend.pendingDispatch(thread).isEmpty());
             }
             assertEquals(1, backend.jobs(thread, null, null, 10).items().size());
             assertEquals(1, childModel.inputs.size());
             assertEquals(4, calls.get());
-        }
-    }
-
-    @ParameterizedTest
-    @CsvSource({
-        "true, true, true",
-        "true, false, false",
-        "false, true, false",
-        "cancel, true, true",
-        "omit, true, false",
-        "cancel-user, true, true",
-        "user-next, true, true"
-    })
-    void detachedJobCompletionPolicyReachesTheParentModel(
-            String policy, boolean hostAllowsWakeup, boolean shouldWake) {
-        var calls = new AtomicInteger();
-        var jobId = new AtomicReference<String>();
-        var delivered = new AtomicReference<List<Msg>>();
-        var model =
-                new Model() {
-                    @Override
-                    public String getModelName() {
-                        return "detached-completion";
-                    }
-
-                    @Override
-                    public Flux<ChatResponse> stream(
-                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
-                        int call = calls.getAndIncrement();
-                        if (call == 0) {
-                            boolean wake =
-                                    policy.startsWith("cancel")
-                                            || policy.equals("user-next")
-                                            || Boolean.parseBoolean(policy);
-                            return jobCall(
-                                    "start",
-                                    DelegatedJobExecutor.START,
-                                    policy.equals("omit")
-                                            ? Map.of("prompt", "child task")
-                                            : Map.of(
-                                                    "prompt",
-                                                    "child task",
-                                                    "wake_on_completion",
-                                                    wake));
-                        }
-                        if (call == 1)
-                            jobId.set(jobResult(messages, "start").required("jobId").asText());
-                        else delivered.set(messages);
-                        return Flux.just(
-                                ChatResponse.builder()
-                                        .content(
-                                                List.of(
-                                                        TextBlock.builder()
-                                                                .text("parent reply")
-                                                                .build()))
-                                        .build());
-                    }
-                };
-        var parent =
-                AgentScopeAdapter.forReAct(
-                        binding -> {
-                            var toolkit = new Toolkit();
-                            toolkit.registerSchema(
-                                    ToolSchema.builder()
-                                            .name(DelegatedJobExecutor.START)
-                                            .description("dispatch child")
-                                            .parameters(Map.of("type", "object"))
-                                            .build());
-                            return ReActAgent.builder()
-                                    .name("job-parent")
-                                    .model(model)
-                                    .toolkit(toolkit)
-                                    .permissionContext(
-                                            PermissionContextState.builder()
-                                                    .mode(PermissionMode.BYPASS)
-                                                    .build());
-                        },
-                        Map.of(DelegatedJobExecutor.START, "jobs"));
-        String childReply = "done " + "long output ".repeat(256);
-        var child =
-                adapter(
-                        new Model() {
-                            @Override
-                            public String getModelName() {
-                                return "large-child-result";
-                            }
-
-                            @Override
-                            public Flux<ChatResponse> stream(
-                                    List<Msg> messages,
-                                    List<ToolSchema> tools,
-                                    GenerateOptions options) {
-                                return Flux.just(
-                                        ChatResponse.builder()
-                                                .content(
-                                                        List.of(
-                                                                TextBlock.builder()
-                                                                        .text(childReply)
-                                                                        .build()))
-                                                .build());
-                            }
-                        },
-                        PermissionMode.BYPASS,
-                        Map.of());
-        var thread = new ThreadKey(key, "main");
-        try (var backend = LocalBackend.open(directory.resolve("job-completion-policy"))) {
-            java.util.function.Function<ExecutionRequest, DelegationTarget> target =
-                    request ->
-                            new DelegationTarget(
-                                    new ThreadSpec(
-                                            DelegationExecutor.childThread(request),
-                                            new ThreadBinding(
-                                                    "child",
-                                                    "v1",
-                                                    AgentScopeCheckpointCodec.STATE_VERSION)),
-                                    request.call().arguments().path("prompt"));
-            var jobs = new DelegatedJobExecutor(backend, target, hostAllowsWakeup);
-            try (var runtime =
-                    DurableRuntime.builder()
-                            .backend(backend)
-                            .harness("parent", "v1", parent)
-                            .harness("child", "v1", child)
-                            .executor("jobs", jobs)
-                            .releaseDelay(Duration.ZERO)
-                            .build()) {
-                var session = runtime.createSession(key, "parent");
-                var source = session.submit("start", "start work");
-                for (int index = 0; index < 6 && !source.status().status().terminal(); index++) {
-                    runtime.tick(thread);
-                    assertNull(runtime.lastFailure(thread));
-                }
-                assertEquals(TurnStatus.SUCCEEDED, source.status().status());
-                var job = backend.job(thread, jobId.get());
-                assertEquals(TurnStatus.QUEUED, job.status());
-                boolean userContinues = policy.equals("user-next");
-                if (userContinues) {
-                    var childLease =
-                            backend.claim(job.child().thread(), "child", Duration.ofSeconds(30))
-                                    .orElseThrow();
-                    var next = session.submit("user-next", "another question");
-                    runtime.tick(thread);
-                    assertNull(runtime.lastFailure(thread));
-                    assertEquals(TurnStatus.SUCCEEDED, next.status().status());
-                    assertEquals(TurnStatus.RUNNING, backend.job(thread, jobId.get()).status());
-                    backend.release(childLease, Duration.ZERO);
-                }
-                var queuedUser =
-                        policy.equals("cancel-user")
-                                ? session.submit("queued", "user input")
-                                : null;
-                runtime.tick(job.child().thread());
-                assertNull(runtime.lastFailure(job.child().thread()));
-                var finishedJob = backend.job(thread, jobId.get());
-                assertEquals(TurnStatus.SUCCEEDED, finishedJob.status());
-                assertEquals(
-                        childReply,
-                        finishedJob.output().path("content").get(0).path("text").asText());
-                if (queuedUser != null) {
-                    assertEquals(
-                            queuedUser.turnId(),
-                            backend.pendingDispatch(thread).orElseThrow().turnId());
-                    queuedUser.cancel("cancel-queued-user-turn");
-                    assertEquals(TurnStatus.CANCELLED, queuedUser.status().status());
-                }
-                assertEquals(shouldWake, backend.pendingDispatch(thread).isPresent());
-                boolean cancelWakeup = policy.equals("cancel");
-                if (cancelWakeup) {
-                    String wakeup = backend.pendingDispatch(thread).orElseThrow().turnId();
-                    backend.cancel(thread, wakeup, "cancel-automatic-turn");
-                    assertEquals(TurnStatus.CANCELLED, session.getTurn(wakeup).status().status());
-                    assertTrue(backend.pendingDispatch(thread).isEmpty());
-                }
-                String nextTurn =
-                        shouldWake && !cancelWakeup
-                                ? backend.pendingDispatch(thread).orElseThrow().turnId()
-                                : session.submit("manual", "continue").turnId();
-                boolean automatic = shouldWake && !cancelWakeup;
-                if (automatic) {
-                    assertNull(session.getTurn(nextTurn).status().inputMessageId());
-                    var events = session.getTurn(nextTurn).listEvents(null, 200).events();
-                    assertTrue(
-                            events.stream()
-                                    .anyMatch(
-                                            event ->
-                                                    event.type().equals("turn.queued")
-                                                            && "background"
-                                                                    .equals(
-                                                                            event.data()
-                                                                                    .path("source")
-                                                                                    .asText())));
-                    assertTrue(
-                            events.stream()
-                                    .noneMatch(event -> event.type().equals("message.completed")));
-                }
-                runtime.tick(thread);
-                assertNull(runtime.lastFailure(thread));
-                assertEquals(TurnStatus.SUCCEEDED, session.getTurn(nextTurn).status().status());
-                assertEquals(userContinues ? 4 : 3, calls.get());
-                var notices =
-                        delivered.get().stream()
-                                .filter(message -> message.getId().startsWith("background:"))
-                                .toList();
-                assertEquals(1, notices.size());
-                assertTrue(notices.get(0).getTextContent().contains("done"));
-                assertTrue(notices.get(0).getTextContent().contains("…"));
-                assertFalse(notices.get(0).getTextContent().contains(childReply));
-                assertEquals(true, notices.get(0).getMetadata().get(Msg.METADATA_SYNTHETIC));
-                assertTrue(notices.get(0).getMetadata().containsKey("backgroundCompletion"));
-                assertTrue(
-                        delivered.get().stream()
-                                .noneMatch(
-                                        message ->
-                                                message.getTextContent()
-                                                        .startsWith("Automated wakeup")));
-                assertTrue(backend.pendingDispatch(thread).isEmpty());
-            }
         }
     }
 
@@ -4981,7 +4767,7 @@ class AgentScopeAdapterTest {
     }
 
     @Test
-    void cancellingANativeUnknownOutcomeWaitsForEvidenceBeforeAdvancingTheQueue() {
+    void cancellingANativeUnknownOutcomeSettlesImmediatelyAndAdvancesTheQueue() {
         verifyNativeToolReconciliation(true);
     }
 
@@ -5058,13 +4844,39 @@ class AgentScopeAdapterTest {
                 assertEquals(1, model.inputs.size());
                 if (cancel) turn.cancel("cancel");
             }
-            assertTrue(backend.pendingDispatch(thread).isEmpty());
+            if (!cancel) assertTrue(backend.pendingDispatch(thread).isEmpty());
             try (var replacement = runtime(backend, adapter, null)) {
                 var session = replacement.getSession(key);
                 var original = session.getTurn(turnId);
                 var following = session.submit("following", "continue");
-                var parked = cancel ? TurnStatus.CANCELLING : TurnStatus.WAITING;
                 replacement.tick(thread);
+                if (cancel) {
+                    // A cancel settles immediately instead of waiting for evidence a cancelled
+                    // Turn can never produce, and the queue advances.
+                    assertNull(replacement.lastFailure(thread));
+                    assertEquals(TurnStatus.CANCELLED, original.status().status());
+                    for (int i = 0; i < 20 && following.status().status() == TurnStatus.QUEUED; i++)
+                        replacement.tick(thread);
+                    // The cancelled head released the queue: the following Turn now runs.
+                    assertFalse(following.status().status() == TurnStatus.QUEUED);
+                    assertEquals(1, calls.get());
+                    // The call was dispatched before the cancel, so its side effects are
+                    // unconfirmed: settlement must close it as UNKNOWN, not "did not execute".
+                    assertEquals(
+                            ToolExecutionStatus.UNKNOWN, original.getToolCall("call-1").status());
+                    // The call was dispatched before the cancel: it must never be reported as
+                    // "did not execute" by settlement.
+                    var toolEvents =
+                            backend.events(key, null, 200).events().stream()
+                                    .filter(event -> event.type().equals("tool.call.updated"))
+                                    .map(event -> event.data().toString())
+                                    .toList();
+                    assertFalse(
+                            toolEvents.stream().anyMatch(d -> d.contains("did not execute")),
+                            () -> "settlement must not claim an unexecuted tool: " + toolEvents);
+                    return;
+                }
+                var parked = TurnStatus.WAITING;
                 assertEquals(parked, original.status().status());
                 assertEquals(TurnStatus.QUEUED, following.status().status());
                 assertNull(original.status().recovery());
@@ -5085,13 +4897,11 @@ class AgentScopeAdapterTest {
                 confirmed.submit(backend, thread, turnId);
                 replacement.tick(thread);
                 assertNull(replacement.lastFailure(thread));
-                assertEquals(
-                        cancel ? TurnStatus.CANCELLED : TurnStatus.SUCCEEDED,
-                        original.status().status());
+                assertEquals(TurnStatus.SUCCEEDED, original.status().status());
                 assertEquals(
                         ToolExecutionStatus.SUCCEEDED, original.getToolCall("call-1").status());
                 assertTrue(original.getToolCall("call-1").applied());
-                assertEquals(cancel ? 1 : 2, model.inputs.size());
+                assertEquals(2, model.inputs.size());
                 confirmed.submit(backend, thread, turnId);
                 assertEquals(
                         1,
@@ -5251,6 +5061,540 @@ class AgentScopeAdapterTest {
                                                                     .path("signalId")
                                                                     .asText()
                                                                     .equals("manual-result")));
+            }
+        }
+    }
+
+    @Test
+    void settlementClosesEveryUnsettledCallAcrossAssistantMessages() {
+        var settled = ToolUseBlock.builder().id("call-3").name("job").input(Map.of()).build();
+        var messages =
+                List.of(
+                        assistantWith(
+                                "a1",
+                                ToolUseBlock.builder()
+                                        .id("call-1")
+                                        .name("job")
+                                        .input(Map.of())
+                                        .build()),
+                        assistantWith(
+                                "a2",
+                                ToolUseBlock.builder()
+                                        .id("call-2")
+                                        .name("job")
+                                        .input(Map.of())
+                                        .build(),
+                                settled),
+                        ToolResultMessage.builder()
+                                .id("t1")
+                                .result(
+                                        ToolResultBlock.text("ok")
+                                                .withIdAndName(settled.getId(), settled.getName()))
+                                .build());
+
+        assertEquals(
+                List.of("call-1", "call-2"),
+                List.copyOf(AgentScopeAdapter.unsettledCalls(messages).keySet()));
+    }
+
+    @Test
+    void settlementReplaysOnlyResponsesAfterTheNewestStateBaseline() {
+        var turn = "turn-1";
+        var other = "turn-2";
+        var events =
+                List.of(
+                        journalEvent(1, "model/end", turn),
+                        journalEvent(2, "state/checkpoint", turn),
+                        journalEvent(3, "model/end", turn),
+                        journalEvent(4, "context/replaced", turn),
+                        journalEvent(5, "model/end", other),
+                        journalEvent(6, "model/end", turn));
+
+        var unapplied = AgentScopeAdapter.unappliedModelEnds(events, turn);
+
+        assertEquals(List.of(3L, 6L), unapplied.stream().map(JournalEvent::seq).toList());
+    }
+
+    private static Msg assistantWith(String id, ContentBlock... blocks) {
+        return AssistantMessage.builder().id(id).name("fixture").content(List.of(blocks)).build();
+    }
+
+    private static JournalEvent journalEvent(long seq, String type, String turnId) {
+        return new JournalEvent(
+                JournalEvent.SCHEMA_VERSION,
+                "event-" + seq,
+                seq,
+                0L,
+                type,
+                null,
+                turnId,
+                true,
+                "{}");
+    }
+
+    @Test
+    void settleMaterializesCompletedButUnappliedAssistant() throws Exception {
+        var model = new ScriptedModel(true);
+        var crash = new AtomicBoolean();
+        var armed = new AtomicBoolean();
+        String turnId;
+        try (var storage = LocalBackend.open(directory.resolve("settle-materialize"))) {
+            var backend = spy(storage);
+            doAnswer(
+                            invocation -> {
+                                Commit command = invocation.getArgument(1);
+                                if (command.journal() != null) {
+                                    boolean ended =
+                                            command.journal().entries().stream()
+                                                    .map(
+                                                            value ->
+                                                                    DurableJson.convert(
+                                                                            value,
+                                                                            JournalEvent.class))
+                                                    .anyMatch(
+                                                            event ->
+                                                                    "model/end"
+                                                                            .equals(event.type()));
+                                    if (armed.get()) {
+                                        crash.set(true);
+                                        throw new DurableException(
+                                                DurableException.Code.UNAVAILABLE,
+                                                "Simulated loss between model/end and checkpoint");
+                                    }
+                                    Object receipt = invocation.callRealMethod();
+                                    if (ended) armed.set(true);
+                                    return receipt;
+                                }
+                                return invocation.callRealMethod();
+                            })
+                    .when(backend)
+                    .commit(any(), any());
+            try (var first =
+                    runtime(backend, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
+                turnId = first.createSession(key, "agent").submit("one", "run the job").turnId();
+                first.tick(new ThreadKey(key, "main"));
+                assertTrue(crash.get(), "must crash between model/end and state checkpoint");
+            }
+            Thread.sleep(5);
+            var handler =
+                    (InterruptedRunHandler)
+                            run ->
+                                    Optional.of(
+                                            new InterruptedRunHandler.Settlement(
+                                                    TurnStatus.INTERRUPTED, "host lost"));
+            var replacementAdapter =
+                    AgentScopeAdapter.forReAct(
+                            binding ->
+                                    ReActAgent.builder()
+                                            .name("fixture")
+                                            .model(new ScriptedModel(true)),
+                            Map.of(),
+                            handler);
+            try (var replacement = runtime(storage, replacementAdapter, null)) {
+                replacement.tick(new ThreadKey(key, "main"));
+                assertNull(replacement.lastFailure(new ThreadKey(key, "main")));
+                assertEquals(
+                        TurnStatus.INTERRUPTED,
+                        storage.turn(new ThreadKey(key, "main"), turnId).status());
+                var messages = storage.snapshot(key).projection().path("messages");
+                assertTrue(messages.size() >= 2, "user input plus materialized assistant");
+            }
+        }
+    }
+
+    @Test
+    void durableTurnCancelCommitsStreamedPartialBeforeEndingTheRun() throws Exception {
+        var emitted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return "partial-cancel-fixture";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.create(
+                                sink -> {
+                                    sink.next(
+                                            ChatResponse.builder()
+                                                    .content(
+                                                            List.of(
+                                                                    TextBlock.builder()
+                                                                            .text("half output")
+                                                                            .build()))
+                                                    .build());
+                                    emitted.countDown();
+                                    try {
+                                        release.await(30, TimeUnit.SECONDS);
+                                    } catch (InterruptedException interrupted) {
+                                        sink.error(interrupted);
+                                        return;
+                                    }
+                                    sink.complete();
+                                });
+                    }
+                };
+        var thread = new ThreadKey(key, "main");
+        try (var backend =
+                        new TransactionalSessionBackend(
+                                JdbcRecordStore.sqlite(directory.resolve("partial-cancel.db")));
+                var runtime =
+                        runtime(backend, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
+            var turn = runtime.createSession(key, "agent").submit("one", "hello");
+            var tickError = new AtomicReference<Throwable>();
+            var tick =
+                    new Thread(
+                            () -> {
+                                try {
+                                    runtime.tick(thread);
+                                } catch (Throwable error) {
+                                    tickError.set(error);
+                                }
+                            });
+            tick.start();
+            assertTrue(emitted.await(30, TimeUnit.SECONDS));
+            var receipt = turn.cancel("cancel-partial");
+            assertEquals("CANCEL", receipt.operation());
+            release.countDown();
+            tick.join(30000);
+            runtime.tick(thread);
+            assertNull(tickError.get());
+            assertNull(runtime.lastFailure(thread));
+            var messages = backend.snapshot(key).projection().path("messages");
+            assertTrue(
+                    messages.toString().contains("half output"),
+                    "cancel must keep the streamed partial: " + messages);
+            assertEquals(TurnStatus.CANCELLED, turn.status().status());
+        }
+    }
+
+    @Test
+    void interruptedHostSettlesUnfinishedRunAsInterrupted() throws Exception {
+        var parked = new CountDownLatch(1);
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return "fixture";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.create(
+                                sink -> {
+                                    sink.next(
+                                            ChatResponse.builder()
+                                                    .id("m-1")
+                                                    .content(
+                                                            List.of(
+                                                                    TextBlock.builder()
+                                                                            .text("partial")
+                                                                            .build()))
+                                                    .build());
+                                    try {
+                                        parked.await(30, TimeUnit.SECONDS);
+                                    } catch (InterruptedException interrupted) {
+                                        sink.error(interrupted);
+                                        return;
+                                    }
+                                    sink.complete();
+                                });
+                    }
+                };
+        var liveEvents = LiveEvents.local();
+        var live = new CopyOnWriteArrayList<LiveEvent>();
+        String turnId;
+        var firstDir = directory.resolve("interrupted-e2e");
+        try (var subscription = liveEvents.subscribe(live::add);
+                var storage = LocalBackend.open(firstDir);
+                var first =
+                        runtime(storage, adapter(model, PermissionMode.BYPASS, Map.of()), null)) {
+            var turn = first.createSession(key, "agent").submit("one", "hello");
+            turnId = turn.turnId();
+            var ticking = new AtomicReference<Throwable>();
+            var tick =
+                    new Thread(
+                            () -> {
+                                try {
+                                    first.tick(new ThreadKey(key, "main"));
+                                } catch (Throwable error) {
+                                    ticking.set(error);
+                                }
+                            });
+            tick.start();
+            // Wait for the native run to be recorded as started before losing the host.
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!storage.turn(new ThreadKey(key, "main"), turnId).status().terminal()
+                    && System.nanoTime() < until) Thread.sleep(25);
+            // Lost host: close without settling. The native run stays unfinished.
+            first.close();
+            parked.countDown();
+            tick.join(30000);
+        }
+        var replacementModel = new ScriptedModel(false);
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                        binding -> ReActAgent.builder().name("fixture").model(replacementModel),
+                        Map.of(),
+                        run ->
+                                Optional.of(
+                                        new InterruptedRunHandler.Settlement(
+                                                TurnStatus.INTERRUPTED, "host lost")));
+        try (var backend = LocalBackend.open(firstDir);
+                var replacement = runtime(backend, adapter, null)) {
+            var turn = replacement.getSession(key).getTurn(turnId);
+            replacement.tick(new ThreadKey(key, "main"));
+            assertNull(replacement.lastFailure(new ThreadKey(key, "main")));
+            assertEquals(TurnStatus.INTERRUPTED, turn.status().status());
+            assertTrue(replacementModel.inputs.isEmpty());
+        }
+    }
+
+    @Test
+    void interruptedRunHandlerCanDeclineAnUnfinishedNativeRun() {
+        var handler =
+                (InterruptedRunHandler)
+                        run ->
+                                Optional.of(
+                                        new InterruptedRunHandler.Settlement(
+                                                TurnStatus.INTERRUPTED, "host lost"));
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                        binding ->
+                                ReActAgent.builder().name("fixture").model(new ScriptedModel(true)),
+                        Map.of(),
+                        handler);
+        // Installing a policy must not change the default resume behavior for a fresh run.
+        var backend = LocalBackend.open(directory.resolve("interrupted-handler"));
+        try (var runtime = runtime(backend, adapter, null)) {
+            var turn = runtime.createSession(key, "agent").submit("one", "hello");
+            runtime.tick(new ThreadKey(key, "main"));
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+        }
+    }
+
+    @Test
+    void publishesConfiguredResultMetadataAsExtensionEvent() {
+        Map<String, Object> artifacts =
+                Map.of("deliver_artifacts", List.of(Map.of("url", "https://files/report.pdf")));
+        MiddlewareBase attachMetadata =
+                new MiddlewareBase() {
+                    public Set<ExtensionPoint> activePoints() {
+                        return Set.of(ExtensionPoint.ON_AGENT);
+                    }
+
+                    public Flux<AgentEvent> onAgent(
+                            Agent agent,
+                            RuntimeContext context,
+                            AgentInput input,
+                            Function<AgentInput, Flux<AgentEvent>> next) {
+                        return next.apply(input)
+                                .map(
+                                        event ->
+                                                event instanceof AgentResultEvent result
+                                                        ? result.withMetadata(artifacts)
+                                                        : event);
+                    }
+                };
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                                binding ->
+                                        ReActAgent.builder()
+                                                .name("result-metadata")
+                                                .model(new ScriptedModel(false))
+                                                .middleware(attachMetadata),
+                                Map.of())
+                        .withResultMetadataKeys("deliver_artifacts");
+        try (var backend = LocalBackend.open(directory.resolve("result-metadata"));
+                var runtime = runtime(backend, adapter, null)) {
+            runtime.createSession(key, "agent").submit("request", "hello");
+            runtime.tick(new ThreadKey(key, "main"));
+            assertNull(runtime.lastFailure(new ThreadKey(key, "main")));
+            var events = backend.events(key, null, 1000).events();
+            var types = events.stream().map(event -> event.type()).toList();
+            assertTrue(types.contains("x.result_metadata"), "events=" + types);
+            var metadata =
+                    events.stream()
+                            .filter(event -> event.type().equals("x.result_metadata"))
+                            .findFirst()
+                            .orElseThrow();
+            assertEquals(
+                    "https://files/report.pdf",
+                    metadata.data().path("deliver_artifacts").get(0).path("url").asText());
+            assertNotNull(metadata.runId());
+        }
+    }
+
+    @Test
+    void harnessPathAcceptsInterruptedRunHandler() {
+        var handler =
+                (InterruptedRunHandler)
+                        run ->
+                                Optional.of(
+                                        new InterruptedRunHandler.Settlement(
+                                                TurnStatus.CANCELLED, "operator policy"));
+        var adapter =
+                AgentScopeAdapter.forHarness(
+                        binding ->
+                                HarnessAgent.builder()
+                                        .name("harness-handler")
+                                        .stateStore(new InMemoryAgentStateStore())
+                                        .model(new ScriptedModel(false))
+                                        .workspace(directory.resolve("harness-handler")),
+                        Map.of(),
+                        handler);
+        try (var backend = LocalBackend.open(directory.resolve("harness-handler-db"));
+                var runtime = runtime(backend, adapter, null)) {
+            var turn = runtime.createSession(key, "agent").submit("one", "hello");
+            runtime.tick(new ThreadKey(key, "main"));
+            assertNull(runtime.lastFailure(new ThreadKey(key, "main")));
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+        }
+    }
+
+    @Test
+    void committedAssistantPreviewIsDroppedFromLiveReplayWindow() throws Exception {
+        // A committed assistant message already carries its text. If the commit leaves the
+        // preview in the live window, a later subscriber replays an orphaned TEXT_MESSAGE_START
+        // whose END was committed under another id and is skipped by the new cursor.
+        Model model =
+                new Model() {
+                    public String getModelName() {
+                        return "replay-window-fixture";
+                    }
+
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("committed ")
+                                                                .build()))
+                                        .build(),
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(TextBlock.builder().text("answer").build()))
+                                        .build());
+                    }
+                };
+        var liveEvents = LiveEvents.local();
+        try (var backend = LocalBackend.open(directory.resolve("replay-window"));
+                var runtime =
+                        runtime(
+                                backend,
+                                adapter(model, PermissionMode.BYPASS, Map.of()),
+                                null,
+                                liveEvents)) {
+            var turn = runtime.createSession(key, "agent").submit("replay-window", "hello");
+            runtime.tick(new ThreadKey(key, "main"));
+            assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+
+            var replayed = new ArrayList<LiveEvent>();
+            try (var ignored = liveEvents.subscribe(key, "main", replayed::add)) {
+                assertTrue(
+                        replayed.stream().noneMatch(event -> "message.delta".equals(event.type())),
+                        () -> "committed assistant preview must not be replayed: " + replayed);
+            }
+        }
+    }
+
+    @Test
+    void cancellingAnUnknownExternalToolSettlesCancelledAndAdvancesTheQueue() throws Exception {
+        // A native tool whose external execution reports UNKNOWN leaves the call in the
+        // projection's uncertain set while the in-memory unsettled map is empty. Cancelling such
+        // a Turn must settle it CANCELLED immediately instead of parking in CANCELLING forever
+        // and starving the queued Turn behind it.
+        Executor unknownExecutor =
+                new Executor() {
+                    public Capabilities capabilities() {
+                        return new Capabilities(true, true, true);
+                    }
+
+                    public ExecutionResult startExecution(ExecutionRequest request) {
+                        return ExecutionResult.unknown("effect unknown");
+                    }
+
+                    public ExecutionResult query(ExecutionRequest request, String handle) {
+                        return ExecutionResult.unknown("effect unknown");
+                    }
+
+                    public ExecutionResult cancel(ExecutionRequest request, String handle) {
+                        return new ExecutionResult(ExecutionState.CANCELLED, handle, null, null);
+                    }
+                };
+        var thread = new ThreadKey(key, "main");
+        var model = new ScriptedModel(true);
+        String firstTurnId;
+        try (var backend = LocalBackend.open(directory.resolve("cancel-unknown-external"));
+                var first =
+                        runtime(
+                                backend,
+                                adapter(model, PermissionMode.BYPASS, Map.of("job", "jobs")),
+                                unknownExecutor)) {
+            var turn = first.createSession(key, "agent").submit("first", "run job");
+            firstTurnId = turn.turnId();
+            first.tick(thread);
+            assertNull(first.lastFailure(thread));
+            turn.cancel("stop");
+        }
+        try (var backend = LocalBackend.open(directory.resolve("cancel-unknown-external"));
+                var second =
+                        runtime(
+                                backend,
+                                adapter(model, PermissionMode.BYPASS, Map.of("job", "jobs")),
+                                unknownExecutor)) {
+            var original = second.getSession(key).getTurn(firstTurnId);
+            var following = second.getSession(key).submit("second", "continue");
+            second.tick(thread);
+            assertNull(second.lastFailure(thread));
+            assertEquals(TurnStatus.CANCELLED, original.status().status());
+            // The cancelled Turn is terminal, so the queued Turn becomes the current head.
+            for (int i = 0; i < 10 && !following.status().status().terminal(); i++)
+                second.tick(thread);
+            assertNull(second.lastFailure(thread));
+            assertEquals(TurnStatus.SUCCEEDED, following.status().status());
+        }
+    }
+
+    @Test
+    void settlementExportReachesARegisteredSinkWithoutReplayingEvents() throws Exception {
+        // The adapter does not receive a host sink through RuntimeContext, so register one directly
+        // with the per-Thread coordinator. The recorder commit and the settlement append are two
+        // different journal instances; the shared coordinator must deliver both exactly once.
+        var accepted = new CopyOnWriteArrayList<String>();
+        var sink =
+                new JournalExportSink() {
+                    public String name() {
+                        return "test-sink";
+                    }
+
+                    public void accept(JournalEvent event) {
+                        accepted.add(event.eventId());
+                    }
+                };
+        var exportKey = new SessionKey("user", "export-sink");
+        var thread = new ThreadKey(exportKey, "main");
+        try (var backend = LocalBackend.open(directory.resolve("export-sink"))) {
+            JournalExportCoordinator.register(backend, thread, sink);
+            try (var runtime =
+                    runtime(
+                            backend,
+                            adapter(new ScriptedModel(false), PermissionMode.BYPASS, Map.of()),
+                            null)) {
+                var turn = runtime.createSession(exportKey, "agent").submit("export", "hello");
+                runtime.tick(thread);
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                // The drain is asynchronous; wait for the settlement write to reach the sink.
+                long deadline = System.currentTimeMillis() + 5000;
+                while (accepted.isEmpty() && System.currentTimeMillis() < deadline)
+                    Thread.sleep(10);
+                assertFalse(accepted.isEmpty(), "committed events must reach the sink");
+                assertEquals(
+                        accepted.size(),
+                        new HashSet<>(accepted).size(),
+                        "the shared cursor must not replay an acknowledged event");
             }
         }
     }

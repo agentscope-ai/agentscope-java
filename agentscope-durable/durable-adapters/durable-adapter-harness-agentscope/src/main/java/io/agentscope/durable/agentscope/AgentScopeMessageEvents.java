@@ -97,11 +97,31 @@ final class AgentScopeMessageEvents {
         return reference == null ? "message:" + key : reference.messageId();
     }
 
+    /** Step message of a model call, or null when its request is not in this machine yet. */
+    String stepMessageId(String modelCallId) {
+        var reference = calls.get(modelCallId);
+        return reference == null ? null : reference.messageId();
+    }
+
     static String reasoningMessageId(String turnId, int iteration) {
         return "message:" + DurableJson.hash(List.of(turnId, "reasoning", iteration));
     }
 
     Output accept(JournalEvent event) {
+        switch (event.type()) {
+            case "step/start",
+                    "step/phase",
+                    "request/prepared",
+                    "model/chunk",
+                    "model/end",
+                    "presentation/text",
+                    "presentation/tool_arguments",
+                    "message/assistant",
+                    "run/output" -> {}
+            default -> {
+                return Output.none();
+            }
+        }
         var data = DurableJson.value(event.data());
         String stepId = data.path("stepId").asText();
         if ("step/start".equals(event.type())) {
