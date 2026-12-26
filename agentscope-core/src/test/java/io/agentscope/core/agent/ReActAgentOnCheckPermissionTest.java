@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.BinaryNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.event.AgentEndEvent;
@@ -60,6 +61,7 @@ import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tool.ToolkitConfig;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -72,6 +74,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -753,6 +757,9 @@ class ReActAgentOnCheckPermissionTest {
                         ((List<String>) input.toolInput().get("tags")).add("mutated");
                         byte[] sig = (byte[]) input.toolCall().getMetadata().get("sig");
                         sig[0] = 99;
+                        ((StringBuilder) input.toolInput().get("note")).append(" changed");
+                        ((AtomicInteger) input.toolCall().getMetadata().get("counter"))
+                                .incrementAndGet();
 
                         // Forward a replaced CheckPermissionInput downstream
                         return next.apply(
@@ -791,11 +798,17 @@ class ReActAgentOnCheckPermissionTest {
         originalInput.put("value", "original");
         originalInput.put("nested", nested);
         originalInput.put("tags", tags);
+        originalInput.put("note", new StringBuilder("original"));
         byte[] originalSig = new byte[] {1, 2, 3};
 
         ToolUseBlock originalCall =
                 new ToolUseBlock(
-                        "tc1", "deploy", originalInput, null, Map.of("sig", originalSig), null);
+                        "tc1",
+                        "deploy",
+                        originalInput,
+                        null,
+                        Map.of("sig", originalSig, "counter", new AtomicInteger(1)),
+                        null);
 
         ReActAgent agent =
                 ReActAgent.builder()
@@ -827,6 +840,10 @@ class ReActAgentOnCheckPermissionTest {
         assertEquals(
                 "prod", ((Map<String, Object>) actualParam.getInput().get("nested")).get("env"));
         assertEquals(List.of("v1"), actualParam.getInput().get("tags"));
+        assertEquals("original", actualParam.getInput().get("note").toString());
+        assertEquals(
+                1,
+                ((AtomicInteger) actualParam.getToolUseBlock().getMetadata().get("counter")).get());
         assertArrayEquals(
                 new byte[] {1, 2, 3},
                 (byte[]) actualParam.getToolUseBlock().getMetadata().get("sig"));
@@ -2107,8 +2124,15 @@ class ReActAgentOnCheckPermissionTest {
         assertEquals(ReActAgent.STRUCTURED_OUTPUT_TOOL_NAME, seenTool.get().getName());
     }
 
-    @Test
-    void schemaInvalidArgumentsFailFastBeforeCheckPermissionAndConfirmation() {
+    static List<Map<String, Object>> invalidArguments() {
+        // The optional string would pass validation if a serialization failure became {}.
+        return List.of(Map.of("value", 123), Map.of("value", 123, "bad", new Object()));
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidArguments")
+    void schemaInvalidArgumentsFailFastBeforeCheckPermissionAndConfirmation(
+            Map<String, Object> arguments) {
         // 1. Middleware returning ASK must NOT be called or trigger RequireUserConfirmEvent
         ConfigurableToolBase askTool =
                 new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.allow("ok")));
@@ -2145,7 +2169,7 @@ class ReActAgentOnCheckPermissionTest {
                                                                 toolUseResponse(
                                                                         "tc-bad-ask",
                                                                         "deploy",
-                                                                        Map.of("value", 123))),
+                                                                        arguments)),
                                                 () -> Flux.just(textResponse("recovered")))))
                         .toolkit(askToolkit)
                         .middleware(alwaysAsk)
@@ -2221,7 +2245,7 @@ class ReActAgentOnCheckPermissionTest {
                                                                 toolUseResponse(
                                                                         "tc-bad-pass",
                                                                         "deploy",
-                                                                        Map.of("value", 123))),
+                                                                        arguments)),
                                                 () -> Flux.just(textResponse("recovered")))))
                         .toolkit(passToolkit)
                         .middleware(passThrough)
@@ -2323,6 +2347,42 @@ class ReActAgentOnCheckPermissionTest {
         assertEquals(
                 ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT, "deploy"),
                 invalidRecorded.getMetadata());
+    }
+
+    @Test
+    void serialBatchWithoutPermissionMiddlewareCanActivateThenUseAGroup() {
+        ConfigurableToolBase tool =
+                new ConfigurableToolBase("deploy", in -> Mono.just(PermissionDecision.allow("ok")));
+        Toolkit toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
+        toolkit.createToolGroup("manual", "Manual tools", false);
+        toolkit.registration().agentTool(tool).group("manual").apply();
+        toolkit.registerMetaTool();
+        ToolUseBlock activate =
+                new ToolUseBlock(
+                        "activate",
+                        "reset_equipped_tools",
+                        Map.of("to_activate", List.of("manual")));
+        ToolUseBlock run = new ToolUseBlock("run", "deploy", Map.of("value", "ok"));
+        ChatResponse batch = toolUseResponse(List.of(activate, run));
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .toolkit(toolkit)
+                        .model(new ScriptedModel(List.of(() -> Flux.just(batch))))
+                        .build();
+
+        agent.call(List.of(userMsg("go"))).block();
+
+        List<ToolResultBlock> results =
+                agent.getAgentState().getContext().stream()
+                        .flatMap(m -> m.getContentBlocks(ToolResultBlock.class).stream())
+                        .toList();
+        assertEquals(
+                List.of("activate", "run"), results.stream().map(ToolResultBlock::getId).toList());
+        assertTrue(
+                results.stream().allMatch(result -> result.getState() == ToolResultState.SUCCESS));
+        assertEquals(1, tool.permissionChecks());
+        assertEquals(1, tool.executions());
     }
 
     @Test
@@ -2544,7 +2604,9 @@ class ReActAgentOnCheckPermissionTest {
                             RuntimeContext ctx,
                             CheckPermissionInput input,
                             Function<CheckPermissionInput, Mono<PermissionDecision>> next) {
-                        ((ObjectNode) input.toolInput().get("extra")).put("k", 2);
+                        ObjectNode extra = (ObjectNode) input.toolInput().get("extra");
+                        extra.put("k", 2);
+                        ((BinaryNode) extra.get("payloads").get(0)).binaryValue()[0] = 9;
                         ((ArrayNode) input.toolInput().get("items")).add(99);
                         ((ObjectNode) input.toolCall().getMetadata().get("metaObj"))
                                 .put("flag", "mutated");
@@ -2555,6 +2617,7 @@ class ReActAgentOnCheckPermissionTest {
 
         ObjectMapper mapper = new ObjectMapper();
         ObjectNode extraNode = mapper.createObjectNode().put("k", 1);
+        extraNode.putArray("payloads").add(new byte[] {1, 2});
         ArrayNode itemsNode = mapper.createArrayNode().add(1).add(2);
         ObjectNode metaObj = mapper.createObjectNode().put("flag", "orig");
         ArrayNode metaArr = mapper.createArrayNode().add("orig");
@@ -2588,7 +2651,10 @@ class ReActAgentOnCheckPermissionTest {
         assertEquals(1, tool.executions());
         ToolCallParam actual = tool.lastCallParam();
         assertNotNull(actual);
-        assertEquals(1, ((ObjectNode) actual.getInput().get("extra")).get("k").asInt());
+        ObjectNode extra = (ObjectNode) actual.getInput().get("extra");
+        assertEquals(1, extra.get("k").asInt());
+        assertArrayEquals(
+                new byte[] {1, 2}, ((BinaryNode) extra.get("payloads").get(0)).binaryValue());
         assertEquals(2, ((ArrayNode) actual.getInput().get("items")).size());
         assertEquals(
                 "orig",

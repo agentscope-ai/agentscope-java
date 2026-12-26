@@ -16,6 +16,9 @@
 package io.agentscope.core;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.BinaryNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.agent.AgentBase;
 import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.AgentExecutionPosition;
@@ -187,6 +190,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -5153,9 +5157,35 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             return copy;
         }
 
+        // Jackson's deepCopy shares BinaryNode leaves, whose binaryValue exposes the backing array.
+        private static JsonNode copyPermissionNode(JsonNode node) {
+            if (node instanceof BinaryNode binary) {
+                return BinaryNode.valueOf(binary.binaryValue().clone());
+            }
+            if (node instanceof ObjectNode object) {
+                ObjectNode copy = object.objectNode();
+                for (var property : object.properties()) {
+                    copy.set(property.getKey(), copyPermissionNode(property.getValue()));
+                }
+                return copy;
+            }
+            if (node instanceof ArrayNode array) {
+                ArrayNode copy = array.arrayNode(array.size());
+                array.forEach(item -> copy.add(copyPermissionNode(item)));
+                return copy;
+            }
+            return node.deepCopy();
+        }
+
         private static Object deepCopyValue(Object value) {
             if (value instanceof JsonNode node) {
-                return node.deepCopy();
+                return copyPermissionNode(node);
+            }
+            if (value instanceof StringBuilder text) {
+                return new StringBuilder(text);
+            }
+            if (value instanceof AtomicInteger counter) {
+                return new AtomicInteger(counter.get());
             }
             if (value instanceof Map<?, ?> map) {
                 Map<Object, Object> copy = new LinkedHashMap<>(map.size());
@@ -5240,7 +5270,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
         /**
          * Split a prepared tool batch by tool availability (existence and group activation) and
-         * JSON Schema validation before permission evaluation.
+         * JSON Schema validation before permission middleware runs.
          *
          * <p>Mirrors {@code ToolExecutor.executeCore}'s pre-execution checks (and {@code
          * executeStructuredToolUnobserved} for {@link #soTool}) so unknown tools, inactive tool
@@ -5251,6 +5281,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
          * tools remain indistinguishable.
          */
         private GrantPartition partitionByPrePermissionChecks(AgentExecutionHost.ToolPlan plan) {
+            // Without a hook the executor checks availability at invocation time. A preceding
+            // call in a serial batch may activate the group needed by a later call.
+            if (middlewaresAt(MiddlewareBase.ExtensionPoint.ON_CHECK_PERMISSION).isEmpty()) {
+                return new GrantPartition(plan.calls(), List.of());
+            }
             List<ToolUseBlock> valid = new ArrayList<>(plan.calls().size());
             List<Map.Entry<ToolUseBlock, ToolResultBlock>> invalid = new ArrayList<>();
             for (ToolUseBlock tc : plan.calls()) {
@@ -5330,9 +5365,17 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             }
             // Permission middleware and tool execution consume tc.getInput(). Validate it too
             // when raw content differed so stale or mismatched content cannot bypass validation.
-            String inputJson =
-                    JsonUtils.toJsonFallbackEmptyObject(
-                            tc.getInput() == null ? Map.of() : tc.getInput());
+            String inputJson;
+            try {
+                inputJson = JsonUtils.getJsonCodec().toJson(tc.getInput());
+            } catch (RuntimeException e) {
+                // An empty-object fallback could validate even though the hook receives arguments.
+                log.debug(
+                        "Could not serialize input for permission check on tool '{}'",
+                        tc.getName(),
+                        e);
+                return "Tool arguments could not be serialized for validation";
+            }
             if (inputJson.equals(resolvedArgsJson)) {
                 return null;
             }
