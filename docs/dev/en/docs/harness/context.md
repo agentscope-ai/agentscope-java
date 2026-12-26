@@ -277,6 +277,21 @@ With `flushBeforeCompact(true)`, the compactor also attempts to extract useful f
 
 To keep a synthetic message out of the built-in compaction summary and pre-compaction memory extraction, set both `Msg.METADATA_SYNTHETIC` and `ConversationCompactor.EXCLUDE_FROM_MODEL_INPUT_METADATA_KEY` to the boolean `true` in its metadata. This applies to ordinary compaction and overflow recovery. It does not exclude the message from normal reasoning while it remains in working history, and it cannot remove text already copied into a prior summary.
 
+<span id="warn-the-agent-before-compaction" />
+
+### Warn the agent before compaction
+
+Summaries are lossy. Set `warningBufferRatio` to let the agent restate or save exact details before older messages are summarized:
+
+```java
+agentBuilder.compaction(CompactionConfig.builder()
+        .triggerMessages(50)
+        .warningBufferRatio(0.2) // Warn from 40 messages, or from 80% of the token trigger.
+        .build());
+```
+
+The warning is off by default and applies to each enabled trigger. When a reply starts inside the buffer, its first model request carries a short notice with the current usage and the thresholds. Later reasoning steps of the same reply do not repeat it. The notice is a request-only projection: it is not stored in the conversation, so it never reaches a summary or long-term memory, and it follows the conversation so the cached prefix stays unchanged. It is omitted when it would not fit the request budget.
+
 <span id="what-compaction-does-not-touch" />
 
 Compaction changes the conversation list, not the independently stored task, plan, or permission state. Background subagent work has its own task lifecycle; see [Subagent](/dev/en/docs/harness/subagent) for result delivery and recovery.

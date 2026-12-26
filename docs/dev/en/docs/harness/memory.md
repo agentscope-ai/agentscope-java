@@ -103,6 +103,7 @@ Common options:
 | `flushBeforeCompact` | `true` | Extract new facts to the daily log before compacting (path 2) |
 | `summaryPrompt` | see `DEFAULT_SUMMARY_PROMPT` | Path-3 summary prompt (must contain `{messages}`) |
 | `model` | `null` (uses the agent's primary model) | Dedicated model for the compaction summarization call |
+| `warningBufferRatio` | `0` (off) | Tell the agent that compaction is near; `0.2` warns within the last 20% before an enabled trigger. See [Warn the agent before compaction](/dev/en/docs/harness/context#warn-the-agent-before-compaction) |
 
 **Auto-recovery on overflow**: when the model returns `context_length_exceeded` or a similar error, the framework attempts forced compaction unless compaction is disabled. In the default native journal execution mode, it retries the current reasoning step once within the same execution. No explicit `.compaction(...)` call is needed to enable this; a repeated overflow propagates to the caller.
 

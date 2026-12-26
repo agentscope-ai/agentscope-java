@@ -101,6 +101,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `flushBeforeCompact` | `true` | 压缩前先把新事实写入日流水账（路径 2） |
 | `summaryPrompt` | 见 `DEFAULT_SUMMARY_PROMPT` | 路径 3 的摘要 prompt（必须含 `{messages}` 占位符） |
 | `model` | `null`（使用 agent 主模型） | 压缩摘要使用的独立模型 |
+| `warningBufferRatio` | `0`（关闭） | 提前告知 agent 即将压缩；`0.2` 表示进入已启用触发条件前的最后 20% 时提醒。见[压缩前提醒 agent](/dev/zh/docs/harness/context#warn-the-agent-before-compaction) |
 
 **上下文溢出自动恢复**：模型返回 `context_length_exceeded` 等错误时，只要没有禁用压缩，框架就会尝试强制压缩。默认的 原生日志 执行模式会在本次执行内重试当前推理一次，无需手工调用 `.compaction(...)` 开启；如果仍然溢出，错误会返回调用方。
 
