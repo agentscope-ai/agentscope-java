@@ -23,7 +23,7 @@ Pick one with `filesystem(...)` on `HarnessAgent.Builder` (no call = mode 3 by d
 |------|--------|--------|-------------|
 | **1 · Shared store** | `filesystem(new RemoteFilesystemSpec(store))` | No | Multiple replicas share `MEMORY.md` / conversation logs / subtask records via KV; **no shell on the host** |
 | **2 · Sandbox** | `filesystem(new DockerFilesystemSpec()...)`, or K8s / Daytona / E2B / AgentRun | Yes (inside sandbox) | Isolated execution, cross-call workspace recovery, optional snapshots + distributed |
-| **3 · Local + shell** (default) | `filesystem(new LocalFilesystemSpec()...)` or **omit it** | Yes (host `sh -c`) | Single process / local / trusted env / scripts and tests |
+| **3 · Local + shell** (default) | `filesystem(new LocalFilesystemSpec()...)` or **omit it** | Yes (host `sh -c` / `cmd.exe /c`) | Single process / local / trusted env / scripts and tests |
 
 > `filesystem(...)` is mutually exclusive with `abstractFilesystem(...)`; the latter is an escape hatch for fully self-managed filesystems and rarely needed.
 
@@ -399,6 +399,7 @@ HarnessAgent agent = HarnessAgent.builder()
     .maxOutputBytes(100_000)          // retained output preview budget
     .env("MY_VAR", "value")          // extra environment variables
     .inheritEnv(true)                // inherit parent process env
+    .shellPath("bash")               // shell for execute; default sh / cmd.exe
     .mode(LocalFsMode.ROOTED)        // path policy
     .project(Paths.get("/my/project")) // project root (shell cwd + overlay lower)
     .addRoot(Paths.get("/extra/dir"))) // extra allowed directory
@@ -410,11 +411,22 @@ HarnessAgent agent = HarnessAgent.builder()
 | `maxOutputBytes(int)` | Retained output preview byte budget per command | 100,000 |
 | `env(String, String)` | Add a shell environment variable | none |
 | `inheritEnv(boolean)` | Inherit parent process environment | `false` |
+| `shellPath(String)` | Shell that runs `execute` commands, as a full path or an executable name on `PATH` | `sh` on POSIX, `cmd.exe` on Windows |
 | `mode(LocalFsMode)` | Path resolution policy | `ROOTED` |
 | `project(Path)` | Project root directory (overlay lower layer + shell cwd) | `System.getProperty("user.dir")` |
 | `addRoot(Path)` | Extra host directory the agent may access | none |
 | `additionalRoots(Collection)` | Batch-set extra directories | none |
 | `projectWritable(boolean)` | Route non-workspace writes to the project directory instead of workspace | `false` |
+
+When `inheritEnv(false)` is set and at least one variable is configured with `env(...)`, Harness passes only the configured variables to the child. With no overrides, the child keeps the default process environment. Looking up a bare `shellPath` uses the parent environment plus overrides such as `env("PATH", ...)`; this lookup does not add variables to the child.
+
+The built-in `general-purpose` subagent and automatically built isolated local subagents use the parent's configured shell executable without copying its environment overrides. Custom subagent factories keep their own filesystem and shell configuration.
+
+Local execution passes PowerShell scripts to `-Command` on non-Windows hosts and uses UTF-16LE Base64 with `-EncodedCommand` on Windows to preserve the script's quotes. The encoded argument is still subject to the Windows command-line length limit.
+
+To use a leading `using` or `param` declaration, leave the shell tool's `working_directory` argument unset: it prepends a change-directory command. Configure the filesystem's starting directory instead. On POSIX, PowerShell rejects a `working_directory` containing a literal backslash because its filesystem provider would use it as a path separator.
+
+POSIX shell output and PowerShell output on non-Windows hosts are decoded as UTF-8. On Windows, `cmd.exe` keeps native decoding and PowerShell uses the JVM's console charset when available, otherwise its native charset. Both PowerShell streams must use that charset. If a profile, script, or native command emits a different encoding, output may be garbled. For full Unicode on Windows, configure PowerShell and the JVM to use UTF-8 before launch; characters already replaced by a legacy code page cannot be recovered.
 
 #### Path resolution policy (`LocalFsMode`)
 
@@ -579,7 +591,7 @@ Within one JVM, `edit_file` calls sharing the same sandbox object and path run o
 
 | Mode | Shell available? | Where it runs |
 |------|-----------------|--------------|
-| Local | Yes | Host `sh -c`, cwd = `project` directory |
+| Local | Yes | Host `sh -c` / `cmd.exe /c`, cwd = `project` directory |
 | Shared store | No | Shell not provided |
 | Sandbox | Yes | Inside the sandbox container |
 
