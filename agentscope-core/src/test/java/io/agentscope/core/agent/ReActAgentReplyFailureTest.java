@@ -183,6 +183,11 @@ class ReActAgentReplyFailureTest {
             calls.incrementAndGet();
             return "done";
         }
+
+        @Tool(name = "pending", description = "Wait until cancelled")
+        public Mono<String> pending() {
+            return Mono.never();
+        }
     }
 
     @ParameterizedTest
@@ -191,7 +196,7 @@ class ReActAgentReplyFailureTest {
         var store = new InMemoryAgentStateStore();
         var failure = new IllegalStateException("private");
         var first = ToolUseBlock.builder().id("ok").name("search").input(Map.of()).build();
-        var second = ToolUseBlock.builder().id("failed").name("search").input(Map.of()).build();
+        var second = ToolUseBlock.builder().id("failed").name("pending").input(Map.of()).build();
         var response = ChatResponse.builder().content(List.of(first, second)).build();
         var tools = new SearchTools();
         var toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
@@ -345,7 +350,7 @@ class ReActAgentReplyFailureTest {
         var toolkit = new Toolkit(ToolkitConfig.builder().parallel(false).build());
         toolkit.registerTool(tools);
         var first = ToolUseBlock.builder().id("first").name("search").input(Map.of()).build();
-        var second = ToolUseBlock.builder().id("second").name("search").input(Map.of()).build();
+        var second = ToolUseBlock.builder().id("second").name("pending").input(Map.of()).build();
         var response = ChatResponse.builder().content(List.of(first, second)).build();
         try (var agent =
                 ReActAgent.builder()
