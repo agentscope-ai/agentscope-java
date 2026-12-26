@@ -63,12 +63,14 @@ AgentScope 当前提供以下内置 tool：
 | Tool | 说明 | 只读 |
 |------|------|------|
 | `TodoTools.todoWrite` | 维护当前会话的结构化任务列表（全列表替换语义；`todo_write` 返回不可变短回执，Java 兼容方法 `todoWrite(...)` 保持完整清单输出） | 否 |
+| `TaskTools`（`TaskCreate`、`TaskGet`、`TaskList`、`TaskUpdate`） | 基于同一份 `AgentState` 任务列表提供细粒度单条 CRUD，支持 `owner` 认领、`metadata` 键级合并与 `null` 删除、双向 `blocks`/`blockedBy` 依赖、完成自动解锁与级联删除（区别于 Harness 管理后台子 Agent 的 `TaskTool`） | `TaskGet` / `TaskList`：是；`TaskCreate` / `TaskUpdate`：否 |
 
 使用方式：
 
 ```java
 Toolkit toolkit = new Toolkit();
 toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
+toolkit.registerTool(new io.agentscope.core.tool.builtin.TaskTools());
 ```
 
 

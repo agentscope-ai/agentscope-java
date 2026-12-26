@@ -63,12 +63,14 @@ AgentScope currently ships these built-in tools:
 | Tool | Description | Read-only |
 |------|-------------|-----------|
 | `TodoTools.todoWrite` | Maintain a structured task list for the current session (full-list-replace semantics; `todo_write` returns an immutable short receipt while `todoWrite(...)` preserves rendered checklist output) | no |
+| `TaskTools` (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`) | Granular per-task CRUD on the same `AgentState` task list, with owner claims, key-level metadata merge/delete, bidirectional `blocks`/`blockedBy` dependencies, automatic unblocking on completion, and cascading delete (distinct from Harness `TaskTool` for background subagents) | `TaskGet` / `TaskList`: yes; `TaskCreate` / `TaskUpdate`: no |
 
 Usage:
 
 ```java
 Toolkit toolkit = new Toolkit();
 toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
+toolkit.registerTool(new io.agentscope.core.tool.builtin.TaskTools());
 ```
 
 
