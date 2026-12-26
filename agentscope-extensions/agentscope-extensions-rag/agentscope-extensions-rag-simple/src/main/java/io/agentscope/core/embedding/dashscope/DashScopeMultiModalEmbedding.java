@@ -21,6 +21,8 @@ import com.alibaba.dashscope.embeddings.MultiModalEmbeddingItemText;
 import com.alibaba.dashscope.embeddings.MultiModalEmbeddingParam;
 import com.alibaba.dashscope.embeddings.MultiModalEmbeddingResult;
 import com.alibaba.dashscope.embeddings.MultiModalEmbeddingResultItem;
+import com.alibaba.dashscope.utils.Constants;
+import io.agentscope.core.embedding.EmbeddingCacheIdentity;
 import io.agentscope.core.embedding.EmbeddingException;
 import io.agentscope.core.embedding.EmbeddingModel;
 import io.agentscope.core.embedding.EmbeddingResponse;
@@ -57,7 +59,7 @@ import reactor.core.scheduler.Schedulers;
  *
  * <p>Supports timeout and retry configuration through ExecutionConfig.
  */
-public class DashScopeMultiModalEmbedding implements EmbeddingModel {
+public class DashScopeMultiModalEmbedding implements EmbeddingModel, EmbeddingCacheIdentity {
 
     private static final Logger log = LoggerFactory.getLogger(DashScopeMultiModalEmbedding.class);
 
@@ -335,6 +337,12 @@ public class DashScopeMultiModalEmbedding implements EmbeddingModel {
     @Override
     public int getDimensions() {
         return dimensions;
+    }
+
+    @Override
+    public Map<String, String> cacheParameters() {
+        String endpoint = baseUrl != null ? baseUrl : Constants.baseHttpApiUrl;
+        return EmbeddingCacheIdentity.forEndpoint(endpoint);
     }
 
     /**

@@ -78,6 +78,41 @@ The resulting `Document` objects already carry metadata; pair with `TextChunker`
 
 Implement `EmbeddingModel` to add your own.
 
+## Cache embeddings on disk
+
+Caching is off by default. To reuse vectors across runs, replace step 3 of the quickstart with the following code. The cache keeps at most 10,000 files and 256 MiB. It evicts least recently used entries first and skips a vector larger than the size limit. Pass `null` for either limit to leave it unbounded.
+
+Limits apply when you store a vector. A file count of zero clears cached vectors on the next write. A size of zero rejects new writes but still enforces the file count limit. You can read any entries that remain.
+
+```java
+import io.agentscope.core.embedding.CachingEmbeddingModel;
+import io.agentscope.core.embedding.FileEmbeddingCache;
+import java.nio.file.Path;
+import java.util.Map;
+
+var cache = new FileEmbeddingCache(Path.of(".embedding-cache"), 10_000, 256);
+var cached = new CachingEmbeddingModel(embeddings, cache, Map.of());
+
+SimpleKnowledge knowledge = SimpleKnowledge.builder()
+    .embeddingModel(cached)
+    .embeddingStore(store)
+    .usageListener(usage -> System.out.println(
+        "cacheHit=" + usage.isCacheHit() + ", tokens=" + usage.getTotalTokens()))
+    .build();
+```
+
+The key includes the model implementation, name, dimensions, exact text or inline Base64 content, and the configuration map. The built-in OpenAI, Ollama and DashScope models also include an endpoint fingerprint. Two servers hosting different weights under the same model name therefore use separate cache entries. URL references and other unsupported inputs go directly to the model.
+
+For models that accept `AudioBlock` or `VideoBlock`, the cache key includes the block type, MIME type and Base64 data. Video keys also include `fps`, `maxFrames`, `minPixels`, `maxPixels` and `totalPixels`. The wrapped model still determines which media it can embed.
+
+For deployments that share an endpoint, pass a stable identifier such as `Map.of("deployment", "search-v2")`. Include any other settings that affect the vector, such as a model revision. Keep credentials out of the map. Custom models can supply their own parameters through `EmbeddingCacheIdentity` or rely on the caller's map. The two sets of parameters are kept separate.
+
+When the model reports a positive dimension, the cache ignores stored vectors of any other length. If the provider returns a vector of the wrong length, the caller receives the original response and the cache skips the write.
+
+On a hit, `EmbeddingResponse.isCacheHit()` and `EmbeddingUsage.isCacheHit()` return `true`. The listener receives zero input tokens, total tokens and provider time. On a miss, the original usage passes through. If the provider omits usage, the listener is skipped for that call. If a cache write or eviction fails due to an I/O error, the caller still receives the original response without another provider request.
+
+Use `cache.clear()` to remove the cached vectors. Subscribe to the returned Mono to run the operation. The caller remains responsible for closing the underlying model if it is closeable.
+
 ## Built-in vector stores
 
 | Implementation | Deployment |
