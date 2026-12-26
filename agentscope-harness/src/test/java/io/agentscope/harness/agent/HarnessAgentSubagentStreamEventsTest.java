@@ -28,14 +28,23 @@ import static org.mockito.Mockito.when;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventType;
+import io.agentscope.core.event.AgentResultEvent;
 import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.tool.ToolBase;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.testing.HarnessQuiescence;
 import java.nio.file.Files;
@@ -44,12 +53,14 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /**
  * Verifies that synchronous local subagent invocations forward child {@link AgentEvent}s into the
@@ -648,5 +659,140 @@ class HarnessAgentSubagentStreamEventsTest {
         assertTrue(
                 parentEvents.stream().anyMatch(e -> e.getType() == AgentEventType.AGENT_END),
                 "parent AGENT_END should have null source");
+    }
+
+    // -----------------------------------------------------------------
+    // 3. A child that pauses on tool permission confirmation must suspend the
+    //    parent agent_spawn result instead of reporting success (#4961).
+    // -----------------------------------------------------------------
+
+    private static int modelInputs(Model model) {
+        org.mockito.Mockito.verify(model, org.mockito.Mockito.atLeast(0)).stream(
+                org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any());
+        org.mockito.MockingDetails details = org.mockito.Mockito.mockingDetails(model);
+        return (int)
+                details.getInvocations().stream()
+                        .filter(i -> i.getMethod().getName().equals("stream"))
+                        .count();
+    }
+
+    private static final class ChildAskingTool extends ToolBase {
+        private final AtomicInteger executions = new AtomicInteger();
+
+        ChildAskingTool() {
+            super(
+                    "approval_test_tool",
+                    "requires approval",
+                    Map.of(
+                            "type",
+                            "object",
+                            "properties",
+                            Map.of("query", Map.of("type", "string"))),
+                    false,
+                    true,
+                    false,
+                    null,
+                    false,
+                    false);
+        }
+
+        @Override
+        public Mono<PermissionDecision> checkPermissions(
+                Map<String, Object> input, PermissionContextState context) {
+            return Mono.just(PermissionDecision.ask("approve this tool"));
+        }
+
+        @Override
+        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+            executions.incrementAndGet();
+            return Mono.just(ToolResultBlock.text("executed"));
+        }
+    }
+
+    @Test
+    void streamEvents_childPermissionAskingSuspendsTheSpawnResult() throws Exception {
+        String childId = "guarded";
+        writeSubagentSpec(childId, "Guarded child", "You are a guarded child.");
+
+        Toolkit toolkit = new Toolkit();
+        ChildAskingTool asking = new ChildAskingTool();
+        toolkit.registerAgentTool(asking);
+
+        Model model = mock(Model.class);
+        when(model.getModelName()).thenReturn("stub");
+        when(model.stream(anyList(), any(), any()))
+                .thenReturn(
+                        Flux.just(
+                                toolCallChunk(
+                                        "p1",
+                                        "agent_spawn",
+                                        Map.of(
+                                                "agent_id",
+                                                childId,
+                                                "task",
+                                                "guarded work",
+                                                "reusable",
+                                                true,
+                                                "timeout_seconds",
+                                                60))))
+                // The child invokes the guarded tool and pauses on its confirmation.
+                .thenReturn(
+                        Flux.just(toolCallChunk("c1", "approval_test_tool", Map.of("query", "x"))))
+                // Never reached: the parent must pause instead of finishing the turn.
+                .thenReturn(Flux.just(stopChunk("p2", "must not run")));
+
+        parent =
+                HarnessAgent.builder()
+                        .name("parent")
+                        .model(model)
+                        .toolkit(toolkit)
+                        .permissionContext(PermissionContextState.builder().build())
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+
+        List<AgentEvent> events =
+                parent.streamEvents(
+                                List.of(
+                                        Msg.builder()
+                                                .role(MsgRole.USER)
+                                                .textContent("start")
+                                                .build()),
+                                RuntimeContext.builder().sessionId("sess-ask-child").build())
+                        .collectList()
+                        .block();
+
+        assertNotNull(events);
+
+        // The spawn tool call never reports a completed result: a child paused on
+        // permission confirmation suspends the parent agent_spawn call instead of
+        // reporting success (pre-fix this was a completed success result). The parent
+        // run surfaces the suspension as an external-execution requirement and pauses.
+        assertTrue(
+                events.stream()
+                        .noneMatch(
+                                e ->
+                                        e instanceof ToolResultEndEvent tre
+                                                && "agent_spawn".equals(tre.getToolCallName())),
+                "DUMP: "
+                        + events.stream()
+                                .map(e -> e.getType().name())
+                                .collect(java.util.stream.Collectors.joining(", ")));
+
+        // The parent run pauses (TOOL_SUSPENDED) instead of completing the turn.
+        AgentResultEvent agentResult =
+                events.stream()
+                        .filter(AgentResultEvent.class::isInstance)
+                        .map(AgentResultEvent.class::cast)
+                        .findFirst()
+                        .orElseThrow(() -> new AssertionError("no agent result"));
+        assertEquals(GenerateReason.TOOL_SUSPENDED, agentResult.getResult().getGenerateReason());
+        assertEquals(
+                0,
+                asking.executions.get(),
+                "the guarded tool must not run before its confirmation");
+        assertEquals(2, modelInputs(model), "the parent final turn is never scripted");
     }
 }
