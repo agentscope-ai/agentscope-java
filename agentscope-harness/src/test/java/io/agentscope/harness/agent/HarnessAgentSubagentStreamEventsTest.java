@@ -19,23 +19,37 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentEventType;
 import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.event.ConfirmResult;
+import io.agentscope.core.event.RequireExternalExecutionEvent;
+import io.agentscope.core.event.RequireUserConfirmEvent;
+import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.tool.ToolBase;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.testing.HarnessQuiescence;
 import java.nio.file.Files;
@@ -44,12 +58,16 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 /**
  * Verifies that synchronous local subagent invocations forward child {@link AgentEvent}s into the
@@ -648,5 +666,156 @@ class HarnessAgentSubagentStreamEventsTest {
         assertTrue(
                 parentEvents.stream().anyMatch(e -> e.getType() == AgentEventType.AGENT_END),
                 "parent AGENT_END should have null source");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false", "false,true"})
+    void resumeChildPermission(boolean approve, boolean reusable) {
+        AskingTool tool = new AskingTool();
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(tool);
+        Model model = mock(Model.class);
+        when(model.getModelName()).thenReturn("stub");
+        when(model.stream(anyList(), any(), any()))
+                .thenReturn(
+                        Flux.just(
+                                toolCallChunk(
+                                        "spawn",
+                                        "agent_spawn",
+                                        Map.of(
+                                                "agent_id",
+                                                "worker",
+                                                "task",
+                                                "run",
+                                                "reusable",
+                                                reusable))))
+                .thenReturn(
+                        Flux.just(
+                                toolCallChunk(
+                                        "child", "approval_test_tool", Map.of("query", "test"))))
+                .thenReturn(Flux.just(stopChunk("child-answer", "child done")))
+                .thenReturn(Flux.just(stopChunk("answer", "parent done")));
+        AtomicInteger created = new AtomicInteger();
+        parent =
+                HarnessAgent.builder()
+                        .name("parent")
+                        .workspace(workspace)
+                        .model(model)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .subagentFactory(
+                                "worker",
+                                "runs tools",
+                                rc -> {
+                                    created.incrementAndGet();
+                                    return ReActAgent.builder()
+                                            .name("worker")
+                                            .model(model)
+                                            .toolkit(toolkit)
+                                            .build();
+                                })
+                        .build();
+        RuntimeContext ctx = RuntimeContext.builder().userId("user").sessionId("session").build();
+        Msg start = Msg.builder().role(MsgRole.USER).textContent("start").build();
+        ToolUseBlock pending;
+        if (approve) {
+            List<AgentEvent> events =
+                    parent.streamEvents(List.of(start), ctx)
+                            .collectList()
+                            .block(Duration.ofSeconds(15));
+            RequireUserConfirmEvent ask =
+                    events.stream()
+                            .filter(RequireUserConfirmEvent.class::isInstance)
+                            .map(RequireUserConfirmEvent.class::cast)
+                            .findFirst()
+                            .orElseThrow();
+            assertTrue(ask.getSource().contains("worker"));
+            pending = ask.getToolCalls().get(0);
+            assertFalse(
+                    events.stream()
+                            .anyMatch(
+                                    e ->
+                                            e instanceof ToolResultEndEvent end
+                                                            && end.getToolCallId()
+                                                                    .equals("tc-spawn")
+                                                    || e instanceof RequireExternalExecutionEvent));
+        } else {
+            Msg paused = parent.call(start, ctx).block(Duration.ofSeconds(15));
+            assertEquals(GenerateReason.PERMISSION_ASKING, paused.getGenerateReason());
+            pending = paused.getContentBlocks(ToolUseBlock.class).get(0);
+        }
+        assertEquals("tc-child", pending.getId());
+        assertEquals(0, tool.calls.get());
+        Msg unrelated =
+                confirmation(true, new ToolUseBlock("wrong", "approval_test_tool", Map.of()));
+        assertThrows(
+                IllegalStateException.class,
+                () -> parent.call(unrelated, ctx).block(Duration.ofSeconds(15)));
+        assertEquals(0, tool.calls.get());
+        Msg confirm = confirmation(approve, pending);
+        RuntimeContext next = RuntimeContext.builder().userId("user").sessionId("session").build();
+        if (approve) {
+            List<AgentEvent> resumed =
+                    parent.streamEvents(List.of(confirm), next)
+                            .collectList()
+                            .block(Duration.ofSeconds(15));
+            assertEquals(
+                    1,
+                    resumed.stream()
+                            .filter(
+                                    e ->
+                                            e instanceof ToolResultEndEvent end
+                                                    && end.getToolCallId().equals("tc-spawn")
+                                                    && end.getState() == ToolResultState.SUCCESS)
+                            .count());
+        } else {
+            Msg answer = parent.call(confirm, next).block(Duration.ofSeconds(15));
+            assertEquals("parent done", answer.getTextContent());
+        }
+        assertEquals(approve ? 1 : 0, tool.calls.get());
+        assertEquals(1, created.get());
+    }
+
+    private static Msg confirmation(boolean approve, ToolUseBlock pending) {
+        return Msg.builder()
+                .role(MsgRole.USER)
+                .textContent("")
+                .metadata(
+                        Map.of(
+                                Msg.METADATA_CONFIRM_RESULTS,
+                                List.of(new ConfirmResult(approve, pending))))
+                .build();
+    }
+
+    private static final class AskingTool extends ToolBase {
+        private final AtomicInteger calls = new AtomicInteger();
+
+        AskingTool() {
+            super(
+                    "approval_test_tool",
+                    "requires approval",
+                    Map.of(
+                            "type",
+                            "object",
+                            "properties",
+                            Map.of("query", Map.of("type", "string"))),
+                    false,
+                    true,
+                    false,
+                    null,
+                    false,
+                    false);
+        }
+
+        @Override
+        public Mono<PermissionDecision> checkPermissions(
+                Map<String, Object> input, PermissionContextState context) {
+            return Mono.just(PermissionDecision.ask("approve this tool"));
+        }
+
+        @Override
+        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+            calls.incrementAndGet();
+            return Mono.just(ToolResultBlock.text("executed:" + param.getInput().get("query")));
+        }
     }
 }
