@@ -219,6 +219,8 @@ String json = state.toJson();
 AgentState restored = AgentState.fromJsonString(json);
 ```
 
+`InMemoryAgentStateStore` keeps a snapshot of each saved `AgentState`. After editing a working copy, call `agent.saveAgentState("alice", "session-001")` to persist it. If `ConflictPolicy.FAIL` rejects a stale save, the stored version and its contents stay unchanged.
+
 | Method | Description |
 |------|------|
 | `getContext()` | Current conversation history (immutable view) |

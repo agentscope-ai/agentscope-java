@@ -145,6 +145,48 @@ public final class AgentState implements State {
         this.finalAnswerRetry = builder.finalAnswerRetry;
     }
 
+    /** Copy the mutable working state without round-tripping application metadata through JSON. */
+    AgentState(AgentState source) {
+        sessionId = source.sessionId;
+        threadId = source.threadId;
+        userId = source.userId;
+        summary = source.summary;
+        context = copyMessages(source.context);
+        replyId = source.replyId;
+        returnDirectTurn = source.returnDirectTurn;
+        finalAnswerRetry =
+                source.finalAnswerRetry == null ? null : copyMessages(source.finalAnswerRetry);
+        curIter = source.curIter;
+        shutdownInterrupted = source.shutdownInterrupted;
+        permissionContext = source.permissionContext;
+        toolContext = new ToolContextState(source.toolContext);
+        tasksContext = source.tasksContext.snapshot();
+        planModeContext =
+                new PlanModeContextState(
+                        source.planModeContext.isPlanActive(),
+                        source.planModeContext.getCurrentPlanFile());
+    }
+
+    private static List<Msg> copyMessages(List<Msg> messages) {
+        var copies = new ArrayList<Msg>(messages.size());
+        for (Msg message : messages) {
+            // Msg exposes its metadata map. Preserve role-specific message types on reload.
+            var builder =
+                    message.getClass() == Msg.class
+                            ? Msg.builder().role(message.getRole())
+                            : Msg.builderForRole(message.getRole());
+            copies.add(
+                    builder.id(message.getId())
+                            .name(message.getName())
+                            .content(message.getContent())
+                            .metadata(message.getMetadata())
+                            .timestamp(message.getTimestamp())
+                            .usage(message.getUsage())
+                            .build());
+        }
+        return copies;
+    }
+
     @JsonCreator
     static AgentState fromJson(
             @JsonProperty("session_id") String sessionId,

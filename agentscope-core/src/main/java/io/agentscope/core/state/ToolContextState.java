@@ -78,6 +78,15 @@ public final class ToolContextState {
         this.spawnRegistry = new ConcurrentHashMap<>(builder.spawnRegistry);
     }
 
+    ToolContextState(ToolContextState source) {
+        maxCacheFiles = source.maxCacheFiles;
+        maxCacheBytes = source.maxCacheBytes;
+        activatedGroups = new ArrayList<>(source.getActivatedGroups());
+        discoveredTools.addAll(source.getDiscoveredTools());
+        spawnRegistry = new ConcurrentHashMap<>(source.getSpawnRegistry());
+        readFileCache.addAll(source.getReadFileCache());
+    }
+
     @JsonCreator
     static ToolContextState fromJson(
             @JsonProperty("max_cache_files") Integer maxCacheFiles,
