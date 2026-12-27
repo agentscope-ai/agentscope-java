@@ -111,6 +111,12 @@ Supply two permission checks. Before admission, `checkCommand` validates the ten
 
 Each encoded inline command or event must fit in 16 MiB. Reserve capacity for both POST routes so long-lived connections cannot exhaust the pool. The [two-process example](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/brain-hands/sse-sandbox-tests) verifies connections and result delivery using loopback HTTP and separate SQLite stores on a single machine.
 
+### Rotate a Worker credential
+
+Replace `.transport(client, headers)` with `.bearerTokenFile(client, tokenPath)` to use an operator-provisioned bearer token. The last transport setting wins. Use HTTPS and a client with redirects disabled. Restrict file access to the Worker account. Atomically replace the file with one ASCII bearer token (optional final newline, 8192 bytes maximum including the newline).
+
+Each stream connection, receipt and event request reads the file again. Missing or invalid credentials fail the request locally. Rotation takes effect on the next request, so close existing streams at the server for immediate revocation. The server still authenticates the token and authorizes the route and Session.
+
 ## RocketMQ execution
 
 Add `io.agentscope:agentscope-extensions-durable-rocketmq`. Deploy a LiteTopic-capable broker and Cluster Proxy. Point the `ClientConfiguration` on both sides at the gRPC Proxy endpoint and configure credentials and TLS for each side.

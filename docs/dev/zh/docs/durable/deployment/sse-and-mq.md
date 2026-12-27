@@ -110,6 +110,12 @@ worker.start();
 
 单条内联命令或事件编码后上限为 16 MiB。为两个 POST 路径保留并发处理能力，避免长连接用尽连接池。可以先用[双进程示例](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/brain-hands/sse-sandbox-tests)验证连接与结果交付。示例在同一台机器上使用回环地址和两份 SQLite 存储。
 
+### 轮换 Worker 凭据
+
+用 `.bearerTokenFile(client, tokenPath)` 替换 `.transport(client, headers)`，使用运维人员配置的 Bearer 令牌。最后一次传输配置生效。使用 HTTPS 并禁用客户端自动重定向。仅允许 Worker 账号读取文件。轮换时原子替换文件，内容为单个 ASCII 令牌，末尾允许换行，总长度不超过 8192 字节。
+
+每次连接事件流、发送回执或上报事件时都会重新读取文件。文件缺失或格式错误时请求在本地失败。轮换从下次请求起生效，若要立即撤销权限，服务端还需断开已有连接。服务端仍须验证令牌并检查路由和会话权限。
+
 ## RocketMQ 执行
 
 引入 `io.agentscope:agentscope-extensions-durable-rocketmq`。部署支持 LiteTopic 的 Broker 和 Cluster Proxy，两端的 `ClientConfiguration` 指向 gRPC Proxy 地址，分别配置凭据和 TLS。
