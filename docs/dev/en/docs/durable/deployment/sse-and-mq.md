@@ -245,6 +245,20 @@ Start compatible replicas that can read existing state before removing the old i
 
 A timeout returns `false`. Until closed, an SSE Worker keeps retrying result delivery, including POSTs in backoff. You can call `drain` again to wait longer. A draining Worker cannot restart. Retain the ledger and workspace for its replacement if shutdown is necessary. Drain waits for local provider calls and result acknowledgements. Detached external jobs can keep running.
 
+### Upgrading Java interaction handling
+
+A Session can contain an older pending projection with a literal `interaction:` key. Supplementary characters can put that key over 256 UTF-16 code units even when it fits the JSON limit of 256 code points. The upgraded runtime accepts a response at the original public interaction ID and uses a bounded internal key. A Turn that already reached a terminal state stays terminal.
+
+For native manual interactions the provider call ID (the interaction's `requestId`) can contain up to 256 Unicode code points. Java session IDs and submission/response idempotency keys allow up to 256 UTF-16 code units. For example, 129 supplementary characters use 258 code units. A manual interaction can preserve that provider ID, while a Java response needs a separate request key within its own limit.
+
+If the old writer already parked at `external_execution` using the approval's interaction ID and key, refresh the pending interaction after upgrade. Submit the actual output under that ID with a fresh response request ID. The persisted `confirmation.applied` identifies the earlier decision. Retrying the original approval request returns its original receipt. New two-stage requests have separate public interaction IDs.
+
+For an old shared ID, a bare boolean could be a delayed approval. To return a boolean result, send an explicit `tool_response` with a text block containing `true` or `false`.
+
+Drain old Java Brain and API/backend replicas before enabling long IDs or manual tool results that follow approval. For example, an older adapter can reopen a Turn with an accepted manual result under `interaction-ref:…` and park again on `interaction:call-1` for provider call `call-1`. The result remains unapplied. An older backend can also fail when it derives an event ID from a long response request ID. After approval, respond to the current `external_execution` interaction ID with the tool output. The provider call ID stays the same in both phases.
+
+Before a downgrade, finish affected Turns on the upgraded replicas or restore a consistent pre-upgrade backup. A drain can leave Turns parked for a response. Check pending interactions before handing the store back to an older binary.
+
 ### Observe scheduling
 
 | Symptom | Check first |

@@ -412,14 +412,17 @@ class RocketMqTurnSchedulerTest {
                 secondDecision.complete(ConsumeResult.FAILURE);
                 verify(client, timeout(2000)).ack(first);
                 verify(client, never()).ack(second);
-                Integer batch = null;
-                for (int attempt = 0;
-                        attempt < 10 && !Integer.valueOf(3).equals(batch);
-                        attempt++) {
+                // The callback releases its slot after ack returns. An empty poll can
+                // complete before either callback has finished releasing its slot.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                Integer batch;
+                do {
                     responses.add(List.of());
-                    batch = requests.poll(2, TimeUnit.SECONDS);
-                    assertTrue(batch != null);
-                }
+                    batch =
+                            requests.poll(
+                                    Math.max(0, deadline - System.nanoTime()),
+                                    TimeUnit.NANOSECONDS);
+                } while (batch != null && batch != 3 && System.nanoTime() < deadline);
                 assertEquals(3, batch);
             } finally {
                 firstDecision.complete(ConsumeResult.FAILURE);
