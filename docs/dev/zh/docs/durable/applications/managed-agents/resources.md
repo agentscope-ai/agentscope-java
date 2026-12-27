@@ -25,7 +25,7 @@ tools/managed-native.sh cli agent show
 tools/managed-native.sh cli agent tools
 ```
 
-个人空间限定资源访问范围。Workspace 是供 Agent 使用的一组文件和工具配置。托管模式下 `--workspace` 指定平台中的工作区 ID，本机模式下该选项指定项目路径。
+个人空间限定资源访问范围。Workspace 是供 Agent 使用的一组文件和工具配置。托管模式下 `--workspace` 指定平台中的工作区 ID，本机模式下该选项指定项目路径。使用 `--workspace ID` 可以在创建 Agent 前编辑、列举和发布该工作区。应用发布版本时再选择目标 Agent。
 
 ## 编辑子 Agent 定义
 

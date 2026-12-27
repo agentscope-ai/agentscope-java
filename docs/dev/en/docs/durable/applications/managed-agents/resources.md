@@ -25,7 +25,7 @@ tools/managed-native.sh cli agent show
 tools/managed-native.sh cli agent tools
 ```
 
-A personal namespace controls resource access. A workspace holds files and tool configuration for an agent. In managed mode `--workspace` selects a platform workspace ID. In local mode it selects a project path.
+A personal namespace controls resource access. A workspace holds files and tool configuration for an agent. In managed mode `--workspace` selects a platform workspace ID. In local mode it selects a project path. With `--workspace ID`, you can edit, list and publish a workspace before creating an Agent. Select the target Agent when you apply a published revision.
 
 ## Edit a subagent definition
 
