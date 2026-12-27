@@ -2,6 +2,7 @@ import { ModelSelect } from "@/features/models/ModelSelect";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { clearToken, getToken, signInPath } from "@/lib/apiClient";
+import { getAccountIdentity } from "@/lib/accountIdentity";
 import { useControlPlaneScope } from "@/app/ScopeContext";
 import { agentLabel } from "@/lib/agentLabel";
 import { ChatClients } from "@/features/chat/ChatClients";
@@ -316,6 +317,7 @@ function Chat({
     (!state.collaborative ||
       state.role === "owner" ||
       state.role === "approver");
+  const approvalTurns = new Set(state?.interactions.map((i) => i.turnId));
   const devices = useDevices(client, !!state?.deviceId);
   const device = devices.list?.find((d) => d.id === state?.deviceId);
   const active = state?.turns.find(
@@ -343,6 +345,17 @@ function Chat({
     } finally {
       setWorking(false);
     }
+  }
+  async function approve(turnId: string, interactionId: string, allow: boolean) {
+    // Keep an unacknowledged decision across navigation and reload in this tab.
+    const slot = JSON.stringify([
+      "managed-approval", client.space.tenant, client.space.name,
+      getAccountIdentity(getToken())?.userId, id, turnId, interactionId, allow,
+    ]);
+    const key = sessionStorage.getItem(slot) ?? crypto.randomUUID();
+    sessionStorage.setItem(slot, key);
+    await session.approve(turnId, interactionId, allow, key);
+    sessionStorage.removeItem(slot);
   }
   async function send() {
     const input = draft.trim();
@@ -496,7 +509,7 @@ function Chat({
                 <Bot size={19} />
                 <b>Agent</b>
                 <small>
-                  {state.interactions.some((i) => i.turnId === t.turnId)
+                  {approvalTurns.has(t.turnId)
                     ? "等待审批"
                     : (labels[t.status] ?? t.status)}
                 </small>
@@ -521,7 +534,7 @@ function Chat({
                       改为补充指令
                     </button>
                   )}
-                {t.waiting && t.status === "waiting" && (
+                {t.waiting && t.status === "waiting" && !approvalTurns.has(t.turnId) && (
                   <small>
                     {String(
                       t.waiting.reason ?? t.waiting.type ?? "等待外部结果",
@@ -583,22 +596,14 @@ function Chat({
                         <button
                           disabled={working}
                           className="primary"
-                          onClick={() =>
-                            void act(() =>
-                              session.approve(t.turnId, i.interactionId, true),
-                            )
-                          }
+                          onClick={() => void act(() => approve(t.turnId, i.interactionId, true))}
                         >
                           <Check size={15} />
                           允许一次
                         </button>
                         <button
                           disabled={working}
-                          onClick={() =>
-                            void act(() =>
-                              session.approve(t.turnId, i.interactionId, false),
-                            )
-                          }
+                          onClick={() => void act(() => approve(t.turnId, i.interactionId, false))}
                         >
                           拒绝
                         </button>

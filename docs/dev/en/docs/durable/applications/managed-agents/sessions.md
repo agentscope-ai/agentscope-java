@@ -75,6 +75,8 @@ The stream covers the entire session and may include other tasks. Save the curso
 
 When work needs a decision, inspect pending items in `projection.interactions` in the snapshot. Check the arguments, owning Turn and current user's approval rights, then respond with the original interaction ID. If two clients respond, refresh the snapshot to see the accepted decision. Use `steer` to adjust active work or `submit` to queue another question. Check the final state after a `cancel` request is accepted.
 
+If Personal Chat loses the response to an approval, reopen the session in the same browser tab and retry the same decision. Chat reuses the request key. A withdrawn decision can be answered again.
+
 ## When the control plane is unavailable
 
 Agent Service checks user access and execution grants separately. The control plane distributes permission and version updates through RocketMQ. Sessions retain execution settings while access and execution remain subject to valid grants.

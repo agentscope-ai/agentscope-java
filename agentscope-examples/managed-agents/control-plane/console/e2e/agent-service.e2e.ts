@@ -17,11 +17,19 @@
 import { expect, test, type Page } from '@playwright/test';
 
 type Command = { operation: string; payload: { runId?: string; input?: unknown } };
-async function openExecution(page: Page, observerUnavailable = false, failFirstWrite = false, finishWithoutObserver = false) {
+async function openExecution(page: Page, options: {
+  observerUnavailable?: boolean; failFirstWrite?: boolean; finishWithoutObserver?: boolean;
+  confirmation?: { key: string; callId: string };
+} = {}) {
+  const { observerUnavailable, failFirstWrite, finishWithoutObserver, confirmation } = options;
   const writes: Array<{ path: string; event: Command; key?: string }> = [];
   const requests: string[] = [];
   let attempts = 0, cancelAttempts = 0, turnReads = 0;
-  const run = { runId: 't', status: observerUnavailable && !finishWithoutObserver ? 'SUCCEEDED' : 'RUNNING', revision: 1 };
+  const run = { runId: 't', status: observerUnavailable && !finishWithoutObserver ? 'SUCCEEDED' : 'RUNNING', revision: 1,
+    ...(confirmation && { status: 'WAITING', waiting: { key: confirmation.key } }) };
+  const projection = confirmation ? { interactions: { approval: {
+    id: 'approval', turnId: 't', kind: 'confirmation', status: 'pending', call: { name: 'read', callId: confirmation.callId },
+  } } } : {};
   await page.route('**/api/**', route => {
     const path = new URL(route.request().url()).pathname;
     if (!path.startsWith('/api/')) return route.continue();
@@ -54,7 +62,7 @@ async function openExecution(page: Page, observerUnavailable = false, failFirstW
       return route.fulfill({contentType:'text/event-stream',body:': connected\\n\\n'});
     }
     await route.fulfill({ json: { id:'s', tenant:'default', namespace:'default', agentId:'a', definitionVersion:'v1', lifecycle:'active', createdAt:1, resource:{agentVersion:1},
-      model:{alias:'default', provider:'openai',id:'fixture'},snapshot:{cursor:'c',sequence:'1',runs:[run],projection:{}} } });
+      model:{alias:'default', provider:'openai',id:'fixture'},snapshot:{cursor:'c',sequence:'1',runs:[run],projection} } });
   });
   await page.goto('/managed/sessions/s?tab=execution');
   await expect(page.getByRole('heading', { name: 'Execution', exact: true })).toBeVisible();
@@ -63,7 +71,7 @@ async function openExecution(page: Page, observerUnavailable = false, failFirstW
 }
 
 test('supported controls use session commands and retain the key after an uncertain response', async ({ page }) => {
-  const fixture = await openExecution(page, false, true);
+  const fixture = await openExecution(page, { failFirstWrite: true });
   await page.getByLabel('Input operation').selectOption('steer');
   await page.getByLabel('New turn message').fill('Check the database first');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
@@ -86,7 +94,7 @@ test('supported controls use session commands and retain the key after an uncert
 });
 
 test('final output remains readable while the live observer is unavailable', async ({ page }) => {
-  const fixture = await openExecution(page, true);
+  const fixture = await openExecution(page, { observerUnavailable: true });
   await expect(page.getByText('Independent final result', { exact: true })).toBeVisible();
   expect(fixture.requests.some(path => path.includes('/snapshot'))).toBe(false);
   expect(fixture.requests.some(path => path === 'run')).toBe(true);
@@ -97,9 +105,19 @@ test('final output remains readable while the live observer is unavailable', asy
 
 
 test('polls Turn completion and retries output projection while SSE remains unavailable', async ({ page }) => {
-  const fixture = await openExecution(page, true, false, true);
+  const fixture = await openExecution(page, { observerUnavailable: true, finishWithoutObserver: true });
   await expect(page.getByText('Independent final result', { exact: true })).toBeVisible({ timeout: 15000 });
   expect(fixture.writes).toHaveLength(0);
   expect(fixture.requests).toContain('/v1/sessions/s/events/stream');
   expect(fixture.requests.filter(path => path === 'run').length).toBeGreaterThanOrEqual(4);
+});
+
+test('can answer a pending confirmation with a compact wait key', async ({ page }) => {
+  const callId = 'c'.repeat(256);
+  const fixture = await openExecution(page, { confirmation: { key: 'interaction-ref:' + 'a'.repeat(64), callId } });
+  await expect(page.getByText(callId, { exact: false })).toBeVisible();
+  await page.getByRole('button', { name: 'Deny', exact: true }).click();
+  await expect.poll(() => fixture.writes.map(write => write.event)).toEqual([
+    { operation: 'respond', payload: { runId: 't', interactionId: 'approval', response: false } },
+  ]);
 });

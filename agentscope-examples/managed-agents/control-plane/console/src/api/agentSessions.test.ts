@@ -83,7 +83,7 @@ describe('Durable stream recovery', () => {
 });
 
 
-describe('Durable artifact pagination', () => {
+describe('Durable session snapshots', () => {
   const session = { id: 's', agentId: 'agent', lifecycle: 'active', definitionVersion: 'v', metadata: {}, resource: {},
     snapshot: { cursor: 'snapshot', sequence: '3', runs: [], projection: {} } };
   it('uses the logical Turn for messages, tools and approvals after reconnecting', async () => {
@@ -100,6 +100,30 @@ describe('Durable artifact pagination', () => {
     expect(snapshot.items[0].data.turn_id).toBe('turn-A');
     expect(snapshot.tools?.[0].data.turn_id).toBe('turn-A');
     expect(snapshot.required_actions[0].data).toMatchObject({ turn_id: 'turn-A', request_id: 'i' });
+  });
+  it('keeps the original action records for unanswered confirmations across snapshots', async () => {
+    const call = { name: 'review', arguments: { count: 2 } };
+    const approval = { id: 'a', turnId: 'turn', runId: 'attempt', requestId: 'native',
+      key: 'interaction:native', kind: 'confirmation', status: 'pending', call };
+    const otherTurn = { ...approval, id: 'b', turnId: 'other' };
+    const legacy = { id: 'legacy', runId: 'old-turn', kind: 'confirmation', status: 'pending', call };
+    const response = { turnId: 'turn', key: approval.key, signalId: 'answer', status: 'accepted' };
+    const projection = {
+      interactions: { a: approval, b: otherTurn, legacy, automatic: { ...approval, automatic: true },
+        tool: { ...approval, kind: 'external_execution' } },
+      signals: { response, incomplete: { status: 'accepted' } },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) =>
+      Response.json(init?.body ? { data: [], nextCursor: null } :
+        { ...session, snapshot: { ...session.snapshot, projection } })));
+    const actions = async () => (await getAgentSessionSnapshot('s')).required_actions;
+    const originalAction = (row: typeof legacy & { turnId?: string }) => ({ session_id: 's', type: 'required_action.created',
+      data: { ...row, turn_id: row.turnId ?? row.runId, request_id: row.id, tool_call: call } });
+    expect(await actions()).toEqual([originalAction(otherTurn), originalAction(legacy)]);
+    response.status = 'withdrawn';
+    expect(await actions()).toEqual([originalAction(approval), originalAction(otherTurn), originalAction(legacy)]);
+    response.status = 'applied';
+    expect(await actions()).toEqual([originalAction(otherTurn), originalAction(legacy)]);
   });
   it('reads every nextCursor page and preserves the snapshot sequence', async () => {
     const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {

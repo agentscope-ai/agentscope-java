@@ -176,3 +176,164 @@ test('native execution keeps an initial draft after mount', async ({ page }) => 
   expect(submissions[0].key).toBe('original-submit-key');
   expect(submissions[0]).toEqual(submissions[1]);
 });
+
+async function openApprovalHistory(page: Page, exportResponse?: Promise<void>) {
+  const sessions = [
+    { id: 'review', title: 'Review report', tool: 'read_report' },
+    { id: 'export', title: 'Export summary', tool: 'export_summary' },
+    { id: 'waiting', title: 'Await delivery', tool: '' },
+  ];
+  const decisions = new Map<string, boolean>();
+  const writes: { session: string; body: unknown; key: string }[] = [];
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/api/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    if (!path.startsWith('/api/')) return route.continue();
+    if (path === '/api/auth/dev-session' || path === '/api/auth/me')
+      return route.fulfill({ json: { token: 'local-test', userId: 'reviewer', username: 'reviewer', roles: ['admin'] } });
+    if (path === '/api/v1/me/scope') return route.fulfill({ json: { tenant: 'default', namespace: 'default',
+      mode: 'single', namespaces: [{ tenant: 'default', name: 'default', roles: ['admin'] }] } });
+    return route.fulfill({ json: { items: [], preferences: {} } });
+  });
+  await page.route('**/v1/sessions/**', async route => {
+    const request = route.request(), path = new URL(request.url()).pathname;
+    if (path === '/v1/sessions/inbox') return route.fulfill({ json: { items: sessions.map(s => ({
+      sessionId: s.id, title: s.title, agentId: 'worker', version: 1, lifecycle: 'active', updatedAt: 1,
+    })) } });
+    const [, , , id, resource] = path.split('/');
+    const session = sessions.find(s => s.id === id);
+    if (!session) throw Error('Unexpected session: ' + path);
+    const runId = 'turn-' + id, interactionId = 'confirm-' + id;
+    if (resource === 'events') return route.fulfill({ contentType: 'text/event-stream', body: ': heartbeat\n\n' });
+    if (resource === 'requests') {
+      const body = request.postDataJSON();
+      if (body.operation === 'capabilities') return route.fulfill({ json: {} });
+      expect(body.operation).toBe('respond');
+      writes.push({ session: id, body, key: request.headers()['idempotency-key'] });
+      if (id === 'review' && writes.length === 1)
+        return route.fulfill({ status: 503, json: { message: 'Approval response unavailable' } });
+      if (id === 'export') await exportResponse;
+      decisions.set(id, body.payload.response);
+      return route.fulfill({ status: 202, json: { runId } });
+    }
+    const pending = !decisions.has(id), sequence = pending ? '1' : '2';
+    return route.fulfill({ json: { id, tenant: 'default', namespace: 'default', lifecycle: 'active',
+      agentId: 'worker', metadata: { title: session.title }, resource: { agentVersion: 1 },
+      snapshot: { session: { sessionId: id }, cursor: 'cursor-' + sequence, sequence,
+        runs: [{ runId, thread: { threadId: 'main' }, status: pending ? 'WAITING' : 'SUCCEEDED',
+          ...(pending ? { waiting: { key: session.tool ? 'interaction:' + interactionId : 'delivery-ready', deadline: 0 } }
+            : { output: { content: [{ type: 'text', text: session.title + (decisions.get(id) ? ' allowed' : ' denied') }] } }) }],
+        projection: { interactions: session.tool ? { [interactionId]: { id: interactionId, turnId: runId, requestId: 'call-' + id,
+          kind: 'confirmation', status: pending ? 'pending' : 'resolved', call: { name: session.tool, arguments: { report: id } } } } : {} },
+      } } });
+  });
+
+  await page.goto('/work/chat');
+  const history = page.getByRole('navigation', { name: '会话记录' });
+  const open = (name: string) => history.getByRole('button', { name: new RegExp(name) }).click();
+  return { open, writes, errors };
+}
+
+test('distinguishes a pending approval from a turn waiting for an external result', async ({ page }) => {
+  const { open, writes } = await openApprovalHistory(page);
+  await open('Await delivery');
+  await expect(page.getByText('等待外部结果', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '允许一次' })).toHaveCount(0);
+  await open('Review report');
+  await expect(page.getByText('等待审批', { exact: true })).toBeVisible();
+  await expect(page.getByText('允许执行 read_report 吗？')).toBeVisible();
+  await expect(page.getByText('等待外部结果', { exact: true })).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
+test('retries the same approval after reopening its session without changing the other decision', async ({ page }) => {
+  let releaseExport!: () => void;
+  const exportResponse = new Promise<void>(resolve => { releaseExport = resolve; });
+  const { open, writes, errors } = await openApprovalHistory(page, exportResponse);
+  const allow = page.getByRole('button', { name: '允许一次' });
+  const deny = page.getByRole('button', { name: '拒绝', exact: true });
+  await open('Review report');
+  await expect(page.getByText('等待审批', { exact: true })).toBeVisible();
+  await expect(page.getByText('允许执行 read_report 吗？')).toBeVisible();
+  await allow.click();
+  await expect(page.getByRole('alert')).toHaveText('Approval response unavailable');
+
+  await open('Export summary');
+  await expect(page.getByText('允许执行 export_summary 吗？')).toBeVisible();
+  await expect(page.getByText('允许执行 read_report 吗？')).toHaveCount(0);
+  await deny.dblclick();
+  await expect(deny).toBeDisabled();
+  await open('Review report');
+  await expect(page.getByText('允许执行 read_report 吗？')).toBeVisible();
+  const replied = page.waitForResponse(response => response.url().endsWith('/export/requests') && response.status() === 202);
+  releaseExport();
+  await replied;
+  await expect(page.getByText('Export summary denied')).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByText('允许执行 read_report 吗？')).toBeVisible();
+  await allow.click();
+  await expect(page.getByText('Review report allowed')).toBeVisible();
+  await page.reload();
+  await expect(page.getByText('Review report allowed')).toBeVisible();
+  await expect(allow).toHaveCount(0);
+  await open('Export summary');
+  await expect(page.getByText('Export summary denied')).toBeVisible();
+  await expect(deny).toHaveCount(0);
+  expect(errors).toEqual([]);
+  expect(writes.map(w => [w.session, w.body])).toEqual(['review', 'export', 'review'].map(id => [id, {
+    operation: 'respond', payload: { runId: 'turn-' + id, interactionId: 'confirm-' + id, response: id === 'review' },
+  }]));
+  expect(writes[0].key).toBeTruthy();
+  expect(writes[1].key).toBeTruthy();
+  expect(writes[1].key).not.toBe(writes[0].key);
+  expect(writes[2].key).toBe(writes[0].key);
+});
+
+test('a fresh decision can answer the same interaction after an accepted response is withdrawn', async ({ page }) => {
+  const { open } = await openApprovalHistory(page);
+  const runId = 'turn-export', interactionId = 'confirm-export', key = 'interaction:native';
+  const signals: Record<string, { turnId: string; key: string; signalId: string; status: string }> = {};
+  const requests: string[] = [];
+  let sequence = 1;
+  await page.route(url => url.pathname === '/v1/sessions/export', route => route.fulfill({ json: {
+    id: 'export', tenant: 'default', namespace: 'default', lifecycle: 'active',
+    agentId: 'worker', metadata: { title: 'Export summary' }, resource: { agentVersion: 1 },
+    snapshot: { session: { sessionId: 'export' }, cursor: 'cursor-' + sequence, sequence: String(sequence),
+      runs: [{ runId, thread: { threadId: 'main' }, status: 'PAUSED' }],
+      projection: { signals, interactions: { [interactionId]: {
+        id: interactionId, turnId: runId, requestId: 'native', key, kind: 'confirmation',
+        status: 'pending', call: { name: 'export_summary' },
+      } } },
+    },
+  } }));
+  await page.route('**/v1/sessions/export/requests', route => {
+    const body = route.request().postDataJSON();
+    if (body.operation !== 'respond') return route.fallback();
+    expect(body.payload).toEqual({ runId, interactionId, response: false });
+    const signalId = route.request().headers()['idempotency-key'];
+    requests.push(signalId);
+    signals[signalId] = { turnId: runId, key, signalId, status: 'accepted' };
+    sequence++;
+    return route.fulfill({ status: 202, json: { runId } });
+  });
+  await open('Export summary');
+  const deny = page.getByRole('button', { name: '拒绝', exact: true });
+  await deny.click();
+  await expect(deny).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator('article[data-turn="turn-export"]')).toBeVisible();
+  await expect(page.getByText('等待审批', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '允许一次' })).toHaveCount(0);
+  await expect(deny).toHaveCount(0);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toBeTruthy();
+
+  signals[requests[0]].status = 'withdrawn';
+  sequence++;
+  await page.reload();
+  await expect(page.getByText('允许执行 export_summary 吗？')).toBeVisible();
+  await deny.click();
+  await expect.poll(() => requests.length).toBe(2);
+  expect(requests[1]).not.toBe(requests[0]);
+});

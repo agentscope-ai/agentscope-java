@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createManagedSession, listManagedSessions, normalizeManagedSession, updateManagedSession, type ManagedSessionWire } from './managedSessions';
-import { answerAgentActions, cancelAgentTurn, injectAgentContext, submitAgentTurn } from './agentSessions';
+import { answerAgentActions, cancelAgentTurn, getAgentTurnCapabilities, injectAgentContext, submitAgentTurn } from './agentSessions';
 vi.mock('./auth', () => ({ getToken: () => null }));
 afterEach(() => vi.unstubAllGlobals());
 const resource: ManagedSessionWire = { id: 's', agentId: 'a', environmentId: 'e', lifecycle: 'active', definitionVersion: 'frozen', createdAt: 1, metadata: { metadata: { purpose: 'test' } }, resource: { agentVersion: 2 }, snapshot: { runs: [{ status: 'RUNNING' }] } };
@@ -33,4 +33,20 @@ it('submits Runs, sends typed controls, and authorizes only boolean confirmation
   expect(send.mock.calls.every(call => call[0] === '/v1/sessions/s/requests')).toBe(true);
   expect(JSON.parse(String(send.mock.calls[4][1]?.body))).toEqual({ operation: 'respond', payload: { runId: 'r', interactionId: 'tool', response: true } });
   await expect(answerAgentActions('s', 'r', [{ request_id: 'tool', output: 'invented' }], 'bad')).rejects.toThrow('Only confirmation');
+});
+
+it.each([
+  ['WAITING', 'interaction:call-1', true],
+  ['WAITING', 'interaction-ref:' + 'a'.repeat(64), true],
+  ['WAITING', 'interaction-other:call-1', false],
+  ['WAITING', 'custom-signal', false],
+  ['RUNNING', undefined, false],
+  ['SUCCEEDED', 'interaction:call-1', false],
+] as const)('reports action availability for %s with %s', async (status, key, actionable) => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+    runId: 'r', status, waiting: key ? { key } : null,
+  }))));
+  const capabilities = await getAgentTurnCapabilities('s', 'r');
+  expect(capabilities.available_commands.includes('actions')).toBe(actionable);
+  expect(capabilities.supported_commands.actions === true).toBe(actionable);
 });
