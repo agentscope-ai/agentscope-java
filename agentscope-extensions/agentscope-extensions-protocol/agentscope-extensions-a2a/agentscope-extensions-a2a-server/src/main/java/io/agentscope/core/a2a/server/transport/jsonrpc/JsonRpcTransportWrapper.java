@@ -62,6 +62,7 @@ import org.a2aproject.sdk.jsonrpc.common.wrappers.SubscribeToTaskRequest;
 import org.a2aproject.sdk.server.ServerCallContext;
 import org.a2aproject.sdk.server.auth.UnauthenticatedUser;
 import org.a2aproject.sdk.spec.A2AError;
+import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.InternalError;
 import org.a2aproject.sdk.spec.InvalidParamsError;
 import org.a2aproject.sdk.spec.InvalidRequestError;
@@ -121,7 +122,9 @@ public class JsonRpcTransportWrapper implements TransportWrapper<String, Object>
     }
 
     /**
-     * Do handle for JSON-RPC Request, including streaming and non-streaming request.
+     * Handles A2A 1.0 JSON-RPC and 0.3 message and task requests on the same endpoint.
+     * Legacy methods accept a missing or 0.3 version header. Each response uses the wire format
+     * of its request, including every event in a stream.
      *
      * @param body     JSON-RPC request body string
      * @param headers  JSON-RPC request headers map
@@ -132,16 +135,29 @@ public class JsonRpcTransportWrapper implements TransportWrapper<String, Object>
     @Override
     public Object handleRequest(
             String body, Map<String, String> headers, Map<String, Object> metadata) {
-        ServerCallContext context = buildServerCallContext(headers, metadata);
+        String version = header(headers, A2AHeaders.A2A_VERSION);
+        boolean legacy;
+        Object id = null;
         A2ARequest<?> request;
         try {
             if (body == null || body.isBlank()) {
                 return toJson(new A2AErrorResponse(new JSONParseError("Empty request body")));
             }
-            if (!JsonParser.parseString(body).isJsonObject()) {
+            JsonElement envelope = JsonParser.parseString(body);
+            if (!envelope.isJsonObject()) {
                 return toJson(new A2AErrorResponse(new InvalidRequestError()));
             }
-            request = JSONRPCUtils.parseRequestBody(body, null);
+            var object = envelope.getAsJsonObject();
+            JsonElement rawId = object.get("id");
+            id = requestId(rawId);
+            legacy = LegacyJsonRpc.matches(object.get("method"));
+            if (legacy && rawId != null && !rawId.isJsonNull() && id == null) {
+                return toJson(new A2AErrorResponse(new InvalidRequestError()));
+            }
+            request =
+                    legacy
+                            ? LegacyJsonRpc.decode(body, version, id)
+                            : JSONRPCUtils.parseRequestBody(body, null);
         } catch (InvalidParamsJsonMappingException e) {
             return toJson(
                     new A2AErrorResponse(
@@ -156,7 +172,6 @@ public class JsonRpcTransportWrapper implements TransportWrapper<String, Object>
                             e.getId(), new InvalidRequestError(null, e.getMessage(), null)));
         } catch (JsonMappingException e) {
             // Thrown for an invalid request id, and for some invalid params, without the id.
-            Object id = requestId(body);
             return toJson(
                     null == id
                             ? new A2AErrorResponse(
@@ -166,10 +181,17 @@ public class JsonRpcTransportWrapper implements TransportWrapper<String, Object>
         } catch (JsonSyntaxException | JsonProcessingException e) {
             log.error("JSON parsing error: ", e);
             return toJson(new A2AErrorResponse(new JSONParseError(e.getMessage())));
+        } catch (A2AError e) {
+            return toJson(new A2AErrorResponse(id, e));
         } catch (RuntimeException e) {
             log.error("Failed to parse JSON-RPC request:", e);
             return toJson(new A2AErrorResponse(new InternalError(INTERNAL_ERROR_MESSAGE)));
         }
+        // Legacy requests have already been validated and converted. Run the same 1.0
+        // capability, extension and task access checks, retaining the original HTTP headers.
+        ServerCallContext context =
+                buildServerCallContext(
+                        headers, legacy ? AgentInterface.CURRENT_PROTOCOL_VERSION : version);
         boolean streaming = !(request instanceof NonStreamingJSONRPCRequest);
         context.getState().put(JSONRPCContextKeys.METHOD_NAME_KEY, request.getMethod());
         context.getState().put(A2aServerConstants.ContextKeys.IS_STREAM_KEY, streaming);
@@ -177,49 +199,45 @@ public class JsonRpcTransportWrapper implements TransportWrapper<String, Object>
             if (streaming) {
                 Flux<String> result =
                         handleStreamRequest(request, context)
-                                .<String>handle(JsonRpcTransportWrapper::toJsonOrEnd);
+                                .<String>handle(
+                                        (response, sink) -> toJsonOrEnd(response, sink, legacy));
                 log.info("Handling streaming request, returning SSE Flux");
                 return result;
             }
             String result =
                     toJson(
                             handleNonStreamRequest(
-                                    (NonStreamingJSONRPCRequest<?>) request, context));
+                                    (NonStreamingJSONRPCRequest<?>) request, context),
+                            legacy);
             log.info("Handling non-streaming request, returning JSON response");
             return result;
         } catch (A2AError e) {
-            return toJson(new A2AErrorResponse(request.getId(), e));
+            return toJson(new A2AErrorResponse(request.getId(), e), legacy);
         } catch (Throwable t) {
             log.error("Handle JSON-RPC request error:", t);
             return toJson(
                     new A2AErrorResponse(
-                            request.getId(), new InternalError(INTERNAL_ERROR_MESSAGE)));
+                            request.getId(), new InternalError(INTERNAL_ERROR_MESSAGE)),
+                    legacy);
         }
     }
 
-    /**
-     * The id of a request, read as the SDK does, or {@code null} if the request has no valid id.
-     */
-    private static Object requestId(String body) {
-        try {
-            JsonElement id = JsonParser.parseString(body).getAsJsonObject().get("id");
-            if (null == id || !id.isJsonPrimitive()) {
-                return null;
-            }
-            try {
-                return id.getAsInt();
-            } catch (UnsupportedOperationException | NumberFormatException e) {
-                return id.getAsString();
-            }
-        } catch (RuntimeException e) {
+    /** Preserve string IDs, including leading zeros, even when decoding fails. */
+    private static Object requestId(JsonElement id) {
+        if (id == null || !id.isJsonPrimitive() || id.getAsJsonPrimitive().isBoolean()) {
             return null;
         }
+        return id.getAsJsonPrimitive().isNumber() ? id.getAsNumber() : id.getAsString();
     }
 
     /** Writes {@code response}, or an internal error for the same request if that fails. */
     private static String toJson(A2AResponse<?> response) {
+        return toJson(response, false);
+    }
+
+    private static String toJson(A2AResponse<?> response, boolean legacy) {
         try {
-            return write(response);
+            return write(response, legacy);
         } catch (RuntimeException e) {
             return serializationError(response, e);
         }
@@ -229,9 +247,10 @@ public class JsonRpcTransportWrapper implements TransportWrapper<String, Object>
      * Writes a streamed {@code response}. If that fails, ends the stream with an internal error for
      * the same request and cancels the subscription to the remaining responses.
      */
-    private static void toJsonOrEnd(A2AResponse<?> response, SynchronousSink<String> sink) {
+    private static void toJsonOrEnd(
+            A2AResponse<?> response, SynchronousSink<String> sink, boolean legacy) {
         try {
-            sink.next(write(response));
+            sink.next(write(response, legacy));
         } catch (RuntimeException e) {
             sink.next(serializationError(response, e));
             sink.complete();
@@ -245,7 +264,10 @@ public class JsonRpcTransportWrapper implements TransportWrapper<String, Object>
                 response.getId(), new InternalError("Failed to serialize JSON-RPC response"));
     }
 
-    private static String write(A2AResponse<?> response) {
+    private static String write(A2AResponse<?> response, boolean legacy) {
+        if (legacy) {
+            return LegacyJsonRpc.write(response);
+        }
         if (response.getError() != null) {
             return JSONRPCUtils.toJsonRPCErrorResponse(response.getId(), response.getError());
         }
@@ -276,16 +298,11 @@ public class JsonRpcTransportWrapper implements TransportWrapper<String, Object>
                 "Unknown response type: " + response.getClass().getName());
     }
 
-    private ServerCallContext buildServerCallContext(
-            Map<String, String> headers, Map<String, Object> metadata) {
+    private ServerCallContext buildServerCallContext(Map<String, String> headers, String version) {
         Map<String, Object> state = new HashMap<>();
         state.put(JSONRPCContextKeys.HEADERS_KEY, headers);
         // TODO add user when support authenticate
-        return new ServerCallContext(
-                UnauthenticatedUser.INSTANCE,
-                state,
-                new HashSet<>(),
-                header(headers, A2AHeaders.A2A_VERSION));
+        return new ServerCallContext(UnauthenticatedUser.INSTANCE, state, new HashSet<>(), version);
     }
 
     private static String header(Map<String, String> headers, String name) {
@@ -312,7 +329,8 @@ public class JsonRpcTransportWrapper implements TransportWrapper<String, Object>
         Object requestId = request.getId();
         return applyStreamingBackpressureBuffer(
                         Flux.from(FlowAdapters.toPublisher(publisher)), method, requestId)
-                .delaySubscription(Duration.ofMillis(10));
+                .delaySubscription(Duration.ofMillis(10))
+                .doOnCancel(context::invokeEventConsumerCancelCallback);
     }
 
     private Flux<? extends A2AResponse<?>> applyStreamingBackpressureBuffer(

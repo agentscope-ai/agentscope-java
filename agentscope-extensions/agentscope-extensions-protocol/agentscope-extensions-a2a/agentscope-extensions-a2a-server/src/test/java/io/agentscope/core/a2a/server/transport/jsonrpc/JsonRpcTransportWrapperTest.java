@@ -59,9 +59,13 @@ import org.a2aproject.sdk.jsonrpc.common.wrappers.SendStreamingMessageRequest;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SendStreamingMessageResponse;
 import org.a2aproject.sdk.jsonrpc.common.wrappers.SubscribeToTaskRequest;
 import org.a2aproject.sdk.server.ServerCallContext;
+import org.a2aproject.sdk.spec.A2AErrorCodes;
 import org.a2aproject.sdk.spec.AgentCapabilities;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
+import org.a2aproject.sdk.spec.DataPart;
+import org.a2aproject.sdk.spec.FilePart;
+import org.a2aproject.sdk.spec.FileWithUri;
 import org.a2aproject.sdk.spec.InternalError;
 import org.a2aproject.sdk.spec.InvalidParamsError;
 import org.a2aproject.sdk.spec.InvalidRequestError;
@@ -74,6 +78,7 @@ import org.a2aproject.sdk.spec.TaskNotFoundError;
 import org.a2aproject.sdk.spec.TaskPushNotificationConfig;
 import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatus;
+import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
 import org.a2aproject.sdk.spec.TransportProtocol;
 import org.a2aproject.sdk.spec.UnsupportedOperationError;
 import org.a2aproject.sdk.transport.jsonrpc.context.JSONRPCContextKeys;
@@ -466,6 +471,181 @@ class JsonRpcTransportWrapperTest {
     }
 
     @Nested
+    @DisplayName("A2A 0.3 JSON-RPC")
+    class LegacyTests {
+
+        @Test
+        void queryPreservesHeadersAndUsesTheLegacyTaskShape() {
+            var context = ArgumentCaptor.forClass(ServerCallContext.class);
+            var params = ArgumentCaptor.forClass(GetTaskRequest.class);
+            when(jsonRpcHandler.onGetTask(params.capture(), context.capture()))
+                    .thenReturn(new GetTaskResponse("1", TASK));
+            var headers = Map.of("a2a-version", "0.3.1", "X-Request-Id", "trace");
+            Object result =
+                    transportWrapper.handleRequest(
+                            request("tasks/get", "{\"id\":\"task123\",\"historyLength\":2}"),
+                            headers,
+                            Map.of());
+
+            assertEquals("task123", params.getValue().getParams().id());
+            assertEquals(2, params.getValue().getParams().historyLength());
+            assertEquals(
+                    headers, context.getValue().getState().get(JSONRPCContextKeys.HEADERS_KEY));
+            assertFalse(
+                    context.getValue()
+                            .getState()
+                            .containsKey(ServerCallContext.STRICT_CONTEXT_VALIDATION_KEY));
+            JsonNode task = assertResult(result);
+            assertEquals("task", task.path("kind").asText());
+            assertEquals("working", task.at("/status/state").asText());
+        }
+
+        @Test
+        void convertsBlockingOptionsDataAndMetadata() {
+            var request = ArgumentCaptor.forClass(SendMessageRequest.class);
+            when(jsonRpcHandler.onMessageSend(request.capture(), any()))
+                    .thenReturn(new SendMessageResponse("1", A2A.toAgentMessage("ok")));
+            String params =
+                    """
+                    {"message":{"kind":"message","role":"user","messageId":"m","contextId":"c",
+                    "parts":[{"kind":"data","data":{"field":"value"}},
+                    {"kind":"file","file":{"uri":"https://example.org/test","mimeType":"text/plain","name":"test"}}],
+                    "metadata":{"source":"user"}},"configuration":{"blocking":false,"historyLength":3},
+                    "metadata":{"source":"request"}}
+                    """;
+            var output =
+                    assertResult(
+                            transportWrapper.handleRequest(
+                                    request("message/send", params), Map.of(), Map.of()));
+            assertEquals("message", output.path("kind").asText());
+            assertEquals("agent", output.path("role").asText());
+            var converted = request.getValue().getParams();
+            assertTrue(converted.configuration().returnImmediately());
+            assertEquals(3, converted.configuration().historyLength());
+            assertEquals("request", converted.metadata().get("source"));
+            assertEquals("user", converted.message().metadata().get("source"));
+            assertEquals("c", converted.message().contextId());
+            assertEquals(
+                    Map.of("field", "value"),
+                    assertInstanceOf(DataPart.class, converted.message().parts().get(0)).data());
+            FilePart file = assertInstanceOf(FilePart.class, converted.message().parts().get(1));
+            assertEquals(
+                    "https://example.org/test",
+                    assertInstanceOf(FileWithUri.class, file.file()).uri());
+        }
+
+        @Test
+        void resubscribeEndsTheStreamForInputRequiredWithoutCompletingTheTask() {
+            var status =
+                    new TaskStatusUpdateEvent(
+                            "task123",
+                            new TaskStatus(TaskState.TASK_STATE_INPUT_REQUIRED),
+                            "context456",
+                            Map.of());
+            var request = ArgumentCaptor.forClass(SubscribeToTaskRequest.class);
+            when(jsonRpcHandler.onSubscribeToTask(request.capture(), any()))
+                    .thenReturn(
+                            burstPublisher(List.of(new SendStreamingMessageResponse("1", status))));
+            Object stream =
+                    transportWrapper.handleRequest(
+                            request("tasks/resubscribe", "{\"id\":\"task123\"}"),
+                            Map.of(),
+                            Map.of());
+            StepVerifier.create(assertInstanceOf(Flux.class, stream))
+                    .assertNext(
+                            json -> {
+                                JsonNode event = assertResult(json);
+                                assertEquals("status-update", event.path("kind").asText());
+                                assertEquals("input-required", event.at("/status/state").asText());
+                                assertTrue(event.path("final").asBoolean());
+                            })
+                    .expectComplete()
+                    .verify(Duration.ofSeconds(5));
+            assertEquals("task123", request.getValue().getParams().id());
+        }
+
+        @Test
+        void earlyStreamCancellationStopsTheSdkConsumer() {
+            var cancelled = new AtomicBoolean();
+            when(jsonRpcHandler.onSubscribeToTask(any(), any()))
+                    .thenAnswer(
+                            call -> {
+                                ServerCallContext context = call.getArgument(1);
+                                context.setEventConsumerCancelCallback(() -> cancelled.set(true));
+                                return streamingResponses();
+                            });
+            Object result =
+                    transportWrapper.handleRequest(
+                            request("tasks/resubscribe", "{\"id\":\"task123\"}"),
+                            Map.of(),
+                            Map.of());
+            StepVerifier.create(assertInstanceOf(Flux.class, result))
+                    .thenCancel()
+                    .verify(Duration.ofSeconds(5));
+            assertTrue(cancelled.get());
+        }
+
+        @Test
+        void rejectsInvalidParamsBeforeDispatchAndPreservesTheStringId() {
+            for (String method :
+                    List.of(
+                            "tasks/get",
+                            "tasks/cancel",
+                            "tasks/resubscribe",
+                            "message/send",
+                            "message/stream")) {
+                String body =
+                        """
+                        {"jsonrpc":"2.0","id":"007","method":"%s"}
+                        """
+                                .formatted(method);
+                Object result = transportWrapper.handleRequest(body, Map.of(), Map.of());
+                assertEquals(new InvalidParamsError().getCode(), errorCode(result));
+                assertEquals("007", readJson(result).path("id").textValue());
+            }
+            verifyNoInteractions(jsonRpcHandler);
+        }
+
+        @Test
+        void preservesNumericIdsOnLegacyErrorsAndRejectsBooleanIds() {
+            String body =
+                    """
+                    {"jsonrpc":"2.0","id":4294967297,"method":"tasks/get","params":{"id":"absent"}}
+                    """;
+            when(jsonRpcHandler.onGetTask(any(), any()))
+                    .thenAnswer(
+                            call -> {
+                                GetTaskRequest request = call.getArgument(0);
+                                return new GetTaskResponse(
+                                        request.getId(), new TaskNotFoundError());
+                            });
+            var response = readJson(transportWrapper.handleRequest(body, Map.of(), Map.of()));
+            assertTrue(response.path("id").isIntegralNumber());
+            assertEquals(4294967297L, response.path("id").longValue());
+            assertEquals(new TaskNotFoundError().getCode(), response.at("/error/code").intValue());
+
+            var invalid =
+                    transportWrapper.handleRequest(
+                            body.replace("4294967297", "true"), Map.of(), Map.of());
+            assertEquals(new InvalidRequestError().getCode(), errorCode(invalid));
+            assertFalse(readJson(invalid).hasNonNull("id"));
+            verify(jsonRpcHandler).onGetTask(any(), any());
+        }
+
+        @Test
+        void rejectsMismatchedVersionBeforeDispatch() {
+            String body = request("tasks/get", "{\"id\":\"task123\"}");
+            for (String version : List.of("1.0", "2.0", "0.30", "0.3.x")) {
+                var result =
+                        transportWrapper.handleRequest(
+                                body, Map.of("A2A-Version", version), Map.of());
+                assertEquals(A2AErrorCodes.VERSION_NOT_SUPPORTED.code(), errorCode(result));
+            }
+            verifyNoInteractions(jsonRpcHandler);
+        }
+    }
+
+    @Nested
     @DisplayName("Error Handling Tests")
     class ErrorHandlingTests {
 
@@ -555,17 +735,6 @@ class JsonRpcTransportWrapperTest {
 
             assertEquals("1", readJson(result).path("id").asText());
             assertEquals(new InvalidParamsError().getCode(), errorCode(result));
-        }
-
-        @Test
-        @DisplayName("Should reject the method names of A2A 0.3")
-        void testHandleLegacyMethodName() throws Exception {
-            String body = request("tasks/get", "{\"id\":\"task123\"}");
-
-            Object result = transportWrapper.handleRequest(body, Map.of(), Map.of());
-
-            assertEquals("1", readJson(result).path("id").asText());
-            assertEquals(new MethodNotFoundError().getCode(), errorCode(result));
         }
 
         @Test

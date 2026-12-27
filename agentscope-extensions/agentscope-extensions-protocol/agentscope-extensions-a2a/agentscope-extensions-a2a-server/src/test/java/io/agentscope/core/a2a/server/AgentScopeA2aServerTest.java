@@ -44,10 +44,13 @@ import io.agentscope.core.a2a.server.transport.jsonrpc.JsonRpcTransportWrapper;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import org.a2aproject.sdk.compat03.json.JsonUtil_v0_3;
+import org.a2aproject.sdk.compat03.spec.AgentCard_v0_3;
 import org.a2aproject.sdk.jsonrpc.common.json.JsonUtil;
 import org.a2aproject.sdk.server.events.InMemoryQueueManager;
 import org.a2aproject.sdk.server.events.MainEventBus;
@@ -59,6 +62,8 @@ import org.a2aproject.sdk.server.tasks.PushNotificationConfigStore;
 import org.a2aproject.sdk.server.tasks.PushNotificationSender;
 import org.a2aproject.sdk.server.tasks.TaskStore;
 import org.a2aproject.sdk.spec.AgentCard;
+import org.a2aproject.sdk.spec.AgentInterface;
+import org.a2aproject.sdk.spec.HTTPAuthSecurityScheme;
 import org.a2aproject.sdk.spec.Task;
 import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatus;
@@ -205,6 +210,106 @@ class AgentScopeA2aServerTest {
             assertEquals(
                     server.getAgentCard(),
                     JsonUtil.fromJson(server.getAgentCardJson(), AgentCard.class));
+        }
+
+        @Test
+        void servesOneCardForBothJsonRpcVersions() throws Exception {
+            String url = "https://public.example/agent";
+            ConfigurableAgentCard config =
+                    new ConfigurableAgentCard.Builder()
+                            .preferredTransport("HTTP+JSON")
+                            .url("https://public.example/rest")
+                            .additionalInterfaces(List.of(new AgentInterface("JSONRPC", url)))
+                            .version("7.4")
+                            .build();
+            AgentScopeA2aServer server =
+                    track(
+                            AgentScopeA2aServer.builder(agentRunner)
+                                    .deploymentProperties(deploymentProperties)
+                                    .agentCard(config)
+                                    .build());
+            String body = server.getAgentCardJson();
+            assertEquals("0.3.0", JsonUtil.fromJson(body, Map.class).get("protocolVersion"));
+            AgentCard_v0_3 legacy = JsonUtil_v0_3.fromJson(body, AgentCard_v0_3.class);
+            assertEquals(url, legacy.url());
+            assertEquals("JSONRPC", legacy.preferredTransport());
+            assertEquals("0.3.0", legacy.protocolVersion());
+            assertEquals("7.4", legacy.version());
+            assertTrue(legacy.capabilities().streaming());
+
+            AgentCard current = JsonUtil.fromJson(body, AgentCard.class);
+            assertEquals(server.getAgentCard(), current);
+            assertEquals(
+                    List.of(
+                            new AgentInterface("HTTP+JSON", "https://public.example/rest"),
+                            new AgentInterface("JSONRPC", url)),
+                    current.supportedInterfaces());
+        }
+
+        @Test
+        void doesNotPublishLegacyUrlForAProtectedCard() throws Exception {
+            ConfigurableAgentCard config =
+                    new ConfigurableAgentCard.Builder()
+                            .securitySchemes(
+                                    Map.of(
+                                            "auth",
+                                            new HTTPAuthSecurityScheme(null, "bearer", null)))
+                            .security(List.of(Map.of("auth", List.of())))
+                            .build();
+            AgentScopeA2aServer server =
+                    track(
+                            AgentScopeA2aServer.builder(agentRunner)
+                                    .deploymentProperties(deploymentProperties)
+                                    .agentCard(config)
+                                    .build());
+            assertNull(server.getAgentCard().url());
+            assertEquals(JsonUtil.toJson(server.getAgentCard()), server.getAgentCardJson());
+        }
+
+        @Test
+        void doesNotPublishTenantOrOtherBindingsAsLegacyJsonRpc() throws Exception {
+            ConfigurableAgentCard config =
+                    new ConfigurableAgentCard.Builder()
+                            .additionalInterfaces(
+                                    List.of(
+                                            new AgentInterface(
+                                                    "HTTP+JSON", "https://public.example/rest"),
+                                            new AgentInterface(
+                                                    "JSONRPC",
+                                                    "https://public.example/future",
+                                                    null,
+                                                    "2.0"),
+                                            new AgentInterface(
+                                                    "JSONRPC",
+                                                    "https://public.example/rpc",
+                                                    "tenant")))
+                            .build();
+            AgentScopeA2aServer server =
+                    track(
+                            AgentScopeA2aServer.builder(agentRunner)
+                                    .deploymentProperties(deploymentProperties)
+                                    .agentCard(config)
+                                    .build());
+            assertNull(server.getAgentCard().url());
+            assertEquals(JsonUtil.toJson(server.getAgentCard()), server.getAgentCardJson());
+        }
+
+        @Test
+        void doesNotPublishLegacyUrlWithoutTheJsonRpcTransport() throws Exception {
+            ConfigurableAgentCard config =
+                    new ConfigurableAgentCard.Builder()
+                            .preferredTransport("JSONRPC")
+                            .url("https://public.example/agent")
+                            .build();
+            AgentScopeA2aServer server =
+                    track(
+                            AgentScopeA2aServer.builder(agentRunner)
+                                    .withTransport(
+                                            TransportProperties.builder("MOCK_SUCCESS").build())
+                                    .agentCard(config)
+                                    .build());
+            assertNull(server.getAgentCard().url());
+            assertEquals(JsonUtil.toJson(server.getAgentCard()), server.getAgentCardJson());
         }
 
         @Test

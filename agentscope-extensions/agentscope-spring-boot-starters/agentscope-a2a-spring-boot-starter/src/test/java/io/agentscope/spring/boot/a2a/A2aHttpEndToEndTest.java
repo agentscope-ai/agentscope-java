@@ -58,6 +58,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.a2aproject.sdk.A2A;
 import org.a2aproject.sdk.client.Client;
@@ -65,10 +66,30 @@ import org.a2aproject.sdk.client.TaskUpdateEvent;
 import org.a2aproject.sdk.client.config.ClientConfig;
 import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransport;
 import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransportConfig;
+import org.a2aproject.sdk.compat03.A2A_v0_3;
+import org.a2aproject.sdk.compat03.client.ClientEvent_v0_3;
+import org.a2aproject.sdk.compat03.client.Client_v0_3;
+import org.a2aproject.sdk.compat03.client.MessageEvent_v0_3;
+import org.a2aproject.sdk.compat03.client.TaskUpdateEvent_v0_3;
+import org.a2aproject.sdk.compat03.client.config.ClientConfig_v0_3;
+import org.a2aproject.sdk.compat03.client.transport.jsonrpc.JSONRPCTransportConfig_v0_3;
+import org.a2aproject.sdk.compat03.client.transport.jsonrpc.JSONRPCTransport_v0_3;
+import org.a2aproject.sdk.compat03.spec.A2AErrorCodes_v0_3;
+import org.a2aproject.sdk.compat03.spec.AgentCard_v0_3;
+import org.a2aproject.sdk.compat03.spec.Message_v0_3;
+import org.a2aproject.sdk.compat03.spec.TaskArtifactUpdateEvent_v0_3;
+import org.a2aproject.sdk.compat03.spec.TaskIdParams_v0_3;
+import org.a2aproject.sdk.compat03.spec.TaskQueryParams_v0_3;
+import org.a2aproject.sdk.compat03.spec.TaskState_v0_3;
+import org.a2aproject.sdk.compat03.spec.TaskStatusUpdateEvent_v0_3;
+import org.a2aproject.sdk.compat03.spec.Task_v0_3;
+import org.a2aproject.sdk.compat03.spec.TextPart_v0_3;
 import org.a2aproject.sdk.spec.A2AErrorCodes;
 import org.a2aproject.sdk.spec.AgentCard;
 import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.TaskNotFoundError;
+import org.a2aproject.sdk.spec.TaskQueryParams;
+import org.a2aproject.sdk.spec.TaskState;
 import org.a2aproject.sdk.spec.TaskStatusUpdateEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -197,8 +218,131 @@ class A2aHttpEndToEndTest {
     }
 
     @Test
+    void legacySdkDiscoversTheCardAndSendsABlockingMessage() {
+        runner.script(messages -> reply("最终答复", "streamed reply"));
+        AgentCard_v0_3 card = A2A_v0_3.getAgentCard(BASE_URL);
+        assertThat(card.name()).isEqualTo(ScriptedAgentRunner.NAME);
+        assertThat(card.url()).contains(HOST + ":" + PORT);
+        assertThat(card.preferredTransport()).isEqualTo("JSONRPC");
+        assertThat(card.protocolVersion()).startsWith("0.3");
+        assertThat(card.capabilities().streaming()).isTrue();
+        assertThat(card.skills().get(0).name()).isEqualTo("翻译");
+
+        Client_v0_3 client = legacyClient(card, false);
+        List<ClientEvent_v0_3> events = new ArrayList<>();
+        try {
+            client.sendMessage(
+                    A2A_v0_3.toUserMessage("你好"),
+                    List.of((event, ignored) -> events.add(event)),
+                    null);
+        } finally {
+            client.close();
+        }
+
+        assertThat(runner.requests()).hasSize(1);
+        assertThat(texts(runner.requests().get(0))).containsExactly("你好");
+        assertThat(events)
+                .singleElement()
+                .isInstanceOfSatisfying(
+                        MessageEvent_v0_3.class,
+                        event -> {
+                            Message_v0_3 message = event.getMessage();
+                            assertThat(message.role()).isEqualTo(Message_v0_3.Role.AGENT);
+                            assertThat(message.parts())
+                                    .singleElement()
+                                    .isInstanceOfSatisfying(
+                                            TextPart_v0_3.class,
+                                            part -> assertThat(part.text()).isEqualTo("最终答复"));
+                        });
+    }
+
+    @Test
+    void legacySdkStreamsArtifactsAndCurrentSdkCanQueryTheSameTask() throws Exception {
+        runner.script(messages -> reply("final reply", "Hello, ", "world"));
+        List<TaskArtifactUpdateEvent_v0_3> chunks = new CopyOnWriteArrayList<>();
+        Client_v0_3 legacy = legacyClient(A2A_v0_3.getAgentCard(BASE_URL), true);
+        try (Client current =
+                Client.builder(cardResolver().getAgentCard("remote"))
+                        .withTransport(JSONRPCTransport.class, new JSONRPCTransportConfig())
+                        .build()) {
+            Task_v0_3 result =
+                    legacyStream(legacy, chunks::add).get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+
+            assertThat(chunks)
+                    .extracting(chunk -> ((TextPart_v0_3) chunk.artifact().parts().get(0)).text())
+                    .containsExactly("Hello, ", "world");
+            assertThat(result.status().state()).isEqualTo(TaskState_v0_3.COMPLETED);
+            var task = current.getTask(new TaskQueryParams(result.id()));
+            assertThat(task.status().state()).isEqualTo(TaskState.TASK_STATE_COMPLETED);
+            assertThat(task.contextId()).isEqualTo(result.contextId());
+            assertThat(runner.taskIds()).containsExactly(result.id());
+        } finally {
+            legacy.close();
+        }
+    }
+
+    @Test
+    void legacySdkQueriesAndCancelsItsStreamingTask() throws Exception {
+        Sinks.Empty<Void> release = Sinks.empty();
+        runner.script(
+                messages ->
+                        Flux.<AgentEvent>just(
+                                        new TextBlockDeltaEvent("reply-1", "text-1", "started"))
+                                .concatWith(
+                                        Flux.<AgentEvent>never().takeUntilOther(release.asMono())));
+        CompletableFuture<String> started = new CompletableFuture<>();
+        Client_v0_3 client = legacyClient(A2A_v0_3.getAgentCard(BASE_URL), true);
+        try {
+            CompletableFuture<Task_v0_3> end =
+                    legacyStream(client, chunk -> started.complete(chunk.taskId()));
+            String taskId = started.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+            assertThat(runner.taskIds()).containsExactly(taskId);
+            assertThat(client.getTask(new TaskQueryParams_v0_3(taskId)).status().state())
+                    .isEqualTo(TaskState_v0_3.WORKING);
+
+            Task_v0_3 cancelled = client.cancelTask(new TaskIdParams_v0_3(taskId));
+
+            assertThat(cancelled.id()).isEqualTo(taskId);
+            assertThat(cancelled.status().state()).isEqualTo(TaskState_v0_3.CANCELED);
+            assertThat(end.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS).status().state())
+                    .isEqualTo(TaskState_v0_3.CANCELED);
+            assertThat(runner.awaitStop(TIMEOUT)).isTrue();
+            assertThat(runner.stoppedTaskIds()).containsExactly(taskId);
+        } finally {
+            release.tryEmitEmpty();
+            client.close();
+        }
+    }
+
+    @Test
+    void legacyMethodsAcceptOnlyMatchingVersions() throws Exception {
+        String request =
+                """
+                {"jsonrpc":"2.0","id":"legacy-id","method":"tasks/get","params":{"id":"missing"}}
+                """;
+        for (String version : List.of("0.3", "0.3.0", "1.0")) {
+            HttpResponse<byte[]> response = postJsonRpc(request, "application/json", version);
+            assertThat(response.statusCode()).isEqualTo(200);
+            JsonNode body = JSON.readTree(response.body());
+            assertThat(body.path("id").asText()).isEqualTo("legacy-id");
+            assertThat(body.at("/error/code").asInt())
+                    .as("A2A-Version: %s", version)
+                    .isEqualTo(
+                            "1.0".equals(version)
+                                    ? A2AErrorCodes.VERSION_NOT_SUPPORTED.code()
+                                    : A2AErrorCodes_v0_3.TASK_NOT_FOUND_ERROR_CODE);
+        }
+        HttpResponse<byte[]> mismatched =
+                postJsonRpc(request.replace("tasks/get", "GetTask"), "application/json", "0.3");
+        JsonNode body = JSON.readTree(mismatched.body());
+        assertThat(body.path("id").asText()).isEqualTo("legacy-id");
+        assertThat(body.at("/error/code").asInt())
+                .isEqualTo(A2AErrorCodes.VERSION_NOT_SUPPORTED.code());
+    }
+
+    @Test
     void requestWithoutProtocolVersionIsRejected() throws Exception {
-        // A2A 0.3 clients send no A2A-Version header; only A2A 1.0 is supported.
+        // A headerless legacy method is allowed, but GetTask is a 1.0 method.
         HttpRequest request =
                 HttpRequest.newBuilder(URI.create(BASE_URL))
                         .timeout(TIMEOUT)
@@ -539,13 +683,53 @@ class A2aHttpEndToEndTest {
         }
     }
 
+    private static CompletableFuture<Task_v0_3> legacyStream(
+            Client_v0_3 client, Consumer<TaskArtifactUpdateEvent_v0_3> onArtifact) {
+        CompletableFuture<Task_v0_3> end = new CompletableFuture<>();
+        client.sendMessage(
+                A2A_v0_3.toUserMessage("hi"),
+                List.of(
+                        (event, ignored) -> {
+                            if (event instanceof TaskUpdateEvent_v0_3 update) {
+                                if (update.getUpdateEvent()
+                                        instanceof TaskArtifactUpdateEvent_v0_3 artifact) {
+                                    onArtifact.accept(artifact);
+                                } else if (update.getUpdateEvent()
+                                                instanceof TaskStatusUpdateEvent_v0_3 status
+                                        && status.isFinal()) {
+                                    end.complete(update.getTask());
+                                }
+                            }
+                        }),
+                error -> {
+                    if (error != null) {
+                        end.completeExceptionally(error);
+                    } else if (!end.isDone()) {
+                        end.completeExceptionally(
+                                new AssertionError("Stream ended before a final task status"));
+                    }
+                });
+        return end;
+    }
+
+    private static Client_v0_3 legacyClient(AgentCard_v0_3 card, boolean streaming) {
+        return Client_v0_3.builder(card)
+                .withTransport(JSONRPCTransport_v0_3.class, new JSONRPCTransportConfig_v0_3())
+                .clientConfig(ClientConfig_v0_3.builder().setStreaming(streaming).build())
+                .build();
+    }
+
     private static HttpResponse<byte[]> postJsonRpc(String body, String accept) throws Exception {
+        return postJsonRpc(body, accept, "1.0");
+    }
+
+    private static HttpResponse<byte[]> postJsonRpc(String body, String accept, String version)
+            throws Exception {
         HttpRequest.Builder request =
                 HttpRequest.newBuilder(URI.create(BASE_URL))
                         .timeout(TIMEOUT)
                         .header("Content-Type", "application/json")
-                        // Without it, the request is taken for an A2A 0.3 one.
-                        .header("A2A-Version", "1.0")
+                        .header("A2A-Version", version)
                         .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
         if (accept != null) {
             request.header("Accept", accept);

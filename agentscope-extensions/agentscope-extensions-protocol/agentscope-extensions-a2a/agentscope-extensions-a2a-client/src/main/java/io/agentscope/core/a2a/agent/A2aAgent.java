@@ -54,7 +54,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import org.a2aproject.sdk.client.Client;
@@ -64,11 +64,14 @@ import org.a2aproject.sdk.client.config.ClientConfig;
 import org.a2aproject.sdk.client.http.A2AHttpClientFactory;
 import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransport;
 import org.a2aproject.sdk.client.transport.jsonrpc.JSONRPCTransportConfig;
+import org.a2aproject.sdk.client.transport.rest.RestTransport;
+import org.a2aproject.sdk.client.transport.rest.RestTransportConfig;
 import org.a2aproject.sdk.spec.A2AClientException;
 import org.a2aproject.sdk.spec.AgentCard;
-import org.a2aproject.sdk.spec.CancelTaskParams;
+import org.a2aproject.sdk.spec.AgentInterface;
 import org.a2aproject.sdk.spec.Message;
 import org.a2aproject.sdk.spec.Task;
+import org.a2aproject.sdk.spec.TransportProtocol;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
@@ -87,6 +90,9 @@ import reactor.util.context.ContextView;
  * <p>Every call resolves the AgentCard again. If no card is found for the name of this agent, the call fails with an
  * {@link IllegalStateException} that names the agent and the resolver.
  *
+ * <p>Default calls prefer A2A 1.0 and use the compatibility client for 0.3 JSON-RPC
+ * endpoints. Explicit transports require a matching 1.0 interface.
+ *
  * <p>Example Usage:
  * <pre>{@code
  *  // Simple usage.
@@ -94,7 +100,7 @@ import reactor.util.context.ContextView;
  *  A2aAgent a2aAgent = A2aAgent.builder().name("remote-agent-name").agentCard(agentCard).build();
  *
  *  // Auto get AgentCard
- *  AgentCardResolver agentCardResolver = new WellKnownAgentCardResolver("http://127.0.0.1:8080", "/.well-known/agent-card.json", Map.of());
+ *  AgentCardResolver agentCardResolver = WellKnownAgentCardResolver.builder().baseUrl("http://127.0.0.1:8080").build();
  *  A2aAgent a2aAgent = A2aAgent.builder().name("remote-agent-name").agentCardResolver(agentCardResolver).build();
  * }</pre>
  */
@@ -314,11 +320,16 @@ public class A2aAgent extends AgentBase {
                         addToHistory(session, msgs);
                     }
                     // The client is closed however the call ends, also when it is cancelled.
-                    return Mono.using(
-                                    () -> startCall(session),
-                                    call -> execute(call, session, view),
-                                    this::endCall)
-                            .doOnNext(reply -> addToHistory(session, List.of(reply)));
+                    Mono<Msg> request =
+                            Mono.using(
+                                            () -> startCall(session),
+                                            call -> execute(call, session, view),
+                                            this::endCall)
+                                    .doOnNext(reply -> addToHistory(session, List.of(reply)));
+                    // Card discovery and non-streaming SDK calls perform blocking HTTP.
+                    return Schedulers.isInNonBlockingThread()
+                            ? request.subscribeOn(Schedulers.boundedElastic())
+                            : request;
                 });
     }
 
@@ -368,7 +379,7 @@ public class A2aAgent extends AgentBase {
                 this.a2aAgentConfig.clientTransports().isEmpty()
                         ? new StreamTrackingHttpClient(A2AHttpClientFactory.create())
                         : null;
-        Client client = buildA2aClient(agentCard, httpClient);
+        A2aCallClient client = buildA2aClient(agentCard, httpClient);
         LoggerUtil.debug(
                 log, "[{}] A2aAgent build A2a Client with Agent Card: {}.", requestId, agentCard);
         A2aCall call =
@@ -379,6 +390,7 @@ public class A2aAgent extends AgentBase {
                         httpClient,
                         new ClientEventContext(requestId, this),
                         isStreaming(agentCard),
+                        new AtomicBoolean(),
                         new AtomicBoolean());
         runningCalls.put(session, call);
         return call;
@@ -458,13 +470,15 @@ public class A2aAgent extends AgentBase {
 
     private void endCall(A2aCall call) {
         runningCalls.remove(call.session(), call);
-        // The JSON-RPC transport does not close its streams, so a cancelled call would keep
+        // The default transports do not close their streams, so a cancelled call would keep
         // receiving the events of the remote task.
         if (null != call.httpClient()) {
             call.httpClient().cancelStreams();
         }
         Task task = call.eventContext().getTask();
-        if (call.cancelled().get() && null != task) {
+        if (call.cancelled().get()
+                && null != task
+                && call.cancelSent().compareAndSet(false, true)) {
             // Nobody waits for the reply anymore, so stop the remote work too. Off the cancelling
             // thread, as the request blocks; the client is closed once it is done.
             Schedulers.boundedElastic().schedule(() -> cancelAndClose(call, task.id()));
@@ -475,7 +489,7 @@ public class A2aAgent extends AgentBase {
 
     private void cancelAndClose(A2aCall call, String taskId) {
         try {
-            call.client().cancelTask(new CancelTaskParams(taskId), null);
+            call.client().cancelTask(taskId);
             LoggerUtil.debug(
                     log,
                     "[{}] A2aAgent cancelled task {} of a cancelled call.",
@@ -532,13 +546,13 @@ public class A2aAgent extends AgentBase {
     private Mono<Msg> cancelRemoteTask(Session session) {
         A2aCall call = runningCalls.get(session);
         Task task = null == call ? null : call.eventContext().getTask();
-        if (null == task) {
+        if (null == task || !call.cancelSent().compareAndSet(false, true)) {
             return Mono.empty();
         }
         LoggerUtil.debug(log, "[{}] A2aAgent handle interrupt.", call.requestId());
         try {
             String taskId = task.id();
-            call.client().cancelTask(new CancelTaskParams(taskId), null);
+            call.client().cancelTask(taskId);
             return Mono.just(
                     Msg.builder()
                             .content(
@@ -547,6 +561,7 @@ public class A2aAgent extends AgentBase {
                                             .build())
                             .build());
         } catch (A2AClientException e) {
+            call.cancelSent().set(false);
             return Mono.just(
                     Msg.builder()
                             .content(TextBlock.builder().text(e.getMessage()).build())
@@ -583,20 +598,45 @@ public class A2aAgent extends AgentBase {
     }
 
     /**
-     * Builds the client of a call. {@code httpClient} is the HTTP client of the default JSON-RPC
-     * transport, {@code null} when the transports were configured.
+     * Builds the client of a call. Explicit transports replace both defaults and supply their
+     * own HTTP clients. By default the SDK uses card order, or registration order when the
+     * caller sets useClientPreference.
      */
-    private Client buildA2aClient(AgentCard agentCard, StreamTrackingHttpClient httpClient) {
-        ClientBuilder builder = Client.builder(agentCard);
+    private A2aCallClient buildA2aClient(AgentCard agentCard, StreamTrackingHttpClient httpClient) {
+        // The 1.0 SDK selects the first interface for each binding, regardless of version.
+        // Filter before building the client so a mixed card never sends 1.0 to a 0.3 URL.
+        List<AgentInterface> current =
+                agentCard.supportedInterfaces().stream()
+                        .filter(endpoint -> endpoint.protocolVersion().matches("1\\.0(\\.[0-9]+)?"))
+                        .filter(endpoint -> !endpoint.url().isBlank())
+                        .toList();
+        String rpc = TransportProtocol.JSONRPC.asString();
+        String rest = TransportProtocol.HTTP_JSON.asString();
+        if (httpClient != null
+                && current.stream()
+                        .map(AgentInterface::protocolBinding)
+                        .noneMatch(binding -> rpc.equals(binding) || rest.equals(binding))) {
+            return LegacyCallClient.create(agentCard, a2aAgentConfig.clientConfig(), httpClient);
+        }
+        if (current.isEmpty()) {
+            throw new A2AClientException(
+                    "Custom A2A transports require a compatible 1.0 interface in the AgentCard.");
+        }
+        AgentCard selected =
+                current.size() == agentCard.supportedInterfaces().size()
+                        ? agentCard
+                        : AgentCard.builder(agentCard).supportedInterfaces(current).build();
+        ClientBuilder builder = Client.builder(selected);
         if (null != httpClient) {
-            // Default Add The Basic JSON-RPC Transport
             builder.withTransport(JSONRPCTransport.class, new JSONRPCTransportConfig(httpClient));
+            builder.withTransport(RestTransport.class, new RestTransportConfig(httpClient));
         } else {
             this.a2aAgentConfig.clientTransports().forEach(builder::withTransport);
         }
         builder.clientConfig(this.a2aAgentConfig.clientConfig());
         Client client = builder.build();
-        return null == clientReplacer ? client : clientReplacer.apply(client);
+        return new A2aCallClient.Current(
+                null == clientReplacer ? client : clientReplacer.apply(client));
     }
 
     private Mono<Msg> doExecute(A2aCall call, Message message) {
@@ -604,11 +644,11 @@ public class A2aAgent extends AgentBase {
                 sink -> {
                     String requestId = call.requestId();
                     ClientEventContext eventContext = call.eventContext();
-                    Client client = call.client();
+                    A2aCallClient client = call.client();
                     eventContext.setSink(sink);
                     sink.onCancel(() -> call.cancelled().set(true));
-                    BiConsumer<ClientEvent, AgentCard> a2aEventConsumer =
-                            (event, agentCard) -> {
+                    Consumer<ClientEvent> a2aEventConsumer =
+                            event -> {
                                 if (call.cancelled().get()) {
                                     // Events still in flight when the call was cancelled.
                                     return;
@@ -623,7 +663,7 @@ public class A2aAgent extends AgentBase {
                             };
                     client.sendMessage(
                             message,
-                            List.of(a2aEventConsumer),
+                            a2aEventConsumer,
                             err -> {
                                 if (err == null) {
                                     if (eventContext.isTerminalDelivered()) {
@@ -673,11 +713,12 @@ public class A2aAgent extends AgentBase {
     private record A2aCall(
             String requestId,
             Session session,
-            Client client,
+            A2aCallClient client,
             StreamTrackingHttpClient httpClient,
             ClientEventContext eventContext,
             boolean streaming,
-            AtomicBoolean cancelled) {}
+            AtomicBoolean cancelled,
+            AtomicBoolean cancelSent) {}
 
     /** A session of the agent. */
     private record Session(String userId, String sessionId) {}

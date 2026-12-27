@@ -18,17 +18,25 @@ package io.agentscope.core.a2a.agent.card;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
-import static org.mockito.Mockito.mock;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
-import org.a2aproject.sdk.A2A;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.a2aproject.sdk.spec.A2AClientJSONError;
+import org.a2aproject.sdk.spec.APIKeySecurityScheme;
 import org.a2aproject.sdk.spec.AgentCard;
+import org.a2aproject.sdk.spec.AgentInterface;
+import org.a2aproject.sdk.spec.HTTPAuthSecurityScheme;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.mockito.MockedStatic;
-import org.mockito.Mockito;
 
 /**
  * Unit tests for WellKnownAgentCardResolver.
@@ -173,23 +181,139 @@ class WellKnownAgentCardResolverTest {
         assertEquals(authHeaders, actualAuthHeaders);
     }
 
+    private static final String CARD =
+            """
+            {
+              "name":"fixture","description":"Remote agent","version":"2.0",
+              "defaultInputModes":["text"],"defaultOutputModes":["text"],"skills":[],
+              "capabilities":{"streaming":true}, %s
+            }
+            """;
+
     @Test
-    @DisplayName("Should get AgentCard from Remote server")
-    void testGetAgentCardFromRemoteServer() throws Exception {
-        try (MockedStatic<A2A> mockedA2A = Mockito.mockStatic(A2A.class)) {
-            AgentCard mockAgentCard = mock(AgentCard.class);
-            mockedA2A
-                    .when(
-                            () ->
-                                    A2A.getAgentCard(
-                                            "http://example.com",
-                                            "/.well-known/agent-card.json",
-                                            Map.of()))
-                    .thenReturn(mockAgentCard);
-            WellKnownAgentCardResolver resolver =
-                    WellKnownAgentCardResolver.builder().baseUrl("http://example.com").build();
-            AgentCard actual = resolver.getAgentCard("agentName");
-            assertSame(mockAgentCard, actual);
+    void resolvesLegacyEndpointsFromASingleAuthenticatedRequest() throws IOException {
+        AgentCard card =
+                resolve(
+                        CARD.formatted(
+                                """
+                                "protocolVersion":"0.3.0","url":"https://example.com/rest",
+                                "preferredTransport":"HTTP+JSON",
+                                "additionalInterfaces":[{"transport":"JSONRPC","url":"https://example.com/rpc"}]
+                                """));
+
+        assertEquals("Remote agent", card.description());
+        assertEquals("2.0", card.version());
+        assertTrue(card.capabilities().streaming());
+        assertEquals(
+                List.of(
+                        new AgentInterface("HTTP+JSON", "https://example.com/rest", null, "0.3.0"),
+                        new AgentInterface("JSONRPC", "https://example.com/rpc", null, "0.3.0")),
+                card.supportedInterfaces());
+    }
+
+    @Test
+    void preservesLegacySecurityDeclarations() throws IOException {
+        AgentCard card =
+                resolve(
+                        CARD.formatted(
+                                """
+                                "protocolVersion":"0.3","url":"https://example.com/rpc",
+                                "securitySchemes":{
+                                  "api":{"type":"apiKey","in":"header","name":"X-Key"},
+                                  "auth":{"type":"http","scheme":"bearer"}
+                                },
+                                "security":[{"api":[],"auth":["read"]}]
+                                """));
+        assertEquals("0.3", card.supportedInterfaces().get(0).protocolVersion());
+        assertEquals(
+                new APIKeySecurityScheme(APIKeySecurityScheme.Location.HEADER, "X-Key", null),
+                card.securitySchemes().get("api"));
+        assertEquals(
+                new HTTPAuthSecurityScheme(null, "bearer", null),
+                card.securitySchemes().get("auth"));
+        assertEquals(
+                Map.of("api", List.of(), "auth", List.of("read")),
+                card.securityRequirements().get(0).schemes());
+    }
+
+    @Test
+    void appliesLegacyDefaultsOnlyToAValidLegacyCard() throws IOException {
+        AgentCard card =
+                resolve(
+                        CARD.formatted(
+                                """
+                                "url":"https://example.com/rpc"
+                                """));
+        assertEquals(
+                List.of(new AgentInterface("JSONRPC", "https://example.com/rpc", null, "0.3.0")),
+                card.supportedInterfaces());
+        assertThrows(
+                A2AClientJSONError.class,
+                () ->
+                        resolve(
+                                """
+                                {"url":"https://example.com/rpc","capabilities":{}}
+                                """));
+    }
+
+    @Test
+    void rejectsUnsupportedProtocolVersionsBeforeCallingTheEndpoint() {
+        assertThrows(
+                A2AClientJSONError.class,
+                () ->
+                        resolve(
+                                CARD.formatted(
+                                        """
+                                        "protocolVersion":"0.2.0","url":"https://example.com/rpc"
+                                        """)));
+    }
+
+    @Test
+    void preservesModernInterfacesWhenTheCardAlsoContainsLegacyFields() throws IOException {
+        AgentCard card =
+                resolve(
+                        CARD.formatted(
+                                """
+                                "protocolVersion":"0.3.0","url":"https://example.com/legacy",
+                                "supportedInterfaces":[
+                                  {"protocolBinding":"JSONRPC","url":"https://example.com/v1","protocolVersion":"1.0"}
+                                ]
+                                """));
+        assertEquals(
+                List.of(new AgentInterface("JSONRPC", "https://example.com/v1", null, "1.0")),
+                card.supportedInterfaces());
+    }
+
+    private AgentCard resolve(String body) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        AtomicInteger requests = new AtomicInteger();
+        server.createContext(
+                "/custom/card",
+                exchange -> {
+                    try (exchange) {
+                        requests.incrementAndGet();
+                        if (!"Bearer fixture"
+                                .equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                            exchange.sendResponseHeaders(401, -1);
+                            return;
+                        }
+                        byte[] json = body.getBytes(StandardCharsets.UTF_8);
+                        exchange.getResponseHeaders().set("Content-Type", "application/json");
+                        exchange.sendResponseHeaders(200, json.length);
+                        exchange.getResponseBody().write(json);
+                    }
+                });
+        server.start();
+        try {
+            return WellKnownAgentCardResolver.builder()
+                    .baseUrl("http://127.0.0.1:" + server.getAddress().getPort())
+                    .relativeCardPath("/custom/card")
+                    .authHeaders(Map.of("Authorization", "Bearer fixture"))
+                    .build()
+                    .getAgentCard("fixture");
+        } finally {
+            server.stop(0);
+            assertEquals(1, requests.get());
         }
     }
 
