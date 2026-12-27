@@ -31,22 +31,18 @@ import org.junit.jupiter.api.Test;
 @DisplayName("GenerateOptions Tests")
 class GenerateOptionsTest {
     @Test
-    void repeatedHeaderUsesLatestSpellingAndValue() {
+    void headerOrderTracksLastAssignmentWithoutHidingConflictingValues() {
         var headers = new java.util.LinkedHashMap<String, String>();
-        headers.put("HTTP-Referer", "initial");
-        headers.put("http-referer", "replacement");
-        assertEquals(
-                Map.of("http-referer", "replacement"),
-                GenerateOptions.builder()
-                        .additionalHeaders(headers)
-                        .build()
-                        .getAdditionalHeaders());
+        headers.put("X-Title", "first");
+        headers.put("x-title", "second");
         var options =
                 GenerateOptions.builder()
-                        .additionalHeader("X-Title", "old")
-                        .additionalHeader("x-title", "new")
+                        .additionalHeaders(headers)
+                        .additionalHeader("X-Title", "third")
                         .build();
-        assertEquals(Map.of("x-title", "new"), options.getAdditionalHeaders());
+        assertEquals(
+                java.util.List.of("second", "third"),
+                java.util.List.copyOf(options.getAdditionalHeaders().values()));
     }
 
     @Test
