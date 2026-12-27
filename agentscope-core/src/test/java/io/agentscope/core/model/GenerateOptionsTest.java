@@ -30,6 +30,24 @@ import org.junit.jupiter.api.Test;
  */
 @DisplayName("GenerateOptions Tests")
 class GenerateOptionsTest {
+    @Test
+    void repeatedHeaderUsesLatestSpellingAndValue() {
+        var headers = new java.util.LinkedHashMap<String, String>();
+        headers.put("HTTP-Referer", "initial");
+        headers.put("http-referer", "replacement");
+        assertEquals(
+                Map.of("http-referer", "replacement"),
+                GenerateOptions.builder()
+                        .additionalHeaders(headers)
+                        .build()
+                        .getAdditionalHeaders());
+        var options =
+                GenerateOptions.builder()
+                        .additionalHeader("X-Title", "old")
+                        .additionalHeader("x-title", "new")
+                        .build();
+        assertEquals(Map.of("x-title", "new"), options.getAdditionalHeaders());
+    }
 
     @Test
     @DisplayName("A request maxTokens replaces either inherited output limit")

@@ -885,6 +885,10 @@ public class GenerateOptions {
             if (this.additionalHeaders == null) {
                 this.additionalHeaders = new HashMap<>();
             }
+            // HTTP field names are case-insensitive. Preserve the last spelling as well.
+            this.additionalHeaders
+                    .keySet()
+                    .removeIf(name -> name != null && name.equalsIgnoreCase(key));
             this.additionalHeaders.put(key, value);
             return this;
         }
@@ -896,7 +900,10 @@ public class GenerateOptions {
          * @return this builder instance
          */
         public Builder additionalHeaders(Map<String, String> headers) {
-            this.additionalHeaders = headers != null ? new HashMap<>(headers) : null;
+            this.additionalHeaders = headers == null ? null : new HashMap<>();
+            if (headers != null) {
+                headers.forEach(this::additionalHeader);
+            }
             return this;
         }
 
