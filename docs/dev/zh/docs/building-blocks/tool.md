@@ -351,12 +351,15 @@ import io.agentscope.core.tool.mcp.McpClientWrapper;
 McpClientWrapper filesystem =
         McpClientBuilder.create("filesystem")
                 .stdioTransport("mcp-server-filesystem", "--root", "/my/project")
+                .encodingErrorHandler(McpClientBuilder.EncodingErrorHandler.STRICT)
                 .buildAsync()
                 .block();
 
 Toolkit toolkit = new Toolkit();
 toolkit.registerMcpClient(filesystem).block();
 ```
+
+STDIO 客户端在解析 JSON 前按 UTF-8 解码服务端的标准输出。默认策略 `STRICT` 遇到非法字节序列时会使等待中的调用失败并关闭连接。若要保留原先的替换行为，使用 `REPLACE` 将非法序列替换为 `�`（U+FFFD）；`IGNORE` 则跳过非法序列。两种宽松策略都可能改变工具返回的文本，且不会修复无效的 JSON。
 
 </Tab>
 

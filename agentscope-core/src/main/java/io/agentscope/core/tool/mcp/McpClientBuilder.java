@@ -23,7 +23,6 @@ import io.modelcontextprotocol.client.McpSyncClient;
 import io.modelcontextprotocol.client.transport.HttpClientSseClientTransport;
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport;
 import io.modelcontextprotocol.client.transport.ServerParameters;
-import io.modelcontextprotocol.client.transport.StdioClientTransport;
 import io.modelcontextprotocol.client.transport.customizer.McpSyncHttpClientRequestCustomizer;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.TypeRef;
@@ -37,6 +36,7 @@ import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -99,6 +99,7 @@ public class McpClientBuilder {
 
     private final String name;
     private TransportConfig transportConfig;
+    private EncodingErrorHandler encodingErrorHandler = EncodingErrorHandler.STRICT;
     private Duration requestTimeout = DEFAULT_REQUEST_TIMEOUT;
     private Duration initializationTimeout = DEFAULT_INIT_TIMEOUT;
     private Function<ElicitFormRequest, Mono<ElicitResult>> asyncElicitationHandler;
@@ -147,6 +148,33 @@ public class McpClientBuilder {
     public McpClientBuilder stdioTransport(
             String command, List<String> args, Map<String, String> env) {
         this.transportConfig = new StdioTransportConfig(command, args, env);
+        return this;
+    }
+
+    /** Policy for malformed UTF-8 in a STDIO server's stdout. */
+    public enum EncodingErrorHandler {
+        /** Fail the connection on invalid input (default). */
+        STRICT(CodingErrorAction.REPORT),
+        /** Drop invalid byte sequences. */
+        IGNORE(CodingErrorAction.IGNORE),
+        /** Substitute the Unicode replacement character (U+FFFD). */
+        REPLACE(CodingErrorAction.REPLACE);
+
+        private final CodingErrorAction action;
+
+        EncodingErrorHandler(CodingErrorAction action) {
+            this.action = action;
+        }
+    }
+
+    /**
+     * Sets how STDIO decodes malformed UTF-8 before parsing JSON. Has no effect on HTTP transports.
+     *
+     * @param handler error policy, defaults to {@link EncodingErrorHandler#STRICT}
+     * @return this builder
+     */
+    public McpClientBuilder encodingErrorHandler(EncodingErrorHandler handler) {
+        this.encodingErrorHandler = Objects.requireNonNull(handler, "handler");
         return this;
     }
 
@@ -721,7 +749,7 @@ public class McpClientBuilder {
         }
     }
 
-    private static class StdioTransportConfig implements TransportConfig {
+    private class StdioTransportConfig implements TransportConfig {
         private final String command;
         private final List<String> args;
         private final Map<String, String> env;
@@ -749,9 +777,11 @@ public class McpClientBuilder {
             }
 
             ServerParameters params = paramsBuilder.build();
-            return new StdioClientTransport(
+            return new Utf8StdioClientTransport(
                     params,
-                    new JacksonMcpJsonMapper(new com.fasterxml.jackson.databind.ObjectMapper()));
+                    new JacksonMcpJsonMapper(new com.fasterxml.jackson.databind.ObjectMapper()),
+                    encodingErrorHandler.action,
+                    requestTimeout);
         }
     }
 

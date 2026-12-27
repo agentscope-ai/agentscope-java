@@ -75,6 +75,7 @@ public class McpStdioExample {
                 McpClientBuilder.create("filesystem")
                         .stdioTransport(
                                 "npx", "-y", "@modelcontextprotocol/server-filesystem", "/tmp")
+                        .encodingErrorHandler(McpClientBuilder.EncodingErrorHandler.STRICT)
                         .buildAsync()
                         .block();
         System.out.println(" Connected!\n");

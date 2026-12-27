@@ -351,12 +351,15 @@ import io.agentscope.core.tool.mcp.McpClientWrapper;
 McpClientWrapper filesystem =
         McpClientBuilder.create("filesystem")
                 .stdioTransport("mcp-server-filesystem", "--root", "/my/project")
+                .encodingErrorHandler(McpClientBuilder.EncodingErrorHandler.STRICT)
                 .buildAsync()
                 .block();
 
 Toolkit toolkit = new Toolkit();
 toolkit.registerMcpClient(filesystem).block();
 ```
+
+The STDIO client decodes server stdout as UTF-8 before parsing JSON. By default, `STRICT` fails pending calls and closes the connection on malformed input. To retain the previous replacement behavior, use `REPLACE` to substitute `�` (U+FFFD). `IGNORE` drops malformed sequences. Both policies can change tool output and neither repairs invalid JSON.
 
 </Tab>
 
