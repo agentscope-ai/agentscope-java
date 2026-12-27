@@ -22,8 +22,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.agentscope.durable.DurableTypes.Lifecycle;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.SessionView;
 import io.agentscope.durable.DurableTypes.Snapshot;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -32,6 +34,19 @@ import org.junit.jupiter.api.Test;
 
 class EventProjectionTest {
     private long sequence;
+
+    @Test
+    void sessionTimestampsMatchReplayedJsonAcrossTheIntegerBoundary() {
+        var key = new SessionKey("tenant", "session");
+        var absent = new SessionView(key, "main", Lifecycle.OPEN, null);
+        assertEquals(DurableJson.value(absent), EventProjection.sessionData(absent));
+        long created = Integer.MAX_VALUE;
+        var session =
+                new SessionView(key, "main", Lifecycle.CLOSED, null, "alice", created, created + 1);
+        assertEquals(
+                DurableJson.parse(DurableJson.value(session).toString()),
+                EventProjection.sessionData(session));
+    }
 
     @Test
     void lifecyclePayloadAndSnapshotMustBelongToTheirEnvelope() throws Exception {

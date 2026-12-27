@@ -25,6 +25,9 @@ Use `session.submit(requestId, text)` for a follow-up that depends on earlier me
 <Accordion title="How do I manage Sessions, follow a Run, or page through history?">
 
 - Call `runtime.createSession(key, definition)` to create a Session and its main Thread. List Sessions with `runtime.listSessions(namespace, cursor, limit)` and reopen one with `runtime.getSession(key)`. Calling `session.close()` closes the Session. Close only the subscription when leaving the page.
+- To list one user's conversations, set the owner with `runtime.createSession(key, definition, metadata, userId)`. Then call `runtime.listSessions(new DurableTypes.SessionQuery(namespace, userId, null, 20))`. A Session created by `thread.forkSession(...)` does not inherit the source Session's `userId`. The HTTP host must check that the caller can access the requested user's Sessions or, when the filter is absent, the entire namespace.
+- The transactional backend sets `createdAt` and `updatedAt` when it creates a Session and updates `updatedAt` only when it closes the Session. Avoid using `updatedAt` to sort conversations by the latest Turn.
+- To show the most recent Turns across all Threads, start with `session.listTurnsBefore(null, 20)`. Use `thread.listTurnsBefore(null, 20)` for one branch. Pass the returned `page.cursor()` to the same method to read older Turns until the cursor is null. User filtering and reverse pagination require backend support. If the backend returns `INCOMPATIBLE`, choose a backend that supports the query.
 - `session.mainThread()` returns the main Thread. Create an independent branch with `session.createThread(id, definition)` or reopen one with `session.getThread(id)`. To branch from an earlier point, see [Checkpoints](/dev/en/docs/durable/internals/checkpoints).
 - Select a Run with `new EventFilter(threadId, turnId, runId)`. Use the same filter for `session.snapshot(filter)`, `session.subscribeEvents(filter, options, listener)`, and `new EventProjection(key, filter)`. A Run requires its parent Turn and Thread IDs. A new Run after takeover falls outside the original Run filter.
 - Each Thread has its own sequence and retention window. A Session subscription merges the streams while preserving order within each Thread. Turn and Run filters use the parent Thread's cursor. A scan can advance the cursor even when no events match.
@@ -161,6 +164,8 @@ The client can catch up on the tool result, complete reply, and terminal state. 
 ## Expose HTTP and SSE endpoints
 
 Map a tenant and your application's conversation ID to a `SessionKey(namespace, sessionId)`. Accept operations over HTTP and push progress to web or mobile clients with Server-Sent Events (SSE). The client connects to your application. The Agent can run in the same application or on a separate execution host.
+
+Use the same `durable.v1` schema on both sides of each HTTP connection. A client with an older schema can reject a Session response that includes new fields such as `createdAt`.
 
 | Example route | Client actions |
 | --- | --- |

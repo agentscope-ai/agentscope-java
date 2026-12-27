@@ -340,10 +340,21 @@ public final class EventProjection {
         value.put("threadId", threadId);
         value.put("turnId", turnId);
         value.put("sequence", previous == null ? sequence : previous.path("sequence").asText());
-        // Match the JSON storage reader's integer width so replay and snapshots compare exactly.
-        if (occurredAt <= Integer.MAX_VALUE) value.put("updatedAt", (int) occurredAt);
-        else value.put("updatedAt", occurredAt);
+        putTimestamp(value, "updatedAt", occurredAt);
         tools.set(id, value);
+    }
+
+    static ObjectNode sessionData(SessionView session) {
+        var data = (ObjectNode) DurableJson.value(session);
+        if (session.createdAt() != null) putTimestamp(data, "createdAt", session.createdAt());
+        if (session.updatedAt() != null) putTimestamp(data, "updatedAt", session.updatedAt());
+        return data;
+    }
+
+    private static void putTimestamp(ObjectNode value, String field, long timestamp) {
+        // Match the JSON storage reader's integer width so replay and snapshots compare exactly.
+        if (timestamp <= Integer.MAX_VALUE) value.put(field, (int) timestamp);
+        else value.put(field, timestamp);
     }
 
     private static boolean terminalTool(String status) {

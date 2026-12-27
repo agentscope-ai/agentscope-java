@@ -181,6 +181,12 @@ public final class DurableSession {
         return mainThread().listTurns(cursor, limit);
     }
 
+    /** Page Turns newest first across the Session, strictly before the supplied cursor. */
+    public TurnPage listTurnsBefore(String cursor, int limit) {
+        return DurableJson.convert(
+                call("listTurnsBefore", "cursor", cursor, "limit", limit), TurnPage.class);
+    }
+
     /** Read the context history of the persisted primary Thread. */
     public HistoryPage history(String cursor, int limit) {
         return mainThread().history(cursor, limit);

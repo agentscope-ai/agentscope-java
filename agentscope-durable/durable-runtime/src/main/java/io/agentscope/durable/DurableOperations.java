@@ -22,6 +22,7 @@ import io.agentscope.durable.DurableTypes.ControlKind;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.JobCommand;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.SessionQuery;
 import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
@@ -45,6 +46,7 @@ final class DurableOperations {
                     "listThreads",
                     "closeThread",
                     "listTurns",
+                    "listTurnsBefore",
                     "history",
                     "submit",
                     "getToolExecution",
@@ -94,7 +96,8 @@ final class DurableOperations {
                                     new SessionSpec(
                                             key,
                                             runtime.binding(key, p.path("definition").asText()),
-                                            p.get("metadata")));
+                                            p.get("metadata"),
+                                            text(p, "userId")));
                     case "getSession" -> backend.session(key);
                     case "closeSession" -> backend.closeSession(key);
                     case "createThread" ->
@@ -116,12 +119,15 @@ final class DurableOperations {
                             backend.threads(key, text(p, "cursor"), p.path("limit").asInt());
                     case "closeThread" -> backend.closeThread(thread);
                     case "listSessions" ->
-                            backend.listSessions(
-                                    p.path("namespace").asText(),
-                                    text(p, "cursor"),
-                                    p.path("limit").asInt());
+                            backend.listSessions(DurableJson.convert(p, SessionQuery.class));
                     case "listTurns" ->
                             backend.turns(thread, text(p, "cursor"), p.path("limit").asInt());
+                    case "listTurnsBefore" ->
+                            thread == null
+                                    ? backend.turnsBefore(
+                                            key, text(p, "cursor"), p.path("limit").asInt())
+                                    : backend.turnsBefore(
+                                            thread, text(p, "cursor"), p.path("limit").asInt());
                     case "history" ->
                             backend.history(thread, text(p, "cursor"), p.path("limit").asInt());
                     case "getToolExecution" ->

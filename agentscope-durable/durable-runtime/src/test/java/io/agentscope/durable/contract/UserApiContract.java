@@ -708,6 +708,22 @@ public abstract class UserApiContract {
     }
 
     @Test
+    void sessionOwnershipIsIdempotentAndSurvivesClosure() {
+        var owned = new SessionKey("tenant", "owned");
+        var created = api.createSession(owned, "agent", null, "alice").view();
+        assertEquals("alice", created.userId());
+        assertNotNull(created.createdAt());
+        assertEquals(created.createdAt(), created.updatedAt());
+        assertEquals(created, api.createSession(owned, "agent", null, "alice").view());
+        code(DurableException.Code.CONFLICT, () -> api.createSession(owned, "agent", null, "bob"));
+        var closed = api.getSession(owned).close();
+        assertEquals("alice", closed.userId());
+        assertEquals(created.createdAt(), closed.createdAt());
+        assertTrue(closed.updatedAt() >= created.updatedAt());
+        assertEquals(closed, api.getSession(owned).view());
+    }
+
+    @Test
     void paginationIsBoundedAndCannotCrossNamespaceSessionOrQuery() {
         for (int i = 0; i < 3; i++) api.createSession(new SessionKey("tenant", "s" + i), "agent");
         api.createSession(new SessionKey("other", "secret"), "agent");

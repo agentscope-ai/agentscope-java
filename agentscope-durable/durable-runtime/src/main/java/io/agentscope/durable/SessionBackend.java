@@ -47,6 +47,7 @@ import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.RunPage;
 import io.agentscope.durable.DurableTypes.RunView;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.SessionQuery;
 import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.SessionView;
 import io.agentscope.durable.DurableTypes.Signal;
@@ -158,7 +159,29 @@ public interface SessionBackend extends AutoCloseable {
 
     DurableTypes.SessionPage listSessions(String namespace, String cursor, int limit);
 
+    /** Backends without user filtering must never return an unfiltered page for a user. */
+    default DurableTypes.SessionPage listSessions(SessionQuery query) {
+        if (query.userId() != null)
+            throw new DurableException(
+                    DurableException.Code.INCOMPATIBLE,
+                    "User-scoped Session listing is not supported");
+        return listSessions(query.namespace(), query.cursor(), query.limit());
+    }
+
     DurableTypes.TurnPage turns(ThreadKey session, String cursor, int limit);
+
+    /** Newest first across the Session, strictly before the supplied cursor. */
+    default DurableTypes.TurnPage turnsBefore(SessionKey session, String cursor, int limit) {
+        throw new DurableException(
+                DurableException.Code.INCOMPATIBLE,
+                "Reverse Session Turn listing is not supported");
+    }
+
+    /** Newest first in one Thread, strictly before the supplied cursor. */
+    default DurableTypes.TurnPage turnsBefore(ThreadKey thread, String cursor, int limit) {
+        throw new DurableException(
+                DurableException.Code.INCOMPATIBLE, "Reverse Thread Turn listing is not supported");
+    }
 
     DurableTypes.HistoryPage history(ThreadKey session, String cursor, int limit);
 

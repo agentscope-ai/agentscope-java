@@ -5,6 +5,8 @@
 机器可执行格式见 [schema.json](schema.json)，应用接入见
 [Java 使用指南](../../docs/dev/zh/docs/durable/index.md)。只支持当前契约，不保留旧入口、
 格式转换、双协议或兼容分支。版本不匹配明确拒绝；幂等、fencing 与恢复保证不因此削弱。
+HTTP 客户端与服务端必须使用同一份 `durable.v1` schema。即使 Java 方法签名不变，
+严格校验响应的客户端也会拒绝含有未知字段的 SessionView。
 
 ## 1. 统一概念与生命周期
 
@@ -44,13 +46,14 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | operation | payload（字段均为必填，除 schema 明确可选项） | result |
 | --- | --- | --- |
 | capabilities | `{}` | protocolVersion、operations、已注册 definitions、checkpointHarnesses |
-| createSession | session、definition（注册名称）、metadata（可为 null） | SessionView；原子创建主 Thread 并冻结其绑定 |
+| createSession | session、definition（注册名称）、metadata（可为 null）、可选 userId | SessionView。原子创建主 Thread 并冻结其绑定 |
 | getSession / closeSession | session | SessionView；查询缺失为 NOT_FOUND，不隐式创建 |
-| listSessions | namespace、cursor、limit | SessionPage(items, cursor)；按 namespace 限定 |
+| listSessions | namespace、cursor、limit、可选 userId | SessionPage(items, cursor)，在指定 namespace 内按可选的 userId 筛选 |
 | createThread | session、threadId、definition | ThreadView；固定该 Thread 的定义版本 |
 | getThread / closeThread | session、threadId | ThreadView |
 | listThreads | session、cursor、limit | ThreadPage(items, cursor) |
 | listTurns / history | session、threadId、cursor、limit | TurnPage / HistoryPage；按该 Thread 的受理顺序 / 消息首次提交顺序 |
+| listTurnsBefore | session、cursor、limit、可选 threadId | TurnPage，按从新到旧的顺序返回整个 Session 或指定 Thread 中的 Turn |
 | submit | session、threadId、requestId、input | TurnReceipt(thread, requestId, turnId) |
 | getTurn | session、threadId、turnId | TurnView |
 | getThreadState | session、threadId、name | 读取当前 Thread 的业务值、定义版本和修订号，首次写入前返回 null |
@@ -76,14 +79,26 @@ Java 是它的绑定；其他语言可使用自己的 Future/Promise、回调或
 | fork | session、threadId、position、target（ThreadKey）、requestId | ThreadView；目标为同 namespace 的其他 Thread，继承源冻结绑定 |
 | forkSession | session、threadId、position、target（SessionKey）、requestId | SessionView；同 namespace 内的新 Session，主 Thread 继承源绑定和所选 checkpoint |
 
-创建同身份/同参数幂等，改变定义或会话 metadata 冲突；关闭后重试原创建请求不会重新打开对象。
+`userId` 是可选的非空白字符串，最多 256 个字符，未指定时省略该字段。
+它不改变 SessionKey。SessionView 可包含 `userId` 以及后端记录的 `createdAt` 和
+`updatedAt`，两个时间戳均为自 Unix 纪元起的毫秒数。事务后端在创建会话时设置两者，
+在关闭时更新 `updatedAt`。Turn 活动不会改变这两个时间戳。即使源会话指定了 `userId`，
+`forkSession` 创建的新会话也不继承该字段。创建或列举会话时，HTTP 宿主可通过
+`Authorizer.scoped` 检查调用者对指定 `userId` 的权限。省略筛选条件表示请求访问整个 namespace。
+
+`listTurnsBefore` 的 cursor 为 null 时从最新的 Turn 开始。后续请求沿用相同的 Session 和
+Thread 选择条件，只返回严格早于上一页游标的 Turn。后端不支持按用户筛选或倒序分页时，
+对相应查询返回 `INCOMPATIBLE`，避免扩大查询范围或返回错误的顺序。
+
+以相同参数重复创建同一 Session 是幂等的。重试时更改定义、metadata 或 `userId` 会返回
+CONFLICT。关闭后重试原创建请求不会重新打开对象。
 提交和 `control` 共用 `ThreadKey + requestId` 去重范围。同一 Thread 内，同一请求 ID 重试返回原回执，
 操作、目标 Turn 或内容变化返回 CONFLICT。同一 Session 的不同 Thread 可独立使用同一个 requestId。
 `cancelActiveTurns` 在 Session 范围保存回执。
 只凭 SessionKey/threadId/turnId 可跨进程重新查询；读操作不认领、不执行任务。
 Session 的 submit/call 是主 Thread 的快捷入口，归一为同一 Thread 操作。
 Session 的 getTurn/listTurns/history 也默认作用于主 Thread；指定其他 Thread 时必须先取得
-对应 Thread 句柄。协议请求始终携带显式 threadId，Session 快捷入口不会改变存储作用域。
+对应 Thread 句柄。这些操作的协议请求始终显式携带 threadId。
 创建 Session/Thread 需要 Runtime 的 definition/definitionResolver；查询已有对象不需要本地 Agent。
 fork 可在已有 Session 中创建目标 Thread。用 forkSession 创建新目标，Session 和基线一起提交。
 响应丢失后可对同一目标重试原请求。

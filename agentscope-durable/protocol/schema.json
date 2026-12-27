@@ -5685,6 +5685,7 @@
         {
           "$ref": "#/$defs/backend_turnsRequest"
         },
+        { "$ref": "#/$defs/backend_turnsBeforeRequest" },
         {
           "$ref": "#/$defs/backend_historyRequest"
         },
@@ -9001,6 +9002,7 @@
               "minLength": 1,
               "maxLength": 256
             },
+            "userId": { "$ref": "#/$defs/sessionUserId" },
             "metadata": {}
           }
         }
@@ -9096,6 +9098,7 @@
               "minLength": 1,
               "maxLength": 256
             },
+            "userId": { "$ref": "#/$defs/sessionUserId" },
             "cursor": {
               "anyOf": [
                 {
@@ -9383,6 +9386,27 @@
         }
       }
     },
+    "user_listTurnsBeforeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "operation", "payload"],
+      "properties": {
+        "version": { "const": "durable.v1" },
+        "operation": { "const": "listTurnsBefore" },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["session", "cursor", "limit"],
+          "properties": {
+            "session": { "$ref": "#/$defs/session" },
+            "threadId": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "cursor": { "$ref": "#/$defs/turnPage/properties/cursor" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+          }
+        }
+      }
+    },
+    "user_listTurnsBeforeResponse": { "$ref": "#/$defs/user_listTurnsResponse" },
     "user_listTurnsResponse": {
       "type": "object",
       "additionalProperties": false,
@@ -10309,6 +10333,7 @@
         {
           "$ref": "#/$defs/user_listTurnsRequest"
         },
+        { "$ref": "#/$defs/user_listTurnsBeforeRequest" },
         {
           "$ref": "#/$defs/user_getToolExecutionRequest"
         },
@@ -10490,6 +10515,7 @@
               "minLength": 1,
               "maxLength": 256
             },
+            "userId": { "$ref": "#/$defs/sessionUserId" },
             "cursor": {
               "anyOf": [
                 {
@@ -10575,6 +10601,28 @@
         }
       }
     },
+    "backend_turnsBeforeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "operation", "payload"],
+      "properties": {
+        "version": { "const": "durable.v1" },
+        "operation": { "const": "turnsBefore" },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cursor", "limit"],
+          "oneOf": [{"required": ["session"]}, {"required": ["thread"]}],
+          "properties": {
+            "session": { "$ref": "#/$defs/session" },
+            "thread": { "$ref": "#/$defs/thread" },
+            "cursor": { "$ref": "#/$defs/turnPage/properties/cursor" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+          }
+        }
+      }
+    },
+    "backend_turnsBeforeResponse": { "$ref": "#/$defs/backend_turnsResponse" },
     "backend_turnsResponse": {
       "type": "object",
       "additionalProperties": false,
@@ -11937,6 +11985,7 @@
         }
       }
     },
+    "sessionUserId": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S" },
     "sessionSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -11952,6 +12001,7 @@
         "primaryBinding": {
           "$ref": "#/$defs/threadBinding"
         },
+        "userId": { "$ref": "#/$defs/sessionUserId" },
         "metadata": {}
       }
     },
@@ -11979,6 +12029,9 @@
             "CLOSED"
           ]
         },
+        "userId": { "$ref": "#/$defs/sessionUserId" },
+        "createdAt": { "type": "integer", "minimum": 0 },
+        "updatedAt": { "type": "integer", "minimum": 0 },
         "metadata": {}
       }
     },

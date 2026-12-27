@@ -205,9 +205,9 @@ common envelope; consult `userRequest` and the operation-specific definitions in
 | Operations | Payload and result |
 | --- | --- |
 | `capabilities` | Empty payload; returns protocol version, public operations, registered definitions, and checkpoint Harnesses |
-| `createSession` | `session, definition, metadata`; returns SessionView and creates `main` atomically |
+| `createSession` | `session, definition, metadata` and optional `userId`. Creates `main` atomically and returns SessionView |
 | `getSession / closeSession` | `session`; returns SessionView |
-| `listSessions` | `namespace, cursor, limit`; returns SessionPage |
+| `listSessions` | `namespace, cursor, limit` and optional `userId` filter. Returns SessionPage |
 | `createThread` | `session, threadId, definition`; returns ThreadView with pinned versions |
 | `getThread / closeThread` | `session, threadId`; returns ThreadView |
 | `getThreadState` | `session, threadId, name` returns the value, schema version and revision of a Thread-owned state key, or null before its first write |
@@ -216,6 +216,7 @@ common envelope; consult `userRequest` and the operation-specific definitions in
 | `listThreads` | `session, cursor, limit`; returns ThreadPage |
 | `submit` | `session, threadId, requestId, input`; returns TurnReceipt |
 | `getTurn / listTurns` | Thread scope plus `turnId` or `cursor, limit`; returns TurnView or TurnPage |
+| `listTurnsBefore` | `session, cursor, limit` and optional `threadId`. Returns TurnPage newest first |
 | `history` | `session, threadId, cursor, limit`; returns projected public message history |
 | `getRun / listRuns` | Thread/Turn scope plus `runId` or pagination; returns RunView or RunPage |
 | `getStep / listSteps` | Thread/Turn/Run scope plus `stepId` or pagination; returns StepView or StepPage |
@@ -266,9 +267,10 @@ private state and execution authority and must not be exposed as public user RPC
 | `capabilities` | Report actual persistence and sharing guarantees |
 | `create / session / closeSession` | Create, read, and close Session resources |
 | `createThread / thread / threads / closeThread` | Manage Thread resources |
-| `sessions / listSessions` | Internal storage-key discovery / namespace-scoped public listing |
+| `sessions / listSessions` | Internal storage-key discovery / public listing within a namespace, optionally filtered by `userId` |
 | `submit / admission` | Admit work and query the original Thread-scoped receipt |
 | `turn / turns / history / interactions / control / withdraw / cancel / signal` | Task reads and transactional controls |
+| `turnsBefore` | Page backwards with `cursor, limit` and exactly one of `session` or `thread` |
 | `ready` | Select runnable work for supported Harness/version bindings |
 | `claim / renew / release` | Manage fenced Thread ownership; durations and delays are milliseconds |
 | `pendingInputs` | Reads lease controls and unapplied user input signals in one snapshot |

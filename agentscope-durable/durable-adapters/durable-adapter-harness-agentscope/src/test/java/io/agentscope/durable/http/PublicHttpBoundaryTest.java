@@ -16,6 +16,7 @@
 package io.agentscope.durable.http;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -24,6 +25,7 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.SessionQuery;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.extensions.durable.webflux.DurableWebFlux;
@@ -33,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.buffer.DefaultDataBufferFactory;
@@ -43,6 +46,64 @@ import reactor.core.publisher.Mono;
 
 class PublicHttpBoundaryTest {
     @TempDir Path directory;
+
+    @Test
+    void authorizesSessionUsersAndReverseTurnScopesBeforeAccess() {
+        try (var backend = LocalBackend.open(directory);
+                var host =
+                        DurableRuntime.builder()
+                                .backend(backend)
+                                .definition("agent", "v1", "1")
+                                .build();
+                var server = new WebFluxTestServer();
+                var access =
+                        DurableRuntime.builder()
+                                .transport(new DurableHttp(server.uri("/api")))
+                                .build()) {
+            var checked = new AtomicReference<DurableHttpApi.Scope>();
+            var policy =
+                    DurableHttpApi.Authorizer.<ServerRequest>scoped(
+                            (request, scope) -> {
+                                checked.set(scope);
+                                if ("other".equals(scope.userId())
+                                        || "listTurnsBefore".equals(scope.operation()))
+                                    throw new SecurityException();
+                            });
+            server.add(new DurableWebFlux().operations("/api", host, policy));
+
+            var key = new SessionKey("tenant", "owned");
+            var session = access.createSession(key, "agent", DurableJson.value(null), "alice");
+            assertEquals("alice", checked.get().userId());
+            assertEquals(key, checked.get().session());
+            assertEquals("alice", session.view().userId());
+
+            var denied = new SessionQuery("tenant", "other", null, 10);
+            assertEquals(
+                    DurableException.Code.INVALID,
+                    assertThrows(DurableException.class, () -> access.listSessions(denied)).code());
+            assertEquals("tenant", checked.get().namespace());
+            assertEquals("other", checked.get().userId());
+            assertNull(checked.get().session());
+            assertEquals(1, access.listSessions("tenant", null, 10).items().size());
+            assertNull(checked.get().userId());
+
+            assertEquals(
+                    DurableException.Code.INVALID,
+                    assertThrows(DurableException.class, () -> session.listTurnsBefore(null, 10))
+                            .code());
+            assertEquals("listTurnsBefore", checked.get().operation());
+            assertEquals(key, checked.get().session());
+            assertNull(checked.get().threadId());
+            var child = session.createThread("child", "agent");
+            assertEquals(
+                    DurableException.Code.INVALID,
+                    assertThrows(DurableException.class, () -> child.listTurnsBefore(null, 10))
+                            .code());
+            assertEquals("listTurnsBefore", checked.get().operation());
+            assertEquals(key, checked.get().session());
+            assertEquals("child", checked.get().threadId());
+        }
+    }
 
     @Test
     void authorizesNamespaceListingsAndBothForkScopesBeforeAccess() throws Exception {
