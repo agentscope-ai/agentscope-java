@@ -114,3 +114,14 @@ if (result.output() != null) {
 ```
 
 `await` 只等待结果。Runtime 自动领取可执行的 Turn，等待审批或外部信号的 Turn 仍需收到对应答复。后续问题在原 Session 上用新的请求 ID 提交，沿用该 Thread 的上下文。应用关闭时先关闭 Runtime，再关闭后端。
+
+## 有条件地写入工作区
+
+原生工具可以通过本次调用的 `binding.workspace()` 更新带版本的资源。传入稳定的操作 ID、命名空间、键、值及上次读取的版本。版本为零表示仅在资源缺失时创建。
+
+```java
+long position = binding.workspace().putIfVersion(
+        callId, List.of("notes"), "draft", Map.of("content", text), expectedVersion);
+```
+
+返回正数表示已提交的版本。零表示条件未满足。在同一 Turn 内重试同一操作会返回原版本或原冲突结果，即使后来已有其他写入。用相同 ID 提交不同参数会产生冲突。工具若还会修改外部系统，需要为该副作用单独定义恢复方式。
