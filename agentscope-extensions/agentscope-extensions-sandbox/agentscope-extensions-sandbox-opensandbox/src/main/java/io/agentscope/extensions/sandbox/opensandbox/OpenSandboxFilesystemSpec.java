@@ -106,7 +106,9 @@ public class OpenSandboxFilesystemSpec extends SandboxFilesystemSpec {
         return this;
     }
 
+    @Override
     public OpenSandboxFilesystemSpec snapshotSpec(SandboxSnapshotSpec snapshotSpec) {
+        super.snapshotSpec(snapshotSpec);
         this.snapshotSpec = snapshotSpec;
         return this;
     }
