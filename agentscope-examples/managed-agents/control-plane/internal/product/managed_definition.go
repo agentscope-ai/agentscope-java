@@ -58,6 +58,8 @@ type ManagedDefinitionInput struct {
 	// Hosted Agent may share this portable definition but does not execute via
 	// a Managed data-plane Environment.
 	ProvisionDefaultEnvironment bool `json:"-"`
+	// PortableOnly is set by the catalog for definitions without a Managed binding.
+	PortableOnly bool `json:"-"`
 }
 
 // EnsureManagedDefinition implements the idempotent cp step of the v5
@@ -129,6 +131,9 @@ func (s *Server) EnsureManagedDefinition(ctx context.Context, ownerID, agentID s
 			tools, mcpServers, skills, in.Multiagent, workspacePath, in.WorkspaceID,
 			defaultEnvironmentID, in.DefaultVaultIDs, in.DefaultMemoryStoreIDs, 1, now, now, in.WorkspaceBinding)
 		if err != nil {
+			return nil, err
+		}
+		if err := in.validateChildSnapshot(snapshot); err != nil {
 			return nil, err
 		}
 		if _, err = tx.Exec(ctx, `INSERT INTO agent_versions(owner_id,agent_id,version,snapshot_json,created_at)
@@ -333,6 +338,9 @@ func (s *Server) UpdateManagedDefinition(ctx context.Context, ownerID, agentID s
 		tools, mcpServers, skills, in.Multiagent, workspacePath, in.WorkspaceID,
 		in.DefaultEnvironmentID, in.DefaultVaultIDs, in.DefaultMemoryStoreIDs, nextVersion, a.CreatedAt, now, in.WorkspaceBinding)
 	if err != nil {
+		return nil, err
+	}
+	if err := in.validateChildSnapshot(snapshot); err != nil {
 		return nil, err
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO agent_versions(owner_id,agent_id,version,snapshot_json,created_at)

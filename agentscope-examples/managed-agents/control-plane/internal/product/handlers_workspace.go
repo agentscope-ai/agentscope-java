@@ -567,6 +567,7 @@ func (s *Server) listSubagentDrafts(c *gin.Context, owner, scopeType, scopeID, d
 		}
 		name := strings.TrimSuffix(strings.TrimPrefix(path, "subagents/"), ".md")
 		info := parseSubagentMarkdown(content)
+		addChildDiagnostics(info, path, content)
 		info["name"] = name
 		list = append(list, info)
 	}
@@ -629,6 +630,7 @@ func (s *Server) saveSubagentFile(c *gin.Context, req subagentUpsertReq, owner, 
 		return false
 	}
 	info := parseSubagentMarkdown(md)
+	addChildDiagnostics(info, "subagents/"+name+".md", md)
 	info["name"], info["sourceAgentId"] = name, nullStr(req.SourceAgentID)
 	c.JSON(http.StatusOK, info)
 	return true

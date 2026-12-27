@@ -56,6 +56,8 @@ tools/managed-native.sh cli new "Review"
 
 如果其他人同时编辑了 Agent，发布工作区后可能出现绑定冲突。重新读取 Agent 版本，核对改动后用已发布的版本号执行 `workspace adopt`。如果只需一步发布并绑定，可用 `workspace apply`。
 
+工作区可以发布含有未完成子 Agent 草稿的通用版本。将它应用到 Managed Agent 时，子 Agent 定义必须符合父 Agent 的实际工具配置才能推进 Agent 版本。
+
 ## 让新对话沿用个人偏好
 
 将希望助手遵循的偏好写入本机文件 `profile.md`，最多 8,192 字节。下面的 `0` 表示创建新文档。如果已有该文档，先读取并合并内容，写入时传入读到的 `headVersion`。

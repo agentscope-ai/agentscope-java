@@ -72,6 +72,7 @@ func TestDurableWorkspaceFileToolPublication(t *testing.T) {
 	// A workspace draft can declare an MCP toolset before its server is configured.
 	draft := call(t, "POST", "/api/workspaces", gin.H{"name": "draft", "tools": []gin.H{{"type": "mcp_toolset", "mcpServerName": "later"}}}, 200).(map[string]any)
 	call(t, "PATCH", "/api/workspaces/"+draft["id"].(string), gin.H{"tools": draft["tools"]}, 200)
+	childGrants := map[string][]string{"inherit": nil, "none": {}, "read": {workspaceReadFile}}
 	for _, tc := range []struct {
 		name   string
 		grants []string
@@ -91,6 +92,22 @@ func TestDurableWorkspaceFileToolPublication(t *testing.T) {
 			call(t, "PUT", path+"/tools", gin.H{"tools": invalidFiles}, 400)
 			if got := call(t, "GET", path+"/tools", nil, 200).(map[string]any)["tools"]; mustJSON(got) != mustJSON(tools) {
 				t.Fatalf("saved tools: %v", got)
+			}
+			if tc.name == "both" {
+				for name, grants := range childGrants {
+					call(t, "PUT", path+"/subagents/"+name, gin.H{"description": name, "tools": grants}, 200)
+				}
+				listed := call(t, "GET", path+"/subagents", nil, 200).([]any)
+				if len(listed) != len(childGrants) {
+					t.Fatalf("listed children: %v", listed)
+				}
+				for _, value := range listed {
+					child := value.(map[string]any)
+					want := childGrants[child["name"].(string)]
+					if mustJSON(child["tools"]) != mustJSON(want) {
+						t.Fatalf("listed child grant: %v, want %v", child, want)
+					}
+				}
 			}
 			revision := call(t, "POST", path+"/publish", nil, 200).(map[string]any)
 			input := ManagedDefinitionInput{Name: tc.name, WorkspaceID: id, WorkspaceBinding: &WorkspaceBinding{Version: int(revision["version"].(float64))}}
@@ -119,6 +136,29 @@ func TestDurableWorkspaceFileToolPublication(t *testing.T) {
 			}
 			if got := resolved["agentSnapshot"].(map[string]any)["tools"]; mustJSON(got) != mustJSON(tools) {
 				t.Fatalf("session tools: %v", got)
+			}
+			if tc.name != "both" {
+				return
+			}
+			children := resolved["childAgents"].(map[string]any)
+			for name, value := range children {
+				child := value.(map[string]any)
+				wantGrants := childGrants[name]
+				if mustJSON(child["toolNames"]) != mustJSON(wantGrants) {
+					t.Fatalf("frozen child %s grant: %v, want %v", name, child["toolNames"], wantGrants)
+				}
+				got := child["agentSnapshot"].(map[string]any)["tools"].([]any)[0].(map[string]any)["configs"].([]any)
+				for _, value := range got {
+					entry := value.(map[string]any)
+					id := entry["name"].(string)
+					want := id == "read" || slices.Contains(wantGrants, id)
+					if entry["enabled"] != want {
+						t.Fatalf("child %s: %s enabled=%v, want %t", name, id, entry["enabled"], want)
+					}
+				}
+			}
+			if len(children) != len(childGrants) {
+				t.Fatalf("children: %v", children)
 			}
 		})
 	}

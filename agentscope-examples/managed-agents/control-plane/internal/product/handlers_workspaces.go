@@ -299,7 +299,8 @@ func (s *Server) patchWorkspace(c *gin.Context) {
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, "invalid body")
 		return
-	} else if err := validateWorkspaceFileTools(req.Tools); err != nil {
+	}
+	if err := validateWorkspaceFileTools(req.Tools); err != nil {
 		writeErr(c, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -739,12 +740,12 @@ type subagentFrontmatter struct {
 	Description string            `yaml:"description"`
 	Workspace   subagentWorkspace `yaml:"workspace"`
 	Model       string            `yaml:"model,omitempty"`
-	MaxIters    *int              `yaml:"maxIters,omitempty"`
+	MaxIters    *childIterations  `yaml:"maxIters,omitempty"`
 	Tools       *[]string         `yaml:"tools,omitempty,flow"`
 }
 
 func buildSubagentMarkdown(req subagentUpsertReq) string {
-	front := subagentFrontmatter{Description: req.Description, Model: req.Model, MaxIters: req.MaxIters}
+	front := subagentFrontmatter{Description: req.Description, Model: req.Model, MaxIters: (*childIterations)(req.MaxIters)}
 	front.Workspace.Mode, front.Workspace.Path = req.WorkspaceMode, deref(req.WorkspacePath)
 	if front.Workspace.Mode == "" {
 		front.Workspace.Mode = "isolated"
@@ -799,11 +800,8 @@ func parseSubagentMarkdown(content string) gin.H {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	body := strings.TrimSpace(content)
 	if header, ok := strings.CutPrefix(content, "---\n"); ok {
-		header, rest, closed := strings.Cut(header, "\n---")
-		var front subagentFrontmatter
-		decoder := yaml.NewDecoder(strings.NewReader(header))
-		decoder.KnownFields(true)
-		if !closed || (rest != "" && !strings.HasPrefix(rest, "\n")) || decoder.Decode(&front) != nil {
+		front, rest, err := decodeChildHeader(header)
+		if err != nil {
 			out["parseError"] = "This form cannot represent the subagent frontmatter. Edit the YAML file directly."
 			return out
 		}
@@ -812,7 +810,7 @@ func parseSubagentMarkdown(content string) gin.H {
 			out["model"] = front.Model
 		}
 		if front.MaxIters != nil {
-			out["maxIters"] = *front.MaxIters
+			out["maxIters"] = int(*front.MaxIters)
 		}
 		if front.Workspace.Mode != "" {
 			out["workspaceMode"] = front.Workspace.Mode

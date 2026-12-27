@@ -56,6 +56,8 @@ PostgreSQL holds the committed draft. If the API reports `draft committed; local
 
 If another editor updates the agent, adoption can conflict after publication. Read the latest agent version, review the change and run `workspace adopt` with the published revision. Use `workspace apply` to publish and adopt in one step.
 
+A portable workspace revision can contain an unfinished subagent draft. When you apply it to a Managed Agent, its child definitions must match the effective parent tools before the Agent version advances.
+
 ## Reuse preferences across conversations
 
 Write your preferences to a local `profile.md` of up to 8,192 bytes. The `0` below creates a new document. For an existing document, read it first, merge the contents and pass the returned `headVersion` when writing.
