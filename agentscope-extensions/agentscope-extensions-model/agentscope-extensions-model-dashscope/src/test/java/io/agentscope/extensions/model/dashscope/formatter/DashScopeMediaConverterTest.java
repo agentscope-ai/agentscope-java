@@ -28,6 +28,8 @@ import io.agentscope.core.message.VideoBlock;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeContentPart;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Unit tests for {@link DashScopeMediaConverter}. */
 @Tag("unit")
@@ -48,6 +50,28 @@ class DashScopeMediaConverterTest {
                     ImageBlock.builder().source(URLSource.builder().url(location).build()).build();
             assertEquals(expected, converter.convertImageBlockToUrl(image));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "https://example.com/file.txt?name=image.png",
+                "https://example.com/photos/",
+                "https://example.com",
+                "ftp://example.com/no-extension",
+                "https:///missing-host",
+                "file:///tmp/no-extension",
+                "relative/no-extension"
+            })
+    void rejectsInvalidImagePaths(String url) {
+        ImageBlock image = new ImageBlock(new URLSource(url));
+        assertThrows(IllegalArgumentException.class, () -> converter.convertImageBlockToUrl(image));
+    }
+
+    @Test
+    void rejectsNonImageHintOnExtensionlessUrl() {
+        ImageBlock image = new ImageBlock(new URLSource("https://example.com/media", "audio/mpeg"));
+        assertThrows(IllegalArgumentException.class, () -> converter.convertImageBlockToUrl(image));
     }
 
     @Test
