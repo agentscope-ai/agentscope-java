@@ -627,7 +627,7 @@ public class ShellCommandTool implements AgentTool {
                         waitElapsed);
 
                 // Terminate the process
-                process.destroyForcibly();
+                destroyProcessTree(process);
 
                 // Get partial output from async readers with short timeout
                 String stdout = getOutputWithTimeout(stdoutFuture, 1, TimeUnit.SECONDS);
@@ -667,7 +667,7 @@ public class ShellCommandTool implements AgentTool {
             logger.error("Command execution was interrupted: {}", command, e);
 
             if (process != null && process.isAlive()) {
-                process.destroyForcibly();
+                destroyProcessTree(process);
             }
 
             return formatResult(-1, "", "Error: Command execution was interrupted");
@@ -682,9 +682,22 @@ public class ShellCommandTool implements AgentTool {
             if (process != null && process.isAlive()) {
                 // Destroy the process if still alive
                 // Note: Streams are already closed by try-with-resources in StreamReader
-                process.destroyForcibly();
+                destroyProcessTree(process);
             }
         }
+    }
+
+    /**
+     * Destroy the process and all of its descendants.
+     *
+     * <p>Killing only the {@code sh}/{@code cmd.exe} wrapper leaves descendant processes
+     * running; they keep stdout/stderr open and pin the stream-reader threads. Descendants
+     * must be destroyed before the wrapper, because once the wrapper dies they are reparented
+     * and can no longer be enumerated from it.
+     */
+    private static void destroyProcessTree(Process process) {
+        process.descendants().forEach(ProcessHandle::destroyForcibly);
+        process.destroyForcibly();
     }
 
     /**
