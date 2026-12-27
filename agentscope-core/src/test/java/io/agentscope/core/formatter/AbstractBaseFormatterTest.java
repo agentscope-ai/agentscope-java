@@ -17,6 +17,7 @@ package io.agentscope.core.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.Base64Source;
@@ -25,7 +26,9 @@ import io.agentscope.core.message.DataBlock;
 import io.agentscope.core.message.DocumentBlock;
 import io.agentscope.core.message.FileIdSource;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
@@ -50,6 +53,25 @@ import org.junit.jupiter.api.Test;
 class AbstractBaseFormatterTest {
 
     private final TestFormatter formatter = new TestFormatter();
+
+    @Test
+    void expansionPreservesSurroundingMessagesAndLeavesNonToolRolesAlone() {
+        var batch =
+                ToolResultMessage.builder()
+                        .result("a", "lookup", "A")
+                        .result("b", "lookup", "B")
+                        .build();
+        var assistant = Msg.builder().role(MsgRole.ASSISTANT).content(batch.getContent()).build();
+        var single = new ToolResultMessage("c", "lookup", "C");
+        List<Msg> singleHistory = List.of(assistant, single);
+        assertSame(singleHistory, AbstractBaseFormatter.expandToolResults(singleHistory));
+        var projected = AbstractBaseFormatter.expandToolResults(List.of(assistant, batch, single));
+        assertEquals(4, projected.size());
+        assertSame(assistant, projected.get(0));
+        assertSame(batch.getContent().get(0), projected.get(1).getFirstContentBlock());
+        assertSame(batch.getContent().get(1), projected.get(2).getFirstContentBlock());
+        assertSame(single, projected.get(3));
+    }
 
     @Test
     @DisplayName("Should render a URL document reference in tool result text")

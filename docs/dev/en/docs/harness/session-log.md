@@ -104,6 +104,8 @@ Harness defaults to `WorkspaceThreadJournalStore`, scoped by its Workspace Files
 
 With `RemoteFilesystemSpec`, native thread journals use the remote `sessions` backend and its configured isolation scope. Custom `CompositeFilesystem` assemblies can pass an explicit journal backend as the third constructor argument; file routing remains independent. Existing local journals are not migrated automatically.
 
+With a sandbox filesystem, the default journal uses the host workspace's reserved storage with the configured isolation scope. USER scope falls back to the current session when there is no user ID. When `.distributedStore(...)` is set, the journal uses the shared `sessions` backend and requires atomic journal support from the BaseStore. A journal backend mounted at `agents/` still takes precedence over these defaults. The sandbox handles workspace files and commands; releasing it does not remove the journal.
+
 Override storage with `.threadJournalStore(store)`. Custom backends implement `ThreadJournalStore`; atomic storage implementations can supply `AtomicJournalStorage` and reuse `AtomicThreadJournal`. Preserve CAS, writer fencing, ordered/idempotent batches and export cursors. Filesystems expose this through `journalStorage(context)`; ordinary file reads/writes cannot implement atomic journal commits.
 
 `ThreadJournalStore.list(ctx)` discovers Threads only within the caller's storage scope; SESSION isolation does not enumerate other Sessions. In-memory stores are process-local. Shared persistence alone provides neither background claiming nor autonomous recovery; use a Durable Backend for those capabilities.

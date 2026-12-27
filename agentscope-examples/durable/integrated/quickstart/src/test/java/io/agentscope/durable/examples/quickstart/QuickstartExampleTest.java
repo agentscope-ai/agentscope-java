@@ -55,6 +55,31 @@ class QuickstartExampleTest {
     }
 
     @Test
+    void anotherRuntimeFinishesTheQueuedTurnById() throws Exception {
+        var properties = new QuickstartExampleProperties();
+        properties.setDataDirectory(directory);
+        properties.setStartRuntime(false);
+        var queued = new QuickstartExample(properties).execute();
+
+        assertThat(queued.status()).isEqualTo(TurnStatus.QUEUED);
+        assertThat(queued.modelInvocations()).isZero();
+        assertThat(queued.runs()).isZero();
+
+        properties.setTurnId(queued.turnId());
+        properties.setRequestId("unused-during-recovery");
+        properties.setStartRuntime(true);
+        var recovered = new QuickstartExample(properties).execute();
+        var reopened = new QuickstartExample(properties).execute();
+
+        assertThat(recovered.turnId()).isEqualTo(queued.turnId());
+        assertThat(recovered.status()).isEqualTo(TurnStatus.SUCCEEDED);
+        assertThat(recovered.modelInvocations()).isOne();
+        assertThat(reopened.turnId()).isEqualTo(queued.turnId());
+        assertThat(reopened.modelInvocations()).isZero();
+        assertThat(reopened.runs()).isEqualTo(recovered.runs());
+    }
+
+    @Test
     void springConfigurationBindsQuickstartProperties() {
         var source =
                 new MapConfigurationPropertySource(

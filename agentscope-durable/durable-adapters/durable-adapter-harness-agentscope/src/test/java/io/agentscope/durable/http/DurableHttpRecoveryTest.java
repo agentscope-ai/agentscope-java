@@ -39,12 +39,15 @@ import io.agentscope.core.tool.Toolkit;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.SessionSpec;
+import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ToolCall;
 import io.agentscope.durable.DurableTypes.TurnStatus;
@@ -181,6 +184,60 @@ class DurableHttpRecoveryTest {
         }
     }
 
+    @Test
+    void cancellationReachesTheMailboxBeforeRepairAndSurvivesBrainReplacement() throws Exception {
+        var request = request("cancel", "queued", "x");
+        var thread = request.thread();
+        try (var records = open(directory.resolve("cancel.db"))) {
+            var backend = new TransactionalSessionBackend(records);
+            backend.create(
+                    new SessionSpec(
+                            request.session(),
+                            new ThreadBinding("agent", "v1", "1"),
+                            DurableJson.value(null)));
+            var turn = backend.submit(thread, "first", DurableJson.value("test"));
+            var initial = backend.claim(thread, "one", Duration.ofSeconds(30)).orElseThrow();
+            var call =
+                    new ToolCall("call", "hands", "echo", DurableJson.value(Map.of("value", "x")));
+            backend.commit(
+                    initial,
+                    new Commit(
+                            "tools",
+                            0,
+                            DurableJson.value("checkpoint"),
+                            List.of(call),
+                            List.of(),
+                            List.of(),
+                            List.of(),
+                            TurnStatus.WAITING,
+                            null,
+                            null,
+                            null));
+            var owner = backend.claim(thread, "two", Duration.ofSeconds(30)).orElseThrow();
+            var admitted = backend.frame(owner).tools().get(0).request();
+            try (var executor = new SseHandsExecutor()) {
+                executor.bind("hands", backend);
+                // No background publisher or Worker is running.
+                executor.dispatchBatch(owner, List.of(admitted));
+                backend.release(owner, Duration.ZERO);
+                backend.cancel(thread, turn.turnId(), "stop");
+                var stop = backend.claim(thread, "stop", Duration.ofSeconds(30)).orElseThrow();
+                assertTrue(executor.dispatchCancellation(stop, admitted));
+                backend.release(stop, Duration.ZERO);
+                assertTrue(backend.dispatchSchedule(thread).isEmpty());
+            }
+            var replacement = new HandsMailbox(records, "hands", Duration.ofSeconds(30));
+            var delivery = replacement.claim();
+            assertEquals(
+                    ExecutionMessages.command(Kind.CANCEL, admitted), delivery.message().control());
+            var hands = new TransactionalExecutionStore(records, "hands");
+            hands.receive(delivery.message().control());
+            var late = replacement.claim().message().batch().requests().get(0);
+            hands.receive(ExecutionMessages.command(Kind.EXECUTE, late));
+            assertEquals(ExecutionState.CANCELLED, hands.query(admitted).state());
+        }
+    }
+
     private static ExecutionRequest request(String session, String id, String data) {
         return new ExecutionRequest(
                 id,
@@ -228,6 +285,72 @@ class DurableHttpRecoveryTest {
                     assertThrows(DurableException.class, () -> executor.startExecution(impossible))
                             .code());
             assertEquals(ExecutionState.NOT_FOUND, executor.query(impossible, null).state());
+        }
+    }
+
+    @Test
+    void deferredResultSurvivesDrainTimeoutAndReplacementWithoutAnotherStart() throws Exception {
+        var server = new WebFluxTestServer();
+        var posts = new AtomicInteger();
+        var file = directory.resolve("handover.db");
+        var provider = mock(Executor.class);
+        try {
+            server.add(
+                    RouterFunctions.route()
+                            .POST(
+                                    "/events",
+                                    request ->
+                                            request.bodyToMono(String.class)
+                                                    .flatMap(
+                                                            body -> {
+                                                                posts.incrementAndGet();
+                                                                return ServerResponse.ok()
+                                                                        .contentType(
+                                                                                MediaType
+                                                                                        .APPLICATION_JSON)
+                                                                        .bodyValue(
+                                                                                DurableHttpResponse
+                                                                                        .result(
+                                                                                                true)
+                                                                                        .body());
+                                                            }))
+                            .build());
+            try (var records = open(file);
+                    var first =
+                            SseHandsWorker.builder(
+                                            server.uri("/"), "hands", records, ignored -> provider)
+                                    .pollInterval(POLL)
+                                    .onError(ignored -> {})
+                                    .build()) {
+                var ledger = new TransactionalExecutionStore(records, "hands", ignored -> {});
+                var task = request("handover", "once", "x");
+                ledger.admit(task);
+                ledger.denyStart(
+                        ledger.claim(task, "owner", Duration.ofMinutes(1)).orElseThrow(), "denied");
+                var key = ledger.pendingPublications(1).get(0);
+                ledger.deferPublication(key, Duration.ofMinutes(5));
+                first.start();
+                assertFalse(first.drain(Duration.ofMillis(100)));
+                assertEquals(1, first.statistics(10).pendingPublications());
+                assertEquals(0, posts.get());
+            }
+            try (var records = open(file);
+                    var next =
+                            SseHandsWorker.builder(
+                                            server.uri("/"), "hands", records, ignored -> provider)
+                                    .pollInterval(POLL)
+                                    .onError(ignored -> {})
+                                    .build()) {
+                var ledger = new TransactionalExecutionStore(records, "hands", ignored -> {});
+                ledger.deferPublication(ledger.keys(null, 1).get(0), Duration.ZERO);
+                next.start();
+                assertTrue(next.drain(Duration.ofSeconds(AWAIT_DEADLINE_SECONDS)));
+                assertEquals(0, next.statistics(10).pendingPublications());
+                assertTrue(posts.get() > 0);
+                verify(provider, times(0)).startExecution(any());
+            }
+        } finally {
+            server.close();
         }
     }
 
@@ -286,7 +409,13 @@ class DurableHttpRecoveryTest {
                             .build());
             worker.start();
             assertTrue(healthyPosted.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
+            assertThrows(IllegalArgumentException.class, () -> worker.drain(Duration.ofMillis(-1)));
+            assertFalse(worker.drain(Duration.ofMillis(100)));
+            assertFalse(worker.status().accepting());
+            assertThrows(IllegalStateException.class, worker::start);
             recover.set(true);
+            assertTrue(worker.drain(Duration.ofSeconds(AWAIT_DEADLINE_SECONDS)));
+            assertEquals(0, worker.statistics(100).pendingPublications());
             assertTrue(retried.await(AWAIT_DEADLINE_SECONDS, TimeUnit.SECONDS));
         } finally {
             server.close();
@@ -536,8 +665,14 @@ class DurableHttpRecoveryTest {
             assertTrue(streams.get() >= 2);
             assertFalse(left.status().status().terminal());
             assertFalse(right.status().status().terminal());
+            assertFalse(worker.drain(Duration.ofMillis(100)));
+            assertFalse(worker.status().accepting());
+            var connections = streams.get();
             finish.countDown();
             var deadline = Duration.ofSeconds(AWAIT_DEADLINE_SECONDS);
+            assertTrue(worker.drain(deadline));
+            assertEquals(0, worker.statistics(10).pendingPublications());
+            assertEquals(connections, streams.get());
             var leftResult = left.await(deadline).toCompletableFuture().get(35, TimeUnit.SECONDS);
             var rightResult = right.await(deadline).toCompletableFuture().get(35, TimeUnit.SECONDS);
             assertEquals(TurnStatus.SUCCEEDED, leftResult.status(), leftResult.error());

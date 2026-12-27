@@ -165,9 +165,9 @@ final class ResponsesStreamingAssembler {
                     results.add(handleFunctionCallArgumentsDelta(deltaEvent));
                 }
             } else if (event.isCompleted()) {
-                results.add(handleTerminal(event.asCompleted().response()));
+                results.add(handleTerminal(event.asCompleted().responseOrThrow()));
             } else if (event.isIncomplete()) {
-                results.add(handleTerminal(event.asIncomplete().response()));
+                results.add(handleTerminal(event.asIncomplete().responseOrThrow()));
             } else if (event.isFailed()) {
                 throw handleFailed(event.asFailed());
             } else if (event.isError()) {
@@ -180,31 +180,33 @@ final class ResponsesStreamingAssembler {
         // ── Event handlers ──
 
         private void handleOutputItemAdded(ResponseOutputItemAddedEvent event) {
-            ResponseOutputItem item = event.item();
+            ResponseOutputItem item = event.itemOrThrow();
             if (item.isFunctionCall()) {
                 ResponseFunctionToolCall call = item.asFunctionCall();
                 Optional<String> itemIdOpt = call.id();
                 if (itemIdOpt.isPresent()) {
                     if (!ToolValidator.requireNonBlank(
-                            "OpenAI official", call.name(), call.callId())) {
+                            "OpenAI official", call.nameOrThrow(), call.callIdOrThrow())) {
                         return;
                     }
                     itemRegistry.put(
                             itemIdOpt.get(),
                             new ToolCallInfo(
-                                    call.callId(), call.name(), call.namespace().orElse(null)));
+                                    call.callIdOrThrow(),
+                                    call.nameOrThrow(),
+                                    call.namespace().orElse(null)));
                 } else {
                     log.warn(
                             "Function call output item missing item ID; subsequent argument"
                                     + " deltas will use placeholder, callId={}, name={}",
-                            call.callId(),
-                            call.name());
+                            call.callIdOrThrow(),
+                            call.nameOrThrow());
                 }
             }
         }
 
         private List<ChatResponse> handleOutputItemDone(ResponseOutputItemDoneEvent event) {
-            ResponseOutputItem item = event.item();
+            ResponseOutputItem item = event.itemOrThrow();
             if (ResponsesToolHelper.isClientToolSearch(item)) {
                 return List.of(
                         ChatResponse.builder()
@@ -225,19 +227,19 @@ final class ResponsesStreamingAssembler {
 
         private ChatResponse handleTextDelta(ResponseTextDeltaEvent event) {
             List<ContentBlock> content = new ArrayList<>();
-            content.add(TextBlock.builder().text(event.delta()).build());
+            content.add(TextBlock.builder().text(event.deltaOrThrow()).build());
             return ChatResponse.builder().content(content).build();
         }
 
         private ChatResponse handleReasoningSummaryDelta(
                 ResponseReasoningSummaryTextDeltaEvent event) {
             List<ContentBlock> content = new ArrayList<>();
-            content.add(ThinkingBlock.builder().thinking(event.delta()).build());
+            content.add(ThinkingBlock.builder().thinking(event.deltaOrThrow()).build());
             return ChatResponse.builder().content(content).build();
         }
 
         private void handleReasoningTextDelta(ResponseReasoningTextDeltaEvent event) {
-            String delta = event.delta();
+            String delta = event.deltaOrThrow();
             if (!delta.isEmpty()) {
                 reasoningTextAccumulator.append(delta);
             }
@@ -245,7 +247,7 @@ final class ResponsesStreamingAssembler {
 
         private ChatResponse handleFunctionCallArgumentsDelta(
                 ResponseFunctionCallArgumentsDeltaEvent event) {
-            ToolCallInfo info = itemRegistry.get(event.itemId());
+            ToolCallInfo info = itemRegistry.get(event.itemIdOrThrow());
             String callId = info != null ? info.callId() : "";
             String name = info != null ? info.name() : FRAGMENT_PLACEHOLDER;
             Map<String, Object> metadata = new HashMap<>();
@@ -258,7 +260,7 @@ final class ResponsesStreamingAssembler {
                             .id(callId)
                             .name(name)
                             .input(new HashMap<>())
-                            .content(event.delta())
+                            .content(event.deltaOrThrow())
                             .metadata(metadata.isEmpty() ? null : metadata)
                             .build());
             return ChatResponse.builder().content(content).build();
@@ -274,7 +276,7 @@ final class ResponsesStreamingAssembler {
 
             // Re-extraction from terminal response.output()
             String encryptedContent = null;
-            for (ResponseOutputItem item : response.output()) {
+            for (ResponseOutputItem item : response.outputOrThrow()) {
                 if (item.isReasoning()) {
                     ResponseReasoningItem reasoning = item.asReasoning();
                     if (encryptedContent == null) {
@@ -288,7 +290,7 @@ final class ResponsesStreamingAssembler {
             String reasoningText = reasoningTextAccumulator.toString();
 
             // Build metadata
-            String responseId = response.id();
+            String responseId = response.idOrThrow();
             Map<String, Object> metadata = ResponsesHelper.extractResponseMetadata(response);
             String finishReason = (String) metadata.get(OpenAIOfficialConstants.MD_RESPONSE_STATUS);
             ChatUsage usage = ResponsesHelper.extractUsage(response, startTime);
@@ -319,11 +321,12 @@ final class ResponsesStreamingAssembler {
 
         private String extractRefusal(Response response) {
             StringBuilder refusalBuilder = new StringBuilder();
-            for (ResponseOutputItem item : response.output()) {
+            for (ResponseOutputItem item : response.outputOrThrow()) {
                 if (item.isMessage()) {
-                    for (ResponseOutputMessage.Content content : item.asMessage().content()) {
+                    for (ResponseOutputMessage.Content content :
+                            item.asMessage().contentOrThrow()) {
                         if (content.isRefusal()) {
-                            refusalBuilder.append(content.asRefusal().refusal());
+                            refusalBuilder.append(content.asRefusal().refusalOrThrow());
                         }
                     }
                 }
@@ -332,24 +335,20 @@ final class ResponsesStreamingAssembler {
         }
 
         private OpenAIOfficialModelException handleFailed(ResponseFailedEvent event) {
-            Response response = event.response();
+            Response response = event.responseOrThrow();
             Optional<ResponseError> errorOpt = response.error();
             if (errorOpt.isEmpty()) {
                 return new OpenAIOfficialModelException(
                         "OpenAI API stream failed", null, modelName);
             }
             ResponseError error = errorOpt.get();
-            String message = error.message();
-            try {
-                message = message + " (code: " + error.code().asString() + ")";
-            } catch (RuntimeException ignored) {
-                // code field may be missing — ResponseError.code() uses getRequired
-            }
+            String code = error.code().map(ResponseError.Code::asString).orElse(null);
+            String message = error.messageOrThrow() + (code == null ? "" : " (code: " + code + ")");
             return new OpenAIOfficialModelException(message, null, modelName);
         }
 
         private OpenAIOfficialModelException handleErrorEvent(ResponseErrorEvent event) {
-            String message = event.message();
+            String message = event.messageOrThrow();
             Optional<String> code = event.code();
             if (code.isPresent()) {
                 message = message + " (code: " + code.get() + ")";

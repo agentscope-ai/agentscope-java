@@ -169,6 +169,16 @@ public class LocalFilesystem implements AbstractFilesystem {
     }
 
     /**
+     * Creates a local filesystem with the default search file size limit.
+     *
+     * @param rootDir root directory for all operations ({@code null} means CWD)
+     * @param virtualMode when true, all paths are anchored to rootDir and traversal is blocked
+     */
+    public LocalFilesystem(Path rootDir, boolean virtualMode) {
+        this(rootDir, virtualMode, DEFAULT_MAX_FILE_SIZE_MB);
+    }
+
+    /**
      * Creates a abstract filesystem with explicit configuration.
      *
      * @param rootDir root directory for all operations ({@code null} means CWD)
@@ -366,7 +376,7 @@ public class LocalFilesystem implements AbstractFilesystem {
             // A caller with no directory yet has an empty root, not a broken one.
             return path == null || path.isBlank()
                     ? LsResult.success(List.of())
-                    : LsResult.fail("Path does not exist: " + path);
+                    : LsResult.notFound(path);
         }
         if (!Files.isDirectory(dirPath)) {
             return LsResult.fail("Not a directory: " + path);
@@ -398,6 +408,7 @@ public class LocalFilesystem implements AbstractFilesystem {
             }
         } catch (IOException e) {
             log.warn("ls failed for {}: {}", path, e.getMessage());
+            return LsResult.fail("Error listing '" + path + "': " + e.getMessage());
         }
 
         results.sort(Comparator.comparing(FileInfo::path));
@@ -432,7 +443,10 @@ public class LocalFilesystem implements AbstractFilesystem {
 
             String[] lines = content.split("\n", -1);
             int startIdx = Math.max(0, offset);
-            int endIdx = limit > 0 ? Math.min(startIdx + limit, lines.length) : lines.length;
+            int endIdx =
+                    limit > 0
+                            ? (int) Math.min((long) startIdx + limit, lines.length)
+                            : lines.length;
 
             if (startIdx >= lines.length) {
                 return ReadResult.fail(
@@ -705,15 +719,10 @@ public class LocalFilesystem implements AbstractFilesystem {
         try {
             if (!link && Files.isDirectory(resolved)) {
                 try (Stream<Path> walk = Files.walk(resolved)) {
-                    walk.sorted(Comparator.reverseOrder())
-                            .forEach(
-                                    p -> {
-                                        try {
-                                            Files.delete(p);
-                                        } catch (IOException e) {
-                                            log.warn("Failed to delete {}: {}", p, e.getMessage());
-                                        }
-                                    });
+                    var entries = walk.sorted(Comparator.reverseOrder()).iterator();
+                    while (entries.hasNext()) {
+                        Files.delete(entries.next());
+                    }
                 }
             } else {
                 Files.delete(resolved);

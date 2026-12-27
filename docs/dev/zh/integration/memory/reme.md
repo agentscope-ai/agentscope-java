@@ -3,13 +3,26 @@ title: ReMe
 en_link: /dev/en/integration/memory/reme
 ---
 
-`agentscope-extensions-reme` 接入自托管的 ReMe 记忆服务，特点是基于 **trajectory（对话轨迹）** 抽取长期记忆，并按 **workspace** 隔离。
+`agentscope-extensions-reme` 通过 ReMe 的个人记忆 API 从对话轨迹中提取记忆，并按工作区检索。
+
+## 服务端兼容性
+
+配置 `apiBaseUrl` 前，请确认 ReMe 服务支持下表中的两个请求。`ReMeLongTermMemory` 在写入和检索时都会把配置的 `userId` 作为 `workspace_id` 发送。
+
+| 方法 | 必需接口 | 请求字段 |
+| --- | --- | --- |
+| `record()` | `POST /summary_personal_memory` | `workspace_id`、`trajectories[].messages` |
+| `retrieve()` | `POST /retrieve_personal_memory` | `workspace_id`、`query`、`top_k` |
+
+ReMe `0.4.0.6` 在默认配置下对这两个请求均返回 HTTP 404。该版本的 `/auto_memory` 和 `/search` 使用不同的请求和响应格式，仅替换 URL 无法兼容。
+
+如果检索一直返回空字符串，请检查服务端访问日志中是否有 404。遇到 404 时，`record()` 会向调用方传递 `IOException`，而 `retrieve()` 会返回空字符串，与没有匹配记忆时的结果相同。
 
 ## 何时使用
 
 - 想要一个轻量的本地记忆服务，启动门槛低。
 - 关注整段对话轨迹的摘要，而不是单条消息级的存储。
-- 用 `userId` 表达逻辑工作区，每个用户一份独立记忆。
+- 服务端能按 `workspace_id` 限定记忆的写入和检索范围。
 
 ## 添加依赖
 
@@ -39,12 +52,14 @@ ReActAgent agent = ReActAgent.builder()
     .build();
 ```
 
-`userId` 在 ReMe 里实际作为 `workspace_id`，这是 ReMe 用来切分记忆的最小单位。
+如果需要隔离不同用户的记忆，请为每个用户配置不同的 `userId`，并验证服务端只返回对应工作区的记忆。
+
+在 ReMe `0.4.0.6` 中，`/auto_memory` 请求里的 `session_id` 用来标识会话。默认的 `/search` 接口会搜索整个工作区。即使在检索请求顶层传入 `session_id` 或 `workspace_id`，关键词检索仍可能返回其他用户的记忆。
 
 ## 工作机制
 
-- **写入（record）**：把过滤后的对话拼成一个 `ReMeTrajectory`，作为整体送给 ReMe 的 `add` 接口；服务端再用 LLM 把轨迹抽取成可检索的记忆片段。
-- **检索（retrieve）**：以当前消息为 query 调用 ReMe 的 `search`，优先返回服务端聚合的 `answer`，没有时退化为多个 memory 片段拼接。
+- `record()` 将过滤后的消息合并为一个 `ReMeTrajectory`，交给服务端生成摘要。
+- `retrieve()` 用当前消息发起查询，优先返回服务端的 `answer`。如果该字段为空，则拼接 `metadata.memory_list` 中的记忆片段。
 
 写入时遵循与 Bailian 相同的过滤策略：
 
@@ -60,4 +75,4 @@ ReActAgent agent = ReActAgent.builder()
 | `apiBaseUrl(String)` | ✅ | - | ReMe 服务地址，例如 `http://localhost:8002` |
 | `timeout(Duration)` | ❌ | `60s` | HTTP 请求超时 |
 
-> ReMe 暂未提供更细粒度的 metadata 过滤；如果需要按业务标签切分，建议在 `userId` 里编码命名空间（例如 `tenant-a:project-1`）。
+> 此扩展不提供元数据过滤。如果需要按项目分开存储记忆，请在支持工作区隔离的服务端为每个项目使用独立的工作区 ID。

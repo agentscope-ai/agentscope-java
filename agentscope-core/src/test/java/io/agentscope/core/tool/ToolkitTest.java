@@ -895,6 +895,9 @@ class ToolkitTest {
                 .tool(new DynamicContextTool())
                 .presetParameters(initialParams)
                 .apply();
+        assertTrue(toolkit.hasToolPresetParameter("dynamicContext", "sessionId"));
+        assertFalse(toolkit.hasToolPresetParameter("dynamicContext", "path"));
+        assertFalse(toolkit.hasToolPresetParameter("unknown", "sessionId"));
 
         // First call
         Map<String, Object> emptyInput = Map.of();
@@ -932,6 +935,8 @@ class ToolkitTest {
                                         .build())
                         .block();
         assertTrue(getResultText(result2).contains("session_002"), "Should use updated session");
+        toolkit.updateToolPresetParameters("dynamicContext", null);
+        assertFalse(toolkit.hasToolPresetParameter("dynamicContext", "sessionId"));
     }
 
     @Test

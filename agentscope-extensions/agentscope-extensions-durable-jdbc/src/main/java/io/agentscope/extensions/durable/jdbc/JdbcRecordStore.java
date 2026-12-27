@@ -41,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
@@ -989,6 +990,20 @@ public final class JdbcRecordStore implements RecordStore {
         int second = part.indexOf(':', first + 1);
         int third = part.indexOf(':', second + 1);
         return third < 0 ? "data" : part.substring(second + 1, third);
+    }
+
+    @Override
+    public Optional<Boolean> hasScheduledWork(String queue) {
+        checkKey(queue, 256, "queue");
+        try (var c = connect();
+                var s = c.prepareStatement("SELECT 1 FROM durable_work WHERE queue=? LIMIT 1")) {
+            s.setString(1, queue);
+            try (var rs = s.executeQuery()) {
+                return Optional.of(rs.next());
+            }
+        } catch (SQLException e) {
+            throw unavailable(e);
+        }
     }
 
     @Override

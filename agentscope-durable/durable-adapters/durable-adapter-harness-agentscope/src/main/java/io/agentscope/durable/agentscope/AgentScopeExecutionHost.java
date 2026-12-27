@@ -608,7 +608,8 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                     // The start facts and the authoritative stop check commit together.
                     // Recovery of an already completed model needs only cached control.
                     checkControl();
-                    String hash = requestHash(model, purpose, messages, tools, options);
+                    var digest = requestDigest(model, purpose, messages, tools, options);
+                    String hash = digest.current();
                     String id = null;
                     long checkpoint = 0;
                     var history = log.scan(log.recoveryPosition(), log.head().seq());
@@ -619,7 +620,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                             if (DurableEventSchemas.MODEL.equals(event.type())
                                     && frame.id().equals(data.get("frame"))
                                     && ((Number) data.get("slot")).intValue() == index) {
-                                if (!hash.equals(data.get("requestHash")))
+                                if (!digest.matches(data.get("requestHash")))
                                     throw new DurableException(
                                             DurableException.Code.CONFLICT,
                                             "Finalization replay request differs");
@@ -661,7 +662,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                                 == pendingIteration;
                         if (!replayed.contains(event.eventId())
                                 && (pendingReasoning
-                                        || hash.equals(outcome.get("replayHash"))
+                                        || digest.matches(outcome.get("replayHash"))
                                                 && (active
                                                         ? id.equals(data.get("modelCallId"))
                                                         : event.seq() > checkpoint))) {
@@ -681,6 +682,10 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                             Flux.defer(
                                             () -> {
                                                 String key = pendingProviderKeys.remove(hash);
+                                                if (key == null && !pendingProviderKeys.isEmpty())
+                                                    key =
+                                                            pendingProviderKeys.remove(
+                                                                    digest.legacy().get());
                                                 log.modelStarted(
                                                         call,
                                                         new ModelCapture(
@@ -702,6 +707,7 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
 
     @Override
     public GenerateOptions providerOptions(String callId, GenerateOptions options) {
+        options = ModelExecutor.providerOptions(durable.settings(), options);
         if (options != null
                 && options.getAdditionalHeaders().keySet().stream()
                         .anyMatch("Idempotency-Key"::equalsIgnoreCase)) return options;
@@ -931,7 +937,16 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                     "Model reply deadline exceeded for call " + pendingRequest.callId());
     }
 
-    static String requestHash(
+    // Older journals hashed the full GenerateOptions. Only compute that digest on a miss,
+    // and never serialize a host's retry policy to do so.
+    record RequestDigest(String current, Supplier<String> legacy) {
+        boolean matches(Object stored) {
+            return current.equals(stored)
+                    || (stored instanceof String && stored.equals(legacy.get()));
+        }
+    }
+
+    static RequestDigest requestDigest(
             String model,
             String purpose,
             List<Msg> messages,
@@ -948,8 +963,28 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
         data.put("purpose", purpose);
         data.put("messages", normalized);
         data.put("tools", tools);
-        data.put("options", options);
-        return DurableJson.hash(data);
+        data.put("options", QueuedModelRequest.generationOptions(options));
+        return new RequestDigest(
+                DurableJson.hash(data),
+                () -> {
+                    var legacy = new LinkedHashMap<>(data);
+                    if (options != null) {
+                        var fields = (ObjectNode) QueuedModelRequest.generationOptions(options);
+                        fields.putNull("executionConfig");
+                        fields.put("apiKey", options.getApiKey());
+                        fields.put("baseUrl", options.getBaseUrl());
+                        fields.put("endpointPath", options.getEndpointPath());
+                        fields.set(
+                                "additionalHeaders",
+                                DurableJson.value(options.getAdditionalHeaders()));
+                        fields.set(
+                                "additionalQueryParams",
+                                DurableJson.value(options.getAdditionalQueryParams()));
+                        fields.set("toolChoice", DurableJson.value(options.getToolChoice()));
+                        legacy.put("options", fields);
+                    }
+                    return DurableJson.hash(legacy);
+                });
     }
 
     private static void normalize(ObjectNode message) {

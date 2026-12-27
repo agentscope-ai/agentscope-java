@@ -65,6 +65,11 @@ public final class DurableSession {
         return runtime.call(operation, values);
     }
 
+    /** Committed consumption across all Threads in this Session. */
+    public DurableUsage usage() {
+        return DurableJson.convert(call("getUsage"), DurableUsage.class);
+    }
+
     public SessionView view() {
         return DurableJson.convert(call("getSession"), SessionView.class);
     }

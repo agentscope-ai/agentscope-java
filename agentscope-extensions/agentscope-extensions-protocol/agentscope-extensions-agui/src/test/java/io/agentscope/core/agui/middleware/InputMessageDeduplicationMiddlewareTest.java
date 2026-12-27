@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -73,6 +74,8 @@ import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.message.VideoBlock;
 import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.middleware.AgentInput;
+import io.agentscope.core.middleware.FinalAnswerDecision;
+import io.agentscope.core.middleware.FinalAnswerInput;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
@@ -1204,6 +1207,103 @@ class InputMessageDeduplicationMiddlewareTest {
                             .filter(message -> message.getRole() == MsgRole.USER)
                             .map(Msg::getTextContent)
                             .toList());
+        }
+
+        @Test
+        @DisplayName(
+                "a regenerate after a gate retry asks the question again, not the gate's"
+                        + " feedback")
+        void aRegenerateAfterAGateRetryAsksTheQuestionAgain() {
+            ScriptedModel model = new ScriptedModel();
+            AtomicInteger consultations = new AtomicInteger();
+            // Vetoes the first answer it is shown; the next one passes.
+            MiddlewareBase gate =
+                    new MiddlewareBase() {
+                        @Override
+                        public Mono<FinalAnswerDecision> onFinalAnswer(
+                                RuntimeContext ctx, FinalAnswerInput input) {
+                            return Mono.just(
+                                    consultations.getAndIncrement() == 0
+                                            ? FinalAnswerDecision.retry(
+                                                    user("rewrite: cite a source"))
+                                            : FinalAnswerDecision.accept());
+                        }
+                    };
+            ReActAgent agent =
+                    ReActAgent.builder()
+                            .name("asst")
+                            .model(model)
+                            .toolkit(new Toolkit())
+                            .stateStore(new InMemoryAgentStateStore())
+                            .middleware(new InputMessageDeduplicationMiddleware())
+                            .middleware(gate)
+                            .build();
+
+            agent.call(List.of(user("u1", "hello")), CONTEXT).block(TIMEOUT);
+
+            assertEquals(
+                    List.of("hello", "ok", "rewrite: cite a source"),
+                    texts(model.rounds.get(1)),
+                    "the retry round saw the rejected draft and the gate's feedback");
+            assertEquals(
+                    List.of("hello", "ok"),
+                    texts(conversation(agent)),
+                    "the conversation holds what was delivered; nothing of the retry enters it");
+
+            // A front end regenerates: the finished run comes back as the client holds it.
+            agent.call(List.of(user("u1", "hello"), assistant("ok")), CONTEXT).block(TIMEOUT);
+
+            assertEquals(
+                    List.of("hello", "ok", "hello", "ok"),
+                    texts(conversation(agent)),
+                    "the question is handed over again, never the gate's feedback");
+        }
+
+        @Test
+        @DisplayName(
+                "a failed gate call leaves nothing behind: the conversation holds the question"
+                        + " only, and a re-run of it starts over")
+        void aFailedGateCallLeavesNothingBehind() {
+            ScriptedModel model = new ScriptedModel();
+            MiddlewareBase neverPassing =
+                    new MiddlewareBase() {
+                        @Override
+                        public Mono<FinalAnswerDecision> onFinalAnswer(
+                                RuntimeContext ctx, FinalAnswerInput input) {
+                            return Mono.just(
+                                    FinalAnswerDecision.retry(user("rewrite: cite a source")));
+                        }
+                    };
+            ReActAgent agent =
+                    ReActAgent.builder()
+                            .name("asst")
+                            .model(model)
+                            .toolkit(new Toolkit())
+                            .stateStore(new InMemoryAgentStateStore())
+                            .middleware(new InputMessageDeduplicationMiddleware())
+                            .middleware(neverPassing)
+                            .build();
+
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> agent.call(List.of(user("u1", "hello")), CONTEXT).block(TIMEOUT));
+            assertEquals(
+                    List.of("hello"),
+                    texts(conversation(agent)),
+                    "nothing of the failed episode is in the conversation");
+            assertNull(
+                    agent.getAgentState(CONTEXT).getFinalAnswerRetry(), "nor pending on the state");
+
+            // The front end resends the question. It is still unanswered, so the middleware
+            // hands over nothing new: the agent reasons again, from the saved state.
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> agent.call(List.of(user("u1", "hello")), CONTEXT).block(TIMEOUT));
+
+            assertEquals(
+                    List.of("hello"),
+                    texts(model.rounds.get(11)),
+                    "the re-run starts over: nothing of the failed call reaches the model");
         }
 
         @Test

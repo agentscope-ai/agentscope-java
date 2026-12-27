@@ -17,11 +17,13 @@ package io.agentscope.harness.agent.sandbox;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceProjectionEntry;
+import io.agentscope.harness.agent.sandbox.snapshot.NoopSandboxSnapshot;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshot;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -37,6 +39,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Grant-layer revocation: a narrowed projection must REMOVE previously projected files from
@@ -223,6 +228,86 @@ class WorkspaceProjectionRevocationTest {
 
         assertTrue(sandbox.exists(ALPHA), "newly projected");
         assertTrue(sandbox.exists(BETA), "generic semantics: unmanaged narrowing never deletes");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    @DisplayName("cold start replays unchanged projections without a restorable snapshot")
+    void coldStartReplaysUnchangedProjection(boolean managed, boolean previouslyReady)
+            throws Exception {
+        Files.createDirectories(hostSource.resolve("skills/demo"));
+        Files.writeString(hostSource.resolve("skills/demo/SKILL.md"), "demo");
+        FakeState state = new FakeState();
+        state.setSnapshot(new NoopSandboxSnapshot());
+        state.setWorkspaceSpec(specWithRoots(managed, AGENTS, "skills", ".skills-cache"));
+        FakeSandbox first = new FakeSandbox(state, tempDir.resolve("sandbox"));
+        first.start();
+        assertTrue(first.exists(AGENTS));
+        assertTrue(first.exists("skills/demo/SKILL.md"));
+        assertTrue(first.exists(ALPHA));
+        first.stop();
+        String hash = state.getWorkspaceProjectionHash();
+        assertNotNull(hash);
+        assertEquals(managed, state.getProjectedWorkspacePaths() != null);
+        first.wipeWorkspace();
+
+        // Docker recreation clears readiness; other lost workspaces can still carry it.
+        // Reuse the recorded metadata with a new backend instance in both cases.
+        state.setWorkspaceRootReady(previouslyReady);
+        FakeSandbox second = new FakeSandbox(state, first.workspaceDir);
+        second.start();
+
+        assertTrue(second.exists(AGENTS), "instructions must be projected into the new workspace");
+        assertTrue(second.exists("skills/demo/SKILL.md"), "skill files must be re-projected");
+        assertTrue(second.exists(ALPHA), "staged skills must be re-projected");
+        assertEquals(1, second.hydrations, "the unchanged projection still needs hydration");
+        assertEquals(hash, state.getWorkspaceProjectionHash());
+        assertTrue(state.isWorkspaceRootReady());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("preserved workspace still skips an unchanged projection")
+    void preservedWorkspaceSkipsUnchangedProjection(boolean managed) throws Exception {
+        FakeState state = new FakeState();
+        state.setSnapshot(new NoopSandboxSnapshot());
+        state.setWorkspaceSpec(specWithRoots(managed, AGENTS, ".skills-cache"));
+        FakeSandbox sandbox = new FakeSandbox(state, tempDir.resolve("sandbox"));
+        sandbox.start();
+        sandbox.stop();
+        int hydrations = sandbox.hydrations;
+        int rebuilds = sandbox.rootDeleteCommands().size();
+
+        sandbox.start();
+
+        assertTrue(sandbox.exists(AGENTS));
+        assertTrue(sandbox.exists(ALPHA));
+        assertEquals(hydrations, sandbox.hydrations, "preserved content must not be overwritten");
+        assertEquals(rebuilds, sandbox.rootDeleteCommands().size());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    @DisplayName("snapshot restores keep unmanaged hash-skips and managed rebuilds")
+    void snapshotRestoreKeepsProjectionSemantics(boolean managed, boolean previouslyReady)
+            throws Exception {
+        FakeState state = new FakeState();
+        state.setSnapshot(new InMemorySnapshot());
+        state.setWorkspaceSpec(specWithRoots(managed, AGENTS, ".skills-cache"));
+        FakeSandbox sandbox = new FakeSandbox(state, tempDir.resolve("sandbox"));
+        sandbox.start();
+        sandbox.stop();
+        int hydrations = sandbox.hydrations;
+        int rebuilds = sandbox.rootDeleteCommands().size();
+        sandbox.wipeWorkspace();
+        state.setWorkspaceRootReady(previouslyReady);
+
+        sandbox.start();
+
+        assertTrue(sandbox.exists(AGENTS));
+        assertTrue(sandbox.exists(ALPHA));
+        assertEquals(hydrations + (managed ? 2 : 1), sandbox.hydrations);
+        assertEquals(rebuilds + (managed ? 1 : 0), sandbox.rootDeleteCommands().size());
     }
 
     @Test
@@ -490,12 +575,17 @@ class WorkspaceProjectionRevocationTest {
     /** Filesystem-backed fake: the workspace is a temp dir, exec is parsed by hand. */
     private static final class FakeSandbox extends AbstractBaseSandbox {
         private final Path workspaceDir;
+        private int hydrations;
         private final List<String> deleteCommands = new ArrayList<>();
         private final List<String> rootDeleteCommands = new ArrayList<>();
 
         FakeSandbox(SandboxState state) throws Exception {
+            this(state, Files.createTempDirectory("projection-revocation"));
+        }
+
+        FakeSandbox(SandboxState state, Path workspaceDir) {
             super(state);
-            workspaceDir = Files.createTempDirectory("projection-revocation");
+            this.workspaceDir = workspaceDir;
         }
 
         boolean exists(String relativePath) {
@@ -640,6 +730,7 @@ class WorkspaceProjectionRevocationTest {
 
         @Override
         protected void doHydrateWorkspace(InputStream archive) throws Exception {
+            hydrations++;
             WorkspaceArchiveExtractor.extractTarArchive(workspaceDir, archive);
         }
 

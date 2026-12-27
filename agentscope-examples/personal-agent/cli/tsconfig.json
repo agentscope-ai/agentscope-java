@@ -1,0 +1,19 @@
+{
+  "extends": "../../managed-agents/tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "rootDir": "src",
+    "tsBuildInfoFile": "dist/tsconfig.tsbuildinfo"
+  },
+  "include": [
+    "src/**/*.ts"
+  ],
+  "references": [
+    {
+      "path": "../../managed-agents/sdk/typescript"
+    },
+    {
+      "path": "../sdk/typescript"
+    }
+  ]
+}

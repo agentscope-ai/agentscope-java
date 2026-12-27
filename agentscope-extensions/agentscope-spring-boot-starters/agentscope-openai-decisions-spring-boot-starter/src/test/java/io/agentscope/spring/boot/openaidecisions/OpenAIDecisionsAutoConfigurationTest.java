@@ -154,7 +154,8 @@ class OpenAIDecisionsAutoConfigurationTest {
                             var captured = ArgumentCaptor.forClass(DecisionCreateParams.class);
                             verify(sdk.decisions())
                                     .create(captured.capture(), any(RequestOptions.class));
-                            assertThat(captured.getValue().model()).isEqualTo("second-model");
+                            assertThat(captured.getValue().modelOrThrow())
+                                    .isEqualTo("second-model");
                         });
         verify(sdk, never()).close();
     }

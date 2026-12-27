@@ -28,6 +28,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatResponse;
@@ -60,6 +61,23 @@ class OllamaMultiAgentFormatterTest {
     void setUp() {
         formatter = new OllamaMultiAgentFormatter();
         imagePath = "src/test/resources/dog.png";
+    }
+
+    @Test
+    void preservesBatchedToolResultsInChatAndMultiAgentRequests() {
+        List<Msg> history =
+                List.of(
+                        ToolResultMessage.builder()
+                                .result("a", "lookup", "A")
+                                .result("b", "lookup", "B")
+                                .build());
+        for (var result :
+                List.of(new OllamaChatFormatter().format(history), formatter.format(history))) {
+            assertEquals(
+                    List.of("a", "b"), result.stream().map(OllamaMessage::getToolCallId).toList());
+            assertEquals(
+                    List.of("A", "B"), result.stream().map(OllamaMessage::getContent).toList());
+        }
     }
 
     @Test

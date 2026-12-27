@@ -97,7 +97,7 @@ class RuntimeHostTest {
     }
 
     @Test
-    void incompatibleHostLeavesTheRunAvailableToACompatibleReplacement() {
+    void incompatibleHostLeavesTheRunAvailableToACompatibleReplacement() throws Exception {
         var adapter = mock(HarnessAdapter.class);
         when(adapter.capabilities())
                 .thenReturn(
@@ -119,17 +119,31 @@ class RuntimeHostTest {
                     new SessionSpec(
                             key, new ThreadBinding("agent", "v1", "1"), DurableJson.value(null)));
             var turn = runtime.getSession(key).submit("input", "hello");
-            runtime.tick(
-                    new ThreadKey(
-                            key, "main")); // A stale notification can reach a host with a different
-            // definition.
+            var thread = new ThreadKey(key, "main");
+            var before = turn.status();
+            runtime.tick(thread);
             assertEquals(
                     DurableException.Code.INCOMPATIBLE,
-                    ((DurableException) runtime.lastFailure(new ThreadKey(key, "main"))).code());
-            assertEquals(
-                    TurnStatus.RUNNING,
-                    backend.turn(new ThreadKey(key, "main"), turn.turnId()).status());
-            assertEquals(null, backend.turn(new ThreadKey(key, "main"), turn.turnId()).waiting());
+                    ((DurableException) runtime.lastFailure(thread)).code());
+            assertEquals(TurnStatus.QUEUED, before.status());
+            assertEquals(before, turn.status());
+            verify(adapter, never()).execute(any());
+            doAnswer(
+                            call -> {
+                                finish(call.getArgument(0), "done");
+                                return null;
+                            })
+                    .when(adapter)
+                    .execute(any());
+            try (var compatible =
+                    DurableRuntime.builder()
+                            .backend(backend)
+                            .harness("agent", "v1", adapter)
+                            .build()) {
+                compatible.tick(thread);
+                assertEquals(TurnStatus.SUCCEEDED, turn.status().status());
+                verify(adapter).execute(any());
+            }
         }
     }
 

@@ -59,7 +59,7 @@ Distinct `SESSION` keys use separate slots, but concurrent calls with the same k
 
 ## Retaining a sandbox between calls
 
-`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Backends that support retention (such as E2B and AgentRun) can explicitly select `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
+`SandboxReleasePolicy.DELETE` is the default: each framework-managed call saves its configured snapshot and destroys the sandbox. Docker, Kubernetes, E2B, AgentRun, and OpenSandbox support explicitly selecting `RETAIN` to reuse a live remote instance across calls. Using AgentRun as an example:
 
 ```java
 AgentRunFilesystemSpec spec = new AgentRunFilesystemSpec()
@@ -75,10 +75,15 @@ spec.isolationScope(IsolationScope.SESSION);
 
 When `RETAIN` is enabled, release still runs `stop()` and persists the configured snapshot (or runs `sync` for NAS-backed AgentRun workspaces), closes per-call local transport channels such as AgentRun's MCP connection, and skips destroying the remote instance. The next call reconnects using the persisted sandbox ID. On AgentRun, if the provider has already expired the instance (HTTP `404`), the next start recreates it using the deterministic sandbox ID and configured NAS/OSS mounts and restores workspace files from the snapshot (or reuses persistent NAS/OSS data directly). Explicit `sandbox.close()`, `sandbox.shutdown()`, or `client.delete(sandbox)` still destroys owned instances.
 
+Docker resumes only the container ID recorded in `SandboxState`, restarting it when it is stopped; it never discovers or attaches a container by name. If a create response is lost or ambiguous, start fails without attaching or deleting the same-name container, leaving it for manual or external reconciliation. A later retry may fail with a name conflict until that container is resolved. Docker provides no provider-side idle timeout: a retained container remains allocated until you explicitly delete it or an external cleanup process removes it. Kubernetes closes only the SDK connection and reattaches to the same `SandboxClaim` on the next call. Its optional `shutdownAfterSeconds(...)` is an absolute claim lifetime, not an idle timeout, and resume does not renew it.
+
+When sharing a Kubernetes client, connection options supplied through `KubernetesFilesystemSpec` or `SandboxContext.clientOptions` (such as `namespace`, `apiUrl`, and gateway settings) apply to both creation and framework-managed resume. The existing claim is still located using the `claimName` and namespace in persisted state. Supply connection options on each call; they are not serialized into sandbox state. Direct `client.resume(state)` and `externalSandboxState` continue to use client defaults; call `client.resume(state, options)` yourself when explicitly resuming with call-specific options. Framework-managed resume without call options keeps the original single-argument entry point. Subclasses customizing resume with call options should override the two-argument method.
+
 - Allow one writer per isolation key, including the same `SESSION`; configure `executionGuard(...)` or serialize calls externally.
-- Use durable state storage and a finite backend idle timeout (such as `sandboxIdleTimeoutSeconds` on AgentRun). If a state record is lost or the isolation key changes, the SDK does not discover or reconcile abandoned instances; explicitly delete sandboxes before removing their state records.
+- Use durable state storage and configure external cleanup or a finite backend lifetime where available (such as `sandboxIdleTimeoutSeconds` on AgentRun or `shutdownAfterSeconds` on Kubernetes). If a state record is lost or the isolation key changes, the SDK does not discover or reconcile abandoned instances; explicitly delete sandboxes before removing their state records.
 - Recovery after provider expiry still depends on snapshots unless the workspace lives on a persistent NAS/OSS mount; `NoopSnapshotSpec` cannot restore ephemeral files.
-- A failed start cleans up only resources allocated by that start and closes local transport channels. Pre-existing retained instances remain retryable, and the framework persists invalidated workspace metadata.
+- A failed start cleans up only resources allocated by that start and closes local transport channels. Pre-existing retained instances remain retryable. If creation fails after a confirmed Kubernetes claim allocation and cleanup also fails, `start()` reports the creation failure and failed-start cleanup retries deletion. If deletion still fails, the claim identity remains in persisted state. Workspace metadata is invalidated after a partially modified start, but a failed read-only probe of a pre-existing instance preserves it because the workspace may still be intact.
+- Under `RETAIN`, a Kubernetes resume or reattach failure is propagated instead of blindly creating a replacement claim. Inspect and retry the existing claim first. After confirming claim loss, follow the [explicit snapshot recovery steps](#recovering-a-lost-kubernetes-claim), preserving the old snapshot ID before clearing state. If a failed first start successfully deletes its newly created owned claim, the next call in the same isolation scope creates a new sandbox using the current configuration and carries over the saved snapshot ID for restoration. Failed deletion keeps the claim identity so the next call retries that claim. Snapshot or PVC recovery determines whether the workspace can be restored.
 - With explicit `externalSandboxState` and no isolation key, the caller is responsible for serializing calls, saving the updated state, and performing explicit deletion.
 
 ## Cross-call recovery = snapshots
@@ -88,6 +93,8 @@ The sandbox snapshots its workspace at each `call()` end and restores at the nex
 - Container still alive + workspace still there → just continue (fastest)
 - Container gone → reboot from snapshot, restore workspace
 - No snapshot → full init from `WorkspaceSpec` (cold start)
+
+Cold starts reapply the host workspace projection (`AGENTS.md`, skills, and other configured static assets), even when its content hash is unchanged. The default `NoopSnapshotSpec` does not preserve files generated inside a deleted container; use a persistent snapshot to recover those runtime files.
 
 Where snapshots land is decided by `snapshotSpec`:
 
@@ -106,6 +113,30 @@ Where snapshots land is decided by `snapshotSpec`:
 ```
 
 Host-side workspace files (`AGENTS.md` / `skills/` / `subagents/` / `knowledge/`) are synced into the sandbox at each start, content-hash-gated. So if you edit a script under `skills/`, the next `call()` has the new version inside the sandbox.
+
+### Recovering a lost Kubernetes claim
+
+For an SDK-owned retained claim, use the existing state and snapshot APIs to recover its workspace:
+
+1. Serialize calls for the original isolation key across all replicas while recovering. Confirm that the old claim no longer exists in its original cluster and namespace; a failed lookup or connection alone does not establish claim loss.
+2. Before clearing or replacing the state record, durably back up its complete serialized JSON and the old `state.getSnapshot().getId()`. Keep the matching `snapshotSpec`, storage location, and access configuration. Deleting the entire record loses the snapshot pointer: a fresh sandbox uses a new snapshot ID, and configuring OSS or Redis alone does not discover the old archive. `NoopSnapshotSpec` and a missing archive cannot restore the old files.
+3. Rebuild the recovery state from the backup, clear the obsolete claim reference, and explicitly bind the old snapshot ID. Save this state in the original isolation slot, even if that slot was already cleared. In the example below, `savedStateJson` and `oldSnapshotId` are the backups from step 2; `client`, `snapshotSpec`, `sandboxStateStore`, and `isolationKey` are the application's existing Kubernetes client, snapshot configuration, sandbox state store, and original slot key. The backed-up state must have `claimOwned == true`; do not change ownership to recover a caller-owned claim.
+
+```java
+KubernetesSandboxState recoveryState = (KubernetesSandboxState)
+    client.deserializeState(savedStateJson, snapshotSpec);
+SandboxSnapshot oldSnapshot = snapshotSpec.build(oldSnapshotId);
+if (!oldSnapshot.isRestorable()) {
+    throw new IllegalStateException("Saved workspace snapshot is unavailable");
+}
+recoveryState.setClaimName(null);
+recoveryState.setWorkspaceRootReady(false);
+recoveryState.setWorkspaceProjectionHash(null);
+recoveryState.setSnapshot(oldSnapshot);
+sandboxStateStore.save(isolationKey, client.serializeState(recoveryState));
+```
+
+4. Invoke the agent through its normal framework-managed path with the same isolation key, matching `snapshotSpec`, and current Kubernetes connection options. The framework creates a new claim for the owned state without an allocation, carries over the old snapshot ID, and restores that archive during `start()`. Keep the backup until the recovered files are verified and the new claim state is persisted. If recovery fails, retain the backup and the state written by the framework for diagnosis and retry.
 
 ## Distributed deployment
 
@@ -163,6 +194,12 @@ To customize lock parameters, set the guard explicitly on the `SandboxFilesystem
 
 Built-in implementations: `RedisSandboxExecutionGuard` (Redis `SET NX PX`), `JdbcSandboxExecutionGuard` (MySQL `GET_LOCK()`). You can also implement `SandboxExecutionGuard` to plug in Zookeeper, etcd, or other lock stores.
 
+## Message bus and async tool records
+
+In sandbox mode, the default message bus and async tool registry use the host workspace directory `.agentscope/bus`. Tool files still use the sandbox filesystem. This lets inbox checks and async results continue after a call releases its sandbox. A `filesystemRoute(...)` for `.agentscope/bus` or a path beneath it takes precedence over the host workspace default.
+
+Explicit `messageBus(...)` and `asyncToolRegistry(...)` settings take priority, followed by the components provided by `distributedStore(...)`. When `executionHostHandlesAsyncWork()` is enabled, Harness does not create these defaults; register asynchronous tools and subagents with the execution host instead. Use shared implementations when calls can run on different replicas. Pending messages and tool records in old sandbox snapshots are not moved to the host automatically.
+
 ## Self-managed sandbox instances (advanced)
 
 By default the framework owns the whole sandbox lifecycle. Three "I'll manage it myself" scenarios:
@@ -207,11 +244,14 @@ Pass the same `externalSandbox` to each agent's `call()`, then `shutdown()` it y
 |---------|----------|
 | **Docker** | Local dev / single machine / trusted shell |
 | **Kubernetes** | Self-hosted K8s; fully based on [agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) (SandboxClaim / WarmPool), workspace persistence via PVC (see below) |
-| **Daytona** | Generic managed sandbox HTTP API |
+| **Daytona** | Generic managed sandbox HTTP API; maintenance mode (see below) |
 | **E2B** | Generic managed sandbox + native platform snapshots |
+| **OpenSandbox** | Self-hosted or managed sandbox service |
 | **AgentRun** | Aliyun-managed sandbox (Function Compute FC 3.0); per-instance NAS / OSS auto-mount; mainland-China low latency. Treated as a regular `SandboxFilesystemSpec` — full setup details (templates, RAM permissions, NAS-first config) live in the integration docs |
 
 All stores implement the same interface; agent code, toolkit, and `AGENTS.md` don't change.
+
+> **Daytona maintenance mode:** The upstream [Daytona project](https://github.com/daytonaio/daytona) is no longer maintained. The AgentScope Daytona sandbox module remains available, but it will not receive further updates.
 
 ## Runtime image contract
 
@@ -225,20 +265,50 @@ The image must provide:
 |----------|-------------|---------|
 | Shell | POSIX-compatible `sh` (`[ ]`, `&&`, pipes, redirection, heredocs) | every file tool, the `execute` tool |
 | Core utils | `mkdir` `dirname` `rm` `mv` `test` `printf` `sort` | individual file operations |
-| Text/search | `sed`, `grep` (with `-rHnF`, `--include`), `find` | `read_file` pagination, `grep_files`, `glob_files` |
+| Text/search | `sed`, `grep` (with `-rHnF`, `-e`, `--`), `find` (with `-H`, `-name`, `-exec ... {} +`) | `read_file` pagination, `grep_files`, `glob_files` |
 | Metadata | GNU-style `stat -c` (not BSD `stat -f`) | `list_files`, `glob_files` |
 | Archive/encoding | `tar`, `base64` (encode + `-d` decode) | snapshot persist/hydrate, file upload/download |
-| Interpreter | `python3` | `edit_file` (exact string replacement) |
+| Interpreter | Optional `python3`; otherwise edit downloads, replaces in Java, and re-uploads | `edit_file` (exact string replacement) |
 | Filesystem | writable workspace root (default `/workspace`) | everything |
 
-Images based on `ubuntu:24.04` or `debian` qualify out of the box (`python3` may need installing); `alpine` (BusyBox `stat` / `grep` behave differently) and distroless images do **not**.
+Ubuntu/Debian and Alpine BusyBox can provide these utilities. Glob-filtered searches use
+`find -H` rather than GNU-only `grep --include`, following a symlink at the search root but
+not links encountered below it. Check the actual image; distroless images generally lack
+the required shell and utilities.
 
 Quick conformance check (run inside the image; all must succeed):
 
 ```bash
-sh -c 'echo ok' && python3 --version && tar --version \
-  && printf x | base64 | base64 -d && stat -c %Y /tmp && grep -rHnF --include='*.txt' x /tmp; true
+set -eu
+probe=$(mktemp -d)
+trap 'rm -rf "$probe"' EXIT
+printf 'x\n' > "$probe/sample.txt"
+base64 "$probe/sample.txt" > "$probe/encoded"
+decoded=$(base64 -d "$probe/encoded")
+[ "$decoded" = x ]
+stat -c %Y "$probe"
+sed -n '1p' "$probe/sample.txt"
+grep -rHnF -e x -- "$probe/sample.txt"
+find -H "$probe" -type f -name '*.txt' -exec grep -HnF -e x -- {} +
+tar -cf "$probe/check.tar" -C "$probe" sample.txt
+tar -tf "$probe/check.tar"
 ```
+
+Sandbox file tools distinguish an empty search from a failed `grep` or `find` command.
+Text reads require a per-command completion frame, even when the backend returns only
+text without an exit code. An interrupted or incomplete read fails instead of returning
+partial content; JSON and marker-like file contents remain ordinary text. A missing path
+is distinct from a directory or other non-regular file. An empty file is also distinct
+from an empty page beyond the last line.
+`list_files` includes hidden entries, excluding `.` and `..`. If the execution backend
+truncates the output used by file reads, listings, or searches, those file operations fail
+explicitly; narrow the directory or read fewer lines before retrying. Plain `execute`
+continues to expose its output and truncation flag separately.
+Docker retains at most 512 KiB per output stream, measured in UTF-8 bytes, and continues
+draining output after the limit so a large response cannot block the command. The flag
+is set only when additional bytes are discarded, including when a command exits nonzero.
+Line offsets must be less than `Integer.MAX_VALUE`, since sandbox `sed` commands use
+one-based signed 32-bit addresses.
 
 ### Additional contract for Kubernetes (agent-sandbox)
 
@@ -300,7 +370,7 @@ spec:
           storage: 1Gi
 ```
 
-2. **Mind the claim lifecycle boundary.** Once `shutdownTime` / `shutdownPolicy: Delete` removes the Sandbox, PVC-based warm recovery is over — the next resume won't find the claim, and the framework creates a fresh sandbox (with an empty new PVC). Whether the workspace comes back depends on point 3. Set `shutdownAfterSeconds(...)` to write this lifecycle so the cluster can reclaim claims after an abnormal exit. It defaults to unset; when set, the lifetime starts at creation and resume does not renew it, so allow enough time for the whole sandbox session.
+2. **Mind the claim lifecycle boundary.** Once `shutdownTime` / `shutdownPolicy: Delete` removes the Sandbox, PVC-based warm recovery is over. With the default `DELETE` policy, a failed resume falls back to a fresh sandbox with an empty new PVC; with `RETAIN`, the resume failure is propagated so a live claim cannot be silently replaced. Whether the workspace comes back after confirmed claim loss depends on point 3. Set `shutdownAfterSeconds(...)` to write this lifecycle so the cluster can reclaim claims after an abnormal exit. It defaults to unset; when set, the lifetime starts at creation and resume does not renew it, so allow enough time for the whole sandbox session.
 
 3. **Pick `snapshotSpec` accordingly.** PVC + `NoopSnapshotSpec` (default): skips the tar-and-upload at the end of every call, at the cost of a cold start once the claim is gone. PVC + OSS / Redis snapshot: belt and suspenders — claim expiry, PVC loss, and cross-cluster migration all recover from the snapshot, at the cost of a full archive per call.
 
@@ -310,7 +380,7 @@ One more reminder: the `SandboxState` identity layer is never optional — in mu
 
 Host-side key files under `workspace/` (`AGENTS.md`, `skills/`, `subagents/`, `knowledge/`) are synced into the sandbox at each start, content-hash-gated — unchanged content is skipped.
 
-To bind a host directory into the sandbox (e.g. a code repo), use `BindMountEntry` (Docker only; for Kubernetes, declare mounts in the cluster-side `SandboxTemplate` pod template instead; managed sandboxes like Daytona / E2B run in the cloud and can't mount your host paths).
+To bind a host directory into the sandbox (e.g. a code repo), use `BindMountEntry` (Docker only; for Kubernetes, declare mounts in the cluster-side `SandboxTemplate` pod template instead; remote sandboxes such as Daytona, E2B, and OpenSandbox cannot mount host paths).
 
 File changes inside the sandbox don't sync back to the host — to retrieve sandbox-produced artifacts, have the agent `read_file` them.
 

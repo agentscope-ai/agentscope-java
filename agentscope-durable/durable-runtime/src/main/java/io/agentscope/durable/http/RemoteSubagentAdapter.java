@@ -317,7 +317,8 @@ public final class RemoteSubagentAdapter implements HarnessAdapter {
                 RecoveryBoundary.CHECKPOINT,
                 EventDelivery.COMPLETED,
                 false,
-                List.of("text", "image", "audio", "video"));
+                List.of("text", "image", "audio", "video"),
+                new Features(true, false));
     }
 
     @Override

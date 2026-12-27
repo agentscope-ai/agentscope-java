@@ -31,7 +31,18 @@
 
     <modules>
         <module>durable-adapter-harness-agentscope</module>
+        <module>durable-adapter-harness-spring-ai</module>
         <module>durable-adapter-claude</module>
         <module>durable-adapter-agui</module>
     </modules>
+
+    <!-- The resumable tool SPI is upstream but not yet in a Central release. -->
+    <profiles>
+        <profile>
+            <id>durable-saa</id>
+            <modules>
+                <module>durable-adapter-harness-saa</module>
+            </modules>
+        </profile>
+    </profiles>
 </project>

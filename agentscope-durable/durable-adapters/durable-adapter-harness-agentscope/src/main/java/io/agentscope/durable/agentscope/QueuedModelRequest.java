@@ -15,7 +15,10 @@
  */
 package io.agentscope.durable.agentscope;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.GenerateOptions;
@@ -50,19 +53,6 @@ public record QueuedModelRequest(
             List<Msg> messages,
             List<ToolSchema> tools,
             GenerateOptions options) {
-        var generation = DurableJson.value(options);
-        if (generation instanceof ObjectNode fields) {
-            fields.remove(
-                    List.of(
-                            "apiKey",
-                            "additionalHeaders",
-                            "additionalQueryParams",
-                            "baseUrl",
-                            "endpointPath",
-                            "executionConfig"));
-            if (options.getToolChoice() != null)
-                fields.set("toolChoice", encodeChoice(options.getToolChoice()));
-        }
         return new QueuedModelRequest(
                 thread,
                 turnId,
@@ -70,7 +60,7 @@ public record QueuedModelRequest(
                 model,
                 DurableJson.value(messages),
                 DurableJson.value(tools),
-                generation,
+                generationOptions(options),
                 null);
     }
 
@@ -81,6 +71,32 @@ public record QueuedModelRequest(
 
     ModelExecutions.Key executionKey() {
         return new ModelExecutions.Key(thread, turnId, callId);
+    }
+
+    // Exclude process-local settings before Jackson visits Duration or retry callbacks.
+    @JsonIgnoreProperties({
+        "apiKey",
+        "additionalHeaders",
+        "additionalQueryParams",
+        "baseUrl",
+        "endpointPath",
+        "executionConfig",
+        "toolChoice"
+    })
+    private interface GenerationOnly {}
+
+    private static final ObjectMapper GENERATION =
+            new ObjectMapper()
+                    .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                    .addMixIn(GenerateOptions.class, GenerationOnly.class);
+
+    static JsonNode generationOptions(GenerateOptions options) {
+        if (options == null) return DurableJson.value(null);
+        ObjectNode fields = GENERATION.valueToTree(options);
+        fields.set(
+                "toolChoice",
+                options.getToolChoice() == null ? null : encodeChoice(options.getToolChoice()));
+        return fields;
     }
 
     private static JsonNode encodeChoice(ToolChoice choice) {

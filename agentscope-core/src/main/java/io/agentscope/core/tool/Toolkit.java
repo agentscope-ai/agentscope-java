@@ -1251,6 +1251,18 @@ public class Toolkit {
     }
 
     /**
+     * Checks whether a preset overrides a tool argument without exposing the preset value.
+     *
+     * @param toolName the registered tool name
+     * @param parameterName the argument name
+     * @return true if the registration has this preset, false for an unknown tool or absent key
+     */
+    public boolean hasToolPresetParameter(String toolName, String parameterName) {
+        RegisteredToolFunction registered = toolRegistry.getRegisteredTool(toolName);
+        return registered != null && registered.hasPresetParameter(parameterName);
+    }
+
+    /**
      * Update preset parameters for a registered tool at runtime.
      *
      * <p>This method allows dynamic modification of preset parameters without re-registering the

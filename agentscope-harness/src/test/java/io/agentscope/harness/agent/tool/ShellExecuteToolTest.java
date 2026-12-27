@@ -39,6 +39,7 @@ import io.agentscope.harness.agent.filesystem.RoutedSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -146,6 +147,40 @@ class ShellExecuteToolTest {
         assertEquals(ToolResultState.ERROR, result.getState());
         assertErrorKind(result, ToolErrorKind.INVALID_ARGUMENT, null);
         assertTrue(textOf(result).contains("must be a relative path"));
+    }
+
+    @Test
+    void execute_rejectsHistoryOmissionSentinelBeforeInvokingSandbox() {
+        String command =
+                "cd /workspace && cat <<'EOF' > a.py\n"
+                        + "<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=4096>>\nEOF";
+
+        ToolResultBlock result = tool.execute(RT, command, null, 60);
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertErrorKind(result, ToolErrorKind.INVALID_ARGUMENT, null);
+        assertTrue(textOf(result).contains("history compaction omission placeholder"));
+        assertNull(sandbox.command);
+    }
+
+    @Test
+    void execute_rejectsConfiguredCustomTruncationText() {
+        var customConfig =
+                CompactionConfig.TruncateArgsConfig.builder()
+                        .truncationText("...[custom history omission marker for tests]")
+                        .build();
+        ShellExecuteTool guarded = new ShellExecuteTool(sandbox, customConfig);
+
+        ToolResultBlock result =
+                guarded.execute(
+                        RT,
+                        "cd /workspace && cat...\n[custom history omission marker for tests]",
+                        null,
+                        30);
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertErrorKind(result, ToolErrorKind.INVALID_ARGUMENT, null);
+        assertNull(sandbox.command);
     }
 
     @Test

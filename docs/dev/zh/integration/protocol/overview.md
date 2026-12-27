@@ -9,6 +9,7 @@ AgentScope 在 Java 侧提供了多种"让 Agent 与外部交互"的协议适配
 | --- | --- | --- |
 | [A2A](/dev/zh/integration/protocol/a2a) | [Agent-to-Agent](https://a2aproject.github.io/A2A/) | Agent 之间互相调用、组成工作流 |
 | [AG-UI](/dev/zh/integration/protocol/agui) | [AG-UI Protocol](https://github.com/ag-ui-protocol/ag-ui) | 把 Agent 的事件流标准化输出给前端 UI |
+| [A2UI](/dev/zh/integration/protocol/a2ui) | [A2UI Protocol](https://a2ui.org/) | 生成结构化 UI Surface 与 HITL 表单 |
 | [Agent Protocol](/dev/zh/integration/protocol/agent-protocol) | [Agent Protocol](https://agentprotocol.ai/) | HTTP 标准接口，方便其他系统提交"任务"给 Agent |
 
 > 还有 [Chat Completions Web](/dev/zh/integration/ecosystem/chat-completions-web)：把 Agent 包装成 OpenAI Chat Completions 兼容接口，让现有客户端可以直接接入。

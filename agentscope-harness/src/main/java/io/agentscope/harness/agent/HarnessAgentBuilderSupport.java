@@ -48,7 +48,6 @@ import io.agentscope.harness.agent.subagent.SubagentFactory;
 import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
-import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,6 +55,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -154,18 +154,11 @@ final class HarnessAgentBuilderSupport {
     // -----------------------------------------------------------------
 
     static AbstractFilesystem resolveFilesystem(
-            HarnessAgent.Builder b,
-            Path workspace,
-            String agentId,
-            WorkspaceIndex workspaceIndex,
-            NamespaceFactory nsFactory) {
+            HarnessAgent.Builder b, Path workspace, String agentId, NamespaceFactory nsFactory) {
         if (b.abstractFilesystem != null) {
             return b.abstractFilesystem;
         }
         if (b.remoteFilesystemSpec != null) {
-            if (workspaceIndex != null) {
-                b.remoteFilesystemSpec.workspaceIndex(workspaceIndex);
-            }
             return b.remoteFilesystemSpec.toFilesystem(workspace, agentId, nsFactory);
         }
         if (b.localFilesystemSpec != null) {
@@ -447,6 +440,22 @@ final class HarnessAgentBuilderSupport {
             SubagentDeclaration decl,
             Path mainWorkspace,
             SandboxBackedFilesystem sandboxFs) {
+        return buildDeclaredFactory(
+                b,
+                decl,
+                mainWorkspace,
+                sandboxFs,
+                b.journalConfigurer(),
+                Map.copyOf(b.filesystemRoutes));
+    }
+
+    private static SubagentFactory buildDeclaredFactory(
+            HarnessAgent.Builder b,
+            SubagentDeclaration decl,
+            Path mainWorkspace,
+            SandboxBackedFilesystem sandboxFs,
+            Consumer<HarnessAgent.Builder> capturedJournal,
+            Map<String, AbstractFilesystem> capturedRoutes) {
         final Model capturedModel = b.model;
         final var capturedToolsConfig = b.toolsConfigOverride;
         final var capturedSkillFilter = b.skillFilter;
@@ -454,7 +463,6 @@ final class HarnessAgentBuilderSupport {
         final var capturedDisableDefaultSkills = b.disableDefaultWorkspaceSkills;
         final var capturedSandboxSpec = b.sandboxFilesystemSpec;
         final var capturedRemoteSpec = b.remoteFilesystemSpec;
-        final var capturedRoutes = Map.copyOf(b.filesystemRoutes);
 
         final boolean capturedPendingToolRecovery =
                 decl.getEnablePendingToolRecovery() != null
@@ -500,7 +508,6 @@ final class HarnessAgentBuilderSupport {
         // See buildGeneralPurposeFactory: propagate the parent's (distributed) state store so the
         // subagent's conversation survives cross-node re-materialization. Null in local defaults.
         final io.agentscope.core.state.AgentStateStore capturedStateStore = b.stateStoreOverride;
-        final var capturedJournal = b.journalConfigurer();
 
         return (RuntimeContext parentRc) -> {
             if (decl.isRemote()) {
@@ -835,8 +842,7 @@ final class HarnessAgentBuilderSupport {
         }
 
         AbstractFilesystem fs = wsManager.getFilesystem();
-        Function<SubagentDeclaration, SubagentFactory> factoryFn =
-                decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs);
+        var factoryFn = lateSubagentFactory(b, workspace, sandboxFs);
         return new SubagentsMiddleware(entries, repo, wsManager, fs, workspace, factoryFn);
     }
 
@@ -849,11 +855,18 @@ final class HarnessAgentBuilderSupport {
         TaskRepository repo = resolveTaskRepository(b, wsManager);
 
         AbstractFilesystem fs = wsManager.getFilesystem();
-        Function<SubagentDeclaration, SubagentFactory> factoryFn =
-                decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs);
+        var factoryFn = lateSubagentFactory(b, workspace, sandboxFs);
         DefaultAgentManager manager = new DefaultAgentManager(staticEntries, wsManager);
         return new DynamicSubagentsMiddleware(
                 staticEntries, fs, workspace, factoryFn, manager, b.externalSubagentTool, repo);
+    }
+
+    private static Function<SubagentDeclaration, SubagentFactory> lateSubagentFactory(
+            HarnessAgent.Builder b, Path workspace, SandboxBackedFilesystem sandboxFs) {
+        // Late declarations belong to the built parent, even when its builder is reused.
+        var journal = b.journalConfigurer();
+        var routes = Map.copyOf(b.filesystemRoutes);
+        return decl -> buildDeclaredFactory(b, decl, workspace, sandboxFs, journal, routes);
     }
 
     private static TaskRepository resolveTaskRepository(
