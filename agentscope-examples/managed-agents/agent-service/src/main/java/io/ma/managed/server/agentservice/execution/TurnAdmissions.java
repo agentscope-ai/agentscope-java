@@ -21,11 +21,12 @@ import io.agentscope.durable.DurableMessages.Input;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.ma.managed.server.durable.ManagedProfile;
+import io.ma.managed.server.durable.ManagedProfileStore;
 import java.util.function.Consumer;
 
 /** Admits a Turn with its platform authorization, command receipt and budget. */
 public interface TurnAdmissions {
-    String RUN = "platform:run:";
+    String RUN = ManagedProfileStore.RUN;
     String DEADLINES = "platform-team-deadlines";
     String LIMIT = "platform:team-limit:";
     String GRANT = "platform:grant:";

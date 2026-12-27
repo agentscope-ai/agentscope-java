@@ -410,34 +410,12 @@ public final class ManagedAdmissions implements TurnAdmissions {
     @Override
     public void authorizeStart(ExecutionRequest request, Consumer<SessionKey> refreshPolicy) {
         authorizeExecution(request);
-        if (!checkStartPolicy(request, true)) {
-            refreshPolicy.accept(request.session());
-            authorizeExecution(request);
-            checkStartPolicy(request, false);
-        }
-    }
-
-    private boolean checkStartPolicy(ExecutionRequest request, boolean canRefresh) {
-        return records.snapshot(
-                request.thread().storageKey(),
-                tx -> {
-                    var admission = tx.get(RUN + request.turnId());
-                    var lifecycle = tx.get("platform:lifecycle");
-                    if (admission == null
-                            || lifecycle != null && !"active".equals(lifecycle.asText()))
-                        throw new SecurityException("Session admission is closed");
-                    var policy = ManagedAccess.executionPolicy(tx, request.turnId(), admission);
-                    long now = tx.now();
-                    if (canRefresh
-                            && policy.path("enabled").asBoolean()
-                            && policy.path("valid_until").asLong() <= now) return false;
-                    ManagedAccess.authorize(
-                            tx,
-                            admission.path("owner").asText(),
-                            admission.path("actor"),
-                            policy,
-                            "invoke");
-                    return true;
+        profiles.authorizeToolStart(
+                request.thread(),
+                request.turnId(),
+                () -> {
+                    refreshPolicy.accept(request.session());
+                    authorizeExecution(request);
                 });
     }
 

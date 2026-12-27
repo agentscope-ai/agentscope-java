@@ -25,6 +25,7 @@ import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -53,7 +54,11 @@ public final class DurableWorkspaceStore implements BaseStore {
 
         private final Map<Key, SessionResources.Value> values = new LinkedHashMap<>();
 
+        private final long basePosition;
+        private final Map<Key, Long> applied = new HashMap<>();
+
         ReadView(SessionResources.Snapshot snapshot) {
+            basePosition = snapshot.version().position();
             for (var item : snapshot.values())
                 values.put(new Key(item.namespace(), item.key()), item);
         }
@@ -96,6 +101,10 @@ public final class DurableWorkspaceStore implements BaseStore {
 
         synchronized void apply(List<String> namespace, String name, JsonNode value, long version) {
             var key = new Key(List.copyOf(namespace), name);
+            // A receipt may describe an earlier write to a path that has since changed or
+            // been deleted. Never roll the overlay back past that later mutation.
+            if (version <= applied.getOrDefault(key, basePosition)) return;
+            applied.put(key, version);
             if (value.isNull()) values.remove(key);
             else values.put(key, new SessionResources.Value(namespace, name, value, version));
         }
@@ -117,6 +126,11 @@ public final class DurableWorkspaceStore implements BaseStore {
         this.beforeMutation = beforeMutation;
         this.log = log;
         this.currentVersion = context.initialFrame().resourceVersion();
+    }
+
+    /** Branch that scopes workspace versions for this invocation. */
+    public String workspaceBranch() {
+        return currentVersion.branch();
     }
 
     public boolean supportsAtomicJournalStorage() {
@@ -204,20 +218,25 @@ public final class DurableWorkspaceStore implements BaseStore {
             stable.put("modified_at", time);
             value = stable;
         }
-        JsonNode data = DurableJson.value(value);
-        var result =
-                context.resource(
-                        new SessionResources.Request(
-                                operation.readOnly() ? null : identities.get(),
-                                operation,
-                                namespace,
-                                key,
-                                data,
-                                version,
-                                limit,
-                                offset));
-        if (!operation.readOnly() && result.path("position").asLong() > 0)
-            observeMutation(namespace, key, data, result.path("position").asLong());
+        return submit(
+                new SessionResources.Request(
+                        operation.readOnly() ? null : identities.get(),
+                        operation,
+                        namespace,
+                        key,
+                        DurableJson.value(value),
+                        version,
+                        limit,
+                        offset));
+    }
+
+    private JsonNode submit(SessionResources.Request request) {
+        var result = context.resource(request);
+        if (!request.operation().readOnly()) {
+            long position = result.required("position").asLong();
+            if (position > 0)
+                observeMutation(request.namespace(), request.key(), request.value(), position);
+        }
         return result;
     }
 
@@ -271,6 +290,36 @@ public final class DurableWorkspaceStore implements BaseStore {
                         .path("position")
                         .asLong()
                 > 0;
+    }
+
+    /**
+     * Conditionally write a caller-supplied value and return its committed version, or zero on
+     * conflict. Retrying the same logical operation within a Turn returns its original result,
+     * even after a different write. The operation ID and payload must be stable across attempts.
+     *
+     * @param requestId nonblank operation ID of at most 256 UTF-16 code units
+     */
+    public long putIfVersion(
+            String requestId,
+            List<String> namespace,
+            String key,
+            Map<String, Object> value,
+            long expectedVersion) {
+        String receipt =
+                "workspace-cas:"
+                        + DurableJson.hash(DurableJson.text(requestId, "Workspace mutation ID"));
+        var request =
+                new SessionResources.Request(
+                        receipt,
+                        Operation.CAS,
+                        namespace,
+                        key,
+                        DurableJson.value(value),
+                        expectedVersion,
+                        0,
+                        0);
+        beforeMutation.run();
+        return submit(request).required("position").asLong();
     }
 
     public void delete(List<String> namespace, String key) {

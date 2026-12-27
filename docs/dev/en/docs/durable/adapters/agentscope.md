@@ -114,3 +114,14 @@ if (result.output() != null) {
 ```
 
 `await` waits for a result. The runtime automatically picks up ready Turns. Turns waiting for approval or a signal still need the matching response. Submit follow-up questions with new request IDs on the same Session to keep the Thread context. Close the runtime before the backend on shutdown.
+
+## Conditional workspace writes
+
+A native tool can use the invocation's `binding.workspace()` to update a versioned resource. Supply a stable operation ID, the namespace and key, the value, and the version last read. Version zero means create only.
+
+```java
+long position = binding.workspace().putIfVersion(
+        callId, List.of("notes"), "draft", Map.of("content", text), expectedVersion);
+```
+
+A positive position is the committed version. Zero means the condition failed. Retrying the same operation in the same Turn returns the original position or conflict, even after another write. Reusing the ID with different arguments raises a conflict. A tool that performs another external effect needs its own recovery contract.

@@ -30,19 +30,26 @@ import io.agentscope.durable.Executor;
 import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
+import io.agentscope.durable.agentscope.AgentScopeToolHooks;
+import io.agentscope.durable.agentscope.NativeToolRecovery;
 import io.agentscope.durable.codec.agentscope.AgentScopeCheckpointCodec;
 import io.agentscope.durable.codec.agentscope.AgentScopeCheckpoints;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.context.ContextPolicy;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.skill.WorkspaceSkillRepository;
+import io.ma.managed.server.agentservice.execution.PlatformTools;
 import io.ma.managed.server.durable.ManagedProfile;
 import io.ma.managed.server.durable.ManagedProfileStore;
 import io.ma.managed.server.durable.ManagedStageTiming;
 import io.ma.managed.server.web.catalog.spec.AgentSpecCodec;
 import io.ma.managed.server.web.managed.AgentVersionSnapshot;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /** Session creation, checkpoint recovery and Harness resolution use the same frozen profile. */
@@ -84,7 +91,15 @@ public final class AgentScopeHarness {
                                 throw new DurableException(
                                         DurableException.Code.INCOMPATIBLE,
                                         "Managed frozen definition mismatch");
-                            return adapter(profile, models);
+                            var thread = definition.key();
+                            Runnable refresh =
+                                    platform instanceof PlatformTools service
+                                            ? () -> service.refreshPolicy(thread.session())
+                                            : null;
+                            return adapter(
+                                    profile,
+                                    models,
+                                    turnId -> profiles.authorizeToolStart(thread, turnId, refresh));
                         })
                 .executor("hands", hands)
                 .executor("platform", platform)
@@ -92,12 +107,41 @@ public final class AgentScopeHarness {
                 .build();
     }
 
-    static AgentScopeAdapter adapter(ManagedProfile profile, Function<JsonNode, Model> models) {
-        return AgentScopeAdapter.forHarness(
+    private static AgentScopeAdapter adapter(
+            ManagedProfile profile,
+            Function<JsonNode, Model> models,
+            Consumer<String> authorizeWorkspace) {
+        var replay = new LinkedHashMap<String, NativeToolRecovery.Replay>();
+        var workspaceConfirmations = new HashSet<String>();
+        profile.tools()
+                .forEach(
+                        (name, tool) -> {
+                            if (tool.kind() == ManagedProfile.Kind.WORKSPACE
+                                    && tool.permission() != ManagedProfile.Permission.DENY) {
+                                ManagedWorkspaceFiles.checkFrozenSchema(name, tool.schema());
+                                replay.put(name, NativeToolRecovery.Replay.SAFE);
+                                if (tool.permission() == ManagedProfile.Permission.ASK)
+                                    workspaceConfirmations.add(name);
+                            }
+                        });
+        var adapter =
+                AgentScopeAdapter.forHarness(
                         binding -> {
                             var definition = profile.resolved().required("agentSnapshot");
                             var spec = DurableJson.convert(definition, AgentVersionSnapshot.class);
                             var toolkit = new Toolkit();
+                            replay.keySet()
+                                    .forEach(
+                                            name ->
+                                                    ManagedWorkspaceFiles.register(
+                                                            toolkit,
+                                                            name,
+                                                            binding.workspace(),
+                                                            binding.definition().key(),
+                                                            () ->
+                                                                    authorizeWorkspace.accept(
+                                                                            binding.context()
+                                                                                    .getTurnId())));
                             var permissions =
                                     PermissionContextState.builder().mode(PermissionMode.BYPASS);
                             var policies = AgentSpecCodec.toPermissionPolicyMap(spec.tools());
@@ -227,7 +271,22 @@ public final class AgentScopeHarness {
                                                 ContextPolicy.class));
                             return builder;
                         },
-                        profile.bindings())
+                        profile.bindings());
+        if (!workspaceConfirmations.isEmpty()) {
+            // Plain AgentTools have no ToolBase permission check. Apply frozen ASK before dispatch.
+            AgentScopeToolHooks.Policy workspacePolicy =
+                    input ->
+                            workspaceConfirmations.contains(input.call().getName())
+                                    ? new AgentScopeToolHooks.Decision(
+                                            AgentScopeToolHooks.Effect.CONFIRM, null)
+                                    : AgentScopeToolHooks.Decision.allow();
+            adapter =
+                    adapter.withToolHooks(
+                            new AgentScopeToolHooks(
+                                    profile.binding().definitionVersion(), Duration.ofSeconds(1),
+                                    List.of(workspacePolicy), List.of()));
+        }
+        return adapter.withNativeToolRecovery(replay, null)
                 .withThinking(new AgentScopeAdapter.ThinkingPolicy(true, false));
     }
 

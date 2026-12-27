@@ -56,6 +56,80 @@ class ManagedDefinitionsTest {
     }
 
     @Test
+    void workspaceFilesRequireAnExplicitGrantAndAlwaysExecuteInTheHarness() {
+        var definitions = definitions();
+        var input = resolved();
+        var existing = definitions.freeze("tenant", "namespace", "id", input);
+        assertFalse(existing.tools().containsKey("workspace_read_file"));
+        assertFalse(existing.tools().containsKey("workspace_write_file"));
+        assertEquals("hands", existing.tool("write_file").route());
+
+        input.withObject("/agentSnapshot")
+                .set(
+                        "tools",
+                        DurableJson.parse(
+                                """
+                                [{"type":"agent_toolset","configs":[
+                                 {"name":"workspace_read_file","enabled":true,
+                                  "permissionPolicy":{"type":"always_ask"}},
+                                 {"name":"workspace_write_file","enabled":false}]}]
+                                """));
+        var enabled = definitions.freeze("tenant", "namespace", "id", input);
+        assertEquals(
+                ManagedProfile.Permission.ASK, enabled.tool("workspace_read_file").permission());
+        assertEquals("native", enabled.tool("workspace_read_file").route());
+        assertFalse(enabled.tools().containsKey("workspace_write_file"));
+        assertFalse(
+                enabled.bindings().stream().anyMatch(b -> b.name().equals("workspace_read_file")));
+        assertThrows(
+                SecurityException.class, () -> enabled.binding("workspace_read_file", "hands"));
+
+        input.set("toolNames", DurableJson.value(List.of("read_file")));
+        var restricted = definitions.freeze("tenant", "namespace", "child", input);
+        assertFalse(restricted.tools().containsKey("workspace_read_file"));
+        input.set("toolNames", DurableJson.value(List.of("workspace_write_file")));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> definitions.freeze("tenant", "namespace", "child", input));
+    }
+
+    @Test
+    void workspaceRequiresBooleanOptInAndExplicitChildToolNames() {
+        var input = resolved();
+        var snapshot = input.withObject("/agentSnapshot");
+        snapshot.set(
+                "tools",
+                DurableJson.parse(
+                        """
+                              [{"type":"agent_toolset","configs":[{"name":"workspace_read_file"},
+                                {"name":"workspace_write_file","enabled":"true"},
+                        {"name":"workspace_read_file","enabled":false}]}]
+                        """));
+        var definitions = definitions();
+        var profile = definitions.freeze("tenant", "namespace", "id", input);
+        assertFalse(profile.tools().containsKey("workspace_read_file"));
+        assertFalse(profile.tools().containsKey("workspace_write_file"));
+
+        snapshot.set(
+                "tools",
+                DurableJson.parse(
+                        """
+                        [{"type":"agent_toolset","configs":[{"name":"workspace_read_file","enabled":true}]}]
+                        """));
+        var child = input.deepCopy();
+        input.withObject("/childAgents").set("reader", child);
+        var inherited = definitions.freeze("tenant", "namespace", "id", input);
+        var template =
+                DurableJson.convert(inherited.tool("agent__reader").target(), ManagedProfile.class);
+        assertFalse(template.tools().containsKey("workspace_read_file"));
+        child.putArray("toolNames").add("workspace_read_file");
+        var granted = definitions.freeze("tenant", "namespace", "id", input);
+        template =
+                DurableJson.convert(granted.tool("agent__reader").target(), ManagedProfile.class);
+        assertEquals(ManagedProfile.Kind.WORKSPACE, template.tool("workspace_read_file").kind());
+    }
+
+    @Test
     void blankModelUsesOnlyTheConfiguredDefaultAlias() {
         var input = resolved();
         input.withObject("/agentSnapshot").put("model", "");
@@ -190,6 +264,51 @@ class ManagedDefinitionsTest {
                             Duration.ofSeconds(1));
             assertEquals(true, executor.capabilities().lookupByExecutionId());
             assertEquals(true, executor.capabilities().cancellation());
+        }
+    }
+
+    @Test
+    void discoveredBindingsRespectTheMcpToolsetSelection() {
+        var client = mock(McpClientWrapper.class);
+        var catalog =
+                List.of("search", "lookup", "export").stream()
+                        .map(
+                                name ->
+                                        DurableJson.convert(
+                                                DurableJson.value(
+                                                        Map.of(
+                                                                "name",
+                                                                name,
+                                                                "inputSchema",
+                                                                Map.of("type", "object"))),
+                                                McpSchema.Tool.class))
+                        .toList();
+        when(client.listTools()).thenReturn(Mono.just(catalog));
+        try (var pool = new McpConnections(2, Duration.ofMinutes(1), config -> client);
+                var clients = new ManagedMcpClients(pool)) {
+            var definitions = new ManagedDefinitions(definitions().models, clients);
+            var input = resolved();
+            var snapshot = input.withObject("/agentSnapshot");
+            snapshot.set(
+                    "mcpServers",
+                    DurableJson.parse(
+                            """
+                            [{"name":"remote","url":"https://fixture.example/mcp","enableTools":["search","lookup"]}]
+                            """));
+            snapshot.set(
+                    "tools",
+                    DurableJson.parse(
+                            """
+                            [{"type":"mcp_toolset","mcpServerName":"remote","defaultConfig":{"enabled":false},
+                              "configs":[{"name":"search","enabled":true},{"name":"export","enabled":true}]}]
+                            """));
+            var bindings = definitions.freeze("tenant", "namespace", "id", input).bindings();
+            assertEquals(
+                    List.of("remote__search"),
+                    bindings.stream()
+                            .map(b -> b.name())
+                            .filter(n -> n.startsWith("remote__"))
+                            .toList());
         }
     }
 

@@ -30,6 +30,7 @@ import java.util.Objects;
 
 /** Stores immutable configuration and the controls used by the primary Thread. */
 public final class ManagedProfileStore {
+    public static final String RUN = "platform:run:";
     public static final String PROFILE = "platform:profile";
     public static final String POLICY = "platform:policy";
     public static final String TOOLS = "platform:tools";
@@ -91,24 +92,16 @@ public final class ManagedProfileStore {
                                 tx.scope(primaryThread(profile.session().key()).storageKey());
                         execution.put(POLICY, policy);
                         var permissions = new LinkedHashMap<String, Object>();
-                        profile.tools()
-                                .forEach(
-                                        (name, tool) ->
-                                                permissions.put(
-                                                        name,
-                                                        Map.of(
-                                                                "kind",
-                                                                tool.kind().name(),
-                                                                "permission",
-                                                                tool.permission().name(),
-                                                                "route",
-                                                                tool.route(),
-                                                                "binding",
-                                                                tool.binding(
-                                                                                profile.binding()
-                                                                                        .definitionVersion(),
-                                                                                tool.route())
-                                                                        .digest())));
+                        for (var binding : profile.bindings()) {
+                            var tool = profile.tools().get(binding.name());
+                            permissions.put(
+                                    binding.name(),
+                                    Map.of(
+                                            "kind", tool.kind().name(),
+                                            "permission", tool.permission().name(),
+                                            "route", binding.executor(),
+                                            "binding", binding.digest()));
+                        }
                         execution.put(TOOLS, DurableJson.value(permissions));
                     }
                     return null;
@@ -211,6 +204,38 @@ public final class ManagedProfileStore {
             else merged.remove(field);
         }
         return merged;
+    }
+
+    /** Check the admitted caller immediately before executing a tool. An expired policy can be refreshed outside the snapshot. */
+    public void authorizeToolStart(ThreadKey thread, String turnId, Runnable refresh) {
+        if (!checkStartPolicy(thread, turnId, refresh != null)) {
+            refresh.run();
+            checkStartPolicy(thread, turnId, false);
+        }
+    }
+
+    private boolean checkStartPolicy(ThreadKey thread, String turnId, boolean canRefresh) {
+        return records.snapshot(
+                thread.storageKey(),
+                tx -> {
+                    var admission = tx.get(RUN + turnId);
+                    var lifecycle = tx.get("platform:lifecycle");
+                    if (admission == null
+                            || lifecycle != null && !"active".equals(lifecycle.asText()))
+                        throw new SecurityException("Session admission is closed");
+                    var policy = ManagedAccess.executionPolicy(tx, turnId, admission);
+                    long now = tx.now();
+                    if (canRefresh
+                            && policy.path("enabled").asBoolean()
+                            && policy.path("valid_until").asLong() <= now) return false;
+                    ManagedAccess.authorize(
+                            tx,
+                            admission.path("owner").asText(),
+                            admission.path("actor"),
+                            policy,
+                            "invoke");
+                    return true;
+                });
     }
 
     public JsonNode policy(SessionKey session) {
