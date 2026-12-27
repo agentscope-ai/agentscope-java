@@ -924,7 +924,8 @@ public abstract class UserApiContract {
         var thread = session.mainThread();
         var first = thread.submit("first", "active");
         TurnDispatch work = backend.pendingDispatch(thread.key()).orElseThrow();
-        var lease = backend.claim(work, "runner", Duration.ofSeconds(5)).orElseThrow();
+        // Keep the first turn leased across JDBC writes while checking dispatch identity.
+        var lease = backend.claim(work, "runner", Duration.ofMinutes(1)).orElseThrow();
         var queued = thread.submit("queued", "one input");
         var tail = thread.submit("tail", "later");
         thread.convertQueuedToSteer("convert", queued.turnId(), first.turnId(), 0);
