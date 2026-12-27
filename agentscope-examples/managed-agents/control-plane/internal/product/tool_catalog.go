@@ -14,7 +14,50 @@
 
 package product
 
-import "github.com/gin-gonic/gin"
+import (
+	"slices"
+
+	"github.com/gin-gonic/gin"
+)
+
+const (
+	workspaceReadFile  = "workspace_read_file"
+	workspaceWriteFile = "workspace_write_file"
+)
+
+func isWorkspaceFileTool(name string) bool {
+	return name == workspaceReadFile || name == workspaceWriteFile
+}
+
+// workspaceFileConfigs selects named entries from decoded product toolset JSON.
+func workspaceFileConfigs(tools any) []map[string]any {
+	var entries []map[string]any
+	toolsets, _ := tools.([]any)
+	for _, value := range toolsets {
+		set, _ := value.(map[string]any)
+		if set["type"] != "agent_toolset" {
+			continue
+		}
+		configs, _ := set["configs"].([]any)
+		for _, value := range configs {
+			entry, _ := value.(map[string]any)
+			name, _ := entry["name"].(string)
+			if isWorkspaceFileTool(name) {
+				entries = append(entries, entry)
+			}
+		}
+	}
+	return entries
+}
+
+// Freeze a named opt-in even for historical snapshots that predate validation.
+// nil grants is the root Agent. A child must also name the tool in its grant.
+func normalizeWorkspaceFileTools(spec map[string]any, grants []string) {
+	for _, entry := range workspaceFileConfigs(spec["tools"]) {
+		name := entry["name"].(string)
+		entry["enabled"] = entry["enabled"] == true && (grants == nil || slices.Contains(grants, name))
+	}
+}
 
 // builtinToolCatalog is the product-facing builtin tool directory.
 // Product ids follow Claude Managed Agents naming where useful; harnessName is
@@ -27,6 +70,8 @@ var builtinToolCatalog = []gin.H{
 	{"id": "bash", "harnessName": "execute", "description": "Execute a shell command", "group": "filesystem", "available": true},
 	{"id": "read", "harnessName": "read_file", "description": "Read a file from the workspace", "group": "filesystem", "available": true},
 	{"id": "write", "harnessName": "write_file", "description": "Write a file in the workspace", "group": "filesystem", "available": true},
+	{"id": workspaceReadFile, "harnessName": workspaceReadFile, "description": "Read a file from the Durable session workspace", "group": "workspace", "available": true, "requiresExplicitEnable": true},
+	{"id": workspaceWriteFile, "harnessName": workspaceWriteFile, "description": "Write a file in the Durable session workspace", "group": "workspace", "available": true, "requiresExplicitEnable": true},
 	{"id": "edit", "harnessName": "edit_file", "description": "Edit a file via string replacement", "group": "filesystem", "available": true},
 	{"id": "glob", "harnessName": "glob_files", "description": "Find files by glob pattern", "group": "filesystem", "available": true},
 	{"id": "grep", "harnessName": "grep_files", "description": "Search file contents with regex", "group": "filesystem", "available": true},

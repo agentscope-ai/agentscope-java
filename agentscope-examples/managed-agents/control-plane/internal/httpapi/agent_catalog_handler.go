@@ -727,7 +727,7 @@ func (s *Server) patchManagedAgentDefinition(c *gin.Context) {
 			errors.Is(err, product.ErrNoRunnableEnvironment) {
 			c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		} else {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+			s.writeControlPlaneError(c, err)
 		}
 		return
 	}

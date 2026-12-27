@@ -216,7 +216,6 @@ func (s *Server) createWorkspace(c *gin.Context) {
 	id := shortID("ws_")
 	now := nowMillis()
 	disk := s.workspaceDiskRoot(owner, id)
-	_ = os.MkdirAll(disk, 0o755)
 	tools := req.Tools
 	if tools == nil {
 		// Default: Claude-aligned filesystem + web toolset enabled.
@@ -237,6 +236,11 @@ func (s *Server) createWorkspace(c *gin.Context) {
 			},
 		}}
 	}
+	if err := validateWorkspaceFileTools(req.Tools); err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	_ = os.MkdirAll(disk, 0o755)
 	_, err := s.db.Pool.Exec(c.Request.Context(),
 		`INSERT INTO workspaces (owner_id, workspace_id, name, description, tools_json, mcp_servers_json,
 		 skills_json, head_version, created_at, updated_at)
@@ -294,6 +298,9 @@ func (s *Server) patchWorkspace(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, "invalid body")
+		return
+	} else if err := validateWorkspaceFileTools(req.Tools); err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
 		return
 	}
 	jsonField := func(value any) any {

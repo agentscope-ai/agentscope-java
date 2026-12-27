@@ -223,6 +223,19 @@ func TestLocalDevelopmentManagedQuickstart(t *testing.T) {
 	if !submitted {
 		t.Fatal("local Turn did not reach the native Agent Service")
 	}
+
+	definitionPath := "/api/v1/agents/" + agent["agent"].(map[string]any)["id"].(string) + "/definition"
+	call("PATCH", definitionPath, `{"version":1,"name":"Notes","tools":[{"type":"agent_toolset","configs":[{"name":"workspace_read_file","enabled":"true"}]}]}`, 400)
+	call("PATCH", definitionPath, `{"version":1,"name":"Notes","tools":[{"type":"agent_toolset","defaultConfig":{"enabled":true},"configs":[{"name":"workspace_read_file","enabled":true,"permissionPolicy":{"type":"always_ask"}}]}]}`, 200)
+	saved := call("GET", definitionPath, "", 200)["definition"].(map[string]any)
+	configs := saved["tools"].([]any)[0].(map[string]any)["configs"].([]any)
+	if len(configs) != 1 {
+		t.Fatalf("read-only opt-in changed other grants: %v", configs)
+	}
+	read := configs[0].(map[string]any)
+	if read["name"] != "workspace_read_file" || read["enabled"] != true || read["permissionPolicy"].(map[string]any)["type"] != "always_ask" {
+		t.Fatalf("persisted read grant: %v", read)
+	}
 }
 
 func TestLocalDevelopmentApprovalSkipsIdentityButKeepsVersion(t *testing.T) {

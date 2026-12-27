@@ -17,6 +17,7 @@ package product
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -101,6 +102,23 @@ func validateManagedTools(tools, servers any) error {
 				}
 			}
 		}
+	}
+	return validateWorkspaceFileTools(parseJSONRaw(string(raw)))
+}
+
+// Workspace drafts also accept partial and legacy declarations. Check only
+// the new file-tool entries on routes that store such drafts.
+func validateWorkspaceFileTools(tools any) error {
+	seen := map[string]bool{}
+	for _, entry := range workspaceFileConfigs(tools) {
+		name := entry["name"].(string)
+		if seen[name] {
+			return &ManagedServiceError{StatusCode: http.StatusBadRequest, Message: "duplicate tool config: " + name}
+		}
+		if _, ok := entry["enabled"].(bool); !ok && entry["enabled"] != nil {
+			return &ManagedServiceError{StatusCode: http.StatusBadRequest, Message: name + ".enabled must be a boolean"}
+		}
+		seen[name] = true
 	}
 	return nil
 }
