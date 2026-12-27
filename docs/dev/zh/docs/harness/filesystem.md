@@ -104,6 +104,12 @@ HarnessAgent agent = HarnessAgent.builder()
 受影响的子路径必须在同一个逻辑路由内；如果任一子树跨越挂载边界，操作会在修改文件前失败。
 Durable 工作区适配器重放旧收据时仍保留原来的变更顺序。
 
+远端文件搜索区分大小写，以 `/` 分隔路径。例如，即使宿主机是 Windows，
+`glob_files` 也能找到 `knowledge/runbook:api.md`。
+
+Overlay 搜索会调用自定义层覆写的 `grep`。普通工作区中任一层的沙箱报告输出截断时，`ls`、`grep` 和 `glob` 都会返回该错误。
+历史回放沿用原有的列举和搜索行为。普通目录列表保留远端名称中的字面反斜杠，因此文件 `notes\` 和目录 `notes/` 均可见。
+
 `BaseStore.listKeys(namespace, prefix, limit, offset)` 列出一个命名空间内的匹配键。
 `getMany(namespace, keys)` 按请求顺序返回存在的条目。默认列键通过 `search`
 读取文件值；遇到非空短页会继续，直到取够匹配项或遇到空页。列键的偏移量只计算前缀匹配项，

@@ -16,9 +16,20 @@
 package io.agentscope.harness.agent.bus;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.LsResult;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -82,6 +93,45 @@ class WorkspaceAsyncToolRegistryTest {
 
         List<AsyncToolRecord> stale = registry.findStale("s1", Duration.ofMinutes(5)).block();
         assertTrue(stale.isEmpty());
+    }
+
+    @Test
+    void truncatedListingLeavesRunningRecordAvailableForCompletionRetry() throws IOException {
+        var lower = mock(AbstractFilesystem.class);
+        when(lower.ls(any(), anyString())).thenReturn(LsResult.success(List.of()));
+        var overlay = OverlayFilesystem.of(new LocalFilesystem(tempDir, true), lower);
+        registry = new WorkspaceAsyncToolRegistry(overlay, "/async-tools");
+        var record =
+                new AsyncToolRecord(
+                        "r1", "s1", "tool", "tc1", AsyncToolRecord.RUNNING, Instant.EPOCH);
+        registry.register(record).block();
+        assertEquals(List.of(record), registry.findStale("s1", Duration.ZERO).block());
+
+        when(lower.ls(any(), anyString())).thenReturn(new LsResult("output limit", null, true));
+        var scanError =
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> registry.findStale("s1", Duration.ZERO).block());
+        assertTrue(scanError.getMessage().contains("/async-tools/s1"));
+        var completeError =
+                assertThrows(
+                        IllegalStateException.class, () -> registry.complete("r1", "done").block());
+        assertTrue(completeError.getMessage().contains("truncated"));
+
+        when(lower.ls(any(), anyString())).thenReturn(LsResult.success(List.of()));
+        assertEquals(List.of(record), registry.findStale("s1", Duration.ZERO).block());
+        registry.complete("r1", "done").block();
+        String stored = Files.readString(tempDir.resolve("async-tools/s1/r1.json"));
+        assertEquals(
+                AsyncToolRecord.COMPLETED,
+                JsonUtils.getJsonCodec().fromJson(stored, AsyncToolRecord.class).status());
+        assertTrue(registry.findStale("s1", Duration.ZERO).block().isEmpty());
+    }
+
+    @Test
+    void missingRecordAndSessionAreBenign() {
+        registry.complete("missing", "done").block();
+        assertTrue(registry.findStale("missing", Duration.ZERO).block().isEmpty());
     }
 
     @Test

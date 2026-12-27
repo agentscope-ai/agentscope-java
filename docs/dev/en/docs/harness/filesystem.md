@@ -107,6 +107,14 @@ directory. A directory move or recursive delete must stay within one logical rou
 all affected descendants. If a tree crosses a mount boundary, the operation fails before changing
 files. Durable workspace adapters retain historical mutation order when replaying receipts.
 
+Remote file search matches keys case-sensitively with `/` as the separator. For example,
+`glob_files` can find `knowledge/runbook:api.md` even on a Windows host.
+
+An overlay calls a custom layer's `grep` implementation. During normal workspace use,
+`ls`, `grep`, and `glob` return an error if either layer reports truncated sandbox output.
+Historical replay retains the original listing and search behavior. Ordinary directory listings preserve literal backslashes
+in remote names, so the file `notes\` and the directory `notes/` are both visible.
+
 `BaseStore.listKeys(namespace, prefix, limit, offset)` lists keys in one namespace.
 `getMany(namespace, keys)` returns existing items in the requested order. The default
 key listing reads values through `search` and continues through short pages until it has

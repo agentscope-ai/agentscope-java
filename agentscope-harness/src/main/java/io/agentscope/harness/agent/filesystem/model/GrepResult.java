@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.filesystem.model;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.List;
 
 /**
@@ -22,8 +23,16 @@ import java.util.List;
  *
  * @param error error message on failure, {@code null} on success
  * @param matches list of grep matches on success, {@code null} on failure
+ * @param truncated whether the backend reported incomplete output
  */
-public record GrepResult(String error, List<GrepMatch> matches) {
+public record GrepResult(
+        String error,
+        List<GrepMatch> matches,
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean truncated) {
+
+    public GrepResult(String error, List<GrepMatch> matches) {
+        this(error, matches, false);
+    }
 
     public static GrepResult success(List<GrepMatch> matches) {
         return new GrepResult(null, matches);

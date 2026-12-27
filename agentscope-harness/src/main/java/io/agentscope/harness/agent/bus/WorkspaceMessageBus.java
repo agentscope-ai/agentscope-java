@@ -31,6 +31,7 @@ import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import org.slf4j.Logger;
@@ -145,10 +146,7 @@ public class WorkspaceMessageBus implements MessageBus {
         return Mono.fromCallable(
                 () -> {
                     String dir = busRoot + "/background";
-                    if (!fs.exists(RC, dir)) return List.of();
-                    var listing = fs.ls(RC, dir);
-                    if (!listing.isSuccess() || listing.entries() == null) return List.of();
-                    return listing.entries().stream()
+                    return listDirectory(dir).stream()
                             .filter(FileInfo::isDirectory)
                             .flatMap(entry -> readCompletions(entry.path(), true, 1).stream())
                             .toList();
@@ -392,6 +390,10 @@ public class WorkspaceMessageBus implements MessageBus {
                     ensureDir(dir);
                     String path = dir + "/" + entryId + ".json";
                     String json = JsonUtils.getJsonCodec().toJson(payload);
+                    // Check before writing so a truncated listing leaves the append retryable.
+                    // Concurrent writers can briefly exceed the approximate cap.
+                    List<String> toTrim =
+                            maxLen > 0 ? logPathsToTrim(dir, path, maxLen) : List.of();
                     WriteResult write = fs.write(RC, path, json);
                     if (!write.isSuccess()) {
                         throw new IllegalStateException(
@@ -402,14 +404,8 @@ public class WorkspaceMessageBus implements MessageBus {
                                         + ")");
                     }
 
-                    if (maxLen > 0) {
-                        List<FileInfo> files = listSorted(dir);
-                        if (files.size() > maxLen) {
-                            int excess = files.size() - maxLen;
-                            for (int i = 0; i < excess; i++) {
-                                fs.delete(RC, files.get(i).path());
-                            }
-                        }
+                    for (String oldPath : toTrim) {
+                        fs.delete(RC, oldPath);
                     }
                     return entryId;
                 });
@@ -499,6 +495,20 @@ public class WorkspaceMessageBus implements MessageBus {
         return name;
     }
 
+    private List<String> logPathsToTrim(String dir, String newPath, int maxLen) {
+        List<FileInfo> entries = listDirectory(dir);
+        if (entries.size() < maxLen) return List.of();
+        var paths = new TreeMap<String, String>();
+        for (FileInfo entry : entries) {
+            if (!entry.isDirectory() && entry.path().endsWith(".json")) {
+                paths.put(extractEntryId(entry.path()), entry.path());
+            }
+        }
+        // An older bus instance can append a lower cursor than one already in the log.
+        paths.put(extractEntryId(newPath), newPath);
+        return paths.values().stream().limit(Math.max(0, paths.size() - maxLen)).toList();
+    }
+
     private List<FileInfo> listSorted(String dir) {
         return listSorted(dir, f -> f.path().endsWith(".json"));
     }
@@ -507,15 +517,25 @@ public class WorkspaceMessageBus implements MessageBus {
         return listSorted(dir, f -> f.path().endsWith(".json") || f.path().endsWith(".ready"));
     }
 
-    private List<FileInfo> listSorted(String dir, Predicate<FileInfo> include) {
+    private List<FileInfo> listDirectory(String dir) {
         if (!fs.exists(RC, dir)) {
             return List.of();
         }
-        LsResult ls = fs.ls(RC, dir);
-        if (!ls.isSuccess() || ls.entries() == null) {
+        LsResult listing = fs.ls(RC, dir);
+        if (listing.truncated()) {
+            throw new IllegalStateException(
+                    "Message bus listing truncated for "
+                            + dir
+                            + (listing.error() == null ? "" : ": " + listing.error()));
+        }
+        if (!listing.isSuccess() || listing.entries() == null) {
             return List.of();
         }
-        return ls.entries().stream()
+        return listing.entries();
+    }
+
+    private List<FileInfo> listSorted(String dir, Predicate<FileInfo> include) {
+        return listDirectory(dir).stream()
                 .filter(f -> !f.isDirectory() && include.test(f))
                 .sorted(Comparator.comparing(FileInfo::path))
                 .toList();

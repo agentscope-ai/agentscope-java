@@ -17,6 +17,8 @@ package io.agentscope.harness.agent.filesystem.remote;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.GrepListing;
+import io.agentscope.harness.agent.filesystem.WorkspaceGlob;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileData;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -36,9 +38,6 @@ import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileSystems;
-import java.nio.file.Path;
-import java.nio.file.PathMatcher;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
@@ -48,6 +47,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -65,7 +65,7 @@ import java.util.stream.Stream;
  *     () -> List.of("sessions", sessionIdSupplier.get(), "filesystem"));
  * }</pre>
  */
-public class RemoteFilesystem implements AbstractFilesystem {
+public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source {
 
     @Override
     public <T> T readSnapshot(Supplier<T> read) {
@@ -479,17 +479,31 @@ public class RemoteFilesystem implements AbstractFilesystem {
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        return grepListing(runtimeContext, pattern, path, glob, false).result();
+    }
+
+    @Override
+    public GrepListing grepWithListing(
+            RuntimeContext rc, String pattern, String path, String glob) {
+        // Subclasses may override either grep or exists. Preserve their public dispatch.
+        if (getClass() != RemoteFilesystem.class) {
+            return new GrepListing(grep(rc, pattern, path, glob), file -> exists(rc, file));
+        }
+        return grepListing(rc, pattern, path, glob, true);
+    }
+
+    private GrepListing grepListing(
+            RuntimeContext runtimeContext,
+            String pattern,
+            String path,
+            String glob,
+            boolean indexKeys) {
         String normalizedPath = normalizePath(path);
 
-        PathMatcher globMatcher = null;
-        PathMatcher directGlobMatcher = null;
-        if (glob != null && !glob.isBlank()) {
-            globMatcher = FileSystems.getDefault().getPathMatcher("glob:" + glob);
-            // "**/" needs a separator to match, so a recursive glob never sees the top level;
-            // the second matcher covers those files.
-            String direct = glob.startsWith("**/") ? glob.substring(3) : glob;
-            directGlobMatcher = FileSystems.getDefault().getPathMatcher("glob:" + direct);
-        }
+        var globMatcher =
+                glob == null || glob.isBlank()
+                        ? null
+                        : WorkspaceGlob.basename(glob, usesLegacyKeys());
 
         // A path may name a file, a directory, or both; `path` is documented as
         // "directory or file", so the exact key is a candidate even when the prefix scan
@@ -507,8 +521,7 @@ public class RemoteFilesystem implements AbstractFilesystem {
             }
             if (globMatcher != null) {
                 String fileName = key.contains("/") ? key.substring(key.lastIndexOf('/') + 1) : key;
-                if (!globMatcher.matches(java.nio.file.Path.of(fileName))
-                        && !directGlobMatcher.matches(java.nio.file.Path.of(fileName))) {
+                if (!globMatcher.test(fileName)) {
                     continue;
                 }
             }
@@ -531,34 +544,38 @@ public class RemoteFilesystem implements AbstractFilesystem {
                         }
                     }
                 });
-        return GrepResult.success(matches);
+        GrepResult result = GrepResult.success(matches);
+        if (!indexKeys) {
+            return new GrepListing(result, file -> exists(runtimeContext, file));
+        }
+        // exists() includes virtual directories. Keep the unfiltered keys, not just grep hits.
+        var visible = new TreeSet<String>();
+        keys.forEach(key -> visible.add(canonicalKey(key)));
+        return new GrepListing(
+                result,
+                file -> {
+                    String key = normalizePath(file);
+                    if (!key.equals(normalizedPath) && relativeTo(key, normalizedPath) == null) {
+                        return exists(runtimeContext, file);
+                    }
+                    if (visible.contains(key)) {
+                        return true;
+                    }
+                    String prefix = key.equals("/") ? "/" : key + "/";
+                    String next = visible.ceiling(prefix);
+                    return next != null && next.startsWith(prefix);
+                });
     }
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
         String normalizedPath = normalizePath(path);
-        String effectivePattern = pattern.startsWith("/") ? pattern.substring(1) : pattern;
+        String effectivePattern = WorkspaceGlob.relativePattern(pattern);
 
-        PathMatcher matcher =
-                FileSystems.getDefault()
-                        .getPathMatcher(
-                                "glob:"
-                                        + (effectivePattern.startsWith("**")
-                                                ? effectivePattern
-                                                : "**/" + effectivePattern));
-        // Java NIO requires a path separator for patterns that start with "**/", so the
-        // recursive matcher does not match files located directly in the search root. Strip the
-        // recursive prefix for a second matcher that covers those root-level files.
-        String directPattern;
-        if (effectivePattern.startsWith("**/")) {
-            directPattern = effectivePattern.substring(3);
-        } else if (effectivePattern.equals("**")) {
-            directPattern = "*";
-        } else {
-            directPattern = effectivePattern;
-        }
-        PathMatcher directMatcher =
-                FileSystems.getDefault().getPathMatcher("glob:" + directPattern);
+        var matcher =
+                usesLegacyKeys() || WorkspaceGlob.replayMatching()
+                        ? WorkspaceGlob.replay(effectivePattern, true)
+                        : WorkspaceGlob.recursive(effectivePattern);
 
         List<String> matched = new ArrayList<>();
         for (String key : listAllKeys(runtimeContext, normalizedPath)) {
@@ -569,8 +586,7 @@ public class RemoteFilesystem implements AbstractFilesystem {
             if (relativePath == null || relativePath.isEmpty()) {
                 continue;
             }
-            if (matcher.matches(Path.of(relativePath))
-                    || directMatcher.matches(Path.of(relativePath))) {
+            if (matcher.test(relativePath)) {
                 matched.add(key);
             }
         }
