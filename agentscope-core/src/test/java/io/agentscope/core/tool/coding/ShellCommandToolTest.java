@@ -172,12 +172,10 @@ class ShellCommandToolTest {
     @Test
     @EnabledOnOs({OS.LINUX, OS.MAC})
     void timeoutDestroysDescendantProcesses() throws Exception {
-        ShellCommandTool tool =
-                new ShellCommandTool(tempDir.toString(), Set.of(), command -> true);
+        ShellCommandTool tool = new ShellCommandTool(tempDir.toString(), Set.of(), command -> true);
         String command = "(sleep 3; touch survived.txt) & sleep 30";
 
-        ToolResultBlock result =
-                tool.executeShellCommand(command, 1).block(Duration.ofSeconds(15));
+        ToolResultBlock result = tool.executeShellCommand(command, 1).block(Duration.ofSeconds(15));
         String text = ((TextBlock) result.getOutput().get(0)).getText();
         assertTrue(text.contains("TimeoutError"), text);
 
