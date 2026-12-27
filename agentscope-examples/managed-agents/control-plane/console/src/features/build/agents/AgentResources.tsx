@@ -1,8 +1,11 @@
 // Copyright 2024-2026 the original author or authors.
 // Licensed under the Apache License, Version 2.0.
-import { useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type RefCallback, type TextareaHTMLAttributes } from "react";
 import { Plus } from "lucide-react";
-import type { ManagedAgentClient, ManagedDefinition, ManagedMemoryStore, ManagedWorkspace, Data } from "@agentscope-ai/managed-agents-sdk";
+import { Fault, type ManagedAgentClient, type ManagedDefinition, type ManagedMemoryStore, type ManagedWorkspace, type Data } from "@agentscope-ai/managed-agents-sdk";
+import { deleteWorkspaceFile, readWorkspaceFile, writeWorkspaceFile } from "@/api/workspaces";
+import { ApiError } from "@/lib/apiClient";
+import { FileTextDraft } from "@/lib/fileTextDraft";
 import { submit, str } from "@/lib/formFields";
 import { Window, Load, type Action } from "@/features/personal/personal-settings";
 import "@/features/personal/personal.css";
@@ -155,95 +158,128 @@ function MemoryEditor({
     </Load>
   );
 }
-function SubagentEditor({ w, act }: { w: ManagedWorkspace; act: Action }) {
-  const [name, select] = useState("");
+function RawMarkdown({
+  defaultValue = "",
+  ...props
+}: TextareaHTMLAttributes<HTMLTextAreaElement> & { defaultValue?: string }) {
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const draft = useRef<FileTextDraft>();
+  useLayoutEffect(() => {
+    const form = textarea.current!.form!;
+    draft.current = FileTextDraft.from(defaultValue);
+    // FormData is constructed for both submission and conflict recovery.
+    const addMarkdown = (event: FormDataEvent) => event.formData.set("markdown", draft.current!.serialize());
+    form.addEventListener("formdata", addMarkdown);
+    return () => form.removeEventListener("formdata", addMarkdown);
+  }, [defaultValue]);
   return (
-    <Load read={() => w.subagents()}>
-      {(names) => (
-        <>
-          <Select
-            label="子 Agent"
-            rows={names.map((id) => ({ id, name: id }))}
-            empty="新建子 Agent"
-            value={name}
-            change={select}
-          />
-          <Load
-            key={name}
-            read={async () =>
-              name
-                ? (await w.subagent(name)).content
-                : "---\ndescription: 检查任务结果并请求确认\ntools: [request_review]\n---\n核对任务结果，必要时调用 request_review 请用户确认。"
-            }
-          >
-            {(definition) => (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const data = new FormData(e.currentTarget);
-                  act(
-                    () =>
-                      w.putSubagent(
-                        String(data.get("name")),
-                        String(data.get("definition")),
-                      ),
-                    "子 Agent 已保存，请发布并应用",
-                  );
-                }}
-              >
-                <input
-                  name="name"
-                  aria-label="子 Agent 名称"
-                  readOnly={!!name}
-                  defaultValue={name}
-                  required
-                  placeholder="例如 review"
-                />
-                <textarea
-                  aria-label="子 Agent 定义"
-                  name="definition"
-                  defaultValue={definition}
-                  rows={8}
-                  required
-                />
-                <p>
-                  工具权限按 tools
-                  列表限制，空列表表示不授予业务工具。省略此字段会继承主 Agent
-                  的工具配置。
-                </p>
-                <div className="row">
-                  <button className="primary">保存子 Agent</button>
-                  {name && (
-                    <button
-                      type="button"
-                      className="danger"
-                      onClick={() => {
-                        if (confirm("从草稿删除 " + name + "？"))
-                          act(() => w.removeSubagent(name), "已删除");
-                      }}
-                    >
-                      删除子 Agent
-                    </button>
-                  )}
-                </div>
-              </form>
-            )}
-          </Load>
-        </>
-      )}
+    <textarea
+      {...props}
+      ref={textarea}
+      defaultValue={defaultValue}
+      onChange={e => {
+        const { value, selectionEnd } = e.currentTarget;
+        draft.current = draft.current!.edit(value, selectionEnd);
+      }}
+    />
+  );
+}
+
+type RawEditorProps = {
+  rawForm: RefCallback<HTMLFormElement>;
+  initialPath?: string;
+};
+
+function SubagentEditor({ w, act, rawForm, initialPath = "" }: { w: ManagedWorkspace; act: Action } & RawEditorProps) {
+  const [selection, select] = useState(childFileName(initialPath) ?? "");
+  return (
+    <Load read={() => w.subagentDrafts()}>
+      {(drafts) => {
+        const draft = drafts.find((s) => s.name === selection);
+        const name = draft?.name ?? "";
+        return (
+          <>
+            <Select
+              label="子 Agent"
+              rows={drafts.map(({ name }) => ({ id: name, name }))}
+              empty="新建子 Agent"
+              value={name}
+              change={select}
+            />
+            {draft?.diagnostics?.map(d => <p role="alert" key={d.field}>Managed · {d.path} ({d.field}) · {d.message}</p>)}
+            <form
+              key={name}
+              ref={rawForm}
+              data-workspace={w.id}
+              onSubmit={submit((data) =>
+                act(
+                  () =>
+                    w.putSubagent(
+                      str(data, "name"),
+                      str(data, "markdown"),
+                      name ? { expectedRevision: draft?.revision ?? "" } : { createOnly: true },
+                    ),
+                  "子 Agent 草稿已保存",
+                ),
+              )}
+            >
+              <input
+                name="name"
+                aria-label="子 Agent 名称"
+                readOnly={!!name}
+                defaultValue={selection}
+                required
+                placeholder="例如 review"
+              />
+              <RawMarkdown
+                aria-label="子 Agent 定义"
+                defaultValue={
+                  draft?.markdown ?? "---\ndescription: 检查任务结果并请求确认\ntools: [request_review]\n---\n核对任务结果，必要时调用 request_review 请用户确认。"
+                }
+                rows={8}
+              />
+              <p>
+                工具权限按 tools
+                列表限制，空列表表示不授予业务工具。省略时继承普通工具。Durable 工作区文件工具需由主 Agent 启用，再在此逐项填写工具名。
+              </p>
+              <div className="row">
+                <button className="primary">保存子 Agent</button>
+                {draft && (
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() => {
+                      if (confirm("从草稿删除 " + name + "？"))
+                        act(() => w.removeSubagent(name, { expectedRevision: draft.revision }), "已删除");
+                    }}
+                  >
+                    删除子 Agent
+                  </button>
+                )}
+              </div>
+            </form>
+          </>
+        );
+      }}
     </Load>
   );
 }
+function childFileName(path: string) {
+  return /^subagents\/([^/]+)\.md$/.exec(path)?.[1];
+}
+
 function DraftEditor({
   w,
   skill,
   act,
+  rawForm,
+  initialPath,
 }: {
   w: ManagedWorkspace;
   skill: boolean;
   act: Action;
-}) {
-  const [path, choose] = useState("");
+} & RawEditorProps) {
+  const [selection, choose] = useState(skill ? "" : initialPath ?? "");
   return (
     <Load
       read={async () =>
@@ -252,8 +288,10 @@ function DraftEditor({
           : (await w.files()).files
       }
     >
-      {(paths) => (
-        <>
+      {(paths) => {
+        const path = paths.includes(selection) ? selection : "";
+        const child = !skill && childFileName(path);
+        return <>
           <Select
             label={skill ? "Skill" : "工作区文件"}
             rows={paths.map((id) => ({ id, name: id }))}
@@ -264,28 +302,33 @@ function DraftEditor({
           <Load
             key={path}
             read={async () => {
-              const s = path && skill ? await w.skill(path) : undefined;
-              return {
-                text: path
-                  ? skill
-                    ? s?.markdown
-                    : (await w.read(path)).content
-                  : "",
-                resources: s?.resources,
-              };
+              if (!path) return { text: "", revision: null };
+              if (skill) return { text: (await w.skill(path)).markdown, revision: null };
+              const file = await readWorkspaceFile(w.id, path);
+              if (child && file.revision === null) throw Error("子 Agent 已变更，请刷新后核对");
+              return { text: file.content, revision: file.revision };
             }}
           >
             {(doc) => (
               <form
+                ref={skill ? undefined : rawForm}
+                data-workspace={w.id}
                 onSubmit={submit((f) =>
                   act(async () => {
-                    const key = str(f, "key").trim();
+                    const key = !skill && path ? path : str(f, "key").trim();
+                    const childName = !skill && childFileName(key);
                     if (!path && paths.includes(key))
                       throw Error("已有同名内容，请选择后再编辑");
                     if (skill)
-                      await w.putSkill(key, str(f, "text"), doc.resources);
-                    else await w.write(key, str(f, "text"));
-                  }, "已保存到工作区草稿，请发布并应用到 Agent"),
+                      await w.putSkill(key, str(f, "markdown"));
+                    else if (childName)
+                      return w.putSubagent(
+                        childName,
+                        str(f, "markdown"),
+                        path ? { expectedRevision: doc.revision ?? "" } : { createOnly: true },
+                      );
+                    else await writeWorkspaceFile(w.id, key, str(f, "markdown"), doc.revision);
+                  }, "已保存到工作区草稿"),
                 )}
               >
                 <label>
@@ -293,17 +336,16 @@ function DraftEditor({
                   <input
                     required
                     name="key"
-                    defaultValue={path}
+                    defaultValue={path || (!skill ? selection : "")}
                     readOnly={!!path}
                     placeholder={skill ? "weekly-review" : "AGENTS.md"}
                   />
                 </label>
                 <label>
                   {skill ? "SKILL.md" : "文件内容"}
-                  <textarea
+                  <RawMarkdown
                     rows={6}
-                    required
-                    name="text"
+                    required={skill}
                     defaultValue={doc.text}
                     placeholder={
                       skill
@@ -314,7 +356,7 @@ function DraftEditor({
                 </label>
                 <div className="row">
                   <button className="primary">保存草稿</button>
-                  {path && (
+                  {path && (skill || doc.revision !== null) && (
                     <button
                       type="button"
                       className="danger"
@@ -322,7 +364,9 @@ function DraftEditor({
                         if (confirm("从工作区草稿移除 " + path + "？"))
                           act(async () => {
                             if (skill) await w.removeSkill(path);
-                            else await w.remove(path);
+                            else if (child)
+                              await w.removeSubagent(child, { expectedRevision: doc.revision ?? "" });
+                            else if (doc.revision !== null) await deleteWorkspaceFile(w.id, path, doc.revision);
                           }, "已从草稿移除");
                       }}
                     >
@@ -333,8 +377,8 @@ function DraftEditor({
               </form>
             )}
           </Load>
-        </>
-      )}
+        </>;
+      }}
     </Load>
   );
 }
@@ -497,6 +541,30 @@ function SandboxTools({ w, act }: { w: ManagedWorkspace; act: Action }) {
     </Load>
   );
 }
+function PublishedVersions({ w, apply }: { w: ManagedWorkspace; apply: (version: number) => void }) {
+  const [requested, setRequested] = useState(false);
+  return (
+    <details onToggle={e => { if (e.currentTarget.open) setRequested(true); }}>
+      <summary>已发布版本</summary>
+      {requested && (
+        <Load read={() => w.revisions()}>
+          {rows => rows.map(r => (
+            <div className="row" key={r.version}>
+              v{r.version} · {new Date(r.createdAt).toLocaleString()}
+              <button onClick={() => apply(r.version)}>应用此版本</button>
+            </div>
+          ))}
+        </Load>
+      )}
+    </details>
+  );
+}
+
+function rawFilePath(input: HTMLInputElement) {
+  const name = input.readOnly ? input.value : input.value.trim();
+  return input.name === "name" && name ? `subagents/${name}.md` : name;
+}
+
 export function AgentResources({
   client: c,
   id,
@@ -510,6 +578,63 @@ export function AgentResources({
 }) {
   const [workspace, select] = useState(""),
     [memory, choose] = useState("");
+  const openedForm = useRef<{ form: HTMLFormElement; input: HTMLInputElement; conflictPath?: string }>();
+  const nextBackupId = useRef(0);
+  const [backups, setBackups] = useState<{
+    id: number;
+    workspace: string;
+    path: string;
+    markdown: string;
+    conflicted: boolean;
+    subagent: boolean;
+  }[]>([]);
+  const rawForm = useCallback((form: HTMLFormElement | null) => {
+    if (form) {
+      const input = form.querySelector<HTMLInputElement>('input[name="key"], input[name="name"]')!;
+      openedForm.current = { form, input };
+      return;
+    }
+    const opened = openedForm.current;
+    openedForm.current = undefined;
+    if (!opened) return;
+    const { input, conflictPath } = opened;
+    const textarea = opened.form.querySelector("textarea")!;
+    const path = rawFilePath(input);
+    const conflicted = path === conflictPath;
+    if (!conflicted && input.value === input.defaultValue &&
+        textarea.value === textarea.defaultValue.replace(/\r\n?/g, "\n")) return;
+    const backup = {
+      id: nextBackupId.current++, workspace: opened.form.dataset.workspace!, path,
+      markdown: str(new FormData(opened.form), "markdown"), conflicted,
+      subagent: input.name === "name" || !!childFileName(path),
+    };
+    setBackups(previous => [
+      backup,
+      ...previous.filter(b => b.workspace !== backup.workspace || b.path !== path || b.subagent !== backup.subagent || b.markdown !== backup.markdown),
+    ]);
+  }, []);
+  const [savedDiagnostic, setSavedDiagnostic] = useState<{ workspace?: string; text: string }>();
+  function fileAction(act: Action): Action {
+    return (task, note) => {
+      const opened = openedForm.current;
+      act(async () => {
+        try {
+          const result = await task();
+          const diagnostics = (result as Awaited<ReturnType<ManagedWorkspace["subagentDrafts"]>>[number] | undefined)?.diagnostics;
+          setSavedDiagnostic(diagnostics?.length ? {
+            workspace: opened?.form.dataset.workspace,
+            text: diagnostics.map(d => `${d.path} (${d.field}) · ${d.message}`).join("\n"),
+          } : undefined);
+          if (openedForm.current === opened) openedForm.current = undefined;
+        } catch (e) {
+          if (!(e instanceof Fault || e instanceof ApiError) || e.status !== 409) throw e;
+          if (opened) opened.conflictPath = rawFilePath(opened.input);
+          // Window displays reload guidance for SDK conflicts.
+          throw e instanceof Fault ? e : new Fault("CONFLICT", e.message, e.status);
+        }
+      }, note);
+    };
+  }
   return (
     <Window
       title="工作区与记忆"
@@ -608,6 +733,8 @@ export function AgentResources({
                 {(items) => {
                   const selected = workspace || d.workspaceId || items[0]?.id,
                     w = selected && c.workspace(selected);
+                  const drafts = backups.filter(b => b.workspace === selected && (tab !== "子 Agent" || b.subagent));
+                  const rawEditor = { rawForm, initialPath: drafts[0]?.path };
                   const apply = async (version?: number) => {
                     if (w) {
                       await c.adoptWorkspace(
@@ -668,6 +795,9 @@ export function AgentResources({
                       <p>
                         保存只更新草稿。发布并应用后，新版 Agent 会使用整个工作区。
                       </p>
+                      {savedDiagnostic && savedDiagnostic.workspace === selected && (
+                        <p role="alert">已保存的草稿有 Managed 诊断 · {savedDiagnostic.text}</p>
+                      )}
                       {!!d.workspaceBinding?.overrides?.length && (
                         <p>
                           保留 Agent 自定义项 ·{" "}
@@ -677,16 +807,29 @@ export function AgentResources({
                       {w && (
                         <div key={w.id} className="stack">
                           {tab === "子 Agent" ? (
-                            <SubagentEditor w={w} act={act} />
+                            <SubagentEditor w={w} act={fileAction(act)} {...rawEditor} />
                           ) : tab === "MCP" ? (
                             <McpEditor w={w} act={act} />
                           ) : (
                             <DraftEditor
+                              {...rawEditor}
                               w={w}
                               skill={tab === "Skill"}
-                              act={act}
+                              act={tab === "Skill" ? act : fileAction(act)}
                             />
                           )}
+                          {(tab === "子 Agent" || tab === "工作区") && drafts.map(backup => (
+                            <div key={backup.id}>
+                              <label>
+                                {backup.conflicted ? "冲突前的草稿" : "未保存的草稿"} · {backup.path || "未命名"}
+                                <textarea readOnly rows={6} value={backup.markdown} />
+                              </label>
+                              <p>请在上方选择同一文件，对照最新内容手工合并后保存。</p>
+                              <button type="button" onClick={() => setBackups(previous => previous.filter(b => b !== backup))}>
+                                移除草稿副本
+                              </button>
+                            </div>
+                          ))}
                           {tab === "工作区" && (
                             <details>
                               <summary>沙箱工具权限</summary>
@@ -694,29 +837,7 @@ export function AgentResources({
                             </details>
                           )}
                           {tab === "工作区" && (
-                            <details>
-                              <summary>已发布版本</summary>
-                              <Load read={() => w.revisions()}>
-                                {(rows) =>
-                                  rows.map((r) => (
-                                    <div className="row" key={r.version}>
-                                      v{r.version} ·{" "}
-                                      {new Date(r.createdAt).toLocaleString()}
-                                      <button
-                                        onClick={() =>
-                                          act(
-                                            () => apply(r.version),
-                                            "已切换工作区版本",
-                                          )
-                                        }
-                                      >
-                                        应用此版本
-                                      </button>
-                                    </div>
-                                  ))
-                                }
-                              </Load>
-                            </details>
+                            <PublishedVersions w={w} apply={version => act(() => apply(version), "已切换工作区版本")} />
                           )}
                         </div>
                       )}

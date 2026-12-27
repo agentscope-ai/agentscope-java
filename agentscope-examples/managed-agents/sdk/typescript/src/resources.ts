@@ -71,6 +71,37 @@ export interface WorkspaceTools {
   mcpServers: McpServer[];
 }
 
+interface WorkspaceSubagent {
+  name: string;
+  markdown: string;
+  revision: string;
+  diagnostics?: { path: string; field: string; message: string }[];
+}
+
+function checkSubagentDraft(draft: WorkspaceSubagent) {
+  if (typeof draft?.name !== "string" || typeof draft.markdown !== "string" ||
+      typeof draft.revision !== "string" || !draft.revision.trim())
+    throw new Fault("PROTOCOL", "Missing subagent Markdown or revision. Reload before editing.");
+}
+
+type FileRevision = { expectedRevision: string };
+type FileWrite = { createOnly: true; expectedRevision?: never } | FileRevision;
+
+function requireRevision(expectedRevision?: string) {
+  if (typeof expectedRevision !== "string" || !expectedRevision.trim())
+    throw new Fault("VERSION", "Use the opened file revision");
+  return expectedRevision;
+}
+
+function filePrecondition(condition: FileWrite) {
+  if ("createOnly" in condition && condition.createOnly === true) {
+    if (condition.expectedRevision !== undefined)
+      throw new Fault("VERSION", "Use createOnly or expectedRevision");
+    return { createOnly: true as const };
+  }
+  return { expectedRevision: requireRevision(condition.expectedRevision) };
+}
+
 function part(value: string) {
   if (!value || value === "." || value === ".." || /[\\/\x00-\x1f]/.test(value))
     throw new Fault("PATH", "Invalid resource path");
@@ -189,36 +220,72 @@ export class ManagedWorkspace {
       .filter((f) => /^subagents\/[A-Za-z0-9_-]+\.md$/.test(f))
       .map((f) => f.slice(10, -3));
   }
+  async subagentDrafts() {
+    const drafts = await this.client.call<WorkspaceSubagent[]>(this.base + "/subagents");
+    if (!Array.isArray(drafts)) throw new Fault("PROTOCOL", "Expected a list of subagent drafts");
+    drafts.forEach(checkSubagentDraft);
+    return drafts;
+  }
   subagent(name: string) {
     return this.read(this.workerPath(name));
   }
-  putSubagent(name: string, definition: string) {
-    return this.write(this.workerPath(name), definition);
+  putSubagent(name: string, markdown: string, condition: FileWrite): Promise<WorkspaceSubagent & { path: string }>;
+  putSubagent(name: string, markdown: string, condition?: FileWrite): Promise<{ path: string }>;
+  putSubagent(name: string, markdown: string, condition?: FileWrite) {
+    if (condition === undefined) return this.write(this.workerPath(name), markdown);
+    const precondition = filePrecondition(condition);
+    const path = precondition.createOnly ? this.workerPath(name) : "subagents/" + name + ".md";
+    return this.client.call<WorkspaceSubagent>(
+      this.base + "/subagents/" + part(name),
+      { markdown, ...precondition },
+      undefined,
+      undefined,
+      "PUT",
+    ).then((draft) => {
+      checkSubagentDraft(draft);
+      return { ...draft, path };
+    });
   }
-  removeSubagent(name: string) {
-    return this.remove(this.workerPath(name));
+  removeSubagent(name: string, condition?: FileRevision) {
+    if (condition === undefined) return this.remove(this.workerPath(name));
+    const expectedRevision = requireRevision(condition.expectedRevision);
+    return this.client.call<void>(
+      this.base + "/subagents/" + part(name) + "?expectedRevision=" + encodeURIComponent(expectedRevision),
+      undefined,
+      undefined,
+      undefined,
+      "DELETE",
+    );
   }
   files() {
     return this.client.call<{ files: string[] }>(this.base + "/files");
   }
   read(path: string) {
-    return this.client.call<{ path: string; content: string }>(
+    return this.client.call<{ path: string; content: string; revision?: string }>(
       this.base + "/file?path=" + relative(path),
     );
   }
-  write(path: string, content: string) {
+  write(path: string, content: string, condition: FileWrite): Promise<{ path: string; revision: string }>;
+  write(path: string, content: string, condition?: FileWrite): Promise<{ path: string }>;
+  write(path: string, content: string, condition?: FileWrite) {
     relative(path);
-    return this.client.call<{ path: string }>(
+    const precondition = condition === undefined ? undefined : filePrecondition(condition);
+    return this.client.call<{ path: string; revision?: string }>(
       this.base + "/file",
-      { path, content },
+      { path, content, ...precondition },
       undefined,
       undefined,
       "PUT",
-    );
+    ).then((saved) => {
+      if (precondition && (typeof saved?.revision !== "string" || !saved.revision.trim()))
+        throw new Fault("PROTOCOL", "Missing saved file revision. Reload before editing.");
+      return saved;
+    });
   }
-  remove(path: string) {
+  remove(path: string, condition?: FileRevision) {
+    const query = condition === undefined ? "" : "&expectedRevision=" + encodeURIComponent(requireRevision(condition.expectedRevision));
     return this.client.call<void>(
-      this.base + "/file?path=" + relative(path),
+      this.base + "/file?path=" + relative(path) + query,
       undefined,
       undefined,
       undefined,

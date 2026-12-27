@@ -1,4 +1,5 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
+import { workspaceFile } from './workspace-file-fixture';
 
 async function fixture(page: Page, handler: (path: string, route: Route, json: (data: unknown) => Promise<void>) => Promise<boolean | void>, roles: string[] = ['admin', 'developer', 'operator', 'member']) {
   const token = `test.${Buffer.from(JSON.stringify({ username: 'alice', roles })).toString('base64url')}.test`;
@@ -17,13 +18,14 @@ async function fixture(page: Page, handler: (path: string, route: Route, json: (
   });
 }
 
-test('Workspace discovers MCP before editing and combines installed skills with marketplace', async ({ page }) => {
+test('Workspace discovers MCP before editing and combines installed skills with marketplace', async ({ page }, testInfo) => {
   let tools = { tools: [], mcpServers: [] } as any;
   let saves = 0;
   let installed: any[] = [];
   await fixture(page, async (path, route, json) => {
+    if (path.endsWith('/resources/workspace/pack/access')) { await json({ decisions: [{ action: 'edit', allowed: true }] }); return true; }
     if (path === '/api/workspaces/pack') { await json({ id: 'pack', name: 'Review workspace', version: 1 }); return true; }
-    if (path.endsWith('/file')) { await json({ content: 'Instructions' }); return true; }
+    if (path.endsWith('/file')) { await json(workspaceFile('AGENTS.md', 'Instructions')); return true; }
     if (path.endsWith('/subagents')) { await json([]); return true; }
     if (path.endsWith('/tools')) { if (route.request().method() === 'PUT') { tools = route.request().postDataJSON(); saves++; } await json(tools); return true; }
     if (path === '/api/toolsets/builtin') { await json([{ id: 'read_file', group: 'files', description: 'Read files' }]); return true; }
@@ -54,7 +56,7 @@ test('Workspace discovers MCP before editing and combines installed skills with 
   await expect(page.getByRole('button', { name: 'Already installed' })).toBeDisabled();
   await page.getByRole('button', { name: 'Installed skills' }).click();
   await expect(page.getByRole('button', { name: /Review Marketplace/ })).toBeVisible();
-  await page.screenshot({ path: '/tmp/managed-agents-skills-unified.png', fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('managed-agents-skills-unified.png'), fullPage: true });
 });
 
 test('Task details promote result, recorded input and attempt history above diagnostics', async ({ page }) => {

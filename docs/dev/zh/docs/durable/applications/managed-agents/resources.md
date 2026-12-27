@@ -27,6 +27,12 @@ tools/managed-native.sh cli agent tools
 
 个人空间限定资源访问范围。Workspace 是供 Agent 使用的一组文件和工具配置。托管模式下 `--workspace` 指定平台中的工作区 ID，本机模式下该选项指定项目路径。
 
+## 编辑子 Agent 定义
+
+编辑自定义子 Agent 定义时，先通过 `GET /api/workspaces/{id}/subagents` 取得 `markdown` 原文和 `revision`。向 `PUT /api/workspaces/{id}/subagents/{name}` 提交含 `markdown` 和 `expectedRevision` 的 JSON。新建时使用 `createOnly: true`。响应会返回保存的原文与版本。删除已审阅的版本时，在同一路由调用 `DELETE` 并附上 `?expectedRevision=...`。若遇版本冲突，重新读取定义并核对他人的更改后再提交。
+
+子 Agent 编辑器保留原始 Markdown，也可以保存未完成的草稿。诊断会指出 Managed 执行需要修正的文件和字段。
+
 ## 发布一套可复用的工具
 
 在控制台编辑 Workspace 后，选择**发布并应用**即可生成快照并更新 Agent 绑定。要在应用前核对版本，可以改用下列 CLI 命令。按需选择前三项，准备对应文件，将示例 URL 换成平台可以访问的 MCP 服务地址。

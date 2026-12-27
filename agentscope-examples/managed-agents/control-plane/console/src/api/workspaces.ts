@@ -16,6 +16,7 @@ import { namespaceHeaders } from "@/lib/namespaceScope";
  */
 
 import { getToken } from './auth';
+import { api, ApiError } from '@/lib/apiClient';
 import { AgentToolset, McpServerSpec, SkillRef } from './agents';
 import type { SubagentInfo, SubagentUpsertRequest } from './subagents';
 import type { WorkspaceSkillDetail, WorkspaceSkillInfo } from './skills';
@@ -115,25 +116,58 @@ export async function deleteWorkspace(id: string): Promise<void> {
   if (!res.ok && res.status !== 204) throw await readError(res, 'Failed to delete workspace');
 }
 
+function requiredFileRevision(revision: unknown): string {
+  if (typeof revision !== 'string' || !revision.trim()) {
+    throw new Error('Missing workspace file revision. Reload the file before editing.');
+  }
+  return revision;
+}
+
+function fileRevision(path: string, file: { path: string; revision: string } | null) {
+  if (file?.path !== path) throw new Error('Unexpected workspace file path. Reload the file before editing.');
+  return requiredFileRevision(file.revision);
+}
+
 export async function readWorkspaceFile(
   id: string,
   path: string,
-): Promise<{ path: string; content: string }> {
-  const res = await fetch(
-    `/api/workspaces/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`,
-    { headers: authHeaders() },
-  );
-  if (!res.ok) throw await readError(res, 'File not found');
-  return res.json();
+): Promise<{ path: string; content: string; revision: string | null }> {
+  try {
+    const file = await api.get<{ path: string; content: string; revision: string }>(
+      `/api/workspaces/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`,
+    );
+    const revision = fileRevision(path, file);
+    if (typeof file.content !== 'string') throw new Error('Missing workspace file content. Reload the file before editing.');
+    return { path, content: file.content, revision };
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return { path, content: '', revision: null };
+    throw error;
+  }
 }
 
-export async function writeWorkspaceFile(id: string, path: string, content: string): Promise<void> {
+export async function writeWorkspaceFile(id: string, path: string, content: string, revision: string | null): Promise<string> {
+  // Match the SDK's relative-path rules for paths entered in the new-file form.
+  const parts = path.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..') ||
+      path.includes('\\') || Array.from(path).some(char => char.charCodeAt(0) < 32)) {
+    throw new Error('Invalid workspace file path');
+  }
+  const condition = revision === null ? { createOnly: true } : { expectedRevision: requiredFileRevision(revision) };
   const res = await fetch(`/api/workspaces/${encodeURIComponent(id)}/file`, {
     method: 'PUT',
     headers: jsonHeaders(),
-    body: JSON.stringify({ path, content }),
+    body: JSON.stringify({ path, content, ...condition }),
   });
-  if (!res.ok) throw await readError(res, 'Failed to write file');
+  if (!res.ok) throw new ApiError(res.status, (await readError(res, 'Failed to write file')).message);
+  return fileRevision(path, await res.json().catch(() => null));
+}
+
+export async function deleteWorkspaceFile(id: string, path: string, revision: string): Promise<void> {
+  const query = new URLSearchParams({ path, expectedRevision: requiredFileRevision(revision) });
+  const res = await fetch(`/api/workspaces/${encodeURIComponent(id)}/file?${query}`, {
+    method: 'DELETE', headers: authHeaders(),
+  });
+  if (!res.ok) throw new ApiError(res.status, (await readError(res, 'Failed to delete file')).message);
 }
 
 export async function getWorkspaceTools(
@@ -230,9 +264,9 @@ export async function upsertWorkspaceResourceSubagent(
   return res.json();
 }
 
-export async function deleteWorkspaceResourceSubagent(id: string, name: string): Promise<void> {
+export async function deleteWorkspaceResourceSubagent(id: string, name: string, expectedRevision: string): Promise<void> {
   const res = await fetch(
-    `/api/workspaces/${encodeURIComponent(id)}/subagents/${encodeURIComponent(name)}`,
+    `/api/workspaces/${encodeURIComponent(id)}/subagents/${encodeURIComponent(name)}?expectedRevision=${encodeURIComponent(expectedRevision)}`,
     { method: 'DELETE', headers: authHeaders() },
   );
   if (!res.ok && res.status !== 204) throw await readError(res, 'Failed to delete subagent');
