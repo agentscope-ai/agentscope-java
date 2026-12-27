@@ -23,6 +23,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
@@ -33,6 +34,7 @@ import java.nio.file.Path;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.mock.env.MockEnvironment;
 
 class ManagedProfileTest {
     @TempDir Path directory;
@@ -90,6 +92,94 @@ class ManagedProfileTest {
             assertThrows(
                     DurableException.class,
                     () -> store.get(ManagedProfile.key("another-tenant", "default", "session")));
+        }
+    }
+
+    @Test
+    void dispatchPermissionsFollowRemoteBindingsAndReadmissionPreservesHistoricalRows() {
+        var resolved = DurableJson.value(Map.of());
+        var model =
+                DurableJson.parse(
+                        """
+                        {"provider":"openai","id":"test","api":"openai-responses","credentialEnv":"MANAGED_MODEL_TEST"}
+                        """);
+        String read = ManagedWorkspaceFileDefinition.READ.name();
+        var workspace =
+                new ManagedProfile.Tool(
+                        ManagedProfile.Kind.WORKSPACE,
+                        ManagedWorkspaceFileDefinition.READ.schema(),
+                        DurableJson.value(Map.of()),
+                        ManagedProfile.Permission.ASK);
+        var sandbox =
+                new ManagedProfile.Tool(
+                        ManagedProfile.Kind.SANDBOX,
+                        DurableJson.parse(
+                                """
+                                {"name":"read_file","parameters":{"type":"object"}}
+                                """),
+                        DurableJson.value(Map.of("kind", "sandbox", "operation", "fs.download")),
+                        ManagedProfile.Permission.DENY);
+        var tools = Map.of(read, workspace, "read_file", sandbox);
+        String version = ManagedProfile.version(resolved, model, tools);
+        var key = ManagedProfile.key("tenant", "space", "session");
+        var profile =
+                new ManagedProfile(
+                        ManagedProfile.specification(key, version, "v1"),
+                        "tenant",
+                        "space",
+                        "owner",
+                        resolved,
+                        model,
+                        tools);
+        var policy = DurableJson.value(Map.of("enabled", true));
+        String thread = ManagedProfileStore.primaryThread(key).storageKey();
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("tools.db"))) {
+            var store =
+                    new ManagedProfileStore(
+                            records,
+                            new VaultCrypto(
+                                    new MockEnvironment(), "local-only-compatibility-test-key"));
+            assertEquals(profile, store.admit(profile, policy));
+            var grants =
+                    (ObjectNode) records.snapshot(thread, tx -> tx.get(ManagedProfileStore.TOOLS));
+            assertEquals(
+                    DurableJson.value(
+                            Map.of(
+                                    "read_file",
+                                    Map.of(
+                                            "kind",
+                                            "SANDBOX",
+                                            "permission",
+                                            "DENY",
+                                            "route",
+                                            "hands",
+                                            "binding",
+                                            sandbox.binding(version, "hands").digest()))),
+                    grants);
+            // Earlier workspace-capable writers also recorded native entries here.
+            grants.set(
+                    read,
+                    DurableJson.value(
+                            Map.of(
+                                    "kind",
+                                    "WORKSPACE",
+                                    "permission",
+                                    "ASK",
+                                    "route",
+                                    "native",
+                                    "binding",
+                                    workspace.binding(version, "native").digest())));
+            records.transaction(
+                    thread,
+                    tx -> {
+                        tx.put(ManagedProfileStore.TOOLS, grants);
+                        return null;
+                    });
+            var existing = store.admit(profile, policy);
+            assertEquals(profile, existing);
+            assertEquals(grants, records.snapshot(thread, tx -> tx.get(ManagedProfileStore.TOOLS)));
+            assertEquals(1, existing.bindings().size());
+            assertThrows(SecurityException.class, () -> existing.binding(read, "hands"));
         }
     }
 

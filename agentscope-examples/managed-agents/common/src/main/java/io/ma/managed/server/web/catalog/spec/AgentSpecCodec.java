@@ -62,7 +62,6 @@ public final class AgentSpecCodec {
         ToolsConfig cfg = new ToolsConfig();
         List<String> allow = new ArrayList<>();
         List<String> deny = new ArrayList<>();
-        boolean hasAgentToolset = false;
 
         if (tools != null) {
             for (AgentToolset ts : tools) {
@@ -70,12 +69,12 @@ public final class AgentSpecCodec {
                     continue;
                 }
                 if (AgentSpecTypes.TOOLSET_AGENT.equals(ts.type())) {
-                    hasAgentToolset = true;
                     boolean defaultEnabled =
                             ts.defaultConfig() == null
-                                    || ts.defaultConfig().enabled() == null
-                                    || Boolean.TRUE.equals(ts.defaultConfig().enabled());
-                    cfg.setDefaultToolsEnabled(defaultEnabled);
+                                    || !Boolean.FALSE.equals(ts.defaultConfig().enabled());
+                    // All agent toolsets share one Harness filter. A default-off group
+                    // restricts unlisted tools, while named grants come from every group.
+                    if (!defaultEnabled) cfg.setDefaultToolsEnabled(false);
                     if (ts.configs() != null && !ts.configs().isEmpty()) {
                         for (ToolConfigEntry c : ts.configs()) {
                             if (c == null || c.name() == null || c.name().isBlank()) {
@@ -83,9 +82,9 @@ public final class AgentSpecCodec {
                             }
                             boolean enabled = c.enabled() != null ? c.enabled() : defaultEnabled;
                             String harnessName = toHarnessToolName(c.name());
-                            if (enabled && !defaultEnabled) {
+                            if (enabled) {
                                 allow.add(harnessName);
-                            } else if (!enabled) {
+                            } else {
                                 deny.add(harnessName);
                             }
                         }
@@ -94,7 +93,7 @@ public final class AgentSpecCodec {
             }
         }
 
-        if (hasAgentToolset && !allow.isEmpty()) {
+        if (!cfg.isDefaultToolsEnabled() && !allow.isEmpty()) {
             cfg.setAllow(allow);
         }
         if (!deny.isEmpty()) {

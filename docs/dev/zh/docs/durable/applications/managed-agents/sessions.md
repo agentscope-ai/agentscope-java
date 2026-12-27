@@ -87,3 +87,22 @@ Agent Service 分别校验用户访问权限和已受理任务的执行授权。
 | 任务正在等待共享记忆、设备或受保护的凭据 | 平台保留等待位置，依赖恢复后后台继续。外部写入若无法查证，请先核实结果 |
 
 登录和首次加载控制台仍需要控制面。会话列表的摘要可能延迟，具体进度以原会话为准。更多条件见[故障边界与恢复](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/managed-agents/docs/durable-reconstruction.md)。
+
+## 让 Agent 保存跨轮工作文件
+
+在 Agent 工具集中分别启用 `workspace_read_file` 和 `workspace_write_file`。下面的配置允许模型读取自己的文件，并要求写入前获得确认。
+
+```json
+{"type":"agent_toolset","configs":[
+  {"name":"workspace_read_file","enabled":true},
+  {"name":"workspace_write_file","enabled":true,"permissionPolicy":{"type":"always_ask"}}
+]}
+```
+
+读写工具可以分属不同的 Agent 工具集。每个工具只显式授权一次。调整工具集的顺序不会改变模型收到的工作区工具。
+
+子 Agent 还需在自己的 `tools` 列表中声明相应工具名。读写能力分别授权。 启用前先升级全部 Agent Service 副本及 Tool Worker。旧版本无法加载含新工具类型的定义。
+
+工具把普通文本保存在当前 Durable 线程的独立命名空间。Harness 定义、技能和记忆文件使用各自的入口。更换服务副本后仍可读取文件。路径使用 `notes/a.md` 这样的相对路径。正文为最多 64 KiB 的 UTF-8 文本。读取缺失文件会返回 `found: false` 和版本零。创建时省略 `expected_version`。更新时原样传回上次读取或写入成功时返回的版本。遇到 `version_conflict` 时先重新读取内容。如果中断的读取尚未提交结果，重试可能观察到较新的内容。
+
+Hands 的 `read_file` 和 `write_file` 继续下载和上传沙箱文件。相同的相对路径在沙箱和 Durable 线程中对应各自的文件。已发布的 Agent 定义和会话附件使用各自的 API。

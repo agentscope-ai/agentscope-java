@@ -87,3 +87,22 @@ Agent Service checks user access and execution grants separately. The control pl
 | A task needs shared memory, a device or a protected credential | The platform preserves the wait and continues when the dependency returns. Verify external writes with an unknown outcome |
 
 Signing in and loading the console for the first time still require the control plane. Session summaries can lag behind live state. See [failure and recovery behavior](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/managed-agents/docs/durable-reconstruction.en.md) for details.
+
+## Give an agent persistent working files
+
+Enable `workspace_read_file` and `workspace_write_file` individually in the agent toolset. For example, this definition lets the model read its files and asks before a write:
+
+```json
+{"type":"agent_toolset","configs":[
+  {"name":"workspace_read_file","enabled":true},
+  {"name":"workspace_write_file","enabled":true,"permissionPolicy":{"type":"always_ask"}}
+]}
+```
+
+You can declare the read and write tools in separate agent toolsets. Each tool must have a single explicit grant. The order of the groups does not affect which workspace tools the model receives.
+
+Child agents also need the corresponding names in their own `tools` list. A toolset default alone grants neither file capability. Upgrade all Agent Service replicas and Tool Workers before publishing a definition that uses these tools. Older services cannot load the new tool kind.
+
+The tools store ordinary text files in a dedicated namespace of the current Durable thread. They do not expose Harness definition, skill or memory files. A replacement service replica can reopen the files. Use a relative path such as `notes/a.md` and UTF-8 text up to 64 KiB. A read of a missing file returns `found: false` and version zero. Omit `expected_version` to create it. To replace existing content, pass back the opaque version from the last read or successful write. On `version_conflict`, reread the file before deciding how to update it. If an interrupted read never committed its result, retrying may observe a later write.
+
+The Hands tools `read_file` and `write_file` still download and upload sandbox files. The same relative name in the sandbox and in the Durable thread refers to separate files. Published Agent definitions and session attachments have their own APIs.

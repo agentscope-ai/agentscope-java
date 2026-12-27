@@ -1,0 +1,10 @@
+[
+  {"name":"omitted","tools":[{"type":"agent_toolset","configs":[{"name":"workspace_read_file","enabled":true,"permissionPolicy":{"type":"always_ask"}}]}]},
+  {"name":"empty","tools":[{"type":"agent_toolset","configs":[{"name":"workspace_read_file","enabled":true,"permissionPolicy":{"type":"always_ask"}}]}],"grants":[]},
+  {"name":"explicit ask","tools":[{"type":"agent_toolset","configs":[{"name":"workspace_read_file","enabled":true,"permissionPolicy":{"type":"always_ask"}}]}],"grants":["workspace_read_file"],"permission":"ASK"},
+  {"name":"explicit allow","tools":[{"type":"agent_toolset","configs":[{"name":"workspace_read_file","enabled":true}]}],"grants":["workspace_read_file"],"permission":"ALLOW"},
+  {"name":"parent disabled","tools":[{"type":"agent_toolset","configs":[{"name":"workspace_read_file","enabled":false}]}],"grants":["workspace_read_file"],"error":"explicitly enable"},
+  {"name":"duplicate","tools":[{"type":"agent_toolset","configs":[{"name":"workspace_read_file","enabled":true,"permissionPolicy":{"type":"always_ask"}},{"name":"workspace_read_file","enabled":true,"permissionPolicy":{"type":"always_ask"}}]}],"grants":["workspace_read_file"],"error":"duplicate"},
+  {"name":"wildcard","tools":[{"type":"agent_toolset","configs":[{"name":"*","enabled":false},{"name":"workspace_read_file","enabled":true,"permissionPolicy":{"type":"always_ask"}}]}],"grants":["workspace_read_file"],"error":"*"},
+  {"name":"denied policy","tools":[{"type":"agent_toolset","configs":[{"name":"workspace_read_file","enabled":true,"permissionPolicy":{"type":"deny"}}]}],"grants":["workspace_read_file"],"error":"policy"}
+]

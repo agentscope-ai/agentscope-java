@@ -125,7 +125,7 @@ public final class ManagedHandsExecutors implements AutoCloseable {
                         ManagedMcpClients.timeout(tool.target().required("server")));
             }
             case BATCH -> batch(profile);
-            case CHILD, MEMORY, REVIEW ->
+            case CHILD, MEMORY, REVIEW, WORKSPACE ->
                     throw new SecurityException("Platform resources belong to Agent Service");
         };
     }

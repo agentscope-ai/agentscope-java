@@ -1,0 +1,126 @@
+{
+  "request" : {
+    "executionId" : "exec",
+    "thread" : {
+      "session" : {
+        "namespace" : "managed:9fb75a5066c6a77ed73000e81b1f86da2c7fe504e48389ea45668a277cd32e36",
+        "sessionId" : "workspace"
+      },
+      "threadId" : "main"
+    },
+    "turnId" : "turn",
+    "call" : {
+      "callId" : "call",
+      "executor" : "hands",
+      "name" : "read_file",
+      "arguments" : {
+        "path" : "notes.txt"
+      },
+      "binding" : "2839fabe372940a5b12504e25cd0f8d874cf02de8b783729f282888748dbcff9",
+      "origin" : null
+    }
+  },
+  "profile" : {
+    "session" : {
+      "key" : {
+        "namespace" : "managed:9fb75a5066c6a77ed73000e81b1f86da2c7fe504e48389ea45668a277cd32e36",
+        "sessionId" : "workspace"
+      },
+      "primaryBinding" : {
+        "harness" : "managed-agents-java",
+        "definitionVersion" : "e979f93da8ed6c4c0b5b3e88dd90f77e3c6f4d56121e4927697e7c9029ec0f6b",
+        "stateVersion" : "agentscope-thread-journal-v2"
+      },
+      "metadata" : null
+    },
+    "tenant" : "tenant",
+    "namespace" : "namespace",
+    "owner" : "owner",
+    "resolved" : {
+      "session" : {
+        "ownerId" : "owner"
+      },
+      "environment" : {
+        "type" : "local"
+      },
+      "agentSnapshot" : {
+        "name" : "agent",
+        "model" : "model",
+        "tools" : [ {
+          "type" : "agent_toolset",
+          "defaultConfig" : {
+            "enabled" : true,
+            "permissionPolicy" : {
+              "type" : "always_allow"
+            }
+          },
+          "configs" : [ {
+            "name" : "execute",
+            "enabled" : false
+          }, {
+            "name" : "write_file",
+            "enabled" : false
+          }, {
+            "name" : "read_file",
+            "permissionPolicy" : {
+              "type" : "always_ask"
+            }
+          }, {
+            "name" : "workspace_read_file",
+            "enabled" : true
+          } ]
+        } ]
+      }
+    },
+    "model" : {
+      "provider" : "openai",
+      "api" : "openai-completions",
+      "id" : "model",
+      "credentialEnv" : "MANAGED_MODEL_KEY"
+    },
+    "tools" : {
+      "workspace_read_file" : {
+        "kind" : "WORKSPACE",
+        "schema" : {
+          "parameters" : {
+            "required" : [ "path" ],
+            "type" : "object",
+            "properties" : {
+              "path" : {
+                "description" : "NFC relative path, up to 256 UTF-8 bytes. Separate components with /. No empty, . or .. components, outer whitespace in a component, backslashes, colons or control characters.",
+                "type" : "string"
+              }
+            },
+            "additionalProperties" : false
+          },
+          "description" : "Read the current committed text and version. A retried read may see a later write. Missing files have version 0.",
+          "name" : "workspace_read_file"
+        },
+        "target" : { },
+        "permission" : "ALLOW"
+      },
+      "read_file" : {
+        "kind" : "SANDBOX",
+        "schema" : {
+          "parameters" : {
+            "required" : [ "path" ],
+            "type" : "object",
+            "properties" : {
+              "path" : {
+                "type" : "string"
+              }
+            },
+            "additionalProperties" : false
+          },
+          "description" : "Read a sandbox file as base64.",
+          "name" : "read_file"
+        },
+        "target" : {
+          "operation" : "fs.download",
+          "kind" : "sandbox"
+        },
+        "permission" : "ASK"
+      }
+    }
+  }
+}

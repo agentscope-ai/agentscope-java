@@ -50,7 +50,8 @@ public record ManagedProfile(
         MCP,
         CHILD,
         MEMORY,
-        BATCH
+        BATCH,
+        WORKSPACE
     }
 
     public enum Permission {
@@ -73,6 +74,7 @@ public record ManagedProfile(
         public String route() {
             return switch (kind) {
                 case CHILD, MEMORY, REVIEW -> "platform";
+                case WORKSPACE -> "native";
                 default -> "hands";
             };
         }
@@ -86,12 +88,16 @@ public record ManagedProfile(
     /** One frozen catalog supplies both Brain schemas and Hands target verification. */
     public List<ToolBinding> bindings() {
         return tools.values().stream()
+                .filter(tool -> tool.kind() != Kind.WORKSPACE)
                 .map(tool -> tool.binding(binding().definitionVersion(), tool.route()))
                 .toList();
     }
 
     public ToolBinding binding(String name, String route) {
-        return tool(name).binding(binding().definitionVersion(), route);
+        var admitted = tool(name);
+        if (admitted.kind() == Kind.WORKSPACE)
+            throw new SecurityException("Workspace tools run inside the bound Harness");
+        return admitted.binding(binding().definitionVersion(), route);
     }
 
     public ManagedProfile {

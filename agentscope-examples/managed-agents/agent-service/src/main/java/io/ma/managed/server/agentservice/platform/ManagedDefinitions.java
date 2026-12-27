@@ -23,6 +23,7 @@ import io.agentscope.extensions.durable.mcp.McpExecutor;
 import io.agentscope.extensions.durable.mcp.McpRecovery;
 import io.ma.managed.server.durable.ManagedMcpClients;
 import io.ma.managed.server.durable.ManagedProfile;
+import io.ma.managed.server.durable.ManagedWorkspaceFileDefinition;
 import io.ma.managed.server.web.catalog.spec.AgentSpecCodec;
 import io.ma.managed.server.web.catalog.spec.EffectiveAgentDefinition;
 import io.ma.managed.server.web.managed.AgentVersionSnapshot;
@@ -87,9 +88,25 @@ public final class ManagedDefinitions {
                     "Managed Durable supports cloud and local environments");
         var model = models.resolve(modelCatalog, tenant, namespace, spec.model());
         var tools = new LinkedHashMap<String, ManagedProfile.Tool>();
-        var settings = AgentSpecCodec.managedToolsConfig(spec.tools(), spec.mcpServers());
+        var settings = AgentSpecCodec.toToolsConfig(spec.tools(), spec.mcpServers());
         var policies = AgentSpecCodec.toPermissionPolicyMap(spec.tools());
         String fallback = AgentSpecCodec.defaultAgentPermissionPolicy(spec.tools());
+        // Ordinary session files require an explicit grant, independently of sandbox defaults.
+        if (depth == 0 || frozen.has("toolNames")) {
+            for (String name : enabledWorkspaceFiles(frozen.path("agentSnapshot").path("tools"))) {
+                String configured = policies.getOrDefault(name, "deny");
+                if (("always_allow".equals(configured) || "always_ask".equals(configured))
+                        && (settings.getDeny() == null || !settings.getDeny().contains("*"))) {
+                    tools.put(
+                            name,
+                            new ManagedProfile.Tool(
+                                    ManagedProfile.Kind.WORKSPACE,
+                                    ManagedWorkspaceFileDefinition.named(name).schema(),
+                                    DurableJson.value(Map.of()),
+                                    permission(configured)));
+                }
+            }
+        }
         for (var definition :
                 List.of(
                         sandbox(
@@ -154,11 +171,13 @@ public final class ManagedDefinitions {
                     for (var remote : catalog) {
                         if (controls.contains(remote.name())) continue;
                         String name = serverSpec.name() + "__" + remote.name();
-                        if (serverSpec.disableTools() != null
-                                && serverSpec.disableTools().contains(remote.name())) continue;
-                        if (serverSpec.enableTools() != null
-                                && !serverSpec.enableTools().isEmpty()
-                                && !serverSpec.enableTools().contains(remote.name())) continue;
+                        var selection = settings.getMcpServers().get(serverSpec.name());
+                        if (selection.getDisableTools() != null
+                                && selection.getDisableTools().contains(remote.name())) continue;
+                        var included = selection.getEnableTools();
+                        if (included == null || included.isEmpty()
+                                ? !selection.isDefaultToolsEnabled()
+                                : !included.contains(remote.name())) continue;
                         var binding =
                                 McpExecutor.binding(
                                         name, "discovery", "platform", server, remote, catalog);
@@ -542,6 +561,23 @@ public final class ManagedDefinitions {
                 frozen,
                 model,
                 tools);
+    }
+
+    private static List<String> enabledWorkspaceFiles(JsonNode toolsets) {
+        var seen = new HashSet<String>();
+        var enabled = new ArrayList<String>();
+        for (var set : toolsets) {
+            if (!"agent_toolset".equals(set.path("type").asText())) continue;
+            for (var entry : set.path("configs")) {
+                String name = entry.path("name").asText();
+                if (!ManagedWorkspaceFileDefinition.names().contains(name)) continue;
+                var flag = entry.path("enabled");
+                // New definitions reject duplicates. Legacy ambiguous grants remain disabled.
+                if (seen.add(name) && flag.isBoolean() && flag.booleanValue()) enabled.add(name);
+                else enabled.remove(name);
+            }
+        }
+        return enabled;
     }
 
     private static void jobTool(
