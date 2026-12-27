@@ -603,7 +603,6 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     .forEach(signal -> consumed.add(signal.id()));
         for (var request : ThreadInteractions.pending(log).values()) {
             if (!frame.turn().turnId().equals(request.turnId())) continue;
-            String id = String.valueOf(request.data().get("requestId"));
             var call =
                     JsonUtils.getJsonCodec()
                             .convertValue(request.data().get("call"), ToolUseBlock.class);
@@ -657,7 +656,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                 DurableJson.hash(result)));
                 continue;
             }
-            String signalKey = "interaction:" + id;
+            String signalKey = BackendThreadJournal.interactionSignalKey(request.data());
             var signal =
                     frame.signals().stream().filter(s -> s.key().equals(signalKey)).findFirst();
             if (signal.isEmpty()) {
@@ -874,7 +873,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     automatic
                             ? null
                             : new WaitCondition(
-                                    "interaction:" + request.data().get("requestId"), 0));
+                                    BackendThreadJournal.interactionSignalKey(request.data()), 0));
         } else {
             waitFor(context, log, new WaitCondition("continue", 0));
         }
@@ -1269,7 +1268,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             if ("external_execution".equals(request.data().get("kind"))
                     && !request.data().containsKey("phaseBinding")
                     && !executions.containsKey(call.getId())) {
-                String signalKey = "interaction:" + request.data().get("requestId");
+                String signalKey = BackendThreadJournal.interactionSignalKey(request.data());
                 frame.signals().stream()
                         .filter(signal -> signal.key().equals(signalKey))
                         .findFirst()

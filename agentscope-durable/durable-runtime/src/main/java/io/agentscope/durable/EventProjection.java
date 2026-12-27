@@ -265,7 +265,7 @@ public final class EventProjection {
                         List.of(
                                 DurableJson.text(threadId, "threadId"),
                                 DurableJson.text(turnId, "turnId"),
-                                DurableJson.text(callId, "callId")));
+                                DurableJson.providerCallId(callId)));
     }
 
     static String toolId(String threadId, String turnId, JsonNode data) {
