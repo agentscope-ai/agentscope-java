@@ -37,23 +37,23 @@ See [tool execution and result delivery](/dev/en/docs/durable/features/interrupt
 
 ## Deploy multiple replicas
 
-Keep the Harness adapter and JDBC extension from the [quick start](/dev/en/docs/durable/quickstart). Add the PostgreSQL driver `org.postgresql:postgresql` and supply a connection pool and a `DataSource`. Each replica's `dataSource` must point to the same database and schema. Switching backends does not migrate existing SQLite data.
+Keep the [quick start](/dev/en/docs/durable/quickstart) Harness adapter. Add `agentscope-extensions-jdbc` and `agentscope-durable-runtime`. Add the PostgreSQL driver `org.postgresql:postgresql` and supply a connection pool and a `DataSource`. Each replica's `dataSource` must point to the same database and schema. Switching backends does not migrate existing SQLite data.
 
 **Initialize the schema at deployment time.** Run this once with an account that can create tables before the first deployment.
 
 ```java
-import io.agentscope.extensions.durable.jdbc.PostgresBackend;
+import io.agentscope.extensions.jdbc.durable.JdbcDurableBackend;
 
-PostgresBackend.initializeSchema(dataSource);
+JdbcDurableBackend.initializeSchema(dataSource);
 ```
 
 **Start each execution replica.** Use the `adapter` created by `AgentScopeAdapter.forHarness` in the quick start. Normal startup only checks the schema. Each replica creates its own Runtime and calls `start()` to discover and claim ready work. The default database scans require no message queue.
 
 ```java
 import io.agentscope.durable.DurableRuntime;
-import io.agentscope.extensions.durable.jdbc.PostgresBackend;
+import io.agentscope.extensions.jdbc.durable.JdbcDurableBackend;
 
-var backend = PostgresBackend.builder().dataSource(dataSource).build();
+var backend = JdbcDurableBackend.from(dataSource);
 var runtime = DurableRuntime.builder()
         .backend(backend)
         .harness("quickstart-demo", "v1", adapter)
@@ -72,3 +72,33 @@ Run two replicas in a test environment and choose a [tool that requires approval
 3. Have an authorized user [answer that approval](/dev/en/docs/durable/features/interruption-recovery#answer-an-approval-in-an-authorized-handler) through the remaining replica. Verify that the original Turn resumes and returns a result with no additional user request on the Thread.
 
 Reading a Turn only retrieves progress. A running Runtime takes over automatically. See the [deployment configuration reference](/dev/en/docs/durable/deployment/sse-and-mq#rolling-updates-and-troubleshooting) for rolling updates and troubleshooting.
+
+## Register a database provider
+
+The JDBC extension discovers `AbstractJdbcDialect` providers through `ServiceLoader`. The class implements `DurableRecordDialect`. Only extend a built-in dialect if the database supports its SQL, locking and clock semantics. This example assumes full PostgreSQL compatibility, including array binding, batch CTEs and `SKIP LOCKED`.
+
+```java
+package example;
+
+import io.agentscope.extensions.jdbc.dialect.vendor.PostgresDialect;
+import java.sql.DatabaseMetaData;
+import java.sql.SQLException;
+
+public final class ExampleDialect extends PostgresDialect {
+    @Override
+    public boolean supports(DatabaseMetaData metadata) throws SQLException {
+        return "ExampleDB".equalsIgnoreCase(metadata.getDatabaseProductName());
+    }
+
+    @Override
+    public String durableName() {
+        return "example";
+    }
+}
+```
+
+In your provider JAR, create `META-INF/services/io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect` with the single line `example.ExampleDialect`. Put the JAR and driver on the application classpath. Use `JdbcDurableBackend.from(dataSource)` for discovery or `JdbcDurableBackend.builder().dataSource(dataSource).dialect(new ExampleDialect()).build()` for explicit selection.
+
+For a database with different SQL, subclass `AbstractJdbcDialect`, implement its vendor methods, and override the Durable DDL, insert, upsert, lock, clock and ordered range methods. The first DDL per table creates it. Additional statements create indexes. Writers must lock a scope before checking versions and sample database time after any lock wait. Compare keys and bounds in UTF-8 byte order. Leave `durableBatch()` null and `durablePush()` false unless the driver supports those protocols. Verify both Session and User API contracts on the actual engine before deployment.
+
+`initializeSchema` provisions only `durable_records`, `durable_parts` and `durable_work` and their indexes. Ordinary JDBC builders leave Durable off. Keep the pool open until the runtime and backend have closed. The legacy `agentscope-extensions-durable-jdbc` classes are deprecated. Replace `LocalBackend.open(path)` with `JdbcDurableBackend.local(path)` and `PostgresBackend.builder()` with `JdbcDurableBackend.builder()`. Existing tables and object files stay in place.

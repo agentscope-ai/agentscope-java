@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package io.agentscope.extensions.durable.jdbc;
+package io.agentscope.extensions.jdbc.durable;
 
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.SessionKey;
