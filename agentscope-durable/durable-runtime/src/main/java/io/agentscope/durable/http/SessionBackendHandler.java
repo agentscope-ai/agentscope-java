@@ -288,13 +288,17 @@ public final class SessionBackendHandler {
                     result =
                             backend.resource(
                                     lease, get(p, "request", SessionResources.Request.class));
-            case "resourceSnapshot" ->
-                    result =
-                            backend.resourceSnapshot(
-                                    lease,
-                                    p.path("version").isNull() || p.path("version").isMissingNode()
-                                            ? null
-                                            : get(p, "version", SessionResources.Version.class));
+            case "resourceSnapshot" -> {
+                var version = get(p, "version", SessionResources.Version.class);
+                result =
+                        p.has("namespace")
+                                ? backend.resourceSnapshot(
+                                        lease,
+                                        version,
+                                        SessionResources.Request.checkedNamespace(
+                                                List.of(get(p, "namespace", String[].class))))
+                                : backend.resourceSnapshot(lease, version);
+            }
             case "checkpointResources" ->
                     result = backend.checkpointResources(thread, p.path("position").asLong());
             case "acceptExecutionEvent" -> {

@@ -37,6 +37,11 @@ public interface BaseStore {
         return read.get();
     }
 
+    /** Run filesystem reads at one version. Stores may load each namespace on first access. */
+    default <T> T readSnapshotByNamespace(Supplier<T> read) {
+        return readSnapshot(read);
+    }
+
     /** Explicit opt-in: versioned reads and durable cross-writer compare-and-set are supported. */
     default boolean supportsAtomicJournalStorage() {
         return false;

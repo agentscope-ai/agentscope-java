@@ -15,9 +15,12 @@
  */
 package io.agentscope.durable.agentscope;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -27,6 +30,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
@@ -44,12 +48,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -60,6 +68,92 @@ class DurableWorkspaceStoreTest {
     private static final String FINALIZATION_TIME = "2026-01-01T00:00:00Z";
 
     @TempDir Path directory;
+
+    @Test
+    void retryOfConditionalWriteReturnsItsReceiptWithoutReplacingANewerFile() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var context = start(backend);
+            var store = new DurableWorkspaceStore(context);
+            Map<String, Object> first = Map.of("content", "one");
+            Map<String, Object> second = Map.of("content", "two");
+            long created = store.putIfVersion("create", NAMESPACE, "note", first, 0);
+            assertTrue(created > 0);
+            assertEquals(0L, store.putIfVersion("stale", NAMESPACE, "note", first, 0));
+            long updated = store.putIfVersion("edit", NAMESPACE, "note", second, created);
+            assertTrue(updated > created);
+
+            var recovered =
+                    new DurableWorkspaceStore(
+                            new HarnessContext(backend, context.lease(), new AtomicBoolean()));
+            assertEquals(created, recovered.putIfVersion("create", NAMESPACE, "note", first, 0));
+            assertEquals(0L, recovered.putIfVersion("stale", NAMESPACE, "note", first, 0));
+            var changed =
+                    assertThrows(
+                            DurableException.class,
+                            () -> recovered.putIfVersion("create", NAMESPACE, "note", second, 0));
+            assertEquals(DurableException.Code.CONFLICT, changed.code());
+            assertEquals(updated, recovered.get(NAMESPACE, "note").version());
+            assertEquals(second, recovered.get(NAMESPACE, "note").value());
+            recovered.delete(NAMESPACE, "note");
+            assertEquals(0, recovered.putIfVersion("stale", NAMESPACE, "note", first, 0));
+            recovered.readSnapshot(
+                    () -> {
+                        assertEquals(
+                                created,
+                                recovered.putIfVersion("create", NAMESPACE, "note", first, 0));
+                        assertNull(recovered.get(NAMESPACE, "note"));
+                        return null;
+                    });
+            assertNull(recovered.get(NAMESPACE, "note"));
+            assertTrue(recovered.putIfVersion("new", NAMESPACE, "note", first, 0) > updated);
+        }
+    }
+
+    @Test
+    void olderReceiptsCannotUndoLaterMutationsInTheSameSnapshot() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var store = new DurableWorkspaceStore(start(backend));
+            Map<String, Object> first = Map.of("content", "one");
+            Map<String, Object> second = Map.of("content", "two");
+            store.readSnapshot(
+                    () -> {
+                        var create = store.putIfVersion("create", NAMESPACE, "note", first, 0);
+                        var edit = store.putIfVersion("edit", NAMESPACE, "note", second, create);
+                        assertEquals(
+                                create, store.putIfVersion("create", NAMESPACE, "note", first, 0));
+                        assertEquals(second, store.get(NAMESPACE, "note").value());
+                        store.delete(NAMESPACE, "note");
+                        assertEquals(
+                                edit,
+                                store.putIfVersion("edit", NAMESPACE, "note", second, create));
+                        assertNull(store.get(NAMESPACE, "note"));
+                        return null;
+                    });
+        }
+    }
+
+    @Test
+    void explicitMutationIdLimitCountsUtf16CodeUnits() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var invoked = new AtomicInteger();
+            var store =
+                    new DurableWorkspaceStore(
+                            start(backend),
+                            () -> "unused",
+                            () -> null,
+                            invoked::incrementAndGet,
+                            null);
+            var value = Map.<String, Object>of("content", "one");
+            String boundary = "😀".repeat(128);
+            assertTrue(store.putIfVersion(boundary, NAMESPACE, "note", value, 0) > 0);
+            var tooLong =
+                    assertThrows(
+                            DurableException.class,
+                            () -> store.putIfVersion(boundary + "a", NAMESPACE, "note", value, 0));
+            assertEquals(DurableException.Code.INVALID, tooLong.code());
+            assertEquals(1, invoked.get());
+        }
+    }
 
     @Test
     void readsExactKeysAndVersionsFromThePinnedInvocationSnapshot() throws Exception {
@@ -110,6 +204,172 @@ class DurableWorkspaceStoreTest {
             assertEquals(
                     List.of(store.get(NAMESPACE, "dir/z")),
                     store.getMany(NAMESPACE, List.of("dir/b", "dir/z")));
+        }
+    }
+
+    @Test
+    void rawSearchAndKeyListingKeepTheirOwnPaginationInEveryView() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var store = new DurableWorkspaceStore(start(backend));
+            List<String> root = List.of();
+            store.put(root, "a", Map.of("text", "root"));
+            var row = store.get(root, "a");
+            checkEveryView(
+                    store,
+                    () -> {
+                        assertEquals(row, store.get(root, "a"));
+                        assertEquals(List.of(row), store.search(root, 1000, 0));
+                        // A zero limit checks the Request offset boundary without a JDBC key scan.
+                        assertTrue(store.search(root, 0, 1_000_000).isEmpty());
+                        assertEquals(
+                                List.of("a"), store.listKeys(root, null, Integer.MAX_VALUE, -1));
+                        assertTrue(store.listKeys(root, "", 1, Integer.MAX_VALUE).isEmpty());
+                        assertThrows(
+                                IllegalArgumentException.class, () -> store.search(root, -1, 0));
+                        assertThrows(
+                                IllegalArgumentException.class, () -> store.search(root, 1001, 0));
+                        assertThrows(
+                                IllegalArgumentException.class, () -> store.search(root, 1, -1));
+                        assertThrows(
+                                IllegalArgumentException.class,
+                                () -> store.search(root, 0, 1_000_001));
+                        return null;
+                    });
+        }
+    }
+
+    @Test
+    void readNamespacesMatchTheResourceRequestInEveryView() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var store = new DurableWorkspaceStore(start(backend));
+            String part = "😀".repeat(128);
+            var boundary = Collections.nCopies(32, part);
+            store.put(boundary, "note", Map.of("text", "kept"));
+            var row = store.get(boundary, "note");
+            checkEveryView(
+                    store,
+                    () -> {
+                        assertEquals(Map.of("text", "kept"), store.get(boundary, "note").value());
+                        assertEquals(
+                                List.of(row, row),
+                                store.getMany(boundary, List.of("note", "missing", "note")));
+                        assertEquals(List.of(row), store.search(boundary, 1, 0));
+                        assertTrue(store.getMany(null, List.of()).isEmpty());
+                        assertTrue(store.listKeys(null, "", 0, 0).isEmpty());
+                        checkInvalidNamespace(store, List.of(part + "x"), DurableException.class);
+                        checkInvalidNamespace(store, List.of(" "), DurableException.class);
+                        checkInvalidNamespace(
+                                store,
+                                Collections.nCopies(33, "a"),
+                                IllegalArgumentException.class);
+                        checkInvalidNamespace(store, null, IllegalArgumentException.class);
+                        checkInvalidNamespace(
+                                store, Arrays.asList("a", null), NullPointerException.class);
+                        return null;
+                    });
+        }
+    }
+
+    private static void checkEveryView(DurableWorkspaceStore store, Supplier<Void> read) {
+        assertAll(
+                () -> assertAll("live", read::get),
+                () -> assertAll("full snapshot", () -> store.readSnapshot(read)),
+                () -> assertAll("namespace snapshot", () -> store.readSnapshotByNamespace(read)));
+    }
+
+    private static void checkInvalidNamespace(
+            DurableWorkspaceStore store,
+            List<String> namespace,
+            Class<? extends RuntimeException> failure) {
+        assertAll(
+                () -> assertThrows(failure, () -> store.get(namespace, "note")),
+                () -> assertThrows(failure, () -> store.getMany(namespace, List.of("note"))),
+                () -> assertThrows(failure, () -> store.search(namespace, 0, 0)),
+                () -> assertThrows(failure, () -> store.listKeys(namespace, "", 1, 0)));
+    }
+
+    @Test
+    void pinnedPointReadsUseTheSameKeyLimitsAsLiveReads() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var store = new DurableWorkspaceStore(start(backend));
+            var boundary = "😀".repeat(128);
+            store.put(NAMESPACE, boundary, Map.of("text", "kept"));
+            var row = store.get(NAMESPACE, boundary);
+            Runnable check =
+                    () -> {
+                        assertEquals(
+                                List.of(row, row),
+                                store.getMany(NAMESPACE, List.of(boundary, boundary)));
+                        assertEquals(
+                                DurableException.Code.INVALID,
+                                assertThrows(
+                                                DurableException.class,
+                                                () -> store.get(NAMESPACE, boundary + "a"))
+                                        .code());
+                        assertEquals(
+                                DurableException.Code.INVALID,
+                                assertThrows(
+                                                DurableException.class,
+                                                () ->
+                                                        store.getMany(
+                                                                NAMESPACE, List.of(boundary, " ")))
+                                        .code());
+                        assertThrows(
+                                IllegalArgumentException.class,
+                                () -> store.getMany(NAMESPACE, Arrays.asList(boundary, null)));
+                    };
+            check.run();
+            store.readSnapshotByNamespace(
+                    () -> {
+                        check.run();
+                        return null;
+                    });
+        }
+    }
+
+    @Test
+    void pinnedPagesKeepReplayOrderAcrossMutationAndNamespaceChanges() throws Exception {
+        try (var backend = LocalBackend.open(directory)) {
+            var store = new DurableWorkspaceStore(start(backend));
+            var other = List.of("other");
+            for (String key : List.of("dir/c", "z", "dir/b", "dir/a")) {
+                store.put(NAMESPACE, key, Map.of("text", key));
+            }
+            store.put(other, "dir/other", Map.of());
+            store.readSnapshot(
+                    () -> {
+                        var ordered =
+                                List.of("dir/a", "dir/b", "dir/c").stream()
+                                        .sorted(Comparator.comparing(DurableJson::hash))
+                                        .toList();
+                        assertEquals(
+                                ordered.subList(0, 2), store.listKeys(NAMESPACE, "dir/", 2, 0));
+                        assertEquals(
+                                ordered.subList(2, 3), store.listKeys(NAMESPACE, "dir/", 2, 2));
+                        assertTrue(
+                                store.listKeys(NAMESPACE, "dir/", 1, Integer.MAX_VALUE).isEmpty());
+                        assertEquals(List.of("dir/other"), store.listKeys(other, "dir/", 2, 0));
+                        var replacement = Map.<String, Object>of("text", "changed");
+                        var removed = ordered.get(0);
+                        var kept = ordered.get(1);
+                        store.search(NAMESPACE, 2, 0);
+                        store.put(NAMESPACE, kept, replacement);
+                        assertEquals(
+                                replacement,
+                                store.search(NAMESPACE, 10, 0).stream()
+                                        .filter(item -> item.key().equals(kept))
+                                        .findFirst()
+                                        .orElseThrow()
+                                        .value());
+                        store.delete(NAMESPACE, removed);
+                        store.put(NAMESPACE, "dir/new", Map.of());
+                        var updated =
+                                List.of(kept, ordered.get(2), "dir/new").stream()
+                                        .sorted(Comparator.comparing(DurableJson::hash))
+                                        .toList();
+                        assertEquals(updated, store.listKeys(NAMESPACE, "dir/", 100, 0));
+                        return null;
+                    });
         }
     }
 
