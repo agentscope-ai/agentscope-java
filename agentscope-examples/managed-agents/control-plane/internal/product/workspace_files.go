@@ -18,9 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -82,13 +84,15 @@ func subagentFileName(relPath string) (string, bool) {
 	return name, err == nil && prefix && suffix && validSkillDirectory(name)
 }
 
+var errDraftMirrorType = errors.New("draft mirror is not a regular file")
+
 // Stage beside the destination for rename. Hidden staging names are never imported.
 func stageDraftMirror(full string, content *string) (string, error) {
 	mode := os.FileMode(0644)
 	st, err := os.Lstat(full)
 	if err == nil {
 		if !st.Mode().IsRegular() {
-			return "", errors.New("draft mirror is not a regular file")
+			return "", errDraftMirrorType
 		}
 		mode = st.Mode().Perm()
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -119,6 +123,88 @@ func stageDraftMirror(full string, content *string) (string, error) {
 	return tmp, nil
 }
 
+// Find a file blocking a parent or a directory blocking the destination. A
+// newly written live row cannot itself justify discarding local content.
+func maskedDraftMirror(ctx context.Context, tx pgx.Tx, owner, scope, id, disk, path string) (string, error) {
+	for p := path; p != "."; p = filepath.Dir(p) {
+		full := filepath.Join(disk, p)
+		info, err := os.Lstat(full)
+		if errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if p == path && info.Mode().IsRegular() || p != path && info.IsDir() {
+			return "", nil
+		}
+		if p == path && !info.IsDir() || p != path && !info.Mode().IsRegular() {
+			return "", errDraftMirrorType
+		}
+		v, err := loadWorkspaceFileView(ctx, tx, owner, scope, id, disk, p, "", false)
+		if err != nil {
+			return "", err
+		}
+		masks := workspaceFileView{markers: v.markers, diskID: v.diskID}
+		err = filepath.WalkDir(full, func(entry string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(disk, entry)
+			if err != nil {
+				return err
+			}
+			// Preserve visible bytes, including marked local children of a
+			// masked directory, and leave internal staging/recovery paths alone.
+			if masks.diskVisible(rel) || reservedWorkspaceEntry(d.Name()) || d.Name() == ".git" {
+				if p != path {
+					return syscall.ENOTDIR
+				}
+				return errDraftMirrorType
+			}
+			return nil
+		})
+		return p, err
+	}
+	return "", syscall.ENOTDIR
+}
+
+// Prepare the complete replacement before moving the obsolete entry aside.
+// A failed install can then restore either a directory or a file with one rename.
+func replaceDraftMirror(blocker, full, staged string) error {
+	if blocker != full {
+		tmp, err := os.MkdirTemp(filepath.Dir(blocker), ".draft-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		tree := filepath.Join(tmp, "new")
+		rel, err := filepath.Rel(blocker, full)
+		if err != nil {
+			return err
+		}
+		leaf := filepath.Join(tree, rel)
+		if err := os.MkdirAll(filepath.Dir(leaf), 0755); err != nil {
+			return err
+		}
+		if err := os.Rename(staged, leaf); err != nil {
+			return err
+		}
+		staged = tree
+	}
+	backup := filepath.Join(filepath.Dir(blocker), ".draft-"+uuid.NewString())
+	if err := os.Rename(blocker, backup); err != nil {
+		return err
+	}
+	if err := os.Rename(staged, blocker); err != nil {
+		return errors.Join(err, os.Rename(backup, blocker))
+	}
+	return os.RemoveAll(backup)
+}
+
 type draftFileMutation func(pgx.Tx, *string) (*string, error)
 
 func (s *Server) mutateDraftFile(ctx context.Context, owner, scopeType, scopeID, path, disk, expectedRevision string, mutate draftFileMutation) error {
@@ -126,9 +212,9 @@ func (s *Server) mutateDraftFile(ctx context.Context, owner, scopeType, scopeID,
 }
 
 func (s *Server) mutateDraftFileWithHead(ctx context.Context, owner, scopeType, scopeID, path, disk, expectedRevision string, advanceHead bool, mutate draftFileMutation) error {
-	locked := func(ctx context.Context, fn func(pgx.Tx, *string) error) error {
+	locked := func(ctx context.Context, lockPath string, fn func(pgx.Tx, *string) error) error {
 		return pgx.BeginFunc(ctx, s.db.Pool, func(tx pgx.Tx) error {
-			if err := lockWorkspaceFilePath(ctx, tx, owner, scopeType, scopeID, path); err != nil {
+			if err := lockWorkspaceFilePath(ctx, tx, owner, scopeType, scopeID, lockPath); err != nil {
 				return err
 			}
 			var live *string
@@ -141,8 +227,8 @@ func (s *Server) mutateDraftFileWithHead(ctx context.Context, owner, scopeType, 
 	}
 	full := filepath.Join(disk, path)
 	var next *string
-	var staged string
-	err := locked(ctx, func(tx pgx.Tx, current *string) error {
+	var staged, blocker string
+	err := locked(ctx, path, func(tx pgx.Tx, current *string) error {
 		if expectedRevision != "" && (current == nil || contentDigest(*current) != expectedRevision) {
 			return errSubagentChanged
 		}
@@ -155,8 +241,7 @@ func (s *Server) mutateDraftFileWithHead(ctx context.Context, owner, scopeType, 
 		// the shared workspace head row needed by unrelated draft edits.
 		stageAt := full
 		if next != nil {
-			// Stage in the nearest existing directory. A rejected transaction
-			// must not create empty parents visible through the Agent file tree.
+			// A rejected transaction must not create empty parents visible in the tree.
 			for parent := filepath.Dir(stageAt); parent != stageAt; parent = filepath.Dir(stageAt) {
 				if _, statErr := os.Stat(parent); !errors.Is(statErr, os.ErrNotExist) {
 					break
@@ -165,6 +250,17 @@ func (s *Server) mutateDraftFileWithHead(ctx context.Context, owner, scopeType, 
 			}
 		}
 		staged, err = stageDraftMirror(stageAt, next)
+		if next != nil && (errors.Is(err, syscall.ENOTDIR) || errors.Is(err, errDraftMirrorType)) {
+			var lookupErr error
+			blocker, lookupErr = maskedDraftMirror(ctx, tx, owner, scopeType, scopeID, disk, path)
+			if lookupErr != nil {
+				return lookupErr
+			}
+			if blocker != "" {
+				parent := filepath.Dir(filepath.Join(disk, blocker))
+				staged, err = stageDraftMirror(filepath.Join(parent, ".draft-"+uuid.NewString()), next)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -183,11 +279,28 @@ func (s *Server) mutateDraftFileWithHead(ctx context.Context, owner, scopeType, 
 	// acquired the key between transactions, even on a different replica.
 	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	err = locked(finish, func(_ pgx.Tx, live *string) error {
+	lockPath := path
+	if blocker != "" {
+		// Sibling writes may share the same obstructing parent.
+		lockPath = blocker
+	}
+	err = locked(finish, lockPath, func(tx pgx.Tx, live *string) error {
 		if (live == nil) != (next == nil) || live != nil && *live != *next {
 			return nil
 		}
 		if next != nil {
+			if blocker != "" {
+				now, err := maskedDraftMirror(finish, tx, owner, scopeType, scopeID, disk, path)
+				if err != nil {
+					return err
+				}
+				if now != "" {
+					if now != blocker {
+						return errWorkspaceFileConflict
+					}
+					return replaceDraftMirror(filepath.Join(disk, blocker), full, staged)
+				}
+			}
 			if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
 				return err
 			}

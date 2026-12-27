@@ -272,6 +272,14 @@ func TestPrivateWorkspaceNamespace(t *testing.T) {
 			t.Fatal(snapshot)
 		}
 	})
+	t.Run("remote descendants mask a local file but not its sibling", func(t *testing.T) {
+		writeDisk(t, diskA, "project-copy", "old local file")
+		writeDisk(t, diskA, "project-copy2", "local sibling")
+		put(t, rb, "project-copy/notes.md", "published draft")
+		read(t, ra, "project-copy", "", 404)
+		read(t, ra, "project-copy/notes.md", "published draft", 200)
+		read(t, ra, "project-copy2", "local sibling", 200)
+	})
 	t.Run("reuse masked file as a directory", func(t *testing.T) {
 		put(t, ra, "brief.md", "v1")
 		move(t, rb, "brief.md", "revised.md", 204)
@@ -296,6 +304,54 @@ func TestPrivateWorkspaceNamespace(t *testing.T) {
 		}
 		writeDisk(t, diskA, "local-parent", "independent")
 		move(t, ra, "brief.md/current.md", "local-parent/child", 409)
+	})
+	t.Run("ordinary PUT reuses a moved mirror", func(t *testing.T) {
+		for _, tc := range []struct{ source, moveRoot, dest string }{
+			{"brief", "brief", "brief/today.md"},
+			{"old-dir/sub/note", "old-dir", "old-dir"},
+		} {
+			t.Run(tc.moveRoot, func(t *testing.T) {
+				put(t, ra, tc.source, "original")
+				archive := tc.moveRoot + "-archive"
+				move(t, rb, tc.moveRoot, archive, 204)
+				resourceSQL(t, s, `CREATE FUNCTION reject_plain_put() RETURNS trigger LANGUAGE plpgsql AS $$
+					BEGIN RAISE EXCEPTION 'plain PUT rejected at commit'; END $$;
+					CREATE CONSTRAINT TRIGGER reject_plain_put AFTER INSERT ON workspace_files
+					DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_plain_put()`)
+				rejected := send(ra, "PUT", base+"/file?path="+tc.dest, gin.H{"content": "new"})
+				resourceSQL(t, s, `DROP TRIGGER reject_plain_put ON workspace_files; DROP FUNCTION reject_plain_put()`)
+				if rejected.Code != 500 || !strings.Contains(rejected.Body.String(), "plain PUT rejected at commit") {
+					t.Fatalf("expected deferred rejection, got %d: %s", rejected.Code, rejected.Body.String())
+				}
+				if b, err := os.ReadFile(filepath.Join(diskA, tc.source)); err != nil || string(b) != "original" {
+					t.Fatalf("original mirror after rollback = %q, %v", b, err)
+				}
+				read(t, rb, tc.dest, "", 404)
+				put(t, ra, tc.dest, "new")
+				if b, err := os.ReadFile(filepath.Join(diskA, tc.dest)); err != nil || string(b) != "new" {
+					t.Fatalf("new mirror = %q, %v", b, err)
+				}
+				for _, r := range []*gin.Engine{ra, rb} {
+					read(t, r, tc.dest, "new", 200)
+					read(t, r, archive+strings.TrimPrefix(tc.source, tc.moveRoot), "original", 200)
+				}
+			})
+		}
+	})
+	t.Run("ordinary PUT preserves visible local content", func(t *testing.T) {
+		writeDisk(t, diskA, "user-file", "local")
+		writeDisk(t, diskA, "user-dir/note", "local")
+		put(t, ra, "mixed/old", "tracked")
+		move(t, rb, "mixed", "mixed-archive", 204)
+		// A new binary on this disk is visible even beneath the old directory marker.
+		upload(t, "mixed/attachment", "local\x00binary", 204)
+		for path, status := range map[string]int{"user-file/child": 404, "user-dir": 500, "mixed": 500} {
+			call(t, ra, "PUT", base+"/file?path="+path, gin.H{"content": "new"}, status)
+			read(t, rb, path, "", 404)
+		}
+		read(t, ra, "user-file", "local", 200)
+		read(t, ra, "user-dir/note", "local", 200)
+		read(t, ra, "mixed/attachment", "local\x00binary", 200)
 	})
 	t.Run("absolute paths cannot reach directory traversal", func(t *testing.T) {
 		move(t, ra, "//absolute", "dst", 400)

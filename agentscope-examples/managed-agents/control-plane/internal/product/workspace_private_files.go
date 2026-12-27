@@ -246,13 +246,57 @@ func (s *Server) readWorkspaceScope(ctx context.Context, owner, scopeType, id st
 	})
 }
 
+// A missing local entry cannot supply bytes even if a live descendant masks it.
+func missingWorkspaceDiskFile(disk, path string) bool {
+	root, err := os.OpenRoot(disk)
+	if err == nil {
+		defer root.Close()
+		var info fs.FileInfo
+		info, err = root.Stat(path)
+		if err == nil && info.IsDir() {
+			// A readable directory already maps to 404. Preserve other disk errors
+			// until the database has had its chance to mask them.
+			var dir *os.File
+			dir, err = root.Open(path)
+			if err == nil {
+				dir.Close()
+				return true
+			}
+		}
+	}
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
 func (s *Server) readWorkspaceFile(ctx context.Context, owner, scopeType, id, disk, path string) ([]byte, error) {
 	var data []byte
 	err := s.readWorkspaceScope(ctx, owner, scopeType, id, func(tx pgx.Tx) error {
+		paths := []string{path}
+		for i := range path {
+			if path[i] == '/' {
+				paths = append(paths, path[:i])
+			}
+		}
 		var p, scope, body string
-		err := tx.QueryRow(ctx, `SELECT path,scope_type,CASE WHEN path=$5 THEN content ELSE '' END FROM workspace_files
-			WHERE owner_id=$1 AND scope_id=$2 AND scope_type IN ($3,$4) AND (path=$5 OR starts_with($5,path||'/') OR (scope_type=$3 AND starts_with(path,$5||'/')))
-			ORDER BY (path=$5) DESC,length(path) DESC,(scope_type=$3) DESC LIMIT 1`, owner, id, scopeType, deletedDraftScope(scopeType), path).Scan(&p, &scope, &body)
+		lookup := func(checkChildren bool) error {
+			return tx.QueryRow(ctx, `WITH direct AS (
+				SELECT path,scope_type,CASE WHEN path=$5 THEN content ELSE '' END AS body
+				FROM workspace_files WHERE owner_id=$1 AND scope_id=$2 AND scope_type IN ($3,$4) AND path=ANY($6::text[])
+				ORDER BY (path=$5) DESC,(scope_type=$3) DESC LIMIT 1
+			)
+			SELECT path,scope_type,body FROM direct UNION ALL
+			(SELECT path,scope_type,'' FROM workspace_files WHERE $7 AND NOT EXISTS (SELECT FROM direct)
+			 AND owner_id=$1 AND scope_id=$2 AND scope_type=$3 AND starts_with(path,$5||'/') LIMIT 1)`,
+				owner, id, scopeType, deletedDraftScope(scopeType), path, paths, checkChildren).Scan(&p, &scope, &body)
+		}
+		err := lookup(false)
+		if errors.Is(err, pgx.ErrNoRows) {
+			if missingWorkspaceDiskFile(disk, path) {
+				return os.ErrNotExist
+			}
+			// READ COMMITTED can see a newly committed file or marker here.
+			// Resolve all database candidates in this second statement's snapshot.
+			err = lookup(true)
+		}
 		if err == nil {
 			if p != path {
 				return os.ErrNotExist
