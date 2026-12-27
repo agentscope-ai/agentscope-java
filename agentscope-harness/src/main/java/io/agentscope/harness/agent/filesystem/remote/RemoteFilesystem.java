@@ -69,7 +69,7 @@ public class RemoteFilesystem implements AbstractFilesystem {
 
     @Override
     public <T> T readSnapshot(Supplier<T> read) {
-        return store.readSnapshot(read);
+        return store.readSnapshotByNamespace(read);
     }
 
     /** Page size used when walking a key prefix. */

@@ -86,7 +86,9 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 
 public final class HttpSessionBackend implements SessionBackend {
     private final DurableHttp transport;
@@ -580,9 +582,105 @@ public final class HttpSessionBackend implements SessionBackend {
     @Override
     public SessionResources.Snapshot resourceSnapshot(
             Lease lease, SessionResources.Version version) {
-        return as(
-                call("resourceSnapshot", "lease", lease, "version", version),
-                SessionResources.Snapshot.class);
+        return snapshotResponse(
+                call("resourceSnapshot", "lease", lease, "version", version), version);
+    }
+
+    @Override
+    public SessionResources.Snapshot resourceSnapshot(
+            Lease lease, SessionResources.Version version, List<String> namespace) {
+        var scope = SessionResources.Request.checkedNamespace(namespace);
+        return selectedSnapshot(lease, version, scope)
+                .orElseGet(() -> resourceSnapshot(lease, version).inNamespace(scope));
+    }
+
+    private Optional<SessionResources.Snapshot> selectedSnapshot(
+            Lease lease, SessionResources.Version version, List<String> scope) {
+        try {
+            var snapshot =
+                    snapshotResponse(
+                            call(
+                                    "resourceSnapshot",
+                                    "lease",
+                                    lease,
+                                    "version",
+                                    version,
+                                    "namespace",
+                                    scope),
+                            version);
+            // Servers that ignore the selection may include values outside the requested scope.
+            return Optional.of(snapshot.inNamespace(scope));
+        } catch (DurableException error) {
+            // A strict durable.v1 server can reject the optional selection before dispatch.
+            if (!rejectedRequest(error)) throw error;
+            return Optional.empty();
+        }
+    }
+
+    private static boolean rejectedRequest(DurableException error) {
+        return error.code() == DurableException.Code.INVALID
+                && "Value does not conform to Durable backendRequest".equals(error.getMessage());
+    }
+
+    @Override
+    public Function<List<String>, SessionResources.Snapshot> pinnedResourceSnapshots(
+            Lease lease, SessionResources.Version version) {
+        Objects.requireNonNull(version);
+        return new Function<>() {
+            private volatile SessionResources.Snapshot full;
+
+            @Override
+            public SessionResources.Snapshot apply(List<String> namespace) {
+                var scope = SessionResources.Request.checkedNamespace(namespace);
+                if (full == null) {
+                    var selected = selectedSnapshot(lease, version, scope);
+                    if (selected.isPresent()) return selected.get();
+                    synchronized (this) {
+                        if (full == null) {
+                            full = resourceSnapshot(lease, version);
+                            return fromFull(scope);
+                        }
+                    }
+                }
+                // A new namespace must still fence a replaced lease. During cancellation
+                // the original snapshot RPC decides whether this lease may continue reading.
+                try {
+                    if (!leaseControl(lease).cancellationRequested()) return fromFull(scope);
+                } catch (DurableException error) {
+                    if (!rejectedRequest(error)) throw error;
+                }
+                return resourceSnapshot(lease, version).inNamespace(scope);
+            }
+
+            private SessionResources.Snapshot fromFull(List<String> scope) {
+                // Snapshot values contain mutable JSON; never hand out the retained body.
+                return new SessionResources.Snapshot(
+                        version,
+                        full.values().stream()
+                                .filter(item -> item.namespace().equals(scope))
+                                .map(
+                                        item ->
+                                                new SessionResources.Value(
+                                                        scope,
+                                                        item.key(),
+                                                        item.value(),
+                                                        item.version()))
+                                .toList());
+            }
+        };
+    }
+
+    private static SessionResources.Snapshot snapshotResponse(
+            JsonNode result, SessionResources.Version requested) {
+        var snapshot = as(result, SessionResources.Snapshot.class);
+        if (requested != null && !requested.equals(snapshot.version()))
+            throw new DurableException(
+                    DurableException.Code.UNAVAILABLE,
+                    "Requested resource snapshot "
+                            + requested
+                            + " but received "
+                            + snapshot.version());
+        return snapshot;
     }
 
     @Override

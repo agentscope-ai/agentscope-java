@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Invocation-scoped fenced access, never stored in a reusable Agent field. */
@@ -334,6 +335,21 @@ public final class HarnessContext {
     public SessionResources.Snapshot resourceSnapshot(SessionResources.Version version) {
         check();
         return backend.resourceSnapshot(lease, version);
+    }
+
+    public SessionResources.Snapshot resourceSnapshot(
+            SessionResources.Version version, List<String> namespace) {
+        check();
+        return backend.resourceSnapshot(lease, version, namespace);
+    }
+
+    public Function<List<String>, SessionResources.Snapshot> pinnedResourceSnapshots(
+            SessionResources.Version version) {
+        var reader = backend.pinnedResourceSnapshots(lease, version);
+        return namespace -> {
+            check();
+            return reader.apply(namespace);
+        };
     }
 
     /** Stop this native attempt; the runtime releases ownership and recovery reads committed state. */

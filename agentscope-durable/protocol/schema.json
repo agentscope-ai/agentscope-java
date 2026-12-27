@@ -7857,6 +7857,9 @@
             "lease": {
               "$ref": "#/$defs/lease"
             },
+            "namespace": {
+              "$ref": "#/$defs/resourceValue/properties/namespace"
+            },
             "version": {
               "anyOf": [
                 {

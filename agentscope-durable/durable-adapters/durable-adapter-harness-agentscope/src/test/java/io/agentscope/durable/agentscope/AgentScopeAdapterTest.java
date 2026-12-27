@@ -123,6 +123,7 @@ import io.agentscope.durable.LiveEvents;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionBackend.DispatchSchedule;
 import io.agentscope.durable.SessionEventClient;
+import io.agentscope.durable.SessionResources;
 import io.agentscope.durable.SessionStreamEvent;
 import io.agentscope.durable.SessionStreamEvent.SnapshotReset;
 import io.agentscope.durable.ThreadState;
@@ -2743,14 +2744,22 @@ class AgentScopeAdapterTest {
                 .commit(any(), any());
         doAnswer(
                         call -> {
-                            if (PreparationScheduler.onWorker()) {
-                                snapshotReads.incrementAndGet();
-                                snapshotWorker.compareAndSet(null, Thread.currentThread());
-                            }
-                            return call.callRealMethod();
+                            @SuppressWarnings("unchecked")
+                            var read =
+                                    (Function<List<String>, SessionResources.Snapshot>)
+                                            call.callRealMethod();
+                            Function<List<String>, SessionResources.Snapshot> observed =
+                                    namespace -> {
+                                        assertEquals(List.of("workspace"), namespace);
+                                        assertTrue(PreparationScheduler.onWorker());
+                                        snapshotReads.incrementAndGet();
+                                        snapshotWorker.compareAndSet(null, Thread.currentThread());
+                                        return read.apply(namespace);
+                                    };
+                            return observed;
                         })
                 .when(backend)
-                .resourceSnapshot(any(), any());
+                .pinnedResourceSnapshots(any(), any());
         doAnswer(
                         call -> {
                             reasoningWorker.compareAndSet(null, Thread.currentThread());
