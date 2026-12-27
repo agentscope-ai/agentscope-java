@@ -67,10 +67,11 @@ export interface McpServer extends Data {
   transport: string;
 }
 export interface WorkspaceTools {
+  version?: number;
   tools: Data[];
   mcpServers: McpServer[];
 }
-
+type WorkspaceToolsDraft = WorkspaceTools & { version: number };
 interface WorkspaceSubagent {
   name: string;
   markdown: string;
@@ -317,13 +318,22 @@ export class ManagedWorkspace {
     );
   }
   async tools() {
-    const v = await this.client.call<WorkspaceTools>(this.base + "/tools");
-    return { tools: v.tools ?? [], mcpServers: v.mcpServers ?? [] };
+    const v = await this.client.call<WorkspaceToolsDraft>(this.base + "/tools");
+    if (!Number.isSafeInteger(v?.version) || v.version < 1 ||
+        (v.tools !== null && !Array.isArray(v.tools)) ||
+        (v.mcpServers !== null && !Array.isArray(v.mcpServers)))
+      throw new Fault("PROTOCOL", "Incomplete workspace tools, MCP servers or draft version. Reload before editing.");
+    return { version: v.version, tools: v.tools ?? [], mcpServers: v.mcpServers ?? [] };
   }
-  setTools({ tools, mcpServers }: WorkspaceTools) {
+  setTools(draft: WorkspaceTools) {
+    const { tools, mcpServers, version } = draft;
+    if ("version" in draft && (
+      typeof version !== "number" || !Number.isSafeInteger(version) || version < 1 ||
+      !Array.isArray(tools) || !Array.isArray(mcpServers)
+    )) throw new Fault("VERSION", "Use both resource lists and the opened workspace draft version");
     return this.client.call<WorkspaceTools>(
       this.base + "/tools",
-      { tools, mcpServers },
+      { tools, mcpServers, expectedVersion: version },
       undefined,
       undefined,
       "PUT",
@@ -332,8 +342,9 @@ export class ManagedWorkspace {
   async setMcp(
     server: McpServer,
     policy: "always_ask" | "always_allow" | "deny" = "always_ask",
+    draft?: WorkspaceToolsDraft,
   ) {
-    const { tools, mcpServers } = await this.tools();
+    const { version, tools, mcpServers } = draft ?? (await this.tools());
     const name = server.name;
     if (!name.trim() || !server.url)
       throw new Fault("MCP", "A server name and URL are required");
@@ -341,29 +352,33 @@ export class ManagedWorkspace {
     const toolset = tools.find(
       (t) => t.type === "mcp_toolset" && t.mcpServerName === name,
     );
-    return this.setTools({
-      mcpServers: [
-        ...mcpServers.filter((m) => m.name !== name),
-        { ...entry, ...server },
-      ],
-      tools: [
-        ...tools.filter((t) => t !== toolset),
-        {
-          ...toolset,
-          type: "mcp_toolset",
-          mcpServerName: name,
-          defaultConfig: {
-            ...toolset?.defaultConfig,
-            enabled: policy !== "deny",
-            permissionPolicy: { type: policy },
-          },
+    const updated = {
+      ...toolset,
+      type: "mcp_toolset",
+      mcpServerName: name,
+      defaultConfig: {
+        ...toolset?.defaultConfig,
+        enabled: policy !== "deny",
+        permissionPolicy: {
+          ...toolset?.defaultConfig?.permissionPolicy,
+          type: policy,
         },
-      ],
+      },
+    };
+    return this.setTools({
+      version,
+      mcpServers: entry
+        ? mcpServers.map((m) => (m === entry ? { ...m, ...server } : m))
+        : [...mcpServers, server],
+      tools: toolset
+        ? tools.map((t) => (t === toolset ? updated : t))
+        : [...tools, updated],
     });
   }
-  async removeMcp(name: string) {
-    const { tools, mcpServers } = await this.tools();
+  async removeMcp(name: string, draft?: WorkspaceToolsDraft) {
+    const { version, tools, mcpServers } = draft ?? (await this.tools());
     return this.setTools({
+      version,
       mcpServers: mcpServers.filter((m) => m.name !== name),
       tools: tools.filter(
         (t) => t.type !== "mcp_toolset" || t.mcpServerName !== name,

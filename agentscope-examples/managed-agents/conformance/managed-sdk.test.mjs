@@ -269,23 +269,45 @@ test("workspace MCP editing preserves other tools and defaults to explicit appro
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (init.method === "GET")
       return Response.json({
+        version: 7,
         tools,
         mcpServers: [{ name: "old", url: "https://old.test/mcp" }],
       });
     assert.equal(init.method, "PUT");
     const value = JSON.parse(init.body);
+    assert.equal(value.expectedVersion, 7);
     assert.deepEqual(value.tools[0], tools[0]);
     assert.equal(value.mcpServers.length, 2);
     assert.equal(
       value.tools[1].defaultConfig.permissionPolicy.type,
       "always_ask",
     );
-    return Response.json(value);
+    return Response.json({ ...value, version: 8 });
   });
   const updated = await client
     .workspace("w")
     .setMcp({ name: "new", url: "https://new.test/mcp", transport: "http" });
   assert.equal(updated.mcpServers[1].name, "new");
+  assert.equal(updated.version, 8);
+});
+
+test("workspace MCP edits reject incomplete snapshots before writing", async (t) => {
+  const w = client.workspace("w");
+  const fetch = t.mock.method(globalThis, "fetch");
+  for (const draft of [
+    { tools: [], mcpServers: [] },
+    { version: 1, tools: [] },
+    { version: 2, tools: {}, mcpServers: [] },
+  ]) {
+    fetch.mock.mockImplementation(async (_, init) => {
+      assert.equal(init.method, "GET");
+      return Response.json(draft);
+    });
+    await assert.rejects(w.removeMcp("docs"), (err) => err.code === "PROTOCOL");
+    assert.throws(() => w.setTools({ ...draft, version: draft.version }), (err) => err.code === "VERSION");
+  }
+  fetch.mock.mockImplementation(async () => Response.json({ version: 4, tools: null, mcpServers: null }));
+  assert.deepEqual(await w.tools(), { version: 4, tools: [], mcpServers: [] });
 });
 
 test("workspace file conditions use the revision returned with the exact content", async (t) => {

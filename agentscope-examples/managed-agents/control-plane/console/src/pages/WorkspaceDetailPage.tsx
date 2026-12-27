@@ -45,8 +45,10 @@ import {
   readWorkspaceFile,
   writeWorkspaceFile,
   WorkspaceSummary,
+  WorkspaceTools,
   BuiltinToolCatalogEntry,
 } from '../api/workspaces';
+import { builtinConfigChanges, builtinSetting, managedFileStatus, patchBuiltinConfigs } from '../api/tools';
 import McpConnectionsEditor from '../components/McpConnectionsEditor';
 import { AgentToolset, McpServerSpec } from '../api/agents';
 import type { WorkspaceSkillInfo } from '../api/skills';
@@ -85,8 +87,11 @@ function WorkspaceDetail({ id }: { id: string }) {
     queryFn: () => getResourceAccess(scope.namespace, 'workspace', id),
   });
   const canEdit = access.data?.decisions?.some(d => d.action === 'edit' && d.allowed) === true;
-  const [tools, setTools] = useState<AgentToolset[]>([]);
-  const [mcpServers, setMcpServers] = useState<McpServerSpec[]>([]);
+  const [draft, setDraft] = useState<WorkspaceTools>();
+  const [toolsLoad, setToolsLoad] = useState(0);
+  const [toolsProblem, setToolsProblem] = useState('');
+  const tools = draft?.tools ?? [];
+  const mcpServers = draft?.mcpServers ?? [];
   const [catalogDraft, setCatalogDraft] = useState<McpServerSpec>();
   const [agentsMd, setAgentsMd] = useState<{ text: FileTextDraft; revision: string | null }>();
   const [agentsBackups, setAgentsBackups] = useState<string[]>([]);
@@ -138,12 +143,6 @@ function WorkspaceDetail({ id }: { id: string }) {
   useEffect(() => {
     if (!id) return;
     reloadMeta().catch(e => setErr(e.message));
-    getWorkspaceTools(id)
-      .then(t => {
-        setTools(t.tools || []);
-        setMcpServers(t.mcpServers || []);
-      })
-      .catch(() => undefined);
     fetchBuiltinToolCatalog().then(setCatalog).catch(() => undefined);
     fetchMcpCatalog().then(setMcpCatalog).catch(() => undefined);
     listMarketplaces().then(setMarkets).catch(() => undefined);
@@ -157,6 +156,21 @@ function WorkspaceDetail({ id }: { id: string }) {
       .catch(e => { if (active) setAgentsProblem(e.message); });
     return () => { active = false; };
   }, [id, agentsLoad]);
+
+  useEffect(() => {
+    let active = true;
+    getWorkspaceTools(id).then(next => {
+      if (active) setDraft(next);
+    }).catch(e => { if (active) setToolsProblem(e.message); });
+    return () => { active = false; };
+  }, [id, toolsLoad]);
+
+  function reloadTools() {
+    setDraft(undefined);
+    setCatalogDraft(undefined);
+    setToolsProblem('');
+    setToolsLoad(n => n + 1);
+  }
 
   function reloadAgentsMd() {
     if (agentsMd) {
@@ -175,6 +189,7 @@ function WorkspaceDetail({ id }: { id: string }) {
       const content = agentsMd.text.serialize();
       const revision = await writeWorkspaceFile(id, 'AGENTS.md', content, agentsMd.revision);
       setAgentsMd({ text: FileTextDraft.from(content), revision });
+      reloadTools();
       setErr(null);
       await reloadMeta().catch(e => setErr(e.message));
     } catch (e: unknown) {
@@ -185,40 +200,30 @@ function WorkspaceDetail({ id }: { id: string }) {
     }
   }
 
-  function enabledSet(): Set<string> {
-    const set = new Set<string>();
-    for (const ts of tools) {
-      if (ts.type !== 'agent_toolset') continue;
-      const defaultOn = ts.defaultConfig?.enabled !== false;
-      if (!ts.configs || ts.configs.length === 0) {
-        if (defaultOn) catalog.forEach(c => set.add(c.id));
-        continue;
-      }
-      for (const c of ts.configs) {
-        if (c.enabled !== false) set.add(c.name);
-      }
+  async function saveTools(servers: McpServerSpec[], nextTools: AgentToolset[]) {
+    if (!canEdit || !draft || toolsProblem || saving) throw new Error('Workspace tools are not ready to save.');
+    setSaving(true);
+    setErr(null);
+    try {
+      const saved = await putWorkspaceTools(id, nextTools, servers, draft.version);
+      setDraft(saved);
+      setWs(current => current && { ...current, version: saved.version });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) setToolsProblem(e.message);
+      throw e;
+    } finally {
+      setSaving(false);
     }
-    return set;
   }
 
-  async function toggleTool(productId: string) {
-    const enabled = enabledSet();
-    if (enabled.has(productId)) enabled.delete(productId);
-    else enabled.add(productId);
-    const next: AgentToolset[] = [
-      {
-        type: 'agent_toolset',
-        defaultConfig: { enabled: false, permissionPolicy: { type: 'always_allow' } },
-        configs: [...enabled].map(name => ({
-          name,
-          enabled: true,
-          permissionPolicy: { type: name === 'bash' ? 'always_ask' : 'always_allow' },
-        })),
-      },
-      ...tools.filter(t => t.type === 'mcp_toolset'),
-    ];
-    setTools(next);
-    await putWorkspaceTools(id, next, mcpServers);
+  async function toggleTool(tool: BuiltinToolCatalogEntry) {
+    const { enabled } = builtinSetting(tool, tools);
+    try {
+      const changes = builtinConfigChanges([tool], tools, new Set(enabled ? [] : [tool.id]), new Map());
+      await saveTools(mcpServers, patchBuiltinConfigs(tools, changes));
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 409)) setErr(e instanceof Error ? e.message : 'Failed to save workspace tools');
+    }
   }
 
   function addMcpFromCatalog(entry: Record<string, unknown>) {
@@ -506,8 +511,9 @@ function WorkspaceDetail({ id }: { id: string }) {
         </div>
       )}
 
-      {tab === 'tools' && (
-        <div style={{ display: 'grid', gap: 16 }}>
+      {tab === 'tools' && (<>
+        {toolsProblem && <p role="alert">{toolsProblem} <button onClick={reloadTools}>Reload tools</button></p>}
+        <fieldset disabled={!draft || !!toolsProblem || saving} style={{ display: 'grid', gap: 16, border: 0, padding: 0, margin: 0, minWidth: 0 }}>
           <section style={card}>
             <h3 style={{ margin: '0 0 12px' }}>MCP catalog</h3>
             <div style={{ display: 'grid', gap: 10 }}>
@@ -525,7 +531,7 @@ function WorkspaceDetail({ id }: { id: string }) {
                     )}
                   </div>
                   <button
-                    disabled={mcpServers.some(server => server.name === String(entry.id || entry.name))}
+                    disabled={!canEdit || !draft || mcpServers.some(server => server.name === String(entry.id || entry.name))}
                     onClick={() => addMcpFromCatalog(entry)}
                     style={{
                       padding: '8px 12px',
@@ -547,20 +553,19 @@ function WorkspaceDetail({ id }: { id: string }) {
               </div>
             )}
           </section>
-          <McpConnectionsEditor catalogDraft={catalogDraft} onDraftConsumed={() => setCatalogDraft(undefined)} servers={mcpServers} tools={tools} onSave={async (servers, nextTools) => {
-            await putWorkspaceTools(id, nextTools, servers);
-            setMcpServers(servers); setTools(nextTools); await reloadMeta();
-          }} />
+          <McpConnectionsEditor key={toolsLoad} version={draft?.version} readOnly={!canEdit || !draft} catalogDraft={catalogDraft}
+            onDraftConsumed={() => setCatalogDraft(undefined)} servers={mcpServers} tools={tools} onSave={saveTools} />
           <section style={card}>
             <h3 style={{ margin: '0 0 12px' }}>Builtin toolset</h3>
             <div style={{ display: 'grid', gap: 8 }}>
               {catalog.map(t => {
-                const on = enabledSet().has(t.id);
+                const on = builtinSetting(t, tools).enabled;
                 return (
                   <label key={t.id} style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-                    <input type="checkbox" checked={on} onChange={() => toggleTool(t.id)} />
+                    <input type="checkbox" checked={on} disabled={!canEdit || !draft} onChange={() => toggleTool(t)} />
                     <span>
                       <strong>{t.id}</strong>
+                      {t.requiresExplicitEnable && <span> · Managed (saved) · {managedFileStatus(t, tools)}</span>}
                       <span style={{ color: '#94a3b8', marginLeft: 8 }}>{t.group}</span>
                       <div style={{ color: '#64748b', fontSize: '0.85rem' }}>{t.description}</div>
                     </span>
@@ -569,8 +574,8 @@ function WorkspaceDetail({ id }: { id: string }) {
               })}
             </div>
           </section>
-        </div>
-      )}
+        </fieldset>
+      </>)}
 
       {tab === 'subagents' && (
         <SubagentPanel workspaceId={id} readOnly={!canEdit} onChanged={reloadMeta} />

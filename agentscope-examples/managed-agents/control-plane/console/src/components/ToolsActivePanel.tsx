@@ -15,16 +15,14 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { getAgent } from '../api/agents';
+import { getAgent, type AgentDefinition } from '../api/agents';
 import {
   ActiveTool,
-  ActiveToolsResponse,
   BuiltinToolInfo,
   ToolPermissionType,
-  computeToolPolicies,
   disableConfiguredTool,
   fetchBuiltinCatalog,
-  fetchConfiguredActive,
+  configuredActive,
   saveBuiltinToolConfig,
 } from '../api/tools';
 
@@ -115,32 +113,32 @@ export default function ToolsActivePanel({
   readOnly = false,
   mcpReadOnly = readOnly,
 }: Props) {
-  const [data, setData] = useState<ActiveToolsResponse | null>(null);
   const [catalog, setCatalog] = useState<BuiltinToolInfo[]>([]);
-  const [policies, setPolicies] = useState<Map<string, ToolPermissionType>>(new Map());
+  const [snapshot, setSnapshot] = useState<AgentDefinition>();
+  const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true); setErr(null);
+    setLoading(true); setErr(null); setActionErr(null);
     Promise.all([
-      fetchConfiguredActive(agentId),
       fetchBuiltinCatalog(agentId),
       getAgent(agentId),
     ])
-      .then(([active, cat, agent]) => {
+      .then(([cat, agent]) => {
         if (cancelled) return;
-        setData(active);
         setCatalog(cat);
-        setPolicies(computeToolPolicies(agent.tools));
+        setSnapshot(agent);
       })
       .catch(e => { if (!cancelled) setErr(e instanceof Error ? e.message : 'Failed'); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [agentId, refreshKey]);
 
+  const data = useMemo(() => snapshot?.id === agentId ? configuredActive(snapshot, catalog) : undefined, [snapshot, agentId, catalog]);
+  const blocked = !data || loading || saving || !!err || !!data.warnings?.length;
   const grouped = useMemo(() => {
     const out = new Map<string, ActiveTool[]>();
     for (const t of data?.tools ?? []) {
@@ -151,32 +149,20 @@ export default function ToolsActivePanel({
     return out;
   }, [data]);
 
-  async function disableTool(t: ActiveTool) {
+  async function changeTool(tool: ActiveTool, policy?: ToolPermissionType) {
+    if (!snapshot || blocked) return;
     setActionErr(null);
+    setSaving(true);
     try {
-      await disableConfiguredTool(agentId, t);
-      onChange();
+      const next = policy
+        ? await saveBuiltinToolConfig(agentId, catalog, undefined, new Map([[tool.name, policy]]), snapshot)
+        : await disableConfiguredTool(agentId, tool, snapshot, catalog);
+      setSnapshot(next);
+      if (next !== snapshot) onChange();
     } catch (e: unknown) {
       setActionErr(e instanceof Error ? e.message : 'Failed to update agent');
-    }
-  }
-
-  async function changePolicy(toolName: string, type: ToolPermissionType) {
-    setActionErr(null);
-    try {
-      const enabled = new Set(
-        (data?.tools ?? []).filter(t => t.source === 'built-in').map(t => t.name),
-      );
-      const next = new Map(policies);
-      next.set(toolName, type);
-      // Preserve policies for catalog tools not currently listed as active.
-      for (const b of catalog) {
-        if (!next.has(b.id)) next.set(b.id, policies.get(b.id) ?? 'always_allow');
-      }
-      await saveBuiltinToolConfig(agentId, catalog, enabled, next);
-      onChange();
-    } catch (e: unknown) {
-      setActionErr(e instanceof Error ? e.message : 'Failed to update permission');
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -191,18 +177,18 @@ export default function ToolsActivePanel({
               : 'Choose which tools this Agent can use and when approval is required.'}
           </div>
         </div>
-        <button style={S.refreshBtn} onClick={() => onChange()} disabled={loading}>
+        <button style={S.refreshBtn} onClick={() => onChange()} disabled={loading || saving}>
           {loading ? '…' : '↻ refresh'}
         </button>
         {!readOnly && (
-          <button style={S.primaryBtn} onClick={onRequestBrowse}>
+          <button style={S.primaryBtn} onClick={onRequestBrowse} disabled={blocked}>
             + Add / configure
           </button>
         )}
       </div>
 
       {data?.warnings && data.warnings.length > 0 && (
-        <div style={S.warnings}>
+        <div role="alert" style={S.warnings}>
           {data.warnings.map((w, i) => <div key={i}>⚠ {w}</div>)}
         </div>
       )}
@@ -210,41 +196,46 @@ export default function ToolsActivePanel({
       {err && <div style={S.err}>{err}</div>}
 
       <div style={S.list}>
-        {!err && !loading && (data?.tools ?? []).length === 0 && (
+        {!err && !loading && !data?.warnings?.length && (data?.tools ?? []).length === 0 && (
           <div style={S.empty}>{readOnly ? 'No tools are configured in this definition.' : <>No tools configured. Click <b>Add / configure</b> to enable some.</>}</div>
         )}
         {Array.from(grouped.entries()).map(([source, tools]) => (
           <div key={source}>
             <div style={S.groupHeader}>{source === 'built-in' || source === 'unknown' ? 'Built-in' : 'MCP servers'}</div>
             {tools.map(t => {
-              const policy = policies.get(t.name) ?? 'always_allow';
+              const policy = t.policy;
               return (
                 <div key={`${source}:${t.name}`} style={S.card}>
                   <span style={t.source === 'built-in' ? S.badge : S.mcpBadge}>
                     {t.source === 'built-in' ? 'built-in' : 'mcp'}
                   </span>
-                  {t.source === 'built-in' && policy === 'always_ask' && (
-                    <span style={S.askBadge}>ask</span>
+                  {t.source === 'built-in' && (policy === 'always_ask' || policy === 'deny') && (
+                    <span style={S.askBadge}>{policy === 'deny' ? 'Denied' : 'Ask'}</span>
                   )}
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={S.cardName}>{t.name}</div>
+                    {t.managedFileStatus && <div style={S.cardDesc}>Managed · {t.managedFileStatus}</div>}
                     {t.description && <div style={S.cardDesc}>{t.description}</div>}
                   </div>
                   {!readOnly && t.source === 'built-in' && (
                     <select
                       style={S.policySelect}
                       value={policy}
-                      onChange={e => changePolicy(t.name, e.target.value as ToolPermissionType)}
-                      title="Auto runs without asking; Ask pauses for confirmation"
+                      aria-label={`Permission for ${t.name}`}
+                      disabled={blocked}
+                      onChange={e => changeTool(t, e.target.value as ToolPermissionType)}
+                      title="Auto runs immediately. Ask requires approval. Deny blocks execution."
                     >
                       <option value="always_allow">Auto</option>
                       <option value="always_ask">Ask</option>
+                      <option value="deny">Deny</option>
                     </select>
                   )}
                   {!(t.source === 'built-in' ? readOnly : mcpReadOnly) && (
                     <button
                       style={S.disableBtn}
-                      onClick={() => disableTool(t)}
+                      disabled={blocked}
+                      onClick={() => changeTool(t)}
                       title={t.source === 'built-in' ? 'Disable built-in tool' : 'Remove MCP server'}
                     >
                       Disable

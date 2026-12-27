@@ -27,7 +27,16 @@ test('Workspace discovers MCP before editing and combines installed skills with 
     if (path === '/api/workspaces/pack') { await json({ id: 'pack', name: 'Review workspace', version: 1 }); return true; }
     if (path.endsWith('/file')) { await json(workspaceFile('AGENTS.md', 'Instructions')); return true; }
     if (path.endsWith('/subagents')) { await json([]); return true; }
-    if (path.endsWith('/tools')) { if (route.request().method() === 'PUT') { tools = route.request().postDataJSON(); saves++; } await json(tools); return true; }
+    if (path.endsWith('/tools')) {
+      if (route.request().method() === 'PUT') {
+        const body = route.request().postDataJSON();
+        expect(body.expectedVersion).toBe(saves + 1);
+        tools = { tools: body.tools, mcpServers: body.mcpServers };
+        saves++;
+      }
+      await json({ ...tools, version: saves + 1 });
+      return true;
+    }
     if (path === '/api/toolsets/builtin') { await json([{ id: 'read_file', group: 'files', description: 'Read files' }]); return true; }
     if (path === '/api/toolsets/mcp-catalog') { await json([{ id: 'docs', name: 'Documentation tools', transport: 'http', url: 'https://example.test/mcp' }]); return true; }
     if (path === '/api/workspaces/pack/skills') { await json(installed); return true; }

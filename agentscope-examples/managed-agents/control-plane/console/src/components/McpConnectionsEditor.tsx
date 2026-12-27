@@ -22,6 +22,7 @@ import type { AgentToolset, McpServerSpec, ToolConfigEntry } from '../api/agents
 interface Props {
   servers: McpServerSpec[];
   tools: AgentToolset[];
+  version?: number;
   readOnly?: boolean;
   canConnect?: boolean;
   onOAuthConnected?: (vaultId: string) => Promise<void>;
@@ -42,7 +43,8 @@ export function editorTransport(server: McpServerSpec): string {
 }
 const ignoredEnvironment = 'Environment variables are only passed to local stdio processes. This remote connection ignores them. Configure authentication in Headers or attach a Vault with a bearer credential for this connection.';
 
-export default function McpConnectionsEditor({ servers, tools, readOnly, onSave, canConnect, onOAuthConnected, catalogDraft, onDraftConsumed }: Props) {
+export default function McpConnectionsEditor({ servers, tools, version, readOnly, onSave, canConnect, onOAuthConnected, catalogDraft, onDraftConsumed }: Props) {
+  const openedVersion = useRef(version);
   const sectionRef = useRef<HTMLElement>(null);
   const [oauthServer, setOAuthServer] = useState<McpServerSpec>();
   const [editing, setEditing] = useState<string | null>(null);
@@ -66,6 +68,7 @@ export default function McpConnectionsEditor({ servers, tools, readOnly, onSave,
   }, [catalogDraft, readOnly]);
 
   function edit(server?: McpServerSpec) {
+    openedVersion.current = version;
     const toolset = tools.find(t => t.type === 'mcp_toolset' && t.mcpServerName === server?.name);
     setEditing(server?.name ?? '');
     setDraft(server ? { ...server, transport: editorTransport(server) } : { name: '', transport: 'http', required: true, timeout: 'PT30S' });
@@ -85,6 +88,7 @@ export default function McpConnectionsEditor({ servers, tools, readOnly, onSave,
   async function save(event: React.FormEvent) {
     event.preventDefault(); setError(''); setBusy(true);
     try {
+      if (version !== openedVersion.current) throw new Error('The tool configuration changed. Reopen the connection before saving.');
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(draft.name) || draft.name.includes('__')) throw new Error('Use up to 64 letters, numbers, hyphens or single underscores for the connection name.');
       if (servers.some(s => s.name === draft.name && s.name !== editing)) throw new Error('Connection name already exists.');
       if (draft.transport !== 'stdio' && !/^https?:\/\//.test(draft.url ?? '')) throw new Error('Enter an HTTP or HTTPS endpoint.');
@@ -92,8 +96,15 @@ export default function McpConnectionsEditor({ servers, tools, readOnly, onSave,
       if (entries.some(e => !e.name?.trim()) || new Set(entries.map(e => e.name)).size !== entries.length) throw new Error('Tool names must be nonempty and unique.');
       const server = { ...draft, type: draft.transport === 'stdio' ? 'stdio' : 'url', env: stringMap(environment), headers: stringMap(headers), args: args.split('\n').filter(Boolean) };
       if (server.transport !== 'stdio' && Object.keys(server.env).length > 0) throw new Error(`${ignoredEnvironment} Clear the unused Environment before saving.`);
-      const toolset: AgentToolset = { type: 'mcp_toolset', mcpServerName: draft.name, defaultConfig: { enabled, permissionPolicy: { type: policy } }, configs: entries };
-      await onSave([...servers.filter(s => s.name !== editing), server], [...tools.filter(t => !(t.type === 'mcp_toolset' && t.mcpServerName === editing)), toolset]);
+      const previous = tools.find(t => t.type === 'mcp_toolset' && t.mcpServerName === editing);
+      const toolset: AgentToolset = {
+        ...previous, type: 'mcp_toolset', mcpServerName: draft.name,
+        defaultConfig: { ...previous?.defaultConfig, enabled, permissionPolicy: { ...previous?.defaultConfig?.permissionPolicy, type: policy } },
+        configs: entries,
+      };
+      const nextServers = editing ? servers.map(s => s.name === editing ? server : s) : [...servers, server];
+      const nextTools = previous ? tools.map(t => t === previous ? toolset : t) : [...tools, toolset];
+      await onSave(nextServers, nextTools);
       setEditing(null);
     } catch (e) { setError(e instanceof Error ? e.message : 'Failed to save connection'); }
     finally { setBusy(false); }
@@ -127,7 +138,7 @@ export default function McpConnectionsEditor({ servers, tools, readOnly, onSave,
       {entries.map((entry, index) => <div key={index} style={{ display: 'flex', gap: 8 }}>
         <input aria-label={`Tool ${index + 1} name`} style={field} value={entry.name} onChange={e => setEntries(entries.map((item, i) => i === index ? { ...item, name: e.target.value } : item))} />
         <label><input type="checkbox" checked={entry.enabled ?? enabled} onChange={e => setEntries(entries.map((item, i) => i === index ? { ...item, enabled: e.target.checked } : item))} />Enabled</label>
-        <select aria-label={`Tool ${index + 1} permission`} value={entry.permissionPolicy?.type ?? ''} onChange={e => setEntries(entries.map((item, i) => i === index ? { ...item, permissionPolicy: e.target.value ? { type: e.target.value } : undefined } : item))}><option value="">Inherit</option><option value="always_ask">Ask</option><option value="always_allow">Allow</option><option value="deny">Deny</option></select>
+        <select aria-label={`Tool ${index + 1} permission`} value={entry.permissionPolicy?.type ?? ''} onChange={e => setEntries(entries.map((item, i) => i === index ? { ...item, permissionPolicy: e.target.value ? { ...item.permissionPolicy, type: e.target.value } : undefined } : item))}><option value="">Inherit</option><option value="always_ask">Ask</option><option value="always_allow">Allow</option><option value="deny">Deny</option></select>
         <button style={button} type="button" onClick={() => setEntries(entries.filter((_, i) => i !== index))}>Remove</button>
       </div>)}
       <button style={button} type="button" onClick={() => setEntries([...entries, { name: '', enabled: true }])}>Add tool override</button>

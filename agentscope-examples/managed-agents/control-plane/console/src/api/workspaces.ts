@@ -170,27 +170,45 @@ export async function deleteWorkspaceFile(id: string, path: string, revision: st
   if (!res.ok) throw new ApiError(res.status, (await readError(res, 'Failed to delete file')).message);
 }
 
-export async function getWorkspaceTools(
-  id: string,
-): Promise<{ tools: AgentToolset[]; mcpServers: McpServerSpec[] }> {
+export interface WorkspaceTools {
+  version: number;
+  tools: AgentToolset[];
+  mcpServers: McpServerSpec[];
+}
+
+async function readWorkspaceTools(res: Response): Promise<WorkspaceTools> {
+  const draft = await res.json();
+  if (!draft || !Number.isSafeInteger(draft.version) || draft.version < 1) {
+    throw new Error('Missing workspace draft version. Reload before editing tools.');
+  }
+  if ((draft.tools !== null && !Array.isArray(draft.tools)) ||
+      (draft.mcpServers !== null && !Array.isArray(draft.mcpServers))) {
+    throw new Error('Incomplete workspace tools or MCP connections. Reload before editing.');
+  }
+  return { version: draft.version, tools: draft.tools ?? [], mcpServers: draft.mcpServers ?? [] };
+}
+
+export async function getWorkspaceTools(id: string): Promise<WorkspaceTools> {
   const res = await fetch(`/api/workspaces/${encodeURIComponent(id)}/tools`, {
     headers: authHeaders(),
   });
   if (!res.ok) throw await readError(res, 'Failed to load tools');
-  return res.json();
+  return readWorkspaceTools(res);
 }
 
 export async function putWorkspaceTools(
   id: string,
   tools: AgentToolset[],
   mcpServers: McpServerSpec[],
-): Promise<void> {
+  expectedVersion: number,
+): Promise<WorkspaceTools> {
   const res = await fetch(`/api/workspaces/${encodeURIComponent(id)}/tools`, {
     method: 'PUT',
     headers: jsonHeaders(),
-    body: JSON.stringify({ tools, mcpServers }),
+    body: JSON.stringify({ tools, mcpServers, expectedVersion }),
   });
-  if (!res.ok) throw await readError(res, 'Failed to save tools');
+  if (!res.ok) throw new ApiError(res.status, (await readError(res, 'Failed to save tools')).message);
+  return readWorkspaceTools(res);
 }
 
 export async function listWorkspaceResourceSkills(id: string): Promise<WorkspaceSkillInfo[]> {
@@ -275,6 +293,7 @@ export async function deleteWorkspaceResourceSubagent(id: string, name: string, 
 export interface BuiltinToolCatalogEntry {
   id: string;
   harnessName?: string;
+  requiresExplicitEnable?: boolean;
   description: string;
   group: string;
   available?: boolean;

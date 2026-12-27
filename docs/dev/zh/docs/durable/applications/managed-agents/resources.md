@@ -37,6 +37,8 @@ tools/managed-native.sh cli agent tools
 
 在控制台编辑 Workspace 后，选择**发布并应用**即可生成快照并更新 Agent 绑定。要在应用前核对版本，可以改用下列 CLI 命令。按需选择前三项，准备对应文件，将示例 URL 换成平台可以访问的 MCP 服务地址。
 
+在控制台中编辑工具或 MCP 连接时，编辑器使用打开时的工作区或 Agent 定义版本。保存前若配置已变更，请重新打开连接并核对最新设置。
+
 ```bash
 tools/managed-native.sh cli workspace write AGENTS.md ./AGENTS.md
 tools/managed-native.sh cli skill put review ./review/SKILL.md

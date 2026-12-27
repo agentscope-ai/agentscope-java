@@ -37,6 +37,8 @@ The subagent editor keeps the original Markdown, including an unfinished draft. 
 
 After editing the workspace in the console, select **Publish and apply** to create a snapshot and update the binding. To review the revision before adoption, use the CLI instead. Choose any of the first three commands, provide the corresponding files and replace the sample URL with an MCP server the platform can reach.
 
+The console saves tool and MCP connection edits against the workspace or Agent definition version shown when you opened the editor. If the configuration changes before you save, reopen the connection and review the latest settings.
+
 ```bash
 tools/managed-native.sh cli workspace write AGENTS.md ./AGENTS.md
 tools/managed-native.sh cli skill put review ./review/SKILL.md

@@ -2,8 +2,10 @@
 // Licensed under the Apache License, Version 2.0.
 import { useCallback, useLayoutEffect, useRef, useState, type RefCallback, type TextareaHTMLAttributes } from "react";
 import { Plus } from "lucide-react";
-import { Fault, type ManagedAgentClient, type ManagedDefinition, type ManagedMemoryStore, type ManagedWorkspace, type Data } from "@agentscope-ai/managed-agents-sdk";
-import { deleteWorkspaceFile, readWorkspaceFile, writeWorkspaceFile } from "@/api/workspaces";
+import { Fault, type ManagedAgentClient, type ManagedDefinition, type ManagedMemoryStore, type ManagedWorkspace } from "@agentscope-ai/managed-agents-sdk";
+import { patchBuiltinConfigs } from "@/api/tools";
+import { deleteWorkspaceFile, fetchBuiltinToolCatalog, getWorkspaceTools, putWorkspaceTools, readWorkspaceFile, writeWorkspaceFile } from "@/api/workspaces";
+import { BuiltinToolForm } from "@/components/ToolsCatalogPanel";
 import { ApiError } from "@/lib/apiClient";
 import { FileTextDraft } from "@/lib/fileTextDraft";
 import { submit, str } from "@/lib/formFields";
@@ -386,7 +388,8 @@ function McpEditor({ w, act }: { w: ManagedWorkspace; act: Action }) {
   const [name, choose] = useState("");
   return (
     <Load read={() => w.tools()}>
-      {({ tools, mcpServers }) => {
+      {(draft) => {
+        const { tools, mcpServers } = draft;
         const server = mcpServers.find((m) => m.name === name);
         const policy = tools.find(
           (t) => t.type === "mcp_toolset" && t.mcpServerName === name,
@@ -414,6 +417,7 @@ function McpEditor({ w, act }: { w: ManagedWorkspace; act: Action }) {
                       transport: server?.transport || "http",
                     },
                     str(f, "policy") as "always_ask" | "always_allow" | "deny",
+                    draft,
                   );
                 }, "MCP 配置已保存，请发布并应用到 Agent"),
               )}
@@ -460,7 +464,7 @@ function McpEditor({ w, act }: { w: ManagedWorkspace; act: Action }) {
                     type="button"
                     onClick={() => {
                       if (confirm("从草稿移除服务及关联工具？"))
-                        act(() => w.removeMcp(name), "已从草稿移除");
+                        act(() => w.removeMcp(name, draft), "已从草稿移除");
                     }}
                   >
                     移除服务
@@ -475,69 +479,20 @@ function McpEditor({ w, act }: { w: ManagedWorkspace; act: Action }) {
   );
 }
 
-function SandboxTools({ w, act }: { w: ManagedWorkspace; act: Action }) {
+function WorkspaceTools({ w, act }: { w: ManagedWorkspace; act: Action }) {
   return (
-    <Load read={() => w.tools()}>
-      {({ tools, mcpServers }) => {
-        const entry = tools.find((t) => t.type === "agent_toolset");
-        const keys = ["execute", "read_file", "write_file"];
-        const configs: Data[] = entry?.configs ?? [];
-        return (
-          <form
-            onSubmit={submit((f) =>
-              act(async () => {
-                const next = keys.map((name) => {
-                  const policy = str(f, name);
-                  return {
-                    ...configs.find((x) => x.name === name),
-                    name,
-                    enabled: policy !== "deny",
-                    permissionPolicy: { type: policy },
-                  };
-                });
-                await w.setTools({
-                  mcpServers,
-                  tools: [
-                    ...tools.filter((t) => t !== entry),
-                    {
-                      ...entry,
-                      type: "agent_toolset",
-                      defaultConfig: entry?.defaultConfig ?? { enabled: false },
-                      configs: [
-                        ...configs.filter((x) => !keys.includes(x.name)),
-                        ...next,
-                      ],
-                    },
-                  ],
-                });
-              }, "沙箱权限已保存到草稿"),
-            )}
-          >
-            <small>权限只作用于托管环境中的工具。</small>
-            {keys.map((name, i) => {
-              const config = configs.find((x) => x.name === name);
-              const enabled =
-                config?.enabled ?? entry?.defaultConfig?.enabled ?? true;
-              const policy = enabled
-                ? (config?.permissionPolicy?.type ??
-                  entry?.defaultConfig?.permissionPolicy?.type ??
-                  "always_allow")
-                : "deny";
-              return (
-                <label key={name}>
-                  {["执行命令", "读取文件", "写入文件"][i]}
-                  <select name={name} defaultValue={policy}>
-                    <option value="deny">禁用</option>
-                    <option value="always_ask">每次询问</option>
-                    <option value="always_allow">允许调用</option>
-                  </select>
-                </label>
-              );
-            })}
-            <button>保存沙箱权限</button>
-          </form>
-        );
-      }}
+    <Load read={() => Promise.all([getWorkspaceTools(w.id), fetchBuiltinToolCatalog()])}>
+      {([{ version, tools, mcpServers }, catalog]) => (
+        <BuiltinToolForm
+          workspaceDraft
+          catalog={catalog.filter(tool => tool.group === "filesystem" || tool.group === "workspace")}
+          tools={tools}
+          onSave={updates => act(
+            () => putWorkspaceTools(w.id, patchBuiltinConfigs(tools, updates), mcpServers, version),
+            "工具权限已保存到草稿",
+          )}
+        />
+      )}
     </Load>
   );
 }
@@ -832,8 +787,8 @@ export function AgentResources({
                           ))}
                           {tab === "工作区" && (
                             <details>
-                              <summary>沙箱工具权限</summary>
-                              <SandboxTools w={w} act={act} />
+                              <summary>沙箱与 Durable 工作区文件权限</summary>
+                              <WorkspaceTools w={w} act={act} />
                             </details>
                           )}
                           {tab === "工作区" && (
