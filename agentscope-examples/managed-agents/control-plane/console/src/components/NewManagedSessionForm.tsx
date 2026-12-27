@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { getAgent } from '../api/agents';
 import { listEnvironments, ensureDefaultEnvironment, type Environment } from '../api/environments';
 import { createManagedSession, type ManagedSession } from '../api/managedSessions';
@@ -29,8 +29,17 @@ export interface NewManagedSessionFormProps {
 }
 
 export default function NewManagedSessionForm({ agentId, modal = true, initialFileIds = [], onCreated, onCancel }: NewManagedSessionFormProps) {
-  const [environments, setEnvironments] = useState<Environment[]>([]);
-  const [environmentId, setEnvironmentId] = useState('');
+  const [selection, setSelection] = useState<{ agentId: string; environments: Environment[]; id: string }>();
+  const current = selection?.agentId === agentId ? selection : undefined;
+  const environments = current?.environments ?? [];
+  const environmentId = current?.id ?? '';
+  // The empty option submits the first active environment, or a new local one.
+  const selectedEnvironment = environmentId
+    ? environments.find(env => env.id === environmentId)
+    : environments.find(env => !env.archivedAt);
+  const selfHosted = selectedEnvironment?.type === 'self_hosted';
+  const hintId = useId();
+  const selectionVersion = useRef(0);
   const [title, setTitle] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -38,33 +47,51 @@ export default function NewManagedSessionForm({ agentId, modal = true, initialFi
   const pendingBody = useRef<string>();
   useEffect(() => {
     let active = true;
+    setSelection(undefined);
+    setError('');
     Promise.all([listEnvironments(), getAgent(agentId)]).then(([values, agent]) => {
-      if (active) { setEnvironments(values); setEnvironmentId(agent.defaultEnvironmentId ?? ''); }
-    }).catch(reason => { if (active) setError(String(reason)); });
-    return () => { active = false; };
+      if (active) setSelection({ agentId, environments: values, id: agent.defaultEnvironmentId ?? '' });
+    }).catch(reason => {
+      if (!active) return;
+      setError(String(reason));
+      setSelection({ agentId, environments: [], id: '' });
+    });
+    return () => { active = false; selectionVersion.current++; };
   }, [agentId]);
   async function submit(event: FormEvent) {
-    event.preventDefault(); setBusy(true); setError('');
+    event.preventDefault();
+    if (!current || busy) return;
+    const submittedVersion = selectionVersion.current;
+    setBusy(true); setError('');
     try {
       if (initialFileIds.length) throw new Error('File input is unavailable in this release. Create a text Session without attachments.');
       const environment = environmentId || (await ensureDefaultEnvironment()).id;
       const definition = { agent: agentId, environmentId: environment, title: title || undefined };
       const signature = JSON.stringify(definition);
       if (pendingBody.current !== signature) { pendingBody.current = signature; requestKey.current = crypto.randomUUID(); }
-      onCreated(await createManagedSession(definition, requestKey.current));
-    } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
-    finally { setBusy(false); }
+      const session = await createManagedSession(definition, requestKey.current);
+      if (submittedVersion === selectionVersion.current) onCreated(session);
+    } catch (reason) {
+      if (submittedVersion === selectionVersion.current) setError(reason instanceof Error ? reason.message : String(reason));
+    } finally { setBusy(false); }
   }
   const body = <form onSubmit={submit} style={{ padding: 24, background: 'white', borderRadius: 12, minWidth: 320 }}>
     <h3>New session</h3>
     <p>Use the selected Agent configuration and send a message to begin.</p>
     <label>Title <input aria-label="Session title" value={title} onChange={event => setTitle(event.target.value)} /></label>
-    <p><label>Environment <select aria-label="Session environment" value={environmentId} onChange={event => setEnvironmentId(event.target.value)}>
-      <option value="">Agent default environment</option>
+    <p><label>Environment <select aria-label="Session environment" aria-describedby={selfHosted ? hintId : undefined}
+      disabled={!current} value={environmentId} onChange={event => {
+        if (!current) return;
+        selectionVersion.current++;
+        setError('');
+        setSelection({ ...current, id: event.target.value });
+      }}>
+      <option value="">{current ? 'Agent default environment' : 'Loading environments…'}</option>
       {environments.map(value => <option key={value.id} value={value.id}>{value.name}</option>)}
     </select></label></p>
+    <div id={hintId} role="status">{selfHosted && <p>Choose a cloud or local environment for Managed Durable. You can use a self-hosted environment if your service supports it.</p>}</div>
     {error && <p role="alert">{error}</p>}
-    <button type="submit" disabled={busy}>{busy ? 'Creating…' : 'Create session'}</button>{' '}
+    <button type="submit" disabled={busy || !current}>{busy ? 'Creating…' : 'Create session'}</button>{' '}
     <button type="button" onClick={onCancel} disabled={busy}>Cancel</button>
   </form>;
   return modal ? <div role="dialog" aria-modal="true" style={{ position: 'fixed', inset: 0, display: 'grid', placeItems: 'center', background: '#0006', zIndex: 100 }}>{body}</div> : body;

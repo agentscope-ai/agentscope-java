@@ -1,6 +1,6 @@
 import { ModelSelect } from "@/features/models/ModelSelect";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { clearToken, getToken, signInPath } from "@/lib/apiClient";
 import { useControlPlaneScope } from "@/app/ScopeContext";
 import { agentLabel } from "@/lib/agentLabel";
@@ -697,6 +697,20 @@ function Chat({
   );
 }
 type Entry = Awaited<ReturnType<ManagedAgentClient["recent"]>>["items"][number];
+function sessionDefinition(form: HTMLFormElement) {
+  const data = new FormData(form);
+  const shared = data.has("collaborative");
+  return {
+    agentId: String(data.get("agent")),
+    title: String(data.get("title")).trim() || "新对话",
+    model: String(data.get("model") || "") || undefined,
+    version: Number(data.get("version")) || undefined,
+    collaborative: shared || undefined,
+    teamwork: (shared && data.has("teamwork")) || undefined,
+    deviceId: String(data.get("device") || "") || undefined,
+    environmentId: String(data.get("environment") || "") || undefined,
+  };
+}
 export default function ChatSessions({
   view, chats, loadingChats, renderChat, hasChatAgents, managed, error: chatError, children,
   agents, onCatalog, onAgentCreated, refreshChats,
@@ -723,6 +737,7 @@ export default function ChatSessions({
     [token, tenant, namespace],
   );
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
   const id = managed?.chat.runtimeSessionId || (children ? "" : params.get("session") || "");
   const archived = view === "archived";
   const deleted = view === "deleted";
@@ -744,13 +759,24 @@ export default function ChatSessions({
     [loading, setLoading] = useState(true),
     [menu, open] = useState(false);
   const [error, fail] = useState(""),
-    [creating, create] = useState(false);
+    [initializing, setInitializing] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [createError, setCreateError] = useState("");
+  const creating = initializing || submitting;
+  const pendingCreate = useRef<{ signature: string; requestId: string }>();
   const [panel, show] = useState<"session">();
   const [info, setInfo] = useState<{ id: string; model: ManagedView["model"] }>();
   const [revision, bump] = useState(0);
   const personal = agents.find((a) => a.agentKey === PERSONAL_AGENT);
   const selected =
     agents.find((a) => a.id === agent)?.id || personal?.id || agents[0]?.id;
+  function discardCreate() {
+    if (!pendingCreate.current) return;
+    pendingCreate.current = undefined;
+    setSubmitting(false);
+    setCreateError("");
+  }
+  useLayoutEffect(() => discardCreate, [client, selected, location.key]);
   const [shared, setShared] = useState(false);
   const [inbound, setInbound] = useState(false);
   const [onlyUnread, setUnread] = useState(false);
@@ -851,7 +877,8 @@ export default function ChatSessions({
     view, search, inbound, onlyUnread, firstPage: !pages.length, loadingChats,
   });
   async function init() {
-    create(true);
+    discardCreate();
+    setInitializing(true);
     try {
       const { agent } = await client.ensurePersonalAgent();
       pick(agent.id);
@@ -860,32 +887,36 @@ export default function ChatSessions({
     } catch (e) {
       fail(reason(e));
     } finally {
-      create(false);
+      setInitializing(false);
     }
   }
   async function start(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    create(true);
-    fail("");
-    const data = new FormData(e.currentTarget);
+    if (creating) return;
+    const form = e.currentTarget;
+    const definition = sessionDefinition(form);
+    const signature = JSON.stringify(definition);
+    let intent = pendingCreate.current;
+    setSubmitting(true);
+    setCreateError("");
     try {
-      const s = await client.createSession({
-        agentId: String(data.get("agent")),
-        title: String(data.get("title")).trim() || "新对话",
-        model: String(data.get("model") || "") || undefined,
-        version: Number(data.get("version")) || undefined,
-        collaborative: shared || undefined,
-        teamwork: (shared && data.has("teamwork")) || undefined,
-        deviceId: String(data.get("device") || "") || undefined,
-        environmentId: String(data.get("environment") || "") || undefined,
-      });
-      choose(s.sessionId, "active");
+      if (intent?.signature !== signature) {
+        intent = { signature, requestId: crypto.randomUUID() };
+        pendingCreate.current = intent;
+      }
+      const session = await client.createSession({ ...definition, requestId: intent.requestId });
+      if (pendingCreate.current !== intent) return;
+      // Client guides keep the form mounted, and device revocation can change it without a DOM change event.
+      if (form.closest("[hidden]") || signature !== JSON.stringify(sessionDefinition(form))) return;
+      discardCreate();
       setShared(false);
-      await refresh();
+      choose(session.sessionId, "active");
     } catch (e) {
-      fail(reason(e));
+      if (pendingCreate.current === intent && signature === JSON.stringify(sessionDefinition(form))) {
+        setCreateError(reason(e));
+      }
     } finally {
-      create(false);
+      if (pendingCreate.current === intent) setSubmitting(false);
     }
   }
   return (
@@ -1084,7 +1115,10 @@ export default function ChatSessions({
           />
         ) : (
           <div className="new">
-            <form onSubmit={start}>
+            <form onSubmit={start} onChange={e => {
+              const intent = pendingCreate.current;
+              if (intent && intent.signature !== JSON.stringify(sessionDefinition(e.currentTarget))) discardCreate();
+            }}>
               <h1>开始一段对话</h1>
               <p className="text-sm">与同一个 Agent 跨端协作，在网页、终端、编辑器或手机上接着处理任务。</p>
               {loading ? (
@@ -1116,6 +1150,7 @@ export default function ChatSessions({
                       <label className="shared-choice">
                         <input
                           type="checkbox"
+                          name="collaborative"
                           checked={shared}
                           onChange={(e) => setShared(e.target.checked)}
                         />
@@ -1147,6 +1182,7 @@ export default function ChatSessions({
                       agent={selected}
                     />
                   )}
+                  {createError && <p role="alert">{createError}</p>}
                   <button className="primary" disabled={creating}>
                     创建会话
                     <ArrowUpRight size={16} />
@@ -1214,8 +1250,11 @@ function SessionOptions({
   agent: string;
 }) {
   const [versions, set] = useState<number[]>(),
-    [env, load] = useState<{ id: string; name: string }[]>([]),
+    [env, load] = useState<{ id: string; name: string; type: string }[]>([]),
+    [environmentId, setEnvironmentId] = useState(""),
     [error, fail] = useState("");
+  const selfHosted = environmentId !== "" && env.some((e) => e.id === environmentId && e.type === "self_hosted");
+  const hintId = useId();
   return (
     <details
       onToggle={(e) => {
@@ -1243,7 +1282,12 @@ function SessionOptions({
       </label>
       <label>
         执行环境
-        <select name="environment">
+        <select
+          name="environment"
+          value={environmentId}
+          onChange={(e) => setEnvironmentId(e.target.value)}
+          aria-describedby={selfHosted ? hintId : undefined}
+        >
           <option value="">Agent 默认环境</option>
           {env.map((e) => (
             <option key={e.id} value={e.id}>
@@ -1252,6 +1296,13 @@ function SessionOptions({
           ))}
         </select>
       </label>
+      <div id={hintId} role="status">
+        {selfHosted && (
+          <p className="px-3 py-2 text-sm">
+            已选择自托管环境。Managed Durable 支持 cloud 和 local，自托管环境需要服务端支持。
+          </p>
+        )}
+      </div>
     </details>
   );
 }

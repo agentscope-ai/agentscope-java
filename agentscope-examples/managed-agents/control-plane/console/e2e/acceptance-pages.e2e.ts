@@ -1,20 +1,9 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
 
-async function fixture(page: Page, handler: (path: string, route: Route, json: (data: unknown) => Promise<void>) => Promise<boolean | void>, roles: string[] = ['admin', 'developer', 'operator', 'member']) {
-  const token = `test.${Buffer.from(JSON.stringify({ username: 'alice', roles })).toString('base64url')}.test`;
-  await page.addInitScript(t => localStorage.setItem('managed_agents_token', t), token);
-  page.on('pageerror', error => { throw error; });
-  await page.route('**/api/**', async route => {
-    const path = new URL(route.request().url()).pathname;
-    if (!path.startsWith('/api/')) return route.continue();
-    const json = (data: unknown) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) });
-    if (path === '/api/auth/dev-session') return route.fulfill({ status: 404 });
-    if (path === '/api/auth/me') return json({ username: 'alice', roles, isAdmin: roles.includes('admin') });
-    if (path === '/api/v1/me/scope') return json({ tenant: 'default', namespace: 'default', mode: 'single', selectorVisible: false, namespaces: [{ tenant: 'default', name: 'default', roles }] });
-    if (await handler(path, route, json)) return;
-    if (path.endsWith('/events/stream')) return route.fulfill({ contentType: 'text/event-stream', body: '' });
-    return json({ items: [], events: [], turns: [], commands: [], summary: {}, preferences: {} });
-  });
+import { mockConsoleApi } from './console-fixture';
+
+function fixture(page: Page, handler: (path: string, route: Route, json: (data: unknown) => Promise<void>) => Promise<boolean | void>, roles?: string[]) {
+  return mockConsoleApi(page, handler, { roles });
 }
 
 test('Workspace discovers MCP before editing and combines installed skills with marketplace', async ({ page }) => {
@@ -196,29 +185,142 @@ test('External agents show reported framework versions and support framework sea
   await expect(page.getByText('External a', { exact: true })).toHaveCount(0);
 });
 
+function sessionResource(id: string, agentId: string, environmentId: string) {
+  return { id, agentId, environmentId, lifecycle: 'active', definitionVersion: '1', snapshot: { runs: [] } };
+}
+
 test('New Managed session can create a default environment without manual selection', async ({ page }) => {
   let submitted: any;
   let environmentCreated = false;
+  let loadUnavailable = true;
   await fixture(page, async (path, route, json) => {
     if (path === '/api/v1/agents') { await json({ items: [{ id: 'managed', displayName: 'Managed', status: 'active' }] }); return true; }
     if (path === '/api/v1/agents/managed') { await json({ agent: { id: 'managed', displayName: 'Managed', status: 'active', definition: {} } }); return true; }
-    if (path === '/api/agents/managed') { await json({ id: 'managed', name: 'Managed' }); return true; }
+    if (path === '/api/v1/agents/managed/definition') { await json({ definition: {} }); return true; }
     if (path.endsWith('/bindings')) { await json({ items: [{ kind: 'managed', enabled: true }] }); return true; }
     if (path === '/api/environments') {
       if (route.request().method() === 'POST') { environmentCreated = true; await json({ id: 'auto-env', name: 'default-local', type: 'local' }); }
+      else if (loadUnavailable) await route.fulfill({ status: 503, json: { error: 'Environments temporarily unavailable' } });
       else await json([]);
       return true;
     }
     if (['/api/vaults', '/api/memory-stores', '/api/files'].includes(path)) { await json([]); return true; }
-    if (path === '/api/sessions' && route.request().method() === 'POST') { submitted = route.request().postDataJSON(); await json({ id: 'created', agentId: 'managed', phase: 'idle' }); return true; }
-    if (path === '/api/sessions/created') { await json({ id: 'created', agentId: 'managed', phase: 'idle' }); return true; }
     return false;
   });
+  const created = sessionResource('created', 'managed', 'auto-env');
+  await page.route('**/v1/sessions/created', route => route.fulfill({ json: created }));
+  await page.route('**/v1/sessions/created/requests', route => route.fulfill({ json: {} }));
+  await page.route(url => url.pathname === '/v1/sessions', async route => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ json: created });
+  });
   await page.goto('/managed/sessions/new?agentId=managed');
+  await expect(page.getByRole('alert')).toContainText('Environments temporarily unavailable');
+  loadUnavailable = false;
   await page.getByRole('button', { name: 'Create session', exact: true }).click();
   await expect.poll(() => submitted?.environmentId).toBe('auto-env');
   expect(environmentCreated).toBe(true);
 });
+
+async function sessionEnvironmentFixture(page: Page, preset?: Promise<void>) {
+  const agents = [
+    { id: 'managed', displayName: 'Managed', status: 'active' },
+    { id: 'other', displayName: 'Other agent', status: 'active' },
+  ];
+  const environments = ['local', 'self_hosted', 'cloud'].map(type => ({ id: `env-${type}`, type, name: type }));
+  await fixture(page, async (path, _route, json) => {
+    const agent = agents.find(value => path === `/api/v1/agents/${value.id}`);
+    if (path === '/api/v1/agents') await json({ items: agents });
+    else if (agent) await json({ agent });
+    else if (path === '/api/v1/agents/other/definition') await json({ definition: { defaultEnvironmentId: 'env-cloud' } });
+    else if (path === '/api/v1/agents/managed/definition') {
+      await preset;
+      await json({ definition: { defaultEnvironmentId: 'env-self_hosted' } });
+    } else if (path.endsWith('/bindings')) await json({ items: [{ kind: 'managed', enabled: true }] });
+    else if (path === '/api/environments') await json(environments);
+    else return false;
+    return true;
+  });
+}
+
+test('New Managed session scopes Durable guidance and API errors to the selected environment', async ({ page }) => {
+  const preset = Promise.withResolvers<void>();
+  await sessionEnvironmentFixture(page, preset.promise);
+  const delayedError = Promise.withResolvers<void>();
+  const keys: string[] = [];
+  const compatible = sessionResource('compatible', 'managed', 'env-self_hosted');
+  await page.route('**/v1/sessions/compatible', route => route.fulfill({ json: compatible }));
+  await page.route('**/v1/sessions/compatible/requests', route => route.fulfill({ json: {} }));
+  await page.route(url => url.pathname === '/v1/sessions', async route => {
+    const request = route.request();
+    expect(request.method()).toBe('POST');
+    expect(request.postDataJSON()).toEqual({ agent: 'managed', environmentId: 'env-self_hosted' });
+    keys.push(request.headers()['idempotency-key']);
+    if (keys.length === 2) await delayedError.promise;
+    if (keys.length < 3) await route.fulfill({ status: 400, json: { error: 'invalid_request' } });
+    else await route.fulfill({ json: compatible });
+  });
+
+  await page.goto('/managed/sessions/new?agentId=managed');
+  const select = page.getByRole('combobox', { name: 'Session environment' });
+  const create = page.getByRole('button', { name: 'Create session' });
+  const hint = /cloud or local environment for Managed Durable/i;
+  await expect(create).toBeDisabled();
+  preset.resolve();
+  await expect(select).toHaveValue('env-self_hosted');
+  await expect(select).toHaveAccessibleDescription(hint);
+  await create.click();
+  await expect(page.getByRole('alert')).toHaveText('invalid_request');
+  await select.selectOption('env-local');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByText(hint)).toHaveCount(0);
+  await expect(select).toHaveAccessibleDescription('');
+
+  await select.selectOption('env-self_hosted');
+  await expect(select).toHaveAccessibleDescription(hint);
+  await create.click();
+  await expect.poll(() => keys.length).toBe(2);
+  await select.selectOption('env-cloud');
+  delayedError.resolve();
+  await expect(create).toBeEnabled();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByText(hint)).toHaveCount(0);
+  await expect(select).toHaveAccessibleDescription('');
+
+  await select.selectOption('env-self_hosted');
+  await create.click();
+  await expect(page).toHaveURL(/\/managed\/sessions\/compatible$/);
+  expect(keys[0]).toBeTruthy();
+  expect(keys).toEqual([keys[0], keys[0], keys[0]]);
+});
+
+for (const change of ['environment', 'Agent']) {
+  test(`New Managed session stays on the form after changing ${change} during a successful create`, async ({ page }) => {
+    await sessionEnvironmentFixture(page);
+    const response = Promise.withResolvers<void>();
+    await page.route(url => url.pathname === '/v1/sessions', async route => {
+      const { agent, environmentId } = route.request().postDataJSON();
+      await response.promise;
+      await route.fulfill({ json: sessionResource('old-session', agent, environmentId) });
+    });
+    await page.goto('/managed/sessions/new?agentId=managed');
+    const select = page.getByRole('combobox', { name: 'Session environment' });
+    await expect(select).toHaveValue('env-self_hosted');
+    const create = page.getByRole('button', { name: 'Create session' });
+    await Promise.all([page.waitForRequest(req => new URL(req.url()).pathname === '/v1/sessions' && req.method() === 'POST'), create.click()]);
+    if (change === 'environment') await select.selectOption('env-cloud');
+    else {
+      await page.getByRole('combobox', { name: 'Session Agent' }).click();
+      await page.getByRole('option', { name: /Other agent/ }).click();
+    }
+    await expect(select).toHaveValue('env-cloud');
+    response.resolve();
+    await expect(create).toBeEnabled();
+    await expect(page).toHaveURL(/\/managed\/sessions\/new\?/);
+    await expect(select).toHaveValue('env-cloud');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+}
 
 test('Endpoint contract provides authenticated Invocation snapshot, SSE and action examples', async ({ page }) => {
   await page.addInitScript(() => {
@@ -272,7 +374,7 @@ test('Developer can manage self_hosted environments, bind an Agent and select th
   let definition = { id: 'managed', name: 'Managed reviewer', scope: 'user', version: 1, defaultEnvironmentId: '', defaultVaultIds: [], defaultMemoryStoreIds: [] };
   const agent = { id: 'managed', agentKey: 'managed', displayName: 'Managed reviewer', tenant: 'default', namespace: 'default', status: 'active', ownerRef: 'alice', ownerType: 'user' };
   let savedEnvironment: string | undefined;
-  let submitted: any;
+  let submitted: unknown;
   await fixture(page, async (path, route, json) => {
     if (path === '/api/environments') {
       if (route.request().method() === 'POST') {
@@ -296,8 +398,6 @@ test('Developer can manage self_hosted environments, bind an Agent and select th
     if (path.endsWith('/bindings')) { await json({ items: [{ id: 'binding', agentId: 'managed', kind: 'managed', enabled: true, configuration: {} }] }); return true; }
     if (path.endsWith('/overview')) { await json({ readiness: { state: 'ready', reasons: [] }, runtime: {}, activity: {}, inventory: {}, summary: {} }); return true; }
     if (['/api/vaults', '/api/memory-stores', '/api/files'].includes(path)) { await json([]); return true; }
-    if (path === '/api/sessions' && route.request().method() === 'POST') { submitted = route.request().postDataJSON(); await json({ id: 'created', agentId: 'managed', phase: 'idle' }); return true; }
-    if (path === '/api/sessions/created') { await json({ id: 'created', agentId: 'managed', phase: 'idle' }); return true; }
     return false;
   }, ['developer', 'member']);
   await page.goto('/agent-center/environments');
@@ -315,11 +415,23 @@ test('Developer can manage self_hosted environments, bind an Agent and select th
   await page.reload();
   await expect(page.getByLabel('Default environment', { exact: true })).toHaveValue('worker-env');
   await expect(page.getByRole('link', { name: 'Manage environments' })).toHaveAttribute('href', /\/agent-center\/environments/);
-  await page.goto('/managed/sessions/new?agentId=managed');
-  await expect(page.getByLabel('Environment', { exact: true })).toBeVisible();
-  await expect(page.getByLabel('Environment', { exact: true })).toHaveValue('worker-env');
+  const created = sessionResource('created', 'managed', 'worker-env');
+  await page.route('**/v1/sessions/created', route => route.fulfill({ json: created }));
+  await page.route('**/v1/sessions/created/requests', route => route.fulfill({ json: {} }));
+  await page.route(url => url.pathname === '/v1/sessions', async route => {
+    expect(route.request().method()).toBe('POST');
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ json: created });
+  });
+  await page.goto('/managed/sessions');
+  await page.getByRole('combobox', { name: 'Agent', exact: true }).selectOption('managed');
+  await page.getByRole('link', { name: 'New session', exact: true }).click();
+  const environment = page.getByRole('combobox', { name: 'Session environment' });
+  await expect(environment).toHaveValue('worker-env');
+  await expect(environment).toHaveAccessibleDescription(/cloud or local environment for Managed Durable/i);
   await page.getByRole('button', { name: 'Create session', exact: true }).click();
-  await expect.poll(() => submitted?.environmentId).toBe('worker-env');
+  await expect(page).toHaveURL(/\/managed\/sessions\/created$/);
+  expect(submitted).toEqual({ agent: 'managed', environmentId: 'worker-env' });
 });
 
 

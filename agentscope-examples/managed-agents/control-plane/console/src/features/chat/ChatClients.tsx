@@ -375,7 +375,7 @@ export function ChatClients({
         className="flex min-h-0 flex-1 flex-col"
       >
         {/* Keep the composer, pending approvals and event subscription mounted. */}
-        <div className={active === 'Web Chat' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>{children}</div>
+        <div hidden={active !== 'Web Chat'} className={active === 'Web Chat' ? 'flex min-h-0 flex-1 flex-col' : undefined}>{children}</div>
         {active !== 'Web Chat' && (
           <div className="console-chat min-h-0 flex-1 overflow-auto" key={active}>
             <Guide surface={active} session={session} external={external} back={() => select('Web Chat')} />
