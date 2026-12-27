@@ -39,6 +39,8 @@ tools/managed-native.sh cli workspace publish
 tools/managed-native.sh cli workspace revisions
 ```
 
+保存自定义 Skill 时，正文与本次提供的配套文件在同一个事务中提交。未随请求提交的配套文件保留原内容。若 PostgreSQL 拒绝其中一个文件，仍可读取此前的草稿和发布版本。删除 Skill 后，草稿会移除该条目。其他副本上的旧文件也会隐藏，包括绑定 Agent 以前能看到的本地附件。
+
 `SKILL.md` 的 YAML 头需要 `name: review` 和 `description`。新增 MCP 服务默认每次调用前询问用户。托管环境中的命令和文件权限可在工作区的沙箱工具权限中单独设置。
 
 移动或删除私有 Agent 的文本文件或目录后，下一次发布会使用更新后的路径。已发布版本保留原文件。二进制附件只保存在接收上传的副本上。

@@ -550,19 +550,14 @@ func (s *Server) wsGetSkill(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, "invalid name")
 		return
 	}
-	md, ok, _ := s.getWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id, "skills/"+name+"/SKILL.md")
+	md, resources, ok, err := s.skillDraftContent(c.Request.Context(), owner, scopeTypeWorkspace, id, name)
+	if err != nil {
+		writeErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if !ok {
 		writeErr(c, http.StatusNotFound, "skill not found")
 		return
-	}
-	resources := map[string]string{}
-	files, _ := s.listWorkspaceFileContents(c.Request.Context(), owner, scopeTypeWorkspace, id, "skills/"+name)
-	for path, content := range files {
-		rel := strings.TrimPrefix(path, "skills/"+name+"/")
-		if rel == "" || rel == "SKILL.md" || rel == marketplaceMetadataFile || rel == path {
-			continue
-		}
-		resources[rel] = content
 	}
 	display, desc := parseSkillFrontmatter(md)
 	if display == "" {
@@ -590,7 +585,7 @@ func (s *Server) wsListSkills(c *gin.Context) {
 	for path, content := range files {
 		// skills/<name>/SKILL.md
 		parts := strings.Split(path, "/")
-		if len(parts) < 3 || parts[0] != "skills" || parts[2] != "SKILL.md" {
+		if len(parts) != 3 || parts[0] != "skills" || parts[2] != "SKILL.md" {
 			continue
 		}
 		name := parts[1]
@@ -613,102 +608,18 @@ func (s *Server) wsPutSkill(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	id := c.Param("id")
 	name := c.Param("name")
-	if _, err := s.loadWorkspace(c.Request.Context(), owner, id); err != nil {
-		writeErr(c, http.StatusNotFound, "workspace not found")
+	if !s.editCustomSkill(c, owner, scopeTypeWorkspace, id, s.workspaceDiskRoot(owner, id)) {
 		return
 	}
-	if name == "" || strings.Contains(name, "..") {
-		writeErr(c, http.StatusBadRequest, "invalid name")
-		return
-	}
-	var req struct {
-		Markdown  string            `json:"markdown"`
-		Resources map[string]string `json:"resources"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		writeErr(c, http.StatusBadRequest, "invalid body")
-		return
-	}
-	disk := s.workspaceDiskRoot(owner, id)
-	if err := s.putWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id,
-		"skills/"+name+"/SKILL.md", req.Markdown, disk); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	for rel, content := range req.Resources {
-		relClean, err := cleanRelPath(rel)
-		if err != nil || relClean == "" || relClean == "SKILL.md" || relClean == marketplaceMetadataFile {
-			continue
-		}
-		_ = s.putWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id,
-			"skills/"+name+"/"+relClean, content, disk)
-	}
-	// Ensure skills_json includes this workspace skill ref.
-	w, _ := s.loadWorkspace(c.Request.Context(), owner, id)
-	skills := parseJSONRaw(deref(w.SkillsJSON))
-	arr, _ := skills.([]any)
-	found := false
-	for _, item := range arr {
-		if m, ok := item.(map[string]any); ok {
-			if n, _ := m["name"].(string); n == name {
-				found = true
-				break
-			}
-		}
-	}
-	if !found {
-		arr = append(arr, gin.H{"type": "workspace", "name": name})
-		_, _ = s.db.Pool.Exec(c.Request.Context(),
-			`UPDATE workspaces SET skills_json=$1, head_version=head_version+1, updated_at=$2
-			 WHERE owner_id=$3 AND workspace_id=$4`,
-			mustJSON(arr), nowMillis(), owner, id)
-	} else {
-		_ = s.bumpWorkspaceVersion(c.Request.Context(), owner, id)
-	}
-	s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
 	c.JSON(http.StatusOK, gin.H{"dirName": name, "name": name, "origin": "custom"})
 }
 
 func (s *Server) wsDeleteSkill(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	id := c.Param("id")
-	name := c.Param("name")
-	if !validSkillDirectory(name) {
-		writeErr(c, http.StatusBadRequest, "invalid name")
+	if !s.editCustomSkill(c, owner, scopeTypeWorkspace, id, s.workspaceDiskRoot(owner, id)) {
 		return
 	}
-	if _, err := s.loadWorkspace(c.Request.Context(), owner, id); err != nil {
-		writeErr(c, http.StatusNotFound, "workspace not found")
-		return
-	}
-	disk := s.workspaceDiskRoot(owner, id)
-	if err := s.deleteWorkspaceFilePrefix(c.Request.Context(), owner, scopeTypeWorkspace, id, "skills/"+name, disk); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	w, _ := s.loadWorkspace(c.Request.Context(), owner, id)
-	arr, _ := parseJSONRaw(deref(w.SkillsJSON)).([]any)
-	next := make([]any, 0, len(arr))
-	for _, item := range arr {
-		m, ok := item.(map[string]any)
-		if !ok {
-			next = append(next, item)
-			continue
-		}
-		n, _ := m["name"].(string)
-		if n == "" {
-			n, _ = m["id"].(string)
-		}
-		if n == name {
-			continue
-		}
-		next = append(next, item)
-	}
-	_, _ = s.db.Pool.Exec(c.Request.Context(),
-		`UPDATE workspaces SET skills_json=$1, head_version=head_version+1, updated_at=$2
-		 WHERE owner_id=$3 AND workspace_id=$4`,
-		mustJSON(next), nowMillis(), owner, id)
-	s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
 	c.Status(http.StatusNoContent)
 }
 

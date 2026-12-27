@@ -357,6 +357,18 @@ func TestPrivateWorkspaceNamespace(t *testing.T) {
 		move(t, ra, "//absolute", "dst", 400)
 		call(t, ra, "PUT", base+"/file?path=//absolute", gin.H{"content": "x"}, 400)
 	})
+	t.Run("private skill deletes disk attachments on all views", func(t *testing.T) {
+		path := "skills/local/assets/plot.bin"
+		put(t, ra, "skills/local/SKILL.md", "main")
+		upload(t, path, "plot\x00", 204)
+		read(t, ra, path, "plot\x00", 200)
+		call(t, rb, "DELETE", api+"/skills/workspace/local", nil, 204)
+		read(t, ra, path, "", 404)
+		tree := call(t, ra, "GET", base+"/files", nil, 200)
+		if strings.Contains(tree, `"path":"skills/local"`) {
+			t.Fatal(tree)
+		}
+	})
 	t.Run("database rejection leaves source target and disk unchanged", func(t *testing.T) {
 		put(t, ra, "reject/a", "one")
 		put(t, ra, "reject/b", "two")

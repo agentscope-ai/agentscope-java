@@ -191,6 +191,9 @@ func (s *Server) persistMarketplaceSkill(ctx context.Context, owner, scopeType, 
 		return err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
+	if err := lockWorkspaceFilePath(ctx, tx, owner, scopeType, scopeID, "skills/"+name); err != nil {
+		return err
+	}
 	table, idColumn := "workspaces", "workspace_id"
 	if scopeType == scopeTypeAgent {
 		table, idColumn = "agents", "agent_id"
@@ -210,6 +213,7 @@ func (s *Server) persistMarketplaceSkill(ctx context.Context, owner, scopeType, 
 		return errSkillAlreadyInstalled
 	}
 	var staged, target string
+	var replacingMirror bool
 	if diskRoot != "" {
 		root, err := joinWorkspace(diskRoot, "skills")
 		if err != nil {
@@ -222,8 +226,18 @@ func (s *Server) persistMarketplaceSkill(ctx context.Context, owner, scopeType, 
 			return err
 		}
 		target = filepath.Join(root, name)
-		if _, err := os.Lstat(target); err == nil {
-			return errSkillAlreadyInstalled
+		if info, err := os.Lstat(target); err == nil {
+			if !info.IsDir() {
+				return errSkillAlreadyInstalled
+			}
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_files
+				WHERE owner_id=$1 AND scope_type=$2 AND scope_id=$3 AND path=$4 AND content='')`,
+				owner, deletedDraftScope(scopeType), scopeID, prefix+"SKILL.md").Scan(&replacingMirror); err != nil {
+				return err
+			}
+			if !replacingMirror {
+				return errSkillAlreadyInstalled
+			}
 		} else if !os.IsNotExist(err) {
 			return err
 		}
@@ -237,6 +251,9 @@ func (s *Server) persistMarketplaceSkill(ctx context.Context, owner, scopeType, 
 		clean, err := cleanRelPath(relative)
 		if err != nil || clean == "" {
 			return errPathTraversal
+		}
+		if !definitionFile(prefix + clean) {
+			return fmt.Errorf("skill resource %q is outside the publishable definition", relative)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO workspace_files(owner_id,scope_type,scope_id,path,content,updated_at) VALUES($1,$2,$3,$4,$5,$6)`, owner, scopeType, scopeID, prefix+clean, content, nowMillis()); err != nil {
 			return err
@@ -264,7 +281,26 @@ func (s *Server) persistMarketplaceSkill(ctx context.Context, owner, scopeType, 
 		return err
 	}
 	if staged != "" {
+		var previousDir string
+		if replacingMirror {
+			// Deletion markers identify paths, not their former bytes. Keep the
+			// displaced tree intact in case it also contains replica-local files.
+			if _, err := tx.Exec(ctx, "SET CONSTRAINTS ALL IMMEDIATE"); err != nil {
+				return err
+			}
+			previousDir, err = os.MkdirTemp(filepath.Dir(target), ".removed-skill-")
+			if err != nil {
+				return err
+			}
+			defer os.Remove(previousDir) // removes only an empty recovery directory
+			if err := os.Rename(target, filepath.Join(previousDir, name)); err != nil {
+				return err
+			}
+		}
 		if err := os.Rename(staged, target); err != nil {
+			if previousDir != "" {
+				return errors.Join(err, os.Rename(filepath.Join(previousDir, name), target))
+			}
 			return err
 		}
 	}

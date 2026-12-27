@@ -349,7 +349,10 @@ func privateText(f io.ReadSeeker) (string, bool, error) {
 	return string(data), true, err
 }
 
-type workspaceFileEdit struct{ from, to, upload, expected string }
+type workspaceFileEdit struct {
+	from, to, upload, expected string
+	removeSkill                bool
+}
 
 // Move/delete known database rows set-wise. Disk-only text is imported at its
 // destination. The old prefix masks even children present only on other replicas.
@@ -358,6 +361,10 @@ func (e workspaceFileEdit) updateRows(ctx context.Context, tx pgx.Tx, owner, sco
 	var paths, bodies []string
 	if e.from != "" {
 		marks[e.from] = ""
+	}
+	if e.removeSkill {
+		// Older structured readers recognize the manifest tombstone.
+		marks[e.from+"/SKILL.md"] = ""
 	}
 	if e.to != "" && e.from != "" {
 		marks[e.to] = ""
@@ -572,7 +579,11 @@ func (s *Server) editWorkspaceFiles(ctx context.Context, owner, scopeType, id, d
 		}
 	}
 	if err == nil && scopeType == scopeTypeWorkspace {
-		err = advanceWorkspaceDraftHead(ctx, tx, owner, id)
+		if e.removeSkill {
+			err = updateWorkspaceSkillReference(ctx, tx, owner, id, filepath.Base(e.from), false)
+		} else {
+			err = advanceWorkspaceDraftHead(ctx, tx, owner, id)
+		}
 	}
 	if err == nil {
 		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

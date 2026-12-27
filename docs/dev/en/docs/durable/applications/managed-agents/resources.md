@@ -39,6 +39,8 @@ tools/managed-native.sh cli workspace publish
 tools/managed-native.sh cli workspace revisions
 ```
 
+Saving a custom skill commits its Markdown and all supplied resource files together. Omitted resources keep their existing contents. If PostgreSQL rejects a file, the previous draft and published revision are still available. Deleting the skill removes it from the draft and hides its old files on other replicas, including local attachments shown through a linked Agent.
+
 The YAML header of `SKILL.md` needs `name: review` and `description`. Newly added MCP servers request approval on each call by default. Configure managed command and file access separately in the workspace sandbox permissions.
 
 Moving or deleting a private Agent’s text file or directory updates the paths used for the next publication. Existing published versions keep their files. Binary uploads stay on the replica that received them.
