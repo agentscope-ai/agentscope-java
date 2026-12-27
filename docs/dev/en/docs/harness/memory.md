@@ -107,6 +107,8 @@ Common options:
 | `summaryPrompt` | see `DEFAULT_SUMMARY_PROMPT` | Path-3 summary prompt (must contain `{messages}`) |
 | `model` | `null` (uses the agent's primary model) | Dedicated model for the compaction summarization call |
 
+Ratios use decimal arithmetic before dropping fractional tokens. For example, a trigger ratio of 0.58 on a 100-token budget yields 58 tokens before fixed inputs are deducted.
+
 For a very large window, `builder.contextPolicy(ContextPolicy.fromMap(Map.of("maxInputTokens", 128_000)))` sets a hard limit on estimated input. Set `.triggerTokens(100_000)` to start compaction at a fixed conversation size. Aggregate tool-result pruning is off by default. Use `.prune(CompactionConfig.PruneConfig.defaults())` to enable it explicitly.
 
 **Auto-recovery on overflow**: when the model returns `context_length_exceeded` or a similar error, the framework attempts forced compaction unless compaction is disabled. In the default native journal execution mode, it retries the current reasoning step once within the same execution. No explicit `.compaction(...)` call is needed to enable this; a repeated overflow propagates to the caller.
