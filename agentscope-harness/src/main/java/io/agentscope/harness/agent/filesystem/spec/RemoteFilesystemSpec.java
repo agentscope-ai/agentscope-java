@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.filesystem.spec;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
@@ -32,6 +33,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Specification for the non-sandbox "composite" filesystem mode.
@@ -80,7 +82,10 @@ public class RemoteFilesystemSpec {
     private String anonymousUserId = "_default";
     private IsolationScope isolationScope = IsolationScope.USER;
     private boolean sharedLocalWorkspace = false;
+    private boolean remoteOnly;
+    private boolean keepGlobalJournal;
 
+    private static final String DEFAULT_REMOTE_SEGMENT = "__workspace_files_v1__";
     private static final String ROOT_SEGMENT = "root";
     private static final String SESSION_SEGMENT = "sessions";
     private static final List<String> ROOT_FILES = List.of("AGENTS.md", "MEMORY.md", "tools.json");
@@ -106,11 +111,55 @@ public class RemoteFilesystemSpec {
         this.store = store;
     }
 
+    /** Snapshots configuration for a built agent's child factories, sharing the same store. */
+    public RemoteFilesystemSpec snapshot() {
+        RemoteFilesystemSpec snapshot = new RemoteFilesystemSpec();
+        snapshot.store = store;
+        snapshot.extraSharedPrefixes.addAll(extraSharedPrefixes);
+        snapshot.anonymousUserId = anonymousUserId;
+        snapshot.isolationScope = isolationScope;
+        snapshot.sharedLocalWorkspace = sharedLocalWorkspace;
+        snapshot.remoteOnly = remoteOnly;
+        snapshot.keepGlobalJournal = keepGlobalJournal;
+        return snapshot;
+    }
+
+    /** Gives an isolated child of a global workspace its own files without relocating its journal. */
+    public RemoteFilesystemSpec forIsolatedRemoteChild() {
+        if (!remoteOnly || isolationScope != IsolationScope.GLOBAL) {
+            return this;
+        }
+        RemoteFilesystemSpec child = snapshot().isolationScope(IsolationScope.AGENT);
+        child.keepGlobalJournal = true;
+        return child;
+    }
+
     /**
      * Returns whether the store has been set (either via constructor or injection).
      */
     public boolean hasStore() {
         return store != null;
+    }
+
+    /**
+     * Serves every workspace path from the remote store, without local files or template fallback.
+     * USER requires a runtime user ID; SESSION additionally requires a session ID and scopes it
+     * within the user. AGENT and GLOBAL share files, but scope task records by agent and user.
+     */
+    public RemoteFilesystemSpec remoteOnly() {
+        this.remoteOnly = true;
+        return this;
+    }
+
+    public boolean isRemoteOnly() {
+        return remoteOnly;
+    }
+
+    /** Whether this configuration needs a caller identity for its file routes. */
+    public boolean requiresRuntimeIdentity() {
+        return remoteOnly
+                && (isolationScope == IsolationScope.USER
+                        || isolationScope == IsolationScope.SESSION);
     }
 
     /**
@@ -263,6 +312,11 @@ public class RemoteFilesystemSpec {
                             + " or configure a DistributedStore on the HarnessAgent builder.");
         }
         String effectiveAgentId = agentId == null || agentId.isBlank() ? "HarnessAgent" : agentId;
+        if (remoteOnly) {
+            validateRemoteWorkspace(workspace);
+            return remoteFilesystem(
+                    effectiveAgentId, storeNamespace(effectiveAgentId), runtimeIdentityPredicate());
+        }
         // sharedLocalWorkspace: same construction as the workspace-template layer below — shared
         // root, no namespace prefix, traversal blocked (#3245).
         AbstractFilesystem local =
@@ -296,6 +350,112 @@ public class RemoteFilesystemSpec {
             routes.put(extra, overlayRoute(workspace.resolve(segment), segment, effectiveAgentId));
         }
         return new CompositeFilesystem(local, routes, sessions, extraPrefixRoutes());
+    }
+
+    /**
+     * Builds a remote-only child workspace sharing the parent's file namespace. The child's
+     * task and journal routes continue to use its own agent and runtime session identity.
+     */
+    public AbstractFilesystem toSharedRemoteFilesystem(
+            String childAgentId, String parentAgentId, RuntimeContext parentContext) {
+        validateRemoteWorkspace(null);
+        Predicate<RuntimeContext> admission = runtimeIdentityPredicate();
+        NamespaceFactory parentNamespace = storeNamespace(parentAgentId);
+        if (!requiresRuntimeIdentity()) {
+            return remoteFilesystem(childAgentId, parentNamespace, admission);
+        }
+        if (!admission.test(parentContext)) {
+            throw new IllegalArgumentException(
+                    "Shared remote workspace requires a valid parent identity");
+        }
+        List<String> fileNamespace = parentNamespace.getNamespace(parentContext);
+        String owner = parentContext.getUserId();
+        return remoteFilesystem(
+                childAgentId,
+                rc -> fileNamespace,
+                rc -> admission.test(rc) && owner.equals(rc.getUserId()));
+    }
+
+    private void validateRemoteWorkspace(Path workspace) {
+        if (!remoteOnly || workspace != null || sharedLocalWorkspace) {
+            throw new IllegalStateException(
+                    "A remote-only filesystem cannot be configured with a local workspace");
+        }
+        if (store == null
+                || !store.supportsAtomicJournalStorage()
+                || !store.supportsNativeKeyListing()) {
+            throw new IllegalStateException(
+                    "A remote-only filesystem requires atomic writes and native key listing");
+        }
+    }
+
+    private AbstractFilesystem remoteFilesystem(
+            String agentId,
+            NamespaceFactory filesNamespace,
+            Predicate<RuntimeContext> filesAdmission) {
+        Map<String, AbstractFilesystem> routes = new LinkedHashMap<>();
+        Map<String, String> builtIns = builtInRoutes(agentId);
+        RemoteFilesystem root = remoteForRoute(ROOT_SEGMENT, filesNamespace, filesAdmission);
+        RemoteFilesystem sessions =
+                keepGlobalJournal
+                        ? remoteForRoute(SESSION_SEGMENT, rc -> List.of("global"), rc -> true)
+                        : remoteForRoute(SESSION_SEGMENT, agentId);
+        RemoteFilesystem tasks = remoteOnlyTaskRoute(agentId);
+        builtIns.forEach(
+                (prefix, segment) ->
+                        routes.put(
+                                prefix,
+                                switch (segment) {
+                                    case ROOT_SEGMENT -> root;
+                                    case SESSION_SEGMENT -> sessions;
+                                    case "tasks" -> tasks;
+                                    default ->
+                                            remoteForRoute(segment, filesNamespace, filesAdmission);
+                                }));
+        Set<String> segments = new LinkedHashSet<>(builtIns.values());
+        segments.addAll(ROOT_FILES);
+        segments.add(DEFAULT_REMOTE_SEGMENT);
+        for (String extra : extraSharedPrefixes) {
+            String segment = routeSegmentFromPrefix(extra);
+            if (isBuiltInRoute(extra, builtIns)) {
+                continue;
+            }
+            // Avoid exposing another route's namespace under a second path.
+            if (!segments.add(segment)) {
+                throw new IllegalStateException("Reserved remote workspace route: " + extra);
+            }
+            routes.put(extra, remoteForRoute(segment, filesNamespace, filesAdmission));
+        }
+        return new CompositeFilesystem(
+                remoteForRoute(DEFAULT_REMOTE_SEGMENT, filesNamespace, filesAdmission),
+                routes,
+                sessions,
+                extraPrefixRoutes());
+    }
+
+    private RemoteFilesystem remoteOnlyTaskRoute(String agentId) {
+        if (isolationScope == IsolationScope.USER || isolationScope == IsolationScope.SESSION) {
+            return remoteForRoute("tasks", agentId);
+        }
+        // The composite strips the agent prefix before looking up a task file.
+        List<String> scope =
+                isolationScope == IsolationScope.GLOBAL
+                        ? List.of("global", "agents", agentId)
+                        : List.of("agents", agentId, "shared");
+        return remoteForRoute(
+                "tasks",
+                rc -> {
+                    String userId = rc == null ? null : rc.getUserId();
+                    List<String> namespace = new ArrayList<>(scope);
+                    if (userId == null || userId.isBlank()) {
+                        namespace.add("anonymous");
+                    } else {
+                        namespace.add("users");
+                        namespace.add(userId);
+                    }
+                    return namespace;
+                },
+                rc -> true);
     }
 
     private Set<String> extraPrefixRoutes() {
@@ -366,21 +526,23 @@ public class RemoteFilesystemSpec {
                                     new ArrayList<>(List.of("agents", parentAgentId, "subagents"));
                             namespace.addAll(base.getNamespace(rc));
                             return namespace;
-                        });
+                        },
+                rc -> true);
     }
 
     private RemoteFilesystem remoteForRoute(String routeSegment, String agentId) {
-        return remoteForRoute(routeSegment, storeNamespace(agentId, false));
+        return remoteForRoute(routeSegment, storeNamespace(agentId), runtimeIdentityPredicate());
     }
 
-    private RemoteFilesystem remoteForRoute(String routeSegment, NamespaceFactory base) {
+    private RemoteFilesystem remoteForRoute(
+            String routeSegment, NamespaceFactory base, Predicate<RuntimeContext> admission) {
         NamespaceFactory extended =
                 rc -> {
                     List<String> ns = new ArrayList<>(base.getNamespace(rc));
                     ns.add(routeSegment);
                     return ns;
                 };
-        return new RemoteFilesystem(store, extended);
+        return new RemoteFilesystem(store, extended, admission, remoteOnly);
     }
 
     private static String routeSegmentFromPrefix(String normalizedPrefix) {
@@ -391,9 +553,15 @@ public class RemoteFilesystemSpec {
         return segment.isEmpty() ? "extra" : segment;
     }
 
+    private NamespaceFactory storeNamespace(String agentId) {
+        return storeNamespace(agentId, false);
+    }
+
     private NamespaceFactory storeNamespace(String agentId, boolean sessionScopedAnonymous) {
         IsolationScope scope = isolationScope;
+        boolean byUserSession = remoteOnly && scope == IsolationScope.SESSION;
         String anonymous = anonymousUserId;
+        Predicate<RuntimeContext> admission = runtimeIdentityPredicate();
         return rc -> {
             String uid = rc != null ? rc.getUserId() : null;
             String sid = rc != null ? rc.getSessionId() : null;
@@ -406,6 +574,9 @@ public class RemoteFilesystemSpec {
             return switch (effectiveScope) {
                 case SESSION -> {
                     String effectiveSid = (sid != null && !sid.isBlank()) ? sid : "default";
+                    if (byUserSession && admission.test(rc)) {
+                        yield List.of("agents", agentId, "users", uid, "sessions", effectiveSid);
+                    }
                     yield List.of("agents", agentId, "sessions", effectiveSid);
                 }
                 case USER -> {
@@ -416,6 +587,23 @@ public class RemoteFilesystemSpec {
                 case GLOBAL -> List.of("global");
             };
         };
+    }
+
+    /** Captures the identity requirements for a built filesystem or Harness. */
+    public Predicate<RuntimeContext> runtimeIdentityPredicate() {
+        if (!requiresRuntimeIdentity()) {
+            return context -> true;
+        }
+        String anonymous = anonymousUserId;
+        boolean needsSession = isolationScope == IsolationScope.SESSION;
+        return context ->
+                context != null
+                        && context.getUserId() != null
+                        && !context.getUserId().isBlank()
+                        && !context.getUserId().equals(anonymous)
+                        && (!needsSession
+                                || (context.getSessionId() != null
+                                        && !context.getSessionId().isBlank()));
     }
 
     private static String normalizePrefix(String prefix) {

@@ -356,10 +356,11 @@ public class SkillManageTool implements AgentTool {
         // Telemetry: record provenance so visibility filters / curator can see this skill.
         if (usageStore != null) {
             try {
+                SkillUsageStore usage = usageFor(ctx);
                 if (config.autoPromote()) {
-                    usageStore.markAgentCreated(name, "auto", List.of("prod"));
+                    usage.markAgentCreated(name, "auto", List.of("prod"));
                 } else {
-                    usageStore.markAgentDraft(name, sessionId);
+                    usage.markAgentDraft(name, sessionId);
                 }
             } catch (Exception e) {
                 log.debug("usageStore mark on create({}) failed: {}", name, e.getMessage());
@@ -367,7 +368,8 @@ public class SkillManageTool implements AgentTool {
         }
         String where = config.autoPromote() ? config.mainDir() : config.draftsDir();
         if (auditLog != null) {
-            auditLog.append(
+            SkillAuditLog audit = ctx == null ? auditLog : auditLog.forContext(ctx);
+            audit.append(
                     SkillAuditLog.manageEntry(
                             "agent",
                             name,
@@ -431,7 +433,7 @@ public class SkillManageTool implements AgentTool {
                                 + scan.reportText());
             }
         }
-        bumpPatchSilent(name);
+        bumpPatchSilent(name, ctx);
         return ToolResultBlock.text("Skill '" + name + "' SKILL.md replaced.");
     }
 
@@ -534,7 +536,7 @@ public class SkillManageTool implements AgentTool {
                                 + scan.reportText());
             }
         }
-        bumpPatchSilent(name);
+        bumpPatchSilent(name, ctx);
         // Surface the fuzziness level so the LLM knows when whitespace was normalised — useful
         // for the agent to decide whether to re-verify by reading the file back.
         String levelSuffix =
@@ -597,7 +599,7 @@ public class SkillManageTool implements AgentTool {
                                 + scan.reportText());
             }
         }
-        bumpPatchSilent(name);
+        bumpPatchSilent(name, ctx);
         return ToolResultBlock.text("Wrote " + filePath + " in skill '" + name + "'.");
     }
 
@@ -617,7 +619,7 @@ public class SkillManageTool implements AgentTool {
         if (!ok) {
             return ToolResultBlock.error("Failed to remove " + filePath + ".");
         }
-        bumpPatchSilent(name);
+        bumpPatchSilent(name, ctx);
         return ToolResultBlock.text("Removed " + filePath + " from skill '" + name + "'.");
     }
 
@@ -647,7 +649,7 @@ public class SkillManageTool implements AgentTool {
         }
         if (usageStore != null) {
             try {
-                usageStore.setState(name, SkillUsageRecord.State.ARCHIVED);
+                usageFor(ctx).setState(name, SkillUsageRecord.State.ARCHIVED);
             } catch (Exception e) {
                 log.debug("usageStore setState ARCHIVED({}) failed: {}", name, e.getMessage());
             }
@@ -667,13 +669,17 @@ public class SkillManageTool implements AgentTool {
     //  Helpers
     // ---------------------------------------------------------------------
 
+    private SkillUsageStore usageFor(RuntimeContext ctx) {
+        return ctx == null ? usageStore : usageStore.forContext(ctx);
+    }
+
     /** Best-effort {@code bumpPatch}; never throws into the caller. */
-    private void bumpPatchSilent(String name) {
+    private void bumpPatchSilent(String name, RuntimeContext ctx) {
         if (usageStore == null) {
             return;
         }
         try {
-            usageStore.bumpPatch(name);
+            usageFor(ctx).bumpPatch(name);
         } catch (Exception e) {
             log.debug("usageStore.bumpPatch({}) failed: {}", name, e.getMessage());
         }

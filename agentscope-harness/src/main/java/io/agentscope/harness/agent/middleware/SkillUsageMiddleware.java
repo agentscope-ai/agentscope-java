@@ -20,6 +20,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ActingInput;
+import io.agentscope.core.skill.util.SkillUtil;
 import io.agentscope.harness.agent.skill.curator.SkillUsageStore;
 import java.util.EnumSet;
 import java.util.Map;
@@ -55,9 +56,15 @@ public class SkillUsageMiddleware implements HarnessRuntimeMiddleware {
     private static final Set<String> USE_TOOL_NAMES = Set.of("use_skill");
 
     private final SkillUsageStore usageStore;
+    private final String workspaceSource;
 
     public SkillUsageMiddleware(SkillUsageStore usageStore) {
+        this(usageStore, null);
+    }
+
+    public SkillUsageMiddleware(SkillUsageStore usageStore, String workspaceSource) {
         this.usageStore = java.util.Objects.requireNonNull(usageStore, "usageStore");
+        this.workspaceSource = workspaceSource;
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -74,7 +81,7 @@ public class SkillUsageMiddleware implements HarnessRuntimeMiddleware {
             Function<ActingInput, Flux<AgentEvent>> next) {
         if (input != null && input.toolCalls() != null) {
             for (ToolUseBlock call : input.toolCalls()) {
-                trackInvocation(call);
+                trackInvocation(call, ctx);
             }
         }
         return next.apply(input);
@@ -85,7 +92,7 @@ public class SkillUsageMiddleware implements HarnessRuntimeMiddleware {
      * (or fallback equivalents) and bump the right counter on the store. Failures are swallowed
      * — telemetry must never break the agent loop.
      */
-    private void trackInvocation(ToolUseBlock call) {
+    private void trackInvocation(ToolUseBlock call, RuntimeContext ctx) {
         if (call == null || call.getName() == null) {
             return;
         }
@@ -99,11 +106,19 @@ public class SkillUsageMiddleware implements HarnessRuntimeMiddleware {
         if (skillName == null || skillName.isBlank()) {
             return;
         }
+        if (workspaceSource != null) {
+            String name = SkillUtil.parseSkillName(skillName);
+            if (!skillName.equals(name)
+                    && !skillName.equals(name + SkillUtil.SKILL_ID_SEPARATOR + workspaceSource)) {
+                return;
+            }
+            skillName = name;
+        }
         try {
             if (isView) {
-                usageStore.bumpView(skillName);
+                usageStore.forContext(ctx).bumpView(skillName);
             } else {
-                usageStore.bumpUse(skillName);
+                usageStore.forContext(ctx).bumpUse(skillName);
             }
         } catch (Exception e) {
             log.debug(

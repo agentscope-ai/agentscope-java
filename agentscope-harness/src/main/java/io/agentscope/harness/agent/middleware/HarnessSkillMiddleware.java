@@ -93,6 +93,8 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
     private final SkillRuntime runtime;
     private final Map<AgentSkillRepository, String> sourceNamespaces;
     private final Map<String, RepoBound> frozenSkills;
+    private final Map<AgentSkillRepository, List<AgentSkill>> frozenRepositories;
+    private final AgentSkillRepository scopedWorkspaceRepository;
     private IsolationScope isolationScope;
 
     /**
@@ -173,7 +175,8 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
                 visibilityFilter,
                 stager,
                 shellPathPolicy,
-                false);
+                false,
+                null);
     }
 
     /**
@@ -187,6 +190,28 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
             SkillVisibilityFilter visibilityFilter,
             MarketplaceStager stager,
             ShellPathPolicy shellPathPolicy) {
+        return frozen(
+                repositories,
+                toolkit,
+                builderFilter,
+                visibilityFilter,
+                stager,
+                shellPathPolicy,
+                null);
+    }
+
+    /**
+     * Freezes repositories except for the workspace source that requires a runtime identity.
+     * Its entries are loaded with the current caller and merged in the original priority order.
+     */
+    public static HarnessSkillMiddleware frozen(
+            List<AgentSkillRepository> repositories,
+            Toolkit toolkit,
+            SkillFilter builderFilter,
+            SkillVisibilityFilter visibilityFilter,
+            MarketplaceStager stager,
+            ShellPathPolicy shellPathPolicy,
+            AgentSkillRepository scopedWorkspaceRepository) {
         return new HarnessSkillMiddleware(
                 repositories,
                 toolkit,
@@ -194,7 +219,8 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
                 visibilityFilter,
                 stager,
                 shellPathPolicy,
-                true);
+                true,
+                scopedWorkspaceRepository);
     }
 
     private HarnessSkillMiddleware(
@@ -204,7 +230,8 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
             SkillVisibilityFilter visibilityFilter,
             MarketplaceStager stager,
             ShellPathPolicy shellPathPolicy,
-            boolean freezeRepositories) {
+            boolean freezeRepositories,
+            AgentSkillRepository scopedWorkspaceRepository) {
         this.repositories = repositories != null ? List.copyOf(repositories) : List.of();
         this.builderFilter = builderFilter != null ? builderFilter : SkillFilter.all();
         this.visibilityFilter = visibilityFilter;
@@ -213,11 +240,24 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
                 shellPathPolicy != null ? shellPathPolicy : ShellPathPolicy.noShell();
         this.isolationScope = IsolationScope.USER;
         this.runtime = new SkillRuntime();
+        this.scopedWorkspaceRepository = scopedWorkspaceRepository;
         // Pre-resolve source namespaces once at build time. The compose order is fixed for
         // the lifetime of the middleware, so this is safe and avoids repeated work per call.
         this.sourceNamespaces = MarketplaceStager.resolveSourceNamespaces(this.repositories);
+        if (freezeRepositories && scopedWorkspaceRepository != null) {
+            Map<AgentSkillRepository, List<AgentSkill>> snapshots = new IdentityHashMap<>();
+            for (AgentSkillRepository repo : this.repositories) {
+                if (repo != scopedWorkspaceRepository) {
+                    snapshots.put(
+                            repo, new ArrayList<>(readRepository(repo, RuntimeContext.empty())));
+                }
+            }
+            this.frozenRepositories = Collections.unmodifiableMap(snapshots);
+        } else {
+            this.frozenRepositories = Map.of();
+        }
         this.frozenSkills =
-                freezeRepositories
+                freezeRepositories && scopedWorkspaceRepository == null
                         ? Collections.unmodifiableMap(
                                 new LinkedHashMap<>(mergeRepositories(RuntimeContext.empty())))
                         : null;
@@ -454,31 +494,43 @@ public class HarnessSkillMiddleware implements HarnessRuntimeMiddleware {
      */
     private LinkedHashMap<String, RepoBound> mergeRepositories(RuntimeContext ctx) {
         LinkedHashMap<String, RepoBound> merged = new LinkedHashMap<>(); // keyed by skill name
+        CapabilitySurface surface = ctx != null ? ctx.get(CapabilitySurface.class) : null;
         for (AgentSkillRepository repo : repositories) {
-            List<AgentSkill> skills;
-            try {
-                skills =
-                        repo instanceof RuntimeContextSkillRepository contextRepository
-                                ? contextRepository.getAllSkills(ctx)
-                                : repo.getAllSkills();
-            } catch (Exception e) {
-                log.warn(
-                        "Skill repository {} failed to load: {}",
-                        repo.getClass().getSimpleName(),
-                        e.getMessage());
-                continue;
-            }
+            List<AgentSkill> skills = frozenRepositories.get(repo);
             if (skills == null) {
-                continue;
+                skills = readRepository(repo, ctx);
             }
             for (AgentSkill skill : skills) {
                 if (skill == null || skill.getName() == null) {
+                    continue;
+                }
+                // A live, ungranted override must not hide a granted frozen copy with the
+                // same name. The final capability filter still validates the winner.
+                if (repo == scopedWorkspaceRepository
+                        && surface != null
+                        && !surface.allowsSkill(skill)) {
                     continue;
                 }
                 merged.put(skill.getName(), new RepoBound(skill, repo));
             }
         }
         return merged;
+    }
+
+    private static List<AgentSkill> readRepository(AgentSkillRepository repo, RuntimeContext ctx) {
+        try {
+            List<AgentSkill> skills =
+                    repo instanceof RuntimeContextSkillRepository contextRepository
+                            ? contextRepository.getAllSkills(ctx)
+                            : repo.getAllSkills();
+            return skills == null ? List.of() : skills;
+        } catch (Exception e) {
+            log.warn(
+                    "Skill repository {} failed to load: {}",
+                    repo.getClass().getSimpleName(),
+                    e.getMessage());
+            return List.of();
+        }
     }
 
     private List<RepoBound> applyVisibility(

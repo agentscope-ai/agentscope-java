@@ -22,8 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.coordination.LocalPeriodicGate;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.time.Duration;
 import java.time.Instant;
 import org.junit.jupiter.api.BeforeEach;
@@ -168,6 +171,28 @@ class MemoryFlushMiddlewareTriggerTest {
                 mw.shouldFlushNow(RC_SESSION_2),
                 "session2 must win its own independent slot even though session1 already flushed");
         assertFalse(mw.shouldFlushNow(RC_SESSION_2), "session2 is now throttled");
+    }
+
+    @Test
+    void remoteSessionThrottleDoesNotCoupleTwoUsersWithTheSameSessionId() {
+        var filesystem =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .remoteOnly()
+                        .isolationScope(IsolationScope.SESSION)
+                        .toFilesystem(null, "memory-agent", null);
+        var workspace = new WorkspaceManager(null, filesystem);
+        var throttle =
+                new MemoryFlushMiddleware(
+                        workspace,
+                        null,
+                        MemoryFlushManager.DEFAULT_FLUSH_PROMPT,
+                        MemoryConfig.FlushTrigger.throttled(Duration.ofHours(1)),
+                        IsolationScope.SESSION);
+        var otherUser = RuntimeContext.builder().userId("userB").sessionId("session1").build();
+        assertTrue(throttle.shouldFlushNow(RC_SESSION_1));
+        assertTrue(throttle.shouldFlushNow(otherUser));
+        assertFalse(throttle.shouldFlushNow(RC_SESSION_1));
+        assertFalse(throttle.shouldFlushNow(otherUser));
     }
 
     // ── IsolationScope.AGENT / GLOBAL ────────────────────────────────────────

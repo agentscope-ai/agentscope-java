@@ -113,7 +113,7 @@ public class SkillPromoter {
         }
 
         // 2. Build candidate package and call the gate.
-        SkillCandidate candidate = buildCandidate(draft, scan);
+        SkillCandidate candidate = buildCandidate(draft, scan, effectiveCtx);
         return gate.review(candidate, effectiveCtx)
                 .map(decision -> applyDecision(name, reviewerId, decision, scan, effectiveCtx));
     }
@@ -154,7 +154,7 @@ public class SkillPromoter {
                 if (envs == null || envs.isEmpty()) {
                     envs = List.of("prod");
                 }
-                usageStore.markAgentCreated(name, reviewerId, envs);
+                usageStore.forContext(ctx).markAgentCreated(name, reviewerId, envs);
             } catch (Exception e) {
                 log.warn("Failed to stamp sidecar after promote: {}", e.getMessage());
             }
@@ -168,18 +168,20 @@ public class SkillPromoter {
                                 : List.of("prod"),
                         scan);
         if (auditLog != null) {
-            auditLog.append(
-                    SkillAuditLog.promoteEntry(
-                            approve.reviewerId(),
-                            name,
-                            "Approve",
-                            scan.verdict().name(),
-                            ok.environments()));
+            auditLog.forContext(ctx)
+                    .append(
+                            SkillAuditLog.promoteEntry(
+                                    approve.reviewerId(),
+                                    name,
+                                    "Approve",
+                                    scan.verdict().name(),
+                                    ok.environments()));
         }
         return ok;
     }
 
-    private SkillCandidate buildCandidate(AgentSkill skill, SkillSecurityScanner.ScanResult scan) {
+    private SkillCandidate buildCandidate(
+            AgentSkill skill, SkillSecurityScanner.ScanResult scan, RuntimeContext ctx) {
         List<String> supportPaths = new ArrayList<>();
         List<SkillCandidate.ScriptFilePreview> scripts = new ArrayList<>();
         if (skill.getResources() != null) {
@@ -196,7 +198,9 @@ public class SkillPromoter {
             }
         }
         SkillUsageRecord usage =
-                usageStore != null ? usageStore.get(skill.getName()).orElse(null) : null;
+                usageStore != null
+                        ? usageStore.forContext(ctx).get(skill.getName()).orElse(null)
+                        : null;
         return new SkillCandidate(
                 skill.getName(),
                 skill.getDescription(),

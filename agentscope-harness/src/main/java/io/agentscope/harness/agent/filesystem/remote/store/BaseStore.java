@@ -47,6 +47,9 @@ public interface BaseStore {
         return false;
     }
 
+    /** Checks an address against the backend's storage limits. An empty key checks the namespace. */
+    default void validateAddress(List<String> namespace, String key) {}
+
     /** Preserves historical filesystem mutation order when persisted receipts depend on it. */
     default boolean requiresLegacyFilesystemReplay() {
         return false;
@@ -74,6 +77,29 @@ public interface BaseStore {
      * @param value the data to store
      */
     void put(List<String> namespace, String key, Map<String, Object> value);
+
+    /**
+     * Writes the given keys in iteration order. The default performs individual puts and may
+     * leave earlier writes visible on failure. Stores with transactional writes can override it.
+     */
+    default void putMany(List<String> namespace, Map<String, Map<String, Object>> values) {
+        values.forEach((key, value) -> put(namespace, key, value));
+    }
+
+    /**
+     * Applies an ordinary filesystem move: write the destinations, then retire the supplied
+     * source keys. The default retains the individual store operations and their failure semantics.
+     * A transactional store may return false if it cannot retain every exact destination key;
+     * in that case it must leave the move unapplied.
+     */
+    default boolean moveMany(
+            List<String> namespace,
+            Map<String, Map<String, Object>> targets,
+            List<String> obsoleteKeys) {
+        putMany(namespace, targets);
+        obsoleteKeys.forEach(key -> delete(namespace, key));
+        return true;
+    }
 
     /**
      * Conditional update: stores the item only when the current stored version matches

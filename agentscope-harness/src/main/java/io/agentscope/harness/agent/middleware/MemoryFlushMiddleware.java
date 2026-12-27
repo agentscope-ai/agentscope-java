@@ -104,6 +104,7 @@ public class MemoryFlushMiddleware implements HarnessRuntimeMiddleware {
     private final MemoryConfig.FlushTrigger flushTrigger;
     private final IsolationScope isolationScope;
     private final PeriodicGate periodicGate;
+    private final String boundTimerIdentity;
 
     public MemoryFlushMiddleware(WorkspaceManager workspaceManager, Model model) {
         this(
@@ -151,6 +152,25 @@ public class MemoryFlushMiddleware implements HarnessRuntimeMiddleware {
             MemoryConfig.FlushTrigger flushTrigger,
             IsolationScope isolationScope,
             PeriodicGate periodicGate) {
+        this(
+                workspaceManager,
+                model,
+                flushPrompt,
+                flushTrigger,
+                isolationScope,
+                periodicGate,
+                null);
+    }
+
+    /** A shared child may have a fixed file owner even though it runs on its own Thread. */
+    public MemoryFlushMiddleware(
+            WorkspaceManager workspaceManager,
+            Model model,
+            String flushPrompt,
+            MemoryConfig.FlushTrigger flushTrigger,
+            IsolationScope isolationScope,
+            PeriodicGate periodicGate,
+            RuntimeContext fileOwner) {
         this.workspaceManager = workspaceManager;
         this.model = model;
         this.flushPrompt =
@@ -159,6 +179,10 @@ public class MemoryFlushMiddleware implements HarnessRuntimeMiddleware {
                 flushTrigger != null ? flushTrigger : MemoryConfig.FlushTrigger.always();
         this.isolationScope = isolationScope != null ? isolationScope : IsolationScope.USER;
         this.periodicGate = periodicGate != null ? periodicGate : new LocalPeriodicGate();
+        this.boundTimerIdentity =
+                fileOwner == null
+                        ? null
+                        : timerKeyFor(fileOwner, this.isolationScope, workspaceManager);
     }
 
     /** Narrow declaration: subclasses overriding more hooks must extend this set. */
@@ -397,9 +421,20 @@ public class MemoryFlushMiddleware implements HarnessRuntimeMiddleware {
      * </ul>
      */
     String timerKeyFor(RuntimeContext rc) {
-        return switch (isolationScope) {
-            case USER -> blankToEmpty(rc != null ? rc.getUserId() : null);
-            case SESSION -> blankToEmpty(rc != null ? rc.getSessionId() : null);
+        return boundTimerIdentity != null
+                ? boundTimerIdentity
+                : timerKeyFor(rc, isolationScope, workspaceManager);
+    }
+
+    static String timerKeyFor(RuntimeContext rc, IsolationScope scope, WorkspaceManager workspace) {
+        String userId = blankToEmpty(rc != null ? rc.getUserId() : null);
+        String sessionId = blankToEmpty(rc != null ? rc.getSessionId() : null);
+        return switch (scope) {
+            case USER -> userId;
+            case SESSION ->
+                    workspace != null && workspace.getWorkspace() == null
+                            ? userId.length() + ":" + userId + sessionId
+                            : sessionId;
             case AGENT, GLOBAL -> "";
         };
     }

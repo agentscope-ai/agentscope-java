@@ -33,6 +33,8 @@ import io.agentscope.harness.agent.filesystem.model.FileData;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.sandbox.Sandbox;
@@ -118,7 +120,7 @@ class WorkspaceContextMiddlewareSandboxPromptTest {
                                 List.of(FileInfo.ofFile("knowledge/actions.md", 64, ""))));
         try (WorkspaceManager wm = new WorkspaceManager(workspace, fs)) {
             RuntimeContext rc = RuntimeContext.empty();
-            String knowledgeFileEntry = "- " + Path.of("knowledge", "actions.md");
+            String knowledgeFileEntry = "- knowledge/actions.md";
             String prompt =
                     WorkspacePromptTestSupport.render(
                             new WorkspaceContextMiddleware(wm, 1), rc, "BASE\n");
@@ -132,6 +134,60 @@ class WorkspaceContextMiddlewareSandboxPromptTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"knowledge/actions.md", "knowledge\\actions.md"})
+    void remoteKnowledgeCatalogUsesPortablePaths(String backendPath) {
+        var filesystem = mockSandboxFilesystem();
+        when(filesystem.glob(any(), anyString(), anyString()))
+                .thenReturn(GlobResult.success(List.of(FileInfo.ofFile(backendPath, 64, ""))));
+        try (WorkspaceManager wm = new WorkspaceManager(null, filesystem)) {
+            RuntimeContext rc = RuntimeContext.empty();
+
+            WorkspacePromptTestSupport.render(new WorkspaceContextMiddleware(wm), rc, "BASE\n");
+
+            assertTrue(knowledgeContent(rc).contains("- knowledge/actions.md"));
+            assertFalse(knowledgeContent(rc).contains("knowledge\\actions.md"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void remoteKnowledgeCatalogPreservesStorageKeys(
+            boolean hostWorkspace, @TempDir Path workspace) {
+        RuntimeContext rc = RuntimeContext.empty();
+        var remote = new RemoteFilesystem(new InMemoryStore(), List.of("knowledge"));
+        String key = "knowledge/team//runbook:api.md ";
+        assertTrue(remote.write(rc, key, "reference").isSuccess());
+
+        try (WorkspaceManager wm = new WorkspaceManager(hostWorkspace ? workspace : null, remote)) {
+            WorkspacePromptTestSupport.render(new WorkspaceContextMiddleware(wm), rc, "BASE\n");
+            String listed =
+                    knowledgeContent(rc)
+                            .lines()
+                            .filter(line -> line.startsWith("- "))
+                            .findFirst()
+                            .orElseThrow()
+                            .substring(2);
+            assertTrue(key.equals(listed), () -> "Unexpected path: " + listed);
+            assertTrue(remote.read(rc, listed, 0, 10).isSuccess());
+        }
+    }
+
+    @Test
+    void legacyKnowledgeCatalogKeepsTheRecordedPathSpelling() {
+        var filesystem = mockSandboxFilesystem();
+        when(filesystem.requiresLegacyFilesystemReplay()).thenReturn(true);
+        when(filesystem.glob(any(), anyString(), anyString()))
+                .thenReturn(
+                        GlobResult.success(
+                                List.of(FileInfo.ofFile("/knowledge/team//actions.md", 64, ""))));
+        try (WorkspaceManager wm = new WorkspaceManager(null, filesystem)) {
+            RuntimeContext rc = RuntimeContext.empty();
+            WorkspacePromptTestSupport.render(new WorkspaceContextMiddleware(wm), rc, "BASE\n");
+            assertTrue(knowledgeContent(rc).contains("- knowledge/team/actions.md\n"));
+        }
+    }
+
     @Test
     void hostKnowledgeFallbackUsesTheSameCatalog(@TempDir Path workspace) throws Exception {
         Files.createDirectories(workspace.resolve("knowledge"));
@@ -139,7 +195,7 @@ class WorkspaceContextMiddlewareSandboxPromptTest {
         Files.writeString(workspace.resolve("knowledge/actions.md"), "Action details");
         try (WorkspaceManager wm = new WorkspaceManager(workspace, mockSandboxFilesystem())) {
             RuntimeContext rc = RuntimeContext.empty();
-            String knowledgeFileEntry = "- " + Path.of("knowledge", "actions.md");
+            String knowledgeFileEntry = "- knowledge/actions.md";
             String prompt =
                     WorkspacePromptTestSupport.render(
                             new WorkspaceContextMiddleware(wm), rc, "BASE\n");

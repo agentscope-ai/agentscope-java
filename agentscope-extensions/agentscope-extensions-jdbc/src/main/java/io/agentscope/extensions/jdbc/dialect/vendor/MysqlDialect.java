@@ -66,7 +66,7 @@ public class MysqlDialect extends AbstractJdbcDialect {
     public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
         return new BoundSql(
                 "SELECT "
-                        + utf8Projection("item_key")
+                        + storeKeyProjection()
                         + " FROM "
                         + storeTableName()
                         + " WHERE namespace_path = "
@@ -81,6 +81,11 @@ public class MysqlDialect extends AbstractJdbcDialect {
                 utf8Bytes(likePattern(keyPrefix)),
                 limit,
                 offset);
+    }
+
+    @Override
+    public String storeKeyProjection() {
+        return utf8Projection("item_key");
     }
 
     @Override

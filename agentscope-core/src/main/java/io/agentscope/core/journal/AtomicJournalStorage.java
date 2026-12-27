@@ -38,6 +38,9 @@ public interface AtomicJournalStorage {
 
     Value read(String path);
 
+    /** Rejects a write address that the configured storage cannot represent. */
+    default void validateWriteAddress(String path) {}
+
     /** Reads several objects in one round-trip when the backend can; entries for paths that do
      * not exist are simply absent from the result. The default falls back to per-path reads.
      * Backends whose per-read cost is dominated by connection setup (SQLite over JDBC, for
