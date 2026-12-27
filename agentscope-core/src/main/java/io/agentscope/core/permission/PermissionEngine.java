@@ -165,12 +165,7 @@ public final class PermissionEngine {
                             if (toolDecision.getBehavior() == PermissionBehavior.ALLOW) {
                                 return Mono.just(toolDecision);
                             }
-                            if (toolDecision.getBehavior() == PermissionBehavior.ASK
-                                    && toolDecision.getDecisionReason() != null
-                                    && toolDecision
-                                            .getDecisionReason()
-                                            .toLowerCase(Locale.ROOT)
-                                            .contains("safety")) {
+                            if (toolDecision.getBehavior() == PermissionBehavior.ASK) {
                                 return Mono.just(
                                         toolDecision.withSuggestedRules(
                                                 tool.generateSuggestions(input)));
