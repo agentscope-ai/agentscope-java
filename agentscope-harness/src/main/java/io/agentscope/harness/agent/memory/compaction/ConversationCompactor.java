@@ -32,6 +32,7 @@ import io.agentscope.core.model.FinishReasons;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.context.ContextBudgetExceededException;
 import io.agentscope.harness.agent.context.ContextModelCalls;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
 import io.agentscope.harness.agent.memory.compaction.CompactContextTool.Batch;
@@ -47,6 +48,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -61,7 +63,7 @@ import reactor.core.publisher.Mono;
  *       pairs, and carry the latest user input forward verbatim.</li>
  *   <li><b>Memory flush</b> (optional) — extract long-term memories from the prefix via
  *       {@link MemoryFlushManager#flushMemories}</li>
- *   <li><b>Summarize</b> — one LLM call to distill the prefix into a structured summary</li>
+ *   <li><b>Summarize</b> — distill the prefix into a structured summary, in batches when needed</li>
  *   <li><b>Rebuild</b> — return {@code [summaryUserMsg] + preservedTail}</li>
  * </ol>
  *
@@ -99,12 +101,16 @@ public class ConversationCompactor {
     private final MemoryFlushManager flushManager;
     private final ToLongFunction<List<Msg>> tokenCounter;
     private final ToLongFunction<Msg> toolResultTokenCounter;
+    private final Function<List<Msg>, Mono<Boolean>> archivedHistory;
 
     public ConversationCompactor(Model model, MemoryFlushManager flushManager) {
         this(
                 model,
                 flushManager,
-                TokenCounterUtil::calculateToken,
+                withTailLowerBound(
+                        TokenCounterUtil::calculateToken,
+                        message -> TokenCounterUtil.calculateToken(List.of(message)),
+                        0),
                 message -> TokenCounterUtil.calculateToken(List.of(message)));
     }
 
@@ -122,10 +128,21 @@ public class ConversationCompactor {
             MemoryFlushManager flushManager,
             ToLongFunction<List<Msg>> tokenCounter,
             ToLongFunction<Msg> toolResultTokenCounter) {
+        this(model, flushManager, tokenCounter, toolResultTokenCounter, null);
+    }
+
+    /** Enables truncation fallback when the removed history can be read from the session log. */
+    public ConversationCompactor(
+            Model model,
+            MemoryFlushManager flushManager,
+            ToLongFunction<List<Msg>> tokenCounter,
+            ToLongFunction<Msg> toolResultTokenCounter,
+            Function<List<Msg>, Mono<Boolean>> archivedHistory) {
         this.model = model;
         this.flushManager = flushManager;
         this.tokenCounter = tokenCounter;
         this.toolResultTokenCounter = toolResultTokenCounter;
+        this.archivedHistory = archivedHistory;
     }
 
     // -------------------------------------------------------------------------
@@ -139,7 +156,8 @@ public class ConversationCompactor {
      * separate system messages before invoking this method and re-prepend them after.
      *
      * @param conversationMessages non-SYSTEM messages (USER / ASSISTANT / TOOL)
-     * @param config               compaction configuration
+     * @param config               compaction configuration; a dynamic trigger is resolved against
+     *                             the standalone budget when the caller has not resolved it
      * @param agentId              agent identifier used for the session history reference
      * @param sessionId            session identifier used for the session history reference
      * @return {@code Optional.empty()} when the conversation is unchanged; otherwise a
@@ -164,15 +182,17 @@ public class ConversationCompactor {
             String agentId,
             String sessionId,
             Batch batch) {
+        CompactionConfig effective =
+                config.resolveForStandalone(model == null ? 0 : model.getContextWindowSize());
         if (!batch.proactive) {
-            return compactRecorded(rc, conversationMessages, config, agentId, sessionId, batch);
+            return compactRecorded(rc, conversationMessages, effective, agentId, sessionId, batch);
         }
         return Mono.defer(
                         () ->
                                 compactRecorded(
                                         rc,
                                         conversationMessages,
-                                        config.requested(),
+                                        effective,
                                         agentId,
                                         sessionId,
                                         batch))
@@ -199,7 +219,8 @@ public class ConversationCompactor {
         boolean triggered =
                 conversationMessages != null
                         && !conversationMessages.isEmpty()
-                        && shouldCompact(conversationMessages, beforeTokenCount, config);
+                        && shouldCompact(
+                                conversationMessages, beforeTokenCount, config, batch.proactive);
         if (recorder == null || !triggered)
             return compactCandidate(rc, conversationMessages, config, agentId, sessionId, batch);
         String id = UUID.randomUUID().toString();
@@ -294,7 +315,8 @@ public class ConversationCompactor {
                 && shouldCompact(
                         conversationMessages,
                         tokenCounter.applyAsLong(conversationMessages),
-                        config)) {
+                        config,
+                        batch.proactive)) {
             return Mono.defer(
                             () ->
                                     config.getStrategy()
@@ -304,7 +326,8 @@ public class ConversationCompactor {
                                                             conversationMessages,
                                                             agentId,
                                                             sessionId,
-                                                            config.getTriggerTokens())))
+                                                            config.triggerTokensFor(
+                                                                    batch.proactive))))
                     .switchIfEmpty(
                             Mono.error(
                                     new IllegalStateException(
@@ -353,14 +376,14 @@ public class ConversationCompactor {
                         config.getPruneConfig());
 
         long totalTokens = tokenCounter.applyAsLong(messages);
-        if (!shouldCompact(messages, totalTokens, config)) {
+        if (!shouldCompact(messages, totalTokens, config, batch.proactive)) {
             return Mono.just(
                     notLongEnough(
                             messages,
                             conversationMessages,
                             batch,
                             totalTokens,
-                            config.getTriggerTokens()));
+                            config.triggerTokensFor(batch.proactive)));
         }
 
         int cutoff = determineCutoffIndex(messages, totalTokens, config);
@@ -373,7 +396,7 @@ public class ConversationCompactor {
                             conversationMessages,
                             batch,
                             totalTokens,
-                            config.getTriggerTokens()));
+                            config.triggerTokensFor(batch.proactive)));
         }
 
         // Keep prior summaries in the summarization input so each compaction builds on the
@@ -386,7 +409,7 @@ public class ConversationCompactor {
                             conversationMessages,
                             batch,
                             totalTokens,
-                            config.getTriggerTokens()));
+                            config.triggerTokensFor(batch.proactive)));
         }
         List<Msg> summaryInput = partition.summaryInput();
         List<Msg> replacedPrefix = partition.replacedPrefix();
@@ -437,18 +460,31 @@ public class ConversationCompactor {
                                 + JsonUtils.getJsonCodec().toJson(rc.getThreadId())
                                 + ")";
 
-        // Step 4: LLM summarization of prior summaries plus the newly compacted prefix. Only a
-        // complete summary whose full candidate actually shrinks the conversation may replace
-        // history; anything else keeps the lightweight reductions alone.
+        // 主动请求可以提前生成摘要，但不能提前触发历史截断。
+        String fallbackReference =
+                !batch.proactive || shouldCompact(messages, totalTokens, config, false)
+                        ? historyReference
+                        : null;
+        Mono<Optional<String>> summaryStep = summarizePrefix(summaryInput, config);
+        if (archivedHistory != null && fallbackReference != null) {
+            summaryStep =
+                    summaryStep.onErrorResume(
+                            ContextBudgetExceededException.class,
+                            error -> Mono.just(Optional.empty()));
+        }
         return flushStep
-                .then(summarizePrefix(summaryInput, config))
-                .map(
+                .then(summaryStep)
+                .flatMap(
                         summary -> {
                             if (summary.isEmpty()) {
-                                log.info(
-                                        "Compaction kept lightweight reductions without a summary");
-                                return lightweightResult(
-                                        messages, conversationMessages, batch, "failed");
+                                return withoutSummary(
+                                        messages,
+                                        conversationMessages,
+                                        replacedPrefix,
+                                        tail,
+                                        fallbackReference,
+                                        totalTokens,
+                                        batch);
                             }
                             Map<String, Object> summaryMetadata = new LinkedHashMap<>();
                             summaryMetadata.put("context.summary_version", 1);
@@ -475,15 +511,20 @@ public class ConversationCompactor {
                                 compacted =
                                         batch.compressed(compacted, conversationMessages.size());
                             long candidateTokens = tokenCounter.applyAsLong(compacted);
-                            long currentTokens = tokenCounter.applyAsLong(messages);
-                            if (candidateTokens >= currentTokens) {
+                            if (candidateTokens >= totalTokens) {
                                 log.warn(
                                         "Rejected summary candidate: {} tokens is not smaller than"
                                                 + " the current {} tokens",
                                         candidateTokens,
-                                        currentTokens);
-                                return lightweightResult(
-                                        messages, conversationMessages, batch, "failed");
+                                        totalTokens);
+                                return withoutSummary(
+                                        messages,
+                                        conversationMessages,
+                                        replacedPrefix,
+                                        tail,
+                                        fallbackReference,
+                                        totalTokens,
+                                        batch);
                             }
                             log.info(
                                     "Compaction complete: {} msgs → 1"
@@ -492,7 +533,66 @@ public class ConversationCompactor {
                                     messages.size(),
                                     tail.size(),
                                     compacted.size());
-                            return Optional.of(compacted);
+                            return Mono.just(Optional.of(compacted));
+                        });
+    }
+
+    private Mono<Optional<List<Msg>>> withoutSummary(
+            List<Msg> messages,
+            List<Msg> original,
+            List<Msg> prefix,
+            List<Msg> tail,
+            String historyReference,
+            long totalTokens,
+            Batch batch) {
+        Optional<List<Msg>> lightweight = lightweightResult(messages, original, batch, "failed");
+        if (archivedHistory == null || historyReference == null) {
+            return Mono.just(lightweight);
+        }
+        int retainedSummaryIndex = -1;
+        for (int i = prefix.size() - 1; i >= 0; i--) {
+            if (SUMMARY_MSG_NAME.equals(prefix.get(i).getName())) {
+                retainedSummaryIndex = i;
+                break;
+            }
+        }
+        List<Msg> removed = new ArrayList<>(prefix.size());
+        for (int i = 0; i < prefix.size(); i++) {
+            if (i != retainedSummaryIndex) {
+                removed.add(prefix.get(i));
+            }
+        }
+        if (removed.isEmpty()) {
+            return Mono.just(lightweight);
+        }
+        List<Msg> truncated = new ArrayList<>();
+        if (retainedSummaryIndex >= 0) {
+            truncated.add(prefix.get(retainedSummaryIndex));
+        }
+        truncated.add(
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .metadata(Map.of(Msg.METADATA_SYNTHETIC, true))
+                        .textContent(
+                                "Earlier conversation messages were removed from the working"
+                                        + " context because summarization did not complete."
+                                        + " Retrieve their contents with "
+                                        + historyReference
+                                        + ".")
+                        .build());
+        truncated.addAll(batch.proactive ? batch.finish(tail, "failed") : tail);
+        if (tokenCounter.applyAsLong(truncated) >= totalTokens) {
+            return Mono.just(lightweight);
+        }
+        return archivedHistory
+                .apply(removed)
+                .map(
+                        archived -> {
+                            if (!archived) return lightweight;
+                            log.info(
+                                    "Compaction retained the recent tail after summarization"
+                                            + " failed");
+                            return Optional.of(truncated);
                         });
     }
 
@@ -521,7 +621,7 @@ public class ConversationCompactor {
     // -------------------------------------------------------------------------
 
     private static boolean shouldCompact(
-            List<Msg> messages, long totalTokens, CompactionConfig config) {
+            List<Msg> messages, long totalTokens, CompactionConfig config, boolean proactive) {
         if (config.getTriggerMessages() > 0 && messages.size() >= config.getTriggerMessages()) {
             log.debug(
                     "Compaction trigger: message count {} >= {}",
@@ -529,11 +629,9 @@ public class ConversationCompactor {
                     config.getTriggerMessages());
             return true;
         }
-        if (config.getTriggerTokens() > 0 && totalTokens >= config.getTriggerTokens()) {
-            log.debug(
-                    "Compaction trigger: token count {} >= {}",
-                    totalTokens,
-                    config.getTriggerTokens());
+        int trigger = config.triggerTokensFor(proactive);
+        if (trigger > 0 && totalTokens >= trigger) {
+            log.debug("Compaction trigger: token count {} >= {}", totalTokens, trigger);
             return true;
         }
         return false;
@@ -542,6 +640,37 @@ public class ConversationCompactor {
     // -------------------------------------------------------------------------
     // Cutoff / partition logic
     // -------------------------------------------------------------------------
+
+    /**
+     * Augments a conversation counter with a safe lower bound for its retained suffixes. The
+     * sum of the per-message minimums, less the fixed credit, must be at most the full candidate
+     * estimate. Full candidate estimates still decide which suffix fits.
+     */
+    public static ToLongFunction<List<Msg>> withTailLowerBound(
+            ToLongFunction<List<Msg>> estimate, ToLongFunction<Msg> minimum, long fixedCredit) {
+        return new BoundedTokenCounter(estimate, minimum, fixedCredit);
+    }
+
+    private record BoundedTokenCounter(
+            ToLongFunction<List<Msg>> estimate, ToLongFunction<Msg> minimum, long fixedCredit)
+            implements ToLongFunction<List<Msg>> {
+        @Override
+        public long applyAsLong(List<Msg> messages) {
+            return estimate.applyAsLong(messages);
+        }
+
+        int firstPossibleTail(List<Msg> messages, int keepTokens) {
+            long remaining = keepTokens + Math.min(fixedCredit, Long.MAX_VALUE - keepTokens);
+            var suffix = messages.listIterator(messages.size());
+            while (suffix.previousIndex() > 0) {
+                int cutoff = suffix.nextIndex();
+                if ((remaining -= minimum.applyAsLong(suffix.previous())) < 0) {
+                    return cutoff;
+                }
+            }
+            return 1;
+        }
+    }
 
     /**
      * Determines the cutoff index separating the prefix-to-summarize from the tail-to-keep.
@@ -573,8 +702,13 @@ public class ConversationCompactor {
         if (totalTokens <= keepTokens) {
             return 0;
         }
-        // Dropping a task receipt can expand its state projection; suffix costs need not decrease.
-        for (int index = 1; index < messages.size(); index++) {
+        // Dropping todo_write receipts can expand task projections, so remaining candidates still
+        // require full measurement in order.
+        int start =
+                tokenCounter instanceof BoundedTokenCounter bounded
+                        ? bounded.firstPossibleTail(messages, keepTokens)
+                        : 1;
+        for (int index = start; index < messages.size(); index++) {
             if (tokenCounter.applyAsLong(messages.subList(index, messages.size())) <= keepTokens) {
                 return index;
             }
@@ -741,11 +875,18 @@ public class ConversationCompactor {
      * rather than an error, so already-successful lightweight reductions still apply.
      */
     private Mono<Optional<String>> summarizePrefix(List<Msg> prefix, CompactionConfig config) {
-        String formatted = formatMessagesForSummary(prefix);
-        if (formatted.isBlank()) {
+        List<String> parts = renderSummaryMessages(prefix);
+        if (parts.isEmpty()) {
             return Mono.just(Optional.of("No previous conversation history."));
         }
-        String prompt = config.getSummaryPrompt().replace("{messages}", formatted);
+
+        return Mono.defer(() -> summarizeBatch(parts, "", config.getSummaryPrompt()));
+    }
+
+    private Mono<Optional<String>> summarizeBatch(
+            List<String> parts, String prior, String template) {
+        String formatted = prior + String.join("\n\n", parts);
+        String prompt = template.replace("{messages}", formatted);
 
         List<Msg> summarizationInput =
                 List.of(
@@ -761,7 +902,57 @@ public class ConversationCompactor {
                             collection.accept(resp);
                             return collection;
                         })
-                .map(SummaryCollection::toValidatedSummary);
+                .map(SummaryCollection::toValidatedSummary)
+                .onErrorResume(
+                        ContextBudgetExceededException.class,
+                        error -> {
+                            if (parts.size() > 1) {
+                                int split = parts.size() / 2;
+                                return summarizeInOrder(
+                                        parts.subList(0, split),
+                                        parts.subList(split, parts.size()),
+                                        prior,
+                                        template);
+                            }
+                            if (parts.isEmpty() || !template.contains("{messages}")) {
+                                return Mono.error(error);
+                            }
+                            String part = parts.get(0);
+                            int labelEnd = part.indexOf(": ");
+                            if (labelEnd < 0) {
+                                return Mono.error(error);
+                            }
+                            int heading = labelEnd + 2;
+                            int split = heading + (part.length() - heading) / 2;
+                            if (split > heading && Character.isLowSurrogate(part.charAt(split))) {
+                                split--;
+                            }
+                            String rest =
+                                    part.substring(0, heading)
+                                            + "[continued] "
+                                            + part.substring(split);
+                            if (split <= heading || rest.length() >= part.length()) {
+                                return Mono.error(error);
+                            }
+                            return summarizeInOrder(
+                                    List.of(part.substring(0, split)),
+                                    List.of(rest),
+                                    prior,
+                                    template);
+                        });
+    }
+
+    private Mono<Optional<String>> summarizeInOrder(
+            List<String> first, List<String> rest, String prior, String template) {
+        return summarizeBatch(first, prior, template)
+                .flatMap(
+                        summary -> {
+                            if (summary.isEmpty()) return Mono.just(summary);
+                            String carried =
+                                    escapeTranscriptLabels("PriorSummary: " + summary.get())
+                                            + "\n\n";
+                            return summarizeBatch(rest, carried, template);
+                        });
     }
 
     /** Accumulates one summary call's streamed output together with its terminal state. */
@@ -822,12 +1013,16 @@ public class ConversationCompactor {
      * boundary.
      */
     static String formatMessagesForSummary(List<Msg> messages) {
+        return String.join("\n\n", renderSummaryMessages(messages));
+    }
+
+    private static List<String> renderSummaryMessages(List<Msg> messages) {
         return messages.stream()
                 .filter(m -> m.getRole() != null && m.getRole() != MsgRole.SYSTEM)
                 .filter(message -> !excludedFromCompactionModelInput(message))
                 .map(ConversationCompactor::renderMessageForSummary)
                 .filter(s -> !s.isBlank())
-                .collect(Collectors.joining("\n\n"));
+                .toList();
     }
 
     private static boolean excludedFromCompactionModelInput(Msg message) {
@@ -885,10 +1080,12 @@ public class ConversationCompactor {
         }
         // Escape label-like line starts inside the body (the message's own leading label is
         // excluded by the \A lookahead) so quoted labels cannot masquerade as message boundaries.
-        return sb.toString()
-                .strip()
-                .replaceAll(
-                        "(?m)^(?!\\A)(Human|AI|Tool|PriorSummary|FrameworkMessage):", "\\\\$1:");
+        return escapeTranscriptLabels(sb.toString().strip());
+    }
+
+    private static String escapeTranscriptLabels(String text) {
+        return text.replaceAll(
+                "(?m)^(?!\\A)(Human|AI|Tool|PriorSummary|FrameworkMessage):", "\\\\$1:");
     }
 
     /** Keep every argument name and short value; abbreviate large values individually. */

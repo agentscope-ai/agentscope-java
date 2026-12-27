@@ -535,10 +535,16 @@ public class HarnessCompactContextTest {
 
     @Test
     void automaticMessageThresholdStillAppliesToPendingBatch() {
-        requestAt(128000, 80000, 47, true);
+        requestAt(128000, 80000, 47, false, null);
+        requestAt(128000, 80000, 47, true, 50);
     }
 
     private String requestAt(int window, int trigger, int count, boolean compressed) {
+        return requestAt(window, trigger, count, compressed, 50);
+    }
+
+    private String requestAt(
+            int window, int trigger, int count, boolean compressed, Integer triggerMessages) {
         var model =
                 new Script() {
                     @Override
@@ -555,13 +561,14 @@ public class HarnessCompactContextTest {
             history.add(
                     message(i % 2 == 0 ? MsgRole.ASSISTANT : MsgRole.USER, "data ".repeat(128)));
         }
+        var config = CompactionConfig.builder();
+        if (triggerMessages != null) config.triggerMessages(triggerMessages);
         try (var agent =
                 builder(model)
                         .toolkit(toolkit)
                         .disableMemoryHooks()
                         .compaction(
-                                CompactionConfig.builder()
-                                        .model(auxiliary)
+                                config.model(auxiliary)
                                         .triggerTokens(trigger)
                                         .keepTokens(0)
                                         .keepMessages(1)
@@ -569,13 +576,62 @@ public class HarnessCompactContextTest {
                                         .enableCompactContext(0.2)
                                         .build())
                         .build()) {
-            var ctx = RuntimeContext.builder().sessionId("tokens-" + trigger).build();
+            var ctx =
+                    RuntimeContext.builder()
+                            .sessionId("tokens-" + trigger + "-" + triggerMessages)
+                            .build();
             agent.call(history, ctx).block(Duration.ofSeconds(20));
             assertEquals(2, model.inputs.size());
             String receipt = output(model.inputs.get(1), "compact");
             assertEquals(compressed ? 1 : 0, auxiliary.inputs.size(), receipt);
             assertEquals(compressed, receipt.startsWith("compressed"), receipt);
             return receipt;
+        }
+    }
+
+    @Test
+    void failedRequestAtAutomaticThresholdRetainsBatchAndReadableHistory() {
+        var model = new Script();
+        var auxiliary = new Script();
+        auxiliary.response = "invalid";
+        var toolkit = new Toolkit();
+        toolkit.registerTool(this);
+        var ctx = RuntimeContext.builder().sessionId("fallback").build();
+        var earlier = message(MsgRole.USER, "large history ".repeat(500));
+        try (var agent =
+                builder(model)
+                        .toolkit(toolkit)
+                        .journalEnabled(true)
+                        .memory(
+                                MemoryConfig.builder()
+                                        .flushTrigger(MemoryConfig.FlushTrigger.never())
+                                        .build())
+                        .compaction(
+                                CompactionConfig.builder()
+                                        .model(auxiliary)
+                                        .triggerMessages(5)
+                                        .triggerTokens(100000)
+                                        .keepTokens(0)
+                                        .keepMessages(1)
+                                        .enableCompactContext(0.2)
+                                        .build())
+                        .build()) {
+            agent.call(
+                            List.of(
+                                    earlier,
+                                    message(MsgRole.ASSISTANT, "previous answer"),
+                                    message(MsgRole.USER, "continue")),
+                            ctx)
+                    .block(Duration.ofSeconds(20));
+            var saved = ThreadCheckpoints.exportState(agent.threadJournal(ctx)).getContext();
+            assertEquals(2, auxiliary.inputs.size());
+            assertTrue(saved.get(0).getTextContent().contains("thread_history("));
+            assertEquals("failed", output(saved, "compact"));
+            assertEquals("sibling result", output(saved, "sibling"));
+            assertEquals(results(saved), results(model.inputs.get(1)));
+            var raw = ThreadHistory.transcript(agent.threadJournal(ctx)).messages();
+            assertTrue(raw.stream().anyMatch(m -> m.getId().equals(earlier.getId())));
+            assertEquals("pending: compact_context", output(raw, "compact"));
         }
     }
 
