@@ -41,6 +41,8 @@ tools/managed-native.sh cli workspace revisions
 
 The YAML header of `SKILL.md` needs `name: review` and `description`. Newly added MCP servers request approval on each call by default. Configure managed command and file access separately in the workspace sandbox permissions.
 
+Moving or deleting a private Agent’s text file or directory updates the paths used for the next publication. Existing published versions keep their files. Binary uploads stay on the replica that received them.
+
 Replace `REVISION` with the published revision. Check the agent's tools and verify the release in a new session. Return to the previous session to see that its binding is unchanged.
 
 ```bash

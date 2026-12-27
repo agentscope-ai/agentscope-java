@@ -419,6 +419,9 @@ func (s *Server) wsWriteFile(c *gin.Context) {
 	disk := s.workspaceDiskRoot(owner, id)
 	err := s.writeDraftFile(c.Request.Context(), owner, scopeTypeWorkspace, id, req.Path, req.Content, disk, revision, req.CreateOnly)
 	switch {
+	case errors.Is(err, errWorkspaceFileConflict):
+		writeErr(c, http.StatusConflict, err.Error())
+		return
 	case errors.Is(err, errSubagentExists), errors.Is(err, errSubagentChanged):
 		writeErr(c, http.StatusConflict, "Workspace file changed. Reload the file before saving.")
 		return

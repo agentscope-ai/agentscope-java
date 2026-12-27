@@ -41,6 +41,8 @@ tools/managed-native.sh cli workspace revisions
 
 `SKILL.md` 的 YAML 头需要 `name: review` 和 `description`。新增 MCP 服务默认每次调用前询问用户。托管环境中的命令和文件权限可在工作区的沙箱工具权限中单独设置。
 
+移动或删除私有 Agent 的文本文件或目录后，下一次发布会使用更新后的路径。已发布版本保留原文件。二进制附件只保存在接收上传的副本上。
+
 用发布结果中的版本号替换 `REVISION`。检查 Agent 的工具列表，在新会话中验证此次发布。回到原会话，已绑定的版本应保持不变。
 
 ```bash

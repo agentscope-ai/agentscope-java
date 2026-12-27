@@ -39,29 +39,17 @@ func (s *Server) putWorkspaceFile(ctx context.Context, owner, scopeType, scopeID
 	if err != nil || rel == "" {
 		return errPathTraversal
 	}
-	now := nowMillis()
-	_, err = s.db.Pool.Exec(ctx,
-		`INSERT INTO workspace_files (owner_id, scope_type, scope_id, path, content, updated_at)
-		 VALUES ($1,$2,$3,$4,$5,$6)
-		 ON CONFLICT (owner_id, scope_type, scope_id, path)
-		 DO UPDATE SET content=EXCLUDED.content, updated_at=EXCLUDED.updated_at`,
-		owner, scopeType, scopeID, rel, content, now)
-	if err != nil {
-		return err
-	}
 	if diskRoot != "" {
-		full, jerr := joinWorkspace(diskRoot, rel)
-		if jerr != nil {
-			return jerr
-		}
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-			return err
-		}
+		return s.mutateDraftFileWithHead(ctx, owner, scopeType, scopeID, rel, diskRoot, "", false, func(tx pgx.Tx, _ *string) (*string, error) {
+			return &content, saveDraftRow(ctx, tx, owner, scopeType, scopeID, rel, content, false)
+		})
 	}
-	return nil
+	return pgx.BeginFunc(ctx, s.db.Pool, func(tx pgx.Tx) error {
+		if err := lockWorkspaceFilePath(ctx, tx, owner, scopeType, scopeID, rel); err != nil {
+			return err
+		}
+		return saveDraftRow(ctx, tx, owner, scopeType, scopeID, rel, content, false)
+	})
 }
 
 func (s *Server) getWorkspaceFile(ctx context.Context, owner, scopeType, scopeID, relPath string) (string, bool, error) {
@@ -134,10 +122,13 @@ func stageDraftMirror(full string, content *string) (string, error) {
 type draftFileMutation func(pgx.Tx, *string) (*string, error)
 
 func (s *Server) mutateDraftFile(ctx context.Context, owner, scopeType, scopeID, path, disk, expectedRevision string, mutate draftFileMutation) error {
-	key := mustJSON([]string{owner, scopeType, scopeID, path})
+	return s.mutateDraftFileWithHead(ctx, owner, scopeType, scopeID, path, disk, expectedRevision, true, mutate)
+}
+
+func (s *Server) mutateDraftFileWithHead(ctx context.Context, owner, scopeType, scopeID, path, disk, expectedRevision string, advanceHead bool, mutate draftFileMutation) error {
 	locked := func(ctx context.Context, fn func(pgx.Tx, *string) error) error {
 		return pgx.BeginFunc(ctx, s.db.Pool, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", key); err != nil {
+			if err := lockWorkspaceFilePath(ctx, tx, owner, scopeType, scopeID, path); err != nil {
 				return err
 			}
 			var live *string
@@ -162,18 +153,23 @@ func (s *Server) mutateDraftFile(ctx context.Context, owner, scopeType, scopeID,
 		}
 		// Stage while holding only the file lock. Slow local I/O must not hold
 		// the shared workspace head row needed by unrelated draft edits.
-		staged, err = stageDraftMirror(full, next)
+		stageAt := full
+		if next != nil {
+			// Stage in the nearest existing directory. A rejected transaction
+			// must not create empty parents visible through the Agent file tree.
+			for parent := filepath.Dir(stageAt); parent != stageAt; parent = filepath.Dir(stageAt) {
+				if _, statErr := os.Stat(parent); !errors.Is(statErr, os.ErrNotExist) {
+					break
+				}
+				stageAt = parent
+			}
+		}
+		staged, err = stageDraftMirror(stageAt, next)
 		if err != nil {
 			return err
 		}
-		if scopeType == scopeTypeWorkspace {
-			tag, err := tx.Exec(ctx, `UPDATE workspaces SET head_version=head_version+1,updated_at=$1 WHERE owner_id=$2 AND workspace_id=$3`, nowMillis(), owner, scopeID)
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() == 0 {
-				return pgx.ErrNoRows
-			}
+		if advanceHead && scopeType == scopeTypeWorkspace {
+			return advanceWorkspaceDraftHead(ctx, tx, owner, scopeID)
 		}
 		return nil
 	})
@@ -192,6 +188,9 @@ func (s *Server) mutateDraftFile(ctx context.Context, owner, scopeType, scopeID,
 			return nil
 		}
 		if next != nil {
+			if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+				return err
+			}
 			return os.Rename(staged, full)
 		}
 		err := os.Remove(full)
@@ -206,7 +205,20 @@ func (s *Server) mutateDraftFile(ctx context.Context, owner, scopeType, scopeID,
 	return nil
 }
 
+func advanceWorkspaceDraftHead(ctx context.Context, tx pgx.Tx, owner, id string) error {
+	tag, err := tx.Exec(ctx, `UPDATE workspaces SET head_version=head_version+1,updated_at=$1 WHERE owner_id=$2 AND workspace_id=$3`, nowMillis(), owner, id)
+	if err == nil && tag.RowsAffected() == 0 {
+		return pgx.ErrNoRows
+	}
+	return err
+}
+
 func saveDraftRow(ctx context.Context, tx pgx.Tx, owner, scopeType, scopeID, path, content string, createOnly bool) error {
+	if scopeType == scopeTypeWorkspace || scopeType == scopeTypeAgent {
+		if err := checkDraftPaths(ctx, tx, owner, scopeType, scopeID, path, []string{path}); err != nil {
+			return err
+		}
+	}
 	tag, err := tx.Exec(ctx, `INSERT INTO workspace_files (owner_id,scope_type,scope_id,path,content,updated_at)
 		VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (owner_id,scope_type,scope_id,path)
 		DO UPDATE SET content=EXCLUDED.content,updated_at=EXCLUDED.updated_at WHERE NOT $7::boolean`,
@@ -230,6 +242,15 @@ func (s *Server) writeDraftFile(ctx context.Context, owner, scopeType, scopeID, 
 		return err
 	}
 	return s.mutateDraftFile(ctx, owner, scopeType, scopeID, path, disk, expectedRevision, func(tx pgx.Tx, _ *string) (*string, error) {
+		if createOnly {
+			v, err := loadWorkspaceFileView(ctx, tx, owner, scopeType, scopeID, disk, path, "", false)
+			if err != nil {
+				return nil, err
+			}
+			if v.nodes[path] != nil {
+				return nil, errWorkspaceFileConflict
+			}
+		}
 		return &content, saveDraftRow(ctx, tx, owner, scopeType, scopeID, path, content, createOnly)
 	})
 }
@@ -243,7 +264,8 @@ func (s *Server) deleteDraftFile(ctx context.Context, owner, scopeType, scopeID,
 		tag, err := tx.Exec(ctx, `DELETE FROM workspace_files WHERE owner_id=$1 AND scope_type=$2 AND scope_id=$3 AND path=$4`, owner, scopeType, scopeID, path)
 		if _, child := subagentFileName(path); err == nil && (child || tag.RowsAffected() > 0) {
 			_, err = tx.Exec(ctx, `INSERT INTO workspace_files (owner_id,scope_type,scope_id,path,updated_at)
-				VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, owner, deletedDraftScope(scopeType), scopeID, path, nowMillis())
+				VALUES ($1,$2,$3,$4,$5) ON CONFLICT (owner_id,scope_type,scope_id,path)
+				DO UPDATE SET content='',updated_at=EXCLUDED.updated_at`, owner, deletedDraftScope(scopeType), scopeID, path, nowMillis())
 		}
 		return nil, err
 	})
