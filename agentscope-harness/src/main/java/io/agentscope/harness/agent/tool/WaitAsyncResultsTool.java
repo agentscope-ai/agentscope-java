@@ -385,10 +385,16 @@ public class WaitAsyncResultsTool {
             return completed;
         }
 
-        ToolResultBlock rejected =
-                rejectIfWaitBudgetExhausted(runtimeContext, sessionId, emptyWaits);
-        if (rejected != null) {
-            return rejected;
+        // An unrelated inbox message cannot satisfy the barrier or reset its wait budget.
+        if (emptyWaits.get() >= MAX_CONSECUTIVE_EMPTY_WAITS) {
+            log.info(
+                    "wait_async_results: rejected — {} consecutive empty waits reached, session={}",
+                    emptyWaits.get(),
+                    sessionId);
+            return ToolResultBlock.success(
+                    "Wait budget exhausted: requested background tasks are not all terminal yet. "
+                            + "Use task_list to check task status, or task_output(block=false) to"
+                            + " poll without blocking.");
         }
 
         int timeout = normalizeTimeout(timeoutSeconds, sessionId);
@@ -515,38 +521,6 @@ public class WaitAsyncResultsTool {
             }
         }
         return interrupted ? ToolResultState.INTERRUPTED : ToolResultState.SUCCESS;
-    }
-
-    private ToolResultBlock rejectIfWaitBudgetExhausted(
-            RuntimeContext runtimeContext, String sessionId, AtomicInteger emptyWaits) {
-        if (emptyWaits.get() < MAX_CONSECUTIVE_EMPTY_WAITS) {
-            return null;
-        }
-        Boolean hasMessages =
-                messageBus.inboxHasMessages(runtimeContext.getUserId(), sessionId).block();
-        if (Boolean.TRUE.equals(hasMessages)) {
-            log.info(
-                    "wait_async_results: budget was exhausted but inbox now has messages,"
-                            + " resetting counter, session={}",
-                    sessionId);
-            emptyWaits.set(0);
-            return ToolResultBlock.success(
-                    "Async results have arrived (inbox-any: at least one message). "
-                            + "Continue reasoning — the results will be injected into your"
-                            + " context automatically. Prefer wait_async_results(task_ids=...)"
-                            + " or wait_all=true when you need every task in a group.");
-        }
-        log.info(
-                "wait_async_results: rejected — {} consecutive empty waits reached, session={}",
-                emptyWaits.get(),
-                sessionId);
-        return ToolResultBlock.success(
-                "Wait budget exhausted: you have already waited "
-                        + emptyWaits.get()
-                        + " times without receiving results. "
-                        + "Do NOT call wait_async_results again. Instead use task_list to"
-                        + " check task status, or task_output(block=false) to poll for"
-                        + " results without blocking.");
     }
 
     private int normalizeTimeout(Integer timeoutSeconds, String sessionId) {

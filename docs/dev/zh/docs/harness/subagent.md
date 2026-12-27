@@ -213,6 +213,8 @@ RuntimeContext ctx = RuntimeContext.builder()
 - **指定任务检查**：用 `task_output(task_id, block=false)` 主动查看某个任务的当前状态或终态结果。
 - **等待 barrier（必须等齐时优先）**：用 `wait_async_results(task_ids="id1,id2")` 或 `wait_async_results(wait_all=true)`。barrier 模式会等到集合终态，并**把各任务结果直接写进本次工具返回**，主 agent 可立刻继续推理。`wait_all=true` 以调用开始时的未完成任务快照为准，等待期间新创建的任务不会加入 wait set。
 
+同一会话连续两次等待超时后，如果要等的任务尚未全部结束，再次调用上述两种等待方式时，工具会立即提示等待次数已用尽。其他任务的通知不会重置这个限制。此时可以用 `task_list` 或 `task_output(task_id, block=false)` 查看进度。
+
 > **遗留 inbox-any**：不传 `task_ids` 且不传 `wait_all` 时，`wait_async_results` 只等到 inbox 中**任意一条**消息到达就返回，这不是 wait-all。需要一组任务全部完成时，请用 `task_ids` 或 `wait_all=true`。
 
 ## 给已存在的子 agent 补一条消息

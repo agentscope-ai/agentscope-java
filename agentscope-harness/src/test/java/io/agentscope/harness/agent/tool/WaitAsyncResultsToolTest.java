@@ -49,6 +49,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -258,6 +260,45 @@ class WaitAsyncResultsToolTest {
         String r4 = text(tool.waitForResults(1, ctx()));
         assertTrue(r4.contains("Timeout"), "should be allowed to wait again after reset");
         assertTrue(r4.contains("1/2"), "counter should restart from 1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void unrelatedCompletionDoesNotSatisfyBarrierAfterTwoTimeouts(boolean waitAll) {
+        var a = new CompletableFuture<String>();
+        var b = new CompletableFuture<String>();
+        var repo =
+                new StubTaskRepository(
+                        List.of(
+                                new BackgroundTask("A", "agent-a", a),
+                                new BackgroundTask("B", "agent-b", b)));
+        var hasMessages = new AtomicBoolean(false);
+        var time = new VirtualTime();
+        var tool = time.tool(new StubMessageBus(hasMessages), repo);
+        String taskIds = waitAll ? null : "A";
+
+        assertTrue(
+                text(tool.waitForResults(1, taskIds, waitAll, ctx())).contains("empty wait 1/2"));
+        assertTrue(
+                text(tool.waitForResults(1, taskIds, waitAll, ctx())).contains("empty wait 2/2"));
+
+        b.complete("result-b");
+        hasMessages.set(true);
+        String pending = text(tool.waitForResults(1, taskIds, waitAll, ctx()));
+        assertFalse(pending.contains("inbox-any"), pending);
+        assertTrue(pending.contains("Wait budget exhausted"), pending);
+        assertTrue(pending.contains("not all terminal yet"), pending);
+        assertEquals(2_000, time.elapsedMillis);
+
+        hasMessages.set(false);
+        String stillPending = text(tool.waitForResults(1, taskIds, waitAll, ctx()));
+        assertTrue(stillPending.contains("Wait budget exhausted"), stillPending);
+        assertEquals(2_000, time.elapsedMillis);
+
+        a.complete("result-a");
+        String completed = text(tool.waitForResults(1, "A", null, ctx()));
+        assertTrue(completed.contains("task_id: A"), completed);
+        assertTrue(completed.contains("result-a"), completed);
     }
 
     @Test
