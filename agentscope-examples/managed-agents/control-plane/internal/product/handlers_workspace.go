@@ -267,20 +267,30 @@ func buildFileTree(root, rel string, recursive bool) ([]*fileNode, error) {
 func (s *Server) workspaceReadFile(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	agentID := c.Param("id")
-	a, err := s.loadAgent(c.Request.Context(), owner, agentID)
+	ws, a, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
 	}
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
+	rel, err := cleanRelPath(c.Query("path"))
+	if err != nil || rel == "" {
+		writeTextErr(c, http.StatusBadRequest, "invalid path")
 		return
 	}
-	rel := c.Query("path")
 	scopeType, scopeID := a.resolveDefinitionScope()
-	if content, ok, _ := s.getWorkspaceFile(c.Request.Context(), owner, scopeType, scopeID, rel); ok {
+	var storedScope, content string
+	err = s.db.Pool.QueryRow(c.Request.Context(), `SELECT scope_type,content FROM workspace_files
+		WHERE owner_id=$1 AND scope_type IN ($2,$5) AND scope_id=$3 AND path=$4
+		ORDER BY (scope_type=$2) DESC LIMIT 1`, owner, scopeType, scopeID, rel, deletedDraftScope(scopeType)).Scan(&storedScope, &content)
+	switch {
+	case err == nil && storedScope == scopeType:
 		c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(content))
+		return
+	case err == nil:
+		writeErr(c, http.StatusNotFound, "file not found")
+		return
+	case !errors.Is(err, pgx.ErrNoRows):
+		writeErr(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 	full, err := joinWorkspace(ws, rel)
@@ -299,12 +309,7 @@ func (s *Server) workspaceReadFile(c *gin.Context) {
 func (s *Server) workspaceWriteFile(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	agentID := c.Param("id")
-	a, err := s.loadAgent(c.Request.Context(), owner, agentID)
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
-		return
-	}
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
+	ws, a, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
@@ -322,20 +327,16 @@ func (s *Server) workspaceWriteFile(c *gin.Context) {
 		return
 	}
 	scopeType, scopeID := a.resolveDefinitionScope()
-	if err := s.putWorkspaceFile(c.Request.Context(), owner, scopeType, scopeID, rel, req.Content, ws); err != nil {
+	if err := s.writeDraftFile(c.Request.Context(), owner, scopeType, scopeID, rel, req.Content, ws, "", false); err != nil {
 		writeErr(c, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if scopeType == scopeTypeWorkspace {
-		_ = s.bumpWorkspaceVersion(c.Request.Context(), owner, scopeID)
-		s.rematerializeLinkedAgents(c.Request.Context(), owner, scopeID)
 	}
 	c.Status(http.StatusNoContent)
 }
 
 func (s *Server) workspaceCreateFile(c *gin.Context) {
 	owner := currentResourceOwner(c)
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
+	ws, agent, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
@@ -362,13 +363,16 @@ func (s *Server) workspaceCreateFile(c *gin.Context) {
 		writeErr(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = f.Close()
-	c.Status(http.StatusNoContent)
+	if err := f.Close(); err != nil {
+		writeErr(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.finishDiskFileRestore(c, agent, c.Query("path"))
 }
 
 func (s *Server) workspaceMoveFile(c *gin.Context) {
 	owner := currentResourceOwner(c)
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
+	ws, agent, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
@@ -399,12 +403,16 @@ func (s *Server) workspaceMoveFile(c *gin.Context) {
 		writeErr(c, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if info, err := os.Lstat(to); err == nil && info.Mode().IsRegular() {
+		s.finishDiskFileRestore(c, agent, req.To)
+		return
+	}
 	c.Status(http.StatusNoContent)
 }
 
 func (s *Server) workspaceDeleteFile(c *gin.Context) {
 	owner := currentResourceOwner(c)
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
+	ws, agent, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
@@ -412,6 +420,12 @@ func (s *Server) workspaceDeleteFile(c *gin.Context) {
 	full, err := joinWorkspace(ws, c.Query("path"))
 	if err != nil || c.Query("path") == "" || c.Query("path") == "/" {
 		writeTextErr(c, http.StatusBadRequest, "invalid path")
+		return
+	}
+	_, child := subagentFileName(c.Query("path"))
+	if st, err := os.Stat(full); child || err != nil || !st.IsDir() {
+		scopeType, scopeID := agent.resolveDefinitionScope()
+		s.removeDraftFile(c, owner, scopeType, scopeID, c.Query("path"), ws)
 		return
 	}
 	if err := os.RemoveAll(full); err != nil {
@@ -423,7 +437,7 @@ func (s *Server) workspaceDeleteFile(c *gin.Context) {
 
 func (s *Server) workspaceUpload(c *gin.Context) {
 	owner := currentResourceOwner(c)
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
+	ws, agent, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
@@ -453,10 +467,27 @@ func (s *Server) workspaceUpload(c *gin.Context) {
 		writeErr(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	defer dst.Close()
-	if _, err := io.Copy(dst, src); err != nil {
+	_, copyErr := io.Copy(dst, src)
+	if err := errors.Join(copyErr, dst.Close()); err != nil {
 		writeErr(c, http.StatusInternalServerError, err.Error())
 		return
+	}
+	s.finishDiskFileRestore(c, agent, c.Query("path"))
+}
+
+func (s *Server) finishDiskFileRestore(c *gin.Context, agent agentRow, rel string) {
+	// A successful disk write makes this private file readable again.
+	// Managed child definitions retain their deletion history for legacy import.
+	scopeType, scopeID := agent.resolveDefinitionScope()
+	if _, child := subagentFileName(rel); scopeType == scopeTypeAgent && !child {
+		path, _ := cleanRelPath(rel) // The caller validated the path with joinWorkspace.
+		_, err := s.db.Pool.Exec(c.Request.Context(), `DELETE FROM workspace_files
+			WHERE owner_id=$1 AND scope_type=$2 AND scope_id=$3 AND path=$4`,
+			agent.OwnerID, deletedDraftScope(scopeType), scopeID, path)
+		if err != nil {
+			writeErr(c, http.StatusInternalServerError, "file restored on disk but clearing its deletion marker failed: "+err.Error())
+			return
+		}
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -464,45 +495,68 @@ func (s *Server) workspaceUpload(c *gin.Context) {
 func (s *Server) listSubagents(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	agentID := c.Param("id")
-	a, err := s.loadAgent(c.Request.Context(), owner, agentID)
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
-		return
-	}
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
+	ws, a, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
 	}
 	scopeType, scopeID := a.resolveDefinitionScope()
-	files, err := s.listWorkspaceFileContents(c.Request.Context(), owner, scopeType, scopeID, "subagents")
+	s.listSubagentDrafts(c, owner, scopeType, scopeID, ws)
+}
+
+func (s *Server) listSubagentDrafts(c *gin.Context, owner, scopeType, scopeID, disk string) {
+	ctx := c.Request.Context()
+	files, err := s.listWorkspaceFileContents(ctx, owner, scopeType, scopeID, "subagents")
 	if err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+		writeErr(c, 500, err.Error())
 		return
 	}
-	// A legacy agents/<name>/AGENT.md can coexist with newer database children.
-	legacyDir := filepath.Join(ws, "agents")
-	entries, _ := os.ReadDir(legacyDir)
-	for _, e := range entries {
-		name := e.Name()
-		path := "subagents/" + name + ".md"
-		if _, exists := files[path]; exists || !e.IsDir() || !validSkillDirectory(name) {
-			continue
+	candidates := map[string]bool{}
+	for _, dir := range []string{"subagents", "agents"} {
+		entries, err := os.ReadDir(filepath.Join(disk, dir))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			writeErr(c, 500, err.Error())
+			return
 		}
-		content, err := os.ReadFile(filepath.Join(legacyDir, name, "AGENT.md"))
+		for _, entry := range entries {
+			name := entry.Name()
+			if dir == "subagents" {
+				var ok bool
+				name, ok = strings.CutSuffix(name, ".md")
+				if !ok || entry.IsDir() {
+					continue
+				}
+			} else if !entry.IsDir() {
+				continue
+			}
+			if _, live := files["subagents/"+name+".md"]; !live && validSkillDirectory(name) {
+				candidates[name] = true
+			}
+		}
+	}
+	if len(candidates) > 0 {
+		deleted, err := s.listWorkspaceFilePaths(ctx, owner, deletedDraftScope(scopeType), scopeID, "subagents")
 		if err != nil {
-			continue
+			writeErr(c, 500, err.Error())
+			return
 		}
-		req := subagentUpsertReq{CreateOnly: true, Description: name, InlineBody: new(string(content))}
-		md, err := s.persistSubagent(c.Request.Context(), req, owner, scopeType, scopeID, name, ws, true)
-		if errors.Is(err, errSubagentExists) {
-			// A concurrent write or a deletion tombstone supersedes the disk copy.
-			files, err = s.listWorkspaceFileContents(c.Request.Context(), owner, scopeType, scopeID, "subagents")
-		} else if err == nil {
-			files[path] = md
+		for _, path := range deleted {
+			if name, ok := subagentFileName(path); ok {
+				delete(candidates, name)
+			}
 		}
+	}
+	if len(candidates) > 0 {
+		for name := range candidates {
+			_, err = s.persistSubagent(ctx, subagentUpsertReq{CreateOnly: true}, owner, scopeType, scopeID, name, disk, true)
+			if err != nil && !errors.Is(err, errSubagentExists) && !errors.Is(err, os.ErrNotExist) {
+				writeErr(c, 500, err.Error())
+				return
+			}
+		}
+		files, err = s.listWorkspaceFileContents(ctx, owner, scopeType, scopeID, "subagents")
 		if err != nil {
-			writeErr(c, http.StatusInternalServerError, err.Error())
+			writeErr(c, 500, err.Error())
 			return
 		}
 	}
@@ -522,7 +576,7 @@ func (s *Server) listSubagents(c *gin.Context) {
 func (s *Server) upsertSubagent(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	agentID := c.Param("id")
-	a, err := s.loadAgent(c.Request.Context(), owner, agentID)
+	ws, a, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
@@ -536,15 +590,16 @@ func (s *Server) upsertSubagent(c *gin.Context) {
 	if req.Description == "" {
 		req.Description = name
 	}
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
-	if err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
-		return
-	}
 	scopeType, scopeID := a.resolveDefinitionScope()
 	if s.saveSubagentFile(c, req, owner, scopeType, scopeID, name, ws) {
-		_ = os.RemoveAll(filepath.Join(ws, "agents", name))
+		removeLegacySubagent(ws, name)
 	}
+}
+
+func removeLegacySubagent(disk, name string) {
+	dir := filepath.Join(disk, "agents", name)
+	_ = os.Remove(filepath.Join(dir, "AGENT.md"))
+	_ = os.Remove(dir) // Only if empty. Other files belong to the user.
 }
 
 var (
@@ -565,6 +620,8 @@ func (s *Server) saveSubagentFile(c *gin.Context, req subagentUpsertReq, owner, 
 		switch {
 		case errors.Is(err, errSubagentExists), errors.Is(err, errSubagentChanged):
 			status = http.StatusConflict
+		case errors.Is(err, pgx.ErrNoRows):
+			status = http.StatusNotFound
 		case errors.Is(err, errSubagentPath):
 			status = http.StatusBadRequest
 		}
@@ -580,44 +637,42 @@ func (s *Server) saveSubagentFile(c *gin.Context, req subagentUpsertReq, owner, 
 func (s *Server) persistSubagent(ctx context.Context, req subagentUpsertReq, owner, scopeType, scopeID, name, disk string, importing bool) (string, error) {
 	path := "subagents/" + name + ".md"
 	var md string
-	err := s.mutateSubagentFile(ctx, owner, scopeType, scopeID, path, req.ExpectedRevision, func(tx pgx.Tx, current *string) error {
+	err := s.mutateDraftFile(ctx, owner, scopeType, scopeID, path, disk, req.ExpectedRevision, func(tx pgx.Tx, current *string) (*string, error) {
 		if req.CreateOnly {
 			if current != nil {
-				return errSubagentExists
+				return nil, errSubagentExists
 			}
 			var deleted bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_files
-				WHERE owner_id=$1 AND scope_type=$2 AND scope_id=$3 AND path=$4)`,
-				owner, deletedSubagentScope(scopeType), scopeID, path).Scan(&deleted); err != nil {
-				return err
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM workspace_files WHERE owner_id=$1 AND scope_type=$2 AND scope_id=$3 AND path=$4)`, owner, deletedDraftScope(scopeType), scopeID, path).Scan(&deleted); err != nil {
+				return nil, err
 			}
 			if importing && deleted {
-				return errSubagentExists
+				return nil, errSubagentExists
 			}
 			if !importing && !deleted && (fileExists(filepath.Join(disk, path)) || fileExists(filepath.Join(disk, "agents", name, "AGENT.md"))) {
-				return errSubagentExists
+				return nil, errSubagentExists
 			}
 		}
 		var err error
-		md, err = req.draftMarkdown(current, scopeType == scopeTypeWorkspace)
-		if err != nil {
-			return err
+		if importing {
+			// Read under the same lock as regular file writes. Prefer canonical markdown.
+			content, readErr := os.ReadFile(filepath.Join(disk, path))
+			if errors.Is(readErr, os.ErrNotExist) {
+				content, readErr = os.ReadFile(filepath.Join(disk, "agents", name, "AGENT.md"))
+				md = buildSubagentMarkdown(subagentUpsertReq{Description: name, InlineBody: new(string(content))})
+			} else {
+				md = string(content)
+			}
+			if readErr != nil {
+				return nil, readErr
+			}
+		} else {
+			md, err = req.draftMarkdown(current, scopeType == scopeTypeWorkspace)
+			if err != nil {
+				return nil, err
+			}
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO workspace_files (owner_id,scope_type,scope_id,path,content,updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (owner_id,scope_type,scope_id,path)
-			DO UPDATE SET content=EXCLUDED.content, updated_at=EXCLUDED.updated_at WHERE NOT $7::boolean`,
-			owner, scopeType, scopeID, path, md, nowMillis(), req.CreateOnly)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return errSubagentExists
-		}
-		full := filepath.Join(disk, path)
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
-		}
-		return os.WriteFile(full, []byte(md), 0o644)
+		return &md, saveDraftRow(ctx, tx, owner, scopeType, scopeID, path, md, req.CreateOnly)
 	})
 	return md, err
 }
@@ -671,7 +726,7 @@ func (s *Server) deleteSubagent(c *gin.Context) {
 	name := c.Param("name")
 	scopeType, scopeID := a.resolveDefinitionScope()
 	if s.removeSubagent(c, owner, scopeType, scopeID, name, ws) {
-		_ = os.RemoveAll(filepath.Join(ws, "agents", name))
+		removeLegacySubagent(ws, name)
 	}
 }
 
@@ -680,12 +735,24 @@ func (s *Server) removeSubagent(c *gin.Context, owner, scopeType, scopeID, name,
 		writeErr(c, http.StatusBadRequest, "invalid subagent name")
 		return false
 	}
+	return s.removeDraftFile(c, owner, scopeType, scopeID, "subagents/"+name+".md", disk)
+}
+
+func (s *Server) removeDraftFile(c *gin.Context, owner, scopeType, scopeID, path, disk string) bool {
 	expected, conditional := c.GetQuery("expectedRevision")
 	if conditional && expected == "" {
 		writeErr(c, http.StatusBadRequest, "expectedRevision cannot be empty")
 		return false
 	}
-	err := s.deleteSubagentFile(c.Request.Context(), owner, scopeType, scopeID, name, disk, expected)
+	err := s.deleteDraftFile(c.Request.Context(), owner, scopeType, scopeID, path, disk, expected)
+	if errors.Is(err, errPathTraversal) {
+		writeErr(c, 400, err.Error())
+		return false
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeErr(c, 404, "workspace not found")
+		return false
+	}
 	if errors.Is(err, errSubagentChanged) {
 		writeErr(c, http.StatusConflict, err.Error())
 		return false

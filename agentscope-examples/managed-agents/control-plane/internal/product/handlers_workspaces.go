@@ -16,6 +16,7 @@ package product
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -345,7 +346,7 @@ func (s *Server) deleteWorkspace(c *gin.Context) {
 	}
 	_, _ = s.db.Pool.Exec(c.Request.Context(),
 		`DELETE FROM workspace_files WHERE owner_id=$1 AND scope_type IN ($2,$4) AND scope_id=$3`,
-		owner, scopeTypeWorkspace, id, deletedSubagentScope(scopeTypeWorkspace))
+		owner, scopeTypeWorkspace, id, deletedDraftScope(scopeTypeWorkspace))
 	_ = os.RemoveAll(s.workspaceDiskRoot(owner, id))
 	c.Status(http.StatusNoContent)
 }
@@ -379,14 +380,18 @@ func (s *Server) wsReadFile(c *gin.Context) {
 	path := c.Query("path")
 	content, ok, err := s.getWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id, path)
 	if err != nil {
-		writeErr(c, http.StatusBadRequest, err.Error())
+		status := http.StatusInternalServerError
+		if errors.Is(err, errPathTraversal) {
+			status = http.StatusBadRequest
+		}
+		writeErr(c, status, err.Error())
 		return
 	}
 	if !ok {
 		writeErr(c, http.StatusNotFound, "file not found")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"path": path, "content": content})
+	c.JSON(http.StatusOK, gin.H{"path": path, "content": content, "revision": contentDigest(content)})
 }
 
 func (s *Server) wsWriteFile(c *gin.Context) {
@@ -397,21 +402,42 @@ func (s *Server) wsWriteFile(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
+		Path             string          `json:"path"`
+		Content          string          `json:"content"`
+		CreateOnly       bool            `json:"createOnly"`
+		ExpectedRevision json.RawMessage `json:"expectedRevision"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Path == "" {
 		writeErr(c, http.StatusBadRequest, "path required")
 		return
 	}
+	var revision string
+	if req.ExpectedRevision != nil && (req.CreateOnly || json.Unmarshal(req.ExpectedRevision, &revision) != nil || revision == "") {
+		writeErr(c, http.StatusBadRequest, "use createOnly or a nonempty expectedRevision")
+		return
+	}
 	disk := s.workspaceDiskRoot(owner, id)
-	if err := s.putWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id, req.Path, req.Content, disk); err != nil {
+	err := s.writeDraftFile(c.Request.Context(), owner, scopeTypeWorkspace, id, req.Path, req.Content, disk, revision, req.CreateOnly)
+	switch {
+	case errors.Is(err, errSubagentExists), errors.Is(err, errSubagentChanged):
+		writeErr(c, http.StatusConflict, "Workspace file changed. Reload the file before saving.")
+		return
+	case errors.Is(err, errPathTraversal), errors.Is(err, errSubagentPath):
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	case errors.Is(err, pgx.ErrNoRows):
+		writeErr(c, http.StatusNotFound, "workspace not found")
+		return
+	case err != nil:
 		writeErr(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.bumpWorkspaceVersion(c.Request.Context(), owner, id)
 	s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
-	c.JSON(http.StatusOK, gin.H{"path": req.Path})
+	response := gin.H{"path": req.Path}
+	if req.CreateOnly || revision != "" {
+		response["revision"] = contentDigest(req.Content)
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func (s *Server) wsDeleteFile(c *gin.Context) {
@@ -419,21 +445,9 @@ func (s *Server) wsDeleteFile(c *gin.Context) {
 	id := c.Param("id")
 	path := c.Query("path")
 	disk := s.workspaceDiskRoot(owner, id)
-	// File clients can delete the same child as the dedicated subagent editor.
-	if rel, err := cleanRelPath(path); err == nil && strings.HasPrefix(rel, "subagents/") && strings.HasSuffix(rel, ".md") {
-		name := strings.TrimSuffix(strings.TrimPrefix(rel, "subagents/"), ".md")
-		if validSkillDirectory(name) {
-			s.removeSubagent(c, owner, scopeTypeWorkspace, id, name, disk)
-			return
-		}
+	if s.removeDraftFile(c, owner, scopeTypeWorkspace, id, path, disk) {
+		s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
 	}
-	if err := s.deleteWorkspaceFile(c.Request.Context(), owner, scopeTypeWorkspace, id, path, disk); err != nil {
-		writeErr(c, http.StatusBadRequest, err.Error())
-		return
-	}
-	_ = s.bumpWorkspaceVersion(c.Request.Context(), owner, id)
-	s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
-	c.Status(http.StatusNoContent)
 }
 
 func (s *Server) wsGetTools(c *gin.Context) {
@@ -443,52 +457,81 @@ func (s *Server) wsGetTools(c *gin.Context) {
 		writeErr(c, http.StatusNotFound, "workspace not found")
 		return
 	}
+	// A conditional PUT requires both arrays, including on older drafts with null declarations.
 	c.JSON(http.StatusOK, gin.H{
 		"version":    w.HeadVersion,
-		"tools":      parseJSONRaw(deref(w.ToolsJSON)),
-		"mcpServers": parseJSONRaw(deref(w.McpServersJSON)),
+		"tools":      parseJSONArray(deref(w.ToolsJSON)),
+		"mcpServers": parseJSONArray(deref(w.McpServersJSON)),
 	})
 }
 
 func (s *Server) wsPutTools(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	id := c.Param("id")
-	if _, err := s.loadWorkspace(c.Request.Context(), owner, id); err != nil {
-		writeErr(c, http.StatusNotFound, "workspace not found")
-		return
-	}
 	var req struct {
-		Tools           any  `json:"tools"`
-		McpServers      any  `json:"mcpServers"`
-		ExpectedVersion *int `json:"expectedVersion"`
+		Tools           json.RawMessage `json:"tools"`
+		McpServers      json.RawMessage `json:"mcpServers"`
+		ExpectedVersion json.RawMessage `json:"expectedVersion"`
+		Version         json.RawMessage `json:"version"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-		writeErr(c, http.StatusBadRequest, "invalid body")
+		writeErr(c, 400, "invalid body")
 		return
 	}
-	if req.ExpectedVersion != nil && (*req.ExpectedVersion < 1 || req.Tools == nil || req.McpServers == nil) {
-		writeErr(c, http.StatusBadRequest, "Conditional save requires a positive expectedVersion and both tools and mcpServers arrays.")
+	// A client may send the complete GET response back as its replacement draft.
+	var expected int
+	for _, raw := range []json.RawMessage{req.ExpectedVersion, req.Version} {
+		if raw == nil {
+			continue
+		}
+		var n int
+		if json.Unmarshal(raw, &n) != nil || n < 1 || expected != 0 && n != expected {
+			writeErr(c, 400, "Expected a single positive workspace draft version.")
+			return
+		}
+		expected = n
+	}
+	if expected != 0 && (len(req.Tools) == 0 || req.Tools[0] != '[' || len(req.McpServers) == 0 || req.McpServers[0] != '[') {
+		writeErr(c, 400, "Conditional save requires both tools and mcpServers arrays.")
 		return
 	}
-	if err := validateManagedTools(req.Tools, req.McpServers); err != nil {
-		writeErr(c, http.StatusBadRequest, err.Error())
-		return
-	}
+	ctx := c.Request.Context()
 	var version int
-	err := s.db.Pool.QueryRow(c.Request.Context(),
-		`UPDATE workspaces SET tools_json=$1, mcp_servers_json=$2, head_version=head_version+1, updated_at=$3
-		 WHERE owner_id=$4 AND workspace_id=$5 AND ($6::int IS NULL OR head_version=$6)
-		 RETURNING head_version`,
-		mustJSON(req.Tools), mustJSON(req.McpServers), nowMillis(), owner, id, req.ExpectedVersion).Scan(&version)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeErr(c, http.StatusConflict, "Workspace draft changed. Reload the tools and reapply your change.")
-		return
-	}
+	err := pgx.BeginFunc(ctx, s.db.Pool, func(tx pgx.Tx) error {
+		var tools, servers string
+		if err := tx.QueryRow(ctx, `SELECT head_version,COALESCE(NULLIF(tools_json,''),'null'),COALESCE(NULLIF(mcp_servers_json,''),'null')
+            FROM workspaces WHERE owner_id=$1 AND workspace_id=$2 FOR UPDATE`, owner, id).Scan(&version, &tools, &servers); err != nil {
+			return err
+		}
+		if expected != 0 && version != expected {
+			return &ManagedServiceError{StatusCode: 409, Message: "Workspace draft changed. Reload the tools and reapply your change."}
+		}
+		// Legacy callers can send one list. Validate it against the other stored list.
+		if req.Tools == nil {
+			req.Tools = json.RawMessage(tools)
+		}
+		if req.McpServers == nil {
+			req.McpServers = json.RawMessage(servers)
+		}
+		if err := validateManagedTools(req.Tools, req.McpServers); err != nil {
+			return &ManagedServiceError{StatusCode: 400, Message: err.Error()}
+		}
+		return tx.QueryRow(ctx, `UPDATE workspaces SET tools_json=$1,mcp_servers_json=$2,head_version=head_version+1,updated_at=$3
+			WHERE owner_id=$4 AND workspace_id=$5 RETURNING head_version`, string(req.Tools), string(req.McpServers), nowMillis(), owner, id).Scan(&version)
+	})
 	if err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+		var rejected *ManagedServiceError
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			writeErr(c, 404, "workspace not found")
+		case errors.As(err, &rejected):
+			writeErr(c, rejected.StatusCode, rejected.Message)
+		default:
+			writeErr(c, 500, err.Error())
+		}
 		return
 	}
-	s.rematerializeLinkedAgents(c.Request.Context(), owner, id)
+	s.rematerializeLinkedAgents(ctx, owner, id)
 	c.JSON(http.StatusOK, gin.H{"tools": req.Tools, "mcpServers": req.McpServers, "version": version})
 }
 
@@ -786,22 +829,11 @@ func parseSubagentMarkdown(content string) gin.H {
 func (s *Server) wsListSubagents(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	id := c.Param("id")
-	files, err := s.listWorkspaceFileContents(c.Request.Context(), owner, scopeTypeWorkspace, id, "subagents")
-	if err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+	if _, err := s.loadWorkspace(c.Request.Context(), owner, id); err != nil {
+		writeErr(c, 404, "workspace not found")
 		return
 	}
-	list := []gin.H{}
-	for path, content := range files {
-		if !strings.HasPrefix(path, "subagents/") || !strings.HasSuffix(path, ".md") {
-			continue
-		}
-		name := strings.TrimSuffix(strings.TrimPrefix(path, "subagents/"), ".md")
-		info := parseSubagentMarkdown(content)
-		info["name"] = name
-		list = append(list, info)
-	}
-	c.JSON(http.StatusOK, list)
+	s.listSubagentDrafts(c, owner, scopeTypeWorkspace, id, s.workspaceDiskRoot(owner, id))
 }
 
 func (s *Server) wsUpsertSubagent(c *gin.Context) {
