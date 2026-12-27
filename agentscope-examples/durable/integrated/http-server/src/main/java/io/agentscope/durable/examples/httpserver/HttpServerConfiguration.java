@@ -16,12 +16,16 @@
 package io.agentscope.durable.examples.httpserver;
 
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.EventStreamOptions.EventDeltaType;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
+import io.agentscope.extensions.durable.webmvc.DurableWebMvc;
 import java.io.IOException;
 import java.nio.file.Files;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.web.servlet.function.RouterFunction;
+import org.springframework.web.servlet.function.ServerResponse;
 
 /** Durable resources owned by the Spring application context. */
 @Configuration(proxyBeanMethods = false)
@@ -38,5 +42,19 @@ class HttpServerConfiguration {
                 .backend(backend)
                 .definition("http-server-demo", "v1", "1")
                 .build();
+    }
+
+    @Bean
+    RouterFunction<ServerResponse> publicApi(
+            DurableWebMvc web, DurableRuntime runtime, HttpServerProperties properties) {
+        return web.publicApi(
+                "/api",
+                "/events",
+                runtime,
+                (request, operation, namespace, session) -> {
+                    if (namespace != null && !properties.getNamespace().equals(namespace))
+                        throw new SecurityException("Unknown namespace");
+                },
+                EventDeltaType.values());
     }
 }

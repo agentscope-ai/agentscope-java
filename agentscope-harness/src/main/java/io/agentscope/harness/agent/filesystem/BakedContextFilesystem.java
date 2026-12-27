@@ -28,6 +28,7 @@ import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * Filesystem wrapper that substitutes a fixed {@link RuntimeContext} on every delegated call,
@@ -40,6 +41,16 @@ import java.util.Objects;
  * identity rather than the (empty) caller context.
  */
 public final class BakedContextFilesystem implements AbstractFilesystem {
+
+    @Override
+    public boolean requiresLegacyFilesystemReplay() {
+        return delegate.requiresLegacyFilesystemReplay();
+    }
+
+    @Override
+    public <T> T readSnapshot(Supplier<T> read) {
+        return delegate.readSnapshot(read);
+    }
 
     private final AbstractFilesystem delegate;
     private final RuntimeContext bakedRc;
@@ -67,6 +78,11 @@ public final class BakedContextFilesystem implements AbstractFilesystem {
     @Override
     public WriteResult write(RuntimeContext runtimeContext, String filePath, String content) {
         return delegate.write(bakedRc, filePath, content);
+    }
+
+    @Override
+    public WriteResult appendText(RuntimeContext runtimeContext, String filePath, String content) {
+        return delegate.appendText(bakedRc, filePath, content);
     }
 
     @Override

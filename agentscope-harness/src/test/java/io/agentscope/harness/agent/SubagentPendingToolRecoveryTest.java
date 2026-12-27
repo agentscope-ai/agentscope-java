@@ -318,11 +318,11 @@ class SubagentPendingToolRecoveryTest {
             child.call(List.of(user("initialize")), context()).block(TIMEOUT);
             Disposable subscription = child.call(List.of(user("start")), context()).subscribe();
             try {
-                assertTrue(actingSubscribed.await(10, TimeUnit.SECONDS));
+                assertTrue(actingSubscribed.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
             } finally {
                 subscription.dispose();
             }
-            assertTrue(actingCancelled.await(10, TimeUnit.SECONDS));
+            assertTrue(actingCancelled.await(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS));
             // Cancellation starts asynchronous journal cleanup; wait for its committed run/end.
             Flux.interval(Duration.ZERO, Duration.ofMillis(10))
                     .filter(

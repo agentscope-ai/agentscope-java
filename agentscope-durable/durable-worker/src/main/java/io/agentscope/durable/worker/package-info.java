@@ -14,15 +14,11 @@
  * limitations under the License.
  */
 /**
- * Reliable tool execution and delivery components, packaged as an embeddable library.
+ * Reliable Hands tool execution and delivery components.
  *
- * <p>{@link io.agentscope.durable.worker.QueuedExecutor} turns on the caller side (Brain or backend
- * service) and persists command/result delivery. {@link io.agentscope.durable.worker.WorkerRuntime}
- * turns on the Hands side and manages tool execution through an
- * {@link io.agentscope.durable.worker.ExecutionStore}. A
- * {@link io.agentscope.durable.worker.LocalWorkerExecutor} exposes a colocated WorkerRuntime to
- * Brain without making the runtime itself an Executor. They may share a JVM or turn in separate
- * hosts; depending on this library does not start either component. Transport extensions wire the
- * two sides. {@link io.agentscope.durable.worker.BatchExecutor} composes child tool executions.
+ * <p>{@link WorkerRuntime} manages tool execution through an {@link ExecutionStore}.
+ * {@link SseHandsWorker} opens the outbound connection to Brain, and
+ * {@link LocalWorkerExecutor} exposes a colocated WorkerRuntime. {@link BatchExecutor}
+ * composes child tool executions.
  */
 package io.agentscope.durable.worker;

@@ -8,7 +8,7 @@ Historical source: [agentscope-chat at v2.1.0-BETA1](https://github.com/agentsco
 
 A local chat application built with HarnessAgent and agentscope-durable. It demonstrates persistent tasks, queuing, pause/resume, interaction answers, and SSE replay of public messages and tool progress.
 
-Ordinary single-request applications can still use Agent `call` / `streamEvents`. This example must continue after browser disconnects or application restarts, so `DurableRuntime` assembles the local backend and AgentScope adapter while business requests use `runtime`. See [Durable tasks](/dev/en/docs/harness/durable) for the concepts and general APIs.
+Ordinary single-request applications can still use Agent `call` / `streamEvents`. This example must continue after browser disconnects or application restarts, so `DurableRuntime` assembles the local backend and AgentScope adapter while business requests use `runtime`. See [Durable tasks](/dev/en/docs/durable/index) for the concepts and general APIs.
 
 ## Run
 

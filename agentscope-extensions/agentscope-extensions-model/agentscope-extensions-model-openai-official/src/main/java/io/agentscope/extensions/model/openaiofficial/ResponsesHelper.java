@@ -15,7 +15,6 @@
  */
 package io.agentscope.extensions.model.openaiofficial;
 
-import com.openai.core.JsonField;
 import com.openai.models.responses.Response;
 import com.openai.models.responses.ResponseError;
 import com.openai.models.responses.ResponseOutputItem;
@@ -47,14 +46,14 @@ final class ResponsesHelper {
     static Map<String, Object> extractResponseMetadata(Response response) {
         Map<String, Object> metadata = new HashMap<>();
 
-        metadata.put(OpenAIOfficialConstants.MD_RESPONSE_ID, response.id());
+        metadata.put(OpenAIOfficialConstants.MD_RESPONSE_ID, response.idOrThrow());
 
         Optional<ResponseStatus> statusOpt = response.status();
         if (statusOpt.isPresent()) {
             metadata.put(OpenAIOfficialConstants.MD_RESPONSE_STATUS, statusOpt.get().asString());
         }
 
-        metadata.put(OpenAIOfficialConstants.MD_RESPONSE_CREATED_AT, response.createdAt());
+        metadata.put(OpenAIOfficialConstants.MD_RESPONSE_CREATED_AT, response.createdAtOrThrow());
 
         Optional<Double> completedAt = response.completedAt();
         if (completedAt.isPresent()) {
@@ -74,12 +73,8 @@ final class ResponsesHelper {
         Optional<ResponseError> error = response.error();
         if (error.isPresent()) {
             Map<String, Object> errorMap = new HashMap<>();
-            errorMap.put("message", error.get().message());
-            try {
-                errorMap.put("code", error.get().code().asString());
-            } catch (RuntimeException ignored) {
-                // code field may be missing
-            }
+            errorMap.put("message", error.get().messageOrThrow());
+            error.get().code().ifPresent(code -> errorMap.put("code", code.asString()));
             metadata.put(OpenAIOfficialConstants.MD_RESPONSE_ERROR, errorMap);
         }
 
@@ -93,52 +88,52 @@ final class ResponsesHelper {
 
     private static List<Map<String, Object>> extractCitations(Response response) {
         List<Map<String, Object>> citations = new ArrayList<>();
-        for (ResponseOutputItem item : response.output()) {
+        for (ResponseOutputItem item : response.outputOrThrow()) {
             if (!item.isMessage()) {
                 continue;
             }
-            for (ResponseOutputMessage.Content content : item.asMessage().content()) {
+            for (ResponseOutputMessage.Content content : item.asMessage().contentOrThrow()) {
                 if (!content.isOutputText()) {
                     continue;
                 }
                 for (ResponseOutputText.Annotation annotation :
-                        content.asOutputText().annotations()) {
+                        content.asOutputText().annotationsOrThrow()) {
                     if (annotation.isUrlCitation()) {
                         ResponseOutputText.Annotation.UrlCitation citation =
                                 annotation.asUrlCitation();
                         Map<String, Object> citationMap = new LinkedHashMap<>();
                         citationMap.put("type", "url_citation");
-                        citationMap.put("start_index", citation.startIndex());
-                        citationMap.put("end_index", citation.endIndex());
-                        citationMap.put("title", citation.title());
-                        citationMap.put("url", citation.url());
+                        citationMap.put("start_index", citation.startIndexOrThrow());
+                        citationMap.put("end_index", citation.endIndexOrThrow());
+                        citationMap.put("title", citation.titleOrThrow());
+                        citationMap.put("url", citation.urlOrThrow());
                         citations.add(citationMap);
                     } else if (annotation.isContainerFileCitation()) {
                         ResponseOutputText.Annotation.ContainerFileCitation citation =
                                 annotation.asContainerFileCitation();
                         Map<String, Object> citationMap = new LinkedHashMap<>();
                         citationMap.put("type", "container_file_citation");
-                        citationMap.put("container_id", citation.containerId());
-                        citationMap.put("end_index", citation.endIndex());
-                        citationMap.put("file_id", citation.fileId());
-                        citationMap.put("filename", citation.filename());
-                        citationMap.put("start_index", citation.startIndex());
+                        citationMap.put("container_id", citation.containerIdOrThrow());
+                        citationMap.put("end_index", citation.endIndexOrThrow());
+                        citationMap.put("file_id", citation.fileIdOrThrow());
+                        citationMap.put("filename", citation.filenameOrThrow());
+                        citationMap.put("start_index", citation.startIndexOrThrow());
                         citations.add(citationMap);
                     } else if (annotation.isFileCitation()) {
                         ResponseOutputText.Annotation.FileCitation citation =
                                 annotation.asFileCitation();
                         Map<String, Object> citationMap = new LinkedHashMap<>();
                         citationMap.put("type", "file_citation");
-                        citationMap.put("file_id", citation.fileId());
-                        citationMap.put("filename", citation.filename());
-                        citationMap.put("index", citation.index());
+                        citationMap.put("file_id", citation.fileIdOrThrow());
+                        citationMap.put("filename", citation.filenameOrThrow());
+                        citationMap.put("index", citation.indexOrThrow());
                         citations.add(citationMap);
                     } else if (annotation.isFilePath()) {
                         ResponseOutputText.Annotation.FilePath citation = annotation.asFilePath();
                         Map<String, Object> citationMap = new LinkedHashMap<>();
                         citationMap.put("type", "file_path");
-                        citationMap.put("file_id", citation.fileId());
-                        citationMap.put("index", citation.index());
+                        citationMap.put("file_id", citation.fileIdOrThrow());
+                        citationMap.put("index", citation.indexOrThrow());
                         citations.add(citationMap);
                     }
                 }
@@ -161,14 +156,24 @@ final class ResponsesHelper {
         }
 
         ResponseUsage respUsage = usageOpt.get();
-        long inputTokens = respUsage.inputTokens();
-        long outputTokens = respUsage.outputTokens();
-        // Read the breakdowns through the JSON-field accessors: providers such as DeepSeek omit
-        // individual sub-fields (e.g. cache_write_tokens) while still reporting totals, and the
-        // required-field accessors throw on read, failing the whole model call (#3564).
-        long cachedTokens = orZero(respUsage.inputTokensDetails()._cachedTokens());
-        long cacheCreationTokens = orZero(respUsage.inputTokensDetails()._cacheWriteTokens());
-        long reasoningTokens = orZero(respUsage.outputTokensDetails()._reasoningTokens());
+        long inputTokens = respUsage.inputTokensOrThrow();
+        long outputTokens = respUsage.outputTokensOrThrow();
+        // Providers such as DeepSeek may omit breakdown objects while reporting totals.
+        long cachedTokens =
+                respUsage
+                        .inputTokensDetails()
+                        .flatMap(details -> details.cachedTokens())
+                        .orElse(0L);
+        long cacheCreationTokens =
+                respUsage
+                        .inputTokensDetails()
+                        .flatMap(details -> details.cacheWriteTokens())
+                        .orElse(0L);
+        long reasoningTokens =
+                respUsage
+                        .outputTokensDetails()
+                        .flatMap(details -> details.reasoningTokens())
+                        .orElse(0L);
 
         double time = Duration.between(startTime, Instant.now()).toMillis() / 1000.0;
 
@@ -180,15 +185,5 @@ final class ResponsesHelper {
                 .reasoningTokens((int) reasoningTokens)
                 .time(time)
                 .build();
-    }
-
-    /**
-     * Unwraps an optional JSON field, defaulting to {@code 0} when the field is missing or null.
-     *
-     * @param field the JSON field to read
-     * @return the field's value, or {@code 0} when absent
-     */
-    private static long orZero(JsonField<Long> field) {
-        return field.asKnown().orElse(0L);
     }
 }

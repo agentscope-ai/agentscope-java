@@ -3,7 +3,7 @@ title: "创建客户端与发起类型化判断"
 en_link: /dev/en/docs/harness/jev/guides/client
 ---
 
-使用 `JevClient` 调用结构化判断接口。它返回概率、选择或评分；生成用户回答仍由你配置的生成模型完成。
+使用 `JevClient` 调用结构化判断接口。它返回概率、选择、评分或目标位置。你配置的生成模型仍负责撰写回答。
 
 ## 添加依赖
 
@@ -48,6 +48,32 @@ System.out.println("记录支持回答的概率：" + answer.noul());
 这里返回的数值不是退款状态，也不会改变业务记录。若需要 PASS/FAIL/INCONCLUSIVE 与阈值处理，直接使用[条件评审](/dev/zh/docs/harness/jev/guides/judge-api)，避免各业务重复实现分支。
 
 在响应式服务中返回或组合 `Mono`，避免为了记录结果重复订阅。共享 state 在请求完成前不要修改。需要多个判断时，在同一个 builder 上按不同 ID 添加 `.question(...)`。
+
+## 判断截图中是否有按钮并定位
+
+Jev 1.13 和 1.14 都支持根据图片做是非判断、单选和评分。[目标定位（Box）](https://docs.typesafe.ai/primitives/box)需要 Jev 1.14。这些功能仍在实验阶段。下面的示例复用上面的客户端，从本地读取 PNG 文件，所在方法需处理或声明 `IOException`。
+
+```java
+byte[] bytes = java.nio.file.Files.readAllBytes(java.nio.file.Path.of("screen.png"));
+String ref = java.util.UUID.randomUUID().toString();
+SystemOneRequest vision = SystemOneRequest.builder()
+    .model("jev-1.14.0")
+    .state(Map.of("screen", ref))
+    .asset(ref, ImageAsset.fromBytes("png", bytes))
+    .question("visible", new NoulQuestion("截图中能看到保存按钮吗？", null))
+    .question("location", new BoxQuestion("定位截图中的保存按钮"))
+    .build();
+Map<String, Answer> answers = client.systemOneBlocking(vision).answers();
+NoulAnswer visible = (NoulAnswer) answers.get("visible");
+BoxAnswer location = (BoxAnswer) answers.get("location");
+System.out.println(visible.noul());
+System.out.println(location.box());
+System.out.println(location.confidence());
+```
+
+即使截图中没有保存按钮，模型也可能返回一个框。使用坐标前，先根据是非题返回的概率判断按钮是否存在。将 `left`、`right` 乘以图片宽度，将 `top`、`bottom` 乘以图片高度，就能得到像素坐标。
+
+每张图片只需添加一次，在状态、问题说明或判断标准里引用对应的唯一标识。客户端将 PNG 或 JPEG 文件编码为 Base64，放入请求最外层的 `assets` 字段，仅在有图片时添加 `TypeSafe-Danger-Zone-Images: true` 请求头。客户端不会自动缩放图片，请先按 [TypeSafe 图片限制](https://docs.typesafe.ai/images#limits)准备文件。请使用 `JevClient` 发送图片，纯文本适配器 `JevTextBackend` 会拒绝此类请求。
 
 ## 配置与错误
 

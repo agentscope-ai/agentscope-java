@@ -86,6 +86,11 @@ public class GeminiChatModel extends ChatModelBase {
     private final List<GeminiServerTool> serverTools;
 
     @Override
+    public boolean observesProviderAttempts() {
+        return true;
+    }
+
+    @Override
     public boolean supportsToolChoiceSpecific() {
         return true;
     }
@@ -689,7 +694,7 @@ public class GeminiChatModel extends ChatModelBase {
             model.setContextWindowSize(
                     contextWindowSize >= 0
                             ? contextWindowSize
-                            : ModelContextWindows.lookup(modelName, ModelContextWindows.GEMINI));
+                            : ModelContextWindows.resolve(modelName, ModelContextWindows.GEMINI));
             return model;
         }
 

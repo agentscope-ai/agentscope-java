@@ -30,6 +30,7 @@ import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportFactory;
 import io.agentscope.core.model.transport.JdkHttpTransport;
 import io.agentscope.core.model.transport.OkHttpTransport;
+import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
 import io.agentscope.extensions.model.openai.exception.OpenAIException;
 import io.agentscope.extensions.model.openai.formatter.OpenAIChatFormatter;
 import java.io.IOException;
@@ -71,6 +72,43 @@ class OpenAIChatModelStreamingRetryTest {
     @AfterEach
     void tearDown() throws IOException {
         mockServer.shutdown();
+    }
+
+    @Test
+    void defaultsToOnePostAndDoesNotRetryAmbiguousResponsesWithAnExplicitBudget() {
+        var model =
+                OpenAIChatModel.builder().apiKey("test-key").modelName("gpt-4").stream(true)
+                        .baseUrl(mockServer.url("/").toString())
+                        .build();
+        assertInstanceOf(
+                ReactorNettyHttpTransport.class,
+                HttpTransportFactory.getDefault(
+                        OpenAIChatModel.class,
+                        () -> {
+                            throw new AssertionError("Expected the scoped OpenAI transport");
+                        }));
+        mockServer.enqueue(rateLimitResponse());
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(503)
+                        .setHeader("Retry-After", "0")
+                        .setBody("{}"));
+        mockServer.enqueue(successStreamResponse("next"));
+
+        StepVerifier.create(model.stream(List.of(singleUserMessage()), null, null))
+                .expectError()
+                .verify(Duration.ofSeconds(5));
+        assertEquals(1, mockServer.getRequestCount());
+
+        StepVerifier.create(model.stream(List.of(singleUserMessage()), null, retryOptions()))
+                .expectError()
+                .verify(Duration.ofSeconds(5));
+        assertEquals(2, mockServer.getRequestCount());
+
+        StepVerifier.create(model.stream(List.of(singleUserMessage()), null, null))
+                .expectNextCount(1)
+                .verifyComplete();
+        assertEquals(3, mockServer.getRequestCount());
     }
 
     @Test

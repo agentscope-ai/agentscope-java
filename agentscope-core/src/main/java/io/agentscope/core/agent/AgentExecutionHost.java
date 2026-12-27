@@ -15,10 +15,17 @@
  */
 package io.agentscope.core.agent;
 
+import io.agentscope.core.journal.InvocationRecorder;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.state.AgentState;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.function.Supplier;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * Invocation-scoped cooperation with an execution host. Core owns its loop; the host coordinates
@@ -44,9 +51,50 @@ public interface AgentExecutionHost {
         FINALIZATION
     }
 
+    /** Whether the host has fixed recovery state independently of the native start record. */
+    default boolean defersInvocationStart() {
+        return false;
+    }
+
+    /** Stages invocation startup with the first durable effect when supported by the host. */
+    default Mono<Void> startInvocation(
+            InvocationRecorder recorder, List<Msg> input, AgentState state) {
+        return recorder.start(input, state, defersInvocationStart());
+    }
+
+    /** Runs a blocking preparation read outside of reactive event-loop threads. */
+    default <T> Mono<T> blockingPreparation(String queueStage, Callable<T> action) {
+        return Mono.fromCallable(action).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    /** Measures synchronous preparation work on the current execution thread. */
+    default <T> T measurePreparation(String stage, Supplier<T> action) {
+        return action.get();
+    }
+
     /** Runs before a new phase starts; input applied at REASONING enters the next model context. */
     default Mono<Void> beforeBoundary(Boundary boundary, RuntimeContext context, AgentState state) {
         return Mono.empty();
+    }
+
+    /** Tool arguments and additional constraints prepared before native permission evaluation. */
+    record ToolPlan(List<ToolUseBlock> calls, Set<String> confirm, Set<String> denied) {
+        public ToolPlan {
+            calls = List.copyOf(calls);
+            confirm = Set.copyOf(confirm);
+            denied = Set.copyOf(denied);
+        }
+    }
+
+    default Mono<ToolPlan> prepareTools(
+            RuntimeContext context, AgentState state, List<ToolUseBlock> granted) {
+        return Mono.just(new ToolPlan(granted, Set.of(), Set.of()));
+    }
+
+    /** The result that should enter the native conversation after execution. */
+    default Mono<ToolResultBlock> normalizeToolResult(
+            RuntimeContext context, ToolUseBlock call, ToolResultBlock result) {
+        return Mono.just(result);
     }
 
     /** A previously produced reply whose finalization must resume, or null for ordinary execution. */

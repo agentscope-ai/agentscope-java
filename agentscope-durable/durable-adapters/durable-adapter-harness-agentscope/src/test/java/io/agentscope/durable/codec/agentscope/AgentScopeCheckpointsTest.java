@@ -69,7 +69,7 @@ class AgentScopeCheckpointsTest {
                         "7",
                         DurableJson.hash(checkpoint));
         when(backend.checkpoint(new ThreadKey(source, "main"), 7))
-                .thenReturn(new CheckpointView(definition, metadata, checkpoint, 1, settled));
+                .thenReturn(new CheckpointView(definition, metadata, checkpoint, 1, settled, 0));
         var event =
                 new JournalEvent(
                         JournalEvent.SCHEMA_VERSION,
@@ -98,7 +98,7 @@ class AgentScopeCheckpointsTest {
                                 DurableJson.value(Map.of("text", "remember")),
                                 1));
         when(backend.checkpointResources(new ThreadKey(source, "main"), 7)).thenReturn(resources);
-        var receipt = new CommitReceipt("fork", "digest", 1, "cursor");
+        var receipt = new CommitReceipt("fork", "digest", 1, "cursor", false);
         when(backend.restore(any())).thenReturn(receipt);
         var target = definition(new SessionKey("owner", "fork"));
         assertEquals(

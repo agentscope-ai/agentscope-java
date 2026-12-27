@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="910" height="437" viewBox="0 0 910 437" role="img" aria-labelledby="title desc">
+  <title id="title">Tool execution and result delivery</title>
+  <desc id="desc">HarnessAgent can call Toolkit in the application. DurableRuntime drives the Agent via the adapter, saves checkpoints, exchanges requests and results with a client, or routes work through an Executor to a job service or sandbox. Hands Workers are optional.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#36566c"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #19364a; text-anchor: middle }
+    .group { font-size: 19px; font-weight: 700 }
+    .name { font-size: 19px; font-weight: 650 }
+    .detail { font-size: 15px }
+    .label { font-size: 15px; font-weight: 550; fill: #36566c }
+    .wire { stroke: #36566c; stroke-width: 1.8; fill: none; marker-end: url(#arrow) }
+  </style>
+  <rect x="3" y="3" width="562" height="430" rx="17" fill="#edf6ff" stroke="#9abbd6" stroke-width="1.6"/>
+  <rect x="650" y="3" width="257" height="430" rx="17" fill="#edfaf5" stroke="#8ac2ad" stroke-width="1.6"/>
+  <text x="284" y="34" class="group">Agent application process</text>
+  <text x="778" y="34" class="group">Clients and services</text>
+  <rect x="24" y="54" width="212" height="78" rx="11" fill="#fff" stroke="#9aafbc" stroke-width="1.5"/><text x="130" y="87" class="name">HarnessAgent</text><text x="130" y="112" class="detail">AgentScopeAdapter</text>
+  <rect x="347" y="54" width="196" height="78" rx="11" fill="#fff" stroke="#9aafbc" stroke-width="1.5"/><text x="445" y="87" class="name">Toolkit</text><text x="445" y="112" class="detail">In-process methods</text>
+  <rect x="24" y="191" width="212" height="78" rx="11" fill="#fff" stroke="#9aafbc" stroke-width="1.5"/><text x="130" y="224" class="name">DurableRuntime</text><text x="130" y="249" class="detail">Save progress, run Turns</text>
+  <rect x="24" y="326" width="212" height="78" rx="11" fill="#fff" stroke="#9aafbc" stroke-width="1.5"/><text x="130" y="359" class="name">SessionBackend</text><text x="130" y="384" class="detail">Checkpoints, waits, results</text>
+  <rect x="347" y="326" width="196" height="78" rx="11" fill="#fff" stroke="#9aafbc" stroke-width="1.5"/><text x="445" y="359" class="name">Executor</text><text x="445" y="384" class="detail">Optional Hands Worker</text>
+  <rect x="667" y="191" width="223" height="78" rx="11" fill="#fff" stroke="#8ac2ad" stroke-width="1.5"/><text x="778.5" y="224" class="name">Phone or browser</text><text x="778.5" y="249" class="detail">Camera, file picker</text>
+  <rect x="667" y="326" width="223" height="78" rx="11" fill="#fff" stroke="#8ac2ad" stroke-width="1.5"/><text x="778.5" y="359" class="name">Job service or sandbox</text><text x="778.5" y="384" class="detail">Run and track work</text>
+  <path class="wire" d="M236 93 L346 93"/><text x="291" y="85" class="label">Call</text>
+  <path class="wire" d="M130 191 L130 133"/><text x="185" y="167" class="label">Drive Agent</text>
+  <path class="wire" d="M130 269 V325"/><path class="wire" d="M130 290 V270"/><text x="73" y="302" class="label">Read / write</text>
+  <path class="wire" d="M236 210 L666 210"/><text x="451" y="202" class="label">interaction.requested</text>
+  <path class="wire" d="M667 250 L237 250"/><text x="452" y="242" class="label">respondTool</text>
+  <path class="wire" d="M219 269 V289 H459 V325"/><text x="335" y="283" class="label">Dispatch</text>
+  <path class="wire" d="M425 326 V307 H194 V270"/><text x="316" y="324" class="label">Result</text>
+  <path class="wire" d="M543 347 L666 347"/><text x="604.5" y="339" class="label">Start / query</text>
+  <path class="wire" d="M667 386 L544 386"/><text x="605.5" y="405" class="label">State / result</text>
+  <text x="778" y="90" class="detail">Application authorizes</text>
+  <text x="778" y="115" class="detail">and relays the interaction</text>
+</svg>

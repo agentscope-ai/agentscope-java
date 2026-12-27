@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.message.Msg;
@@ -87,6 +88,50 @@ class ReActThreadJournalTest {
         var agent = builder.build();
 
         assertEquals(new ThreadKey("u", expected, "s", "main"), agent.threadKey(context()));
+    }
+
+    @Test
+    void hostedInvocationUsesOnlyItsThreadJournal() {
+        var standalone = new JsonFileAgentStateStore(stateDirectory);
+        standalone.save(
+                "u",
+                "s",
+                "agent_state",
+                AgentState.builder()
+                        .sessionId("s")
+                        .userId("u")
+                        .context(List.of(new UserMessage("standalone-only")))
+                        .build());
+        var model = new CaptureModel();
+        var agent =
+                ReActAgent.builder()
+                        .name("stable")
+                        .model(model)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .stateStore(standalone)
+                        .build();
+        var hosted =
+                RuntimeContext.builder(context())
+                        .put(AgentExecutionHost.class, (ctx, result, finish) -> finish.get())
+                        .build();
+
+        agent.call(List.of(new UserMessage("hosted input")), hosted).block(Duration.ofSeconds(10));
+
+        assertFalse(
+                model.calls.get(0).stream()
+                        .anyMatch(message -> "standalone-only".equals(message.getTextContent())));
+        assertTrue(
+                agent.threadJournal(hosted).readAfter(0, 1000).stream()
+                        .noneMatch(event -> event.type().equals("migration/baseline")));
+        assertEquals(
+                List.of("standalone-only"),
+                standalone
+                        .get("u", "s", "agent_state", AgentState.class)
+                        .orElseThrow()
+                        .getContext()
+                        .stream()
+                        .map(Msg::getTextContent)
+                        .toList());
     }
 
     @Test

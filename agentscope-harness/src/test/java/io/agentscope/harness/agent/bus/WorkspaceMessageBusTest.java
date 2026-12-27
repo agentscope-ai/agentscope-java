@@ -70,6 +70,95 @@ class WorkspaceMessageBusTest {
     // ---- Mode A: drain queue ----
 
     @Test
+    void persistentCompletionsAreIsolatedAndAcknowledgementsSurviveReplacement() {
+        var replacement = new WorkspaceMessageBus(new LocalFilesystem(tempDir, true, 10), "/bus");
+        bus.backgroundCompletion(
+                        "alice", "session", "agent", "same-id", Map.of("hint", "alice"), true)
+                .block();
+        replacement
+                .backgroundCompletion(
+                        "bob", "session", "agent", "same-id", Map.of("hint", "bob"), false)
+                .block();
+        assertEquals(
+                List.of("alice"),
+                replacement.backgroundWakeups().block().stream()
+                        .map(MessageBus.BackgroundCompletion::userId)
+                        .toList());
+        assertEquals(
+                "alice",
+                replacement
+                        .backgroundCompletions("alice", "session", 5)
+                        .block()
+                        .get(0)
+                        .payload()
+                        .get("hint"));
+        assertEquals(
+                "bob",
+                bus.backgroundCompletions("bob", "session", 5)
+                        .block()
+                        .get(0)
+                        .payload()
+                        .get("hint"));
+        assertTrue(bus.backgroundCompletions(null, "session", 5).block().isEmpty());
+        replacement.acknowledgeBackgroundCompletion("alice", "session", "same-id").block();
+        bus.backgroundCompletion(
+                        "alice", "session", "agent", "same-id", Map.of("hint", "duplicate"), true)
+                .block();
+        assertTrue(replacement.backgroundCompletions("alice", "session", 5).block().isEmpty());
+        assertTrue(bus.backgroundWakeups().block().isEmpty());
+        assertEquals(1, bus.backgroundCompletions("bob", "session", 5).block().size());
+    }
+
+    @Test
+    void resultConsumedFromItsTaskRecordDoesNotWakeAfterLatePublication() {
+        bus.acknowledgeBackgroundCompletion("user", "session", "observed-before-notified").block();
+        bus.backgroundCompletion(
+                        "user",
+                        "session",
+                        "agent",
+                        "observed-before-notified",
+                        Map.of("hint", "already seen"),
+                        true)
+                .block();
+        assertTrue(bus.backgroundWakeups().block().isEmpty());
+        assertTrue(bus.backgroundCompletions("user", "session", 5).block().isEmpty());
+    }
+
+    /**
+     * Regression guard for the deflake of #4936/#4950: a windows-latest -T1C run hit
+     * {@code JsonParseException: Unrecognized token 'System'} while a wakeup poll parsed a
+     * completion entry, crashing the whole polling path. One unreadable entry must not take
+     * the bus read path down, and readable entries in the same directory must still surface.
+     */
+    @Test
+    void corruptCompletionEntryIsSkippedAndReadableEntriesStillSurface() throws IOException {
+        bus.backgroundCompletion(
+                        "carol", "session", "agent", "good-id", Map.of("hint", "good"), true)
+                .block();
+        Path completionsDir = tempDir.resolve("bus/background");
+        try (var entries = Files.walk(completionsDir)) {
+            Path goodEntry =
+                    entries.filter(path -> path.toString().endsWith(".json"))
+                            .findFirst()
+                            .orElseThrow();
+            Files.writeString(goodEntry.resolveSibling("corrupt.json"), "System this is not json");
+        }
+
+        assertEquals(
+                "good",
+                assertDoesNotThrow(() -> bus.backgroundCompletions("carol", "session", 5).block())
+                        .get(0)
+                        .payload()
+                        .get("hint"));
+        assertTrue(assertDoesNotThrow(() -> bus.hasBackgroundWakeup("carol", "session").block()));
+        assertEquals(
+                List.of("carol"),
+                assertDoesNotThrow(() -> bus.backgroundWakeups().block()).stream()
+                        .map(MessageBus.BackgroundCompletion::userId)
+                        .toList());
+    }
+
+    @Test
     void pushAndDrainInOrder() {
         bus.queuePush("q1", Map.of("seq", 1)).block();
         bus.queuePush("q1", Map.of("seq", 2)).block();

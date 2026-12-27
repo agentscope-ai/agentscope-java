@@ -24,6 +24,7 @@ import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.Source;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.message.VideoBlock;
@@ -43,8 +44,12 @@ final class AgentScopeMessages {
             return UserMessage.builder().id(id).textContent(value.asText()).build();
         DurableProtocol.validate("input", value);
         var input = DurableJson.convert(value, DurableMessages.Input.class);
+        return UserMessage.builder().id(id).content(nativeContent(input.content())).build();
+    }
+
+    static List<ContentBlock> nativeContent(List<DurableMessages.Content> blocks) {
         var content = new ArrayList<ContentBlock>();
-        for (var block : input.content()) {
+        for (var block : blocks) {
             if (block instanceof DurableMessages.Text text)
                 content.add(TextBlock.builder().text(text.text()).build());
             else if (block instanceof DurableMessages.Image image)
@@ -54,11 +59,25 @@ final class AgentScopeMessages {
             else if (block instanceof DurableMessages.Video video)
                 content.add(new VideoBlock(source(video.source())));
         }
-        return UserMessage.builder().id(id).content(content).build();
+        return List.copyOf(content);
     }
 
     static DurableMessages.Message output(Msg message, String id) {
-        return message(message, id, "assistant");
+        return output(message, id, false);
+    }
+
+    static DurableMessages.Message output(Msg message, String id, boolean saveThinking) {
+        var thinking =
+                saveThinking
+                        ? message.getContent().stream()
+                                .filter(ThinkingBlock.class::isInstance)
+                                .map(ThinkingBlock.class::cast)
+                                .map(ThinkingBlock::getThinking)
+                                .filter(text -> !text.isEmpty())
+                                .toList()
+                        : List.<String>of();
+        return new DurableMessages.Message(
+                "1", id, "assistant", content(message.getContent()), thinking);
     }
 
     private static DurableMessages.Message message(Msg message, String id, String role) {

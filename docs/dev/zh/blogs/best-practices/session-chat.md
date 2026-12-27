@@ -8,7 +8,7 @@ en_link: /dev/en/blogs/best-practices/session-chat
 
 一个使用 HarnessAgent 和 agentscope-durable 的本地聊天应用。它演示持久任务、排队、暂停恢复、交互回答，以及公共消息和工具进度的 SSE 续传。
 
-普通单次问答仍可使用 Agent 的 `call` / `streamEvents`。本例需要在浏览器关闭或应用重启后继续任务，因此通过 `DurableRuntime` 装配本地后端与 AgentScope adapter，业务请求统一使用 `runtime`。概念与通用 API 见 [Durable 持久任务](/dev/zh/docs/harness/durable)。
+普通单次问答仍可使用 Agent 的 `call` / `streamEvents`。本例需要在浏览器关闭或应用重启后继续任务，因此通过 `DurableRuntime` 装配本地后端与 AgentScope adapter，业务请求统一使用 `runtime`。概念与通用 API 见 [Durable 持久任务](/dev/zh/docs/durable/index)。
 
 ## 启动
 

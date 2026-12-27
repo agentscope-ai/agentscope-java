@@ -31,8 +31,8 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.HttpTransportConfig;
 import io.agentscope.core.model.transport.HttpTransportFactory;
-import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
+import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeRequest;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeResponse;
@@ -73,6 +73,7 @@ public class DashScopeChatModel extends ChatModelBase {
     private final String modelName;
     private final boolean stream;
     private final Boolean enableThinking; // nullable
+    private final Boolean preserveThinking; // nullable
     private final Boolean enableSearch; // nullable
     private final EndpointType endpointType;
     private final GenerateOptions defaultOptions;
@@ -80,6 +81,11 @@ public class DashScopeChatModel extends ChatModelBase {
 
     // HTTP client for API calls
     private final DashScopeHttpClient httpClient;
+
+    @Override
+    public boolean observesProviderAttempts() {
+        return true;
+    }
 
     @Override
     public boolean supportsToolChoiceSpecific() {
@@ -209,16 +215,52 @@ public class DashScopeChatModel extends ChatModelBase {
             String publicKeyId,
             String publicKey,
             Collection<String> multimodalModelPatterns) {
+        this(
+                apiKey,
+                modelName,
+                stream,
+                enableThinking,
+                enableSearch,
+                endpointType,
+                defaultOptions,
+                baseUrl,
+                formatter,
+                httpTransport,
+                publicKeyId,
+                publicKey,
+                multimodalModelPatterns,
+                null);
+    }
+
+    private DashScopeChatModel(
+            String apiKey,
+            String modelName,
+            boolean stream,
+            Boolean enableThinking,
+            Boolean enableSearch,
+            EndpointType endpointType,
+            GenerateOptions defaultOptions,
+            String baseUrl,
+            Formatter<DashScopeMessage, DashScopeResponse, DashScopeRequest> formatter,
+            HttpTransport httpTransport,
+            String publicKeyId,
+            String publicKey,
+            Collection<String> multimodalModelPatterns,
+            Boolean preserveThinking) {
         this.modelName = modelName;
         // DashScope only rejects the non-streaming + thinking combination for some open-source
         // thinking models.
         this.stream = stream;
         this.enableThinking = enableThinking;
+        this.preserveThinking = preserveThinking;
         this.enableSearch = enableSearch;
         this.endpointType = endpointType != null ? endpointType : EndpointType.AUTO;
         this.defaultOptions =
                 defaultOptions != null ? defaultOptions : GenerateOptions.builder().build();
-        this.formatter = formatter != null ? formatter : new DashScopeChatFormatter();
+        this.formatter =
+                formatter != null
+                        ? formatter
+                        : new DashScopeChatFormatter(Boolean.TRUE.equals(preserveThinking));
 
         // Initialize HTTP client with provided transport or factory default
         HttpTransport transport =
@@ -464,6 +506,10 @@ public class DashScopeChatModel extends ChatModelBase {
             request.getParameters().setEnableThinking(enableThinking);
         }
 
+        if (preserveThinking != null) {
+            request.getParameters().setPreserveThinking(preserveThinking);
+        }
+
         if (Boolean.TRUE.equals(enableThinking) && options.getThinkingBudget() != null) {
             request.getParameters().setThinkingBudget(options.getThinkingBudget());
         }
@@ -522,6 +568,7 @@ public class DashScopeChatModel extends ChatModelBase {
         private String modelName;
         private boolean stream = true;
         private Boolean enableThinking;
+        private Boolean preserveThinking;
         private Boolean enableSearch;
         private EndpointType endpointType;
         private GenerateOptions defaultOptions = null;
@@ -579,6 +626,28 @@ public class DashScopeChatModel extends ChatModelBase {
          */
         public Builder enableThinking(Boolean enableThinking) {
             this.enableThinking = enableThinking;
+            return this;
+        }
+
+        /**
+         * Sets whether historical assistant thinking is replayed to the model.
+         *
+         * <p>When true, assistant {@code ThinkingBlock}s in the conversation history are sent
+         * back as {@code reasoning_content} and {@code preserve_thinking} is set on the request.
+         * Only enable for models officially documented to accept thinking history (e.g.
+         * qwen4-max, qwen3.8-max). Replay applies to the default {@link DashScopeChatFormatter};
+         * a custom formatter handles its own replay. Not compatible with
+         * {@code thinking_display=summarized} (set via additional body params): encrypted
+         * thinking content is not retained, so replaying the returned summary would violate the
+         * API contract.
+         *
+         * @param preserveThinking true to replay thinking history, false to send
+         *     {@code preserve_thinking=false} without replay, null (default) to neither replay
+         *     nor send the parameter, leaving the server-side default up to the model
+         * @return this builder instance
+         */
+        public Builder preserveThinking(Boolean preserveThinking) {
+            this.preserveThinking = preserveThinking;
             return this;
         }
 
@@ -697,7 +766,7 @@ public class DashScopeChatModel extends ChatModelBase {
          * determined as follows:
          *
          * <ul>
-         *   <li>If only {@code proxy()} is called: the default {@link OkHttpTransport}
+         *   <li>If only {@code proxy()} is called: the default {@link ReactorNettyHttpTransport}
          *       is used with the specified proxy configuration applied.
          *   <li>If only {@code httpTransport()} is called: the provided transport is
          *       used as-is (proxy must be configured within the transport's own
@@ -869,11 +938,13 @@ public class DashScopeChatModel extends ChatModelBase {
                             transport,
                             finalPublicKeyId,
                             finalPublicKey,
-                            multimodalModelPatterns);
+                            multimodalModelPatterns,
+                            preserveThinking);
             model.setContextWindowSize(
                     contextWindowSize >= 0
                             ? contextWindowSize
-                            : ModelContextWindows.lookup(modelName, ModelContextWindows.DASHSCOPE));
+                            : ModelContextWindows.resolve(
+                                    modelName, ModelContextWindows.DASHSCOPE));
             if (nativeStructuredOutput != null) {
                 model.setNativeStructuredOutput(nativeStructuredOutput);
             }
@@ -909,9 +980,11 @@ public class DashScopeChatModel extends ChatModelBase {
 
             if (proxyConfig != null) {
                 // Only proxy() called → use default transport with proxy
-                return OkHttpTransport.builder()
-                        .config(HttpTransportConfig.builder().proxy(proxyConfig).build())
-                        .build();
+                var transport =
+                        new ReactorNettyHttpTransport(
+                                HttpTransportConfig.builder().proxy(proxyConfig).build());
+                HttpTransportFactory.register(transport);
+                return transport;
             }
 
             // Neither called → use factory default

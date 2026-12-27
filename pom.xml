@@ -52,7 +52,7 @@
 
         <!-- Alibaba Cloud SDK transitive version-range pins; see dependencyManagement below. -->
         <aliyun-tea.version>1.4.1</aliyun-tea.version>
-        <aliyun-java-sdk-core.version>4.7.8</aliyun-java-sdk-core.version>
+        <aliyun-java-sdk-core.version>4.8.0</aliyun-java-sdk-core.version>
 
         <maven.deploy.skip>false</maven.deploy.skip>
         <argLine>-Xms512m -Xmx1024m</argLine>
@@ -354,6 +354,25 @@
                             <goal>report</goal>
                         </goals>
                         <phase>test</phase>
+                    </execution>
+                    <execution>
+                        <id>merge-reactor-coverage</id>
+                        <phase>none</phase>
+                        <inherited>false</inherited>
+                        <goals>
+                            <goal>merge</goal>
+                        </goals>
+                        <configuration>
+                            <fileSets>
+                                <fileSet>
+                                    <directory>${project.basedir}</directory>
+                                    <includes>
+                                        <include>agentscope-*/**/target/jacoco.exec</include>
+                                    </includes>
+                                </fileSet>
+                            </fileSets>
+                            <destFile>${project.build.directory}/jacoco-merged.exec</destFile>
+                        </configuration>
                     </execution>
                 </executions>
             </plugin>

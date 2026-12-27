@@ -20,22 +20,39 @@ import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.CommitReceipt;
 import io.agentscope.durable.DurableTypes.Frame;
 import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.DurableTypes.LeaseControl;
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.LiveEventInput;
 import io.agentscope.durable.DurableTypes.RunView;
+import io.agentscope.durable.DurableTypes.Signal;
+import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.DurableTypes.TurnInputs;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /** Invocation-scoped fenced access, never stored in a reusable Agent field. */
 public final class HarnessContext {
     private final SessionBackend backend;
     private final Lease lease;
+    private final DurableSettings settings;
     private final AtomicBoolean stopped;
     private final LiveEvents liveEvents;
+    private final BooleanSupplier draining;
+    // These invocation transitions can wait for a JDBC connection or network I/O.
+    private final ReentrantLock invocationLock = new ReentrantLock();
+    private Frame initialFrame;
+    private final AtomicLong revision = new AtomicLong(-1);
+    private final Supplier<LeaseControl> controls;
     private final String invocationRequest = UUID.randomUUID().toString();
     private RunView invocation;
+    private volatile boolean ownershipReleased;
 
     public HarnessContext(SessionBackend backend, Lease lease, AtomicBoolean stopped) {
         this(backend, lease, stopped, LiveEvents.none());
@@ -43,37 +60,173 @@ public final class HarnessContext {
 
     HarnessContext(
             SessionBackend backend, Lease lease, AtomicBoolean stopped, LiveEvents liveEvents) {
+        this(backend, lease, stopped, liveEvents, () -> false);
+    }
+
+    HarnessContext(
+            SessionBackend backend,
+            Lease lease,
+            AtomicBoolean stopped,
+            LiveEvents liveEvents,
+            BooleanSupplier draining) {
+        this(
+                backend,
+                lease,
+                stopped,
+                liveEvents,
+                draining,
+                null,
+                () -> backend.leaseControl(lease),
+                DurableSettings.builder().build());
+    }
+
+    HarnessContext(
+            SessionBackend backend,
+            Lease lease,
+            AtomicBoolean stopped,
+            LiveEvents liveEvents,
+            BooleanSupplier draining,
+            Frame initialFrame,
+            Supplier<LeaseControl> controls,
+            DurableSettings settings) {
+        this.settings = Objects.requireNonNull(settings);
         this.backend = Objects.requireNonNull(backend);
         this.lease = Objects.requireNonNull(lease);
         this.stopped = Objects.requireNonNull(stopped);
         this.liveEvents = Objects.requireNonNull(liveEvents);
+        this.draining = Objects.requireNonNull(draining);
+        this.initialFrame = initialFrame;
+        if (initialFrame != null) revision.set(initialFrame.turn().revision());
+        this.controls = Objects.requireNonNull(controls);
+    }
+
+    public DurableSettings settings() {
+        return settings;
+    }
+
+    /** Check committed consumption across all Runs before starting a new logical model call. */
+    public void checkModelBudget() {
+        if (!settings.hasModelLimits()) return;
+        check();
+        var usage =
+                backend.usage(
+                        lease.session(), lease.thread().threadId(), lease.turnId(), null, false);
+        var remaining = settings.remaining(usage);
+        if (remaining.exhausted()) {
+            String limit =
+                    Long.valueOf(0).equals(remaining.modelCalls())
+                            ? "maxModelCallsPerTurn"
+                            : "maxTokensPerTurn";
+            throw new DurableException(
+                    DurableException.Code.INVALID, "Turn model quota reached: " + limit);
+        }
     }
 
     public Lease lease() {
         return lease;
     }
 
+    /** The host is yielding ownership. Finish a durable phase and return without pausing the Turn. */
+    public boolean draining() {
+        return draining.getAsBoolean();
+    }
+
+    /** Identity fixed by this claim, materialized by the native start commit. */
+    public String plannedRunId() {
+        return plannedRunId(lease.thread(), lease.turnId(), lease.epoch());
+    }
+
+    static String plannedRunId(ThreadKey thread, String turnId, long epoch) {
+        var claim = DurableJson.hash(List.of(thread, turnId, epoch));
+        return "run_" + UUID.nameUUIDFromBytes(claim.getBytes(StandardCharsets.UTF_8));
+    }
+
     /** Prepare immediately before one native call; retries keep the invocation's start identity. */
-    public synchronized RunView prepareRun() {
-        check();
-        if (invocation != null) return invocation;
+    public RunView prepareRun() {
+        invocationLock.lock();
         try {
-            invocation = backend.prepareRun(lease, invocationRequest);
-        } catch (DurableException uncertain) {
-            if (uncertain.code() != DurableException.Code.UNAVAILABLE) throw uncertain;
+            check();
+            if (invocation != null) return invocation;
             try {
                 invocation = backend.prepareRun(lease, invocationRequest);
-            } catch (RuntimeException unresolved) {
-                stopped.set(true);
-                throw unresolved;
+            } catch (DurableException uncertain) {
+                if (uncertain.code() != DurableException.Code.UNAVAILABLE) throw uncertain;
+                try {
+                    invocation = backend.prepareRun(lease, invocationRequest);
+                } catch (RuntimeException unresolved) {
+                    stopped.set(true);
+                    throw unresolved;
+                }
             }
+            return invocation;
+        } finally {
+            invocationLock.unlock();
         }
-        return invocation;
+    }
+
+    /** Discard stale host evidence without marking it as applied. */
+    public void rejectNativeToolReconciliation(Signal signal) {
+        check();
+        backend.rejectNativeToolReconciliation(lease, signal.id());
+    }
+
+    /** Optional change hints; callers must still repair lost hints by reading durable state. */
+    public Wakeups wakeups() {
+        check();
+        return backend.wakeups();
     }
 
     public Frame frame() {
         check();
-        var frame = backend.frame(lease);
+        var frame = verify(backend.frame(lease));
+        revision.accumulateAndGet(frame.turn().revision(), Math::max);
+        return frame;
+    }
+
+    /** The committed starting state of this attempt, captured after ownership was proven. */
+    public Frame initialFrame() {
+        invocationLock.lock();
+        try {
+            check();
+            if (initialFrame == null) initialFrame = frame();
+            return verify(initialFrame);
+        } finally {
+            invocationLock.unlock();
+        }
+    }
+
+    /** Last acknowledged Turn version for an optimistic write in this invocation. */
+    public long commitRevision() {
+        long observed = revision.get();
+        return observed >= 0 ? observed : initialFrame().turn().revision();
+    }
+
+    /** Current invocation controls without loading native state. */
+    public LeaseControl control() {
+        check();
+        return controls.get();
+    }
+
+    /** Read authoritative controls before crossing a provider boundary. */
+    public LeaseControl verifyControl() {
+        check();
+        var control = backend.leaseControl(lease);
+        revision.accumulateAndGet(control.revision(), Math::max);
+        return control;
+    }
+
+    public TurnInputs pendingInputs() {
+        check();
+        var inputs = backend.pendingInputs(lease);
+        revision.accumulateAndGet(inputs.control().revision(), Math::max);
+        return inputs;
+    }
+
+    public long now() {
+        return control().now();
+    }
+
+    private static Frame verify(Frame frame) {
         if (!frame.checkpoint().isNull()) {
             if (frame.checkpointMetadata() == null)
                 throw new DurableException(
@@ -92,27 +245,41 @@ public final class HarnessContext {
         return backend.journal(lease, after, limit);
     }
 
+    /** Read just the immutable journal suffix captured by the claim. */
+    public List<JsonNode> replayJournal(long after, int limit) {
+        return backend.replayJournal(lease, initialFrame().journalHead(), after, limit);
+    }
+
     public CommitReceipt commit(Commit command) {
-        check();
+        invocationLock.lock();
         try {
-            return backend.commit(lease, command);
-        } catch (DurableException uncertain) {
-            if (uncertain.code() != DurableException.Code.UNAVAILABLE) throw uncertain;
+            check();
             try {
-                var receipt = backend.receipt(lease.thread(), lease.turnId(), command.commitId());
-                if (receipt.isPresent()) {
-                    if (!receipt.get().digest().equals(DurableJson.hash(command)))
-                        throw new DurableException(
-                                DurableException.Code.CONFLICT, "Commit identity content changed");
-                    return receipt.get();
+                return observe(backend.commit(lease, command));
+            } catch (DurableException uncertain) {
+                if (uncertain.code() != DurableException.Code.UNAVAILABLE) throw uncertain;
+                try {
+                    // Replaying the same commit returns its receipt or performs the original write.
+                    return observe(backend.commit(lease, command));
+                } catch (RuntimeException unresolved) {
+                    // Recovery must establish the committed state before any further native effect.
+                    stopped.set(true);
+                    throw unresolved;
                 }
-                return backend.commit(lease, command);
-            } catch (RuntimeException unresolved) {
-                // No further native writes or effects until a new owner reads authoritative state.
-                stopped.set(true);
-                throw unresolved;
             }
+        } finally {
+            invocationLock.unlock();
         }
+    }
+
+    boolean ownershipReleased() {
+        return ownershipReleased;
+    }
+
+    private CommitReceipt observe(CommitReceipt receipt) {
+        revision.accumulateAndGet(receipt.revision(), Math::max);
+        if (receipt.ownershipReleased()) ownershipReleased = true;
+        return receipt;
     }
 
     /**
@@ -144,6 +311,11 @@ public final class HarnessContext {
         }
     }
 
+    public <T> ThreadState.Value<T> state(ThreadState<T> definition) {
+        check();
+        return definition.read(backend.threadState(lease.thread(), definition.name()));
+    }
+
     public JsonNode resource(SessionResources.Request request) {
         check();
         try {
@@ -157,6 +329,11 @@ public final class HarnessContext {
                 throw unresolved;
             }
         }
+    }
+
+    public SessionResources.Snapshot resourceSnapshot(SessionResources.Version version) {
+        check();
+        return backend.resourceSnapshot(lease, version);
     }
 
     /** Stop this native attempt; the runtime releases ownership and recovery reads committed state. */

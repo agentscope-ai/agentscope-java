@@ -40,6 +40,65 @@ AnthropicChatModel model = AnthropicChatModel.builder()
     .build();
 ```
 
+## Messages API version
+
+Requests default to Anthropic API version `2026-10-21`. That version rejects
+`temperature`, `top_p`, and `top_k`, including values set through
+`additionalBodyParam`. AgentScope reports these settings before sending the request.
+It also rejects documents directly in assistant messages and non-empty citations
+on user text, including within search results and document content. Send documents in user messages.
+
+To retain sampling settings on a model or gateway that supports the older API,
+set `anthropic-version` explicitly:
+
+```java
+import io.agentscope.core.model.GenerateOptions;
+
+GenerateOptions legacyOptions = GenerateOptions.builder()
+    .additionalHeader("anthropic-version", "2023-06-01")
+    .temperature(0.2)
+    .build();
+```
+
+Pass these options to `AnthropicChatModel.Builder.defaultOptions(legacyOptions)` or
+to a single model call. A version set on a single call takes precedence over
+the model default, regardless of header-name casing. Omit the version header to
+use the default, or supply a nonblank value. The same rules apply to streaming
+and non-streaming calls.
+
+Custom formatters that construct SDK messages can use `MessageParam.ofUser(...)`,
+`MessageParam.ofAssistant(...)` or the corresponding `…OfContentBlockParams(...)`
+factories. Start-of-conversation system instructions continue to use the top-level
+`system` field.
+
+When the service includes an error code or request ID in an HTTP failure,
+AgentScope includes the available fields in the reported error.
+
+## Prompt caching
+
+Enable automatic prompt-caching breakpoints per request or via `defaultOptions` with
+`GenerateOptions.builder().cacheControl(true).build()`, and optionally configure `cacheTtl("1h")` on
+`AnthropicChatModel.builder()` (defaulting to Anthropic's 5-minute ephemeral cache).
+The built-in formatters reserve space for explicit breakpoints on tools, the system prompt,
+and conversation messages, including a top-level `cache_control` supplied through
+`additionalBodyParams`. AgentScope uses the remaining slots in order for the last eager client tool,
+the leading system prompt, and the latest eligible conversation message. When the supplied
+breakpoints exceed four, AgentScope logs a warning and sends them unchanged. The provider
+decides whether to accept the request.
+
+`MessageMetadataKeys.CACHE_CONTROL` controls where the built-in formatters place breakpoints:
+
+- `true` places a breakpoint on the last eligible block of the message or the leading
+  `SYSTEM` prompt, even when automatic placement is disabled.
+- `false` skips that message or leading `SYSTEM` prompt when placing a breakpoint.
+  A later breakpoint can still cache the prefix that contains it.
+
+With automatic placement enabled, the formatters look backward past excluded messages and
+thinking-only messages. Setting `GenerateOptions.cacheControl` to `null` or `false` disables
+AgentScope's automatic placement. Subclasses inherit the built-in cache policy unless they
+override a legacy hook such as `format(List)` or `applyCacheControl(List)`. A formatter that
+overrides an options-aware formatting hook uses the request-scoped path.
+
 ## Server-side tools
 
 Anthropic built-in tools run on Anthropic's infrastructure instead of the local AgentScope toolkit.

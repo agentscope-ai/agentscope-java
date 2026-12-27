@@ -16,6 +16,7 @@
 
 package io.agentscope.extensions.judge.jev;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -25,7 +26,23 @@ import java.util.Objects;
  *
  * <p>The model may be omitted; the client then applies its configured default model.
  */
-public record SystemOneRequest(Object state, String model, Map<String, Question> questions) {
+public record SystemOneRequest(
+        Object state,
+        String model,
+        Map<String, Question> questions,
+        @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, ImageAsset> assets) {
+
+    public SystemOneRequest {
+        assets = assets == null ? Map.of() : Map.copyOf(assets);
+        if (assets.keySet().stream().anyMatch(String::isBlank)) {
+            throw new IllegalArgumentException("image references must not be blank");
+        }
+    }
+
+    /** Creates a request without images. */
+    public SystemOneRequest(Object state, String model, Map<String, Question> questions) {
+        this(state, model, questions, Map.of());
+    }
 
     public static Builder builder() {
         return new Builder();
@@ -35,6 +52,7 @@ public record SystemOneRequest(Object state, String model, Map<String, Question>
         private Object state;
         private String model;
         private final Map<String, Question> questions = new LinkedHashMap<>();
+        private final Map<String, ImageAsset> assets = new LinkedHashMap<>();
 
         public Builder state(Object state) {
             this.state = state;
@@ -61,8 +79,19 @@ public record SystemOneRequest(Object state, String model, Map<String, Question>
             return this;
         }
 
+        /**
+         * Attaches an image and opts this request into experimental vision support.
+         * Use the reference in the state, instructions, or criteria.
+         */
+        public Builder asset(String reference, ImageAsset image) {
+            assets.put(
+                    Objects.requireNonNull(reference, "reference"),
+                    Objects.requireNonNull(image, "image"));
+            return this;
+        }
+
         public SystemOneRequest build() {
-            return new SystemOneRequest(state, model, Map.copyOf(questions));
+            return new SystemOneRequest(state, model, Map.copyOf(questions), assets);
         }
     }
 }

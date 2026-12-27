@@ -16,6 +16,7 @@
 
 package io.agentscope.extensions.durable.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -30,8 +31,14 @@ import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
+import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.SessionBackend;
+import io.agentscope.durable.SessionStreamEvent.Committed;
+import io.agentscope.durable.SessionStreamEvent.SnapshotReset;
 import io.agentscope.durable.Wakeups;
+import io.agentscope.durable.store.ObjectStore;
+import io.agentscope.durable.store.ObjectStore.Reference;
+import io.agentscope.durable.store.RecordObjectStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
@@ -126,7 +133,9 @@ class BackendAssemblyTest {
             backend.close();
             backend.close();
             assertThrows(IllegalStateException.class, () -> backend.snapshot(session));
-            assertEquals(receipt, other.admission(session, "request").orElseThrow());
+            assertEquals(
+                    receipt,
+                    other.admission(new ThreadKey(session, "main"), "request").orElseThrow());
             backend = open();
             assertEquals(
                     receipt,
@@ -134,6 +143,47 @@ class BackendAssemblyTest {
                             new ThreadKey(session, "main"), "request", DurableJson.value("hello")));
             if (dataSource == null)
                 assertTrue(Files.isRegularFile(directory.resolve("nested/data/durable.db")));
+        }
+    }
+
+    @Test
+    void localBackendPersistsObjectsAcrossReopen() throws Exception {
+        var data = directory.resolve("object-recovery");
+        byte[] content = new byte[32 * 1024];
+        boolean windows = data.getFileSystem().getSeparator().equals("\\");
+        Reference written;
+        Reference fileReference = null;
+        Reference databaseReference = null;
+        byte[] fileContent = {1};
+        byte[] databaseContent = {2};
+        try (var local = LocalBackend.open(data)) {
+            local.create(
+                    new SessionSpec(
+                            session,
+                            new ThreadBinding("fixture", "v1", "1"),
+                            DurableJson.value(null)));
+            written = local.putObject(session, content);
+            assertEquals("files", written.store());
+            var objects = data.resolve("objects");
+            assertEquals(!windows, Files.isRegularFile(objects.resolve(written.key())));
+            if (windows) {
+                // Legacy file objects and SQLite-backed "files" ids must both remain readable.
+                fileReference = ObjectStore.reference("files", written.scope(), fileContent);
+                var file = objects.resolve(fileReference.key());
+                Files.createDirectories(file.getParent());
+                Files.write(file, fileContent);
+                new RecordObjectStore(local.localStorage().orElseThrow().records())
+                        .put(written.scope(), databaseContent);
+                databaseReference =
+                        ObjectStore.reference("files", written.scope(), databaseContent);
+            }
+        }
+        try (var reopened = LocalBackend.open(data)) {
+            assertArrayEquals(content, reopened.readObject(session, written));
+            if (windows) {
+                assertArrayEquals(fileContent, reopened.readObject(session, fileReference));
+                assertArrayEquals(databaseContent, reopened.readObject(session, databaseReference));
+            }
         }
     }
 
@@ -158,12 +208,14 @@ class BackendAssemblyTest {
             String cursor;
             try (var observer =
                     runtime.getSession(session)
-                            .observe(
-                                    snapshot -> {
-                                        assertEquals(1, snapshot.turns().size());
-                                        snapshotReady.countDown();
-                                    },
+                            .subscribeEvents(
+                                    EventStreamOptions.builder().fromSnapshot().build(),
                                     event -> {
+                                        if (event instanceof SnapshotReset reset) {
+                                            assertEquals(1, reset.snapshot().turns().size());
+                                            snapshotReady.countDown();
+                                            return;
+                                        }
                                         if (calls.incrementAndGet() == 1)
                                             throw new DurableException(
                                                     DurableException.Code.CURSOR_EXPIRED,
@@ -187,13 +239,12 @@ class BackendAssemblyTest {
             var third = runtime.getSession(session).submit("third", "input");
             try (var observer =
                     runtime.getSession(session)
-                            .observe(
-                                    cursor,
-                                    snapshot -> {
-                                        throw new AssertionError("Unexpected snapshot");
-                                    },
+                            .subscribeEvents(
+                                    EventStreamOptions.builder().after(cursor).build(),
                                     event -> {
-                                        assertEquals(third.turnId(), event.turnId());
+                                        if (!(event instanceof Committed committed))
+                                            throw new AssertionError("Unexpected snapshot");
+                                        assertEquals(third.turnId(), committed.event().turnId());
                                         resumed.countDown();
                                     })) {
                 assertTrue(resumed.await(5, TimeUnit.SECONDS));
@@ -214,16 +265,17 @@ class BackendAssemblyTest {
         try (var runtime = runtime();
                 var observer =
                         runtime.getSession(session)
-                                .observe(
-                                        old,
-                                        snapshot -> {
-                                            if (resets.incrementAndGet() == 1)
-                                                throw new IllegalStateException(
-                                                        "Projection unavailable");
-                                            assertEquals(2, snapshot.turns().size());
-                                            reset.countDown();
-                                        },
-                                        event -> delivered.countDown())) {
+                                .subscribeEvents(
+                                        EventStreamOptions.builder().after(old).build(),
+                                        event -> {
+                                            if (event instanceof SnapshotReset snapshot) {
+                                                if (resets.incrementAndGet() == 1)
+                                                    throw new IllegalStateException(
+                                                            "Projection unavailable");
+                                                assertEquals(2, snapshot.snapshot().turns().size());
+                                                reset.countDown();
+                                            } else delivered.countDown();
+                                        })) {
             assertTrue(reset.await(5, TimeUnit.SECONDS));
             runtime.getSession(session).submit("three", "input");
             assertTrue(delivered.await(5, TimeUnit.SECONDS));
@@ -258,12 +310,20 @@ class BackendAssemblyTest {
         try (var runtime = runtime();
                 var first =
                         runtime.getSession(session)
-                                .observe(
-                                        s -> snapshots.countDown(),
-                                        e -> firstCalls.incrementAndGet());
+                                .subscribeEvents(
+                                        EventStreamOptions.builder().fromSnapshot().build(),
+                                        e -> {
+                                            if (e instanceof SnapshotReset) snapshots.countDown();
+                                            else firstCalls.incrementAndGet();
+                                        });
                 var second =
                         runtime.getSession(session)
-                                .observe(s -> snapshots.countDown(), e -> delivered.countDown())) {
+                                .subscribeEvents(
+                                        EventStreamOptions.builder().fromSnapshot().build(),
+                                        e -> {
+                                            if (e instanceof SnapshotReset) snapshots.countDown();
+                                            else delivered.countDown();
+                                        })) {
             assertTrue(snapshots.await(5, TimeUnit.SECONDS));
             first.close();
             first.close();
@@ -279,7 +339,9 @@ class BackendAssemblyTest {
                             .cancellationRequested());
             assertThrows(
                     IllegalStateException.class,
-                    () -> runtime.getSession(session).observe(s -> {}, e -> {}));
+                    () ->
+                            runtime.getSession(session)
+                                    .subscribeEvents(EventStreamOptions.defaults(), e -> {}));
             assertEquals(1, backend.snapshot(session).turns().size());
         }
     }
@@ -294,10 +356,14 @@ class BackendAssemblyTest {
         try (var runtime = runtime();
                 var observer =
                         runtime.getSession(session)
-                                .observe(
-                                        snapshot -> initialized.countDown(),
+                                .subscribeEvents(
+                                        EventStreamOptions.builder().fromSnapshot().build(),
                                         event -> {
-                                            seen.add(event.turnId());
+                                            if (!(event instanceof Committed committed)) {
+                                                initialized.countDown();
+                                                return;
+                                            }
+                                            seen.add(committed.event().turnId());
                                             if (seen.size() == 1) {
                                                 entered.countDown();
                                                 try {

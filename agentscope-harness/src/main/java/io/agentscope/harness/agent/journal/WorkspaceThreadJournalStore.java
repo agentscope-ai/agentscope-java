@@ -113,7 +113,7 @@ public final class WorkspaceThreadJournalStore implements ThreadJournalStore {
     }
 
     private static String normalizeUser(String user) {
-        return user == null || user.isEmpty() ? null : user;
+        return user == null || user.isBlank() ? null : user;
     }
 
     private static String decodeUser(String segment) {

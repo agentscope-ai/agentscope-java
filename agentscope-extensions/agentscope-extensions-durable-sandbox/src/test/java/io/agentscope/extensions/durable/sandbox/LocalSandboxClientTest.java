@@ -27,7 +27,6 @@ import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.Executor;
-import io.agentscope.durable.ToolBinding;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.layout.DirEntry;
@@ -36,14 +35,95 @@ import io.agentscope.harness.agent.sandbox.layout.LocalFileEntry;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LocalSandboxClientTest {
     @TempDir Path directory;
+
+    @Test
+    void backgroundPreparationRetriesTheOriginalDirectoryAfterLosingTheCreateReply()
+            throws Exception {
+        var binding =
+                new SandboxBindings.Binding("tenant", "prewarm", "v1", DurableJson.value(Map.of()));
+        var local =
+                new LocalSandboxClient(directory.resolve("sandboxes")).target(new WorkspaceSpec());
+        var dropReply = new AtomicBoolean(true);
+        var faulty =
+                local.withRecoverableCreation(
+                        id -> {
+                            var original = local.recoverableCreation().ensure(id);
+                            if (dropReply.getAndSet(false))
+                                throw new IOException("Lost creation reply");
+                            return original;
+                        });
+        try (var database = JdbcRecordStore.sqlite(directory.resolve("prewarm.db"));
+                var first =
+                        SandboxBindings.builder()
+                                .stateStore(database)
+                                .resolver(ignored -> faulty)
+                                .retryInterval(Duration.ofMillis(1))
+                                .onError(ignored -> {})
+                                .build();
+                var replacement =
+                        SandboxBindings.builder()
+                                .stateStore(database)
+                                .resolver(ignored -> local)
+                                .build()) {
+            first.requestPreparation(binding);
+            first.tickPreparation();
+            var pending = first.status(binding);
+            assertFalse(pending.ready());
+            var directoryMarker =
+                    directory
+                            .resolve("sandboxes")
+                            .resolve(pending.creationId())
+                            .resolve("preserve");
+            Files.writeString(directoryMarker, "original");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            do {
+                replacement.tickPreparation();
+                if (replacement.status(binding).ready()) break;
+                TimeUnit.MILLISECONDS.sleep(5);
+            } while (System.nanoTime() < deadline);
+            var finished = replacement.status(binding);
+            assertTrue(finished.ready());
+            assertEquals(pending.creationId(), finished.resourceId());
+            assertEquals("original", Files.readString(directoryMarker));
+        }
+    }
+
+    @Test
+    void concurrentCreationReopensOnlyTheOriginalReceiptAndPreservesWorkspaceChanges()
+            throws Exception {
+        var workspace = new WorkspaceSpec();
+        workspace.getEntries().put("seed", new FileEntry("seed"));
+        var client = new LocalSandboxClient(directory);
+        var create = client.target(workspace).recoverableCreation();
+        var id = UUID.randomUUID().toString();
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var a = pool.submit(() -> create.ensure(id));
+            var b = pool.submit(() -> create.ensure(id));
+            assertEquals(id, client.identity(a.get(10, TimeUnit.SECONDS)));
+            assertEquals(id, client.identity(b.get(10, TimeUnit.SECONDS)));
+        } finally {
+            pool.shutdownNow();
+        }
+        Path dir = directory.resolve(id);
+        Files.writeString(dir.resolve("seed"), "edited");
+        create.ensure(id);
+        assertEquals("edited", Files.readString(dir.resolve("seed")));
+        Files.writeString(dir.resolve(".durable-sandbox-identity"), "unrelated");
+        assertThrows(IOException.class, () -> create.ensure(id));
+    }
 
     @Test
     void durableReplacementReusesOriginalDirectoryAndCleanupWaitsForBarrier() throws Exception {
@@ -54,14 +134,7 @@ class LocalSandboxClientTest {
         var binding =
                 new SandboxBindings.Binding(
                         "tenant", "workspace", "v1", DurableJson.value(Map.of()));
-        var tool =
-                new ToolBinding(
-                        "shell",
-                        "v1",
-                        "hands",
-                        DurableJson.value(
-                                Map.of("name", "shell", "parameters", Map.of("type", "object"))),
-                        DurableJson.value(Map.of("operation", "sandbox.exec")));
+        var tool = SandboxOperation.EXEC.bind("shell", "v1", "hands", "Execute a command");
         var request =
                 new ExecutionRequest(
                         "effect",
@@ -78,6 +151,17 @@ class LocalSandboxClientTest {
         String original;
         try (var records = JdbcRecordStore.sqlite(directory.resolve("local.db"))) {
             var client = new LocalSandboxClient(root);
+            String creation = UUID.randomUUID().toString();
+            records.transaction(
+                    binding.key(),
+                    tx -> {
+                        var state = new SandboxBindings.State();
+                        state.binding = binding;
+                        state.digest = DurableJson.hash(binding);
+                        state.creationId = creation;
+                        tx.put("", DurableJson.value(state));
+                        return null;
+                    });
             try (var first =
                     SandboxBindings.builder()
                             .stateStore(records)

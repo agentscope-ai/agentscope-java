@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Sessions and device access for a personal agent</title>
+  <desc id="desc">Clients share the same Session through the cloud assistant. The embedded DurableRuntime tracks delegations and approvals. Hands runs tools on the authorized device. Approving on a phone does not transfer file access.</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .zone { fill: #ebf6f3; stroke: #75b3a9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    .neutral { fill: #f0f5f8; stroke: #a1baca }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="520" fill="#f9fbfc"/>
+
+  <!-- Client access -->
+  <rect x="16" y="16" width="250" height="488" rx="18" class="neutral"/>
+  <text x="141" y="50" class="heading blue">Clients</text>
+  <rect x="32" y="84" width="218" height="100" rx="12" class="panel"/>
+  <text x="141" y="119" class="title">Desktop</text>
+  <text x="141" y="150" class="note blue">Request and track</text>
+  <rect x="32" y="230" width="218" height="100" rx="12" class="panel"/>
+  <text x="141" y="265" class="title">Phone</text>
+  <text x="141" y="296" class="note blue">Review and approve</text>
+  <rect x="32" y="376" width="218" height="100" rx="12" class="panel"/>
+  <text x="141" y="411" class="title">Group chat</text>
+  <text x="141" y="442" class="note blue">Approved summaries</text>
+
+  <!-- Cloud application and its embedded runtime -->
+  <rect x="412" y="16" width="772" height="306" rx="18" class="group"/>
+  <text x="436" y="50" class="heading blue" style="text-anchor: start">Cloud assistant application</text>
+  <text x="1160" y="50" class="note blue" style="text-anchor: end">One Session</text>
+  <rect x="434" y="84" width="728" height="84" rx="12" class="panel"/>
+  <text x="798" y="111" class="title">Session API</text>
+  <text x="798" y="142" class="note blue">Verify identity, route messages and filter visible events</text>
+  <path d="M268 105H432" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="350" y="87" class="label blue">Requests</text>
+  <path d="M432 148H268" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="350" y="167" class="label green">Updates</text>
+  <rect x="434" y="218" width="289" height="84" rx="12" class="panel"/>
+  <text x="578.5" y="245" class="title">Main agent + subagents</text>
+  <text x="578.5" y="276" class="note blue">Main and child Threads</text>
+  <rect x="880" y="218" width="282" height="84" rx="12" class="accent"/>
+  <text x="1021" y="245" class="title white">DurableRuntime</text>
+  <text x="1021" y="276" class="note white">Embedded in the app</text>
+  <path d="M1021 170V216" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="1000" y="192" class="label green" style="text-anchor: end">Turn control and events</text>
+  <path d="M725 237H878" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="801" y="219" class="label blue">Delegate</text>
+  <path d="M878 279H725" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="801" y="298" class="label green">Results</text>
+
+  <!-- Device permission boundary -->
+  <rect x="412" y="382" width="772" height="122" rx="16" class="zone"/>
+  <text x="436" y="425" class="title green" style="text-anchor: start">Authorized desktop</text>
+  <text x="436" y="462" class="note green" style="text-anchor: start">File access stays on this device</text>
+  <rect x="880" y="398" width="282" height="90" rx="12" class="worker"/>
+  <text x="1021" y="428" class="title">Hands Worker</text>
+  <text x="1021" y="459" class="note green">Read selected invoices</text>
+  <path d="M935 304V396" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="915" y="350" class="label blue" style="text-anchor: end">Tool command</text>
+  <path d="M1080 396V304" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="1096" y="350" class="label green" style="text-anchor: start">Result</text>
+</svg>

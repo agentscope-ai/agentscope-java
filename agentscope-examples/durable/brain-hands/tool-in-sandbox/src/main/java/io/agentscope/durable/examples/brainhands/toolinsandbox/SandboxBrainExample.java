@@ -37,17 +37,24 @@ import io.agentscope.durable.Executor;
 import io.agentscope.durable.SessionBackend;
 import io.agentscope.durable.SessionStreamEvent;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
+import io.agentscope.durable.http.SseHandsExecutor;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.extensions.durable.rocketmq.RocketMqRemoteExecutor;
+import io.agentscope.extensions.durable.rocketmq.RocketMqTurnScheduler;
+import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.apache.rocketmq.client.apis.ClientConfiguration;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.http.server.reactive.ReactorHttpHandlerAdapter;
+import org.springframework.web.reactive.function.server.RouterFunctions;
 import reactor.core.publisher.Flux;
+import reactor.netty.http.server.HttpServer;
 
 /** Brain assembles the agent; only remote Hands can reach the Sandbox. */
 public final class SandboxBrainExample implements ApplicationRunner {
@@ -68,6 +75,10 @@ public final class SandboxBrainExample implements ApplicationRunner {
     public void run(ApplicationArguments args) throws Exception {
         properties.validate();
         var directory = Files.createDirectories(dataDirectory().toAbsolutePath());
+        if (properties.usesSse()) {
+            runSse(directory);
+            return;
+        }
         var config =
                 ClientConfiguration.newBuilder().setEndpoints(properties.getEndpoint()).build();
         var remote =
@@ -75,44 +86,97 @@ public final class SandboxBrainExample implements ApplicationRunner {
                         .clientConfiguration(config)
                         .namespace(properties.getMqNamespace())
                         .build();
+        var schedulingOptions =
+                new RocketMqTurnScheduler.Options(
+                        Duration.ofSeconds(2),
+                        Duration.ofSeconds(5),
+                        32,
+                        32,
+                        properties.getReceiveWait());
+        try (var scheduling =
+                        RocketMqTurnScheduler.create(
+                                config, properties.getMqNamespace(), schedulingOptions);
+                var backend = LocalBackend.open(directory).withWakeups(scheduling);
+                var runtime = runtime(backend, remote)) {
+            runTurn(runtime, properties.getSessionId());
+        }
+    }
+
+    private void runSse(Path directory) throws Exception {
+        var remote = new SseHandsExecutor();
+        var endpoint = properties.sseEndpoint();
         try (var backend = LocalBackend.open(directory);
                 var runtime = runtime(backend, remote)) {
-            var key = new SessionKey(properties.getNamespace(), properties.getSessionId());
-            var session = runtime.createSession(key, HARNESS);
-            var turn = session.submit(properties.getRequestId(), "Run the sandbox command");
-            var completed = new CountDownLatch(1);
-            try (var subscription =
-                    turn.subscribeEvents(
-                            EventStreamOptions.defaults(),
-                            event -> {
-                                if (event instanceof SessionStreamEvent.SnapshotReset reset
-                                        && reset.snapshot().turns().stream()
-                                                .anyMatch(
-                                                        value ->
-                                                                turn.turnId().equals(value.turnId())
-                                                                        && value.status()
-                                                                                .terminal())) {
-                                    completed.countDown();
-                                } else if (event instanceof SessionStreamEvent.Committed committed
-                                        && terminalEvent(committed.event().type())) {
-                                    completed.countDown();
-                                }
-                            })) {
-                runtime.start();
-                if (!completed.await(properties.getTimeout().toMillis(), TimeUnit.MILLISECONDS))
-                    throw new IllegalStateException(
-                            "Sandbox Turn did not settle",
-                            runtime.lastFailure(new ThreadKey(key, "main")));
-                var result = turn.result();
-                if (result.status() != TurnStatus.SUCCEEDED)
-                    throw new IllegalStateException("Sandbox Turn failed: " + result);
-                String answer = result.output().path("content").path(0).path("text").asText();
-                if (!SandboxTool.FINAL_ANSWER.equals(answer))
-                    throw new IllegalStateException("Sandbox Turn failed verification: " + result);
-                System.out.printf(
-                        "tool-in-sandbox brain verified turn=%s status=%s cursor=%s answer=%s%n",
-                        turn.turnId(), result.status(), subscription.cursor(), answer);
+            var routes =
+                    new DurableWebFlux()
+                            .hands(
+                                    endpoint.getPath(),
+                                    remote,
+                                    (request, operation, session) -> {
+                                        var address =
+                                                request.remoteAddress()
+                                                        .orElseThrow(SecurityException::new)
+                                                        .getAddress();
+                                        if (address == null
+                                                || !address.isLoopbackAddress()
+                                                || session != null
+                                                        && !properties
+                                                                .getNamespace()
+                                                                .equals(session.namespace()))
+                                            throw new SecurityException(
+                                                    "Example permits only its local namespace");
+                                    });
+            var handler = new ReactorHttpHandlerAdapter(RouterFunctions.toHttpHandler(routes));
+            var server =
+                    HttpServer.create()
+                            .host(endpoint.getHost())
+                            .port(endpoint.getPort())
+                            .handle(handler)
+                            .bindNow();
+            try {
+                runTurn(runtime, properties.getSessionId());
+                runTurn(runtime, properties.getSessionId() + "-second");
+            } finally {
+                server.disposeNow();
             }
+        }
+    }
+
+    private void runTurn(DurableRuntime runtime, String sessionId) throws InterruptedException {
+        var key = new SessionKey(properties.getNamespace(), sessionId);
+        var session = runtime.createSession(key, HARNESS);
+        var turn = session.submit(properties.getRequestId(), "Run the sandbox command");
+        var completed = new CountDownLatch(1);
+        try (var subscription =
+                turn.subscribeEvents(
+                        EventStreamOptions.defaults(),
+                        event -> {
+                            if (event instanceof SessionStreamEvent.SnapshotReset reset
+                                    && reset.snapshot().turns().stream()
+                                            .anyMatch(
+                                                    value ->
+                                                            turn.turnId().equals(value.turnId())
+                                                                    && value.status().terminal())) {
+                                completed.countDown();
+                            } else if (event instanceof SessionStreamEvent.Committed committed
+                                    && terminalEvent(committed.event().type())) {
+                                completed.countDown();
+                            }
+                        })) {
+            runtime.start();
+            if (!completed.await(properties.getTimeout().toMillis(), TimeUnit.MILLISECONDS))
+                throw new IllegalStateException(
+                        "Sandbox Turn did not settle",
+                        runtime.lastFailure(new ThreadKey(key, "main")));
+            var result = turn.result();
+            if (result.status() != TurnStatus.SUCCEEDED)
+                throw new IllegalStateException("Sandbox Turn failed: " + result);
+            String answer = result.output().path("content").path(0).path("text").asText();
+            if (!SandboxTool.FINAL_ANSWER.equals(answer))
+                throw new IllegalStateException("Sandbox Turn failed verification: " + result);
+            System.out.printf(
+                    "tool-in-sandbox brain verified turn=%s status=%s cursor=%s answer=%s%n",
+                    turn.turnId(), result.status(), subscription.cursor(), answer);
         }
     }
 

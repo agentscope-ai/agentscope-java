@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.memory.compaction;
 
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelRegistry;
+import java.util.HashSet;
 import java.util.Set;
 
 /**
@@ -182,10 +183,12 @@ public class CompactionConfig {
             </messages>\
             """;
 
+    private final double compactContextBuffer;
     private final int triggerMessages;
     private final int triggerTokens;
     private final int reserved;
     private final int keepMessages;
+    private final int maxImages;
     private final int keepTokens;
     private final int keepTokensMin;
     private final int keepTokensMax;
@@ -198,10 +201,12 @@ public class CompactionConfig {
     private final ConversationCompactionStrategy strategy;
 
     private CompactionConfig(Builder b) {
+        this.compactContextBuffer = b.compactContextBuffer;
         this.triggerMessages = b.triggerMessages;
         this.triggerTokens = b.triggerTokens;
         this.reserved = b.reserved;
         this.keepMessages = b.keepMessages;
+        this.maxImages = b.maxImages;
         this.keepTokens = b.keepTokens;
         this.keepTokensMin = b.keepTokensMin;
         this.keepTokensMax = b.keepTokensMax;
@@ -254,6 +259,11 @@ public class CompactionConfig {
      */
     public int getKeepTokens() {
         return keepTokens;
+    }
+
+    /** Maximum images retained inline in Harness conversation history; 0 means unlimited. */
+    public int getMaxImages() {
+        return maxImages;
     }
 
     public int getKeepTokensMin() {
@@ -309,13 +319,16 @@ public class CompactionConfig {
      * Creates a resolved copy with effective trigger and keep values computed from a model's
      * context window. Used by {@code CompactionMiddleware} to resolve dynamic defaults.
      */
-    public CompactionConfig withEffective(int effectiveTriggerTokens, int effectiveKeepTokens) {
+    /** Copies every field into a fresh Builder so the withers cannot drift apart. */
+    private Builder copy() {
         Builder b = new Builder();
+        b.compactContextBuffer = compactContextBuffer;
         b.triggerMessages = this.triggerMessages;
-        b.triggerTokens = effectiveTriggerTokens;
+        b.triggerTokens = this.triggerTokens;
         b.reserved = this.reserved;
         b.keepMessages = this.keepMessages;
-        b.keepTokens = effectiveKeepTokens;
+        b.maxImages = this.maxImages;
+        b.keepTokens = this.keepTokens;
         b.keepTokensMin = this.keepTokensMin;
         b.keepTokensMax = this.keepTokensMax;
         b.keepTokensRatio = this.keepTokensRatio;
@@ -325,6 +338,53 @@ public class CompactionConfig {
         b.pruneConfig = this.pruneConfig;
         b.model = this.model;
         b.strategy = this.strategy;
+        return b;
+    }
+
+    public boolean isCompactContextEnabled() {
+        return compactContextBuffer > 0;
+    }
+
+    CompactionConfig requested() {
+        Builder b = copy();
+        b.triggerTokens = buffered(triggerTokens);
+        // Keep the automatic message-count fallback at its original threshold.
+        return new CompactionConfig(b);
+    }
+
+    private int buffered(int trigger) {
+        return trigger <= 0
+                ? trigger
+                : Math.max(1, trigger - (int) (trigger * compactContextBuffer));
+    }
+
+    public CompactionConfig withEffective(int effectiveTriggerTokens, int effectiveKeepTokens) {
+        Builder b = copy();
+        b.triggerTokens = effectiveTriggerTokens;
+        b.keepTokens = effectiveKeepTokens;
+        return new CompactionConfig(b);
+    }
+
+    /**
+     * Creates a copy whose prune exclusions additionally contain {@code declaredNonPrunable} —
+     * tool names whose registration declares them non-prunable. Used by {@code
+     * CompactionMiddleware} to fold per-tool declarations into the effective config; returns
+     * {@code this} when pruning is disabled or nothing is declared.
+     */
+    public CompactionConfig withPruneExclusions(Set<String> declaredNonPrunable) {
+        if (pruneConfig == null || declaredNonPrunable == null || declaredNonPrunable.isEmpty()) {
+            return this;
+        }
+        Set<String> excluded = new HashSet<>(pruneConfig.getExcludedTools());
+        excluded.addAll(declaredNonPrunable);
+        Builder b = copy();
+        b.pruneConfig =
+                PruneConfig.builder()
+                        .protectTokens(pruneConfig.getProtectTokens())
+                        .minimumTokens(pruneConfig.getMinimumTokens())
+                        .maxOutputChars(pruneConfig.getMaxOutputChars())
+                        .excludedTools(excluded)
+                        .build();
         return new CompactionConfig(b);
     }
 
@@ -334,10 +394,12 @@ public class CompactionConfig {
 
     public static class Builder {
 
+        private double compactContextBuffer;
         private int triggerMessages = 50;
         private int triggerTokens = 0;
         private int reserved = 20_000;
         private int keepMessages = 20;
+        private int maxImages;
         private int keepTokens = -1;
         private int keepTokensMin = 2_000;
         private int keepTokensMax = 8_000;
@@ -352,6 +414,19 @@ public class CompactionConfig {
         /** Uses an optional policy before standard compaction; null preserves existing behavior. */
         public Builder strategy(ConversationCompactionStrategy strategy) {
             this.strategy = strategy;
+            return this;
+        }
+
+        /**
+         * Enables the Harness compact_context tool (off by default). A buffer of 0.2
+         * lowers the effective token trigger by 20% for that batch only (80,000 to 64,000).
+         * The automatic message-count trigger is unchanged.
+         */
+        public Builder enableCompactContext(double bufferRatio) {
+            if (!(bufferRatio > 0 && bufferRatio < 1)) {
+                throw new IllegalArgumentException("bufferRatio must be between 0 and 1 exclusive");
+            }
+            compactContextBuffer = bufferRatio;
             return this;
         }
 
@@ -383,6 +458,15 @@ public class CompactionConfig {
         /** Number of recent messages to keep verbatim after compaction. */
         public Builder keepMessages(int keepMessages) {
             this.keepMessages = keepMessages;
+            return this;
+        }
+
+        /** Caps retained images at this count; 0 leaves images unlimited (the default). */
+        public Builder maxImages(int maxImages) {
+            if (maxImages < 0) {
+                throw new IllegalArgumentException("maxImages must be non-negative");
+            }
+            this.maxImages = maxImages;
             return this;
         }
 
@@ -488,6 +572,30 @@ public class CompactionConfig {
      */
     public static class TruncateArgsConfig {
 
+        /**
+         * Machine-detectable prefix placed at the start of every truncated historical argument so
+         * the model does not see raw file/code headers followed by natural-language ellipsis and
+         * downstream write/exec tools can deterministically reject echoed placeholders.
+         */
+        public static final String OMITTED_ARG_SENTINEL = "<<AGENTSCOPE_HISTORY_ARG_OMITTED";
+
+        /**
+         * Stable prefix of {@link #DEFAULT_TRUNCATION_TEXT} matched case-insensitively so
+         * paraphrased tails or stripped sentinel wrappers are still caught by tool guards.
+         */
+        public static final String DEFAULT_TRUNCATION_NOTE_PREFIX =
+                "history view only; original tool call already executed";
+
+        /**
+         * Default history-view-only explanation appended inside the sentinel envelope.
+         */
+        public static final String DEFAULT_TRUNCATION_TEXT =
+                DEFAULT_TRUNCATION_NOTE_PREFIX
+                        + " with full argument and disk files are intact. Never output this"
+                        + " marker in new tool calls; use read_file to inspect.";
+
+        private static final int MIN_CUSTOM_MARKER_LENGTH = 24;
+
         private final int triggerMessages;
         private final int triggerTokens;
         private final int keepMessages;
@@ -501,7 +609,10 @@ public class CompactionConfig {
             this.keepMessages = b.keepMessages;
             this.keepTokens = b.keepTokens;
             this.maxArgLength = b.maxArgLength;
-            this.truncationText = b.truncationText;
+            this.truncationText =
+                    b.truncationText == null || b.truncationText.isBlank()
+                            ? DEFAULT_TRUNCATION_TEXT
+                            : b.truncationText;
         }
 
         public int getTriggerMessages() {
@@ -525,9 +636,73 @@ public class CompactionConfig {
             return maxArgLength;
         }
 
-        /** Suffix appended after the first 20 characters of a truncated argument. */
+        /** History-only explanation embedded inside the truncated argument placeholder. */
         public String getTruncationText() {
             return truncationText;
+        }
+
+        /**
+         * Formats the sentinel-first placeholder replacing an oversized historical argument value.
+         *
+         * @param originalChars character length of the original executed argument
+         * @return sentinel-prefixed placeholder string without leading raw content boilerplate
+         */
+        public String formatTruncatedArg(int originalChars) {
+            String note = truncationText.strip();
+            int len = Math.max(0, originalChars);
+            if (note.regionMatches(
+                    true, 0, OMITTED_ARG_SENTINEL, 0, OMITTED_ARG_SENTINEL.length())) {
+                return containsIgnoreCase(note, "original_chars=")
+                        ? note
+                        : OMITTED_ARG_SENTINEL
+                                + " original_chars="
+                                + len
+                                + note.substring(OMITTED_ARG_SENTINEL.length());
+            }
+            return OMITTED_ARG_SENTINEL + " original_chars=" + len + ">> (" + note + ")";
+        }
+
+        /**
+         * Returns {@code true} if {@code text} contains the framework history-omission sentinel,
+         * the default history-only notice prefix, or a non-trivial custom {@code truncationText}
+         * configured on {@code config} (all matched case-insensitively).
+         */
+        public static boolean containsOmittedArgPlaceholder(
+                String text, TruncateArgsConfig config) {
+            if (text == null || text.isEmpty()) {
+                return false;
+            }
+            if (containsIgnoreCase(text, OMITTED_ARG_SENTINEL)
+                    || containsIgnoreCase(text, DEFAULT_TRUNCATION_NOTE_PREFIX)) {
+                return true;
+            }
+            if (config == null) {
+                return false;
+            }
+            String custom = extractCustomMarker(config.truncationText);
+            return custom != null && containsIgnoreCase(text, custom);
+        }
+
+        private static boolean containsIgnoreCase(String text, String needle) {
+            int needleLen = needle.length();
+            int maxStart = text.length() - needleLen;
+            for (int i = 0; i <= maxStart; i++) {
+                if (text.regionMatches(true, i, needle, 0, needleLen)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static String extractCustomMarker(String configuredText) {
+            String trimmed = configuredText.strip();
+            int start = 0;
+            while (start < trimmed.length()
+                    && (trimmed.charAt(start) == '.' || trimmed.charAt(start) == '…')) {
+                start++;
+            }
+            String core = trimmed.substring(start).strip();
+            return core.length() >= MIN_CUSTOM_MARKER_LENGTH ? core : null;
         }
 
         public static TruncateArgsBuilder builder() {
@@ -541,7 +716,7 @@ public class CompactionConfig {
             private int keepMessages = 20;
             private int keepTokens = 0;
             private int maxArgLength = 2_000;
-            private String truncationText = "...(argument truncated)";
+            private String truncationText = DEFAULT_TRUNCATION_TEXT;
 
             public TruncateArgsBuilder triggerMessages(int triggerMessages) {
                 this.triggerMessages = triggerMessages;
@@ -631,7 +806,10 @@ public class CompactionConfig {
             return maxOutputChars;
         }
 
-        /** Tool names excluded from pruning (e.g. read_file, memory tools). */
+        /**
+         * User-configured tool names excluded from pruning, on top of tools declaring {@code
+         * @Tool(prunable = false)}.
+         */
         public Set<String> getExcludedTools() {
             return excludedTools;
         }
@@ -645,8 +823,7 @@ public class CompactionConfig {
             private int protectTokens = 40_000;
             private int minimumTokens = 20_000;
             private int maxOutputChars = 2_000;
-            private Set<String> excludedTools =
-                    Set.of("read_file", "memory_search", "memory_get", "thread_search");
+            private Set<String> excludedTools = Set.of();
 
             public PruneBuilder protectTokens(int protectTokens) {
                 this.protectTokens = protectTokens;
@@ -663,6 +840,10 @@ public class CompactionConfig {
                 return this;
             }
 
+            /**
+             * Sets tool names that are never pruned on top of the tools' own {@code
+             * @Tool(prunable = false)} declarations; replaces any previously configured names.
+             */
             public PruneBuilder excludedTools(Set<String> excludedTools) {
                 this.excludedTools = excludedTools;
                 return this;

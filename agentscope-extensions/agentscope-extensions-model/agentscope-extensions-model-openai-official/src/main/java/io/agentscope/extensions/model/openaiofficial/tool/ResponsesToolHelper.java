@@ -35,8 +35,10 @@ public final class ResponsesToolHelper {
 
     public static boolean isClientToolSearch(ResponseOutputItem item) {
         return item.isToolSearchCall()
-                && ResponseToolSearchCall.Execution.CLIENT.equals(
-                        item.asToolSearchCall().execution());
+                && item.asToolSearchCall()
+                        .execution()
+                        .filter(ResponseToolSearchCall.Execution.CLIENT::equals)
+                        .isPresent();
     }
 
     public static ToolUseBlock decodeClientToolSearch(ResponseOutputItem item) {

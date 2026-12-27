@@ -1,0 +1,4 @@
+packages:
+  - sdk/typescript
+  - cli
+  - acp

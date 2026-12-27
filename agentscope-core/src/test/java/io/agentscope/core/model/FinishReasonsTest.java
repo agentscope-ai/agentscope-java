@@ -29,6 +29,7 @@ class FinishReasonsTest {
         assertTrue(FinishReasons.indicatesOutputLimit("length", Map.of()));
         assertTrue(FinishReasons.indicatesOutputLimit("MAX_TOKENS", Map.of()));
         assertTrue(FinishReasons.indicatesOutputLimit("max_tokens", Map.of()));
+        assertTrue(FinishReasons.indicatesOutputLimit("model_context_window_exceeded", Map.of()));
     }
 
     @Test

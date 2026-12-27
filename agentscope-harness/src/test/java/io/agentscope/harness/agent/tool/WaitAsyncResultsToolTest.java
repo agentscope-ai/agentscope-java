@@ -40,6 +40,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -74,6 +75,37 @@ class WaitAsyncResultsToolTest {
 
     private static MessageBus busWithMessages() {
         return new StubMessageBus(true);
+    }
+
+    @Test
+    void barrierDoesNotDescribeEmptySuccessOrCancellationAsAnError() {
+        var empty = new BackgroundTask("empty", "worker", CompletableFuture.completedFuture(null));
+        var cancelled = new BackgroundTask("cancelled", "worker", new CompletableFuture<>());
+        cancelled.cancel(false);
+        var tool =
+                new WaitAsyncResultsTool(
+                        emptyBus(), new StubTaskRepository(List.of(empty, cancelled)));
+        String output = text(tool.waitForResults(1, "empty,cancelled", null, ctx()));
+        assertTrue(output.contains("Cancelled"));
+        assertTrue(output.contains("No result."));
+        assertFalse(output.contains("Error:"));
+    }
+
+    @Test
+    void barrierIncludesAllLargeResults() {
+        String first = "first ".repeat(8000) + "FIRST_TAIL";
+        String second = "second ".repeat(8000) + "SECOND_TAIL";
+        var tasks =
+                List.of(
+                        new BackgroundTask(
+                                "first", "worker", CompletableFuture.completedFuture(first)),
+                        new BackgroundTask(
+                                "second", "worker", CompletableFuture.completedFuture(second)));
+        var repo = new StubTaskRepository(tasks);
+        var tool = new WaitAsyncResultsTool(emptyBus(), repo);
+        String output = text(tool.waitForResults(1, "first,second", null, ctx()));
+        assertTrue(output.contains(first));
+        assertTrue(output.contains(second));
     }
 
     @Test
@@ -647,10 +679,15 @@ class WaitAsyncResultsToolTest {
         }
     }
 
+    /**
+     * The completer thread appends while the tool thread polls this list from {@code getTask()}, so
+     * a plain {@link ArrayList} threw ConcurrentModificationException in #4471 (2026-11-28), #4395
+     * and main run 46441604698 (both 2026-11-30), all windows-latest.
+     */
     private static class MutableTaskRepository extends StubTaskRepository {
 
         MutableTaskRepository(List<BackgroundTask> tasks) {
-            super(new ArrayList<>(tasks));
+            super(new CopyOnWriteArrayList<>(tasks));
         }
 
         void add(BackgroundTask task) {

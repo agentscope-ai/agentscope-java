@@ -15,15 +15,22 @@
  */
 package io.agentscope.core.journal;
 
+import io.agentscope.core.model.GenerateOptions;
 import java.time.Duration;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.function.BiFunction;
 
 /** Blocking persistence SPI; runtime integration schedules it off reactive event-loop threads. */
 public interface ThreadJournal {
     int FORMAT_VERSION = 2;
+
+    /** Select the options to journal without changing the live provider request. */
+    default Object journalOptions(GenerateOptions options) {
+        return options;
+    }
 
     record Head(
             int formatVersion,
@@ -41,6 +48,24 @@ public interface ThreadJournal {
     }
 
     record Writer(String owner, long epoch) {}
+
+    /** A runtime observation that does not occupy a recoverable log position. */
+    record Observation(
+            String eventId,
+            long occurredAt,
+            String type,
+            String runId,
+            String turnId,
+            Map<String, Object> data) {
+        public Observation {
+            data = Map.copyOf(data);
+        }
+    }
+
+    /** Returns true when the host handles this observation without persisting it here. */
+    default boolean observe(Writer writer, Observation observation) {
+        return false;
+    }
 
     default long exportCursor(String sink) {
         return 0;
@@ -99,6 +124,11 @@ public interface ThreadJournal {
                         return event;
                     }
                 };
+    }
+
+    /** Exclusive lower bound for reconstructing the current invocation state. */
+    default long recoveryPosition() {
+        return 0;
     }
 
     Head head();

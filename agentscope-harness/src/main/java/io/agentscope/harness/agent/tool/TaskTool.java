@@ -26,6 +26,7 @@ import io.agentscope.harness.agent.subagent.task.TaskStatus;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Collection;
+import java.util.Objects;
 
 /**
  * Unified tool for background task lifecycle management. Combines task result retrieval,
@@ -56,11 +57,12 @@ public class TaskTool {
             name = "task_output",
             timeoutManaged = true,
             description =
-                    "Retrieve a background task created by agent_spawn/agent_send or"
-                        + " sessions_spawn/sessions_send with timeout_seconds=0. Prefer block=false"
-                        + " to check status without waiting. Use block=true only for one specific"
-                        + " task you are ready to block on. For several async subagent tasks,"
-                        + " prefer wait_async_results(task_ids=...) or"
+                    "Read the full output of an existing background task. Reading does not start,"
+                        + " resume, or re-run work. The task was created by agent_spawn/agent_send"
+                        + " or sessions_spawn/sessions_send with timeout_seconds=0. Prefer"
+                        + " block=false to check status without waiting. Use block=true only for"
+                        + " one specific task you are ready to block on. For several async subagent"
+                        + " tasks, prefer wait_async_results(task_ids=...) or"
                         + " wait_async_results(wait_all=true) when you need a barrier. A returned"
                         + " task ID is immediately queryable. not_found is a tracking/scope error,"
                         + " never evidence that work is running.")
@@ -181,22 +183,25 @@ public class TaskTool {
     @Tool(
             name = "task_list",
             description =
-                    "List all background tasks for the current session with their current statuses."
-                        + " Reads from durable workspace storage — always accurate even after"
-                        + " conversation compaction or node migration. Optionally filter by status"
-                        + " (running, completed, failed, cancelled). Use this to recover task IDs"
-                        + " and state after compaction.")
+                    "List background tasks and their current statuses for this session, optionally"
+                            + " filtered by status. Use this to recover task IDs after compaction.")
     public ToolResultBlock taskList(
             RuntimeContext runtimeContext,
             @ToolParam(
                             name = "status_filter",
                             description =
                                     "Filter by status: running, completed, failed, cancelled, or"
-                                            + " omit for all tasks",
+                                            + " pending if the repository exposes it. Use all or"
+                                            + " omit for all tasks.",
                             required = false)
                     String statusFilter) {
 
-        TaskStatus filter = parseStatusFilter(statusFilter);
+        TaskStatus filter;
+        try {
+            filter = TaskStatus.parseFilter(statusFilter);
+        } catch (IllegalArgumentException e) {
+            return ToolResultBlock.error("status: invalid_request\n" + e.getMessage());
+        }
         String sessionId = runtimeContext != null ? runtimeContext.getSessionId() : null;
         Collection<BackgroundTask> tasks =
                 taskRepository.listTasks(runtimeContext, sessionId, filter);
@@ -221,17 +226,6 @@ public class TaskTool {
         return ToolResultBlock.success(sb.toString().trim());
     }
 
-    private static TaskStatus parseStatusFilter(String filter) {
-        if (filter == null || filter.isBlank() || "all".equalsIgnoreCase(filter.trim())) {
-            return null;
-        }
-        try {
-            return TaskStatus.valueOf(filter.trim().toUpperCase());
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
-    }
-
     private static ToolResultState taskResultState(BackgroundTask task) {
         return switch (task.getTaskStatus()) {
             case FAILED -> ToolResultState.ERROR;
@@ -253,7 +247,8 @@ public class TaskTool {
             sb.append("\nResult:\n").append(task.getResult());
         } else if (task.getError() != null) {
             Exception err = task.getError();
-            sb.append("\nError:\n").append(err.getMessage());
+            sb.append("\nError:\n")
+                    .append(Objects.toString(err.getMessage(), err.getClass().getSimpleName()));
             if (err.getCause() != null) {
                 sb.append("\nCause: ").append(err.getCause().getMessage());
             }

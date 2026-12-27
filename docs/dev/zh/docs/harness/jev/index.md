@@ -1,5 +1,7 @@
 ---
-title: "用 JEV 构建 Agent Harness"
+title: "JEV 文档导引"
+sidebarTitle: JEV
+description: "按任务查找 JEV 指南，了解如何评估 Agent、管理上下文、选择工具、分派任务和观测运行结果。"
 en_link: /dev/en/docs/harness/jev/index
 ---
 
@@ -10,20 +12,39 @@ en_link: /dev/en/docs/harness/jev/index
 
 JEV 为 Harness 中需要语义判断的环节提供类型化结果：哪些工具适用、回答是否有依据、历史材料是否需要保留、任务是否需要验证。你可以直接调用组件，也可以注册中间件或只读工具，让判断参与 Agent 的运行流程。
 
+## 从哪里开始
+
+先了解 [JEV 的判断类型与结果](/dev/zh/docs/harness/jev/concepts)，再[运行离线示例](/dev/zh/docs/harness/jev/guides/agent-integration-example)，观察智能体如何根据审核结果修订草稿。要在自己的应用中发起判断，可接着阅读[客户端接入指南](/dev/zh/docs/harness/jev/guides/client)。
+
 ## 按要解决的问题选择能力
 
-| 能力分类 | 典型场景 | 功能入口 |
-|---|---|---|
-| Agent 轨迹评估与定义复用 | 检查工具使用、回答依据和需求覆盖；离线与在线复用指标 | [评审定义](/dev/zh/docs/harness/jev/guides/judge-api)、[轨迹评估](/dev/zh/docs/harness/jev/guides/trace-evaluation-api)、[自定义指标](/dev/zh/docs/harness/jev/guides/metric-definitions)、[批量评估](/dev/zh/docs/harness/jev/guides/evaluator-api) |
-| 上下文治理与恢复 | 长任务中保留关键约束、缩减工具历史、恢复原始材料 | [压缩与归档](/dev/zh/docs/harness/jev/guides/context-compaction-api)、[显式交换对规划](/dev/zh/docs/harness/jev/guides/context-planner-api)、[记忆准入](/dev/zh/docs/harness/jev/guides/memory-api) |
-| 长任务进展与交付监督 | 持续识别偏航、停滞、验证缺失和交付复核需求 | [持续监督](/dev/zh/docs/harness/jev/guides/supervision-api)、[接入验证证据](/dev/zh/docs/harness/jev/guides/supervision-evidence)、[单次任务复核](/dev/zh/docs/harness/jev/guides/task-review) |
-| 工具选择与执行防护 | 大工具集筛选；退款、发消息等执行前检查 | [工具选择](/dev/zh/docs/harness/jev/guides/tool-selection-api)、[执行防护](/dev/zh/docs/harness/jev/guides/tool-guard-api) |
-| 模型、阶段与团队路由 | 按任务复杂度、工具能力、容量与配额选择候选 | [调用级路由](/dev/zh/docs/harness/jev/guides/model-routing-api)、[显式阶段](/dev/zh/docs/harness/jev/guides/phase-routing-api)、[团队建议](/dev/zh/docs/harness/jev/guides/team-routing) |
-| 检索证据与知识问答 | 过滤提示注入、保留冲突证据、重排结果、检查引用支持 | [证据处理](/dev/zh/docs/harness/jev/guides/evidence-pipeline-api)、[相关性与依据检查](/dev/zh/docs/harness/jev/guides/rag-api)、[Knowledge 适配](/dev/zh/docs/harness/jev/guides/knowledge-adapter-api) |
-| 内容审核与回答修订 | 发布前审核输入输出，只修订未通过的草稿 | [内容护栏](/dev/zh/docs/harness/jev/guides/content-guardrail-api)、[Agent 回答修订](/dev/zh/docs/harness/jev/guides/answer-refinement-api)、[独立草稿管线](/dev/zh/docs/harness/jev/guides/draft-pipeline-api) |
-| 代码评审与证据定位 | 对 diff 或源码快照筛选风险并定位证据区域 | [分阶段代码评审](/dev/zh/docs/harness/jev/guides/code-review-api) |
-| 浏览器只读导航与验证 | 从可见链接中导航，在授权页面查找信息 | [浏览器执行](/dev/zh/docs/harness/jev/guides/browser-execution-api)、[仅生成动作建议](/dev/zh/docs/harness/jev/guides/browser-proposals) |
-| 业务分类与客服评审 | 多标签分流、条件性退款诉求与回复承诺检查 | [候选分类](/dev/zh/docs/harness/jev/guides/application-api)、[客服评审](/dev/zh/docs/harness/jev/guides/support-api) |
+### 评估一次运行，跟进一项任务
+
+- 定义回答和工具调用的评审标准，并在多次评估中复用。[评审定义](/dev/zh/docs/harness/jev/guides/judge-api) · [自定义指标](/dev/zh/docs/harness/jev/guides/metric-definitions)
+- 检查单次运行的轨迹，或对比接入 JEV 前后的效果。[轨迹评估](/dev/zh/docs/harness/jev/guides/trace-evaluation-api) · [批量评估](/dev/zh/docs/harness/jev/guides/evaluator-api) · [Harness 与判断后端评测](/dev/zh/docs/harness/jev/evaluation)
+- 识别停滞的任务，在交付前核对产物和证据。[持续监督](/dev/zh/docs/harness/jev/guides/supervision-api) · [接入验证证据](/dev/zh/docs/harness/jev/guides/supervision-evidence) · [单次任务复核](/dev/zh/docs/harness/jev/guides/task-review)
+
+### 管理上下文与检索证据
+
+- 保留与当前任务有关的工具历史，并在需要时取回原文。[上下文压缩](/dev/zh/docs/harness/jev/guides/context-compaction-api) · [规划保留哪些工具交互](/dev/zh/docs/harness/jev/guides/context-planner-api) · [归档与恢复](/dev/zh/docs/harness/jev/guides/context-archive)
+- 判断一条事实是否值得存入长期记忆，以及它与已有记录是否冲突。[记忆准入](/dev/zh/docs/harness/jev/guides/memory-api)
+- 筛选和排序检索片段，再核对回答是否有依据。[证据处理](/dev/zh/docs/harness/jev/guides/evidence-pipeline-api) · [相关性与依据检查](/dev/zh/docs/harness/jev/guides/rag-api) · [接入 Knowledge 检索器](/dev/zh/docs/harness/jev/guides/knowledge-adapter-api)
+
+### 选择工具与分派任务
+
+- 从工具集中筛选候选工具，在退款等操作执行前检查条件。[工具选择](/dev/zh/docs/harness/jev/guides/tool-selection-api) · [执行防护](/dev/zh/docs/harness/jev/guides/tool-guard-api)
+- 为单次调用选择模型，或把某个阶段的工作分派给模型或团队。[调用级模型路由](/dev/zh/docs/harness/jev/guides/model-routing-api) · [阶段路由](/dev/zh/docs/harness/jev/guides/phase-routing-api) · [团队选择](/dev/zh/docs/harness/jev/guides/team-routing)
+
+### 审核内容与操作
+
+- 审核输入和输出，并修订未通过审核的草稿。[内容护栏](/dev/zh/docs/harness/jev/guides/content-guardrail-api) · [智能体回答修订](/dev/zh/docs/harness/jev/guides/answer-refinement-api) · [独立草稿审核](/dev/zh/docs/harness/jev/guides/draft-pipeline-api)
+- 在代码差异或源码快照中定位评审发现的依据。[代码评审](/dev/zh/docs/harness/jev/guides/code-review-api)
+- 生成浏览器动作建议，或沿可见链接访问页面并验证任务是否完成。[动作建议](/dev/zh/docs/harness/jev/guides/browser-proposals) · [浏览器只读执行](/dev/zh/docs/harness/jev/guides/browser-execution-api)
+- 对用户诉求分类，检查回复中的条件和承诺。[候选分类](/dev/zh/docs/harness/jev/guides/application-api) · [客服评审](/dev/zh/docs/harness/jev/guides/support-api)
+
+## SDK 与运行观测
+
+要查找 Java 类及其所在包，请查看 [SDK 参考](/dev/zh/docs/harness/jev/sdk-reference)。把判断接入智能体时，可先[配置执行模式](/dev/zh/docs/harness/jev/guides/harness-runtime)，再[设置预算并查看决策记录](/dev/zh/docs/harness/jev/operations)。
 
 ## 用一个客服流程理解组合方式
 

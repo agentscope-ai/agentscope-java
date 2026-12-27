@@ -42,6 +42,7 @@ import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.extensions.durable.sandbox.LocalSandboxClient;
 import io.agentscope.extensions.durable.sandbox.SandboxBindings;
+import io.agentscope.extensions.durable.sandbox.SandboxOperation;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -209,29 +210,8 @@ public final class ToolInSandboxExample implements ApplicationRunner {
     }
 
     private ToolBinding sandboxTool() {
-        return new ToolBinding(
-                "sandbox.exec",
-                "v1",
-                "hands",
-                DurableJson.value(
-                        Map.of(
-                                "name",
-                                "sandbox.exec",
-                                "description",
-                                "Run a command in the durable sandbox",
-                                "parameters",
-                                Map.of(
-                                        "type",
-                                        "object",
-                                        "properties",
-                                        Map.of(
-                                                "command",
-                                                Map.of("type", "string"),
-                                                "timeout_seconds",
-                                                Map.of("type", "integer")),
-                                        "required",
-                                        List.of("command")))),
-                DurableJson.value(Map.of("operation", "sandbox.exec")));
+        return SandboxOperation.EXEC.bind(
+                "sandbox.exec", "v1", "hands", "Run a command in the durable sandbox");
     }
 
     private Model offlineModel(Path calls) {

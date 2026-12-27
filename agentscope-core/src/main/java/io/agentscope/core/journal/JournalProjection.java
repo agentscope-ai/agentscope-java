@@ -18,6 +18,7 @@ package io.agentscope.core.journal;
 import io.agentscope.core.agent.AgentExecutionPosition;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultMessage;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.core.util.MessageUtils;
@@ -53,7 +54,7 @@ public record JournalProjection(
         var verifications = new ArrayList<io.agentscope.core.state.TaskVerification>();
         var extensions = new ArrayList<JournalEvent>();
         long upper = log.head().seq();
-        for (var event : log.scanMetadata(0, upper)) {
+        for (var event : log.scanMetadata(log.recoveryPosition(), upper)) {
             JournalEventTypes.validate(event);
             observer.accept(event);
             var data = event.data();
@@ -78,11 +79,18 @@ public record JournalProjection(
                 case "action/end" -> {
                     if (data.get("result") != null) {
                         String id = (String) data.get("toolCallId");
-                        uncertain.remove(id);
-                        results.put(
-                                id,
+                        var result =
                                 JsonUtils.getJsonCodec()
-                                        .convertValue(data.get("result"), ToolResultBlock.class));
+                                        .convertValue(data.get("result"), ToolResultBlock.class);
+                        if (result.hasUnknownOutcome()
+                                || uncertain.contains(id)
+                                        && result.getState() == ToolResultState.INTERRUPTED) {
+                            uncertain.add(id);
+                            results.remove(id);
+                        } else {
+                            uncertain.remove(id);
+                            results.put(id, result);
+                        }
                     }
                 }
                 case "recovery/applied" -> {
@@ -118,16 +126,25 @@ public record JournalProjection(
                 for (var result : message.getContentBlocks(ToolResultBlock.class))
                     existing.add(result.getId());
             var pending = MessageUtils.pendingToolUseIds(restored.getContext());
+            boolean recoveredActionResult = false;
             for (var entry : results.entrySet())
                 if (pending.contains(entry.getKey())
                         && !existing.contains(entry.getKey())
-                        && !entry.getValue().isSuspended())
+                        && !entry.getValue().isSuspended()) {
                     restored.contextMutable()
                             .add(
                                     ToolResultMessage.builder()
                                             .id("recovered_" + entry.getKey())
                                             .result(entry.getValue())
                                             .build());
+                    recoveredActionResult = true;
+                }
+            // Completed actions may be durable before the closing assistant reply.
+            if (recoveredActionResult
+                    && checkpoint != null
+                    && checkpoint.turnId() != null
+                    && ThreadRecovery.returnsDirectly(log, cursor, checkpoint.turnId(), restored))
+                restored.setReturnDirectTurn(checkpoint.turnId());
             for (var report : verifications)
                 restored.getTasksContext()
                         .recordVerification(

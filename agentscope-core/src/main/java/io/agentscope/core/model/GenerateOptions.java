@@ -16,6 +16,8 @@
 
 package io.agentscope.core.model;
 
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
 import io.agentscope.core.formatter.ResponseFormat;
 import java.util.Collections;
 import java.util.HashMap;
@@ -29,6 +31,7 @@ import java.util.function.BiConsumer;
  * <p>This class holds both per-request generation parameters (temperature, maxTokens, etc.)
  * and connection-level configuration (apiKey, baseUrl, modelName, stream).
  */
+@JsonDeserialize(builder = GenerateOptions.Builder.class)
 public class GenerateOptions {
     // Connection-level configuration
     private final String apiKey;
@@ -418,6 +421,8 @@ public class GenerateOptions {
      * <p><b>Merge Behavior:</b>
      * <ul>
      *   <li>Primitive fields (temperature, topP, etc.): primary != null ? primary : fallback</li>
+     *   <li>Output limits: maxTokens and maxCompletionTokens are one override group, so a primary
+     *       value in either field replaces both fallback limits</li>
      *   <li>Map fields (additionalHeaders, etc.): merges both maps, with primary values overriding fallback</li>
      *   <li>If primary is null, returns fallback directly</li>
      *   <li>If fallback is null, returns primary directly</li>
@@ -469,11 +474,10 @@ public class GenerateOptions {
         builder.temperature(
                 primary.temperature != null ? primary.temperature : fallback.temperature);
         builder.topP(primary.topP != null ? primary.topP : fallback.topP);
-        builder.maxTokens(primary.maxTokens != null ? primary.maxTokens : fallback.maxTokens);
+        boolean outputOverride = primary.maxTokens != null || primary.maxCompletionTokens != null;
+        builder.maxTokens(outputOverride ? primary.maxTokens : fallback.maxTokens);
         builder.maxCompletionTokens(
-                primary.maxCompletionTokens != null
-                        ? primary.maxCompletionTokens
-                        : fallback.maxCompletionTokens);
+                outputOverride ? primary.maxCompletionTokens : fallback.maxCompletionTokens);
         builder.frequencyPenalty(
                 primary.frequencyPenalty != null
                         ? primary.frequencyPenalty
@@ -506,8 +510,8 @@ public class GenerateOptions {
         builder.responseFormat(
                 primary.responseFormat != null ? primary.responseFormat : fallback.responseFormat);
 
-        // Merge map fields: fallback first, then override with primary
-        mergeMaps(fallback.additionalHeaders, primary.additionalHeaders, builder::additionalHeader);
+        // HTTP header names are case-insensitive, while body and query keys retain their case.
+        mergeHeaders(fallback.additionalHeaders, primary.additionalHeaders, builder);
         mergeMaps(
                 fallback.additionalBodyParams,
                 primary.additionalBodyParams,
@@ -518,6 +522,27 @@ public class GenerateOptions {
                 builder::additionalQueryParam);
 
         return builder.build();
+    }
+
+    private static void mergeHeaders(
+            Map<String, String> fallback, Map<String, String> primary, Builder builder) {
+        if (fallback != null) {
+            fallback.forEach(
+                    (name, value) -> {
+                        if (primary == null
+                                || primary.keySet().stream()
+                                        .noneMatch(
+                                                key ->
+                                                        name == null
+                                                                ? key == null
+                                                                : name.equalsIgnoreCase(key))) {
+                            builder.additionalHeader(name, value);
+                        }
+                    });
+        }
+        if (primary != null) {
+            primary.forEach(builder::additionalHeader);
+        }
     }
 
     private static <V> void mergeMaps(
@@ -534,6 +559,7 @@ public class GenerateOptions {
         }
     }
 
+    @JsonPOJOBuilder(withPrefix = "")
     public static class Builder {
         // Connection-level configuration
         private String apiKey;

@@ -121,6 +121,9 @@ playwright-report/
 *.jar
 *.war
 *.zip
+# Published JEV example downloads, including release snapshots
+!/docs/examples/jev/tool-guard-benchmark.zip
+!/docs/v*/assets/examples/jev/tool-guard-benchmark.zip
 *.tar
 *.gz
 *.tgz

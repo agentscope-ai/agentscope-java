@@ -17,7 +17,10 @@
 package io.agentscope.core.legacy.tracing;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.tracing.NoopTracer;
 import io.agentscope.core.tracing.Tracer;
@@ -45,6 +48,33 @@ class TracerRegistryTest {
 
         assertEquals(1, tracer.shutdownCount());
         assertInstanceOf(NoopTracer.class, TracerRegistry.get());
+    }
+
+    @Test
+    @DisplayName("resetToNoop(expected) should reset and shutdown the matching tracer")
+    void resetToNoopShouldShutdownMatchingTracer() {
+        CloseCountingTracer expected = new CloseCountingTracer();
+        TracerRegistry.register(expected);
+
+        assertTrue(TracerRegistry.resetToNoop(expected));
+
+        assertEquals(1, expected.shutdownCount());
+        assertInstanceOf(NoopTracer.class, TracerRegistry.get());
+    }
+
+    @Test
+    @DisplayName("resetToNoop(expected) should preserve a replacement tracer without shutdown")
+    void resetToNoopShouldPreserveReplacementTracer() {
+        CloseCountingTracer expected = new CloseCountingTracer();
+        CloseCountingTracer replacement = new CloseCountingTracer();
+        TracerRegistry.register(expected);
+        TracerRegistry.register(replacement);
+
+        assertFalse(TracerRegistry.resetToNoop(expected));
+
+        assertSame(replacement, TracerRegistry.get());
+        assertEquals(0, expected.shutdownCount());
+        assertEquals(0, replacement.shutdownCount());
     }
 
     static class CloseCountingTracer implements Tracer {

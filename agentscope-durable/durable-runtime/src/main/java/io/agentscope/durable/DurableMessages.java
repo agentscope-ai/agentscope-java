@@ -19,6 +19,7 @@ package io.agentscope.durable;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
+import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
 
 /** Public content only. Native reasoning, tool bookkeeping and checkpoints stay in the adapter. */
@@ -64,10 +65,38 @@ public final class DurableMessages {
         }
     }
 
+    /** Structured result from a caller completing a manual external-tool interaction. */
+    public record ToolResponse(String type, boolean error, List<Content> content) {
+        private static final String TYPE = "tool_response";
+
+        public ToolResponse {
+            if (!TYPE.equals(type))
+                throw new IllegalArgumentException("Invalid tool response type");
+            content = List.copyOf(content);
+        }
+
+        public ToolResponse(boolean error, List<Content> content) {
+            this(TYPE, error, content);
+        }
+
+        public static boolean matches(JsonNode value) {
+            return TYPE.equals(value.path("type").asText());
+        }
+    }
+
     public record Message(
-            String schemaVersion, String messageId, String role, List<Content> content) {
+            String schemaVersion,
+            String messageId,
+            String role,
+            List<Content> content,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> thinking) {
         public Message {
             content = List.copyOf(content);
+            thinking = thinking == null ? List.of() : List.copyOf(thinking);
+        }
+
+        public Message(String schemaVersion, String messageId, String role, List<Content> content) {
+            this(schemaVersion, messageId, role, content, List.of());
         }
     }
 

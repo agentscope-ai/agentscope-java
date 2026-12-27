@@ -18,7 +18,7 @@ package io.agentscope.durable;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
 
-/** Private, versioned session resources. Requests and their results commit under the Brain lease. */
+/** Thread-private versioned resources and fenced mutation receipts. */
 public final class SessionResources {
     private SessionResources() {}
 
@@ -27,8 +27,30 @@ public final class SessionResources {
         SEARCH,
         PUT,
         CAS,
-        DELETE
+        DELETE;
+
+        public boolean readOnly() {
+            return this == GET || this == SEARCH;
+        }
     }
+
+    /** A committed resource view within one journal branch. */
+    public record Version(String branch, long position) {
+        public Version {
+            DurableJson.text(branch, "Resource branch");
+            if (position < 0) throw new IllegalArgumentException("Invalid resource position");
+        }
+    }
+
+    public record Snapshot(Version version, List<Value> values) {
+        public Snapshot {
+            if (version == null) throw new IllegalArgumentException("Resource version is required");
+            values = List.copyOf(values);
+        }
+    }
+
+    /** Zero means an unsuccessful CAS. Other mutations return their committed position. */
+    public record Mutation(long position) {}
 
     public record Request(
             String requestId,
@@ -40,7 +62,8 @@ public final class SessionResources {
             int limit,
             int offset) {
         public Request {
-            DurableJson.text(requestId, "requestId");
+            if (operation != null && !operation.readOnly())
+                DurableJson.text(requestId, "requestId");
             if (operation == null
                     || namespace == null
                     || namespace.size() > 32

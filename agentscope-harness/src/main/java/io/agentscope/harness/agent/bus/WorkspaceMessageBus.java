@@ -22,9 +22,13 @@ import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -90,6 +94,136 @@ public class WorkspaceMessageBus implements MessageBus {
      */
     public WorkspaceMessageBus(AbstractFilesystem filesystem, String busRoot) {
         this(filesystem, busRoot, DEFAULT_POLL_INTERVAL);
+    }
+
+    @Override
+    public Mono<Void> backgroundCompletion(
+            String userId,
+            String sessionId,
+            String agentId,
+            String executionId,
+            Map<String, Object> payload,
+            boolean wake) {
+        return Mono.<Void>fromRunnable(
+                        () -> {
+                            String dir = completionDir(userId, sessionId);
+                            String path = dir + "/" + digest(executionId);
+                            if (fs.exists(RC, path + ".ack")) return;
+                            ensureDir(dir);
+                            var result =
+                                    new BackgroundCompletion(
+                                            userId, sessionId, agentId, executionId, payload, wake);
+                            var write =
+                                    fs.write(
+                                            RC,
+                                            path + ".json",
+                                            JsonUtils.getJsonCodec().toJson(result));
+                            if (!write.isSuccess()
+                                    && !fs.exists(RC, path + ".json")
+                                    && !fs.exists(RC, path + ".ack")) {
+                                throw new IllegalStateException(
+                                        "Failed to persist completion " + executionId);
+                            }
+                        })
+                .then(
+                        Mono.defer(
+                                () ->
+                                        wake
+                                                ? publish("agentscope:wakeup_signal", Map.of())
+                                                : Mono.empty()));
+    }
+
+    @Override
+    public Mono<List<BackgroundCompletion>> backgroundCompletions(
+            String userId, String sessionId, int max) {
+        return Mono.fromCallable(
+                () -> readCompletions(completionDir(userId, sessionId), false, max));
+    }
+
+    @Override
+    public Mono<List<BackgroundCompletion>> backgroundWakeups() {
+        return Mono.fromCallable(
+                () -> {
+                    String dir = busRoot + "/background";
+                    if (!fs.exists(RC, dir)) return List.of();
+                    var listing = fs.ls(RC, dir);
+                    if (!listing.isSuccess() || listing.entries() == null) return List.of();
+                    return listing.entries().stream()
+                            .filter(FileInfo::isDirectory)
+                            .flatMap(entry -> readCompletions(entry.path(), true, 1).stream())
+                            .toList();
+                });
+    }
+
+    @Override
+    public Mono<Boolean> hasBackgroundWakeup(String userId, String sessionId) {
+        return Mono.fromCallable(
+                () -> !readCompletions(completionDir(userId, sessionId), true, 1).isEmpty());
+    }
+
+    @Override
+    public Mono<Void> acknowledgeBackgroundCompletion(
+            String userId, String sessionId, String executionId) {
+        return Mono.fromRunnable(
+                () -> {
+                    String directory = completionDir(userId, sessionId);
+                    ensureDir(directory);
+                    String path = directory + "/" + digest(executionId);
+                    // A natural Turn may have consumed a workspace task result before its
+                    // publisher reaches the bus. The receipt also covers that later publication.
+                    var write = fs.write(RC, path + ".ack", "");
+                    if (!write.isSuccess() && !fs.exists(RC, path + ".ack"))
+                        throw new IllegalStateException(
+                                "Failed to acknowledge completion " + executionId);
+                    if (fs.exists(RC, path + ".json")) fs.delete(RC, path + ".json");
+                });
+    }
+
+    private List<BackgroundCompletion> readCompletions(
+            String directory, boolean wakeOnly, int max) {
+        List<BackgroundCompletion> results = new ArrayList<>();
+        for (FileInfo file : listSorted(directory)) {
+            String path = file.path();
+            if (fs.exists(RC, path.substring(0, path.length() - ".json".length()) + ".ack"))
+                continue;
+            String content = readFileContent(path);
+            if (content == null) continue;
+            BackgroundCompletion result;
+            try {
+                result = JsonUtils.getJsonCodec().fromJson(content, BackgroundCompletion.class);
+            } catch (RuntimeException error) {
+                // One unreadable entry must not take down the whole wake-polling path:
+                // CI runs #4936/#4950 died here on non-JSON bytes in a completion entry,
+                // and every caller (inbox drain, dispatcher scan, wakeup check) is a
+                // polling loop that would otherwise keep failing on the same file.
+                // Unlike queueDrain, which deletes corrupt entries to break the drain
+                // loop, the entry is kept and re-WARNed on each poll: completions are
+                // ack-able state, and deleting an unreadable file could destroy a
+                // completion the operator could still recover. The cost is a repeated
+                // WARN until the entry is acknowledged or removed manually.
+                log.warn("Skipping unreadable message bus completion {}", path, error);
+                continue;
+            }
+            if (!wakeOnly || result.wake()) results.add(result);
+            if (results.size() >= max) break;
+        }
+        return results;
+    }
+
+    private String completionDir(String userId, String sessionId) {
+        String user = userId == null || userId.isBlank() ? "" : userId;
+        return busRoot + "/background/" + digest(user.length() + ":" + user + sessionId);
+    }
+
+    private static String digest(String value) {
+        try {
+            return HexFormat.of()
+                    .formatHex(
+                            MessageDigest.getInstance("SHA-256")
+                                    .digest(value.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
+        }
     }
 
     /**
@@ -244,6 +378,11 @@ public class WorkspaceMessageBus implements MessageBus {
 
     // ---- Mode C: replay log ----
 
+    /**
+     * Append only acknowledges a successful backend write. A reported write failure signals an
+     * error before log capping or session-event fan-out. Since a failed acknowledgement may follow
+     * a persisted write, this implementation does not retry or delete the uncertain entry.
+     */
     @Override
     public Mono<String> logAppend(String key, Map<String, Object> payload, int maxLen) {
         return Mono.fromCallable(
@@ -253,7 +392,15 @@ public class WorkspaceMessageBus implements MessageBus {
                     ensureDir(dir);
                     String path = dir + "/" + entryId + ".json";
                     String json = JsonUtils.getJsonCodec().toJson(payload);
-                    fs.write(RC, path, json);
+                    WriteResult write = fs.write(RC, path, json);
+                    if (!write.isSuccess()) {
+                        throw new IllegalStateException(
+                                "logAppend: failed to write entry "
+                                        + path
+                                        + " ("
+                                        + write.error()
+                                        + ")");
+                    }
 
                     if (maxLen > 0) {
                         List<FileInfo> files = listSorted(dir);
