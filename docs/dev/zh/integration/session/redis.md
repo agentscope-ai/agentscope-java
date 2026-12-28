@@ -139,6 +139,12 @@ AgentStateStore stateStore = RedisAgentStateStore.builder()
     .build();
 ```
 
+`getVersioned` 通过 `RedisClientAdapter.readVersionedPair(...)` 把 payload 和版本号作为
+一致的一对读出来。内置的 Jedis、Lettuce、Redisson 适配器用一次 Lua 脚本调用同时读两个
+key。按旧版本写的自定义适配器无需修改：默认实现先读两个 key，再用一个只读脚本在 Redis
+内校验两个 key 仍然恰好是刚读到的值，如果中间有并发写入就重试几次。没有竞争时是
+三次请求。只有想拿到单次请求的读取时才需要覆盖 `readVersionedPair`。
+
 ## Builder 配置参数
 
 | 方法 | 说明 |

@@ -103,11 +103,17 @@ public class JedisAgentStateStore implements AgentStateStore {
         String versionKey = RedisStateVersionSupport.versionKey(redisKey);
 
         try (Jedis jedis = jedisPool.getResource()) {
-            String json = jedis.get(redisKey);
+            List<String> result =
+                    RedisStateVersionSupport.toStringList(
+                            jedis.eval(
+                                    RedisStateVersionSupport.GET_SCRIPT,
+                                    RedisStateVersionSupport.getScriptKeys(redisKey, versionKey),
+                                    List.of()));
+            String json = result.get(0);
             if (json == null) {
                 return new VersionedState<>(null, 0L);
             }
-            long version = RedisStateVersionSupport.parseVersion(json, jedis.get(versionKey));
+            long version = RedisStateVersionSupport.parseVersion(json, result.get(1));
             return new VersionedState<>(JsonUtils.getJsonCodec().fromJson(json, type), version);
         } catch (Exception e) {
             throw new RuntimeException("Failed to get versioned state: " + key, e);

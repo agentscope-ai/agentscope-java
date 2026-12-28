@@ -106,14 +106,22 @@ public class RedissonAgentStateStore implements AgentStateStore {
         String versionKey = RedisStateVersionSupport.versionKey(redisKey);
 
         try {
-            RBucket<String> bucket = redissonClient.getBucket(redisKey, StringCodec.INSTANCE);
-            String json = bucket.get();
+            List<Object> scriptKeys =
+                    new ArrayList<>(RedisStateVersionSupport.getScriptKeys(redisKey, versionKey));
+            List<String> result =
+                    RedisStateVersionSupport.toStringList(
+                            redissonClient
+                                    .getScript(StringCodec.INSTANCE)
+                                    .eval(
+                                            RScript.Mode.READ_ONLY,
+                                            RedisStateVersionSupport.GET_SCRIPT,
+                                            RScript.ReturnType.LIST,
+                                            scriptKeys));
+            String json = result.get(0);
             if (json == null) {
                 return new VersionedState<>(null, 0L);
             }
-            RBucket<String> versionBucket =
-                    redissonClient.getBucket(versionKey, StringCodec.INSTANCE);
-            long version = RedisStateVersionSupport.parseVersion(json, versionBucket.get());
+            long version = RedisStateVersionSupport.parseVersion(json, result.get(1));
             return new VersionedState<>(JsonUtils.getJsonCodec().fromJson(json, type), version);
         } catch (Exception e) {
             throw new RuntimeException("Failed to get versioned state: " + key, e);

@@ -18,6 +18,7 @@ package io.agentscope.extensions.redis.state.jedis;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -25,6 +26,9 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.State;
+import io.agentscope.extensions.redis.state.RedisStateVersionSupport;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -72,6 +76,33 @@ class JedisAgentStateStoreTest {
         assertEquals(5L, version);
         // Regression: the UNVERSIONED path must not call getVersioned (which reads back as
         // State.class — a marker interface Jackson cannot instantiate).
+        verify(jedis, never()).get(anyString());
+    }
+
+    @Test
+    @DisplayName("getVersioned reads payload and version in one atomic script call")
+    void getVersionedReadsAtomically() {
+        JedisAgentStateStore store =
+                JedisAgentStateStore.builder().jedisPool(jedisPool).keyPrefix("test:").build();
+        // The reply handling accepts both String and byte[] elements; mock byte[] here.
+        when(jedis.eval(anyString(), anyList(), anyList()))
+                .thenReturn(
+                        List.of(
+                                "{\"value\":\"v\"}".getBytes(StandardCharsets.UTF_8),
+                                "3".getBytes(StandardCharsets.UTF_8)));
+
+        var result = store.getVersioned("user", "session", "agent_state", TestState.class);
+
+        assertEquals(new TestState("v"), result.value());
+        assertEquals(3L, result.version());
+        verify(jedis)
+                .eval(
+                        eq(RedisStateVersionSupport.GET_SCRIPT),
+                        eq(
+                                List.of(
+                                        "test:user/session:agent_state",
+                                        "test:user/session:agent_state:ver")),
+                        eq(List.of()));
         verify(jedis, never()).get(anyString());
     }
 }

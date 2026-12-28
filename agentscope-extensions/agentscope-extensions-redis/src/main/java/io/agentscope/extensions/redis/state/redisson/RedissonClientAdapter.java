@@ -16,6 +16,7 @@
 package io.agentscope.extensions.redis.state.redisson;
 
 import io.agentscope.extensions.redis.state.RedisClientAdapter;
+import io.agentscope.extensions.redis.state.RedisStateVersionSupport;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -232,6 +233,21 @@ public class RedissonClientAdapter implements RedisClientAdapter {
             return number.longValue();
         }
         throw new IllegalStateException("Unexpected Lua script result: " + result);
+    }
+
+    @Override
+    public List<String> readVersionedPair(String payloadKey, String versionKey) {
+        List<Object> keyObjects =
+                new ArrayList<>(RedisStateVersionSupport.getScriptKeys(payloadKey, versionKey));
+        Object result =
+                redissonClient
+                        .getScript(StringCodec.INSTANCE)
+                        .eval(
+                                RScript.Mode.READ_ONLY,
+                                RedisStateVersionSupport.GET_SCRIPT,
+                                RScript.ReturnType.LIST,
+                                keyObjects);
+        return RedisStateVersionSupport.toStringList(result);
     }
 
     @Override

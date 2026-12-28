@@ -279,11 +279,12 @@ public class RedisAgentStateStore implements AgentStateStore {
         String redisKey = keyLayout.getStateKey(key);
         String versionKey = RedisStateVersionSupport.versionKey(redisKey);
         try {
-            String json = client.get(redisKey);
+            List<String> result = client.readVersionedPair(redisKey, versionKey);
+            String json = result.get(0);
             if (json == null) {
                 return new VersionedState<>(null, 0L);
             }
-            long version = RedisStateVersionSupport.parseVersion(json, client.get(versionKey));
+            long version = RedisStateVersionSupport.parseVersion(json, result.get(1));
             return new VersionedState<>(JsonUtils.getJsonCodec().fromJson(json, type), version);
         } catch (Exception e) {
             throw new RuntimeException("Failed to get versioned state: " + key, e);

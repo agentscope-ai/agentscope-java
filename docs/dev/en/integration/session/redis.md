@@ -139,6 +139,14 @@ AgentStateStore stateStore = RedisAgentStateStore.builder()
     .build();
 ```
 
+`getVersioned` reads the payload and its version counter as one consistent pair through
+`RedisClientAdapter.readVersionedPair(...)`. The built-in Jedis, Lettuce, and Redisson
+adapters read both keys in a single Lua script call. A custom adapter written against an
+older version needs no changes: the default implementation reads both keys and then verifies
+in Redis, with one read-only script, that both still hold exactly those values, retrying a
+few times if a concurrent save lands in between. That costs three requests when nothing
+races. Overriding `readVersionedPair` is only needed to get the single-request read.
+
 ## Builder reference
 
 | Method | Notes |

@@ -88,6 +88,33 @@ class RedisAgentStateStoreTest {
     }
 
     @Test
+    @DisplayName("getVersioned reads payload and version as one consistent pair")
+    void getVersionedReadsAtomically() {
+        when(client.readVersionedPair(any(), any())).thenReturn(List.of("{\"value\":\"v\"}", "3"));
+
+        var result = store.getVersioned("user", "s1", "agent_state", TestState.class);
+
+        assertEquals(new TestState("v"), result.value());
+        assertEquals(3L, result.version());
+        verify(client, times(1))
+                .readVersionedPair(
+                        eq("agentscope:session:user/s1:agent_state"),
+                        eq("agentscope:session:user/s1:agent_state:ver"));
+        verify(client, never()).get(any());
+    }
+
+    @Test
+    @DisplayName("getVersioned returns null and version 0 when the payload is absent")
+    void getVersionedAbsentPayload() {
+        when(client.readVersionedPair(any(), any())).thenReturn(java.util.Arrays.asList(null, "5"));
+
+        var result = store.getVersioned("user", "s1", "agent_state", TestState.class);
+
+        assertEquals(null, result.value());
+        assertEquals(0L, result.version());
+    }
+
+    @Test
     @DisplayName("default V0 supports single and list state")
     void defaultV0SupportsSingleAndListState() {
         when(client.evalScript(any(), anyList(), anyList())).thenReturn(1L);
@@ -117,7 +144,8 @@ class RedisAgentStateStoreTest {
     void explicitV1SupportsInterleavedSingleAndListOperations() {
         RedisAgentStateStore v1Store = newStore(RedisAgentStateStore.KeyLayoutVersion.V1);
         when(client.evalScript(any(), anyList(), anyList())).thenReturn(1L);
-        when(client.get("agentscope:session:{user/s1}:state")).thenReturn("{\"value\":\"single\"}");
+        when(client.readVersionedPair(any(), any()))
+                .thenReturn(List.of("{\"value\":\"single\"}", "1"));
         when(client.rangeList("agentscope:session:{user/s1}:state:list", 0, -1))
                 .thenReturn(List.of("{\"value\":\"list\"}"));
         when(client.getSetSize("agentscope:session:{user/s1}:_keys")).thenReturn(2L);
