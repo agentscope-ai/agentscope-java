@@ -272,6 +272,26 @@ public final class TaskContextState {
         revision++;
     }
 
+    /** Replaces all fields with a detached copy of {@code source}. */
+    public void copyFrom(TaskContextState source) {
+        if (source == null || source == this) {
+            return;
+        }
+        TaskContextState copy = source.snapshot();
+        synchronized (this) {
+            tasks.clear();
+            tasks.addAll(copy.tasks);
+            requirements.clear();
+            requirements.addAll(copy.requirements);
+            revision = copy.revision;
+            scope = copy.scope;
+            contractVersion = copy.contractVersion;
+            subjectVersion = copy.subjectVersion;
+            verifications.clear();
+            verifications.addAll(copy.verifications);
+        }
+    }
+
     private void checkRevision(long expectedRevision) {
         if (revision != expectedRevision)
             throw new ConcurrentModificationException("Task revision changed");
