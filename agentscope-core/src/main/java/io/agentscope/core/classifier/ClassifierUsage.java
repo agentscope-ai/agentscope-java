@@ -56,38 +56,44 @@ public final class ClassifierUsage {
         Objects.requireNonNull(metadata, "metadata");
         var copy = new LinkedHashMap<String, Object>();
         var ancestors = new IdentityHashMap<Object, Boolean>();
+        var snapshots = new IdentityHashMap<Object, Object>();
         ancestors.put(metadata, Boolean.TRUE);
         for (var entry : metadata.entrySet()) {
             String key = Objects.requireNonNull(entry.getKey(), "metadata key");
-            copy.put(key, snapshotValue(entry.getValue(), ancestors));
+            copy.put(key, snapshotValue(entry.getValue(), ancestors, snapshots));
         }
         return Collections.unmodifiableMap(copy);
     }
 
-    private static Object snapshotValue(Object value, Map<Object, Boolean> ancestors) {
+    private static Object snapshotValue(
+            Object value, Map<Object, Boolean> ancestors, Map<Object, Object> snapshots) {
+        if (!(value instanceof Map<?, ?>) && !(value instanceof List<?>)) {
+            return value;
+        }
+        Object snapshot = snapshots.get(value);
+        if (snapshot != null) {
+            return snapshot;
+        }
+        if (ancestors.putIfAbsent(value, Boolean.TRUE) != null) {
+            throw new IllegalArgumentException("metadata must not contain cyclic containers");
+        }
         if (value instanceof Map<?, ?> map) {
-            if (ancestors.putIfAbsent(map, Boolean.TRUE) != null) {
-                throw new IllegalArgumentException("metadata must not contain cyclic containers");
-            }
             var copy = new LinkedHashMap<Object, Object>();
             for (var entry : map.entrySet()) {
-                copy.put(entry.getKey(), snapshotValue(entry.getValue(), ancestors));
+                copy.put(entry.getKey(), snapshotValue(entry.getValue(), ancestors, snapshots));
             }
-            ancestors.remove(map);
-            return Collections.unmodifiableMap(copy);
-        }
-        if (value instanceof List<?> list) {
-            if (ancestors.putIfAbsent(list, Boolean.TRUE) != null) {
-                throw new IllegalArgumentException("metadata must not contain cyclic containers");
-            }
+            snapshot = Collections.unmodifiableMap(copy);
+        } else {
+            var list = (List<?>) value;
             var copy = new ArrayList<>(list.size());
             for (Object item : list) {
-                copy.add(snapshotValue(item, ancestors));
+                copy.add(snapshotValue(item, ancestors, snapshots));
             }
-            ancestors.remove(list);
-            return Collections.unmodifiableList(copy);
+            snapshot = Collections.unmodifiableList(copy);
         }
-        return value;
+        ancestors.remove(value);
+        snapshots.put(value, snapshot);
+        return snapshot;
     }
 
     /** Creates usage with optional token counts and duration. */

@@ -17,6 +17,7 @@ package io.agentscope.core.classifier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -255,7 +256,25 @@ class ClassifierContractsTest {
         var usage = ClassifierUsage.builder().metadata(Map.of("a", shared, "b", shared)).build();
         shared.add("y");
         assertEquals(List.of("x"), usage.metadata().get("a"));
-        assertEquals(List.of("x"), usage.metadata().get("b"));
+        assertSame(usage.metadata().get("a"), usage.metadata().get("b"));
+    }
+
+    @Test
+    void responseReusesSnapshotsOfNestedSharedMapsAndLists() {
+        var leaf = new ArrayList<>(List.of("x"));
+        var branch = Map.of("left", leaf, "right", leaf, "distinct", new ArrayList<>(leaf));
+        var response =
+                ClassifierResponse.builder(request, answers)
+                        .metadata(Map.of("branches", List.of(branch, branch)))
+                        .build();
+        leaf.clear();
+
+        var branches = (List<?>) response.metadata().get("branches");
+        assertSame(branches.get(0), branches.get(1));
+        var snapshot = (Map<?, ?>) branches.get(0);
+        assertSame(snapshot.get("left"), snapshot.get("right"));
+        assertNotSame(snapshot.get("left"), snapshot.get("distinct"));
+        assertEquals(List.of("x"), snapshot.get("left"));
     }
 
     @Test
