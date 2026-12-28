@@ -20,7 +20,16 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
-/** A possibly fractional score with optional confidence, level labels and distribution. */
+/**
+ * A possibly fractional score with optional confidence, level legend and distribution.
+ *
+ * <p>{@code legend} maps zero-based level indices ({@code 0} for the first {@link
+ * ScoreQuestion#levels()} entry) to the provider's original legend text, which may be a bare label
+ * or include a description. Core validates non-blank labels, non-negative indices, and matching
+ * key sets when both {@code legend} and {@code probabilities} are non-empty. The adapter is
+ * responsible for checking that the provider legend semantically matches the requested rubric and
+ * for provider-specific probability-sum and score-expectation rules.
+ */
 public record ScoreAnswer(
         double score,
         Double confidence,

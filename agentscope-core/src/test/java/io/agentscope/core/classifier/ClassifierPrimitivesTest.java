@@ -123,6 +123,40 @@ class ClassifierPrimitivesTest {
     }
 
     @Test
+    void scoreLegendAllowsProviderDescriptionsAndEnforcesIndexCoverage() {
+        var question = ScoreQuestion.ofLabels(null, List.of("low", "high"));
+        var described =
+                new ScoreAnswer(
+                        1.0,
+                        null,
+                        Map.of(0, "low: negligible damage", 1, "high: item unusable"),
+                        Map.of(0, 0.0, 1, 1.0));
+        assertTrue(question.accepts(described));
+        var response =
+                new ClassifierResponse(
+                        new ClassifierRequest(
+                                new ClassifierRequest.Text("item"), Map.of("severity", question)),
+                        Map.of("severity", described));
+        assertEquals(
+                "high: item unusable",
+                response.answer("severity", ScoreAnswer.class).legend().get(1));
+
+        reject(question, new ScoreAnswer(1.0, null, Map.of(0, "low"), Map.of(0, 1.0)));
+        reject(question, new ScoreAnswer(1.0, null, Map.of(), Map.of(0, 1.0)));
+        reject(
+                question,
+                new ScoreAnswer(1.0, null, Map.of(0, "low", 2, "high"), Map.of(0, 0.5, 2, 0.5)));
+        reject(question, new ScoreAnswer(1.0, null, Map.of(2, "high"), Map.of(2, 1.0)));
+        reject(question, new ScoreAnswer(2.0, null, Map.of(), Map.of()));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ScoreAnswer(1.0, null, Map.of(0, "low"), Map.of(1, 1.0)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> new ScoreAnswer(1.0, null, Map.of(-1, "low"), Map.of()));
+    }
+
+    @Test
     void rejectsInvalidMaps() {
         assertThrows(
                 IllegalArgumentException.class,

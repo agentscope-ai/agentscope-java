@@ -658,6 +658,8 @@ When adapting a client such as Jev or OpenAI Decisions, translate each choice an
 
 For a damaged parcel, ask whether the item is broken and how severe the damage is in one request. `BinaryAnswer.probability()` is the probability of **true**. A `ScoreAnswer` can be fractional: three ordered levels give a range of 0 to 2. To describe individual levels, use `new ScoreQuestion.Level(label, description)` instead of labels alone.
 
+`ScoreAnswer.legend()` maps zero-based level indices (`0` for the first `ScoreQuestion` level) to the provider's original legend text, which may be a bare label or include a description such as `label: description`. Core keeps this text verbatim and checks non-blank labels, non-negative indices, and index coverage for each non-empty map in `ScoreQuestion.accepts()` (`ScoreAnswer` requires matching key sets when both maps are non-empty). Adapters must verify that the provider's legend semantically matches the requested rubric and enforce provider-specific probability-sum and score-expectation rules.
+
 ```java
 var input = new ClassifierRequest.Content(List.of(
         TextBlock.builder().text("The box arrived open.").build(),
@@ -668,7 +670,7 @@ var request = new ClassifierRequest(input, Map.of(
         "damage", ScoreQuestion.ofLabels("Rate the damage", List.of("none", "minor", "major"))));
 ```
 
-Use `TextBlock`, `DataBlock`, `Base64Source`, and `URLSource` from `io.agentscope.core.message`. Image sources can be `Base64Source` with an image MIME type or HTTP(S) `URLSource` without user information. Check the provider's supported formats. `Content` is a new variant of the sealed `ClassifierRequest.Input`; when recompiling on Java 21+, update exhaustive switches without a `default` branch.
+Use `TextBlock`, `DataBlock`, `Base64Source`, and `URLSource` from `io.agentscope.core.message`. Image sources can be `Base64Source` with a bare `image/<subtype>` MIME token (no parameters or wildcards) or HTTP(S) `URLSource` without user information. Check the provider's supported formats. `Content` is a new variant of the sealed `ClassifierRequest.Input`; when recompiling on Java 21+, update exhaustive switches without a `default` branch.
 
 ### Returning usage from an adapter
 
@@ -681,7 +683,7 @@ var response = ClassifierResponse.builder(request, Map.of(
         .build();
 ```
 
-Here the provider did not report output tokens. `null` means unknown, not zero. `ClassifierUsage` compares by value, but `ClassifierResponse` retains identity equality: two calls with identical results remain distinct in a `HashSet`.
+Here the provider did not report output tokens. `null` means unknown, not zero. `ClassifierUsage` compares by value, but `ClassifierResponse` retains identity equality: two calls with identical results remain distinct in a `HashSet`. Metadata maps and nested `Map`/`List` values are snapshotted as unmodifiable containers, preserving explicit null values; other mutable objects are kept by reference and must not be mutated afterwards.
 
 ## Frontend integration
 

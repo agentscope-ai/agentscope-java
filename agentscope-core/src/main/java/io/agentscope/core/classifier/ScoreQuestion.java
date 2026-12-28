@@ -56,7 +56,16 @@ public record ScoreQuestion(String instructions, List<Level> levels) implements 
         return new ScoreQuestion(instructions, labels.stream().map(Level::new).toList());
     }
 
-    /** {@inheritDoc} */
+    /**
+     * Checks structural compatibility with this rubric: the answer is a {@link ScoreAnswer}, its
+     * score is within {@code [0, levels.size() - 1]}, and non-empty legend and probability maps cover
+     * exactly the zero-based indices {@code 0..levels.size() - 1}. Key-set consistency between the
+     * two maps when both are non-empty is guaranteed by {@link ScoreAnswer}.
+     *
+     * <p>Legend text is not compared with {@link Level#label()}; adapters must verify that the
+     * provider's legend matches this rubric's levels and apply provider-specific probability-sum and
+     * score-expectation checks.
+     */
     @Override
     public boolean accepts(ClassifierAnswer answer) {
         return answer instanceof ScoreAnswer rating

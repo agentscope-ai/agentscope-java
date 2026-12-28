@@ -24,6 +24,7 @@ import java.net.URI;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -149,9 +150,23 @@ public final class ClassifierRequest {
         }
 
         private static boolean imageType(String mime) {
-            return mime.chars().noneMatch(Character::isWhitespace)
-                    && mime.regionMatches(true, 0, "image/", 0, 6)
-                    && !mime.substring(6).isBlank();
+            if (mime.length() <= 6
+                    || !"image/".equals(mime.substring(0, 6).toLowerCase(Locale.ROOT))) {
+                return false;
+            }
+            for (int i = 6; i < mime.length(); i++) {
+                if (!isMimeTokenChar(mime.charAt(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean isMimeTokenChar(char c) {
+            return (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || "!#$%&'+-._^`|~".indexOf(c) >= 0;
         }
     }
 

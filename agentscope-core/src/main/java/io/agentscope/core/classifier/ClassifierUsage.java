@@ -16,8 +16,11 @@
 package io.agentscope.core.classifier;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -44,10 +47,47 @@ public final class ClassifierUsage {
         metadata = snapshotMetadata(builder.metadata);
     }
 
+    /**
+     * Recursively snapshots nested {@link Map} and {@link List} values into unmodifiable copies,
+     * preserving iteration order and explicit null values. Map keys and other objects are kept by
+     * reference and must not be mutated by callers. Cyclic container values are rejected.
+     */
     static Map<String, Object> snapshotMetadata(Map<String, ?> metadata) {
-        var copy = new LinkedHashMap<String, Object>(Objects.requireNonNull(metadata, "metadata"));
-        copy.keySet().forEach(key -> Objects.requireNonNull(key, "metadata key"));
+        Objects.requireNonNull(metadata, "metadata");
+        var copy = new LinkedHashMap<String, Object>();
+        var ancestors = new IdentityHashMap<Object, Boolean>();
+        ancestors.put(metadata, Boolean.TRUE);
+        for (var entry : metadata.entrySet()) {
+            String key = Objects.requireNonNull(entry.getKey(), "metadata key");
+            copy.put(key, snapshotValue(entry.getValue(), ancestors));
+        }
         return Collections.unmodifiableMap(copy);
+    }
+
+    private static Object snapshotValue(Object value, Map<Object, Boolean> ancestors) {
+        if (value instanceof Map<?, ?> map) {
+            if (ancestors.putIfAbsent(map, Boolean.TRUE) != null) {
+                throw new IllegalArgumentException("metadata must not contain cyclic containers");
+            }
+            var copy = new LinkedHashMap<Object, Object>();
+            for (var entry : map.entrySet()) {
+                copy.put(entry.getKey(), snapshotValue(entry.getValue(), ancestors));
+            }
+            ancestors.remove(map);
+            return Collections.unmodifiableMap(copy);
+        }
+        if (value instanceof List<?> list) {
+            if (ancestors.putIfAbsent(list, Boolean.TRUE) != null) {
+                throw new IllegalArgumentException("metadata must not contain cyclic containers");
+            }
+            var copy = new ArrayList<>(list.size());
+            for (Object item : list) {
+                copy.add(snapshotValue(item, ancestors));
+            }
+            ancestors.remove(list);
+            return Collections.unmodifiableList(copy);
+        }
+        return value;
     }
 
     /** Creates usage with optional token counts and duration. */
@@ -79,7 +119,7 @@ public final class ClassifierUsage {
         return duration;
     }
 
-    /** Returns the unmodifiable provider metadata. */
+    /** Returns the unmodifiable provider metadata snapshot, including nested maps and lists. */
     public Map<String, Object> metadata() {
         return metadata;
     }
@@ -141,7 +181,10 @@ public final class ClassifierUsage {
             return this;
         }
 
-        /** Sets provider-specific usage metadata. */
+        /**
+         * Sets provider-specific usage metadata. Nested maps and lists are snapshotted on build;
+         * other mutable values are kept by reference and must not be mutated afterwards.
+         */
         public Builder metadata(Map<String, ?> metadata) {
             this.metadata = metadata;
             return this;

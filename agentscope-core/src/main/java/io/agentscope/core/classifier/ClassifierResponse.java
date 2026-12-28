@@ -76,7 +76,7 @@ public final class ClassifierResponse {
         return usage;
     }
 
-    /** Returns the unmodifiable provider metadata. */
+    /** Returns the unmodifiable provider metadata snapshot, including nested maps and lists. */
     public Map<String, Object> metadata() {
         return metadata;
     }

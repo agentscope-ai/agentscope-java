@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -156,6 +157,165 @@ class ClassifierContractsTest {
                         ClassifierResponse.builder(request, answers)
                                 .metadata(Collections.singletonMap(null, 1))
                                 .build());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void metadataSnapshotsNestedContainersAndKeepsUsageHashStable() {
+        var innerMap = new LinkedHashMap<String, Object>();
+        innerMap.put("depth", 1);
+        innerMap.put("nothing", null);
+        var details = new ArrayList<Object>();
+        details.add(1);
+        details.add(innerMap);
+        var fields = new LinkedHashMap<String, Object>();
+        fields.put("details", details);
+        fields.put("cachedTokens", null);
+        var customLeaf = new StringBuilder("opaque");
+        fields.put("custom", customLeaf);
+
+        var usage = ClassifierUsage.builder().inputTokens(5L).metadata(fields).build();
+        int hash = usage.hashCode();
+        var set = new HashSet<>(List.of(usage));
+
+        details.add(2);
+        innerMap.put("depth", 99);
+        fields.clear();
+
+        var snapList = (List<Object>) usage.metadata().get("details");
+        assertEquals(2, snapList.size());
+        assertEquals(1, snapList.get(0));
+        var snapInner = (Map<String, Object>) snapList.get(1);
+        assertEquals(1, snapInner.get("depth"));
+        assertTrue(snapInner.containsKey("nothing"));
+        assertNull(snapInner.get("nothing"));
+        assertTrue(usage.metadata().containsKey("cachedTokens"));
+        assertNull(usage.metadata().get("cachedTokens"));
+        assertEquals(
+                List.of("details", "cachedTokens", "custom"),
+                List.copyOf(usage.metadata().keySet()));
+        assertSame(customLeaf, usage.metadata().get("custom"));
+        assertEquals(hash, usage.hashCode());
+        assertTrue(set.contains(usage));
+
+        assertThrows(UnsupportedOperationException.class, () -> usage.metadata().put("x", 1));
+        assertThrows(UnsupportedOperationException.class, () -> snapList.add(3));
+        assertThrows(UnsupportedOperationException.class, () -> snapInner.put("depth", 2));
+        var expectedInner = new LinkedHashMap<String, Object>();
+        expectedInner.put("depth", 1);
+        expectedInner.put("nothing", null);
+        var expectedFields = new LinkedHashMap<String, Object>();
+        expectedFields.put("details", List.of(1, expectedInner));
+        expectedFields.put("cachedTokens", null);
+        expectedFields.put("custom", customLeaf);
+        assertEquals(
+                usage, ClassifierUsage.builder().inputTokens(5L).metadata(expectedFields).build());
+
+        var responseFields = new LinkedHashMap<String, Object>();
+        var responseNested = new ArrayList<>(List.of("a"));
+        responseFields.put("list", responseNested);
+        responseFields.put("nullValue", null);
+        var response =
+                ClassifierResponse.builder(request, answers).metadata(responseFields).build();
+        var sameValues = new ClassifierResponse(request, answers, null, null, response.metadata());
+        responseNested.add("b");
+        responseFields.clear();
+        var responseList = (List<Object>) response.metadata().get("list");
+        assertEquals(List.of("a"), responseList);
+        assertTrue(response.metadata().containsKey("nullValue"));
+        assertThrows(UnsupportedOperationException.class, () -> responseList.add("c"));
+        assertNotEquals(response, sameValues);
+        assertEquals(2, new HashSet<>(List.of(response, sameValues)).size());
+    }
+
+    @Test
+    void metadataRejectsCyclicContainersButAllowsSharedOnes() {
+        var cyclicList = new ArrayList<Object>();
+        cyclicList.add(cyclicList);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ClassifierUsage.builder().metadata(Map.of("loop", cyclicList)).build());
+        var cyclicMap = new LinkedHashMap<String, Object>();
+        cyclicMap.put("self", cyclicMap);
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        ClassifierResponse.builder(request, answers)
+                                .metadata(Map.of("loop", cyclicMap))
+                                .build());
+        var indirect = new ArrayList<Object>();
+        var outer = new LinkedHashMap<String, Object>();
+        outer.put("list", indirect);
+        indirect.add(outer);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ClassifierUsage.builder().metadata(outer).build());
+
+        var shared = new ArrayList<>(List.of("x"));
+        var usage = ClassifierUsage.builder().metadata(Map.of("a", shared, "b", shared)).build();
+        shared.add("y");
+        assertEquals(List.of("x"), usage.metadata().get("a"));
+        assertEquals(List.of("x"), usage.metadata().get("b"));
+    }
+
+    @Test
+    void contentValidatesBareImageMimeTokensForBothSources() {
+        for (String mime :
+                List.of(
+                        "image/png",
+                        "image/jpeg",
+                        "image/webp",
+                        "image/svg+xml",
+                        "image/vnd.microsoft.icon",
+                        "image/x-icon",
+                        "IMAGE/PNG",
+                        "Image/Avif")) {
+            assertEquals(
+                    1,
+                    new ClassifierRequest.Content(List.of(data(new Base64Source(mime, "YQ=="))))
+                            .blocks()
+                            .size(),
+                    mime);
+            assertEquals(
+                    1,
+                    new ClassifierRequest.Content(
+                                    List.of(data(new URLSource("https://example.com/img", mime))))
+                            .blocks()
+                            .size(),
+                    mime);
+        }
+        for (String mime :
+                List.of(
+                        "image//png",
+                        "image/png,foo",
+                        "image/;base64",
+                        "image/png;",
+                        "image/png;base64",
+                        "image/*",
+                        "image/p*ng",
+                        "image/p png",
+                        "image/\tpng",
+                        "image/p\u0000ng",
+                        "image/png\u007f",
+                        "image/png@",
+                        "image/p=ng",
+                        "image/图片",
+                        "IMAGE/",
+                        "İmage/png",
+                        "ımage/png")) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            new ClassifierRequest.Content(
+                                    List.of(data(new Base64Source(mime, "YQ==")))),
+                    mime);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            new ClassifierRequest.Content(
+                                    List.of(data(new URLSource("https://example.com/img", mime)))),
+                    mime);
+        }
     }
 
     @Test
