@@ -257,7 +257,9 @@ public class H2Dialect extends AbstractJdbcDialect {
     @Override
     public int durableIsolation(boolean writable) {
         // REPEATABLE READ does not pin unread tables to the original snapshot.
-        return writable ? Connection.TRANSACTION_READ_COMMITTED : Connection.TRANSACTION_SERIALIZABLE;
+        return writable
+                ? Connection.TRANSACTION_READ_COMMITTED
+                : Connection.TRANSACTION_SERIALIZABLE;
     }
 
     @Override

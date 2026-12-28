@@ -16,6 +16,7 @@
 package io.agentscope.extensions.jdbc.dialect;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+
 import io.agentscope.extensions.jdbc.dialect.vendor.H2Dialect;
 import java.sql.Connection;
 import org.h2.jdbcx.JdbcDataSource;
@@ -31,7 +32,8 @@ class DurableTransactionTest {
         var pool = ds.getPooledConnection();
         try {
             var dialect = new H2Dialect();
-            try (var c = pool.getConnection(); var settings = dialect.prepareDurableTransaction(c, false)) {
+            try (var c = pool.getConnection();
+                    var settings = dialect.prepareDurableTransaction(c, false)) {
                 assertEquals(Connection.TRANSACTION_SERIALIZABLE, c.getTransactionIsolation());
                 c.setAutoCommit(false);
                 try (var statement = c.createStatement()) {
