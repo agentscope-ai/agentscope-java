@@ -166,6 +166,19 @@ public final class PermissionEngine {
                                 return Mono.just(toolDecision);
                             }
                             if (toolDecision.getBehavior() == PermissionBehavior.ASK) {
+                                // A remembered allow rule suppresses an ordinary tool ASK
+                                // (the user already confirmed this call shape), but a
+                                // safety ASK stays bypass-immune, and with no matching
+                                // allow rule the ASK is preserved even under BYPASS.
+                                boolean safetyAsk =
+                                        toolDecision.getDecisionReason() != null
+                                                && toolDecision
+                                                        .getDecisionReason()
+                                                        .toLowerCase(Locale.ROOT)
+                                                        .contains("safety");
+                                if (!safetyAsk && checkAllowRules(tool, input) != null) {
+                                    return continueAfterToolCheck(tool, input);
+                                }
                                 return Mono.just(
                                         toolDecision.withSuggestedRules(
                                                 tool.generateSuggestions(input)));
