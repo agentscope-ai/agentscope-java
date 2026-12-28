@@ -152,7 +152,10 @@ class KubernetesSandboxColdRestoreTest {
                     verify(storage).download(snapshotId);
                     verify(files)
                             .write(startsWith(".agentscope-tmp/ws-hydrate-"), eq(previousArchive));
-                    verify(commands).run(startsWith("tar -xpf "));
+                    verify(commands)
+                            .run(
+                                    org.mockito.ArgumentMatchers.argThat(
+                                            c -> c.contains("flock 9") && c.contains("tar -xpf ")));
                 } else {
                     verify(storage, never()).download(anyString());
                 }

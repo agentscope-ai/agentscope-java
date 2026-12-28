@@ -183,7 +183,68 @@ class KubernetesSandboxTest {
         verify(files).write(path.capture(), content.capture());
         assertTrue(path.getValue().startsWith(".agentscope-tmp/ws-hydrate-"));
         assertArrayEquals(tar, content.getValue());
-        verify(commands).run(eq("tar -xpf '/workspace/" + path.getValue() + "' -C '/workspace'"));
+        ArgumentCaptor<String> cmd = ArgumentCaptor.forClass(String.class);
+        verify(commands, org.mockito.Mockito.atLeastOnce()).run(cmd.capture());
+        String tarCmd = "tar -xpf '/workspace/" + path.getValue() + "' -C '/workspace'";
+        String extractCmd =
+                cmd.getAllValues().stream()
+                        .filter(c -> c.contains("tar -xpf "))
+                        .findFirst()
+                        .orElseThrow();
+        assertTrue(extractCmd.contains("flock 9 && " + tarCmd));
+        assertTrue(extractCmd.contains("9>>'/tmp/.agentscope-hydrate-"));
+        assertTrue(extractCmd.contains("else " + tarCmd + "; fi"));
+    }
+
+    @Test
+    void hydrateSerializesExtractionPerWorkspaceRootWithDistinctTempArchives() throws Exception {
+        when(commands.run(anyString())).thenReturn(new ExecutionResult("", "", 0));
+
+        sandbox.doHydrateWorkspace(new ByteArrayInputStream("tar-one".getBytes()));
+        sandbox.doHydrateWorkspace(new ByteArrayInputStream("tar-two".getBytes()));
+        state.setWorkspaceRoot("/workspace-alt");
+        state.setFileApiBaseDir("/workspace-alt");
+        sandbox.doHydrateWorkspace(new ByteArrayInputStream("tar-three".getBytes()));
+
+        ArgumentCaptor<String> path = ArgumentCaptor.forClass(String.class);
+        verify(files, org.mockito.Mockito.times(3)).write(path.capture(), any(byte[].class));
+        assertTrue(!path.getAllValues().get(0).equals(path.getAllValues().get(1)));
+
+        ArgumentCaptor<String> cmd = ArgumentCaptor.forClass(String.class);
+        verify(commands, org.mockito.Mockito.atLeastOnce()).run(cmd.capture());
+        java.util.List<String> extracts =
+                cmd.getAllValues().stream().filter(c -> c.contains("tar -xpf ")).toList();
+        assertEquals(3, extracts.size());
+        String lock1 = extractLockPath(extracts.get(0));
+        String lock2 = extractLockPath(extracts.get(1));
+        String lock3 = extractLockPath(extracts.get(2));
+        assertTrue(lock1.startsWith("/tmp/.agentscope-hydrate-"));
+        assertEquals(lock1, lock2);
+        assertTrue(!lock1.equals(lock3));
+    }
+
+    @Test
+    void hydrateExtractFailureCleansUpTempArchive() throws Exception {
+        when(commands.run(contains("tar -xpf ")))
+                .thenReturn(new ExecutionResult("", "File exists", 2));
+        when(commands.run(org.mockito.ArgumentMatchers.argThat(c -> !c.contains("tar -xpf "))))
+                .thenReturn(new ExecutionResult("", "", 0));
+
+        SandboxException.SandboxRuntimeException error =
+                assertThrows(
+                        SandboxException.SandboxRuntimeException.class,
+                        () -> sandbox.doHydrateWorkspace(new ByteArrayInputStream(new byte[] {1})));
+        assertEquals(SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR, error.getErrorCode());
+        assertTrue(error.getMessage().contains("exit=2"));
+        ArgumentCaptor<String> path = ArgumentCaptor.forClass(String.class);
+        verify(files).write(path.capture(), any(byte[].class));
+        verify(commands).run(eq("rm -f '/workspace/" + path.getValue() + "'"));
+    }
+
+    private static String extractLockPath(String command) {
+        int start = command.indexOf("9>>'") + 4;
+        int end = command.indexOf("'", start);
+        return command.substring(start, end);
     }
 
     @Test
