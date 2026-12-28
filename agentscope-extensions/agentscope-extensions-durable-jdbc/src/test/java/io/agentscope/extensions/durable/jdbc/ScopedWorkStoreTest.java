@@ -247,6 +247,10 @@ class ScopedWorkStoreTest {
     @Test
     void postgresSnapshotKeepsItsVersionWithoutBlockingTheSessionWriter() {
         assumeTrue(dialect == JdbcRecordStore.Dialect.POSTGRESQL);
+        assertConsistentSnapshot(store);
+    }
+
+    static void assertConsistentSnapshot(RecordStore store) {
         store.transaction(
                 "scope",
                 tx -> {
@@ -354,6 +358,34 @@ class ScopedWorkStoreTest {
                 });
         assertEquals(expected, store.keys("signal:", null, 10));
         assertEquals(expected.subList(2, 4), store.keys("signal:", "signal:A", 2));
+    }
+
+    @Test
+    void postgresReadyTiesFollowTheQueueIndexCollation() throws Exception {
+        assumeTrue(dialect == JdbcRecordStore.Dialect.POSTGRESQL);
+        for (String scope : List.of("Z", "a")) {
+            store.transaction(
+                    scope,
+                    tx -> {
+                        for (String id : List.of("Z", "a")) {
+                            tx.schedule("ties", id, 1, DurableJson.value(id));
+                        }
+                        return null;
+                    });
+        }
+        // The database default can differ from byte ordering for both tie-breakers.
+        try (var c = connections.open();
+                var statement = c.createStatement();
+                var rows =
+                        statement.executeQuery(
+                                "SELECT record_key,work_id FROM durable_work WHERE queue='ties'"
+                                        + " ORDER BY ready_at,record_key,work_id")) {
+            assertTrue(rows.next());
+            var first = store.ready("ties", 1).get(0);
+            assertEquals(rows.getString(1), first.scope());
+            assertEquals(rows.getString(2), first.workId());
+            assertEquals(first, store.ready("ties", first.scope(), 1).get(0));
+        }
     }
 
     @Test

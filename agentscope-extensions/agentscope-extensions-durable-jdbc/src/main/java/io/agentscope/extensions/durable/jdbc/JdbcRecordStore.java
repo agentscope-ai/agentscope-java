@@ -415,19 +415,12 @@ public final class JdbcRecordStore implements RecordStore {
 
     private <T> T transact(boolean writable, TransactionTiming timing, SqlTransaction<T> action) {
         long borrowedAt = 0;
-        try (Connection connection = borrow(timing)) {
+        try (Connection connection = borrow(timing);
+                var settings = dialect.prepareDurableTransaction(connection, writable)) {
             if (timing != null) borrowedAt = System.nanoTime();
-            if (!(dialect instanceof PostgresDialect)) dialect.prepareDurableTransaction(connection, writable);
             connection.setAutoCommit(false);
             try {
-                if (!writable && dialect instanceof PostgresDialect) {
-                    // Keep snapshot settings local to this transaction, including on borrowed
-                    // connections.
-                    try (var statement = connection.createStatement()) {
-                        statement.execute(
-                                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-                    }
-                }
+                if (!writable) dialect.beginDurableSnapshot(connection);
                 var transaction = new Scopes(connection, writable, timing);
                 if (writable) dialect.beginDurableWrite(connection, idleMillis.get());
                 T result = action.apply(transaction);
@@ -931,9 +924,9 @@ public final class JdbcRecordStore implements RecordStore {
                                         + ")"
                                         + scopeFilter
                                         + " ORDER BY ready_at,"
-                                        + orderedKey("record_key")
+                                        + dialect.durableQueueKey("record_key")
                                         + ","
-                                        + orderedKey("work_id")
+                                        + dialect.durableQueueKey("work_id")
                                         + " LIMIT ?")) {
             s.setString(1, queue);
             if (scope != null) s.setString(2, scope);

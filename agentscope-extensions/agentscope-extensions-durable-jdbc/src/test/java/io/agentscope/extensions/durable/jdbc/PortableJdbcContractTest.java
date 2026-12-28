@@ -16,6 +16,11 @@
 package io.agentscope.extensions.durable.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.SessionBackend;
@@ -28,6 +33,10 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import javax.sql.DataSource;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Nested;
@@ -100,6 +109,103 @@ class PortableJdbcContractTest {
                         assertEquals(DurableJson.value("中"), tx.floor("", "中"));
                         return null;
                     });
+        }
+    }
+
+    @Test
+    void snapshotKeepsUnreadPartsAtTheRootVersion() {
+        try (var records = database.open()) {
+            ScopedWorkStoreTest.assertConsistentSnapshot(records);
+        }
+    }
+
+    @Test
+    void h2SnapshotRestoresPooledIsolationAfterSuccessAndFailure() throws Exception {
+        assumeTrue(System.getProperty("durable.test.mysqlUrl") == null);
+        try (var ignored = database.open()) {
+            var pool = ((JdbcDataSource) database.source).getPooledConnection();
+            try {
+                var source = mock(DataSource.class);
+                when(source.getConnection()).thenAnswer(call -> pool.getConnection());
+                var dialect =
+                        AbstractJdbcDialect.from(database.source)
+                                .enableBaseTables(false)
+                                .enableDurableTables(true)
+                                .build();
+                try (var records = new JdbcRecordStore(source, dialect, false)) {
+                    records.snapshot("read", tx -> tx.get(""));
+                    try (var next = pool.getConnection()) {
+                        assertEquals(
+                                Connection.TRANSACTION_READ_COMMITTED,
+                                next.getTransactionIsolation());
+                    }
+                    assertThrows(
+                            IllegalStateException.class,
+                            () ->
+                                    records.snapshot(
+                                            "read",
+                                            tx -> {
+                                                throw new IllegalStateException("abort snapshot");
+                                            }));
+                    try (var next = pool.getConnection()) {
+                        assertEquals(
+                                Connection.TRANSACTION_READ_COMMITTED,
+                                next.getTransactionIsolation());
+                    }
+                }
+            } finally {
+                pool.close();
+            }
+        }
+    }
+
+    @Test
+    void h2ClockAdvancesAcrossASecondScopeLockWait() throws Exception {
+        assumeTrue(System.getProperty("durable.test.mysqlUrl") == null);
+        var worker = Executors.newSingleThreadExecutor();
+        try (var records = database.open();
+                var blocker = database.source.getConnection();
+                var sql = blocker.createStatement()) {
+            records.transaction(
+                    "thread",
+                    tx -> {
+                        tx.put("", DurableJson.value(true));
+                        return null;
+                    });
+            blocker.setAutoCommit(false);
+            try (var row =
+                    sql.executeQuery(
+                            "SELECT payload FROM durable_records WHERE record_key='thread' FOR"
+                                    + " UPDATE")) {
+                assertTrue(row.next());
+            }
+            var entered = new CountDownLatch(1);
+            var waiting =
+                    worker.submit(
+                            () ->
+                                    records.transaction(
+                                            "catalogue",
+                                            tx -> {
+                                                entered.countDown();
+                                                return tx.scope("thread").now();
+                                            }));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertThrows(TimeoutException.class, () -> waiting.get(200, TimeUnit.MILLISECONDS));
+            long beforeUnlock;
+            // Use a fresh transaction as an independent clock while the blocker holds the row.
+            try (var observer = database.source.getConnection();
+                    var query = observer.createStatement();
+                    var row =
+                            query.executeQuery(
+                                    "SELECT DATEDIFF('MILLISECOND', TIMESTAMP WITH TIME ZONE"
+                                            + " '1970-01-01 00:00:00+00', CURRENT_TIMESTAMP)")) {
+                assertTrue(row.next());
+                beforeUnlock = row.getLong(1);
+            }
+            blocker.commit();
+            assertTrue(waiting.get(5, TimeUnit.SECONDS) >= beforeUnlock);
+        } finally {
+            worker.shutdownNow();
         }
     }
 
