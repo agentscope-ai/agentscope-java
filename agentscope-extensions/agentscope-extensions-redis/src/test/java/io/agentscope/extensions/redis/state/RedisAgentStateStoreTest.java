@@ -38,6 +38,8 @@ import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
@@ -261,6 +263,23 @@ class RedisAgentStateStoreTest {
         verify(client).findKeysByPattern(pattern);
     }
 
+    @ParameterizedTest
+    @EnumSource(RedisAgentStateStore.KeyLayoutVersion.class)
+    @DisplayName("delete removes the version of a single state whose name ends in :list")
+    void deleteRemovesVersionOfListSuffixedState(RedisAgentStateStore.KeyLayoutVersion layout) {
+        RedisAgentStateStore stateStore = newStore(layout);
+        when(client.evalScript(any(), anyList(), anyList())).thenReturn(1L);
+        stateStore.save("user", "s1", "foo:list", new TestState("v"));
+        List<String> keys = capturedLuaKeys();
+        when(client.getSetMembers(keys.get(2))).thenReturn(Set.of("foo:list"));
+
+        stateStore.delete("user", "s1");
+
+        verify(client).deleteKeys(keys.get(0));
+        verify(client).deleteKeys(keys.get(1));
+        verify(client).deleteKeys(keys.get(2));
+    }
+
     @Test
     @DisplayName("V0 delete submits every tracked Redis key in a single-key adapter call")
     void v0DeleteUsesOnlySingleKeyAdapterCalls() {
@@ -275,6 +294,7 @@ class RedisAgentStateStoreTest {
                         "agentscope:session:user/s1:agent_state",
                         "agentscope:session:user/s1:agent_state:ver",
                         "agentscope:session:user/s1:messages:list",
+                        "agentscope:session:user/s1:messages:list:ver",
                         "agentscope:session:user/s1:messages:list:_hash"));
         verify(client, never()).getSetMembers("agentscope:session:{user/s1}:_keys");
     }
