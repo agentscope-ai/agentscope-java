@@ -237,6 +237,8 @@ Constructing `OtelTracingMiddleware` — either `new OtelTracingMiddleware()` or
 
 Recorded spans include the agent and model names, message counts, tool names and token usage when the model reports it.
 
+For local tools, one acting step still emits one span. With capture enabled, `gen_ai.tool.call.arguments` contains the input object and `gen_ai.tool.call.result` contains completed output blocks. For parallel calls both attributes use JSON objects keyed by call ID. Progress updates and unfinished output are excluded.
+
 Tool content capture is disabled by default. To opt in for one middleware instance, use `new OtelTracingMiddleware(true)` or `new OtelTracingMiddleware(appSdk, true)`. Enable this only when the exporter can receive sensitive tool data. Non-text output blocks expose only their type. JSON payloads over 16,384 characters are omitted.
 
 ### TaskReminderMiddleware

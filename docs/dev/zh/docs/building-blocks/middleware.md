@@ -237,6 +237,8 @@ ReActAgent agent =
 
 采集的 span 包含 Agent 名称、模型名、消息数和工具名。模型返回用量时，也会记录 token 数。
 
+本地工具每个 acting 步骤仍只生成一个 span。开启采集后，`gen_ai.tool.call.arguments` 记录输入对象，`gen_ai.tool.call.result` 记录已完成的输出块。并行调用时，两个属性均为以调用 ID 为键的 JSON 对象。不会记录进度更新或未完成的输出。
+
 默认不采集工具内容。可通过 `new OtelTracingMiddleware(true)` 或 `new OtelTracingMiddleware(appSdk, true)` 为单个实例开启采集。仅在允许向导出端发送敏感工具数据时启用。非文本输出块只记录类型，超过 16,384 个字符的 JSON 内容不会导出。
 
 ### TaskReminderMiddleware

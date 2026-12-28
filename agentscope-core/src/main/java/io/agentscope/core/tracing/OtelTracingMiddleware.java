@@ -353,11 +353,18 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                     Context otelCtx = span.storeInContext(parentContext);
                     AtomicReference<Boolean> ended = new AtomicReference<>(false);
                     Set<String> callIds = ConcurrentHashMap.newKeySet();
+                    ActingSpanContent content =
+                            captureToolContent && span.isRecording()
+                                    ? ActingSpanContent.start(span, input.toolCalls())
+                                    : null;
 
                     return ContextPropagationOperator.runWithContext(
                             next.apply(input)
                                     .doOnNext(
                                             event -> {
+                                                if (content != null && event.getSource() == null) {
+                                                    content.accept(event);
+                                                }
                                                 if (event instanceof ToolResultEndEvent tre
                                                         && tre.getToolCallId() != null) {
                                                     callIds.add(tre.getToolCallId());
@@ -366,7 +373,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                     .doOnComplete(
                                             () -> {
                                                 if (ended.compareAndSet(false, true)) {
-                                                    setToolCallIds(span, callIds);
+                                                    setToolAttributes(span, callIds, content);
                                                     span.setStatus(StatusCode.OK);
                                                     span.end();
                                                 }
@@ -374,7 +381,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                     .doOnError(
                                             e -> {
                                                 if (ended.compareAndSet(false, true)) {
-                                                    setToolCallIds(span, callIds);
+                                                    setToolAttributes(span, callIds, content);
                                                     span.setStatus(
                                                             StatusCode.ERROR, e.getMessage());
                                                     span.recordException(e);
@@ -384,7 +391,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                     .doOnCancel(
                                             () -> {
                                                 if (ended.compareAndSet(false, true)) {
-                                                    setToolCallIds(span, callIds);
+                                                    setToolAttributes(span, callIds, content);
                                                     span.setStatus(StatusCode.ERROR, "cancelled");
                                                     span.end();
                                                 }
@@ -417,7 +424,10 @@ public class OtelTracingMiddleware implements MiddlewareBase {
         return rest > 0 ? first + " (+" + rest + " more)" : first;
     }
 
-    private void setToolCallIds(Span span, Set<String> callIds) {
+    private void setToolAttributes(Span span, Set<String> callIds, ActingSpanContent content) {
+        if (content != null) {
+            content.finish(span);
+        }
         if (!callIds.isEmpty()) {
             span.setAttribute("gen_ai.tool.call.id", String.join(",", callIds));
         }
