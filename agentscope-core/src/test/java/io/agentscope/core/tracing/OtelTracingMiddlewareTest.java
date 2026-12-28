@@ -15,8 +15,11 @@
  */
 package io.agentscope.core.tracing;
 
+import static io.opentelemetry.api.common.AttributeKey.booleanKey;
+import static io.opentelemetry.api.common.AttributeKey.stringKey;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -27,8 +30,12 @@ import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
+import io.agentscope.core.event.RequireExternalExecutionEvent;
+import io.agentscope.core.event.RequireUserConfirmEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
+import io.agentscope.core.event.UserConfirmResultEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
@@ -169,6 +176,103 @@ class OtelTracingMiddlewareTest {
                         .get(
                                 io.opentelemetry.api.common.AttributeKey.stringKey(
                                         "agentscope.agent.reply_id")));
+    }
+
+    @Test
+    void onAgent_correlatesPausesAndResumesWithoutRecordingToolInputs() {
+        var agent = stubAgent("agent", "id");
+        var input = new AgentInput(List.of());
+        var calls =
+                List.of(
+                        ToolUseBlock.builder()
+                                .id("1")
+                                .name("send")
+                                .input(Map.of("token", "private"))
+                                .build(),
+                        ToolUseBlock.builder().id("2").name("read").input(Map.of()).build());
+        middleware
+                .onAgent(
+                        agent,
+                        null,
+                        input,
+                        in ->
+                                Flux.just(
+                                        new AgentStartEvent("s", "logical", "agent"),
+                                        new RequireUserConfirmEvent("logical", calls)))
+                .blockLast();
+        middleware
+                .onAgent(
+                        agent,
+                        null,
+                        input,
+                        in ->
+                                Flux.just(
+                                        new AgentStartEvent("s", "second", "agent"),
+                                        new UserConfirmResultEvent("logical", List.of()),
+                                        new RequireExternalExecutionEvent("logical", calls)))
+                .blockLast();
+        middleware
+                .onAgent(
+                        agent,
+                        null,
+                        input,
+                        in ->
+                                Flux.just(
+                                        new AgentStartEvent("s", "third", "agent"),
+                                        new ExternalExecutionResultEvent("logical", List.of())))
+                .blockLast();
+
+        var spans = spanExporter.getFinishedSpanItems();
+        assertEquals(3, spans.size());
+        for (SpanData span : spans) {
+            assertEquals(
+                    "logical", span.getAttributes().get(stringKey("agentscope.agent.reply_id")));
+        }
+        var pending = stringKey("agentscope.agent.hitl_pending_tools");
+        var external = stringKey("agentscope.agent.external_execution_pending_tools");
+        var incoming = stringKey("agentscope.agent.incoming_event_type");
+        var isExternal = booleanKey("agentscope.agent.is_external_execution");
+        var first = spans.get(0).getAttributes();
+        var second = spans.get(1).getAttributes();
+        var third = spans.get(2).getAttributes();
+        assertEquals("[\"send\",\"read\"]", first.get(pending));
+        assertNull(first.get(incoming));
+        assertNull(first.get(isExternal));
+        assertNull(second.get(pending));
+        assertEquals("[\"send\",\"read\"]", second.get(external));
+        assertEquals("user_confirm_result", second.get(incoming));
+        assertEquals(Boolean.FALSE, second.get(isExternal));
+        assertNull(third.get(external));
+        assertEquals("external_execution_result", third.get(incoming));
+        assertEquals(Boolean.TRUE, third.get(isExternal));
+    }
+
+    @Test
+    void onAgent_ignoresSubagentPausesAndResults() {
+        var call = ToolUseBlock.builder().id("1").name("send").input(Map.of()).build();
+        middleware
+                .onAgent(
+                        stubAgent("parent", "id"),
+                        null,
+                        new AgentInput(List.of()),
+                        in ->
+                                Flux.just(
+                                        new AgentStartEvent("s", "parent", "parent"),
+                                        new RequireUserConfirmEvent("child", List.of(call))
+                                                .withSource("child"),
+                                        new RequireExternalExecutionEvent("child", List.of(call))
+                                                .withSource("child"),
+                                        new UserConfirmResultEvent("child", List.of())
+                                                .withSource("child"),
+                                        new ExternalExecutionResultEvent("child", List.of())
+                                                .withSource("child")))
+                .blockLast();
+        var attributes = spanExporter.getFinishedSpanItems().get(0).getAttributes();
+        assertEquals("parent", attributes.get(stringKey("agentscope.agent.reply_id")));
+        assertNull(attributes.get(stringKey("agentscope.agent.hitl_pending_tools")));
+        assertNull(attributes.get(stringKey("agentscope.agent.external_execution_pending_tools")));
+        assertNull(attributes.get(stringKey("agentscope.agent.incoming_event_type")));
+        assertNull(attributes.get(booleanKey("agentscope.agent.is_external_execution")));
     }
 
     @Test

@@ -118,6 +118,8 @@ ReActAgent agent =
 
 使用默认的 no-op provider 时，追踪 hook 仍会运行，Agent 照常执行。需要采集 span 时，请配置 SDK 和 exporter。
 
+回复暂停时，`agentscope.agent.hitl_pending_tools` 或 `agentscope.agent.external_execution_pending_tools` 会记录工具名称的 JSON 数组。恢复时，顶层结果事件提供原始的 `agentscope.agent.reply_id`，并记录 `agentscope.agent.incoming_event_type`（`user_confirm_result` 或 `external_execution_result`）和 `agentscope.agent.is_external_execution`。普通回复不会附带暂停或恢复属性。
+
 默认情况下，`OtelTracingMiddleware` 从进程级 `GlobalOpenTelemetry` 实例读取配置。无参构造函数在 hook 执行时才惰性查找该实例，因此可以在注册全局 SDK 之前构造 middleware。应用如果自行导出 span，除了 AgentScope 之外还需要引入 OpenTelemetry SDK 和 OTLP exporter。使用 OpenTelemetry BOM 保持二者版本一致（下列版本与 AgentScope 当前使用的版本一致）：
 
 ```xml
