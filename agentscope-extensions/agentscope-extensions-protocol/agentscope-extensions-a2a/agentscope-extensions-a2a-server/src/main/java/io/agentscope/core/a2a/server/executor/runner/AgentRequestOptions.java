@@ -16,6 +16,8 @@
 
 package io.agentscope.core.a2a.server.executor.runner;
 
+import io.agentscope.core.agent.RuntimeContext;
+
 /**
  * The options for each agent requests, such as `taskId`, `sessionId` or `userId` of requests.
  */
@@ -27,7 +29,9 @@ public class AgentRequestOptions {
     private String taskId;
 
     /**
-     * AgentStateStore id, if null or empty string means not found session id from request.
+     * Session identifier passed to the runner. A non-blank legacy message metadata {@code sessionId}
+     * takes precedence; otherwise the SDK-resolved A2A {@code contextId} is used. Null or empty means
+     * that no session identifier was available.
      */
     private String sessionId;
 
@@ -58,5 +62,23 @@ public class AgentRequestOptions {
 
     public void setUserId(String userId) {
         this.userId = userId;
+    }
+
+    /**
+     * Builds the per-call {@link RuntimeContext} from the request options. Blank ids mean "not
+     * found" and are left unset, so an anonymous call keeps the null session fields the agent sees
+     * without a context.
+     */
+    RuntimeContext toRuntimeContext() {
+        RuntimeContext.Builder builder = RuntimeContext.builder();
+        String userId = getUserId();
+        String sessionId = getSessionId();
+        if (null != userId && !userId.isBlank()) {
+            builder.userId(userId);
+        }
+        if (null != sessionId && !sessionId.isBlank()) {
+            builder.sessionId(sessionId);
+        }
+        return builder.build();
     }
 }

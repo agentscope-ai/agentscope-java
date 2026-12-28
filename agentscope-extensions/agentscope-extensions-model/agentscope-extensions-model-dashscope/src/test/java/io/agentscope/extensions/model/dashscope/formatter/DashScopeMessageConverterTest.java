@@ -18,10 +18,14 @@ package io.agentscope.extensions.model.dashscope.formatter;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.message.AudioBlock;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.DocumentBlock;
+import io.agentscope.core.message.FileIdSource;
 import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
@@ -207,6 +211,85 @@ class DashScopeMessageConverterTest {
         assertEquals("fetch_data", dsMsg.getName());
         assertTrue(dsMsg.isMultimodal());
         assertEquals("Data retrieved", dsMsg.getContentAsList().get(0).getText());
+    }
+
+    @Test
+    void testConvertUserMessageMultimodalKeepsDocumentReference() {
+        DocumentBlock document =
+                DocumentBlock.builder()
+                        .source(
+                                FileIdSource.builder()
+                                        .provider("dashscope")
+                                        .fileId("file-abc")
+                                        .build())
+                        .name("report.pdf")
+                        .build();
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(
+                                List.of(
+                                        ImageBlock.builder()
+                                                .source(
+                                                        URLSource.builder()
+                                                                .url("https://example.com/a.png")
+                                                                .build())
+                                                .build(),
+                                        document))
+                        .build();
+
+        DashScopeMessage dsMsg = converter.convertToMessage(msg, true);
+
+        assertTrue(
+                dsMsg.getContentAsList().stream()
+                        .anyMatch(
+                                part ->
+                                        part.getText() != null
+                                                && part.getText()
+                                                        .contains(
+                                                                "[document: report.pdf, provider"
+                                                                        + " file id: file-abc"
+                                                                        + " (dashscope)]")),
+                String.valueOf(dsMsg.getContentAsList()));
+    }
+
+    @Test
+    void testConvertToolResultWithMediaKeepsDocumentReference() {
+        ToolResultBlock toolResult =
+                ToolResultBlock.builder()
+                        .id("tool_call_1")
+                        .name("fetch_data")
+                        .output(
+                                List.of(
+                                        TextBlock.builder().text("Data retrieved").build(),
+                                        ImageBlock.builder()
+                                                .source(
+                                                        URLSource.builder()
+                                                                .url("https://example.com/a.png")
+                                                                .build())
+                                                .build(),
+                                        DocumentBlock.builder()
+                                                .source(
+                                                        FileIdSource.builder()
+                                                                .provider("dashscope")
+                                                                .fileId("file-abc")
+                                                                .build())
+                                                .name("report.pdf")
+                                                .build()))
+                        .build();
+
+        Msg msg = Msg.builder().role(MsgRole.TOOL).content(List.of(toolResult)).build();
+
+        DashScopeMessage dsMsg = converter.convertToMessage(msg, true);
+
+        assertTrue(
+                dsMsg.getContentAsList().stream()
+                        .anyMatch(
+                                part ->
+                                        part.getText() != null
+                                                && part.getText()
+                                                        .contains("[document: report.pdf")),
+                String.valueOf(dsMsg.getContentAsList()));
     }
 
     @Test
@@ -787,5 +870,159 @@ class DashScopeMessageConverterTest {
                         .get(1)
                         .getText()
                         .startsWith("[Image - processing failed:"));
+    }
+
+    // ==================== Thinking Replay Tests ====================
+
+    private DashScopeMessageConverter replayConverter() {
+        return new DashScopeMessageConverter(
+                blocks -> {
+                    StringBuilder sb = new StringBuilder();
+                    for (ContentBlock block : blocks) {
+                        if (block instanceof TextBlock tb) {
+                            sb.append(tb.getText());
+                        }
+                    }
+                    return sb.toString();
+                },
+                true);
+    }
+
+    private Msg assistantMsgWithThinking() {
+        return Msg.builder()
+                .role(MsgRole.ASSISTANT)
+                .content(
+                        List.of(
+                                ThinkingBlock.builder().thinking("Let me think...").build(),
+                                TextBlock.builder().text("The answer is 42.").build()))
+                .build();
+    }
+
+    @Test
+    void testThinkingReplayDisabledByDefault() throws Exception {
+        Msg msg = assistantMsgWithThinking();
+
+        for (boolean multimodal : new boolean[] {false, true}) {
+            DashScopeMessage dsMsg = converter.convertToMessage(msg, multimodal);
+            assertNull(dsMsg.getReasoningContent());
+            String json = new ObjectMapper().writeValueAsString(dsMsg);
+            assertFalse(json.contains("reasoning_content"), json);
+        }
+    }
+
+    @Test
+    void testThinkingReplaySimpleContent() throws Exception {
+        DashScopeMessage dsMsg =
+                replayConverter().convertToMessage(assistantMsgWithThinking(), false);
+
+        assertEquals("Let me think...", dsMsg.getReasoningContent());
+        assertEquals("The answer is 42.", dsMsg.getContentAsString());
+        String json = new ObjectMapper().writeValueAsString(dsMsg);
+        assertTrue(json.contains("\"reasoning_content\":\"Let me think...\""), json);
+    }
+
+    @Test
+    void testThinkingReplayMultimodalContent() {
+        DashScopeMessage dsMsg =
+                replayConverter().convertToMessage(assistantMsgWithThinking(), true);
+
+        assertEquals("Let me think...", dsMsg.getReasoningContent());
+        // Thinking stays out of the content parts; only reasoning_content carries it.
+        List<DashScopeContentPart> parts = dsMsg.getContentAsList();
+        assertEquals(1, parts.size());
+        assertEquals("The answer is 42.", parts.get(0).getText());
+    }
+
+    @Test
+    void testThinkingReplayPreservesAllBlocksInOrder() {
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder().thinking("first").build(),
+                                        ThinkingBlock.builder().thinking("").build(),
+                                        ThinkingBlock.builder().thinking(" second").build(),
+                                        ThinkingBlock.builder().thinking("!").build(),
+                                        TextBlock.builder().text("done").build()))
+                        .build();
+
+        for (boolean multimodal : new boolean[] {false, true}) {
+            DashScopeMessage dsMsg = replayConverter().convertToMessage(msg, multimodal);
+            assertEquals("first second!", dsMsg.getReasoningContent());
+            assertNull(converter.convertToMessage(msg, multimodal).getReasoningContent());
+        }
+    }
+
+    @Test
+    void testThinkingReplaySkipsEmptyThinking() {
+        Msg onlyEmpty =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(List.of(ThinkingBlock.builder().thinking("").build()))
+                        .build();
+        assertNull(replayConverter().convertToMessage(onlyEmpty, false).getReasoningContent());
+
+        Msg emptyFirst =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder().thinking("").build(),
+                                        ThinkingBlock.builder().thinking("valid").build()))
+                        .build();
+        assertEquals(
+                "valid",
+                replayConverter().convertToMessage(emptyFirst, false).getReasoningContent());
+    }
+
+    @Test
+    void testThinkingReplayWithToolCallsSimple() {
+        ToolUseBlock toolUse =
+                ToolUseBlock.builder()
+                        .id("call_think")
+                        .name("get_weather")
+                        .input(Map.of("location", "Beijing"))
+                        .build();
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder().thinking("Need weather.").build(),
+                                        toolUse))
+                        .build();
+
+        DashScopeMessage dsMsg = replayConverter().convertToMessage(msg, false);
+
+        assertEquals("Need weather.", dsMsg.getReasoningContent());
+        assertEquals("", dsMsg.getContentAsString());
+        assertNotNull(dsMsg.getToolCalls());
+        assertEquals(1, dsMsg.getToolCalls().size());
+        assertEquals("call_think", dsMsg.getToolCalls().get(0).getId());
+    }
+
+    @Test
+    void testThinkingReplayIgnoresToolRole() {
+        ToolResultBlock toolResult =
+                ToolResultBlock.builder()
+                        .id("call_think")
+                        .name("get_weather")
+                        .output(List.of(TextBlock.builder().text("sunny").build()))
+                        .build();
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        toolResult,
+                                        ThinkingBlock.builder().thinking("stray").build()))
+                        .build();
+
+        for (boolean multimodal : new boolean[] {false, true}) {
+            DashScopeMessage dsMsg = replayConverter().convertToMessage(msg, multimodal);
+            assertEquals("tool", dsMsg.getRole());
+            assertNull(dsMsg.getReasoningContent());
+        }
     }
 }

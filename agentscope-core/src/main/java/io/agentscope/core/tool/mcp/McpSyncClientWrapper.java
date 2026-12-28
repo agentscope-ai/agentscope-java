@@ -16,9 +16,11 @@
 package io.agentscope.core.tool.mcp;
 
 import io.modelcontextprotocol.client.McpSyncClient;
+import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -43,6 +45,7 @@ public class McpSyncClientWrapper extends McpClientWrapper {
     private static final Logger logger = LoggerFactory.getLogger(McpSyncClientWrapper.class);
 
     private final McpSyncClient client;
+    private final ThreadLocal<McpTransportContext> transportContext;
 
     /**
      * Constructs a new synchronous MCP client wrapper.
@@ -51,8 +54,29 @@ public class McpSyncClientWrapper extends McpClientWrapper {
      * @param client the underlying sync MCP client
      */
     public McpSyncClientWrapper(String name, McpSyncClient client) {
-        super(name);
+        this(name, client, List.of());
+    }
+
+    /**
+     * Constructs a new synchronous MCP client wrapper with result metadata customizers.
+     *
+     * @param name unique identifier for this client
+     * @param client the underlying sync MCP client
+     * @param resultCustomizers ordered customizers applied to every tool result
+     */
+    public McpSyncClientWrapper(
+            String name, McpSyncClient client, List<McpToolResultCustomizer> resultCustomizers) {
+        this(name, client, resultCustomizers, null);
+    }
+
+    McpSyncClientWrapper(
+            String name,
+            McpSyncClient client,
+            List<McpToolResultCustomizer> resultCustomizers,
+            ThreadLocal<McpTransportContext> transportContext) {
+        super(name, resultCustomizers);
         this.client = client;
+        this.transportContext = transportContext;
     }
 
     /**
@@ -72,7 +96,7 @@ public class McpSyncClientWrapper extends McpClientWrapper {
 
         logger.info("Initializing MCP sync client: {}", name);
 
-        return Mono.fromCallable(
+        return executeBlocking(
                         () -> {
                             // Initialize the client (blocking)
                             McpSchema.InitializeResult result = client.initialize();
@@ -93,7 +117,6 @@ public class McpSyncClientWrapper extends McpClientWrapper {
                             initialized = true;
                             return null;
                         })
-                .subscribeOn(Schedulers.boundedElastic())
                 .doOnError(e -> logger.error("Failed to initialize MCP client: {}", name, e))
                 .then();
     }
@@ -114,8 +137,7 @@ public class McpSyncClientWrapper extends McpClientWrapper {
                     new IllegalStateException("MCP client '" + name + "' not initialized"));
         }
 
-        return Mono.fromCallable(() -> client.listTools().tools())
-                .subscribeOn(Schedulers.boundedElastic());
+        return executeBlocking(() -> client.listTools().tools());
     }
 
     /**
@@ -156,7 +178,7 @@ public class McpSyncClientWrapper extends McpClientWrapper {
 
         logger.debug("Calling MCP tool '{}' on client '{}'", toolName, name);
 
-        return Mono.fromCallable(
+        return executeBlocking(
                         () -> {
                             McpSchema.CallToolRequest request =
                                     new McpSchema.CallToolRequest(toolName, arguments, meta);
@@ -173,13 +195,35 @@ public class McpSyncClientWrapper extends McpClientWrapper {
 
                             return result;
                         })
-                .subscribeOn(Schedulers.boundedElastic())
                 .doOnError(
                         e ->
                                 logger.error(
                                         "Failed to call MCP tool '{}': {}",
                                         toolName,
                                         e.getMessage()));
+    }
+
+    private <T> Mono<T> executeBlocking(Callable<T> operation) {
+        return Mono.deferContextual(
+                context ->
+                        Mono.fromCallable(
+                                        () -> {
+                                            if (transportContext == null) {
+                                                return operation.call();
+                                            }
+                                            // The sync SDK starts its own subscription and reads
+                                            // its context provider on this blocking worker.
+                                            transportContext.set(
+                                                    context.getOrDefault(
+                                                            McpTransportContext.KEY,
+                                                            McpTransportContext.EMPTY));
+                                            try {
+                                                return operation.call();
+                                            } finally {
+                                                transportContext.remove();
+                                            }
+                                        })
+                                .subscribeOn(Schedulers.boundedElastic()));
     }
 
     /**

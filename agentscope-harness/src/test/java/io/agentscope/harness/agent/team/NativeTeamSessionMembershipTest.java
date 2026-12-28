@@ -26,6 +26,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
+import io.agentscope.core.journal.JournalEvent;
+import io.agentscope.core.journal.JournalProjection;
+import io.agentscope.core.journal.ThreadJournal;
+import io.agentscope.core.journal.ThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultState;
@@ -33,18 +38,13 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
-import io.agentscope.core.session.InMemorySessionLogStore;
-import io.agentscope.core.session.SessionEvent;
-import io.agentscope.core.session.SessionLog;
-import io.agentscope.core.session.SessionLogStore;
-import io.agentscope.core.session.SessionProjection;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.state.State;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.BakedContextFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
-import io.agentscope.harness.agent.session.WorkspaceSessionLogStore;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.team.TeamSessionMembership.MemberSession;
 import io.agentscope.harness.agent.team.TeamSessionMembership.Membership;
 import io.agentscope.harness.agent.team.TeamSessionMembership.Role;
@@ -77,7 +77,7 @@ class NativeTeamSessionMembershipTest {
     private static final List<String> RELATION_NS =
             List.of("team-session-membership", "cmVsYXRpb25z");
     @TempDir Path workspace;
-    private final InMemorySessionLogStore logs = new InMemorySessionLogStore();
+    private final InMemoryThreadJournalStore logs = new InMemoryThreadJournalStore();
     private final TeamAddress a = new TeamAddress("ns", "a");
     private final TeamAddress b = new TeamAddress("other-ns", "b");
 
@@ -135,7 +135,7 @@ class NativeTeamSessionMembershipTest {
                     Map.of("lead", "leader-session", "worker", bound ? "worker-session" : ""),
                     sessions);
         }
-        assertNotNull(SessionProjection.read(log(worker.session(), logs)).stateJson());
+        assertNotNull(JournalProjection.read(log(worker.session(), logs)).stateJson());
     }
 
     @Test
@@ -188,7 +188,7 @@ class NativeTeamSessionMembershipTest {
                 reopened.unbindMember("alice", a, worker.session(), rebound.token()).block(WAIT));
         assertNull(reopened.findMembership(worker.session()).block(WAIT));
         assertEquals(committedSeq, log(worker.session(), logs).head().seq());
-        assertNotNull(SessionProjection.read(log(worker.session(), logs)).stateJson());
+        assertNotNull(JournalProjection.read(log(worker.session(), logs)).stateJson());
         assertEquals(
                 "",
                 client.listMembers("ns", "a").block(WAIT).stream()
@@ -201,7 +201,7 @@ class NativeTeamSessionMembershipTest {
 
     @Test
     void fullNativeIdentityAndActualLogDomainsRemainIsolated() {
-        var otherLogs = new InMemorySessionLogStore();
+        var otherLogs = new InMemoryThreadJournalStore();
         var client = new LocalTeamClient(new InMemoryStore());
         var service =
                 client.sessionMembership(
@@ -237,7 +237,8 @@ class NativeTeamSessionMembershipTest {
                 first.session(),
                 SessionKey.nativeSession(
                         "journal",
-                        new io.agentscope.core.session.SessionKey("alice", "agent", "session")));
+                        new io.agentscope.core.agent.ThreadKey(
+                                "alice", "agent", "session", RuntimeContext.PRIMARY_THREAD_ID)));
         assertThrows(
                 TeamConflictException.class,
                 () ->
@@ -255,15 +256,26 @@ class NativeTeamSessionMembershipTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> new SessionKey("journal", owner, "session", "agent"));
-        assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                        SessionKey.nativeSession(
-                                "journal",
-                                new io.agentscope.core.session.SessionKey(
-                                        owner, "agent", "session")));
+        var key =
+                new io.agentscope.core.agent.ThreadKey(
+                        owner, "agent", "session", RuntimeContext.PRIMARY_THREAD_ID);
+        if (owner.isBlank()) {
+            // ThreadKey normalizes blank owners to the anonymous identity.
+            assertNull(SessionKey.nativeSession("journal", key).owner());
+        } else {
+            assertThrows(
+                    IllegalArgumentException.class, () -> SessionKey.nativeSession("journal", key));
+        }
         assertThrows(
                 IllegalArgumentException.class, () -> new SessionKey("legacy", owner, "session"));
+    }
+
+    @Test
+    void secondaryThreadCannotSilentlyRegisterTheMainSession() {
+        var thread =
+                new io.agentscope.core.agent.ThreadKey("alice", "agent", "session", "secondary");
+        assertThrows(
+                IllegalArgumentException.class, () -> SessionKey.nativeSession("journal", thread));
     }
 
     @Test
@@ -298,11 +310,11 @@ class NativeTeamSessionMembershipTest {
                 new RemoteFilesystem(
                         backend, context -> List.of("tenant", (String) context.get("tenant")));
         var tenantA =
-                new WorkspaceSessionLogStore(
+                new WorkspaceThreadJournalStore(
                         new BakedContextFilesystem(
                                 filesystem, RuntimeContext.builder().put("tenant", "a").build()));
         var tenantB =
-                new WorkspaceSessionLogStore(
+                new WorkspaceThreadJournalStore(
                         new BakedContextFilesystem(
                                 filesystem, RuntimeContext.builder().put("tenant", "b").build()));
         var client = new LocalTeamClient(new InMemoryStore());
@@ -314,8 +326,8 @@ class NativeTeamSessionMembershipTest {
         var first = member("lead", "tenant-a", "alice", "agent", "session");
         var second = member("lead", "tenant-b", "alice", "agent", "session");
         persist(first, tenantA);
-        assertNotNull(SessionProjection.read(log(first.session(), tenantA)).stateJson());
-        assertNull(SessionProjection.read(log(second.session(), tenantB)).stateJson());
+        assertNotNull(JournalProjection.read(log(first.session(), tenantA)).stateJson());
+        assertNull(JournalProjection.read(log(second.session(), tenantB)).stateJson());
         assertThrows(
                 IllegalArgumentException.class,
                 () -> service.adoptTeam("alice", b, "Tenant B", List.of(second)).block(WAIT));
@@ -327,14 +339,14 @@ class NativeTeamSessionMembershipTest {
                 firstTeam.teamId(), service.findMembership(first.session()).block(WAIT).teamId());
         assertEquals(
                 secondTeam.teamId(), service.findMembership(second.session()).block(WAIT).teamId());
-        assertNotNull(SessionProjection.read(log(second.session(), tenantB)).stateJson());
+        assertNotNull(JournalProjection.read(log(second.session(), tenantB)).stateJson());
     }
 
     @Test
     void openingAnEmptyLogOrPersistingInAnotherDomainDoesNotEstablishSessionExistence() {
         var store = new InMemoryStore();
         var client = new LocalTeamClient(store);
-        var emptyLogs = new InMemorySessionLogStore();
+        var emptyLogs = new InMemoryThreadJournalStore();
         var states = new InMemoryAgentStateStore();
         states.save("alice", "session", "example", new Saved("legacy-only"));
         var service =
@@ -378,7 +390,7 @@ class NativeTeamSessionMembershipTest {
         var store = new InMemoryStore();
         var client = new LocalTeamClient(store);
         var failure = new IllegalStateException("session backend unavailable");
-        SessionLogStore unavailable =
+        ThreadJournalStore unavailable =
                 (key, context) -> {
                     throw failure;
                 };
@@ -415,8 +427,8 @@ class NativeTeamSessionMembershipTest {
                     "event-without-baseline",
                     0,
                     List.of(
-                            new SessionEvent(
-                                    1,
+                            new JournalEvent(
+                                    JournalEvent.SCHEMA_VERSION,
                                     "first-event",
                                     1,
                                     1,
@@ -429,7 +441,7 @@ class NativeTeamSessionMembershipTest {
             log.release(writer);
         }
         assertEquals(1, log.head().seq());
-        assertNull(SessionProjection.read(log).stateJson());
+        assertNull(JournalProjection.read(log).stateJson());
         assertThrows(
                 IllegalArgumentException.class,
                 () -> service.adoptTeam("alice", a, "Display", List.of(leader)).block(WAIT));
@@ -723,7 +735,7 @@ class NativeTeamSessionMembershipTest {
                         .findFirst()
                         .orElseThrow()
                         .sessionId());
-        assertNotNull(SessionProjection.read(log(worker.session(), logs)).stateJson());
+        assertNotNull(JournalProjection.read(log(worker.session(), logs)).stateJson());
     }
 
     private static int ownerSchema(InMemoryStore store) {
@@ -754,17 +766,20 @@ class NativeTeamSessionMembershipTest {
                 new SessionKey(domain, user, session, agent));
     }
 
-    private static SessionLog log(SessionKey session, SessionLogStore store) {
+    private static ThreadJournal log(SessionKey session, ThreadJournalStore store) {
         return store.open(
-                new io.agentscope.core.session.SessionKey(
-                        session.owner(), session.agentId(), session.sessionId()),
+                new io.agentscope.core.agent.ThreadKey(
+                        session.owner(),
+                        session.agentId(),
+                        session.sessionId(),
+                        RuntimeContext.PRIMARY_THREAD_ID),
                 RuntimeContext.builder()
                         .userId(session.owner())
                         .sessionId(session.sessionId())
                         .build());
     }
 
-    private void persist(MemberSession member, SessionLogStore logs) {
+    private void persist(MemberSession member, ThreadJournalStore logs) {
         Model model =
                 new Model() {
                     public String getModelName() {
@@ -788,7 +803,7 @@ class NativeTeamSessionMembershipTest {
                         .agentId(member.session().agentId())
                         .workspace(workspace)
                         .model(model)
-                        .sessionLogStore(logs)
+                        .threadJournalStore(logs)
                         .disableShellTool()
                         .disableFilesystemTools()
                         .disableWebTools()

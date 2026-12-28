@@ -64,6 +64,7 @@ public final class JevClient {
 
     private final String apiKey;
     private final String baseUrl;
+    private final String endpointPath;
     private final String model;
     private final HttpTransport transport;
     private final JevRetryPolicy retryPolicy;
@@ -72,6 +73,7 @@ public final class JevClient {
     private JevClient(Builder builder, HttpTransport transport) {
         this.apiKey = builder.apiKey;
         this.baseUrl = normalizeBaseUrl(builder.baseUrl);
+        this.endpointPath = normalizeEndpointPath(builder.endpointPath);
         this.model = builder.model;
         this.transport = transport;
         this.retryPolicy = builder.retryPolicy;
@@ -106,7 +108,8 @@ public final class JevClient {
                 request.model() == null || request.model().isBlank() ? model : request.model();
 
         SystemOneRequest payload =
-                new SystemOneRequest(request.state(), effectiveModel, request.questions());
+                new SystemOneRequest(
+                        request.state(), effectiveModel, request.questions(), request.assets());
 
         String body;
         try {
@@ -115,19 +118,21 @@ public final class JevClient {
             throw new JevException("Failed to serialize System One request", e);
         }
 
-        HttpRequest httpRequest =
+        HttpRequest.Builder httpRequest =
                 HttpRequest.builder()
                         .url(systemOneUrl())
                         .method("POST")
                         .header("Authorization", "Bearer " + apiKey)
                         .header("Accept", "application/json")
                         .header("Content-Type", "application/json")
-                        .body(body)
-                        .build();
+                        .body(body);
+        if (!payload.assets().isEmpty()) {
+            httpRequest.header("TypeSafe-Danger-Zone-Images", "true");
+        }
 
         HttpResponse response;
         try {
-            response = transport.execute(httpRequest);
+            response = transport.execute(httpRequest.build());
         } catch (HttpTransportException e) {
             throw new JevException(
                     "System One transport failed",
@@ -173,6 +178,15 @@ public final class JevClient {
     }
 
     private String systemOneUrl() {
+        if (endpointPath != null) {
+            if (baseUrl.endsWith(endpointPath)) {
+                return baseUrl;
+            }
+            if (baseUrl.endsWith("/v1") && endpointPath.startsWith("/v1/")) {
+                return baseUrl + endpointPath.substring("/v1".length());
+            }
+            return baseUrl + endpointPath;
+        }
         if (baseUrl.endsWith(SYSTEM_ONE_ENDPOINT)) {
             return baseUrl;
         }
@@ -286,6 +300,9 @@ public final class JevClient {
                 throw new IllegalArgumentException("question ids must not be blank");
             }
             validateQuestion(id, entry.getValue());
+            if (entry.getValue() instanceof BoxQuestion && request.assets().isEmpty()) {
+                throw new IllegalArgumentException("box question '" + id + "' requires an image");
+            }
         }
     }
 
@@ -295,6 +312,8 @@ public final class JevClient {
         }
         if (question instanceof NoulQuestion noul) {
             requireInstructions(id, noul.instructions());
+        } else if (question instanceof BoxQuestion box) {
+            requireInstructions(id, box.instructions());
         } else if (question instanceof ChoiceQuestion choice) {
             requireInstructions(id, choice.instructions());
             if (choice.criteria() == null) {
@@ -360,6 +379,9 @@ public final class JevClient {
         if (question instanceof ScoreQuestion && !(answer instanceof ScoreAnswer)) {
             throw mismatch(id, "score");
         }
+        if (question instanceof BoxQuestion && !(answer instanceof BoxAnswer)) {
+            throw mismatch(id, "box");
+        }
 
         if (answer instanceof NoulAnswer noul) {
             requireProbability(id, noul.noul());
@@ -367,7 +389,24 @@ public final class JevClient {
             validateChoiceAnswer(id, (ChoiceQuestion) question, choice);
         } else if (answer instanceof ScoreAnswer score) {
             validateScoreAnswer(id, (ScoreQuestion) question, score);
+        } else if (answer instanceof BoxAnswer box) {
+            validateBoxAnswer(id, box);
         }
+    }
+
+    private static void validateBoxAnswer(String id, BoxAnswer answer) {
+        BoxAnswer.Box box = answer.box();
+        if (box == null
+                || !validSpan(box.top(), box.bottom())
+                || !validSpan(box.left(), box.right())) {
+            throw new JevException(
+                    "System One answer for question '" + id + "' contains an invalid box");
+        }
+        requireConfidence(id, answer.confidence());
+    }
+
+    private static boolean validSpan(Double start, Double end) {
+        return start != null && end != null && 0 <= start && start < end && end <= 1;
     }
 
     private static JevException mismatch(String id, String expectedType) {
@@ -466,9 +505,21 @@ public final class JevClient {
         return normalized;
     }
 
+    private static String normalizeEndpointPath(String value) {
+        if (value == null) {
+            return null;
+        }
+        String normalized = value.trim();
+        if (normalized.isEmpty()) {
+            throw new IllegalArgumentException("endpointPath must not be blank");
+        }
+        return normalized.startsWith("/") ? normalized : "/" + normalized;
+    }
+
     public static final class Builder {
         private String apiKey = defaultApiKey();
         private String baseUrl = DEFAULT_BASE_URL;
+        private String endpointPath;
         private String model = DEFAULT_MODEL;
         private HttpTransport transport;
         private JevRetryPolicy retryPolicy = JevRetryPolicy.defaults();
@@ -483,6 +534,18 @@ public final class JevClient {
 
         public Builder baseUrl(String baseUrl) {
             this.baseUrl = baseUrl;
+            return this;
+        }
+
+        /**
+         * Sets a custom endpoint path, replacing the default {@code /v1/systemone}. The path is
+         * appended to {@link #baseUrl(String) baseUrl} and may be given with or without a
+         * leading slash, e.g. {@code "/v1/decisions"}.
+         *
+         * @param endpointPath the endpoint path, or {@code null} for the default
+         */
+        public Builder endpointPath(String endpointPath) {
+            this.endpointPath = endpointPath;
             return this;
         }
 

@@ -24,8 +24,10 @@ import io.agentscope.core.tool.mcp.McpClientBuilder;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.extensions.model.dashscope.DashScopeChatModel;
 import io.agentscope.extensions.model.dashscope.formatter.DashScopeChatFormatter;
+import io.modelcontextprotocol.common.McpTransportContext;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.util.Map;
 
 /**
  * McpStreamableHttpExample - MCP integration via Streamable HTTP transport.
@@ -38,6 +40,8 @@ import java.io.InputStreamReader;
  * <pre>
  *   export MCP_HTTP_URL=http://localhost:3000/mcp
  *   export MCP_HTTP_API_KEY=optional_api_key
+ *   # Enable only if the server accepts tool requests without an MCP handshake.
+ *   export MCP_HTTP_STATELESS=false
  * </pre>
  *
  * <p><b>Run:</b>
@@ -75,23 +79,35 @@ public class McpStreamableHttpExample {
         // ── Build MCP client with streamable HTTP transport ───────────────────────────
         //
         // streamableHttpTransport(url) — connects to the HTTP streaming endpoint.
-        // header(name, value) — adds an HTTP request header (e.g. X-API-Key).
+        // Stateless operations share one HTTP client. Read credentials from each request's
+        // context because callbacks may run concurrently, including during session cleanup.
         McpClientBuilder builder =
-                McpClientBuilder.create("http-server").streamableHttpTransport(httpUrl);
+                McpClientBuilder.create("http-server")
+                        .streamableHttpTransport(httpUrl)
+                        .stateless(Boolean.parseBoolean(System.getenv("MCP_HTTP_STATELESS")))
+                        .httpRequestCustomizer(
+                                (request, method, uri, body, context) -> {
+                                    String key = (String) context.get("apiKey");
+                                    if (key != null) {
+                                        request.setHeader("X-API-Key", key);
+                                    }
+                                });
 
         String httpApiKey = System.getenv("MCP_HTTP_API_KEY");
-        if (httpApiKey != null && !httpApiKey.isBlank()) {
-            builder.header("X-API-Key", httpApiKey);
-            System.out.println("X-API-Key header added.");
-        }
+        McpTransportContext transportContext =
+                httpApiKey == null || httpApiKey.isBlank()
+                        ? McpTransportContext.EMPTY
+                        : McpTransportContext.create(Map.of("apiKey", httpApiKey));
 
         System.out.print("Connecting to streamable HTTP MCP server at " + httpUrl + " ...");
-        McpClientWrapper mcpClient = builder.buildAsync().block();
+        McpClientWrapper mcpClient = builder.buildSync();
         System.out.println(" Connected!\n");
 
         Toolkit toolkit = new Toolkit();
         System.out.print("Registering MCP tools ...");
-        toolkit.registerMcpClient(mcpClient).block();
+        toolkit.registerMcpClient(mcpClient)
+                .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, transportContext))
+                .block();
         System.out.println(" Done (registered: " + toolkit.getToolNames() + ")\n");
 
         ReActAgent agent =
@@ -126,6 +142,8 @@ public class McpStreamableHttpExample {
             Msg userMsg = new UserMessage(input.trim());
             System.out.print("\nAgent: ");
             agent.streamEvents(userMsg)
+                    // A web application would supply this request's credentials here.
+                    .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, transportContext))
                     .doOnNext(
                             event -> {
                                 if (event instanceof TextBlockDeltaEvent e) {

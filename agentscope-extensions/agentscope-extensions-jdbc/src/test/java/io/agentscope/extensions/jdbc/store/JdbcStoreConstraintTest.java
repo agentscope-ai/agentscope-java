@@ -123,6 +123,8 @@ class JdbcStoreConstraintTest {
         PreparedStatement statement = mock(PreparedStatement.class);
         when(ds.getConnection()).thenReturn(connection);
         when(connection.prepareStatement(anyString())).thenReturn(statement);
+        // The legacy spelling is absent, so the write reaches the conditional insert.
+        when(statement.executeQuery()).thenReturn(mock(java.sql.ResultSet.class));
         when(statement.executeUpdate()).thenThrow(sqlError);
         JdbcStore store = JdbcStore.builder(ds).dialect(new H2Dialect()).build();
         if (duplicate) {

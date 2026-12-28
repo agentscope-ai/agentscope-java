@@ -33,7 +33,7 @@ import io.agentscope.core.state.State;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
-import io.agentscope.harness.agent.session.StoreSessionStorage;
+import io.agentscope.harness.agent.journal.StoreJournalStorage;
 import io.agentscope.harness.agent.team.TeamSessionMembership.MemberSession;
 import io.agentscope.harness.agent.team.TeamSessionMembership.Membership;
 import io.agentscope.harness.agent.team.TeamSessionMembership.Role;
@@ -852,7 +852,7 @@ class TeamSessionMembershipTest {
         BaseStore capable =
                 new DelegatingStore(store) {
                     @Override
-                    public boolean supportsAtomicSessionStorage() {
+                    public boolean supportsAtomicJournalStorage() {
                         return true;
                     }
                 };
@@ -874,7 +874,7 @@ class TeamSessionMembershipTest {
         assertEquals("", legacy("worker").sessionId());
         assertTrue(states.exists("alice", "worker"));
 
-        StoreSessionStorage nativeStorage = new StoreSessionStorage(capable, List.of("native"));
+        StoreJournalStorage nativeStorage = new StoreJournalStorage(capable, List.of("native"));
         byte[] original = {1, 2, 3};
         assertTrue(nativeStorage.compareAndSet("journal", 0, original));
         var stored = nativeStorage.read("journal");
@@ -888,13 +888,13 @@ class TeamSessionMembershipTest {
     void casWithoutCapabilityRemainsLegacyOnlyAndCannotReadAdoptedMembership() {
         BaseStore undeclared = new DelegatingStore(store);
         LocalTeamClient legacyClient = new LocalTeamClient(undeclared);
-        assertFalse(undeclared.supportsAtomicSessionStorage());
+        assertFalse(undeclared.supportsAtomicJournalStorage());
         assertThrows(
                 IllegalArgumentException.class,
                 () -> legacyClient.sessionMembership("app", Map.of("state", states)));
         assertThrows(
                 UnsupportedOperationException.class,
-                () -> new StoreSessionStorage(undeclared, List.of("native")));
+                () -> new StoreJournalStorage(undeclared, List.of("native")));
         legacyClient.completeTeam(b.namespace(), b.teamName()).block();
         assertEquals(
                 "Completed", store.get(List.of("teams", "ns-b", "b"), "meta").value().get("phase"));

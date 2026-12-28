@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 300" fill="none">
+  <defs>
+    <linearGradient id="glass" x2=".85" y2="1">
+      <stop stop-color="white" stop-opacity=".95"/>
+      <stop offset=".52" stop-color="white" stop-opacity=".48"/>
+      <stop offset="1" stop-color="white" stop-opacity=".08"/>
+    </linearGradient>
+    <path id="face" d="M-79-3-5-34q5-2 10 0L79-3q7 3 0 6L5 34q-5 2-10 0L-79 3q-7-3 0-6Z"/>
+    <g id="tile" stroke-width="1.4" stroke-linejoin="round">
+      <path d="M-83 0v9q0 3 5 5l73 31q5 2 10 0l73-31q5-2 5-5V0" fill="currentColor"/>
+      <use href="#face" fill="currentColor"/>
+      <use href="#face" fill="url(#glass)"/>
+      <path d="m-72 0 72-30L72 0 0 30Z" fill="none" stroke="white" stroke-opacity=".8"/>
+    </g>
+    <marker id="arrow" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+      <path d="m1 1 5 3-5 3" fill="none" stroke="#626f92" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <rect id="card" x="-65" y="-22" width="130" height="44" rx="13" fill="#fff" fill-opacity=".9" stroke-width="1.3"/>
+  </defs>
+  <view id="zh" viewBox="0 0 480 300"/>
+  <style>
+    text { font: 550 21px system-ui, sans-serif; fill: #172b50; text-anchor: middle; dominant-baseline: central; }
+    .zh, #zh:target ~ g .en { display: none; }
+    #zh:target ~ g .zh { display: inline; }
+    .tile-label { font-weight: 650; }
+  </style>
+  <g stroke="#6286b8" stroke-width="2" marker-end="url(#arrow)">
+    <path d="M88 87v12q0 11 12 16l68 29"/>
+    <path d="M392 87v12q0 11-12 16l-68 29"/>
+    <path d="M88 214v-12q0-11 12-16l68-29"/>
+    <path d="m312 157 68 29q12 5 12 16v12"/>
+  </g>
+  <g stroke="#9bbbe2">
+    <use href="#card" x="88" y="58"/><use href="#card" x="392" y="58"/>
+    <use href="#card" x="88" y="242"/><use href="#card" x="392" y="242"/>
+  </g>
+  <g transform="translate(240 150)">
+    <use href="#tile" color="#89bcfa" stroke="#6f9fdb"/>
+    <g transform="matrix(1 .33 -.65 .7 0 0)" fill="#ecf6ff" stroke="#306bb9" stroke-width="3">
+      <path d="M0-7v-12m-6 23-16 9M6 4l16 9" fill="none"/>
+      <circle r="7"/><circle cy="-22" r="4.5"/><circle cx="-25" cy="15" r="4.5"/><circle cx="25" cy="15" r="4.5"/>
+    </g>
+  </g>
+  <g>
+    <text x="88" y="58"><tspan class="en">Context</tspan><tspan class="zh">上下文</tspan></text>
+    <text x="392" y="58"><tspan class="en">Planning</tspan><tspan class="zh">任务规划</tspan></text>
+    <text x="88" y="242"><tspan class="en">Skills</tspan><tspan class="zh">技能</tspan></text>
+    <text x="392" y="242"><tspan class="en">Subagents</tspan><tspan class="zh">子智能体</tspan></text>
+    <text x="240" y="222" class="tile-label">Harness</text>
+  </g>
+</svg>

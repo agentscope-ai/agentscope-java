@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -30,12 +31,20 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.Version;
 import io.modelcontextprotocol.client.McpSyncClient;
+import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.spec.McpSchema;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import reactor.core.Disposable;
 
 class McpSyncClientWrapperTest {
 
@@ -59,7 +68,9 @@ class McpSyncClientWrapperTest {
     void testInitialize_Success() {
         // Mock initialization with correct constructors
         McpSchema.Implementation serverInfo =
-                new McpSchema.Implementation("TestServer", "Test Server", Version.VERSION);
+                McpSchema.Implementation.builder("TestServer", Version.VERSION)
+                        .title("Test Server")
+                        .build();
         McpSchema.InitializeResult initResult =
                 new McpSchema.InitializeResult(
                         "1.0",
@@ -69,23 +80,13 @@ class McpSyncClientWrapperTest {
                         null);
 
         McpSchema.Tool tool1 =
-                new McpSchema.Tool(
-                        "tool1",
-                        null,
-                        "First tool",
-                        new McpSchema.JsonSchema("object", null, null, null, null, null),
-                        null,
-                        null,
-                        null);
+                McpSchema.Tool.builder("tool1", Map.of("type", "object"))
+                        .description("First tool")
+                        .build();
         McpSchema.Tool tool2 =
-                new McpSchema.Tool(
-                        "tool2",
-                        null,
-                        "Second tool",
-                        new McpSchema.JsonSchema("object", null, null, null, null, null),
-                        null,
-                        null,
-                        null);
+                McpSchema.Tool.builder("tool2", Map.of("type", "object"))
+                        .description("Second tool")
+                        .build();
         McpSchema.ListToolsResult toolsResult =
                 new McpSchema.ListToolsResult(List.of(tool1, tool2), null);
 
@@ -105,7 +106,9 @@ class McpSyncClientWrapperTest {
     @Test
     void testInitialize_AlreadyInitialized() {
         McpSchema.Implementation serverInfo =
-                new McpSchema.Implementation("TestServer", "Test Server", Version.VERSION);
+                McpSchema.Implementation.builder("TestServer", Version.VERSION)
+                        .title("Test Server")
+                        .build();
         McpSchema.InitializeResult initResult =
                 new McpSchema.InitializeResult(
                         "1.0",
@@ -113,7 +116,8 @@ class McpSyncClientWrapperTest {
                         serverInfo,
                         null,
                         null);
-        McpSchema.ListToolsResult toolsResult = new McpSchema.ListToolsResult(List.of(), null);
+        McpSchema.ListToolsResult toolsResult =
+                McpSchema.ListToolsResult.builder(List.of()).build();
 
         when(mockClient.initialize()).thenReturn(initResult);
         when(mockClient.listTools()).thenReturn(toolsResult);
@@ -147,15 +151,11 @@ class McpSyncClientWrapperTest {
         wrapper.initialize().block();
 
         McpSchema.Tool tool =
-                new McpSchema.Tool(
-                        "test-tool",
-                        null,
-                        "Test tool",
-                        new McpSchema.JsonSchema("object", null, null, null, null, null),
-                        null,
-                        null,
-                        null);
-        McpSchema.ListToolsResult toolsResult = new McpSchema.ListToolsResult(List.of(tool), null);
+                McpSchema.Tool.builder("test-tool", Map.of("type", "object"))
+                        .description("Test tool")
+                        .build();
+        McpSchema.ListToolsResult toolsResult =
+                McpSchema.ListToolsResult.builder(List.of(tool)).build();
 
         when(mockClient.listTools()).thenReturn(toolsResult);
 
@@ -182,7 +182,7 @@ class McpSyncClientWrapperTest {
         args.put("param1", "value1");
 
         McpSchema.TextContent resultContent =
-                new McpSchema.TextContent("Tool executed successfully");
+                McpSchema.TextContent.builder("Tool executed successfully").build();
         McpSchema.CallToolResult callResult =
                 McpSchema.CallToolResult.builder()
                         .content(List.of(resultContent))
@@ -202,7 +202,8 @@ class McpSyncClientWrapperTest {
         setupSuccessfulInitialization();
         wrapper.initialize().block();
 
-        McpSchema.TextContent errorContent = new McpSchema.TextContent("Tool execution failed");
+        McpSchema.TextContent errorContent =
+                McpSchema.TextContent.builder("Tool execution failed").build();
         McpSchema.CallToolResult callResult =
                 McpSchema.CallToolResult.builder()
                         .content(List.of(errorContent))
@@ -310,7 +311,7 @@ class McpSyncClientWrapperTest {
         setupSuccessfulInitialization();
         wrapper.initialize().block();
 
-        McpSchema.TextContent resultContent = new McpSchema.TextContent("Success");
+        McpSchema.TextContent resultContent = McpSchema.TextContent.builder("Success").build();
         McpSchema.CallToolResult callResult =
                 McpSchema.CallToolResult.builder()
                         .content(List.of(resultContent))
@@ -324,9 +325,97 @@ class McpSyncClientWrapperTest {
         assertFalse(Boolean.TRUE.equals(result.isError()));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void clearsTransportContextAfterSuccessOrFailure(boolean fail) {
+        ThreadLocal<McpTransportContext> transportContext = new ThreadLocal<>();
+        McpSyncClientWrapper scopedWrapper =
+                new McpSyncClientWrapper("scoped", mockClient, List.of(), transportContext);
+        scopedWrapper.initialized = true;
+        McpTransportContext expected = McpTransportContext.create(Map.of("token", "alice"));
+        RuntimeException failure = new RuntimeException("SDK call failed");
+        McpSchema.CallToolResult result =
+                McpSchema.CallToolResult.builder().content(List.of()).build();
+        when(mockClient.callTool(any(McpSchema.CallToolRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            assertSame(expected, transportContext.get());
+                            assertTrue(
+                                    Thread.currentThread().getName().startsWith("boundedElastic-"));
+                            if (fail) {
+                                throw failure;
+                            }
+                            return result;
+                        });
+
+        var call =
+                scopedWrapper
+                        .callTool("echo", Map.of())
+                        .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, expected))
+                        .doOnSuccess(value -> assertNull(transportContext.get()))
+                        .doOnError(error -> assertNull(transportContext.get()));
+        if (fail) {
+            assertSame(
+                    failure,
+                    assertThrows(RuntimeException.class, () -> call.block(Duration.ofSeconds(5))));
+        } else {
+            assertSame(result, call.block(Duration.ofSeconds(5)));
+        }
+    }
+
+    @Test
+    void clearsTransportContextWhenCancelledBlockingCallReturns() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch cleared = new CountDownLatch(1);
+        AtomicBoolean removed = new AtomicBoolean();
+        ThreadLocal<McpTransportContext> transportContext =
+                new ThreadLocal<>() {
+                    @Override
+                    public void remove() {
+                        super.remove();
+                        removed.set(get() == null);
+                        cleared.countDown();
+                    }
+                };
+        McpSyncClientWrapper scopedWrapper =
+                new McpSyncClientWrapper("scoped", mockClient, List.of(), transportContext);
+        scopedWrapper.initialized = true;
+        McpTransportContext expected = McpTransportContext.create(Map.of("token", "alice"));
+        CountDownLatch waiting = new CountDownLatch(1);
+        when(mockClient.callTool(any(McpSchema.CallToolRequest.class)))
+                .thenAnswer(
+                        invocation -> {
+                            assertSame(expected, transportContext.get());
+                            entered.countDown();
+                            try {
+                                waiting.await();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return McpSchema.CallToolResult.builder().content(List.of()).build();
+                        });
+
+        Disposable subscription =
+                scopedWrapper
+                        .callTool("echo", Map.of())
+                        .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, expected))
+                        .subscribe();
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            subscription.dispose();
+            assertTrue(cleared.await(5, TimeUnit.SECONDS));
+            assertTrue(removed.get());
+        } finally {
+            subscription.dispose();
+            waiting.countDown();
+        }
+    }
+
     private void setupSuccessfulInitialization() {
         McpSchema.Implementation serverInfo =
-                new McpSchema.Implementation("TestServer", "Test Server", Version.VERSION);
+                McpSchema.Implementation.builder("TestServer", Version.VERSION)
+                        .title("Test Server")
+                        .build();
         McpSchema.InitializeResult initResult =
                 new McpSchema.InitializeResult(
                         "1.0",
@@ -336,15 +425,11 @@ class McpSyncClientWrapperTest {
                         null);
 
         McpSchema.Tool tool1 =
-                new McpSchema.Tool(
-                        "tool1",
-                        null,
-                        "First tool",
-                        new McpSchema.JsonSchema("object", null, null, null, null, null),
-                        null,
-                        null,
-                        null);
-        McpSchema.ListToolsResult toolsResult = new McpSchema.ListToolsResult(List.of(tool1), null);
+                McpSchema.Tool.builder("tool1", Map.of("type", "object"))
+                        .description("First tool")
+                        .build();
+        McpSchema.ListToolsResult toolsResult =
+                McpSchema.ListToolsResult.builder(List.of(tool1)).build();
 
         when(mockClient.initialize()).thenReturn(initResult);
         when(mockClient.listTools()).thenReturn(toolsResult);

@@ -31,22 +31,21 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Best-effort SQLite index for the local workspace.
+ * Best-effort standalone SQLite index for the local workspace.
  *
  * <p>Tracks files that have been materialized locally under two path prefixes:
- * {@code agents/&#42;/sessions/&#42;&#42;} and {@code memory/&#42;&#42;}. The index is used to speed up
- * {@code ls / glob / exists / grep} in remote-backed workspace mode by avoiding full-store
- * key scans when enumerating paths under a prefix. File <em>content</em> is never stored in
- * the index — {@code grep} still fetches each candidate file from the remote store
- * authoritatively.
+ * {@code agents/&#42;/sessions/&#42;&#42;} and {@code memory/&#42;&#42;}. Only metadata is
+ * stored, never file content.
  *
- * <p><strong>Consistency model:</strong> the index is best-effort and may lag remote changes.
- * Remote writes remain authoritative. Index update failures are silently logged and never
- * propagate to callers.
+ * <p>Index update failures are logged and do not propagate to callers.
  *
  * <p><strong>Thread-safety:</strong> SQLite serialises concurrent writers through its own
  * transaction machinery. No external locks are required.
+ *
+ * @deprecated Retained for callers that explicitly open and manage an index. Harness no longer
+ *     creates or consults it for workspace operations.
  */
+@Deprecated
 public class WorkspaceIndex implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(WorkspaceIndex.class);
@@ -56,6 +55,9 @@ public class WorkspaceIndex implements AutoCloseable {
 
     private static final String INDEX_DIR = ".index";
     private static final String INDEX_DB = "workspace.db";
+
+    /** Escape character declared by {@code ESCAPE} on every prefix lookup; see {@link #likePrefix}. */
+    private static final char LIKE_ESCAPE = '\\';
 
     /**
      * Path prefixes (workspace-relative) that are eligible for indexing.
@@ -73,23 +75,31 @@ public class WorkspaceIndex implements AutoCloseable {
     /**
      * Opens (or creates) the workspace index for the given workspace root.
      *
-     * <p>Returns {@code null} if the index cannot be initialized — callers should treat a
-     * {@code null} index as "unavailable" and fall back to remote scan.
+     * <p>Requires a SQLite JDBC driver at runtime. Returns {@code null} if the index cannot be
+     * initialized. Any connection acquired during a failed initialization is closed; a successfully
+     * returned index owns its connection until {@link #close()} is called.
      *
      * @param workspaceRoot absolute path to the workspace root directory
      * @return a ready-to-use {@link WorkspaceIndex}, or {@code null} on failure
      */
     public static WorkspaceIndex open(Path workspaceRoot) {
+        WorkspaceIndex idx = null;
         try {
             Path indexDir = workspaceRoot.resolve(INDEX_DIR);
             Files.createDirectories(indexDir);
             Path dbFile = indexDir.resolve(INDEX_DB);
             String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
             Connection c = DriverManager.getConnection(url);
-            WorkspaceIndex idx = new WorkspaceIndex(c);
+            idx = new WorkspaceIndex(c);
+            try (Statement st = c.createStatement()) {
+                st.execute("PRAGMA case_sensitive_like = ON");
+            }
             idx.initSchema();
             return idx;
         } catch (Exception e) {
+            if (idx != null) {
+                idx.close();
+            }
             log.warn("WorkspaceIndex unavailable (non-fatal): {}", e.getMessage());
             return null;
         }
@@ -262,8 +272,9 @@ public class WorkspaceIndex implements AutoCloseable {
         }
         try (PreparedStatement ps =
                 conn.prepareStatement(
-                        "SELECT path FROM files WHERE path LIKE ? AND present_local=1")) {
-            ps.setString(1, prefix + "%");
+                        "SELECT path FROM files WHERE path LIKE ? ESCAPE '\\' AND"
+                                + " present_local=1")) {
+            ps.setString(1, likePrefix(prefix));
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     result.add(rs.getString(1));
@@ -280,10 +291,14 @@ public class WorkspaceIndex implements AutoCloseable {
      * {@link #listByPrefix} when only presence is needed.
      */
     public boolean hasPrefix(String prefix) {
+        if (prefix == null) {
+            return false;
+        }
         try (PreparedStatement ps =
                 conn.prepareStatement(
-                        "SELECT 1 FROM files WHERE path LIKE ? AND present_local=1 LIMIT 1")) {
-            ps.setString(1, prefix + "%");
+                        "SELECT 1 FROM files WHERE path LIKE ? ESCAPE '\\' AND present_local=1"
+                                + " LIMIT 1")) {
+            ps.setString(1, likePrefix(prefix));
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next();
             }
@@ -368,5 +383,26 @@ public class WorkspaceIndex implements AutoCloseable {
             }
         }
         return false;
+    }
+
+    /**
+     * Turns a literal path prefix into a {@code LIKE} pattern matching that prefix followed by
+     * anything. Agent, session and file names arrive verbatim from configuration and callers, so
+     * {@code '_'} and {@code '%'} in them must be escaped: otherwise {@code agents/bot_1/...}
+     * would also match {@code agents/bot21/...} ({@code '_'} is the single-character wildcard),
+     * and a caller subtracting the prefix length from such a row reads it as a child of a
+     * directory it does not live in. The backslash escapes are declared by {@code ESCAPE '\\'} in
+     * the statements that use this pattern.
+     */
+    static String likePrefix(String prefix) {
+        StringBuilder pattern = new StringBuilder(prefix.length() + 8);
+        for (int i = 0; i < prefix.length(); i++) {
+            char c = prefix.charAt(i);
+            if (c == '%' || c == '_' || c == LIKE_ESCAPE) {
+                pattern.append(LIKE_ESCAPE);
+            }
+            pattern.append(c);
+        }
+        return pattern.append('%').toString();
     }
 }

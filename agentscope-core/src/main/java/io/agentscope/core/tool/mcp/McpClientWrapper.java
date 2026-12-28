@@ -60,14 +60,34 @@ public abstract class McpClientWrapper implements AutoCloseable {
      */
     protected volatile boolean propagateMeta = true;
 
+    /** Ordered result-metadata customizers fixed when this wrapper is constructed. */
+    protected final List<McpToolResultCustomizer> resultCustomizers;
+
     /**
      * Constructs a new MCP client wrapper.
      *
      * @param name unique identifier for this client
      */
     protected McpClientWrapper(String name) {
+        this(name, List.of());
+    }
+
+    /**
+     * Constructs a new MCP client wrapper with result metadata customizers.
+     *
+     * <p>Subclasses that decorate another wrapper should pass {@code
+     * delegate.getResultCustomizers()} so the outer wrapper preserves the delegate's result metadata
+     * behavior. They should also keep the connection-level {@link #isPropagateMeta()} setting in
+     * sync with the delegate.
+     *
+     * @param name unique identifier for this client
+     * @param resultCustomizers ordered customizers applied to every tool result
+     */
+    protected McpClientWrapper(String name, List<McpToolResultCustomizer> resultCustomizers) {
         this.name = name;
         this.cachedTools = new ConcurrentHashMap<>();
+        this.resultCustomizers =
+                resultCustomizers == null ? List.of() : List.copyOf(resultCustomizers);
     }
 
     /**
@@ -77,6 +97,16 @@ public abstract class McpClientWrapper implements AutoCloseable {
      */
     public String getName() {
         return name;
+    }
+
+    /**
+     * Returns whether each operation owns its transport. Stateless clients have no shared
+     * connection to close when a toolkit rolls back a failed or cancelled registration.
+     *
+     * @return true for a stateless client
+     */
+    public boolean isStateless() {
+        return false;
     }
 
     /**
@@ -117,8 +147,21 @@ public abstract class McpClientWrapper implements AutoCloseable {
     }
 
     /**
-     * Initializes the MCP client connection and caches available tools.
-     * This method must be called before any tool operations.
+     * Returns the ordered result-metadata customizers for this connection.
+     *
+     * <p>Decorating wrappers must either copy this list through the constructor or override this
+     * method to return the delegate's list. Otherwise tools registered with the outer wrapper see an
+     * empty customizer list.
+     *
+     * @return immutable customizer list, empty when this connection does not customise results
+     */
+    public List<McpToolResultCustomizer> getResultCustomizers() {
+        return resultCustomizers;
+    }
+
+    /**
+     * Initializes a stateful connection and its tool cache before tool operations.
+     * Stateless clients accept operations directly and perform no network I/O here.
      *
      * @return a Mono that completes when initialization is finished
      */

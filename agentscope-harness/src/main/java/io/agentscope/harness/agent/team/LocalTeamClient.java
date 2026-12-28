@@ -15,7 +15,7 @@
  */
 package io.agentscope.harness.agent.team;
 
-import io.agentscope.core.session.SessionLogStore;
+import io.agentscope.core.journal.ThreadJournalStore;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
@@ -85,7 +85,7 @@ public final class LocalTeamClient implements TeamClient {
     public TeamSessionMembership sessionMembership(
             String relationDomain,
             Map<String, AgentStateStore> stateStores,
-            Map<String, SessionLogStore> sessionLogs) {
+            Map<String, ThreadJournalStore> sessionLogs) {
         TeamSessionMembership membership =
                 new TeamSessionMembership(store, relationDomain, stateStores, sessionLogs);
         sessionMembershipEnabled = true;
@@ -598,7 +598,7 @@ public final class LocalTeamClient implements TeamClient {
                                             && item.value() != null
                                             && item.value().containsKey("sessionMembership");
                             if (sessionMembershipEnabled || adopted) {
-                                if (!store.supportsAtomicSessionStorage()) {
+                                if (!store.supportsAtomicJournalStorage()) {
                                     throw new IllegalStateException(
                                             "Adopted Teams require atomic versioned storage");
                                 }

@@ -54,7 +54,7 @@ class JdbcStoreConstraintTest {
     @Test
     void duplicatePrimaryKeyReturnsFalseAndPreservesExistingItem() throws Exception {
         JdbcStore store = open("");
-        assertTrue(store.supportsAtomicSessionStorage());
+        assertTrue(store.supportsAtomicJournalStorage());
         assertTrue(store.putIfVersion(ns, "key", Map.of("value", "original"), 0));
         StoreItem before = store.get(ns, "key");
         assertFalse(store.putIfVersion(ns, "key", Map.of("value", "replacement"), 0));

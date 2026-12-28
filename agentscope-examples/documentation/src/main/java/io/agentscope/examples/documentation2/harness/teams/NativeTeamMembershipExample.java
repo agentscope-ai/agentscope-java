@@ -16,18 +16,18 @@
 package io.agentscope.examples.documentation2.harness.teams;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.JournalProjection;
+import io.agentscope.core.journal.ThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
-import io.agentscope.core.session.SessionLogStore;
-import io.agentscope.core.session.SessionProjection;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
-import io.agentscope.harness.agent.session.WorkspaceSessionLogStore;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.team.LocalTeamClient;
 import io.agentscope.harness.agent.team.TeamCreateSpec;
 import io.agentscope.harness.agent.team.TeamMemberSpec;
@@ -58,7 +58,7 @@ public final class NativeTeamMembershipExample {
                 args.length == 0
                         ? Files.createTempDirectory("native-team-membership-")
                         : Path.of(args[0]);
-        var logs = new WorkspaceSessionLogStore(new LocalFilesystem(workspace));
+        var logs = new WorkspaceThreadJournalStore(new LocalFilesystem(workspace));
         var leaderContext = context();
         var workerContext = context();
         MemberSession leader;
@@ -74,7 +74,7 @@ public final class NativeTeamMembershipExample {
                             "coordinator-definition",
                             Role.LEADER,
                             SessionKey.nativeSession(
-                                    LOG_DOMAIN, leaderAgent.sessionKey(leaderContext)));
+                                    LOG_DOMAIN, leaderAgent.threadKey(leaderContext)));
             worker =
                     new MemberSession(
                             "researcher",
@@ -82,7 +82,7 @@ public final class NativeTeamMembershipExample {
                             "research-definition",
                             Role.WORKER,
                             SessionKey.nativeSession(
-                                    LOG_DOMAIN, workerAgent.sessionKey(workerContext)));
+                                    LOG_DOMAIN, workerAgent.threadKey(workerContext)));
         }
 
         var teamStore = new InMemoryStore();
@@ -109,7 +109,7 @@ public final class NativeTeamMembershipExample {
         var binding =
                 Objects.requireNonNull(membership.bindMember("demo", address, worker).block(WAIT));
 
-        var reopenedLogs = new WorkspaceSessionLogStore(new LocalFilesystem(workspace));
+        var reopenedLogs = new WorkspaceThreadJournalStore(new LocalFilesystem(workspace));
         var reopened =
                 new LocalTeamClient(teamStore)
                         .sessionMembership(
@@ -131,11 +131,12 @@ public final class NativeTeamMembershipExample {
             throw new IllegalStateException("The expected binding was not removed");
         }
         var nativeKey =
-                new io.agentscope.core.session.SessionKey(
+                new io.agentscope.core.agent.ThreadKey(
                         worker.session().owner(),
                         worker.session().agentId(),
-                        worker.session().sessionId());
-        if (SessionProjection.read(reopenedLogs.open(nativeKey, workerContext)).stateJson()
+                        worker.session().sessionId(),
+                        RuntimeContext.PRIMARY_THREAD_ID);
+        if (JournalProjection.read(reopenedLogs.open(nativeKey, workerContext)).stateJson()
                 == null) {
             throw new IllegalStateException("Removing membership deleted the native Session");
         }
@@ -156,12 +157,12 @@ public final class NativeTeamMembershipExample {
                 .build();
     }
 
-    private static HarnessAgent agent(Path workspace, SessionLogStore logs, String agentId) {
+    private static HarnessAgent agent(Path workspace, ThreadJournalStore logs, String agentId) {
         return HarnessAgent.builder()
                 .agentId(agentId)
                 .workspace(workspace)
                 .model(new InitializationModel())
-                .sessionLogStore(logs)
+                .threadJournalStore(logs)
                 .disableShellTool()
                 .disableFilesystemTools()
                 .disableWebTools()

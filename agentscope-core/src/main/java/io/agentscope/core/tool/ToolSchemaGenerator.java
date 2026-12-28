@@ -19,11 +19,12 @@ import io.agentscope.core.util.JsonSchemaUtils;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Generates JSON Schema for tool parameters.
@@ -32,6 +33,78 @@ import java.util.Set;
  * compatible with OpenAI's function calling API.
  */
 class ToolSchemaGenerator {
+
+    /**
+     * Generate parameter schema with additionalProperties control.
+     *
+     * <p>Internal implementation detail backing {@link Tool#strict()}: when additional
+     * properties are disallowed, {@code additionalProperties: false} is injected
+     * recursively into all object-typed nodes.
+     *
+     * @param method the method to generate schema for
+     * @param excludeParams set of parameter names to exclude (may be null or empty)
+     * @param allowAdditionalProperties whether to allow additional properties in the schema
+     * @return JSON Schema map
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> generateParameterSchema(
+            Method method, Set<String> excludeParams, boolean allowAdditionalProperties) {
+        Map<String, Object> schema = generateParameterSchema(method, excludeParams);
+
+        if (!allowAdditionalProperties) {
+            addAdditionalPropertiesFalseRecursively(schema);
+        }
+
+        return schema;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void addAdditionalPropertiesFalseRecursively(Map<String, Object> schema) {
+        // Only inject additionalProperties=false on object-type nodes
+        if ("object".equals(schema.get("type")) && !schema.containsKey("additionalProperties")) {
+            schema.put("additionalProperties", false);
+        }
+
+        // Always recurse into children regardless of this node's type
+        Object propsObj = schema.get("properties");
+        if (propsObj instanceof Map) {
+            Map<String, Object> props = (Map<String, Object>) propsObj;
+            for (Map.Entry<String, Object> entry : props.entrySet()) {
+                if (entry.getValue() instanceof Map) {
+                    addAdditionalPropertiesFalseRecursively((Map<String, Object>) entry.getValue());
+                }
+            }
+        }
+
+        Object itemsObj = schema.get("items");
+        if (itemsObj instanceof Map) {
+            addAdditionalPropertiesFalseRecursively((Map<String, Object>) itemsObj);
+        }
+
+        for (String key : new String[] {"oneOf", "anyOf", "allOf"}) {
+            Object listObj = schema.get(key);
+            if (listObj instanceof Iterable) {
+                for (Object item : (Iterable<?>) listObj) {
+                    if (item instanceof Map) {
+                        addAdditionalPropertiesFalseRecursively((Map<String, Object>) item);
+                    }
+                }
+            }
+        }
+
+        for (String defsKey : new String[] {"$defs", "definitions"}) {
+            Object defsObj = schema.get(defsKey);
+            if (defsObj instanceof Map) {
+                Map<String, Object> defs = (Map<String, Object>) defsObj;
+                for (Map.Entry<String, Object> entry : defs.entrySet()) {
+                    if (entry.getValue() instanceof Map) {
+                        addAdditionalPropertiesFalseRecursively(
+                                (Map<String, Object>) entry.getValue());
+                    }
+                }
+            }
+        }
+    }
 
     /**
      * Generate parameter schema for a method with excluded parameters.
@@ -48,12 +121,12 @@ class ToolSchemaGenerator {
      */
     @SuppressWarnings("unchecked")
     Map<String, Object> generateParameterSchema(Method method, Set<String> excludeParams) {
-        Map<String, Object> schema = new HashMap<>();
+        Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
 
-        Map<String, Object> properties = new HashMap<>();
+        Map<String, Object> properties = new LinkedHashMap<>();
         List<String> required = new ArrayList<>();
-        Map<String, Object> allDefs = new HashMap<>();
+        Map<String, Object> allDefs = new TreeMap<>();
 
         Parameter[] parameters = method.getParameters();
         for (Parameter param : parameters) {

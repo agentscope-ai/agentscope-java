@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="908" height="212" viewBox="0 0 908 212" role="img" aria-labelledby="title" font-family="PingFang SC,Helvetica Neue,Arial,sans-serif">
+<title id="title">应用内的 Durable Agent</title>
+<defs>
+<marker id="green" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+<path d="M0 0 L8 4 L0 8 L2 4 Z" fill="#20736a"/>
+</marker>
+<marker id="blue" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+<path d="M0 0 L8 4 L0 8 L2 4 Z" fill="#33627e"/>
+</marker>
+<marker id="grey" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+<path d="M0 0 L8 4 L0 8 L2 4 Z" fill="#637583"/>
+</marker>
+</defs>
+<rect width="100%" height="100%" fill="white"/>
+<rect x="176" y="13" width="697" height="110" rx="15" fill="#f9fbfc" stroke="#aabecb" stroke-width="1.6" stroke-dasharray="6 5"/>
+<text x="195" y="33" text-anchor="start" dominant-baseline="central" font-size="18" font-weight="600" fill="#33627e">应用进程</text>
+<text x="55" y="80" text-anchor="middle" dominant-baseline="central" font-size="22" font-weight="600" fill="#20364a">用户</text>
+<path d="M88 79 H203" fill="none" stroke="#33627e" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#blue)"/>
+<rect x="206" y="56" width="131" height="47" rx="12" fill="#eaf2f8" stroke="#abc2d3" stroke-width="1.6"/>
+<text x="271.5" y="79.5" text-anchor="middle" dominant-baseline="central" font-size="21" font-weight="600" fill="#244a65">会话 API</text>
+<path d="M340 79 H391" fill="none" stroke="#33627e" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#blue)"/>
+<rect x="394" y="52" width="226" height="55" rx="12" fill="#eaf2f8" stroke="#abc2d3" stroke-width="1.6"/>
+<text x="507.0" y="79.5" text-anchor="middle" dominant-baseline="central" font-size="24" font-weight="600" fill="#244a65">Durable Agent</text>
+<path d="M623 79 H684" fill="none" stroke="#20736a" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#green)"/>
+<rect x="687" y="56" width="157" height="47" rx="12" fill="#e3f2ed" stroke="#9bbfb2" stroke-width="1.6"/>
+<text x="765.5" y="79.5" text-anchor="middle" dominant-baseline="central" font-size="21" font-weight="600" fill="#165c50">本地工具</text>
+<path d="M507 110 V152" fill="none" stroke="#637583" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#grey)" marker-start="url(#grey)"/>
+<rect x="405" y="155" width="204" height="45" rx="12" fill="#f3f6f8" stroke="#bccad4" stroke-width="1.6"/>
+<text x="507.0" y="177.5" text-anchor="middle" dominant-baseline="central" font-size="21" font-weight="600" fill="#3d5466">PostgreSQL</text>
+</svg>

@@ -20,8 +20,8 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.RuntimeContext;
-import io.agentscope.core.session.SessionLogStore;
-import io.agentscope.core.session.SessionProjection;
+import io.agentscope.core.journal.JournalProjection;
+import io.agentscope.core.journal.ThreadJournalStore;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
@@ -74,7 +74,7 @@ public final class TeamSessionMembership {
     private final BaseStore store;
     private final String domain;
     private final Map<String, AgentStateStore> stateStores;
-    private final Map<String, SessionLogStore> sessionLogs;
+    private final Map<String, ThreadJournalStore> sessionLogs;
 
     TeamSessionMembership(
             BaseStore store, String domain, Map<String, AgentStateStore> stateStores) {
@@ -85,8 +85,8 @@ public final class TeamSessionMembership {
             BaseStore store,
             String domain,
             Map<String, AgentStateStore> stateStores,
-            Map<String, SessionLogStore> sessionLogs) {
-        if (!store.supportsAtomicSessionStorage()) {
+            Map<String, ThreadJournalStore> sessionLogs) {
+        if (!store.supportsAtomicJournalStorage()) {
             throw new IllegalArgumentException(
                     "Session membership requires atomic versioned storage");
         }
@@ -148,11 +148,14 @@ public final class TeamSessionMembership {
         /**
          * Builds a complete native identity in the application's actual log-store domain.
          * @param logDomain stable identifier for the actual log backend and partition routing
-         * @param key existing native Session identity; no owner normalization is performed
+         * @param key primary thread key of the existing Session
          * @return identity for registration, lookup and token-checked removal
          */
         public static SessionKey nativeSession(
-                String logDomain, io.agentscope.core.session.SessionKey key) {
+                String logDomain, io.agentscope.core.agent.ThreadKey key) {
+            if (!key.isMain()) {
+                throw new IllegalArgumentException("Session membership requires the main thread");
+            }
             return new SessionKey(logDomain, key.userId(), key.sessionId(), key.agentId());
         }
 
@@ -567,15 +570,18 @@ public final class TeamSessionMembership {
             }
         } else {
             var key =
-                    new io.agentscope.core.session.SessionKey(
-                            session.owner(), session.agentId(), session.sessionId());
+                    new io.agentscope.core.agent.ThreadKey(
+                            session.owner(),
+                            session.agentId(),
+                            session.sessionId(),
+                            RuntimeContext.PRIMARY_THREAD_ID);
             var context =
                     RuntimeContext.builder()
                             .userId(session.owner())
                             .sessionId(session.sessionId())
                             .build();
             var log = sessionLogs.get(session.stateStoreDomain()).open(key, context);
-            if (SessionProjection.read(log).stateJson() == null) {
+            if (JournalProjection.read(log).stateJson() == null) {
                 throw new IllegalArgumentException(
                         "Native Session has no committed baseline in the configured domain");
             }
@@ -723,7 +729,7 @@ public final class TeamSessionMembership {
         if (marker == null) {
             return null;
         }
-        if (!store.supportsAtomicSessionStorage()) {
+        if (!store.supportsAtomicJournalStorage()) {
             throw new IllegalStateException("Adopted Teams require atomic versioned storage");
         }
         TeamAddress address = new TeamAddress(namespace, teamName);

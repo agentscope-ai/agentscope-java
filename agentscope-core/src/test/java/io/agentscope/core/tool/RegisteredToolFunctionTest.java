@@ -20,8 +20,13 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.util.JsonUtils;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -339,5 +344,44 @@ class RegisteredToolFunctionTest {
         // Assert
         assertEquals(false, merged.get("additionalProperties"));
         assertEquals("Base Schema", merged.get("title"));
+    }
+
+    @Test
+    void testMergeWithBaseSchemaPreservesDeterministicOrder() throws Exception {
+        Map<String, Object> baseProps = new LinkedHashMap<>();
+        baseProps.put("zeta_base", Map.of("type", "string"));
+        baseProps.put("alpha_base", Map.of("type", "integer"));
+
+        Map<String, Object> baseSchema = new LinkedHashMap<>();
+        baseSchema.put("type", "object");
+        baseSchema.put("properties", baseProps);
+        baseSchema.put("required", List.of("zeta_base"));
+
+        Map<String, Object> additionalProps = new LinkedHashMap<>();
+        additionalProps.put("mid_ext", Map.of("type", "boolean"));
+        additionalProps.put("beta_ext", Map.of("type", "string"));
+
+        ExtendedModel extendedModel =
+                new SimpleExtendedModel(additionalProps, List.of("mid_ext", "beta_ext"));
+
+        Map<String, Object> merged = extendedModel.mergeWithBaseSchema(baseSchema);
+
+        assertEquals(List.of("type", "properties", "required"), new ArrayList<>(merged.keySet()));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> mergedProps = (Map<String, Object>) merged.get("properties");
+        assertEquals(
+                List.of("zeta_base", "alpha_base", "mid_ext", "beta_ext"),
+                new ArrayList<>(mergedProps.keySet()));
+        assertEquals(List.of("zeta_base", "mid_ext", "beta_ext"), merged.get("required"));
+
+        String json = JsonUtils.getJsonCodec().toJson(merged);
+        JsonNode root = new ObjectMapper().readTree(json);
+        List<String> jsonTopKeys = new ArrayList<>();
+        root.fieldNames().forEachRemaining(jsonTopKeys::add);
+        assertEquals(List.of("type", "properties", "required"), jsonTopKeys);
+
+        List<String> jsonPropKeys = new ArrayList<>();
+        root.get("properties").fieldNames().forEachRemaining(jsonPropKeys::add);
+        assertEquals(List.of("zeta_base", "alpha_base", "mid_ext", "beta_ext"), jsonPropKeys);
     }
 }

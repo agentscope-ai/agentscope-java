@@ -27,14 +27,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.JournalProjection;
+import io.agentscope.core.journal.ThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
-import io.agentscope.core.session.SessionLogStore;
-import io.agentscope.core.session.SessionProjection;
 import io.agentscope.core.state.State;
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.state.JdbcAgentStateStore;
@@ -42,7 +42,7 @@ import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
-import io.agentscope.harness.agent.session.WorkspaceSessionLogStore;
+import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.team.LocalTeamClient;
 import io.agentscope.harness.agent.team.TeamConflictException;
 import io.agentscope.harness.agent.team.TeamCreateSpec;
@@ -423,12 +423,14 @@ class TeamSessionMembershipH2Test {
             boolean nativeSessions) throws Exception {
         Fixture first = open(), second = open();
         var firstLogs =
-                new WorkspaceSessionLogStore(new LocalFilesystem(temp.resolve("native-workspace")));
+                new WorkspaceThreadJournalStore(
+                        new LocalFilesystem(temp.resolve("native-workspace")));
         var secondLogs =
-                new WorkspaceSessionLogStore(new LocalFilesystem(temp.resolve("native-workspace")));
-        Map<String, SessionLogStore> firstDomains =
+                new WorkspaceThreadJournalStore(
+                        new LocalFilesystem(temp.resolve("native-workspace")));
+        Map<String, ThreadJournalStore> firstDomains =
                 nativeSessions ? Map.of("native-logs", firstLogs) : Map.of();
-        Map<String, SessionLogStore> secondDomains =
+        Map<String, ThreadJournalStore> secondDomains =
                 nativeSessions ? Map.of("native-logs", secondLogs) : Map.of();
         var firstMembership =
                 first.client()
@@ -554,19 +556,25 @@ class TeamSessionMembershipH2Test {
     }
 
     @Test
-    void nativeAssociationsSurviveDatabaseAndSessionLogReopenAndSafeRemoval() throws Exception {
+    void nativeAssociationsSurviveDatabaseAndThreadJournalReopenAndSafeRemoval() throws Exception {
         Path nativeWorkspace = temp.resolve("native-workspace");
-        var logs = new WorkspaceSessionLogStore(new LocalFilesystem(nativeWorkspace));
+        var logs = new WorkspaceThreadJournalStore(new LocalFilesystem(nativeWorkspace));
         var leaderKey =
                 SessionKey.nativeSession(
                         "native-logs",
-                        new io.agentscope.core.session.SessionKey(
-                                "alice", "runtime-leader", "leader-session"));
+                        new io.agentscope.core.agent.ThreadKey(
+                                "alice",
+                                "runtime-leader",
+                                "leader-session",
+                                RuntimeContext.PRIMARY_THREAD_ID));
         var workerKey =
                 SessionKey.nativeSession(
                         "native-logs",
-                        new io.agentscope.core.session.SessionKey(
-                                "alice", "runtime-worker", "worker-session"));
+                        new io.agentscope.core.agent.ThreadKey(
+                                "alice",
+                                "runtime-worker",
+                                "worker-session",
+                                RuntimeContext.PRIMARY_THREAD_ID));
         var leader =
                 new MemberSession(
                         "lead", "definition-owner", "leader-agent", Role.LEADER, leaderKey);
@@ -576,8 +584,11 @@ class TeamSessionMembershipH2Test {
         persistNative(leaderKey, logs);
         persistNative(workerKey, logs);
         var nativeWorkerKey =
-                new io.agentscope.core.session.SessionKey(
-                        "alice", "runtime-worker", "worker-session");
+                new io.agentscope.core.agent.ThreadKey(
+                        "alice",
+                        "runtime-worker",
+                        "worker-session",
+                        RuntimeContext.PRIMARY_THREAD_ID);
         var workerContext =
                 RuntimeContext.builder().userId("alice").sessionId("worker-session").build();
         long committedSeq = logs.open(nativeWorkerKey, workerContext).head().seq();
@@ -597,7 +608,8 @@ class TeamSessionMembershipH2Test {
             shutdown(initial.ds());
 
             Fixture reopened = open();
-            var reopenedLogs = new WorkspaceSessionLogStore(new LocalFilesystem(nativeWorkspace));
+            var reopenedLogs =
+                    new WorkspaceThreadJournalStore(new LocalFilesystem(nativeWorkspace));
             var reopenedMembership =
                     reopened.client()
                             .sessionMembership(
@@ -636,7 +648,7 @@ class TeamSessionMembershipH2Test {
             shutdown(reopened.ds());
 
             Fixture finalRead = open();
-            var finalLogs = new WorkspaceSessionLogStore(new LocalFilesystem(nativeWorkspace));
+            var finalLogs = new WorkspaceThreadJournalStore(new LocalFilesystem(nativeWorkspace));
             var finalMembership =
                     finalRead
                             .client()
@@ -655,7 +667,7 @@ class TeamSessionMembershipH2Test {
                             .sessionId());
             assertEquals(committedSeq, finalLogs.open(nativeWorkerKey, workerContext).head().seq());
             assertNotNull(
-                    SessionProjection.read(finalLogs.open(nativeWorkerKey, workerContext))
+                    JournalProjection.read(finalLogs.open(nativeWorkerKey, workerContext))
                             .stateJson());
             assertFalse(finalRead.states().exists("alice", "worker-session"));
         } finally {
@@ -663,7 +675,7 @@ class TeamSessionMembershipH2Test {
         }
     }
 
-    private void persistNative(SessionKey key, SessionLogStore logs) {
+    private void persistNative(SessionKey key, ThreadJournalStore logs) {
         Model model =
                 new Model() {
                     public String getModelName() {
@@ -687,7 +699,7 @@ class TeamSessionMembershipH2Test {
                         .agentId(key.agentId())
                         .workspace(temp.resolve("native-workspace"))
                         .model(model)
-                        .sessionLogStore(logs)
+                        .threadJournalStore(logs)
                         .disableShellTool()
                         .disableFilesystemTools()
                         .disableWebTools()
@@ -767,7 +779,11 @@ class TeamSessionMembershipH2Test {
     }
 
     private MemberSession competitionMember(
-            Fixture fixture, String name, String sessionId, String agentRef, SessionLogStore logs) {
+            Fixture fixture,
+            String name,
+            String sessionId,
+            String agentRef,
+            ThreadJournalStore logs) {
         if (logs == null) return member(fixture, name, sessionId, agentRef);
         var key = new SessionKey("native-logs", "alice", sessionId, "runtime-" + agentRef);
         persistNative(key, logs);
@@ -783,7 +799,7 @@ class TeamSessionMembershipH2Test {
             Fixture fixture,
             CyclicBarrier barrier,
             AtomicInteger writes,
-            Map<String, SessionLogStore> logs) {
+            Map<String, ThreadJournalStore> logs) {
         DelegatingStore controlled =
                 new DelegatingStore(fixture.store()) {
                     @Override
@@ -830,8 +846,8 @@ class TeamSessionMembershipH2Test {
         }
 
         @Override
-        public boolean supportsAtomicSessionStorage() {
-            return delegate.supportsAtomicSessionStorage();
+        public boolean supportsAtomicJournalStorage() {
+            return delegate.supportsAtomicJournalStorage();
         }
 
         @Override

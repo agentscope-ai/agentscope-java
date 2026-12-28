@@ -1,0 +1,19 @@
+{
+  "name": "@agentscope-ai/personal-agent-sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "files": [
+    "dist",
+    "!dist/*.tsbuildinfo",
+    "!dist/*.map"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@agentscope-ai/managed-agents-sdk": "link:../../../managed-agents/sdk/typescript"
+  }
+}

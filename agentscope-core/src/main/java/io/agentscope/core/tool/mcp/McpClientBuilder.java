@@ -17,7 +17,6 @@ package io.agentscope.core.tool.mcp;
 
 import static io.agentscope.core.Version.VERSION;
 
-import io.agentscope.core.Version;
 import io.modelcontextprotocol.client.McpAsyncClient;
 import io.modelcontextprotocol.client.McpClient;
 import io.modelcontextprotocol.client.McpSyncClient;
@@ -25,18 +24,22 @@ import io.modelcontextprotocol.client.transport.HttpClientSseClientTransport;
 import io.modelcontextprotocol.client.transport.HttpClientStreamableHttpTransport;
 import io.modelcontextprotocol.client.transport.ServerParameters;
 import io.modelcontextprotocol.client.transport.StdioClientTransport;
+import io.modelcontextprotocol.client.transport.customizer.McpAsyncHttpClientRequestCustomizer;
 import io.modelcontextprotocol.client.transport.customizer.McpSyncHttpClientRequestCustomizer;
-import io.modelcontextprotocol.json.McpJsonMapper;
+import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.json.TypeRef;
+import io.modelcontextprotocol.json.jackson2.JacksonMcpJsonMapper;
 import io.modelcontextprotocol.spec.McpClientTransport;
 import io.modelcontextprotocol.spec.McpSchema;
-import io.modelcontextprotocol.spec.McpSchema.ElicitRequest;
+import io.modelcontextprotocol.spec.McpSchema.ElicitFormRequest;
 import io.modelcontextprotocol.spec.McpSchema.ElicitResult;
 import io.modelcontextprotocol.spec.McpSchema.JSONRPCMessage;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -46,10 +49,15 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.StringJoiner;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * Builder for creating MCP client wrappers with fluent configuration.
@@ -58,7 +66,7 @@ import reactor.core.publisher.Mono;
  * <ul>
  * <li>StdIO - for local process communication</li>
  * <li>SSE - for HTTP Server-Sent Events (stateful)</li>
- * <li>StreamableHTTP - for HTTP streaming (stateless)</li>
+ * <li>Streamable HTTP - stateful by default, optionally stateless</li>
  * </ul>
  *
  * <p>Example usage:
@@ -94,17 +102,20 @@ import reactor.core.publisher.Mono;
  */
 public class McpClientBuilder {
 
+    private static final Logger logger = LoggerFactory.getLogger(McpClientBuilder.class);
     private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(120);
     private static final Duration DEFAULT_INIT_TIMEOUT = Duration.ofSeconds(30);
 
     private final String name;
     private TransportConfig transportConfig;
+    private boolean stateless;
     private Duration requestTimeout = DEFAULT_REQUEST_TIMEOUT;
     private Duration initializationTimeout = DEFAULT_INIT_TIMEOUT;
-    private Function<ElicitRequest, Mono<ElicitResult>> asyncElicitationHandler;
-    private Function<ElicitRequest, ElicitResult> syncElicitationHandler;
+    private Function<ElicitFormRequest, Mono<ElicitResult>> asyncElicitationHandler;
+    private Function<ElicitFormRequest, ElicitResult> syncElicitationHandler;
     private List<String> protocolVersions;
     private boolean propagateMeta = true;
+    private List<McpToolResultCustomizer> resultCustomizers = List.of();
 
     private McpClientBuilder(String name) {
         this.name = name;
@@ -185,7 +196,7 @@ public class McpClientBuilder {
     }
 
     /**
-     * Configures HTTP StreamableHTTP transport for stateless connections.
+     * Configures Streamable HTTP. Use {@link #stateless(boolean)} for direct tool requests.
      *
      * @param url the server URL
      * @return this builder
@@ -196,10 +207,30 @@ public class McpClientBuilder {
     }
 
     /**
+     * Enables direct tools/list and tools/call requests to a Streamable HTTP endpoint
+     * that explicitly accepts requests without the MCP initialization handshake.
+     * Each operation owns a temporary transport. The default is stateful.
+     *
+     * <p>Concurrent discoveries may share a request when they use the same transport
+     * context instance. Use a distinct context for each set of credentials. HTTP customizers
+     * without an explicit context disable sharing. Elicitation requires a stateful client.
+     *
+     * @param stateless whether to skip session initialization
+     * @return this builder
+     */
+    public McpClientBuilder stateless(boolean stateless) {
+        this.stateless = stateless;
+        return this;
+    }
+
+    /**
      * Customizes the HTTP client for StreamableHTTP transport (only applicable
      * after calling streamableHttpTransport).
-     * This allows advanced HTTP client configuration like HTTP/2, custom timeouts,
-     * SSL settings, etc.
+     * In stateless mode this callback runs once per wrapper, on the caller's thread
+     * for {@link #buildSync()} and on Reactor's bounded elastic scheduler for
+     * {@link #buildAsync()}. Its HTTP client and
+     * connection pool are shared by all operations. Use {@link #httpRequestCustomizer}
+     * for per-request credentials and avoid sharing tenant-specific cookie stores.
      *
      * <p>
      * Example usage for HTTP/2:
@@ -231,10 +262,14 @@ public class McpClientBuilder {
      * this customizer is invoked for <strong>every</strong> HTTP request, enabling
      * dynamic token injection for OAuth/STS scenarios where credentials expire.
      *
-     * <p>This method delegates directly to the MCP SDK's
-     * {@code httpRequestCustomizer(McpSyncHttpClientRequestCustomizer)} API, which
-     * provides the HTTP method, endpoint URI, request body, and transport context
-     * for each request.
+     * <p>In stateless mode both build methods run this callback on Reactor's bounded
+     * elastic scheduler for each POST and any session DELETE. Calls can overlap, so
+     * the callback must be thread-safe. No standalone SSE GET is sent.
+     *
+     * <p>For request-scoped credentials, write a {@link McpTransportContext} under
+     * {@link McpTransportContext#KEY} in the calling publisher's Reactor context. Clients built
+     * with either {@link #buildSync()} or {@link #buildAsync()} forward it to this customizer.
+     * Thread-local values are not automatically propagated across asynchronous boundaries.
      *
      * <p>Example usage with dynamic OAuth token:
      * <pre>{@code
@@ -421,7 +456,8 @@ public class McpClientBuilder {
      * @param handler function to handle elicit requests asynchronously
      * @return this builder
      */
-    public McpClientBuilder asyncElicitation(Function<ElicitRequest, Mono<ElicitResult>> handler) {
+    public McpClientBuilder asyncElicitation(
+            Function<ElicitFormRequest, Mono<ElicitResult>> handler) {
         this.asyncElicitationHandler = handler;
         return this;
     }
@@ -457,7 +493,7 @@ public class McpClientBuilder {
      * @param handler function to handle elicit requests synchronously
      * @return this builder
      */
-    public McpClientBuilder syncElicitation(Function<ElicitRequest, ElicitResult> handler) {
+    public McpClientBuilder syncElicitation(Function<ElicitFormRequest, ElicitResult> handler) {
         this.syncElicitationHandler = handler;
         return this;
     }
@@ -490,11 +526,62 @@ public class McpClientBuilder {
     }
 
     /**
+     * Configures ordered customizers for the MCP tool result metadata exposed to the agent.
+     *
+     * <p>The server's raw {@code _meta} map is not exposed automatically. When at least one
+     * customizer is configured, the map passed to the customizers starts empty and becomes the value
+     * stored under {@link McpTool#METADATA_MCP_RESULT_META} on the {@link
+     * io.agentscope.core.message.ToolResultBlock}, and from there on {@code ToolResultEndEvent}
+     * metadata. Customizers can read the server's raw map from {@link
+     * McpToolResultContext#resultMeta()} and copy selected entries or add derived values. They run
+     * in list order and the resulting list is fixed when the wrapper is built:
+     *
+     * <pre>{@code
+     * McpClientWrapper customized = McpClientBuilder.create("customized-mcp")
+     *         .streamableHttpTransport("https://mcp.example.com/http")
+     *         .resultCustomizers(List.of(
+     *                 (ctx, resultMetadata) -> {
+     *                     Object traceId = ctx.resultMeta().get("traceId");
+     *                     if (traceId != null) {
+     *                         resultMetadata.put("trace.id", traceId);
+     *                     }
+     *                 }))
+     *         .buildSync();
+     * }</pre>
+     *
+     * <p>The customizer is per connection and applies to every tool on it, including results the
+     * server flags as errors. Each customizer failure is logged and skipped without changing the
+     * original tool result. See {@link McpToolResultCustomizer} for the contract.
+     *
+     * @param resultCustomizers ordered customizers to apply; {@code null} means no customizers
+     * @return this builder
+     */
+    public McpClientBuilder resultCustomizers(List<McpToolResultCustomizer> resultCustomizers) {
+        this.resultCustomizers =
+                resultCustomizers == null ? List.of() : List.copyOf(resultCustomizers);
+        return this;
+    }
+
+    /**
+     * Configures ordered result metadata customizers.
+     *
+     * @param resultCustomizers ordered customizers to apply
+     * @return this builder
+     */
+    public McpClientBuilder resultCustomizers(McpToolResultCustomizer... resultCustomizers) {
+        this.resultCustomizers = resultCustomizers == null ? List.of() : List.of(resultCustomizers);
+        return this;
+    }
+
+    /**
      * Builds an asynchronous MCP client wrapper.
      *
      * @return Mono emitting the async client wrapper
      */
     public Mono<McpClientWrapper> buildAsync() {
+        if (stateless) {
+            return Mono.fromCallable(this::buildStateless).subscribeOn(Schedulers.boundedElastic());
+        }
         if (transportConfig == null) {
             return Mono.error(new IllegalStateException("Transport must be configured"));
         }
@@ -509,8 +596,9 @@ public class McpClientBuilder {
                     }
 
                     McpSchema.Implementation clientInfo =
-                            new McpSchema.Implementation(
-                                    "agentscope-java", "AgentScope Java Framework", VERSION);
+                            McpSchema.Implementation.builder("agentscope-java", VERSION)
+                                    .title("AgentScope Java Framework")
+                                    .build();
 
                     McpSchema.ClientCapabilities clientCapabilities =
                             buildCapabilities(asyncElicitationHandler != null);
@@ -528,18 +616,46 @@ public class McpClientBuilder {
 
                     McpAsyncClient mcpClient = clientBuilder.build();
 
-                    McpAsyncClientWrapper wrapper = new McpAsyncClientWrapper(name, mcpClient);
+                    McpAsyncClientWrapper wrapper =
+                            new McpAsyncClientWrapper(name, mcpClient, resultCustomizers);
                     wrapper.setPropagateMeta(propagateMeta);
                     return wrapper;
                 });
     }
 
+    private McpClientWrapper buildStateless() {
+        if (!(transportConfig instanceof StreamableHttpTransportConfig http)) {
+            throw new IllegalStateException("Stateless mode requires Streamable HTTP");
+        }
+        if (asyncElicitationHandler != null || syncElicitationHandler != null) {
+            throw new IllegalStateException("Stateless mode does not support elicitation");
+        }
+        if (requestTimeout == null || requestTimeout.isNegative() || requestTimeout.isZero()) {
+            throw new IllegalArgumentException("Request timeout must be positive");
+        }
+        var wrapper =
+                new StatelessMcpClientWrapper(
+                        name,
+                        http.transportFactory(protocolVersions, requestTimeout),
+                        requestTimeout,
+                        resultCustomizers,
+                        http.httpClientCustomizer != null || http.httpRequestCustomizer != null);
+        wrapper.setPropagateMeta(propagateMeta);
+        return wrapper;
+    }
+
     /**
      * Builds a synchronous MCP client wrapper (blocking operations).
+     *
+     * <p>The wrapper forwards {@link McpTransportContext#KEY} from each subscription's Reactor
+     * context into the SDK while keeping blocking calls on the boundedElastic scheduler.
      *
      * @return synchronous client wrapper
      */
     public McpClientWrapper buildSync() {
+        if (stateless) {
+            return buildStateless();
+        }
         if (transportConfig == null) {
             throw new IllegalStateException("Transport must be configured");
         }
@@ -551,14 +667,21 @@ public class McpClientBuilder {
         }
 
         McpSchema.Implementation clientInfo =
-                new McpSchema.Implementation(
-                        "agentscope-java", "AgentScope Java Framework", Version.VERSION);
+                McpSchema.Implementation.builder("agentscope-java", VERSION)
+                        .title("AgentScope Java Framework")
+                        .build();
 
         McpSchema.ClientCapabilities clientCapabilities =
                 buildCapabilities(syncElicitationHandler != null);
 
+        ThreadLocal<McpTransportContext> transportContext = new ThreadLocal<>();
         var clientBuilder =
                 McpClient.sync(transport)
+                        .transportContextProvider(
+                                () -> {
+                                    McpTransportContext context = transportContext.get();
+                                    return context == null ? McpTransportContext.EMPTY : context;
+                                })
                         .requestTimeout(requestTimeout)
                         .initializationTimeout(initializationTimeout)
                         .clientInfo(clientInfo)
@@ -570,7 +693,8 @@ public class McpClientBuilder {
 
         McpSyncClient mcpClient = clientBuilder.build();
 
-        McpSyncClientWrapper wrapper = new McpSyncClientWrapper(name, mcpClient);
+        McpSyncClientWrapper wrapper =
+                new McpSyncClientWrapper(name, mcpClient, resultCustomizers, transportContext);
         wrapper.setPropagateMeta(propagateMeta);
         return wrapper;
     }
@@ -681,7 +805,9 @@ public class McpClientBuilder {
             }
 
             ServerParameters params = paramsBuilder.build();
-            return new StdioClientTransport(params, McpJsonMapper.getDefault());
+            return new StdioClientTransport(
+                    params,
+                    new JacksonMcpJsonMapper(new com.fasterxml.jackson.databind.ObjectMapper()));
         }
     }
 
@@ -821,16 +947,10 @@ public class McpClientBuilder {
 
             clientTransportBuilder.sseEndpoint(extractEndpoint());
 
-            if (!headers.isEmpty()) {
-                clientTransportBuilder.customizeRequest(
-                        requestBuilder -> {
-                            headers.forEach(requestBuilder::header);
-                        });
-            }
-
-            // Apply per-request HTTP customizer for dynamic token injection, etc.
-            if (httpRequestCustomizer != null) {
-                clientTransportBuilder.httpRequestCustomizer(httpRequestCustomizer);
+            McpSyncHttpClientRequestCustomizer effectiveCustomizer =
+                    composeRequestCustomizer(headers, httpRequestCustomizer);
+            if (effectiveCustomizer != null) {
+                clientTransportBuilder.httpRequestCustomizer(effectiveCustomizer);
             }
 
             return clientTransportBuilder.build();
@@ -840,6 +960,167 @@ public class McpClientBuilder {
     private static class StreamableHttpTransportConfig extends HttpTransportConfig {
         private HttpClientStreamableHttpTransport.Builder clientTransportBuilder = null;
         private Consumer<HttpClient.Builder> httpClientCustomizer = null;
+
+        // Keep an absolute endpoint so SDK resolution cannot reinterpret a leading double slash.
+        // Only decode keys for matching overrides. Unchanged query fields may be signed or
+        // repeated.
+        private String statelessEndpoint() {
+            if (url == null || url.isBlank()) {
+                throw new IllegalArgumentException("Streamable HTTP URL must not be blank");
+            }
+            URI uri = URI.create(url);
+            if (!("http".equalsIgnoreCase(uri.getScheme())
+                            || "https".equalsIgnoreCase(uri.getScheme()))
+                    || uri.getHost() == null
+                    || uri.getPort() == 0
+                    || uri.getPort() > 65535
+                    || uri.getFragment() != null) {
+                throw new IllegalArgumentException(
+                        "Expected an absolute HTTP or HTTPS endpoint URL");
+            }
+            if (queryParams.isEmpty()) {
+                return url;
+            }
+            StringJoiner query = new StringJoiner("&");
+            String raw = uri.getRawQuery();
+            if (raw != null && !raw.isEmpty()) {
+                for (String field : raw.split("&", -1)) {
+                    String key = URLDecoder.decode(field.split("=", 2)[0], StandardCharsets.UTF_8);
+                    if (!queryParams.containsKey(key)) {
+                        query.add(field);
+                    }
+                }
+            }
+            queryParams.forEach(
+                    (key, value) ->
+                            query.add(
+                                    URLEncoder.encode(key, StandardCharsets.UTF_8)
+                                            + "="
+                                            + URLEncoder.encode(value, StandardCharsets.UTF_8)));
+            String base = raw == null ? url : url.substring(0, url.indexOf('?'));
+            return base + "?" + query;
+        }
+
+        // Freeze the HTTP options once, but give each operation its own SDK session and context.
+        Function<McpTransportContext, McpClientTransport> transportFactory(
+                List<String> versions, Duration timeout) {
+            String endpoint = statelessEndpoint();
+            var clientBuilder =
+                    HttpClient.newBuilder()
+                            .version(HttpClient.Version.HTTP_1_1)
+                            .connectTimeout(Duration.ofSeconds(10));
+            if (httpClientCustomizer != null) {
+                httpClientCustomizer.accept(clientBuilder);
+            }
+            var client = clientBuilder.build();
+            var staticHeaders = Map.copyOf(headers);
+            var customize = httpRequestCustomizer;
+            var deadline = StatelessMcpClientWrapper.cleanupTimeout(timeout).dividedBy(2);
+            var clientAdapter = new SharedHttpClientBuilder(client);
+            return context -> {
+                var builder =
+                        HttpClientStreamableHttpTransport.builder(endpoint)
+                                .endpoint(endpoint)
+                                .clientBuilder(clientAdapter)
+                                .connectTimeout(client.connectTimeout().orElseThrow());
+                if (versions != null) {
+                    builder.supportedProtocolVersions(versions);
+                }
+                return builder.addAsyncHttpRequestCustomizer(
+                                new StatelessRequests(
+                                        client,
+                                        staticHeaders,
+                                        customize,
+                                        context,
+                                        deadline,
+                                        Sinks.empty()))
+                        .build();
+            };
+        }
+
+        // A 400/404 may make the SDK close the session in a separate subscription.
+        // Bind the caller's context to this operation even if the SDK supplies EMPTY on DELETE.
+        private record StatelessRequests(
+                HttpClient client,
+                Map<String, String> headers,
+                McpSyncHttpClientRequestCustomizer callback,
+                McpTransportContext context,
+                Duration deleteTimeout,
+                Sinks.Empty<Void> stopping)
+                implements McpAsyncHttpClientRequestCustomizer {
+            @Override
+            public Mono<HttpRequest.Builder> customize(
+                    HttpRequest.Builder request,
+                    String method,
+                    URI uri,
+                    String body,
+                    McpTransportContext ignored) {
+                // SDK 2.2 reconnects even without a session ID. Keep POST SSE responses intact.
+                if ("GET".equals(method)) {
+                    return Mono.empty();
+                }
+                headers.forEach(request::header);
+                Mono<HttpRequest.Builder> prepared = Mono.just(request);
+                if (callback != null) {
+                    prepared =
+                            Mono.fromCallable(
+                                            () -> {
+                                                callback.customize(
+                                                        request, method, uri, body, context);
+                                                return request;
+                                            })
+                                    .subscribeOn(Schedulers.boundedElastic());
+                }
+                if (!"DELETE".equals(method)) {
+                    return prepared.takeUntilOther(stopping.asMono());
+                }
+                // The SDK keeps its POST subscription alive until DELETE finishes. Stop a
+                // pending page callback before dispatching DELETE for this operation.
+                stopping.tryEmitEmpty();
+                // Include the callback and response body in the deadline. Complete without
+                // a builder so the SDK cannot send another DELETE, even on invalidation.
+                return prepared.flatMap(this::delete)
+                        .timeout(deleteTimeout)
+                        .onErrorResume(
+                                error -> {
+                                    logger.warn(
+                                            "Failed to delete stateless MCP session: {}",
+                                            error.getClass().getSimpleName());
+                                    return Mono.empty();
+                                })
+                        .then(Mono.empty());
+            }
+
+            private Mono<Void> delete(HttpRequest.Builder request) {
+                return Mono.create(
+                        sink -> {
+                            var exchange =
+                                    client.sendAsync(
+                                            request.build(),
+                                            HttpResponse.BodyHandlers.discarding());
+                            sink.onCancel(() -> exchange.cancel(true));
+                            exchange.whenComplete(
+                                    (response, error) -> {
+                                        if (error != null) {
+                                            sink.error(error);
+                                            return;
+                                        }
+                                        int status = response.statusCode();
+                                        // 404 means the session is gone. Some servers disallow
+                                        // DELETE.
+                                        if ((status < 200 || status >= 300)
+                                                && status != 404
+                                                && status != 405) {
+                                            logger.warn(
+                                                    "Failed to delete stateless MCP session: HTTP"
+                                                            + " {}",
+                                                    status);
+                                        }
+                                        sink.success();
+                                    });
+                        });
+            }
+        }
 
         public StreamableHttpTransportConfig(String url) {
             super(url);
@@ -867,19 +1148,33 @@ public class McpClientBuilder {
 
             clientTransportBuilder.endpoint(extractEndpoint());
 
-            if (!headers.isEmpty()) {
-                clientTransportBuilder.customizeRequest(
-                        requestBuilder -> {
-                            headers.forEach(requestBuilder::header);
-                        });
-            }
-
-            // Apply per-request HTTP customizer for dynamic token injection, etc.
-            if (httpRequestCustomizer != null) {
-                clientTransportBuilder.httpRequestCustomizer(httpRequestCustomizer);
+            McpSyncHttpClientRequestCustomizer effectiveCustomizer =
+                    composeRequestCustomizer(headers, httpRequestCustomizer);
+            if (effectiveCustomizer != null) {
+                clientTransportBuilder.httpRequestCustomizer(effectiveCustomizer);
             }
 
             return clientTransportBuilder.build();
         }
+    }
+
+    /**
+     * Combines static header configuration with an optional per-request customizer into
+     * a single customizer. Returns null when neither is configured.
+     */
+    private static McpSyncHttpClientRequestCustomizer composeRequestCustomizer(
+            Map<String, String> headers, McpSyncHttpClientRequestCustomizer delegate) {
+        boolean hasHeaders = headers != null && !headers.isEmpty();
+        if (!hasHeaders && delegate == null) {
+            return null;
+        }
+        return (builder, method, uri, body, ctx) -> {
+            if (hasHeaders) {
+                headers.forEach(builder::header);
+            }
+            if (delegate != null) {
+                delegate.customize(builder, method, uri, body, ctx);
+            }
+        };
     }
 }

@@ -28,6 +28,8 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
 import io.agentscope.harness.agent.HarnessAgent;
@@ -35,8 +37,11 @@ import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.testing.HarnessQuiescence;
+import io.agentscope.harness.agent.tool.MemoryGetTool;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -423,6 +428,152 @@ class LocalFilesystemUserIsolationExampleTest {
         }
     }
 
+    /**
+     * Reads are anchored to the caller's namespace too: naming a sibling user's directory must
+     * not resolve to that user's file, neither through {@code memory_get} nor through the
+     * workspace manager's read path.
+     */
+    @Test
+    void memoryRead_doesNotCrossIntoSiblingNamespace() throws Exception {
+        Files.createDirectories(workspace);
+        Files.writeString(workspace.resolve("AGENTS.md"), "# Test\n");
+
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("assistant")
+                        .model(stubModel("done"))
+                        // The async memory pipeline (flush + consolidation) reuses the stub
+                        // model, so its fixed "done" response would land in MEMORY.md and
+                        // race these namespace assertions. These tests target isolation,
+                        // not flush behaviour.
+                        .disableMemoryHooks()
+                        .workspace(workspace)
+                        .build()) {
+
+            agent.call(userMsg("hi"), ctx("s1", "alice")).block();
+            WorkspaceManager wm = agent.getWorkspaceManager();
+            wm.writeUtf8WorkspaceRelative(ctx("s1", "alice"), "MEMORY.md", "alice-private-note");
+
+            assertEquals("alice-private-note", wm.readMemoryMd(ctx("s1", "alice")));
+            assertEquals("", wm.readMemoryMd(ctx("s2", "bob")));
+            assertEquals("", wm.readMemoryFileUtf8(ctx("s2", "bob"), "alice/MEMORY.md"));
+            // The './' spelling reaches the same file once normalized.
+            assertEquals("", wm.readMemoryFileUtf8(ctx("s2", "bob"), "./alice/MEMORY.md"));
+
+            ToolResultBlock viaTool =
+                    new MemoryGetTool(wm).memoryGet(ctx("s2", "bob"), "alice/MEMORY.md", 1, 5);
+            ToolResultBlock dotted =
+                    new MemoryGetTool(wm).memoryGet(ctx("s2", "bob"), "./alice/MEMORY.md", 1, 5);
+            // The manager's normalization ignores leading whitespace and slashes, so this is
+            // still a '..' traversal — it must fail as a tool error, not as a failed turn.
+            ToolResultBlock padded =
+                    new MemoryGetTool(wm).memoryGet(ctx("s2", "bob"), "  ../alice/MEMORY.md", 1, 5);
+            // Every spelling fails as a tool error and never echoes the sibling's content.
+            for (ToolResultBlock blocked : List.of(viaTool, dotted, padded)) {
+                assertEquals(
+                        ToolResultState.ERROR,
+                        blocked.getState(),
+                        "memory_get must not read across the namespace boundary");
+                assertFalse(
+                        toolErrorText(blocked).contains("alice-private-note"),
+                        "memory_get must not leak alice's content in its output");
+            }
+        }
+    }
+
+    /**
+     * A root-level {@code MEMORY.md} is either a pre-namespace leftover or an explicitly shared
+     * file. An identified caller must not be served it — {@code memory_search} cannot see it
+     * either, so reading it would advertise content the tool surface cannot find again — while
+     * an identity-less read keeps the historical single-tenant behaviour.
+     */
+    @Test
+    void memoryRead_ignoresUnnamespacedRootCopyForIdentifiedCaller() throws Exception {
+        Files.createDirectories(workspace);
+        Files.writeString(workspace.resolve("AGENTS.md"), "# Test\n");
+        Files.writeString(workspace.resolve("MEMORY.md"), "legacy-root-note");
+
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("assistant")
+                        .model(stubModel("done"))
+                        // Same as above: keep the async flush/consolidation out of the race.
+                        .disableMemoryHooks()
+                        .workspace(workspace)
+                        // Keep background extraction/consolidation from creating caller memory.
+                        .disableMemoryHooks()
+                        .build()) {
+
+            agent.call(userMsg("hi"), ctx("s1", "alice")).block();
+            WorkspaceManager wm = agent.getWorkspaceManager();
+
+            assertEquals("", wm.readMemoryMd(ctx("s1", "alice")));
+            assertEquals("", wm.readMemoryMd(ctx("s2", "bob")));
+            assertFalse(
+                    wm.listMemoryFilePaths(ctx("s1", "alice")).contains("MEMORY.md"),
+                    "the root-level leftover must not be listed for an identified caller");
+            assertEquals("legacy-root-note", wm.readMemoryMd(RuntimeContext.empty()));
+
+            wm.writeUtf8WorkspaceRelative(ctx("s1", "alice"), "MEMORY.md", "alice-fact");
+            assertEquals("alice-fact", wm.readMemoryMd(ctx("s1", "alice")));
+            assertEquals("", wm.readMemoryMd(ctx("s2", "bob")));
+        }
+    }
+
+    /**
+     * Enumeration stays inside the caller's namespace: a blank or relative root resolves to the
+     * caller's own directory, never the workspace root. (This test's workspace is a standalone
+     * temp directory rather than a subtree of the project, so the project-layer boundary itself
+     * is pinned separately by
+     * {@link io.agentscope.harness.agent.filesystem.LocalFilesystemProjectEnumerationBoundaryTest}.)
+     */
+    @Test
+    void enumeration_staysInsideCallerNamespace() throws Exception {
+        Files.createDirectories(workspace);
+        Files.writeString(workspace.resolve("AGENTS.md"), "# Test\n");
+
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("assistant")
+                        .model(stubModel("done"))
+                        .workspace(workspace)
+                        .build()) {
+
+            agent.call(userMsg("hi"), ctx("s1", "alice")).block();
+            WorkspaceManager wm = agent.getWorkspaceManager();
+            wm.writeUtf8WorkspaceRelative(ctx("s1", "alice"), "MEMORY.md", "alice-secret-memory");
+            wm.writeUtf8WorkspaceRelative(
+                    ctx("s1", "alice"), "outputs/report.md", "alice-secret-output");
+
+            agent.call(userMsg("continuing"), ctx("s2", "bob")).block();
+            RuntimeContext bob = ctx("s2", "bob");
+            AbstractFilesystem fs = wm.getFilesystem();
+
+            LsResult listed = fs.ls(bob, "");
+            assertTrue(listed.isSuccess());
+            assertFalse(
+                    listed.entries().stream().anyMatch(e -> e.path().contains("alice")),
+                    "list('') must not show a sibling namespace: " + listed.entries());
+
+            // The project layer legitimately contains this literal in the module's own test
+            // sources, so the assertion targets sibling-namespace paths, not the string.
+            GrepResult grepped = fs.grep(bob, "alice-secret-memory", "", null);
+            assertFalse(
+                    grepped.matches().stream().anyMatch(m -> m.path().contains("alice")),
+                    "grep('') must not read a sibling namespace: " + grepped.matches());
+
+            GlobResult globbed = fs.glob(bob, "**/*.md", "");
+            assertFalse(
+                    globbed.matches().stream().anyMatch(f -> f.path().contains("alice")),
+                    "glob('') must not list a sibling namespace: " + globbed.matches());
+
+            GrepResult relative = fs.grep(bob, "alice-secret-memory", ".", null);
+            assertFalse(
+                    relative.matches().stream().anyMatch(m -> m.path().contains("alice")),
+                    "grep('.') must not descend into the workspace subtree: " + relative.matches());
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
@@ -436,6 +587,16 @@ class LocalFilesystemUserIsolationExampleTest {
                 .role(MsgRole.USER)
                 .content(TextBlock.builder().text(text).build())
                 .build();
+    }
+
+    /** First text block of a tool result, or the empty string. */
+    private static String toolErrorText(ToolResultBlock result) {
+        return result.getOutput().stream()
+                .filter(TextBlock.class::isInstance)
+                .map(TextBlock.class::cast)
+                .map(TextBlock::getText)
+                .findFirst()
+                .orElse("");
     }
 
     private static Model stubModel(String text) {
