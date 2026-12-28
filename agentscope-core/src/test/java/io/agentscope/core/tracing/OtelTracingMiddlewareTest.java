@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.Event;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
@@ -305,6 +306,47 @@ class OtelTracingMiddlewareTest {
                         .get(
                                 io.opentelemetry.api.common.AttributeKey.stringKey(
                                         "gen_ai.tool.call.id")));
+    }
+
+    @Test
+    void conversationIdComesOnlyFromTheCurrentSessionOnEveryHook() {
+        Agent agent = stubAgent("test", "agent-id");
+        var key = io.opentelemetry.api.common.AttributeKey.stringKey("gen_ai.conversation.id");
+        var call = ToolUseBlock.builder().id("tool-id").name("lookup").input(Map.of()).build();
+        for (String session : new String[] {"first", null, "  ", "second"}) {
+            spanExporter.reset();
+            var context =
+                    RuntimeContext.builder()
+                            .userId("owner")
+                            .sessionId(session)
+                            .threadId("thread")
+                            .build();
+            middleware
+                    .onAgent(
+                            agent,
+                            context,
+                            new AgentInput(List.of()),
+                            in -> Flux.just(new AgentStartEvent("other", "reply-id", "test")))
+                    .blockLast();
+            middleware
+                    .onModelCall(
+                            agent,
+                            context,
+                            new ModelCallInput(List.of(), null, null, new StubModel("model")),
+                            in -> Flux.empty())
+                    .blockLast();
+            middleware
+                    .onActing(agent, context, new ActingInput(List.of(call)), in -> Flux.empty())
+                    .blockLast();
+            List<SpanData> spans = spanExporter.getFinishedSpanItems();
+            assertEquals(3, spans.size());
+            for (SpanData span : spans) {
+                assertEquals(
+                        session == null || session.isBlank() ? null : session,
+                        span.getAttributes().get(key),
+                        span.getName());
+            }
+        }
     }
 
     @Test

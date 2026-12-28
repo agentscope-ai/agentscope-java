@@ -116,6 +116,8 @@ For protocol and judge integrations, see [AG-UI input deduplication](/dev/en/int
 - `chat <model>` — wraps each model API call
 - `execute_tool <name>` — wraps an acting step. If the step contains multiple calls, the span name includes the first tool name and the number of additional calls.
 
+When `RuntimeContext.getSessionId()` is nonblank, agent, model and tool spans carry it as `gen_ai.conversation.id`. Use an opaque session ID suitable for your telemetry backend. A missing or blank session ID leaves this attribute unset.
+
 With the default no-op provider, the hooks still run and the agent proceeds normally. Configure an SDK and exporter to collect spans.
 
 By default, `OtelTracingMiddleware` reads the process-wide `GlobalOpenTelemetry` instance. The no-argument constructor looks that instance up lazily, when a hook runs, so the middleware can be constructed before the global SDK is registered. Applications that export spans themselves need the OpenTelemetry SDK and OTLP exporter in addition to AgentScope. Keep their versions aligned through the OpenTelemetry BOM (the version below matches the one currently used by AgentScope):
