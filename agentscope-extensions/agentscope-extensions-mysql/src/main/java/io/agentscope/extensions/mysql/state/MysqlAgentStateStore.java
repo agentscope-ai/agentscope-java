@@ -859,7 +859,7 @@ public class MysqlAgentStateStore implements AgentStateStore {
 
     @Override
     public Set<String> listSessionIds(String userId) {
-        String userSegment = normalizeUser(userId);
+        String userSegment = escapeSegment(normalizeUser(userId));
         String prefix = userSegment + ":";
         String listSql =
                 "SELECT DISTINCT session_id FROM "
@@ -869,12 +869,12 @@ public class MysqlAgentStateStore implements AgentStateStore {
         try (Connection conn = dataSource.getConnection();
                 PreparedStatement stmt = conn.prepareStatement(listSql)) {
 
-            stmt.setString(1, prefix + "%");
+            stmt.setString(1, likePrefixPattern(prefix));
             try (ResultSet rs = stmt.executeQuery()) {
                 Set<String> sessionIds = new HashSet<>();
                 while (rs.next()) {
                     String slot = rs.getString("session_id");
-                    sessionIds.add(slot.substring(prefix.length()));
+                    sessionIds.add(unescapeSegment(slot.substring(prefix.length())));
                 }
                 return sessionIds;
             }
@@ -895,12 +895,44 @@ public class MysqlAgentStateStore implements AgentStateStore {
      * Uses {@code :} as the separator so existing {@link #validateSessionId(String)} (which
      * forbids {@code /} and {@code \\}) still accepts the combined string.
      */
-    private static String slotId(String userId, String sessionId) {
+    static String slotId(String userId, String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
             throw new IllegalArgumentException("sessionId must not be blank");
         }
-        return normalizeUser(userId) + ":" + sessionId;
+        return escapeSegment(normalizeUser(userId)) + ":" + escapeSegment(sessionId);
     }
+    /**
+     * Percent-escape the slot separator ({@code :}) and the escape character itself ({@code %})
+     * inside one segment so the {@code user:session} encoding is injective: without it
+     * {@code ("alice", "team:s1")} and {@code ("alice:team", "s1")} collide on the same row.
+     * Segments containing neither character (the common case) are stored unchanged, so existing
+     * rows keep resolving.
+     */
+    private static String escapeSegment(String segment) {
+        return segment.replace("%", "%25").replace(":", "%3A");
+    }
+
+    /** Inverse of {@link #escapeSegment(String)} for values read back from the slot column. */
+    private static String unescapeSegment(String segment) {
+        StringBuilder out = new StringBuilder(segment.length());
+        for (int i = 0; i < segment.length(); i++) {
+            if (segment.charAt(i) == '%'
+                    && i + 2 < segment.length()
+                    && segment.startsWith("3A", i + 1)) {
+                out.append(':');
+                i += 2;
+            } else if (segment.charAt(i) == '%'
+                    && i + 2 < segment.length()
+                    && segment.startsWith("25", i + 1)) {
+                out.append('%');
+                i += 2;
+            } else {
+                out.append(segment.charAt(i));
+            }
+        }
+        return out.toString();
+    }
+
 
     /**
      * Close the session and release any resources.
@@ -998,6 +1030,19 @@ public class MysqlAgentStateStore implements AgentStateStore {
      * @param sessionId AgentStateStore ID to validate
      * @throws IllegalArgumentException if session ID is invalid
      */
+    /** Escape LIKE wildcards in the literal prefix, then append the trailing wildcard. */
+    private static String likePrefixPattern(String prefix) {
+        StringBuilder pattern = new StringBuilder(prefix.length() + 1);
+        for (int i = 0; i < prefix.length(); i++) {
+            char ch = prefix.charAt(i);
+            if (ch == '\\' || ch == '%' || ch == '_') {
+                pattern.append('\\');
+            }
+            pattern.append(ch);
+        }
+        return pattern.append('%').toString();
+    }
+
     protected void validateSessionId(String sessionId) {
         if (sessionId == null || sessionId.trim().isEmpty()) {
             throw new IllegalArgumentException("AgentStateStore ID cannot be null or empty");
