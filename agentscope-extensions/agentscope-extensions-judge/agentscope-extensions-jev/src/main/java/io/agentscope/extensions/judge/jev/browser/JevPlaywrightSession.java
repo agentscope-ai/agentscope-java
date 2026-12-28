@@ -22,7 +22,10 @@ import com.microsoft.playwright.Dialog;
 import com.microsoft.playwright.JSHandle;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
+import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.options.ServiceWorkerPolicy;
+import io.agentscope.extensions.judge.jev.BoxAnswer;
+import io.agentscope.extensions.judge.jev.ImageAsset;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Action;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Link;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Operation;
@@ -31,6 +34,7 @@ import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Permit;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Receipt;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Scope;
 import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Snapshot;
+import io.agentscope.extensions.judge.jev.browser.JevBrowserSession.Viewport;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -223,6 +227,56 @@ public final class JevPlaywrightSession implements JevBrowserSession {
                             (Boolean) raw.get("down"),
                             ((Number) raw.get("omitted")).intValue());
                 });
+    }
+
+    @Override
+    public Mono<Viewport> capture(Snapshot expected) {
+        return task(
+                () -> {
+                    String marker = markers.get(expected.version());
+                    if (!scope.equals(expected.scope()) || marker == null || controller == null)
+                        return null;
+                    try {
+                        return captureViewport(marker);
+                    } catch (PlaywrightException error) {
+                        // A full navigation destroys the previous document's handle.
+                        try {
+                            controller.evaluate("() => true");
+                        } catch (PlaywrightException detached) {
+                            return null;
+                        }
+                        throw error;
+                    }
+                });
+    }
+
+    private Viewport captureViewport(String marker) {
+        var layout = (Map<?, ?>) controller.evaluate("(c,m) => c.capture(m)", marker);
+        if (layout == null) return null;
+        // Mask common sensitive regions. The host must still approve the whole page.
+        byte[] png =
+                page.screenshot(
+                        new Page.ScreenshotOptions()
+                                .setMask(
+                                        List.of(
+                                                page.locator(
+                                                        "input, textarea, select,"
+                                                                + " [contenteditable],"
+                                                                + " iframe"))));
+        if (!Boolean.TRUE.equals(controller.evaluate("c => c.captureValid()"))) return null;
+        var bounds = new LinkedHashMap<String, BoxAnswer.Box>();
+        layout.forEach(
+                (id, value) -> {
+                    var rect = (Map<?, ?>) value;
+                    bounds.put(
+                            (String) id,
+                            new BoxAnswer.Box(
+                                    ((Number) rect.get("top")).doubleValue(),
+                                    ((Number) rect.get("bottom")).doubleValue(),
+                                    ((Number) rect.get("left")).doubleValue(),
+                                    ((Number) rect.get("right")).doubleValue()));
+                });
+        return new Viewport(ImageAsset.fromBytes("png", png), bounds);
     }
 
     @Override

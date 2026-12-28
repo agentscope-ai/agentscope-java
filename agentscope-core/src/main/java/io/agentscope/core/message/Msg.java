@@ -652,7 +652,6 @@ public class Msg implements State {
                             .toolUsePromptTokens(toInt(map.get("toolUsePromptTokens")))
                             .time(toDouble(map.get("time")))
                             .build();
-            metadata.put(MessageMetadataKeys.CHAT_USAGE, chatUsage);
             return chatUsage;
         }
         return null;
