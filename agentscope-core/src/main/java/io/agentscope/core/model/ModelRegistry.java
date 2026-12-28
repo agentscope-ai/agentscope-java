@@ -154,8 +154,12 @@ public final class ModelRegistry {
     private static final ConcurrentHashMap<ModelCacheKey, String> explicitFingerprints =
             new ConcurrentHashMap<>();
 
-    /** SPI providers discovered so far; {@code null} until first load, reset by {@link #reloadProviders()}. */
-    private static volatile List<ModelProvider> serviceProviders;
+    /** Each reload replaces this holder, so in-flight discovery cannot restore an invalidated list. */
+    private static volatile ServiceProviderCache serviceProviderCache = new ServiceProviderCache();
+
+    private static final class ServiceProviderCache {
+        private volatile List<ModelProvider> providers;
+    }
 
     private ModelRegistry() {}
 
@@ -494,9 +498,13 @@ public final class ModelRegistry {
      */
     private static Model create(String trimmed, ModelCreationContext context) {
         FactoryEntry entry = findMatchingUserEntry(trimmed);
-        ModelProvider provider = entry == null ? findServiceProvider(trimmed, context) : null;
-        if (entry == null && provider == null) {
-            throw new IllegalArgumentException(buildNotFoundMessage(trimmed));
+        ModelProvider provider = null;
+        if (entry == null) {
+            List<ModelProvider> providers = loadServiceProviders();
+            provider = findServiceProvider(trimmed, context, providers);
+            if (provider == null) {
+                throw new IllegalArgumentException(buildNotFoundMessage(trimmed, providers));
+            }
         }
 
         try {
@@ -566,7 +574,7 @@ public final class ModelRegistry {
             return false;
         }
         return findMatchingUserEntry(trimmed) != null
-                || findServiceProvider(trimmed, context) != null;
+                || findServiceProvider(trimmed, context, loadServiceProviders()) != null;
     }
 
     /**
@@ -714,7 +722,7 @@ public final class ModelRegistry {
      * instances are not closed.
      */
     public static void reloadProviders() {
-        serviceProviders = null;
+        serviceProviderCache = new ServiceProviderCache();
         // Evict entries that can only have come from SPI providers: a changed provider set
         // (e.g. a TCCL/classloader change) invalidates their routing dimension. Entries
         // matching a user factory survive — registerFactory evicts on registration, so a
@@ -760,10 +768,11 @@ public final class ModelRegistry {
      * Finds the single SPI provider claiming the id. Providers whose {@code supports} throws are
      * skipped with a warning; multiple claimants fail with an error listing all candidates.
      */
-    private static ModelProvider findServiceProvider(String modelId, ModelCreationContext context) {
+    private static ModelProvider findServiceProvider(
+            String modelId, ModelCreationContext context, List<ModelProvider> providers) {
         ModelProvider matched = null;
         List<ModelProvider> ambiguous = null;
-        for (ModelProvider provider : loadServiceProviders()) {
+        for (ModelProvider provider : providers) {
             boolean supports;
             try {
                 supports = provider.supports(modelId, context);
@@ -998,12 +1007,14 @@ public final class ModelRegistry {
 
     /** Returns the cached provider list, lazily discovering it from TCCL plus this class's loader. */
     private static List<ModelProvider> loadServiceProviders() {
-        List<ModelProvider> providers = serviceProviders;
+        ServiceProviderCache cache = serviceProviderCache;
+        List<ModelProvider> providers = cache.providers;
         if (providers != null) {
             return providers;
         }
         synchronized (ModelRegistry.class) {
-            providers = serviceProviders;
+            // A waiting lookup must also keep the holder it captured before reload.
+            providers = cache.providers;
             if (providers == null) {
                 providers = new ArrayList<>();
                 providers.addAll(
@@ -1016,7 +1027,8 @@ public final class ModelRegistry {
                     }
                 }
                 providers = List.copyOf(providers);
-                serviceProviders = providers;
+                // Publish only to the captured holder, even if reload replaced it during discovery.
+                cache.providers = providers;
             }
             return providers;
         }
@@ -1062,7 +1074,7 @@ public final class ModelRegistry {
     }
 
     /** Builds the not-found help text: format hints, module hints, and installed provider ids. */
-    private static String buildNotFoundMessage(String modelId) {
+    private static String buildNotFoundMessage(String modelId, List<ModelProvider> providers) {
         return "Cannot resolve model: \""
                 + modelId
                 + "\".\n\nPossible causes:\n"
@@ -1073,7 +1085,7 @@ public final class ModelRegistry {
                 + "    Format: \"<provider>:<model-name>\", e.g. \"openai:gpt-5.5\","
                 + " \"dashscope:qwen-max\".\n"
                 + "  - Installed SPI providers: "
-                + installedProviderIds()
+                + installedProviderIds(providers)
                 + ".\n"
                 + "  - OpenAI models require the agentscope-extensions-model-openai module on the"
                 + " classpath and OPENAI_API_KEY.\n"
@@ -1092,9 +1104,9 @@ public final class ModelRegistry {
     }
 
     /** Sorted distinct provider ids of the installed SPI providers, or {@code "(none)"}. */
-    private static String installedProviderIds() {
+    private static String installedProviderIds(List<ModelProvider> providers) {
         String joined =
-                loadServiceProviders().stream()
+                providers.stream()
                         .map(ModelProvider::providerId)
                         .distinct()
                         .sorted()

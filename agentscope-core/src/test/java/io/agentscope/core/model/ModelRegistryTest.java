@@ -25,18 +25,21 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
 import io.agentscope.core.message.Msg;
+import java.lang.management.ManagementFactory;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -700,6 +703,140 @@ class ModelRegistryTest {
     }
 
     @Test
+    void reloadProviders_doesNotRestoreInFlightDiscovery(@TempDir Path tempDir) throws Exception {
+        assertReloadWhileDiscoveryIsInFlight(tempDir, false, false);
+    }
+
+    @Test
+    void reloadProviders_doesNotRestoreDiscoveryWithBlockedWaiter(@TempDir Path tempDir)
+            throws Exception {
+        assertReloadWhileDiscoveryIsInFlight(tempDir, true, false);
+    }
+
+    @Test
+    void reloadProviders_doesNotRestoreDiscoveryForNotFoundDiagnostic(@TempDir Path tempDir)
+            throws Exception {
+        assertReloadWhileDiscoveryIsInFlight(tempDir, false, true);
+    }
+
+    private static void assertReloadWhileDiscoveryIsInFlight(
+            Path tempDir, boolean withWaiter, boolean missingModel) throws Exception {
+        Path oldServices = tempDir.resolve("old");
+        Path newServices = tempDir.resolve("new");
+        writeServiceFile(oldServices, BlockingDiscoveryModelProvider.class.getName());
+        writeServiceFile(newServices, TcclOnlyModelProvider.class.getName());
+        BlockingDiscoveryModelProvider.entered = new CountDownLatch(1);
+        BlockingDiscoveryModelProvider.release = new CountDownLatch(1);
+        ClassLoader original = Thread.currentThread().getContextClassLoader();
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        AtomicReference<Thread> discovering = new AtomicReference<>();
+        try (URLClassLoader oldLoader =
+                        new URLClassLoader(new URL[] {oldServices.toUri().toURL()}, original);
+                URLClassLoader newLoader =
+                        new URLClassLoader(new URL[] {newServices.toUri().toURL()}, original)) {
+            Future<String> inFlight =
+                    pool.submit(
+                            () -> {
+                                discovering.set(Thread.currentThread());
+                                Thread.currentThread().setContextClassLoader(oldLoader);
+                                try {
+                                    if (missingModel) {
+                                        return assertThrows(
+                                                        IllegalArgumentException.class,
+                                                        () ->
+                                                                ModelRegistry.resolve(
+                                                                        "missing-reload:alpha"))
+                                                .getMessage();
+                                    }
+                                    return ModelRegistry.resolve("reload-old:alpha").getModelName();
+                                } finally {
+                                    Thread.currentThread().setContextClassLoader(original);
+                                }
+                            });
+            assertTrue(BlockingDiscoveryModelProvider.entered.await(5, TimeUnit.SECONDS));
+
+            Future<Model> waiting = null;
+            if (withWaiter) {
+                AtomicReference<Thread> waiter = new AtomicReference<>();
+                CountDownLatch waiterStarted = new CountDownLatch(1);
+                waiting =
+                        pool.submit(
+                                () -> {
+                                    Thread.currentThread().setContextClassLoader(oldLoader);
+                                    waiter.set(Thread.currentThread());
+                                    waiterStarted.countDown();
+                                    try {
+                                        return ModelRegistry.resolve("reload-old:beta");
+                                    } finally {
+                                        Thread.currentThread().setContextClassLoader(original);
+                                    }
+                                });
+                assertTrue(waiterStarted.await(5, TimeUnit.SECONDS));
+                awaitBlockedProviderDiscovery(waiter.get(), discovering.get());
+            }
+
+            // Reload must not wait for arbitrary provider initialization to finish.
+            Thread.currentThread().setContextClassLoader(newLoader);
+            pool.submit(ModelRegistry::reloadProviders).get(5, TimeUnit.SECONDS);
+            BlockingDiscoveryModelProvider.release.countDown();
+
+            // The earlier lookup can complete, but must not restore the invalidated provider list
+            // or the evicted SPI model entry.
+            String firstResult = inFlight.get(5, TimeUnit.SECONDS);
+            if (missingModel) {
+                assertTrue(firstResult.contains("Cannot resolve model: \"missing-reload:alpha\""));
+                assertTrue(firstResult.contains("Installed SPI providers: fake-spi, reload-old."));
+            } else {
+                assertEquals("reload-old:alpha", firstResult);
+            }
+            if (waiting != null) {
+                assertEquals("reload-old:beta", waiting.get(5, TimeUnit.SECONDS).getModelName());
+            }
+            assertTrue(ModelRegistry.canResolve("tccl-only:alpha"));
+            assertEquals(
+                    "tccl-tccl-only:alpha",
+                    ModelRegistry.resolve("tccl-only:alpha").getModelName());
+            assertFalse(ModelRegistry.canResolve("reload-old:alpha"));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> ModelRegistry.resolve("reload-old:alpha"));
+            if (waiting != null) {
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> ModelRegistry.resolve("reload-old:beta"));
+            }
+        } finally {
+            BlockingDiscoveryModelProvider.release.countDown();
+            Thread.currentThread().setContextClassLoader(original);
+            pool.shutdownNow();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
+            ModelRegistry.reset();
+        }
+    }
+
+    private static void awaitBlockedProviderDiscovery(Thread waiter, Thread owner) {
+        var threads = ManagementFactory.getThreadMXBean();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            var info = threads.getThreadInfo(waiter.getId(), 32);
+            if (info != null
+                    && info.getThreadState() == Thread.State.BLOCKED
+                    && info.getLockOwnerId() == owner.getId()
+                    && Arrays.stream(info.getStackTrace())
+                            .anyMatch(
+                                    frame ->
+                                            frame.getClassName()
+                                                            .equals(ModelRegistry.class.getName())
+                                                    && frame.getMethodName()
+                                                            .equals("loadServiceProviders"))) {
+                return;
+            }
+            Thread.yield();
+        }
+        fail("second lookup did not block in provider discovery before reload");
+    }
+
+    @Test
     void register_trimmedName_isResolvable() {
         Model m = new StubModel("x");
         ModelRegistry.register("  padded  ", m);
@@ -1310,6 +1447,39 @@ class ModelRegistryTest {
         @Override
         public Model create(String modelId) {
             return new StubModel("spi-" + modelId);
+        }
+    }
+
+    public static final class BlockingDiscoveryModelProvider
+            implements io.agentscope.core.model.spi.ModelProvider {
+        private static CountDownLatch entered;
+        private static CountDownLatch release;
+
+        public BlockingDiscoveryModelProvider() {
+            entered.countDown();
+            try {
+                if (!release.await(15, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("discovery latch not released");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @Override
+        public String providerId() {
+            return "reload-old";
+        }
+
+        @Override
+        public boolean supports(String modelId) {
+            return modelId != null && modelId.startsWith("reload-old:");
+        }
+
+        @Override
+        public Model create(String modelId) {
+            return new StubModel(modelId);
         }
     }
 
