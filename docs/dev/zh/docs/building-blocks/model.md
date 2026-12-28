@@ -397,6 +397,28 @@ model.stream(
 
 实际开发中通常不需要直接调模型，而是通过 `ReActAgent` 调度；要直连模型做轻量调用时，推荐参考 `agentscope-examples/documentation/.../model/ModelRegistryExample.java`。
 
+### 续写被截断的文字
+
+对于继承 `ChatModelBase` 的模型，可以在本次调用中设置 `maxContinuations`。只有提供方报告达到输出长度上限时，才考虑续写。默认值为 `0`，表示关闭。设为 `1` 时，算上首次请求最多调用两次，每次都可能产生费用。
+
+```java
+var options = GenerateOptions.builder().maxContinuations(1).build();
+model.stream(List.of(new UserMessage("List two cities.")), List.of(), options)
+        .flatMapIterable(ChatResponse::getContent)
+        .ofType(TextBlock.class)
+        .map(TextBlock::getText)
+        .doOnNext(System.out::print)
+        .blockLast();
+```
+
+框架会在历史消息末尾追加已有回答和一条要求继续的用户消息。模型仍有可能复述前文。结束原因为 LENGTH、文本长度非零且没有工具调用时可以续写。空白字符也计入长度。混合内容仅用正文构造前缀，不重放思考块。上下文窗口已满也按统一的 LENGTH 处理，追加请求仍可能失败。显式传入 `input`、`messages`、`contents` 时，不会追加请求。
+
+开启续写后，流式调用可以逐段读取文字，最后一帧携带可用的结束原因与累计用量。设置 `stream(false)` 可以一次取得合并后的结果。如果续写时发生模型或传输错误，请先检查截断原因和元数据中的 `continuation_failed`，再使用已收到的内容。结构化输出会先缓冲，确认截断时抛出 `StructuredOutputError`。
+
+模型适配器可以重写 `ChatModelBase.nativePrefix`，仅为续写请求切换地址或添加厂商参数。该方法接收原始对话和累计生成的文本，只应返回新增内容。若模型不支持原生前缀，请调用 `super.nativePrefix(...)` 使用通用提示，不要递归调用 `stream`。
+
+可以运行文档示例模块中的 `AutoContinuationExample`，离线观察两段文字如何拼成一句话。
+
 ### 生成结构化输出
 
 Agent 层提供把模型输出绑定到 Java POJO 的便捷重载，由 `ReActAgent.call(msgs, structuredOutputClass, runtimeContext)` 暴露：

@@ -16,6 +16,7 @@
 
 package io.agentscope.core.model;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
 import io.agentscope.core.formatter.ResponseFormat;
@@ -40,6 +41,7 @@ public class GenerateOptions {
     private final String endpointPath;
     private final String modelName;
     private final Boolean stream;
+    private final Integer maxContinuations;
 
     // Generation parameters
     private final Double temperature;
@@ -73,6 +75,7 @@ public class GenerateOptions {
         this.endpointPath = builder.endpointPath;
         this.modelName = builder.modelName;
         this.stream = builder.stream;
+        this.maxContinuations = builder.maxContinuations;
         this.temperature = builder.temperature;
         this.topP = builder.topP;
         this.maxTokens = builder.maxTokens;
@@ -166,6 +169,16 @@ public class GenerateOptions {
      */
     public Boolean getStream() {
         return stream;
+    }
+
+    /**
+     * Returns the maximum number of additional requests after an output limit.
+     *
+     * @return the continuation limit, or zero when disabled
+     */
+    @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+    public int getMaxContinuations() {
+        return maxContinuations == null ? 0 : maxContinuations;
     }
 
     /**
@@ -473,6 +486,10 @@ public class GenerateOptions {
                 primary.endpointPath != null ? primary.endpointPath : fallback.endpointPath);
         builder.modelName(primary.modelName != null ? primary.modelName : fallback.modelName);
         builder.stream(primary.stream != null ? primary.stream : fallback.stream);
+        builder.maxContinuations =
+                primary.maxContinuations != null
+                        ? primary.maxContinuations
+                        : fallback.maxContinuations;
         builder.temperature(
                 primary.temperature != null ? primary.temperature : fallback.temperature);
         builder.topP(primary.topP != null ? primary.topP : fallback.topP);
@@ -569,6 +586,7 @@ public class GenerateOptions {
         private String endpointPath;
         private String modelName;
         private Boolean stream;
+        private Integer maxContinuations;
 
         // Generation parameters
         private Double temperature;
@@ -647,6 +665,22 @@ public class GenerateOptions {
          */
         public Builder stream(Boolean stream) {
             this.stream = stream;
+            return this;
+        }
+
+        /**
+         * Opt into extra provider requests after text reaches an output-token limit.
+         * Set this on the options passed to ChatModelBase.stream, not provider defaults.
+         *
+         * @param maxContinuations maximum number of follow-ups, zero by default
+         * @return this builder
+         * @throws IllegalArgumentException if the limit is negative
+         */
+        public Builder maxContinuations(int maxContinuations) {
+            if (maxContinuations < 0) {
+                throw new IllegalArgumentException("maxContinuations must be non-negative");
+            }
+            this.maxContinuations = maxContinuations;
             return this;
         }
 

@@ -406,6 +406,28 @@ A `ChatResponse` carries a list of content blocks (`TextBlock`, `ThinkingBlock`,
 
 In practice you usually call models indirectly via `ReActAgent`. For lightweight direct invocation, see `agentscope-examples/documentation/.../model/ModelRegistryExample.java`.
 
+### Continuing truncated text
+
+For a model extending `ChatModelBase`, set `maxContinuations` on the call to allow extra requests when the provider reports an output token limit. The default is `0`. A value of `1` allows at most two requests in total. Each request can incur charges.
+
+```java
+var options = GenerateOptions.builder().maxContinuations(1).build();
+model.stream(List.of(new UserMessage("List two cities.")), List.of(), options)
+        .flatMapIterable(ChatResponse::getContent)
+        .ofType(TextBlock.class)
+        .map(TextBlock::getText)
+        .doOnNext(System.out::print)
+        .blockLast();
+```
+
+The next request adds the partial answer and a user message asking the model to continue. The model may repeat text. A LENGTH stop with non-empty text (including whitespace) and no tool calls qualifies. Only text contributes to the prefix; thinking blocks are not replayed. Context-window exhaustion follows the shared LENGTH mapping, so a follow-up may still fail. Explicit `input`, `messages` or `contents` overrides do not trigger another request.
+
+With continuation enabled, consume text as it arrives. The final stream frame carries the finish reason and summed usage when available. With `stream(false)`, the call returns one merged response. If a follow-up model or transport request fails during text generation, check the truncated finish reason and `continuation_failed` metadata before using the partial answer. Structured output is buffered and raises `StructuredOutputError` on truncation.
+
+Override `ChatModelBase.nativePrefix` to route only follow-ups to a different endpoint or set provider-specific flags. Given the original history and all text so far, return only new deltas. Call `super.nativePrefix(...)` for the generic prompt when unsupported. Do not re-enter `stream`.
+
+Run `AutoContinuationExample` in the documentation examples module to try both segments offline.
+
 ### Generating structured output
 
 The agent layer offers a convenience overload for binding the model output to a Java POJO via `ReActAgent.call(msgs, structuredOutputClass, runtimeContext)`:

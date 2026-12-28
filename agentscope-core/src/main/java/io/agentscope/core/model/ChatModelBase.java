@@ -16,8 +16,11 @@
 
 package io.agentscope.core.model;
 
+import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.tracing.TracerRegistry;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import reactor.core.publisher.Flux;
@@ -95,7 +98,44 @@ public abstract class ChatModelBase implements Model {
                         messages,
                         tools,
                         options,
-                        () -> attachProvenance(doStream(messages, tools, options), options));
+                        () ->
+                                attachProvenance(
+                                        streamWithOptions(messages, tools, options), options));
+    }
+
+    private Flux<ChatResponse> streamWithOptions(
+            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+        if (options == null
+                || options.getMaxContinuations() == 0
+                || (TextContinuation.hasExplicitInput(options)
+                        && !TextContinuation.isStructured(options))) {
+            return doStream(messages, tools, options);
+        }
+        return Flux.defer(() -> new TextContinuation(this, messages, tools, options).stream());
+    }
+
+    /**
+     * Sends one follow-up after a length stop. Providers may use a native prefix,
+     * including a different endpoint or request flags, or call super for a generic turn.
+     * Return only newly generated frames. Do not re-enter stream or mutate shared options.
+     *
+     * @param history original conversation, without synthetic continuation turns
+     * @param partialText all assistant text generated so far
+     * @param tools tools supplied to the original request
+     * @param options original generation settings
+     * @return a single provider request's delta stream
+     */
+    protected Flux<ChatResponse> nativePrefix(
+            List<Msg> history,
+            String partialText,
+            List<ToolSchema> tools,
+            GenerateOptions options) {
+        List<Msg> next = new ArrayList<>(history);
+        next.add(new AssistantMessage(partialText));
+        next.add(
+                new UserMessage(
+                        "Continue from where you stopped without repeating the previous text."));
+        return doStream(next, tools, options);
     }
 
     /**
