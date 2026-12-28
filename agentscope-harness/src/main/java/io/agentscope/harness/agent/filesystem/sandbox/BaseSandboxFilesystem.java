@@ -35,8 +35,12 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -70,6 +74,19 @@ import org.slf4j.LoggerFactory;
 public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem {
 
     private static final Logger log = LoggerFactory.getLogger(BaseSandboxFilesystem.class);
+    private static final int MAX_DIAGNOSTIC_CHARS = 1024;
+
+    // A shared filesystem proxy can serve several sandboxes with identical paths.
+    private record EditTarget(Object sandbox, String path) {}
+
+    // Shared across proxies, with entries only for paths currently being edited.
+    private static final Map<EditTarget, CountDownLatch> ACTIVE_EDITS = new ConcurrentHashMap<>();
+
+    record EditScope(Object sandbox, RuntimeContext context) {}
+
+    EditScope editScope(RuntimeContext context) {
+        return new EditScope(this, context);
+    }
 
     @Override
     public abstract String id();
@@ -98,7 +115,11 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         + " ]; then echo '__NOT_A_DIR__'; "
                         + "else for f in "
                         + escapedPath
-                        + "/*; do "
+                        + "/* "
+                        + escapedPath
+                        + "/.[!.]* "
+                        + escapedPath
+                        + "/..?*; do "
                         + "  if [ -d \"$f\" ]; then "
                         + "    mtime=$(stat -c '%Y' \"$f\" 2>/dev/null || echo 0); "
                         + "    printf 'DIR:%s\\t%s\\n' \"$f\" \"$mtime\"; "
@@ -110,7 +131,7 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                         + "done; fi";
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
-        if (!result.isSuccess()) {
+        if (!result.isSuccess() || result.truncated()) {
             return LsResult.fail(executeFailureMessage(result, "listing", path));
         }
         String output = result.output() != null ? result.output().strip() : "";
@@ -154,13 +175,14 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         if (!"text".equals(fileType)) {
             String cmd = "base64 " + escapedPath + " 2>/dev/null";
             ExecuteResponse result = execute(runtimeContext, cmd, null);
-            if (!result.isSuccess()) {
+            if (!result.isSuccess() || result.truncated()) {
                 // Positive exit codes other than 124 (the timeout(1) convention — the command
                 // did not complete) mean the command ran and base64 could not read the file;
                 // stderr is discarded, so report the designed file_not_found signal instead of
                 // an empty error.
                 boolean commandRanAndFailedToRead =
-                        result.exitCode() != null
+                        !result.truncated()
+                                && result.exitCode() != null
                                 && result.exitCode() > 0
                                 && result.exitCode() != 124;
                 return commandRanAndFailedToRead
@@ -174,37 +196,78 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
             return ReadResult.success(new FileData(encoded, "base64"));
         }
 
-        int startLine = offset + 1;
-        int endLine = limit > 0 ? offset + limit : Integer.MAX_VALUE;
+        // BusyBox sed uses signed 32-bit line addresses even when Java computes a wider range.
+        if (offset == Integer.MAX_VALUE) {
+            return ReadResult.fail("Line offset exceeds the supported sandbox range");
+        }
+        int startLine = Math.max(0, offset) + 1;
+        int endLine =
+                limit > 0
+                        ? (int) Math.min((long) Math.max(0, offset) + limit, Integer.MAX_VALUE)
+                        : Integer.MAX_VALUE;
+        // As with search, a non-JSON header protects content from provider response decoders.
+        // Only the per-command completion frame carries state; file text is never a sentinel.
+        String tag = "{agentscope-read-" + UUID.randomUUID() + "}";
+        String quotedTag = FilesystemUtils.shellQuote(tag);
         String cmd =
-                "if [ ! -f "
+                "{ printf '%s\\n' "
+                        + quotedTag
+                        + "; file="
                         + escapedPath
-                        + " ]; then echo '__NOT_FOUND__'; "
-                        + "elif [ ! -s "
-                        + escapedPath
-                        + " ]; then echo '__EMPTY__'; "
-                        + "else sed -n '"
+                        + "; if [ ! -f \"$file\" ]; then "
+                        + "if [ -e \"$file\" ] || [ -L \"$file\" ]; then "
+                        + "printf 'not a regular file'; __state=D; __rc=1; "
+                        + "else __state=M; __rc=0; fi; "
+                        + "elif [ ! -s \"$file\" ]; then __state=E; __rc=0; "
+                        + "else __state=D; sed -n '"
                         + startLine
                         + ","
                         + endLine
-                        + "p' "
-                        + escapedPath
-                        + "; fi";
+                        + "p' \"$file\"; __rc=$?; fi; printf '\\n%s%s:%s\\n' "
+                        + quotedTag
+                        + " \"$__state\" \"$__rc\"; } 2>&1";
 
         ExecuteResponse result = execute(runtimeContext, cmd, null);
-        if (!result.isSuccess()) {
+        if (!result.isSuccess() || result.truncated()) {
             return ReadResult.fail(executeFailureMessage(result, "reading", filePath));
         }
+        // Let printf's status describe frame delivery, so truncation survives a failed sed.
+        // The framed status remains authoritative when a text transport drops the exit code.
         String output = result.output() != null ? result.output() : "";
-
-        if (output.strip().equals("__NOT_FOUND__")) {
-            return ReadResult.fail("File '" + filePath + "': file_not_found");
+        String header = tag + "\n";
+        String footer = "\n" + tag;
+        int end = output.lastIndexOf(footer);
+        String incomplete = "Sandbox could not complete reading '" + filePath + "'";
+        if (!output.startsWith(header) || end < header.length()) {
+            return ReadResult.fail(incomplete);
         }
-        if (output.strip().equals("__EMPTY__")) {
+        String completion = output.substring(end + footer.length()).stripTrailing();
+        if (completion.length() < 3 || completion.charAt(1) != ':') {
+            return ReadResult.fail(incomplete);
+        }
+        int status;
+        try {
+            status = Integer.parseInt(completion.substring(2));
+        } catch (NumberFormatException ignored) {
+            return ReadResult.fail(incomplete);
+        }
+        output = output.substring(header.length(), end);
+        if (status != 0) {
+            return ReadResult.fail(
+                    executeFailureMessage(
+                            new ExecuteResponse(output, status, false), "reading", filePath));
+        }
+        char state = completion.charAt(0);
+        if (state == 'M' && output.isEmpty()) {
+            return ReadResult.notFound(filePath);
+        }
+        if (state == 'E' && output.isEmpty()) {
             return ReadResult.success(
                     new FileData("System reminder: File exists but has empty contents", "utf-8"));
         }
-
+        if (state != 'D') {
+            return ReadResult.fail(incomplete);
+        }
         if (output.endsWith("\n")) {
             output = output.substring(0, output.length() - 1);
         }
@@ -290,8 +353,22 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 result({"error": "string_not_found"})
                 sys.exit(0)
             try:
-                with open(target, "rb") as f:
-                    text = f.read().decode("utf-8")
+                # Replace the symlink target, preserving the link itself.
+                real = os.path.realpath(target)
+                # Hold the descriptor through os.replace, until this process exits.
+                # A waiter may have opened the old inode before the preceding rename.
+                while True:
+                    locked = open(real, "r+b" if os.access(real, os.W_OK) else "rb")
+                    try:
+                        import fcntl
+                        fcntl.flock(locked, fcntl.LOCK_EX)
+                    except (ImportError, OSError) as e:
+                        result({"error": "lock_failed", "detail": str(e)})
+                        sys.exit(0)
+                    if os.path.samefile(locked.fileno(), real):
+                        break
+                    locked.close()
+                text = locked.read().decode("utf-8")
             except Exception as e:
                 result({"error": "read_failed", "detail": str(e)})
                 sys.exit(0)
@@ -314,14 +391,11 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                 sys.exit(0)
             out = text.replace(old, new) if replace_all else text.replace(old, new, 1)
             out_bytes = out.encode("utf-8")
-            # realpath so os.replace writes through symlinks (replacing the link
-            # itself would break workspace symlinks) and stays on target's mount.
             # uuid4 keeps the temp name unique per edit even when concurrent edits
             # share a long-lived shell process (os.getpid() would not be unique).
             # A hard process kill before os.replace can leave this uniquely named sibling
             # behind; it is visible in directory listings and can enter a workspace snapshot.
             # Do not sweep by age here: a slow concurrent edit could still own such a file.
-            real = os.path.realpath(target)
             tmp_out = real + ".agentscope-edit-tmp-" + uuid.uuid4().hex
             try:
                 # Failure here (including a read-only directory that forbids creating
@@ -394,6 +468,10 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
      * rejected with a diagnostic instead of being transferred: {@code old}/{@code new} are edit
      * fragments, so an oversized request is a sign it should be split into several edits.
      *
+     * <p>Edits through proxies sharing a sandbox object serialize by path within the JVM,
+     * including transfer fallback. Native edits also use an advisory file lock across
+     * processes. If locking fails, the edit fails without an unlocked upload.
+     *
      * <p>Contract: the edit is performed through the resolved target ({@code realpath}), so
      * editing a symlink writes through to the file it points at and the symlink itself is
      * preserved. The native path writes only via a same-directory temp file + atomic rename,
@@ -437,6 +515,34 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                             + " KiB). Split the edit into smaller pieces.");
         }
 
+        // A transfer fallback spans multiple calls, so keep the slot until upload completes.
+        EditScope scope = editScope(runtimeContext);
+        EditTarget target = new EditTarget(scope.sandbox(), filePath);
+        CountDownLatch done = new CountDownLatch(1);
+        CountDownLatch pending;
+        while ((pending = ACTIVE_EDITS.putIfAbsent(target, done)) != null) {
+            try {
+                pending.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return EditResult.fail("Interrupted waiting to edit '" + filePath + "'");
+            }
+        }
+        try {
+            return executeEdit(scope.context(), filePath, oldString, newString, replaceAll, cmd);
+        } finally {
+            ACTIVE_EDITS.remove(target);
+            done.countDown();
+        }
+    }
+
+    private EditResult executeEdit(
+            RuntimeContext runtimeContext,
+            String filePath,
+            String oldString,
+            String newString,
+            boolean replaceAll,
+            String cmd) {
         ExecuteResponse execResult;
         try {
             execResult = execute(runtimeContext, cmd, null);
@@ -554,6 +660,9 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
                             + "' appears multiple times. Use replaceAll=true to replace all"
                             + " occurrences.");
         }
+        if ("lock_failed".equals(error)) {
+            return EditResult.fail("Error locking file '" + filePath + "': " + parsed.detail());
+        }
         if ("string_not_found".equals(error)) {
             return EditResult.fail("Error: String not found in file: '" + oldString + "'");
         }
@@ -645,30 +754,44 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
         String searchPath = FilesystemUtils.shellQuote(path != null ? path : ".");
-        String grepOpts = "-rHnF";
-        String globPattern = "";
-        if (glob != null && !glob.isBlank()) {
-            globPattern = "--include=" + FilesystemUtils.shellQuote(stripRecursivePrefix(glob));
-        }
         String patternEscaped = FilesystemUtils.shellQuote(pattern);
+        String cmd;
+        if (glob != null && !glob.isBlank()) {
+            // BusyBox grep has no --include. Let find filter names and batch exact file arguments.
+            // Keep search text out of find's -exec template, where {} and ; have meaning.
+            // -H follows a symlink search root without following links discovered below it.
+            // BusyBox find can ignore a non-final batch's failure. Stream matches on fd 3,
+            // leaving the substitution to collect only the batches' failure flags.
+            String grepBatch =
+                    "grep -HnF -e \"$__agentscope_grep_pattern\" -- \"$@\" >&3; "
+                            + "__ec=$?; if [ \"$__ec\" -gt 1 ]; then printf F; exit \"$__ec\"; fi";
+            cmd =
+                    "__agentscope_grep_pattern="
+                            + patternEscaped
+                            + "; export __agentscope_grep_pattern; { __failed=$(find -H "
+                            + searchPath
+                            + " -type f -name "
+                            + FilesystemUtils.shellQuote(stripRecursivePrefix(glob))
+                            + " -exec sh -c "
+                            + FilesystemUtils.shellQuote(grepBatch)
+                            + " _ {} +); __ec=$?; "
+                            + "if [ \"$__ec\" -eq 0 ] && [ -n \"$__failed\" ]; then __ec=2; fi; "
+                            + "exit \"$__ec\"; } 3>&1";
+        } else {
+            cmd =
+                    "grep -rHnF -e "
+                            + patternEscaped
+                            + " -- "
+                            + searchPath
+                            + "; __ec=$?; if [ \"$__ec\" -gt 1 ]; then exit \"$__ec\"; fi";
+        }
 
-        String cmd =
-                "grep "
-                        + grepOpts
-                        + " "
-                        + globPattern
-                        + " -e "
-                        + patternEscaped
-                        + " "
-                        + searchPath
-                        + " 2>/dev/null || true";
-
-        ExecuteResponse result = execute(runtimeContext, cmd, null);
-        if (!result.isSuccess()) {
+        ExecuteResponse result = executeSearch(runtimeContext, cmd);
+        if (!result.isSuccess() || result.truncated()) {
             return GrepResult.fail(
                     executeFailureMessage(result, "searching", path != null ? path : "."));
         }
-        String output = result.output() != null ? result.output().strip() : "";
+        String output = result.output();
 
         if (output.isEmpty()) {
             return GrepResult.success(List.of());
@@ -694,23 +817,25 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
         String escapedPath = FilesystemUtils.shellQuote(path != null ? path : "/");
         String escapedPattern = FilesystemUtils.shellQuote(stripRecursivePrefix(pattern));
 
+        // Stream records from find in batches; its exit status remains the search status.
+        String statBatch =
+                "for f do meta=$(stat -c '%s\t%Y' \"$f\" 2>/dev/null) || meta='0\t0'; "
+                        + "printf 'FILE:%s\\t%s\\n' \"$f\" \"$meta\"; done";
         String cmd =
                 "find "
                         + escapedPath
                         + " -type f -name "
                         + escapedPattern
-                        + " 2>/dev/null | sort | while IFS= read -r f; do "
-                        + "  size=$(stat -c '%s' \"$f\" 2>/dev/null || echo 0); "
-                        + "  mtime=$(stat -c '%Y' \"$f\" 2>/dev/null || echo 0); "
-                        + "  printf '%s\\t%s\\t%s\\n' \"$f\" \"$size\" \"$mtime\"; "
-                        + "done";
+                        + " -exec sh -c "
+                        + FilesystemUtils.shellQuote(statBatch)
+                        + " _ {} +";
 
-        ExecuteResponse result = execute(runtimeContext, cmd, null);
-        if (!result.isSuccess()) {
+        ExecuteResponse result = executeSearch(runtimeContext, cmd);
+        if (!result.isSuccess() || result.truncated()) {
             return GlobResult.fail(
                     executeFailureMessage(result, "globbing", path != null ? path : "/"));
         }
-        String output = result.output() != null ? result.output().strip() : "";
+        String output = result.output();
 
         if (output.isEmpty()) {
             return GlobResult.success(List.of());
@@ -718,21 +843,56 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
 
         List<FileInfo> entries = new ArrayList<>();
         for (String line : output.split("\n")) {
-            if (line.isBlank()) {
+            if (!line.startsWith("FILE:")) {
                 continue;
             }
-            String[] parts = line.split("\t", 3);
+            String[] parts = line.substring(5).split("\t", 3);
             if (parts.length >= 3) {
-                String filePath = parts[0].trim();
                 long size = parseLongSafe(parts[1]);
                 long mtimeMs = parseEpochSeconds(parts[2]);
-                entries.add(FileInfo.ofFile(filePath, size, mtimeMs));
-            } else {
-                entries.add(FileInfo.ofFile(line.trim(), 0, ""));
+                entries.add(FileInfo.ofFile(parts[0], size, mtimeMs));
             }
         }
 
+        entries.sort(Comparator.comparing(FileInfo::path));
         return GlobResult.success(entries);
+    }
+
+    private ExecuteResponse executeSearch(RuntimeContext runtimeContext, String command) {
+        // Make the status explicit for transports that return only text. Merge diagnostics
+        // before the footer, and let printf's exit status describe delivery of the frame so
+        // backends still report truncation even when the search itself failed.
+        // The non-JSON header also prevents text transports from mistaking a JSON match for
+        // an execution response.
+        String tag = "{agentscope-search-" + UUID.randomUUID() + "}";
+        String quotedTag = FilesystemUtils.shellQuote(tag);
+        String framedCommand =
+                "{ printf '%s\\n' "
+                        + quotedTag
+                        + "; (\n"
+                        + command
+                        + "\n); __rc=$?; printf '\\n%s%s\\n' "
+                        + quotedTag
+                        + " \"$__rc\"; } 2>&1";
+        ExecuteResponse result = execute(runtimeContext, framedCommand, null);
+        if (!result.isSuccess() || result.truncated()) {
+            return result;
+        }
+        String output = result.output() != null ? result.output() : "";
+        String header = tag + "\n";
+        String footer = "\n" + tag;
+        int end = output.lastIndexOf(footer);
+        if (output.startsWith(header) && end >= header.length()) {
+            try {
+                int status =
+                        Integer.parseInt(output.substring(end + footer.length()).stripTrailing());
+                return new ExecuteResponse(output.substring(header.length(), end), status, false);
+            } catch (NumberFormatException ignored) {
+                // A cut-off or malformed footer is not a completed search.
+            }
+        }
+        return new ExecuteResponse(
+                "sandbox command did not return a completion status", null, false);
     }
 
     @Override
@@ -782,11 +942,30 @@ public abstract class BaseSandboxFilesystem implements AbstractSandboxFilesystem
      */
     private static String executeFailureMessage(
             ExecuteResponse result, String operation, String target) {
-        String detail =
-                result.output() != null && !result.output().isBlank()
-                        ? result.output()
-                        : "exit code " + result.exitCode();
-        return "Error " + operation + " '" + target + "': " + detail;
+        String prefix = "Error " + operation + " '" + target + "': ";
+        if (result.truncated()) {
+            prefix += "sandbox output was truncated";
+            if (result.isSuccess()) {
+                return prefix;
+            }
+            prefix += "; ";
+        }
+        String detail = result.output();
+        if (detail == null || detail.isBlank()) {
+            return prefix + "exit code " + result.exitCode();
+        }
+        if (detail.length() > MAX_DIAGNOSTIC_CHARS) {
+            // File commands can emit partial data before or after a diagnostic on stderr.
+            int half = MAX_DIAGNOSTIC_CHARS / 2;
+            return prefix
+                    + "exit code "
+                    + result.exitCode()
+                    + ": "
+                    + detail.substring(0, half)
+                    + "\n...\n"
+                    + detail.substring(detail.length() - half);
+        }
+        return prefix + detail;
     }
 
     /**

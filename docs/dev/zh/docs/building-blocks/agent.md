@@ -687,6 +687,9 @@ ReActAgent.builder()
 |---|---|
 | `enableMetaTool(true)` | 注册 `list_tools` / `activate_group` 元工具，让 LLM 能发现和切换工具组 |
 | `enableTaskList()` | 注册任务列表工具，让 LLM 拆解复杂任务为步骤并逐步完成 |
+| `maxIncompleteTaskContinuations(int)` | 可选的未完成任务续跑上限：当模型在仍有未完成待办时仅输出文本提前停止，限制单次调用内的自动续跑提醒次数（默认 `0` 关闭） |
+
+在启用 `enableTaskList(true)`（或工具箱已注册 `todo_write` 工具）并配置 `maxIncompleteTaskContinuations(n)`（`n > 0`）后，若模型在本轮已真实执行过工具、当前回合允许调用工具，且任务列表中同时存在 `pending` 与 `in_progress`/`completed` 项却仅输出文本停机，`ReActAgent` 会注入一条合成提醒并推进下一轮推理。未穿插真实工具执行的连续提醒固定上限为 `1`，中断、拒答、结构化输出及到达 `maxIters` 时不会触发。需要在保留未完成待办的前提下合法提前结束本轮的自定义中间件或工具，可调用 `ReActAgent.suppressIncompleteTaskContinuation(ctx)` 抑制本轮剩余阶段的自动续跑。`HarnessAgent.Builder`（含 `Builder.fromAgent(...)`）会将该配置透传至内部 `ReActAgent`，自动构建的子 Agent 默认保持 `0`。
 
 ## 延伸阅读
 

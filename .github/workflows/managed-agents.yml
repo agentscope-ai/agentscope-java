@@ -1,0 +1,56 @@
+name: Managed Agents and Personal Agent
+on:
+  push:
+    paths:
+      - 'agentscope-examples/managed-agents/**'
+      - 'agentscope-examples/personal-agent/**'
+      - 'agentscope-examples/pom.xml'
+      - '.github/workflows/managed-agents.yml'
+  pull_request:
+    paths:
+      - 'agentscope-examples/managed-agents/**'
+      - 'agentscope-examples/personal-agent/**'
+      - 'agentscope-examples/pom.xml'
+      - '.github/workflows/managed-agents.yml'
+permissions:
+  contents: read
+jobs:
+  platform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agentscope-examples/managed-agents
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: agentscope-examples/managed-agents/control-plane/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm install -g pnpm@11.22.0
+      - run: make install
+      - run: make clients control-plane
+      - run: mvn -B -ntp -T1C -f ../../pom.xml -pl :personal-agent-local -am package -DskipTests -Dmaven.javadoc.skip=true
+      - run: pnpm --dir ../personal-agent run test:local
+      - run: python3 build-support/check-renaming.py
+      - run: python3 -m unittest discover -s build-support
+      - run: |
+          cd control-plane/sdk/python
+          python3 -m pip install '.[dev,openclaw]'
+          python3 -m pytest -q
+      - run: cd control-plane/sdk/dsh && npm ci && npm run build && npm test
+      - run: make test
+      - run: python3 tools/managed-sdk.py record && python3 tools/managed-sdk.py built
+      - run: cd control-plane/console && npx playwright install --with-deps chromium && npx playwright test managed-chat chat-lifecycle agent-service

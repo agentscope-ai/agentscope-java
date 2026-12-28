@@ -39,7 +39,6 @@ import java.nio.CharBuffer;
 import java.nio.charset.CharsetEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.time.LocalDate;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
@@ -299,9 +298,12 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                                 "session_state",
                                 HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
                                 false,
-                                buildSessionStateSection(rc)),
+                                buildTurnDateSection(rc)),
                         new ContextItem("memory", "workspace:MEMORY.md", memoryContent),
-                        new ContextItem("knowledge", "workspace:knowledge", knowledgeBlock),
+                        new ContextItem(
+                                "knowledge",
+                                HarnessContextBuilder.KNOWLEDGE_SOURCE_ID,
+                                knowledgeBlock),
                         new ContextItem(
                                 "additional", "workspace:additional-files", additionalBlock)));
     }
@@ -598,21 +600,10 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                 && detectLocalUpper(fs) == null;
     }
 
-    /**
-     * Per-call session facts. The context compiler renders them in the leading system message;
-     * ordinary runtime data retains its existing data channel.
-     */
-    private String buildSessionStateSection(RuntimeContext rc) {
-        LocalDate resolved = MessageDates.resolveTurnDate(rc);
-        String today = MessageDates.formatDate(resolved);
-        StringBuilder sb = new StringBuilder();
-        if (rc != null && rc.getSessionId() != null) {
-            sb.append("AgentStateStore session id: ").append(rc.getSessionId()).append('\n');
-        }
-        sb.append("Today's date: ")
-                .append(today)
-                .append(" (resolved at the start of this conversation turn)\n");
-        return sb.toString();
+    /** Keep the store key in RuntimeContext so it cannot split the model's shared prefix. */
+    private static String buildTurnDateSection(RuntimeContext rc) {
+        String today = MessageDates.formatDate(MessageDates.resolveTurnDate(rc));
+        return "Today's date: " + today + " (resolved at the start of this conversation turn)\n";
     }
 
     private static String indentByTwo(String text) {

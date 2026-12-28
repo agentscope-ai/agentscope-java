@@ -187,7 +187,7 @@ RouterFunction<ServerResponse> sessionRoutes(
 }
 ```
 
-路由路径由应用指定。只提供 API 的实例无需调用 `runtime.start()`。另一个执行实例连接同一持久后端，启动 Runtime 并运行 Agent。两个实例共享数据库即可读取持久事件。跨进程显示实时预览还需要[配置共享的 LiveEvents 传输](/dev/zh/docs/durable/deployment/sse-and-mq#分离部署的实时预览传输)。WebFlux 接入和执行实例的部署方式见 [Managed Agents](/dev/zh/docs/durable/applications/managed-agents)。
+路由路径由应用指定。只提供 API 的实例无需调用 `runtime.start()`。另一个执行实例连接同一持久后端，启动 Runtime 并运行 Agent。两个实例共享数据库即可读取持久事件。跨进程显示实时预览还需要[配置共享的 LiveEvents 传输](/dev/zh/docs/durable/deployment/sse-and-mq#分离部署的实时预览传输)。WebFlux 接入和执行实例的部署方式见 [用 Durable SDK 自建会话服务](/dev/zh/docs/durable/applications/managed-agents/custom-service)。
 
 </Accordion>
 

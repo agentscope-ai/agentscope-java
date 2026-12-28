@@ -45,6 +45,16 @@ class TaskToolTest {
     private final TaskTool tool = new TaskTool(repository);
 
     @Test
+    void invalidTaskStatusIsAnErrorBeforeRepositoryAccess() {
+        TaskRepository repository = mock(TaskRepository.class);
+        TaskTool tool = new TaskTool(repository);
+        assertTrue(
+                assertText(tool.taskList(RuntimeContext.empty(), "runnning"), ToolResultState.ERROR)
+                        .contains("status: invalid_request"));
+        verifyNoInteractions(repository);
+    }
+
+    @Test
     void readsFullPartialResultAndMarksDelivered() {
         String source =
                 "status: max_iterations\ngenerate_reason: MAX_ITERATIONS\nnote: partial\nreply:\n"

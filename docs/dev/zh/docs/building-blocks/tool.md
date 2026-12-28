@@ -124,6 +124,8 @@ toolkit.registerTool(new SimpleTools());
 | `dangerousFiles` / `dangerousDirectories` | `String[]` | 追加自定义危险路径列表 |
 | `converter` | `Class<? extends ToolResultConverter>` | 自定义返回值到 `ToolResultBlock` 的转换器 |
 
+[CodingAgent 示例](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/agents/agentscope-codingagent/README_zh.md) 通过 `@Tool` 注册了自定义工具 `fetch_url`，默认使用 HTTP 抓取网页。要渲染依赖 JavaScript 的公开网页，请在启动示例前将 `CODING_MOLI_PATH` 设为 Moli 可执行文件的绝对路径。Moli 在会话沙箱外的应用主机上运行。
+
 ### 自定义 Tool（继承 `ToolBase`）
 
 需要自定义权限策略、外部执行或更复杂的 schema 时，继承 `ToolBase`：
@@ -491,6 +493,12 @@ ReActAgent agent =
 ```
 
 多次调用 `skillRepository(...)` 按调用顺序追加（低 → 高优先级），同名 skill 后者覆盖前者；如需替换整批，调用 `skillRepositories(List<AgentSkillRepository>)`。
+
+如果使用 `DynamicSkillMiddleware.toolOnly(...)` 通过加载器按需读取资源，请将所有仓库按优先级从低到高传给这一个中间件。Agent 构建时会拒绝第二个参与生成提示词的动态技能中间件，包括由 `skillRepository(...)` 自动安装的中间件。
+
+在 `toolOnly` 模式下，请让 `load_skill_through_path` 在本地执行且不加入工具组。首次生成提示词时，中间件会拒绝预设了 `skillId` 或 `path` 的加载器，因为预设值会覆盖模型的选择。可用 `toolkit.hasToolPresetParameter(toolName, parameterName)` 检查参数是否已预设，无需读取参数值。
+
+在 `toolOnly` 模式下，每次调用的 `ToolRequestConfig` 也必须保留本地加载器。使用 `EXTERNAL_ONLY` 或传入名为 `load_skill_through_path` 的外部工具时，本次调用会在读取仓库或调用模型前失败。要同时使用技能和外部工具，请选择 `MERGE_EXTERNAL_PRIORITY` 并为外部工具使用不同的名称。后续调用仍可使用本地加载器。
 
 参考实现：`agentscope-examples/documentation/.../skill/AgentSkillExample.java`、`skill/SkillWithToolGroupExample.java`。
 

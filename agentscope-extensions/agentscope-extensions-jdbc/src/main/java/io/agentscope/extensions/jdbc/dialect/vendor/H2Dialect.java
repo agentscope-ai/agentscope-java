@@ -38,6 +38,26 @@ public class H2Dialect extends AbstractJdbcDialect {
     // ------------------------------------------------------------------
 
     @Override
+    public String storeBatchKeyParameter() {
+        return "CAST(? AS VARCHAR)";
+    }
+
+    @Override
+    public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
+        return new BoundSql(
+                "SELECT item_key FROM "
+                        + storeTableName()
+                        + " WHERE namespace_path = ? AND item_key LIKE ? ESCAPE '"
+                        + storeLikeEscapeChar()
+                        + "' AND INSTR(item_key, ?) = 1 ORDER BY item_key LIMIT ? OFFSET ?",
+                namespacePath,
+                likePattern(keyPrefix),
+                keyPrefix,
+                limit,
+                offset);
+    }
+
+    @Override
     public List<String> storeCreateTableDdls() {
         return List.of(
                 "CREATE TABLE IF NOT EXISTS "
