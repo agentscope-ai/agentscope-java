@@ -77,9 +77,9 @@ class OpenAITextEmbeddingLifecycleTest {
 
     private void createModel(ExecutionConfig executionConfig) {
         Embedding embedding = mock(Embedding.class);
-        when(embedding.embedding()).thenReturn(List.of(0.1f, 0.2f, 0.3f));
+        when(embedding.embeddingOrThrow()).thenReturn(List.of(0.1f, 0.2f, 0.3f));
         response = mock(CreateEmbeddingResponse.class);
-        when(response.data()).thenReturn(List.of(embedding));
+        when(response.dataOrThrow()).thenReturn(List.of(embedding));
         when(clientBuilder.build()).thenReturn(client);
         when(client.embeddings()).thenReturn(embeddings);
         when(embeddings.create(any(EmbeddingCreateParams.class))).thenReturn(response);

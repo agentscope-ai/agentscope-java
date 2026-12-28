@@ -1,0 +1,8 @@
+spring:
+  application:
+    name: agentscope-durable-example-super-agent
+  main:
+    banner-mode: "off"
+logging:
+  level:
+    root: WARN

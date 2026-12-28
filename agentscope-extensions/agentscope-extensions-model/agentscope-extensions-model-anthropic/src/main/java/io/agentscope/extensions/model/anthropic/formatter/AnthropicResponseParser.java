@@ -19,6 +19,7 @@ import com.anthropic.core.JsonValue;
 import com.anthropic.core.ObjectMappers;
 import com.anthropic.models.messages.Message;
 import com.anthropic.models.messages.RawMessageStreamEvent;
+import com.anthropic.models.messages.StopReason;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
@@ -53,17 +54,27 @@ public class AnthropicResponseParser {
      */
     public static ChatResponse parseMessage(Message message, Instant startTime) {
         List<ContentBlock> contentBlocks = new ArrayList<>();
+        List<Map<String, Object>> citations = new ArrayList<>();
 
         // Process content blocks
         for (int index = 0; index < message.content().size(); index++) {
-            final int blockIndex = index;
+            long blockIndex = index;
             var block = message.content().get(index);
             // Text block
             block.text()
                     .ifPresent(
-                            textBlock ->
-                                    contentBlocks.add(
-                                            TextBlock.builder().text(textBlock.text()).build()));
+                            textBlock -> {
+                                textBlock
+                                        .citations()
+                                        .ifPresent(
+                                                providerCitations ->
+                                                        citations.addAll(
+                                                                AnthropicCitationConverter.convert(
+                                                                        providerCitations,
+                                                                        blockIndex)));
+                                contentBlocks.add(
+                                        TextBlock.builder().text(textBlock.text()).build());
+                            });
 
             // Tool use block
             block.toolUse()
@@ -147,11 +158,17 @@ public class AnthropicResponseParser {
                         .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0)
                         .build();
 
-        return ChatResponse.builder()
-                .id(resolveMessageId(message))
-                .content(contentBlocks)
-                .usage(usage)
-                .build();
+        ChatResponse.Builder response =
+                ChatResponse.builder()
+                        .id(resolveMessageId(message))
+                        .content(contentBlocks)
+                        .usage(usage)
+                        .finishReason(message.stopReason().map(StopReason::asString).orElse(null));
+        if (!citations.isEmpty()) {
+            response.metadata(
+                    Map.of(AnthropicCitationConverter.MD_CITATIONS, List.copyOf(citations)));
+        }
+        return response.build();
     }
 
     /**
@@ -196,6 +213,8 @@ public class AnthropicResponseParser {
         List<ContentBlock> contentBlocks = new ArrayList<>();
         ChatUsage usage = null;
         String messageId = null;
+        String finishReason = null;
+        Map<String, Object> metadata = null;
 
         // Message start - record prompt usage (input tokens and cache read/creation tokens) so
         // the final usage emitted on message_delta can include it
@@ -225,6 +244,15 @@ public class AnthropicResponseParser {
                             textDelta ->
                                     contentBlocks.add(
                                             TextBlock.builder().text(textDelta.text()).build()));
+
+            deltaEvent
+                    .delta()
+                    .citations()
+                    .flatMap(
+                            citationsDelta ->
+                                    AnthropicCitationConverter.convert(
+                                            citationsDelta.citation(), deltaEvent.index()))
+                    .ifPresent(streamState.citations::add);
 
             deltaEvent
                     .delta()
@@ -369,6 +397,12 @@ public class AnthropicResponseParser {
         // Message delta - final usage information; combine the cumulative output tokens with
         // the prompt usage captured on message_start
         if (event.isMessageDelta()) {
+            finishReason =
+                    event.asMessageDelta()
+                            .delta()
+                            .stopReason()
+                            .map(StopReason::asString)
+                            .orElse(null);
             var deltaUsage = event.asMessageDelta().usage();
             long cacheReadTokens =
                     deltaUsage.cacheReadInputTokens().orElse((long) streamState.cachedTokens);
@@ -394,15 +428,28 @@ public class AnthropicResponseParser {
                             .reasoningTokens((int) reasoningTokens)
                             .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0)
                             .build();
+            if (!streamState.citations.isEmpty()) {
+                metadata =
+                        Map.of(
+                                AnthropicCitationConverter.MD_CITATIONS,
+                                List.copyOf(streamState.citations));
+            }
         }
 
-        return ChatResponse.builder().id(messageId).content(contentBlocks).usage(usage).build();
+        return ChatResponse.builder()
+                .id(messageId)
+                .content(contentBlocks)
+                .usage(usage)
+                .metadata(metadata)
+                .finishReason(finishReason)
+                .build();
     }
 
     private static final class StreamState {
 
         // Flux.defer creates one state per subscriber; upstream signals are serialized.
         private final Map<Long, ThinkingState> thinkingByIndex = new HashMap<>();
+        private final List<Map<String, Object>> citations = new ArrayList<>();
         private int inputTokens;
         private int cachedTokens;
         private int cacheCreationTokens;

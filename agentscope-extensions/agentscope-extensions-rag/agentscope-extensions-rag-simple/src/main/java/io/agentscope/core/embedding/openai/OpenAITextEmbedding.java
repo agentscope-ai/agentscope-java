@@ -147,24 +147,24 @@ public class OpenAITextEmbedding implements EmbeddingModel, AutoCloseable {
                                         CreateEmbeddingResponse result =
                                                 client.embeddings().create(createParams);
 
-                                        if (result == null || result.data() == null) {
+                                        List<Embedding> embeddings =
+                                                result == null ? null : result.dataOrThrow();
+                                        if (embeddings == null) {
                                             throw new EmbeddingException(
                                                     "Empty response from OpenAI embedding API",
                                                     modelName,
                                                     "openai");
                                         }
 
-                                        List<Embedding> embeddings = result.data();
-                                        if (embeddings == null
-                                                || embeddings.isEmpty()
-                                                || embeddings.get(0) == null) {
+                                        if (embeddings.isEmpty() || embeddings.get(0) == null) {
                                             throw new EmbeddingException(
                                                     "No embedding data in response",
                                                     modelName,
                                                     "openai");
                                         }
 
-                                        List<Float> embeddingValues = embeddings.get(0).embedding();
+                                        List<Float> embeddingValues =
+                                                embeddings.get(0).embeddingOrThrow();
                                         if (embeddingValues == null || embeddingValues.isEmpty()) {
                                             throw new EmbeddingException(
                                                     "Empty embedding vector in response",
@@ -269,12 +269,12 @@ public class OpenAITextEmbedding implements EmbeddingModel, AutoCloseable {
      * @return usage information, or null when the provider does not report usage
      */
     private static EmbeddingUsage extractUsage(CreateEmbeddingResponse result, Instant startTime) {
-        if (result == null || result.usage() == null) {
+        if (result == null || result.usage().isEmpty()) {
             return null;
         }
-        CreateEmbeddingResponse.Usage usage = result.usage();
-        Optional<Long> promptTokens = usage._promptTokens().asKnown();
-        Optional<Long> totalTokens = usage._totalTokens().asKnown();
+        CreateEmbeddingResponse.Usage usage = result.usage().get();
+        Optional<Long> promptTokens = usage.promptTokens();
+        Optional<Long> totalTokens = usage.totalTokens();
         if (promptTokens.isEmpty() || totalTokens.isEmpty()) {
             return null;
         }

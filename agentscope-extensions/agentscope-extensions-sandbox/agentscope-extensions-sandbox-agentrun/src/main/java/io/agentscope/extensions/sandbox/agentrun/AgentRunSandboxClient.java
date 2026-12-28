@@ -18,13 +18,18 @@ package io.agentscope.extensions.sandbox.agentrun;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxClient;
+import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxState;
+import io.agentscope.harness.agent.sandbox.WorkspaceMountSupport;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.json.HarnessSandboxJacksonModule;
+import io.agentscope.harness.agent.sandbox.snapshot.RemoteSandboxSnapshot;
+import io.agentscope.harness.agent.sandbox.snapshot.RemoteSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Objects;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -70,19 +75,27 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
 
         String sessionId = UUID.randomUUID().toString();
         String sandboxId = deriveSandboxId(sessionId);
+        String workspaceRoot = resolveWorkspaceRoot(workspaceSpec, merged.getWorkspaceRoot());
+
+        WorkspaceSpec effectiveSpec =
+                workspaceSpec != null ? workspaceSpec.copy() : new WorkspaceSpec();
+        effectiveSpec.setRoot(workspaceRoot);
 
         AgentRunSandboxState state = new AgentRunSandboxState();
         state.setSessionId(sessionId);
-        state.setWorkspaceSpec(workspaceSpec);
-        state.setWorkspaceRoot(merged.getWorkspaceRoot());
+        state.setWorkspaceSpec(effectiveSpec);
+        state.setWorkspaceRoot(workspaceRoot);
         state.setTemplateName(merged.getTemplateName());
         state.setAccountId(merged.getAccountId());
         state.setRegion(merged.getRegion());
         state.setMcpServerUrl(merged.getMcpServerUrl());
+        state.setDataPlaneBaseUrl(resolveDataPlaneBaseUrlOrNull(merged));
+        state.setNasConfig(merged.getNasConfig());
+        state.setOssMountConfigs(merged.getOssMountConfigs());
         state.setSandboxId(sandboxId);
         state.setSandboxOwned(true);
         state.setWorkspaceRootReady(false);
-        state.setWorkspaceOnNas(isWorkspaceUnderMounts(merged));
+        state.setWorkspaceOnNas(isWorkspaceUnderMounts(workspaceRoot, merged));
 
         if (snapshotSpec != null) {
             state.setSnapshot(snapshotSpec.build(sessionId));
@@ -102,19 +115,49 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
             throw new IllegalArgumentException(
                     "Expected AgentRunSandboxState but got: " + state.getClass().getName());
         }
-        return build(ar, merge(null));
+        AgentRunSandboxClientOptions merged = merge(null);
+        applyPersistedCoordinates(merged, ar);
+        String previousRoot = ar.getWorkspaceRoot();
+        String workspaceRoot = resolveWorkspaceRoot(ar.getWorkspaceSpec(), previousRoot);
+        boolean hasPersistedMountConfig =
+                ar.getNasConfig() != null || ar.getOssMountConfigs() != null;
+        if (!Objects.equals(previousRoot, workspaceRoot)) {
+            ar.setWorkspaceRootReady(false);
+            ar.setWorkspaceProjectionHash(null);
+            ar.setWorkspaceRoot(workspaceRoot);
+            ar.setWorkspaceOnNas(isWorkspaceUnderMounts(workspaceRoot, merged));
+        } else if (hasPersistedMountConfig) {
+            ar.setWorkspaceOnNas(isWorkspaceUnderMounts(workspaceRoot, merged));
+        }
+        return build(ar, merged);
     }
 
+    /**
+     * Destroys an owned AgentRun sandbox without running a final workspace sync or snapshot. Safe
+     * to retry after provider expiry; failures are propagated and preserve the sandbox id for
+     * retry. Non-owned instances are left unchanged.
+     */
     @Override
     public void delete(Sandbox sandbox) {
         if (sandbox == null) {
             return;
         }
-        try {
-            sandbox.close();
-        } catch (Exception e) {
-            log.warn("[sandbox-agentrun] delete: close failed: {}", e.getMessage());
+        if (!(sandbox instanceof AgentRunSandbox)) {
+            throw new IllegalArgumentException("Expected an AgentRunSandbox");
         }
+        try {
+            // Do not stop/snapshot here: explicit deletion must also work after provider expiry.
+            sandbox.shutdown();
+        } catch (Exception e) {
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.WORKSPACE_STOP_ERROR, "Failed to delete AgentRun sandbox", e);
+        }
+    }
+
+    /** AgentRun supports reusing live instances between SDK-managed calls. */
+    @Override
+    public boolean supportsRetention() {
+        return true;
     }
 
     @Override
@@ -137,32 +180,119 @@ public class AgentRunSandboxClient implements SandboxClient<AgentRunSandboxClien
         }
     }
 
+    /**
+     * Restores the runtime storage client omitted from remote snapshot JSON while keeping the
+     * persisted archive id, matching the Docker and Kubernetes clients.
+     */
+    @Override
+    public SandboxState deserializeState(String json, SandboxSnapshotSpec snapshotSpec) {
+        SandboxState state = deserializeState(json);
+        if (snapshotSpec instanceof RemoteSnapshotSpec remoteSpec
+                && state.getSnapshot() instanceof RemoteSandboxSnapshot snapshot) {
+            state.setSnapshot(new RemoteSandboxSnapshot(remoteSpec.getClient(), snapshot.getId()));
+        }
+        return state;
+    }
+
     private Sandbox build(AgentRunSandboxState state, AgentRunSandboxClientOptions merged) {
         AgentRunDataPlaneHttp http = new AgentRunDataPlaneHttp(merged);
         AgentRunMcpChannel mcp = new AgentRunMcpChannel(merged);
-        return new AgentRunSandbox(state, merged, http, mcp);
+        return new AgentRunSandbox(state, merged, http, mcp, true);
     }
 
-    private static boolean isWorkspaceUnderMounts(AgentRunSandboxClientOptions opt) {
-        String root = opt.getWorkspaceRoot();
+    private static void applyPersistedCoordinates(
+            AgentRunSandboxClientOptions merged, AgentRunSandboxState state) {
+        if (!isBlank(state.getTemplateName())) {
+            merged.setTemplateName(state.getTemplateName());
+        }
+        if (!isBlank(state.getAccountId())) {
+            merged.setAccountId(state.getAccountId());
+        }
+        if (!isBlank(state.getRegion())) {
+            merged.setRegion(state.getRegion());
+        }
+        if (!isBlank(state.getMcpServerUrl())) {
+            merged.setMcpServerUrl(state.getMcpServerUrl());
+        }
+        if (!isBlank(state.getDataPlaneBaseUrl())) {
+            merged.setDataPlaneBaseUrl(state.getDataPlaneBaseUrl());
+        }
+        if (state.getNasConfig() != null) {
+            merged.setNasConfig(state.getNasConfig());
+        }
+        if (state.getOssMountConfigs() != null) {
+            merged.setOssMountConfigs(state.getOssMountConfigs());
+        }
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private static String resolveDataPlaneBaseUrlOrNull(AgentRunSandboxClientOptions options) {
+        if (!isBlank(options.getDataPlaneBaseUrl())
+                || (!isBlank(options.getAccountId()) && !isBlank(options.getRegion()))) {
+            return options.getResolvedDataPlaneBaseUrl();
+        }
+        return null;
+    }
+
+    private static boolean isWorkspaceUnderMounts(String root, AgentRunSandboxClientOptions opt) {
         if (root == null || root.isBlank()) {
             return false;
         }
         AgentRunNasMountConfig nas = opt.getNasConfig();
-        if (nas != null && nas.getMountDir() != null && root.startsWith(nas.getMountDir())) {
+        if (nas != null && coversMountDir(root, nas.getMountDir())) {
             return true;
         }
         if (opt.getOssMountConfigs() != null) {
             for (AgentRunOssMountConfig m : opt.getOssMountConfigs()) {
-                if (m != null
-                        && m.getMountDir() != null
-                        && !m.isReadOnly()
-                        && root.startsWith(m.getMountDir())) {
+                if (m != null && !m.isReadOnly() && coversMountDir(root, m.getMountDir())) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    private static boolean coversMountDir(String workspaceRoot, String mountDir) {
+        if (workspaceRoot == null
+                || workspaceRoot.isBlank()
+                || mountDir == null
+                || mountDir.isBlank()
+                || hasDotSegments(workspaceRoot)
+                || hasDotSegments(mountDir)) {
+            return false;
+        }
+        String normalizedRoot = WorkspaceMountSupport.normalizeVirtualPath(workspaceRoot);
+        String normalizedMount = WorkspaceMountSupport.normalizeVirtualPath(mountDir);
+        if (!normalizedRoot.startsWith("/") || !normalizedMount.startsWith("/")) {
+            return false;
+        }
+        if ("/".equals(normalizedMount)) {
+            return true;
+        }
+        return normalizedRoot.equals(normalizedMount)
+                || normalizedRoot.startsWith(normalizedMount + "/");
+    }
+
+    private static boolean hasDotSegments(String path) {
+        for (String segment : path.strip().replace('\\', '/').split("/")) {
+            if (".".equals(segment) || "..".equals(segment)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String resolveWorkspaceRoot(WorkspaceSpec spec, String fallback) {
+        if (spec != null
+                && spec.isRootExplicitlySet()
+                && spec.getRoot() != null
+                && !spec.getRoot().isBlank()) {
+            return spec.getRoot();
+        }
+        return fallback;
     }
 
     private AgentRunSandboxClientOptions merge(AgentRunSandboxClientOptions call) {

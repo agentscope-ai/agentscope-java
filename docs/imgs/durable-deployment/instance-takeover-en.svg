@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="480" viewBox="0 0 1200 480" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Client reconnection and instance takeover</title>
+  <desc id="desc">A returning client reads events after its cursor. Once the original lease ends, a compatible application instance claims the same ready Turn, restores progress and queries the external job by its original ID.</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .zone { fill: #ebf6f3; stroke: #75b3a9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="480" fill="#f9fbfc"/>
+
+  <!-- Client and external tool -->
+  <rect x="16" y="79" width="246" height="106" rx="12" class="panel"/>
+  <text x="139" y="117" class="title">Returning client</text>
+  <text x="139" y="148" class="note blue">Session ID and cursor</text>
+  <rect x="16" y="342" width="246" height="104" rx="12" class="worker"/>
+  <text x="139" y="379" class="title">Job service</text>
+  <text x="139" y="410" class="note green">Track the original job</text>
+
+  <!-- Application replicas -->
+  <rect x="420" y="16" width="360" height="448" rx="17" class="group"/>
+  <text x="600" y="49" class="heading blue">Application replicas</text>
+  <rect x="440" y="79" width="320" height="106" rx="12" class="panel"/>
+  <text x="600" y="117" class="title">Session API</text>
+  <text x="600" y="148" class="note blue">Read snapshots and events</text>
+  <rect x="440" y="218" width="320" height="92" rx="12" class="panel"/>
+  <text x="600" y="249" class="title">Instance A · offline</text>
+  <text x="600" y="280" class="note blue">Embedded DurableRuntime</text>
+  <rect x="440" y="342" width="320" height="104" rx="12" class="accent"/>
+  <text x="600" y="379" class="title white">Instance B · takeover</text>
+  <text x="600" y="410" class="note white">Embedded DurableRuntime</text>
+
+  <!-- Shared durable records -->
+  <rect x="938" y="16" width="246" height="448" rx="17" class="zone"/>
+  <text x="1061" y="49" class="heading green">Shared backend</text>
+  <rect x="954" y="79" width="214" height="106" rx="12" class="worker"/>
+  <text x="1061" y="117" class="title">Session events</text>
+  <text x="1061" y="148" class="note green">Saved progress</text>
+  <rect x="954" y="218" width="214" height="228" rx="12" class="worker"/>
+  <text x="1061" y="254" class="title">Same Turn</text>
+  <text x="1061" y="299" class="note green">Lease and waits</text>
+  <text x="1061" y="345" class="note green">Journal, checkpoints</text>
+  <text x="1061" y="391" class="note green">Calls and results</text>
+
+  <!-- Resume the event stream -->
+  <path d="M264 111H438" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="351" y="94" class="label blue">Send cursor</text>
+  <path d="M438 153H264" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="351" y="172" class="label green">Events</text>
+  <path d="M762 132H952" class="wire" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <text x="857" y="112" class="label green">Read events</text>
+
+  <!-- Claim the original Turn after the lease ends -->
+  <path d="M762 264H952" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="857" y="244" class="label blue">Last commit</text>
+  <path d="M762 364H952" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="857" y="345" class="label blue">Claim lease</text>
+  <path d="M952 415H762" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="857" y="434" class="label green">Restore state</text>
+  <path d="M438 364H264" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="351" y="345" class="label blue">Query by ID</text>
+  <path d="M264 415H438" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="351" y="434" class="label green">Job results</text>
+</svg>

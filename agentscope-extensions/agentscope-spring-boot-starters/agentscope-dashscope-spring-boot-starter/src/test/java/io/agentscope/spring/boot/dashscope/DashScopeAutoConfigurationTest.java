@@ -56,17 +56,15 @@ class DashScopeAutoConfigurationTest {
     }
 
     @Test
-    void shouldCreateDashScopeModelWhenProviderIsMissing() {
+    void shouldUseDefaultDashScopeModelWhenProviderIsMissing() {
         contextRunner
-                .withPropertyValues(
-                        "agentscope.dashscope.api-key=test-dashscope-key",
-                        "agentscope.dashscope.model-name=qwen-plus")
+                .withPropertyValues("agentscope.dashscope.api-key=test-dashscope-key")
                 .run(
                         context -> {
                             assertThat(context).hasSingleBean(Model.class);
                             assertThat(context).hasSingleBean(DashScopeChatModel.class);
                             assertThat(context.getBean(Model.class).getModelName())
-                                    .isEqualTo("qwen-plus");
+                                    .isEqualTo("qwen4-max");
                         });
     }
 

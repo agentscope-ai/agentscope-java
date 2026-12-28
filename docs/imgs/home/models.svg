@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 328">
+  <defs>
+    <linearGradient id="chip" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#ffffff"/><stop offset="1" stop-color="#eaf3ff"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="m1 0 4 3-4 3" fill="none" stroke="#5075ae" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <style>
+    text { font: 18px ui-monospace, Menlo, Consolas, monospace; fill: #203d67; text-anchor: middle; }
+    .node { fill: url(#chip); stroke: #83a3cf; }
+    .core { fill: #1855c9; stroke: #164ab3; }
+    .core-text { fill: #ffffff; }
+    .wire { fill: none; stroke: #6281b4; stroke-width: 1.4; marker-end: url(#arrow); }
+    .port { fill: #3e6ac1; stroke: #eff7ff; stroke-width: 2; }
+  </style>
+  <g class="wire">
+    <path d="M270 234v-39"/>
+    <path d="M270 149v-46q0-10-10-10H99q-12 0-12-12V71"/>
+    <path d="M270 149V71"/>
+    <path d="M270 149v-46q0-10 10-10h161q12 0 12-12V71"/>
+  </g>
+  <g>
+    <rect class="node" x="17" y="22" width="140" height="44" rx="7"/>
+    <text x="87" y="50">DashScope</text>
+    <rect class="node" x="200" y="22" width="140" height="44" rx="7"/>
+    <text x="270" y="50">OpenAI</text>
+    <rect class="node" x="383" y="22" width="140" height="44" rx="7"/>
+    <text x="453" y="50">Ollama</text>
+    <rect class="core" x="195" y="148" width="150" height="44" rx="22"/>
+    <text class="core-text" x="270" y="176">Model</text>
+    <rect class="node" x="185" y="237" width="170" height="44" rx="7"/>
+    <text x="270" y="265">HarnessAgent</text>
+  </g>
+  <g class="port"><circle cx="270" cy="237" r="4"/><circle cx="270" cy="148" r="4"/></g>
+</svg>

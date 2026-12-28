@@ -79,7 +79,7 @@ get_packaging() {
 
 # Scan agentscope-extensions directory for jar modules
 echo "Scanning agentscope-extensions/ for jar modules..."
-for pom in $(find "agentscope-extensions" -name "pom.xml" -type f); do
+for pom in $(find "agentscope-extensions" -type d -name target -prune -o -name "pom.xml" -type f -print); do
     packaging=$(get_packaging "$pom")
 
     # Skip pom packaging (aggregator modules)

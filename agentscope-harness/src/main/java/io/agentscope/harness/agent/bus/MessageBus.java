@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.bus;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -26,8 +27,8 @@ import reactor.core.publisher.Mono;
  *
  * <p>Three consumption modes are exposed:
  * <ul>
- *   <li><b>Drain queue</b> (Mode A) — single-consumer, ack-on-read. Each entry is returned at
- *       most once; storage drops it the moment it is read.</li>
+ *   <li><b>Drain queue</b> (Mode A) — at-most-once delivery. An entry is claimed before it can be
+ *       returned; failed cleanup may leave a claim in storage rather than redeliver the entry.</li>
  *   <li><b>Replay log</b> (Mode C) — multi-consumer, externally bounded. Each reader tracks its
  *       own cursor; entries persist until trimmed or capped by maxLen.</li>
  *   <li><b>Transient broadcast</b> (Mode D) — fire-and-forget pub/sub. Only currently-subscribed
@@ -44,21 +45,81 @@ import reactor.core.publisher.Mono;
  */
 public interface MessageBus extends AutoCloseable {
 
-    // ---- Mode A: drain queue (single consumer, ack-on-read) ----
+    /** A terminal result addressed to the owning session. */
+    record BackgroundCompletion(
+            String userId,
+            String sessionId,
+            String agentId,
+            String executionId,
+            Map<String, Object> payload,
+            boolean wake) {}
+
+    /**
+     * Publishes a terminal result. Implementations with a persistent completion inbox override
+     * this and the corresponding list and acknowledgement methods.
+     */
+    default Mono<Void> backgroundCompletion(
+            String userId,
+            String sessionId,
+            String agentId,
+            String executionId,
+            Map<String, Object> payload,
+            boolean wake) {
+        return inboxPush(sessionId, payload)
+                .then(
+                        wake
+                                ? Mono.defer(() -> enqueueWakeup(userId, sessionId, agentId))
+                                : Mono.empty());
+    }
+
+    /** Returns unacknowledged results for a reasoning boundary. */
+    default Mono<List<BackgroundCompletion>> backgroundCompletions(
+            String userId, String sessionId, int max) {
+        return Mono.just(List.of());
+    }
+
+    /** Returns wake candidates without consuming them. */
+    default Mono<List<BackgroundCompletion>> backgroundWakeups() {
+        return Mono.just(List.of());
+    }
+
+    /** Indicates whether a wakeup candidate is still pending for a session. */
+    default Mono<Boolean> hasBackgroundWakeup(String userId, String sessionId) {
+        return backgroundWakeups()
+                .map(
+                        results ->
+                                results.stream()
+                                        .anyMatch(
+                                                result ->
+                                                        sessionId.equals(result.sessionId())
+                                                                && Objects.equals(
+                                                                        userId, result.userId())));
+    }
+
+    /** Acknowledges a result after its notification has been persisted in conversation history. */
+    default Mono<Void> acknowledgeBackgroundCompletion(
+            String userId, String sessionId, String executionId) {
+        return Mono.empty();
+    }
+
+    // ---- Mode A: drain queue (at-most-once delivery) ----
 
     /**
      * Append a payload to the drain queue at the given key.
      *
      * @param key     queue identifier (caller-defined naming convention)
      * @param payload JSON-serializable dict to enqueue
-     * @return the transport-level entry id
+     * @return a publisher that emits the transport-level entry id, or signals an error if the
+     *     entry cannot be persisted or published
      */
     Mono<String> queuePush(String key, Map<String, Object> payload);
 
     /**
      * Drain up to {@code maxCount} entries from the queue at the given key. Returned entries are
-     * removed from the queue atomically. A subsequent call returns only entries that arrived after
-     * this one.
+     * atomically claimed before removal, so each entry is returned to at most one caller. Entries
+     * are acknowledged when read; if a caller fails after the drain returns, they are not
+     * redelivered. An unexpected claim failure signals an error when nothing has been drained yet;
+     * otherwise the already-acknowledged entries are returned and the failed entry is not deleted.
      *
      * @param key      queue identifier
      * @param maxCount maximum number of entries to return
@@ -91,6 +152,17 @@ public interface MessageBus extends AutoCloseable {
      */
     default Mono<Boolean> inboxHasMessages(String sessionId) {
         return queuePeek("agentscope:inbox:" + sessionId);
+    }
+
+    /** Checks legacy inbox messages and unacknowledged completions for the owning slot. */
+    default Mono<Boolean> inboxHasMessages(String userId, String sessionId) {
+        return inboxHasMessages(sessionId)
+                .flatMap(
+                        present ->
+                                present
+                                        ? Mono.just(true)
+                                        : backgroundCompletions(userId, sessionId, 1)
+                                                .map(results -> !results.isEmpty()));
     }
 
     // ---- Mode C: replay log (multi-consumer, externally bounded) ----
@@ -152,6 +224,8 @@ public interface MessageBus extends AutoCloseable {
      *
      * @param sessionId the recipient session
      * @param msg       JSON-serializable payload (typically a serialized HintBlock)
+     * @return a publisher that completes after enqueueing, or signals an error if the queue write
+     *     fails
      */
     default Mono<Void> inboxPush(String sessionId, Map<String, Object> msg) {
         return queuePush("agentscope:inbox:" + sessionId, msg).then();
@@ -176,6 +250,8 @@ public interface MessageBus extends AutoCloseable {
      * @param userId    the owning user id (for multi-user isolation)
      * @param sessionId the session to wake
      * @param agentId   the agent that owns the session
+     * @return a publisher that completes after enqueueing and signaling, or signals an error if the
+     *     queue write fails
      */
     default Mono<Void> enqueueWakeup(String userId, String sessionId, String agentId) {
         return queuePush(

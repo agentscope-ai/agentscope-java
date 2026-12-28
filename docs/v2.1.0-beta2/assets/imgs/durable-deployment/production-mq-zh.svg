@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="645" viewBox="0 0 1440 645">
+  <defs>
+    <marker id="blue" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#236a9b" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="violet" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#7853a6" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="green" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#186d61" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="gray" refX="8" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M1 1.5 L8 5 L1 8.5" stroke="#526c80" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1440" height="645" rx="0" fill="#ffffff" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="50" y="50" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="33" font-weight="600" fill="#1d3043">生产部署 · RocketMQ</text>
+  <text x="50" y="80" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="400" fill="#465b6b">独立 API、Brain 和共享 Hands Worker 池</text>
+  <rect x="35" y="255" width="1370" height="126" rx="16" fill="#f5f8fa" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <path d="M88 180 V267" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <text x="98" y="215" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#1d3043">请求</text>
+  <path d="M175 267 V180" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#236a9b" stroke-width="2" stroke-dasharray="none" marker-end="url(#blue)" />
+  <text x="183" y="215" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#1d3043">用户 SSE</text>
+  <path d="M682 267 V180" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <text x="687" y="204" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#1d3043">推理</text>
+  <path d="M755 267 V190 H939 V180" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#gray)" />
+  <path d="M1385 149 H1420 V543 H1390" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#gray)" />
+  <path d="M597 267 V230 H501" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#7853a6" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#violet)" />
+  <path d="M306 230 H247 V267" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#7853a6" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#violet)" />
+  <text x="542" y="222" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#7853a6">发布 delta</text>
+  <text x="276" y="221" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#7853a6">订阅</text>
+  <path d="M73 359 V508" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <path d="M225 508 V359" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#236a9b" stroke-width="2" stroke-dasharray="none" marker-end="url(#blue)" />
+  <path d="M585 508 V359" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <path d="M716 359 V508" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#236a9b" stroke-width="2" stroke-dasharray="none" marker-end="url(#blue)" />
+  <path d="M1190 359 V474 H768 V508" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="url(#gray)" />
+  <path d="M1309 359 V508" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <path d="M251 359 V395 H955 V364" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="white" stroke-width="6" />
+  <path d="M251 359 V395 H955 V364" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <text x="366" y="389" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#186d61" stroke="#fff" stroke-width="6" stroke-linejoin="round" paint-order="stroke">提交后发布 Turn 就绪消息</text>
+  <path d="M920 264 V211 H733 V267" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="white" stroke-width="6" />
+  <path d="M920 264 V211 H733 V267" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <text x="811" y="205" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#186d61" stroke="#fff" stroke-width="6" stroke-linejoin="round" paint-order="stroke">Turn 派发</text>
+  <text x="84" y="435" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#526c80">写入 Turn</text>
+  <text x="84" y="457" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#526c80">历史 / 缺口补读</text>
+  <text x="237" y="435" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="17" font-weight="400" fill="#236a9b">LISTEN / NOTIFY</text>
+  <text x="237" y="457" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#236a9b">完整事件与水位</text>
+  <text x="599" y="435" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#526c80">认领租约</text>
+  <text x="724" y="455" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#236a9b" stroke="#fff" stroke-width="6" stroke-linejoin="round" paint-order="stroke">提交事件</text>
+  <text x="930" y="465" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#526c80">共享执行账本 · 沙箱绑定</text>
+  <text x="1320" y="432" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#186d61">执行工具</text>
+  <path d="M774 294 H858" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <path d="M1052 294 H1160" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <path d="M1160 343 H1052" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <path d="M858 343 H774" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#186d61" stroke-width="2" stroke-dasharray="none" marker-end="url(#green)" />
+  <text x="815" y="286" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#186d61">命令</text>
+  <text x="1105" y="286" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#186d61">命令</text>
+  <text x="815" y="336" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#186d61">更新</text>
+  <text x="1105" y="336" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="400" fill="#186d61">执行更新</text>
+  <rect x="50" y="115" width="208" height="65" rx="10" fill="#f8fafb" stroke="#bfd0db" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="63" y="129" width="4" height="17" rx="2" fill="#526c80" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="76" y="143" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">公共 API Service</text>
+  <text x="66" y="168" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">应用 / SDK 经网关访问</text>
+  <rect x="562" y="115" width="212" height="65" rx="10" fill="#f8fafb" stroke="#bfd0db" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="575" y="129" width="4" height="17" rx="2" fill="#526c80" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="588" y="143" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">模型推理服务</text>
+  <text x="578" y="168" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">模型网关或模型供应商</text>
+  <rect x="836" y="115" width="203" height="65" rx="10" fill="#f8fafb" stroke="#bfd0db" stroke-width="1.5" stroke-dasharray="6 4" />
+  <rect x="849" y="129" width="4" height="17" rx="2" fill="#526c80" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="862" y="143" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">对象存储</text>
+  <text x="852" y="168" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">可选 · 大检查点 / 产物</text>
+  <rect x="1160" y="115" width="225" height="65" rx="10" fill="#f8fafb" stroke="#bfd0db" stroke-width="1.5" stroke-dasharray="6 4" />
+  <rect x="1173" y="129" width="4" height="17" rx="2" fill="#526c80" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="1186" y="143" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">沙箱 Dispatcher</text>
+  <text x="1176" y="168" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">可选 · 宿主接入预热</text>
+  <rect x="306" y="199" width="195" height="62" rx="10" fill="#f3effa" stroke="#cbbadb" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="319" y="213" width="4" height="17" rx="2" fill="#7853a6" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="332" y="227" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Redis Pub/Sub</text>
+  <text x="322" y="252" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">实时预览 · LiveEvents</text>
+  <rect x="50" y="267" width="208" height="92" rx="10" fill="#eaf2f9" stroke="#a3c2d8" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="63" y="281" width="4" height="17" rx="2" fill="#236a9b" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="76" y="295" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Agent API</text>
+  <text x="66" y="320" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">会话入口 · 用户 SSE</text>
+  <text x="66" y="342" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">按 Session 在内存扇出</text>
+  <rect x="562" y="267" width="212" height="92" rx="10" fill="#eaf2f9" stroke="#a3c2d8" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="575" y="281" width="4" height="17" rx="2" fill="#236a9b" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="588" y="295" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Brain</text>
+  <text x="578" y="320" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">DurableRuntime</text>
+  <text x="578" y="342" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">Turn 调度 · 推理</text>
+  <rect x="1160" y="267" width="225" height="92" rx="10" fill="#eaf5f1" stroke="#a5c9bc" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="1173" y="281" width="4" height="17" rx="2" fill="#186d61" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="1186" y="295" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">Hands Worker</text>
+  <text x="1176" y="320" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">同一进程并发多 Session</text>
+  <text x="1176" y="342" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">受理 · 执行 · 恢复</text>
+  <rect x="858" y="264" width="194" height="100" rx="10" fill="#eaf5f1" stroke="#a5c9bc" stroke-width="1.5" stroke-dasharray="none" />
+  <rect x="871" y="278" width="4" height="17" rx="2" fill="#186d61" stroke="none" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="884" y="292" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="21" font-weight="600" fill="#1d3043">RocketMQ</text>
+  <text x="874" y="317" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">gRPC Proxy / Broker</text>
+  <text x="874" y="339" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">命令 · 控制 · 更新</text>
+  <rect x="50" y="508" width="730" height="110" rx="10" fill="#edf3f9" stroke="#acbfd2" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="70" y="542" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="24" font-weight="600" fill="#1d3043">PostgreSQL</text>
+  <text x="236" y="540" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="400" fill="#465b6b">共享持久状态</text>
+  <path d="M69 554 H761" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#526c80" stroke-width="2" stroke-dasharray="none" marker-end="none" />
+  <text x="70" y="580" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="600" fill="#1d3043">Session / Turn</text>
+  <text x="70" y="604" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#465b6b">租约与 Checkpoint</text>
+  <text x="309" y="580" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="600" fill="#1d3043">Session 事件</text>
+  <text x="309" y="604" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#465b6b">提交顺序与恢复游标</text>
+  <text x="552" y="580" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="18" font-weight="600" fill="#1d3043">Hands 账本</text>
+  <text x="552" y="604" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#465b6b">命令、执行与回传状态</text>
+  <rect x="1070" y="508" width="320" height="110" rx="10" fill="#eaf5f1" stroke="#a5c9bc" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="1089" y="539" text-anchor="start" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="22" font-weight="600" fill="#1d3043">Sandbox Provider</text>
+  <rect x="1088" y="550" width="136" height="48" rx="6" fill="#fff" stroke="#b8d1c6" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="1156" y="570" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#1d3043">Session A</text>
+  <text x="1156" y="589" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="400" fill="#465b6b">沙箱 + 工作区</text>
+  <rect x="1232" y="550" width="136" height="48" rx="6" fill="#fff" stroke="#b8d1c6" stroke-width="1.5" stroke-dasharray="none" />
+  <text x="1300" y="570" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="16" font-weight="600" fill="#1d3043">Session B</text>
+  <text x="1300" y="589" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="14" font-weight="400" fill="#465b6b">沙箱 + 工作区</text>
+</svg>

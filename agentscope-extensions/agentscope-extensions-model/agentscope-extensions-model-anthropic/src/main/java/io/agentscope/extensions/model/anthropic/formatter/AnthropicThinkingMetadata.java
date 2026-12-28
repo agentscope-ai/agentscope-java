@@ -53,13 +53,6 @@ final class AnthropicThinkingMetadata {
         return Map.of(key(index), Map.of("type", "redacted_thinking", "data", data));
     }
 
-    static boolean hasNativeBlocks(ThinkingBlock block) {
-        return block != null
-                && block.getMetadata() != null
-                && block.getMetadata().keySet().stream()
-                        .anyMatch(key -> key != null && key.startsWith(KEY_PREFIX));
-    }
-
     static List<ContentBlockParam> toContentBlockParams(ThinkingBlock block) {
         if (block == null || block.getMetadata() == null || block.getMetadata().isEmpty()) {
             return List.of();

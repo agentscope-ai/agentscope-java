@@ -23,9 +23,13 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Tool calls accumulator for accumulating streaming tool call chunks.
@@ -42,6 +46,8 @@ import java.util.stream.Collectors;
  */
 public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
 
+    private static final Logger LOG = LoggerFactory.getLogger(ToolCallsAccumulator.class);
+
     // Map to support multiple parallel tool calls
     // Key: tool identifier (ID, name, or index)
     private final Map<String, ToolCallBuilder> builders = new LinkedHashMap<>();
@@ -54,10 +60,15 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
     /** Builder for a single tool call. */
     private static class ToolCallBuilder {
         String toolId;
+        private String generatedId;
         String name;
         Map<String, Object> args = new HashMap<>();
         StringBuilder rawContent = new StringBuilder();
         Map<String, Object> metadata = new HashMap<>();
+        // Name of the exception from the last failed JSON parse of rawContent, cleared on a
+        // successful parse; only used to report the failure once at finalization
+        String parseFailure;
+        boolean parseWarned;
         ToolCallState state;
 
         void merge(ToolUseBlock block) {
@@ -67,7 +78,9 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
             }
 
             // Update name (ignore placeholders)
-            if (block.getName() != null && !isPlaceholder(block.getName())) {
+            if (block.getName() != null
+                    && !block.getName().isEmpty()
+                    && !isPlaceholder(block.getName())) {
                 this.name = block.getName();
             }
 
@@ -97,6 +110,16 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
         }
 
         ToolUseBlock build() {
+            return build(false);
+        }
+
+        ToolUseBlock finish(boolean truncated) {
+            ToolUseBlock block = build(truncated);
+            warnIfMalformedOnce(block, truncated);
+            return block;
+        }
+
+        ToolUseBlock build(boolean truncated) {
             Map<String, Object> finalArgs = new HashMap<>(args);
             String rawContentStr = this.rawContent.toString();
 
@@ -108,6 +131,7 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> parsed =
                             JsonUtils.getJsonCodec().fromJson(rawContentStr, Map.class);
+                    parseFailure = null;
                     if (parsed != null) {
                         for (Map.Entry<String, Object> entry : parsed.entrySet()) {
                             if (entry.getValue() == null) {
@@ -119,31 +143,86 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
                             }
                         }
                     }
-                } catch (Exception ignored) {
-                    // Parsing failed, keep previously merged args
+                } catch (Exception e) {
+                    // Incomplete JSON prefixes are expected while streamed fragments are still
+                    // arriving, so build() stays silent here; buildAllToolCalls() reports the
+                    // failure once at finalization if the raw content never became valid JSON.
+                    // Only the exception name is kept: its message may quote raw arguments,
+                    // which can contain credentials or other sensitive data.
+                    parseFailure = e.getClass().getSimpleName();
                 }
             }
 
             // Always validate rawContent is a legal JSON object before using it
             // as content. This prevents persisting malformed JSON fragments
-            // (e.g. when streaming was interrupted mid-arguments).
+            // (e.g. when streaming was interrupted mid-arguments). Non-empty but
+            // invalid raw content means the arguments were truncated or corrupt;
+            // the fact is preserved as a metadata marker so the acting phase can
+            // refuse execution instead of silently running the call with {}.
             String contentStr;
+            Map<String, Object> finalMetadata = metadata;
+            boolean malformed;
             if (rawContentStr.isEmpty()) {
-                contentStr = "{}";
+                // No argument fragments arrived — the provider sent the parsed input only
+                // (single-chunk or non-streaming responses). Serialize that input instead of
+                // fabricating "{}": every content-first consumer (required-parameter
+                // validation, request builders, compaction) would otherwise see empty
+                // arguments while the intact input map sits beside them. A serialization
+                // failure falls back to "{}" (the same recovery resolveToolCallArgsJson
+                // uses) instead of failing the reply stream.
+                contentStr =
+                        finalArgs.isEmpty() ? "{}" : JsonUtils.toJsonFallbackEmptyObject(finalArgs);
+                // Without a completed block or any parsed arguments, an output-limit stop
+                // cannot establish that an empty tool-call start was a complete no-arg call.
+                malformed = truncated && finalArgs.isEmpty();
             } else if (JsonUtils.isValidJsonObject(rawContentStr)) {
                 contentStr = rawContentStr;
+                malformed = false;
             } else {
                 contentStr = "{}";
+                malformed = true;
+            }
+            if (malformed) {
+                finalMetadata = new HashMap<>(metadata);
+                finalMetadata.put(ToolUseBlock.METADATA_MALFORMED_ARGUMENTS, true);
             }
 
             return ToolUseBlock.builder()
-                    .id(toolId != null ? toolId : generateId())
+                    .id(resolveId())
                     .name(name)
                     .input(finalArgs)
                     .content(contentStr)
-                    .metadata(metadata.isEmpty() ? null : metadata)
+                    .metadata(finalMetadata.isEmpty() ? null : finalMetadata)
                     .state(state)
                     .build();
+        }
+
+        /**
+         * Emits at most one sanitized warning when the final accumulated arguments are marked
+         * malformed.
+         *
+         * <p>Called only from the finalization boundary ({@link #buildAllToolCalls(boolean)}),
+         * not from per-fragment builds, because incomplete JSON prefixes are normal mid-stream.
+         * The warning omits the raw arguments (they may contain credentials, PII, or user
+         * documents) and carries no stack trace.
+         */
+        private void warnIfMalformedOnce(ToolUseBlock block, boolean truncated) {
+            if (!block.hasMalformedArguments() || parseWarned) {
+                return;
+            }
+            parseWarned = true;
+            String cause =
+                    parseFailure != null
+                            ? parseFailure
+                            : (truncated ? "TruncatedEmptyArguments" : "NotAJsonObject");
+            LOG.warn(
+                    "Tool call '{}' (id '{}') has malformed arguments after the stream ended"
+                            + " (raw length: {}); the call will be rejected before execution."
+                            + " Cause: {}",
+                    name != null && !name.isEmpty() ? name : "<unnamed>",
+                    block.getId(),
+                    rawContent.length(),
+                    cause);
         }
 
         private boolean isPlaceholder(String name) {
@@ -153,8 +232,15 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
                     || (name != null && name.startsWith("__"));
         }
 
-        private String generateId() {
-            return "tool_call_" + System.currentTimeMillis();
+        private String resolveId() {
+            if (toolId != null) {
+                return toolId;
+            }
+            // Stream events and the final message can build the same call more than once.
+            if (generatedId == null) {
+                generatedId = "tool_call_" + UUID.randomUUID();
+            }
+            return generatedId;
         }
     }
 
@@ -163,11 +249,14 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
      */
     @Override
     public void add(ToolUseBlock block) {
-        add(block, ignored -> {});
+        add(block, ignored -> {}, () -> false);
     }
 
     /** Records a supplier once per tool call, so later fragments update its original position. */
-    void add(ToolUseBlock block, Consumer<Supplier<ContentBlock>> onNewBlock) {
+    void add(
+            ToolUseBlock block,
+            Consumer<Supplier<ContentBlock>> onNewBlock,
+            BooleanSupplier truncated) {
         if (block == null) {
             return;
         }
@@ -180,7 +269,8 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
         if (builder == null) {
             builder = new ToolCallBuilder();
             builders.put(key, builder);
-            onNewBlock.accept(builder::build);
+            ToolCallBuilder call = builder;
+            onNewBlock.accept(() -> call.finish(truncated.getAsBoolean()));
         }
 
         // Merge the block
@@ -194,8 +284,9 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
      *
      * <ol>
      *   <li>Use tool ID if available (non-empty)
-     *   <li>Use tool name if available (non-placeholder)
-     *   <li>If this is a fragment (placeholder name), reuse the last tool call key
+     *   <li>Use tool name if available (non-placeholder, non-empty)
+     *   <li>If this is a fragment (placeholder or empty continuation name) and a last tool
+     *       call key exists, reuse it
      *   <li>Otherwise, use index for chunks without any identifier
      * </ol>
      */
@@ -211,14 +302,18 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
         }
 
         // 2. Use tool name (non-placeholder)
-        if (block.getName() != null && !isPlaceholder(block.getName())) {
+        if (block.getName() != null
+                && !block.getName().isEmpty()
+                && !isPlaceholder(block.getName())) {
             String key = "name:" + block.getName();
             lastToolCallKey = key;
             return key;
         }
 
-        // 3. If this is a fragment (placeholder name) and we have a last key, reuse it
-        if (isPlaceholder(block.getName()) && lastToolCallKey != null) {
+        // 3. If this is a fragment (placeholder or empty continuation name) and we
+        //    have a last key, reuse it
+        boolean emptyContinuationName = block.getName() != null && block.getName().isEmpty();
+        if ((isPlaceholder(block.getName()) || emptyContinuationName) && lastToolCallKey != null) {
             return lastToolCallKey;
         }
 
@@ -263,7 +358,19 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
      * @return List of tool calls
      */
     public List<ToolUseBlock> buildAllToolCalls() {
-        return builders.values().stream().map(ToolCallBuilder::build).collect(Collectors.toList());
+        return buildAllToolCalls(false);
+    }
+
+    /**
+     * Builds calls, rejecting ambiguous empty starts when output stopped at its token limit.
+     *
+     * <p>This is the finalization boundary: malformed calls retain the upstream marker used to
+     * reject execution, and also emit one sanitized diagnostic warning.
+     */
+    public List<ToolUseBlock> buildAllToolCalls(boolean truncated) {
+        return builders.values().stream()
+                .map(builder -> builder.finish(truncated))
+                .collect(Collectors.toList());
     }
 
     /**

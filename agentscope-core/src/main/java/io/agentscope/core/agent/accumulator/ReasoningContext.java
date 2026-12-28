@@ -25,6 +25,7 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
+import io.agentscope.core.model.FinishReasons;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -59,6 +60,7 @@ public class ReasoningContext {
     private final List<TextAccumulator> textSegments = new ArrayList<>();
     private TextAccumulator currentText;
     private ThinkingAccumulator currentThinking;
+    private String finishReason;
 
     // ChatUsage
     private int inputTokens = 0;
@@ -92,6 +94,9 @@ public class ReasoningContext {
      */
     public List<Msg> processChunk(ChatResponse chunk) {
         this.messageId = chunk.getId();
+        if (chunk.getFinishReason() != null) {
+            finishReason = chunk.getFinishReason();
+        }
 
         // Accumulate ChatUsage
         ChatUsage usage = chunk.getUsage();
@@ -144,7 +149,7 @@ public class ReasoningContext {
                 // Accumulate tool calls and emit immediately for real-time streaming
                 currentText = null;
                 currentThinking = null;
-                toolCallsAcc.add(tub, contentOrder::add);
+                toolCallsAcc.add(tub, contentOrder::add, this::isTruncated);
 
                 // Emit ToolUseBlock chunk immediately for real-time display
                 // Each tool call chunk is emitted separately, supporting multiple parallel tool
@@ -193,6 +198,7 @@ public class ReasoningContext {
             }
         }
 
+        boolean outputLimitReached = isTruncated();
         // If no content at all, return null
         if (blocks.isEmpty()) {
             return null;
@@ -200,6 +206,9 @@ public class ReasoningContext {
 
         // Build metadata: start with propagated response metadata, then add ChatUsage
         Map<String, Object> metadata = new HashMap<>(responseMetadata);
+        if (outputLimitReached) {
+            metadata.put(MessageMetadataKeys.OUTPUT_LIMIT_REACHED, true);
+        }
         ChatUsage chatUsage = null;
         if (inputTokens > 0 || outputTokens > 0 || time > 0) {
             chatUsage =
@@ -222,6 +231,10 @@ public class ReasoningContext {
                 .metadata(metadata)
                 .usage(chatUsage)
                 .build();
+    }
+
+    private boolean isTruncated() {
+        return FinishReasons.indicatesOutputLimit(finishReason, responseMetadata);
     }
 
     /**
