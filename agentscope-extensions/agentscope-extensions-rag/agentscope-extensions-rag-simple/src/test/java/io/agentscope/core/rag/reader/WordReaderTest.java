@@ -268,4 +268,23 @@ class WordReaderTest {
         assertEquals(1, docs.size(), "fixture is expected to fit into a single chunk");
         return docs.get(0).getMetadata().getContentText();
     }
+
+    @Test
+    void markdownPreservesCellsBeyondANarrowHeader(@TempDir Path tempDir) throws Exception {
+        Path docx =
+                writeDocx(
+                        tempDir.resolve("narrow-header.docx"),
+                        doc -> {
+                            XWPFTable table = doc.createTable(2, 2);
+                            table.getRow(0).getCell(0).setText("Totals");
+                            table.getRow(0).removeCell(1);
+                            table.getRow(1).getCell(0).setText("Sales");
+                            table.getRow(1).getCell(1).setText("420");
+                        });
+        WordReader reader =
+                new WordReader(4096, SplitStrategy.CHARACTER, 0, false, true, TableFormat.MARKDOWN);
+
+        assertEquals(
+                "| Totals |  |\n| --- | --- |\n| Sales | 420 |\n", readSingleChunk(reader, docx));
+    }
 }

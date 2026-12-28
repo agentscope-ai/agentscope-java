@@ -252,8 +252,13 @@ class HarnessSandboxJournalTest {
 
     private static void call(HarnessAgent agent, RuntimeContext context, String text) {
         Msg input = Msg.builder().role(MsgRole.USER).textContent(text).build();
+        // These agents intentionally exercise the default on-host journal, whose SQLite
+        // storage is slow on windows-latest (journal-backed turns took 6-38s there during
+        // the 2026-12-08 sweep). #5031 hit the 10s deadline on windows-latest at 11.50s
+        // (2026-12-18); 30s is the established deflake tier. Injecting an in-memory
+        // journal would erase the behavior under test, so the deadline is the fix.
         assertEquals(
-                "done", agent.call(input, context).block(Duration.ofSeconds(10)).getTextContent());
+                "done", agent.call(input, context).block(Duration.ofSeconds(30)).getTextContent());
     }
 
     private static List<String> userMessages(HarnessAgent agent, RuntimeContext context) {

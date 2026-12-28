@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -74,7 +75,16 @@ class PersonalWorkspaceTest {
                             null,
                             null));
 
-            try (var harness = new PersonalWorkspace(home, project, model).agent().build()) {
+            // The assertions cover only the model request contents, so the in-memory
+            // thread journal removes the default on-host SQLite journal from the turn —
+            // that storage is slow on windows-latest and #5023 hit the 20s deadline there
+            // at 24.36s (2026-12-18). It also avoids the leftover journal.sqlite3 handle
+            // that made @TempDir cleanup fail on the same run.
+            try (var harness =
+                    new PersonalWorkspace(home, project, model)
+                            .agent()
+                            .threadJournalStore(new InMemoryThreadJournalStore())
+                            .build()) {
                 var input =
                         Msg.builder()
                                 .role(MsgRole.USER)
