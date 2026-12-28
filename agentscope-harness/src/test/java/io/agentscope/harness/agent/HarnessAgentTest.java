@@ -3395,4 +3395,158 @@ class HarnessAgentTest {
                 child.getDelegate().getMiddlewares().stream()
                         .noneMatch(RepeatedFailureGuard.class::isInstance));
     }
+
+    @Test
+    void maxIncompleteTaskContinuationsForwardsPreservesAcrossFromAndIsolatesSubagents() {
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .name("continuation-parent")
+                        .model(stubModel("ok"))
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .enableTaskList(true)
+                        .maxIncompleteTaskContinuations(2);
+        HarnessAgent parent = builder.build();
+        assertEquals(2, parent.getMaxIncompleteTaskContinuations());
+        assertEquals(2, parent.getDelegate().getMaxIncompleteTaskContinuations());
+
+        HarnessAgent cloned =
+                HarnessAgent.Builder.fromAgent(parent.getDelegate())
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .build();
+        assertEquals(2, cloned.getMaxIncompleteTaskContinuations());
+
+        List<SubagentEntry> entries = builder.buildSubagentEntries(workspace);
+        HarnessAgent child =
+                (HarnessAgent)
+                        entries.stream()
+                                .filter(e -> "general-purpose".equals(e.name()))
+                                .findFirst()
+                                .orElseThrow()
+                                .factory()
+                                .create(RuntimeContext.builder().sessionId("parent").build());
+        assertEquals(0, child.getMaxIncompleteTaskContinuations());
+
+        // Plain ReActAgent wrapped via fromAgent(...) keeps todo_write in the copied toolkit and
+        // must still fire incomplete-task continuation nudges at runtime.
+        AtomicInteger plainCalls = new AtomicInteger();
+        Model scriptedPlainModel =
+                new Model() {
+                    @Override
+                    public String getModelName() {
+                        return "plain-from-agent-model";
+                    }
+
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        int n = plainCalls.incrementAndGet();
+                        if (n == 1) {
+                            return Flux.just(
+                                    new ChatResponse(
+                                            "c1",
+                                            List.of(
+                                                    ToolUseBlock.builder()
+                                                            .id("todo-1")
+                                                            .name("todo_write")
+                                                            .input(
+                                                                    Map.of(
+                                                                            "todos",
+                                                                            List.of(
+                                                                                    Map.of(
+                                                                                            "content",
+                                                                                            "step 1",
+                                                                                            "status",
+                                                                                            "in_progress"),
+                                                                                    Map.of(
+                                                                                            "content",
+                                                                                            "step 2",
+                                                                                            "status",
+                                                                                            "pending"))))
+                                                            .build()),
+                                            null,
+                                            Map.of(),
+                                            "tool_calls"));
+                        }
+                        if (n == 2) {
+                            return Flux.just(
+                                    new ChatResponse(
+                                            "c2",
+                                            List.of(
+                                                    TextBlock.builder()
+                                                            .text("step 1 done, continuing...")
+                                                            .build()),
+                                            null,
+                                            Map.of(),
+                                            "stop"));
+                        }
+                        if (n == 3) {
+                            return Flux.just(
+                                    new ChatResponse(
+                                            "c3",
+                                            List.of(
+                                                    ToolUseBlock.builder()
+                                                            .id("todo-2")
+                                                            .name("todo_write")
+                                                            .input(
+                                                                    Map.of(
+                                                                            "todos",
+                                                                            List.of(
+                                                                                    Map.of(
+                                                                                            "content",
+                                                                                            "step 1",
+                                                                                            "status",
+                                                                                            "completed"),
+                                                                                    Map.of(
+                                                                                            "content",
+                                                                                            "step 2",
+                                                                                            "status",
+                                                                                            "completed"))))
+                                                            .build()),
+                                            null,
+                                            Map.of(),
+                                            "tool_calls"));
+                        }
+                        return Flux.just(
+                                new ChatResponse(
+                                        "c4",
+                                        List.of(TextBlock.builder().text("all finished").build()),
+                                        null,
+                                        Map.of(),
+                                        "stop"));
+                    }
+                };
+        ReActAgent plainSource =
+                ReActAgent.builder()
+                        .name("plain-source")
+                        .model(scriptedPlainModel)
+                        .toolkit(new Toolkit())
+                        .enableTaskList(true)
+                        .maxIncompleteTaskContinuations(2)
+                        .maxIters(10)
+                        .build();
+        try (HarnessAgent wrappedPlain =
+                HarnessAgent.Builder.fromAgent(plainSource)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .journalEnabled(false)
+                        .stateStore(new InMemoryAgentStateStore())
+                        .disableSubagents()
+                        .disableCompaction()
+                        .build()) {
+            assertEquals(2, wrappedPlain.getMaxIncompleteTaskContinuations());
+            Msg reply =
+                    wrappedPlain
+                            .call(
+                                    userText("run plain wrapped"),
+                                    RuntimeContext.builder().sessionId("plain-wrapped").build())
+                            .block(Duration.ofSeconds(10));
+            assertNotNull(reply);
+            assertEquals("all finished", reply.getTextContent());
+            assertEquals(4, plainCalls.get());
+        } finally {
+            plainSource.close();
+        }
+    }
 }

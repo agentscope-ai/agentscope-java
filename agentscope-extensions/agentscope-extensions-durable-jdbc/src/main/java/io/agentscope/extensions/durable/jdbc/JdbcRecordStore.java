@@ -417,9 +417,17 @@ public final class JdbcRecordStore implements RecordStore {
         long borrowedAt = 0;
         try (Connection connection = borrow(timing)) {
             if (timing != null) borrowedAt = System.nanoTime();
-            dialect.prepareDurableTransaction(connection, writable);
+            if (!(dialect instanceof PostgresDialect)) dialect.prepareDurableTransaction(connection, writable);
             connection.setAutoCommit(false);
             try {
+                if (!writable && dialect instanceof PostgresDialect) {
+                    // Keep snapshot settings local to this transaction, including on borrowed
+                    // connections.
+                    try (var statement = connection.createStatement()) {
+                        statement.execute(
+                                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+                    }
+                }
                 var transaction = new Scopes(connection, writable, timing);
                 if (writable) dialect.beginDurableWrite(connection, idleMillis.get());
                 T result = action.apply(transaction);
