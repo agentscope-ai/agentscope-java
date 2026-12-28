@@ -42,7 +42,22 @@ import java.util.function.Supplier;
  * identity rather than the (empty) caller context.
  */
 public final class BakedContextFilesystem
-        implements AbstractFilesystem, WorkspaceGlob.View, GrepListing.Source {
+        implements AbstractFilesystem, WorkspaceGlob.View, GrepListing.Source, GlobListing.Source {
+
+    @Override
+    public GlobListing globWithListing(RuntimeContext rc, String pattern, String path) {
+        return GlobListing.search(delegate, bakedRc, pattern, path);
+    }
+
+    @Override
+    public Predicate<String> globPresence(RuntimeContext rc, String path) {
+        return GlobListing.presence(delegate, bakedRc, path);
+    }
+
+    @Override
+    public WorkspaceGlob.Origins globOrigins(RuntimeContext rc, String scope) {
+        return WorkspaceGlob.origins(delegate, bakedRc, scope);
+    }
 
     @Override
     public GrepListing grepWithListing(

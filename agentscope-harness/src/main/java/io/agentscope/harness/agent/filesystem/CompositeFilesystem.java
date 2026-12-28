@@ -76,6 +76,33 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
     }
 
     @Override
+    public WorkspaceGlob.Origins globOrigins(RuntimeContext rc, String scope) {
+        if (getClass() != CompositeFilesystem.class) {
+            return WorkspaceGlob.View.super.globOrigins(rc, scope);
+        }
+        var selected = routeForPath(scope);
+        Map<String, WorkspaceGlob.Origins> origins = new HashMap<>();
+        return (path, test) -> {
+            var route = routeForPath(path);
+            if (route.routePrefix() != null && !route.matchesChildren()) {
+                // An exact mount has one candidate. Check it directly without listing its store.
+                return WorkspaceGlob.testOrigin(route.backend(), rc, route.backendPath(), test);
+            }
+            var lookup =
+                    origins.computeIfAbsent(
+                            route.routePrefix(),
+                            prefix -> {
+                                String directory =
+                                        Objects.equals(prefix, selected.routePrefix())
+                                                ? selected.backendPath()
+                                                : "/";
+                                return WorkspaceGlob.origins(route.backend(), rc, directory);
+                            });
+            return lookup.test(route.backendPath(), test);
+        };
+    }
+
+    @Override
     public boolean requiresLegacyFilesystemReplay() {
         return defaultBackend.requiresLegacyFilesystemReplay()
                 || sortedRoutes.stream()
@@ -450,17 +477,19 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
     private LsResult scopedLs(RuntimeContext context, String path) {
         RouteResult route = routeForPath(isRootScope(path) ? "/" : path);
         LsResult result = route.backend().ls(context, route.backendPath());
-        if (!result.isSuccess() && !result.isNotFound()) {
+        if (!result.isSuccess() && (!result.isNotFound() || result.truncated())) {
             return result;
         }
         Map<String, FileInfo> entries = new HashMap<>();
-        for (FileInfo file : result.isSuccess() ? result.entries() : List.<FileInfo>of()) {
-            FileInfo remapped =
-                    route.routePrefix() == null
-                            ? file
-                            : remapFileInfo(file, route.routePrefix(), route.matchesChildren());
-            if (isVisibleFrom(remapped.path(), route.routePrefix())) {
-                entries.put(stripLeadingSlash(remapped.path()), remapped);
+        if (result.isSuccess() && result.entries() != null) {
+            for (FileInfo file : result.entries()) {
+                FileInfo remapped =
+                        route.routePrefix() == null
+                                ? file
+                                : remapFileInfo(file, route.routePrefix(), route.matchesChildren());
+                if (isVisibleFrom(remapped.path(), route.routePrefix())) {
+                    entries.put(stripLeadingSlash(remapped.path()), remapped);
+                }
             }
         }
         String directory = scopeDirectory(path);
@@ -490,10 +519,12 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
         if (entries.isEmpty() && result.isNotFound() && !isDirectoryMountRoot(path, route)) {
             return result;
         }
-        return LsResult.success(
+        return new LsResult(
+                null,
                 entries.values().stream()
                         .sorted(Comparator.comparing(file -> stripLeadingSlash(file.path())))
-                        .toList());
+                        .toList(),
+                result.truncated());
     }
 
     private static boolean isDirectoryMountRoot(String path, RouteResult route) {
@@ -509,6 +540,7 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
     private GrepResult scopedGrep(
             RuntimeContext context, String pattern, String path, String glob) {
         List<GrepMatch> matches = new ArrayList<>();
+        boolean truncated = false;
         for (RouteResult route : scopedSearchRoutes(path)) {
             if (route.routePrefix() != null
                     && !route.matchesChildren()
@@ -519,6 +551,10 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
             GrepResult result = route.backend().grep(context, pattern, route.backendPath(), glob);
             if (!result.isSuccess()) {
                 return result;
+            }
+            truncated |= result.truncated();
+            if (result.matches() == null) {
+                continue;
             }
             for (GrepMatch match : result.matches()) {
                 if (route.routePrefix() != null
@@ -538,7 +574,7 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
             }
         }
         matches.sort(Comparator.comparing(match -> stripLeadingSlash(match.path())));
-        return GrepResult.success(matches);
+        return new GrepResult(null, matches, truncated);
     }
 
     private GlobResult scopedGlob(RuntimeContext context, String pattern, String path) {
@@ -546,6 +582,7 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
         String directory = scopeDirectory(path);
         RouteResult selected = routeForPath(path);
         List<FileInfo> matches = new ArrayList<>();
+        boolean truncated = false;
         for (RouteResult route : scopedSearchRoutes(path)) {
             boolean descendant = !Objects.equals(route.routePrefix(), selected.routePrefix());
             String routePattern = pattern;
@@ -566,6 +603,11 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
             if (!result.isSuccess()) {
                 return result;
             }
+            truncated |= result.truncated();
+            if (result.matches() == null) {
+                continue;
+            }
+            var origins = WorkspaceGlob.origins(route.backend(), context, route.backendPath());
             for (FileInfo file : result.matches()) {
                 FileInfo remapped =
                         route.routePrefix() == null
@@ -573,31 +615,24 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
                                 : remapFileInfo(file, route.routePrefix(), route.matchesChildren());
                 if (isVisibleFrom(remapped.path(), route.routePrefix())
                         && (!descendant
-                                || matchesMounted(
-                                        matcher,
-                                        route.backend(),
-                                        context,
-                                        file,
-                                        remapped,
-                                        directory))) {
+                                || matchesMounted(matcher, origins, file, remapped, directory))) {
                     matches.add(remapped);
                 }
             }
         }
         matches.sort(Comparator.comparing(file -> stripLeadingSlash(file.path())));
-        return GlobResult.success(matches);
+        return new GlobResult(null, matches, truncated);
     }
 
     private static boolean matchesMounted(
             WorkspaceGlob.MountMatcher matcher,
-            AbstractFilesystem backend,
-            RuntimeContext rc,
+            WorkspaceGlob.Origins origins,
             FileInfo file,
             FileInfo remapped,
             String directory) {
         String key = stripLeadingSlash(remapped.path());
         return key.startsWith(directory)
-                && matcher.matches(backend, rc, file.path(), key.substring(directory.length()));
+                && matcher.matches(origins, file.path(), key.substring(directory.length()));
     }
 
     // ==================== AbstractFilesystem ====================
@@ -725,7 +760,7 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
                 for (GrepMatch m : result.matches()) {
                     remapped.add(remapGrepMatch(m, route.routePrefix(), route.matchesChildren()));
                 }
-                return GrepResult.success(remapped);
+                return new GrepResult(null, remapped, !legacy && result.truncated());
             }
         }
 
@@ -735,6 +770,7 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
             if (!defaultResult.isSuccess()) {
                 return defaultResult;
             }
+            boolean truncated = defaultResult.truncated();
             if (defaultResult.matches() != null) {
                 for (GrepMatch m : defaultResult.matches()) {
                     if (isVisibleFrom(m.path(), null)) {
@@ -755,6 +791,7 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
                     if (!routeResult.isSuccess()) {
                         return routeResult;
                     }
+                    truncated |= routeResult.truncated();
                     if (routeResult.matches() != null) {
                         for (GrepMatch m : routeResult.matches()) {
                             if (!legacy
@@ -771,6 +808,7 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
                 if (!routeResult.isSuccess()) {
                     return routeResult;
                 }
+                truncated |= routeResult.truncated();
                 if (routeResult.matches() != null) {
                     for (GrepMatch m : routeResult.matches()) {
                         GrepMatch remapped = remapGrepMatch(m, entry.prefix(), true);
@@ -780,7 +818,7 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
                     }
                 }
             }
-            return GrepResult.success(allMatches);
+            return new GrepResult(null, allMatches, !legacy && truncated);
         }
 
         return defaultBackend.grep(runtimeContext, pattern, path, glob);
@@ -811,7 +849,7 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
             for (FileInfo fi : result.matches()) {
                 remapped.add(remapFileInfo(fi, route.routePrefix(), route.matchesChildren()));
             }
-            return GlobResult.success(remapped);
+            return new GlobResult(null, remapped, !legacyReplay && result.truncated());
         }
 
         // Non-root path that didn't match any route: delegate to default backend only.
@@ -825,18 +863,17 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
         if (!defaultResult.isSuccess() && !legacyReplay) {
             return defaultResult;
         }
+        boolean truncated = defaultResult.truncated();
         String effectivePattern = WorkspaceGlob.relativePattern(pattern);
         var matcher = new WorkspaceGlob.MountMatcher(effectivePattern, !legacyReplay);
         boolean replayMatching = WorkspaceGlob.replayMatching();
         if (defaultResult.isSuccess() && defaultResult.matches() != null) {
+            var origins = WorkspaceGlob.origins(defaultBackend, runtimeContext, path);
             for (FileInfo fi : defaultResult.matches()) {
                 if (isVisibleFrom(fi.path(), null)
                         && (replayMatching
                                 || matcher.acceptsDefault(
-                                        defaultBackend,
-                                        runtimeContext,
-                                        fi.path(),
-                                        stripLeadingSlash(fi.path())))) {
+                                        origins, fi.path(), stripLeadingSlash(fi.path())))) {
                     results.add(fi);
                 }
             }
@@ -862,18 +899,14 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
             if (!routeResult.isSuccess() && !legacyReplay) {
                 return routeResult;
             }
+            truncated |= routeResult.truncated();
             if (routeResult.isSuccess() && routeResult.matches() != null) {
+                var origins = WorkspaceGlob.origins(entry.backend(), runtimeContext, "/");
                 for (FileInfo fi : routeResult.matches()) {
                     FileInfo remapped = remapFileInfo(fi, entry.prefix(), true);
                     if (isVisibleFrom(remapped.path(), entry.prefix())
                             && (replayMatching
-                                    || matchesMounted(
-                                            matcher,
-                                            entry.backend(),
-                                            runtimeContext,
-                                            fi,
-                                            remapped,
-                                            ""))) {
+                                    || matchesMounted(matcher, origins, fi, remapped, ""))) {
                         results.add(remapped);
                     }
                 }
@@ -884,7 +917,7 @@ public class CompositeFilesystem implements AbstractFilesystem, WorkspaceGlob.Vi
             results.removeIf(file -> !matcher.matchesKey(stripLeadingSlash(file.path())));
         }
         results.sort(Comparator.comparing(FileInfo::path));
-        return GlobResult.success(results);
+        return new GlobResult(null, results, !legacyReplay && truncated);
     }
 
     @Override

@@ -108,6 +108,7 @@ Durable 工作区适配器重放旧收据时仍保留原来的变更顺序。
 `glob_files` 也能找到 `knowledge/runbook:api.md`。
 
 Overlay 搜索会调用自定义层覆写的 `grep`。普通工作区中任一层的沙箱报告输出截断时，`ls`、`grep` 和 `glob` 都会返回该错误。
+自定义后端可同时返回部分记录和 `truncated=true`。工作区文件工具会展示可见记录，并提示总数未知。空页也会保留这一提示。本地挂载遵循宿主匹配规则。在 Windows 上，`[!a].md` 会排除本地文件 `A.md`，也能匹配同名远端键。
 历史回放沿用原有的列举和搜索行为。普通目录列表保留远端名称中的字面反斜杠，因此文件 `notes\` 和目录 `notes/` 均可见。
 
 `BaseStore.listKeys(namespace, prefix, limit, offset)` 列出一个命名空间内的匹配键。

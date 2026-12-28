@@ -51,6 +51,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import reactor.util.context.Context;
+import reactor.util.function.Tuples;
 
 /**
  * Middleware that drains the message bus inbox before each reasoning step and injects the messages
@@ -129,38 +130,10 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
             return next.apply(input);
         }
 
-        Mono<List<BusEntry>> inbox = messageBus.inboxDrain(sessionId, maxDrainCount);
-
-        Mono<List<HintBlock>> staleHints =
-                asyncToolRegistry != null
-                        ? asyncToolRegistry
-                                .findStale(sessionId, staleTtl)
-                                .flatMap(
-                                        staleRecords -> {
-                                            List<HintBlock> hints = new ArrayList<>();
-                                            for (AsyncToolRecord rec : staleRecords) {
-                                                asyncToolRegistry.markTimeout(rec.id()).subscribe();
-                                                hints.add(
-                                                        new HintBlock(
-                                                                UUID.randomUUID()
-                                                                        .toString()
-                                                                        .replace("-", ""),
-                                                                "<system-reminder>Tool '"
-                                                                        + rec.toolName()
-                                                                        + "' (id="
-                                                                        + rec.toolCallId()
-                                                                        + ") did not complete"
-                                                                        + " (process crash or"
-                                                                        + " timeout). You may"
-                                                                        + " retry or proceed"
-                                                                        + " without the result."
-                                                                        + "</system-reminder>",
-                                                                "system"));
-                                            }
-                                            return Mono.just(hints);
-                                        })
-                        : Mono.just(List.of());
-
+        Mono<List<AsyncToolRecord>> staleRecords =
+                asyncToolRegistry == null
+                        ? Mono.just(List.of())
+                        : asyncToolRegistry.findStale(sessionId, staleTtl);
         Mono<List<Msg>> carriedTaskHints =
                 Mono.deferContextual(
                         context ->
@@ -169,15 +142,29 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                                                 ? context.get(PENDING_TASK_HINTS)
                                                 : new ArrayList<>()));
         return Mono.zip(
-                        inbox,
-                        staleHints,
+                        staleRecords,
                         carriedTaskHints,
                         messageBus.backgroundCompletions(ctx.getUserId(), sessionId, maxDrainCount))
+                // Draining consumes the queue. Wait until all companion reads succeed.
+                .zipWhen(reads -> messageBus.inboxDrain(sessionId, maxDrainCount))
+                .flatMap(
+                        batch -> {
+                            var reads = batch.getT1();
+                            return claimTimeouts(sessionId, reads.getT1())
+                                    .map(
+                                            claimed ->
+                                                    Tuples.of(
+                                                            claimed,
+                                                            reads.getT2(),
+                                                            reads.getT3(),
+                                                            batch.getT2()));
+                        })
                 .flatMapMany(
-                        tuple -> {
-                            List<Msg> taskHints = tuple.getT3();
+                        batch -> {
+                            List<AsyncToolRecord> stale = batch.getT1();
+                            List<Msg> taskHints = batch.getT2();
                             List<HintBlock> allHints = new ArrayList<>();
-                            for (BusEntry entry : tuple.getT1()) {
+                            for (BusEntry entry : batch.getT4()) {
                                 HintBlock hint = deserializeHintBlock(entry.payload());
                                 if (hint == null) continue;
                                 Msg taskHint =
@@ -188,10 +175,12 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                                 if (taskHint != null) taskHints.add(taskHint);
                                 else allHints.add(hint);
                             }
-                            allHints.addAll(tuple.getT2());
+                            for (AsyncToolRecord record : stale) {
+                                allHints.add(timeoutHint(record));
+                            }
 
                             var background = new LinkedHashMap<String, Msg>();
-                            for (BackgroundCompletion result : tuple.getT4()) {
+                            for (BackgroundCompletion result : batch.getT3()) {
                                 HintBlock hint = deserializeHintBlock(result.payload());
                                 if (hint == null) continue;
                                 Msg taskHint =
@@ -225,8 +214,8 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                                             + " tools)",
                                     allHints.size(),
                                     sessionId,
-                                    allHints.size() - tuple.getT2().size(),
-                                    tuple.getT2().size());
+                                    allHints.size() - stale.size(),
+                                    stale.size());
 
                             AgentState state = RuntimeContext.resolveAgentState(ctx, agent);
                             List<Msg> notifications = List.of();
@@ -256,6 +245,40 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                                                             withTaskHints, notifications)))
                                     .doOnComplete(taskHints::clear);
                         });
+    }
+
+    private Mono<List<AsyncToolRecord>> claimTimeouts(
+            String sessionId, List<AsyncToolRecord> stale) {
+        // A failed drain must leave every candidate available. After a successful drain, a
+        // failed record update must not discard queue entries or other timeout notifications.
+        return Flux.fromIterable(stale)
+                .filter(record -> sessionId.equals(record.sessionId()))
+                .filterWhen(
+                        record ->
+                                Mono.defer(() -> asyncToolRegistry.tryMarkTimeout(record))
+                                        .onErrorResume(
+                                                error -> {
+                                                    log.warn(
+                                                            "Failed to mark async tool {} as timed"
+                                                                    + " out in session {}",
+                                                            record.id(),
+                                                            sessionId,
+                                                            error);
+                                                    return Mono.just(false);
+                                                }))
+                .collectList();
+    }
+
+    private static HintBlock timeoutHint(AsyncToolRecord record) {
+        return new HintBlock(
+                UUID.randomUUID().toString().replace("-", ""),
+                "<system-reminder>Tool '"
+                        + record.toolName()
+                        + "' (id="
+                        + record.toolCallId()
+                        + ") did not complete (process crash or timeout). You may retry or proceed"
+                        + " without the result.</system-reminder>",
+                "system");
     }
 
     private Flux<AgentEvent> withBackground(

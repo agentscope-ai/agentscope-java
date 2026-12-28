@@ -50,6 +50,7 @@ import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
+import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 /**
@@ -141,7 +142,13 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                                                                                 .getSimpleName();
                                                         for (ToolUseBlock tc : input.toolCalls()) {
                                                             asyncToolRegistry
-                                                                    .fail(tc.getId(), errMsg)
+                                                                    .fail(
+                                                                            ctx == null
+                                                                                    ? null
+                                                                                    : ctx
+                                                                                            .getSessionId(),
+                                                                            tc.getId(),
+                                                                            errMsg)
                                                                     .subscribe();
                                                         }
                                                     }
@@ -272,23 +279,60 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                         .reduce((a, b) -> a + ", " + b)
                         .orElse("unknown");
 
+        String result = resultText.length() > 0 ? resultText.toString() : "(no output)";
         String hintContent =
                 String.format(
                         "<system-reminder>Tool '%s' running in background has completed.\n\n"
                                 + "Result:\n\n%s</system-reminder>",
-                        toolNames, resultText.length() > 0 ? resultText.toString() : "(no output)");
+                        toolNames, result);
 
         String hintId = UUID.randomUUID().toString().replace("-", "");
         Map<String, Object> hintPayload =
                 Map.of("type", "hint", "id", hintId, "hint", hintContent, "source", "tool_output");
 
-        if (asyncToolRegistry != null) {
-            String resultStr = resultText.length() > 0 ? resultText.toString() : "(no output)";
-            for (ToolUseBlock tc : toolCalls) {
-                asyncToolRegistry.complete(tc.getId(), resultStr).subscribe();
-            }
-        }
+        Mono<Void> settled =
+                asyncToolRegistry == null
+                        ? Mono.empty()
+                        : Flux.fromIterable(toolCalls)
+                                .concatMap(
+                                        call ->
+                                                Mono.defer(
+                                                                () ->
+                                                                        asyncToolRegistry.complete(
+                                                                                sessionId,
+                                                                                call.getId(),
+                                                                                result))
+                                                        .onErrorResume(
+                                                                error -> {
+                                                                    log.warn(
+                                                                            "Failed to record"
+                                                                                + " completion of"
+                                                                                + " tool {} in"
+                                                                                + " session {}",
+                                                                            call.getId(),
+                                                                            sessionId,
+                                                                            error);
+                                                                    return Mono.empty();
+                                                                }))
+                                .then();
+        settled.then(
+                        Mono.fromRunnable(
+                                () ->
+                                        publishBackgroundResult(
+                                                toolCalls,
+                                                ctx,
+                                                sessionId,
+                                                hintPayload,
+                                                resultsByCall)))
+                .subscribe();
+    }
 
+    private void publishBackgroundResult(
+            List<ToolUseBlock> toolCalls,
+            RuntimeContext ctx,
+            String sessionId,
+            Map<String, Object> hintPayload,
+            Map<String, StringBuilder> resultsByCall) {
         boolean subagentsOnly =
                 !toolCalls.isEmpty()
                         && toolCalls.stream().allMatch(AsyncToolMiddleware::isSubagentCall);
@@ -324,10 +368,7 @@ public class AsyncToolMiddleware implements HarnessRuntimeMiddleware {
                                         sessionId,
                                         error.getMessage()));
 
-        log.info(
-                "Background tool '{}' completed, pushed result to inbox: session={}",
-                toolNames,
-                sessionId);
+        log.info("Background tool result pushed to inbox: session={}", sessionId);
     }
 
     private static boolean isSubagentCall(ToolUseBlock call) {

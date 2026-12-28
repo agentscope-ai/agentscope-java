@@ -44,6 +44,11 @@ public final class RoutedSandboxFilesystem
         implements AbstractSandboxFilesystem, WorkspaceGlob.View {
 
     @Override
+    public WorkspaceGlob.Origins globOrigins(RuntimeContext rc, String scope) {
+        return composite.globOrigins(rc, scope);
+    }
+
+    @Override
     public boolean testGlobOrigin(
             RuntimeContext rc, String path, Predicate<AbstractFilesystem> test) {
         return composite.testGlobOrigin(rc, path, test);

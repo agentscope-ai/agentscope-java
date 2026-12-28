@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.filesystem.remote;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.GlobListing;
 import io.agentscope.harness.agent.filesystem.GrepListing;
 import io.agentscope.harness.agent.filesystem.WorkspaceGlob;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
@@ -40,6 +41,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -48,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -65,7 +68,8 @@ import java.util.stream.Stream;
  *     () -> List.of("sessions", sessionIdSupplier.get(), "filesystem"));
  * }</pre>
  */
-public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source {
+public class RemoteFilesystem
+        implements AbstractFilesystem, GrepListing.Source, GlobListing.Source {
 
     @Override
     public <T> T readSnapshot(Supplier<T> read) {
@@ -548,27 +552,55 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
         if (!indexKeys) {
             return new GrepListing(result, file -> exists(runtimeContext, file));
         }
-        // exists() includes virtual directories. Keep the unfiltered keys, not just grep hits.
+        return new GrepListing(result, listedPaths(runtimeContext, normalizedPath, keys, true));
+    }
+
+    private Predicate<String> listedPaths(
+            RuntimeContext rc, String directory, Collection<String> keys, boolean includesExact) {
+        // A directory listing covers its descendants. The search root itself can also be a file.
         var visible = new TreeSet<String>();
         keys.forEach(key -> visible.add(canonicalKey(key)));
-        return new GrepListing(
-                result,
-                file -> {
-                    String key = normalizePath(file);
-                    if (!key.equals(normalizedPath) && relativeTo(key, normalizedPath) == null) {
-                        return exists(runtimeContext, file);
-                    }
-                    if (visible.contains(key)) {
-                        return true;
-                    }
-                    String prefix = key.equals("/") ? "/" : key + "/";
-                    String next = visible.ceiling(prefix);
-                    return next != null && next.startsWith(prefix);
-                });
+        return file -> {
+            String key = normalizePath(file);
+            if (visible.contains(key)) {
+                return true;
+            }
+            if (key.equals(directory)
+                    ? !includesExact && !key.equals("/")
+                    : relativeTo(key, directory) == null) {
+                return exists(rc, file);
+            }
+            String prefix = key.equals("/") ? "/" : key + "/";
+            String next = visible.ceiling(prefix);
+            return next != null && next.startsWith(prefix);
+        };
     }
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
+        return globListing(runtimeContext, pattern, path, false).result();
+    }
+
+    @Override
+    public GlobListing globWithListing(RuntimeContext rc, String pattern, String path) {
+        // Subclasses can override glob or exists independently.
+        if (getClass() != RemoteFilesystem.class || usesLegacyKeys()) {
+            return new GlobListing(glob(rc, pattern, path), file -> exists(rc, file));
+        }
+        return globListing(rc, pattern, path, true);
+    }
+
+    @Override
+    public Predicate<String> globPresence(RuntimeContext rc, String scope) {
+        if (getClass() != RemoteFilesystem.class || usesLegacyKeys()) {
+            return file -> exists(rc, file);
+        }
+        String directory = normalizePath(scope);
+        return listedPaths(rc, directory, listAllKeys(rc, directory), false);
+    }
+
+    private GlobListing globListing(
+            RuntimeContext runtimeContext, String pattern, String path, boolean indexKeys) {
         String normalizedPath = normalizePath(path);
         String effectivePattern = WorkspaceGlob.relativePattern(pattern);
 
@@ -578,7 +610,8 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
                         : WorkspaceGlob.recursive(effectivePattern);
 
         List<String> matched = new ArrayList<>();
-        for (String key : listAllKeys(runtimeContext, normalizedPath)) {
+        List<String> keys = listAllKeys(runtimeContext, normalizedPath);
+        for (String key : keys) {
             if (!matchesPathPrefix(key, normalizedPath)) {
                 continue;
             }
@@ -593,7 +626,11 @@ public class RemoteFilesystem implements AbstractFilesystem, GrepListing.Source 
         List<FileInfo> results = new ArrayList<>();
         forEachFile(getNamespace(runtimeContext), matched, item -> results.add(fileInfoOf(item)));
         results.sort(Comparator.comparing(FileInfo::path));
-        return GlobResult.success(results);
+        return new GlobListing(
+                GlobResult.success(results),
+                indexKeys
+                        ? listedPaths(runtimeContext, normalizedPath, keys, false)
+                        : file -> exists(runtimeContext, file));
     }
 
     private void forEachFile(

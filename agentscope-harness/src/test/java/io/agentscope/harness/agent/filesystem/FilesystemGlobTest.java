@@ -21,12 +21,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -47,8 +49,10 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -447,6 +451,160 @@ class FilesystemGlobTest {
                 outer.glob(RT, "docs/team/file.md", "/").matches().stream()
                         .map(FileInfo::path)
                         .toList());
+    }
+
+    @Test
+    void negatedClassUsesTheCandidatesOriginWhenFoldingRemovesAMatch() {
+        var local = mock(LocalFilesystem.class);
+        var remote = new RemoteFilesystem(new InMemoryStore());
+        for (String pattern : List.of("[!a].md", "[!a-z].md", "[a-z].md")) {
+            boolean positive = pattern.equals("[a-z].md");
+            var matcher =
+                    new WorkspaceGlob.MountMatcher(
+                            pattern, true, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+            assertEquals(positive, matcher.matches(local, RT, "/A.md", "team/A.md"), pattern);
+            assertEquals(!positive, matcher.matches(remote, RT, "/A.md", "team/A.md"), pattern);
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void windowsNegatedClassesKeepOnlyVisibleLocalAndRemoteMatches(@TempDir Path dir)
+            throws Exception {
+        Files.writeString(dir.resolve("A.md"), "local");
+        Files.writeString(dir.resolve("B.md"), "local");
+        var local = new LocalFilesystem(dir, true);
+        var remote = new RemoteFilesystem(new InMemoryStore());
+        for (String file : List.of("A.md", "a.md", "B.md")) {
+            assertTrue(remote.write(RT, file, "remote").isSuccess());
+        }
+        var empty = new RemoteFilesystem(new InMemoryStore());
+        var mounted =
+                new CompositeFilesystem(empty, Map.of("team/host/", local, "team/store/", remote));
+        for (String scope : List.of("/", "team")) {
+            assertEquals(
+                    List.of("team/host/B.md", "team/store/A.md", "team/store/B.md"),
+                    mounted.glob(RT, "[!a].md", scope).matches().stream()
+                            .map(FileInfo::path)
+                            .toList());
+            assertEquals(
+                    List.of("team/store/A.md", "team/store/B.md"),
+                    mounted.glob(RT, "[!a-z].md", scope).matches().stream()
+                            .map(FileInfo::path)
+                            .toList());
+        }
+        var exact = new CompositeFilesystem(remote, Map.of("A.md", local));
+        assertEquals(
+                List.of("/B.md"),
+                exact.glob(RT, "[!a].md", "/").matches().stream().map(FileInfo::path).toList());
+        var reversed = new CompositeFilesystem(local, Map.of("A.md", remote));
+        assertEquals(
+                List.of("/B.md", "A.md"),
+                reversed.glob(RT, "[!a].md", "/").matches().stream().map(FileInfo::path).toList());
+    }
+
+    @Test
+    void overlayGlobReusesTheUpperKeyListingForCaseOnlyLowerHits() {
+        var store = spy(new InMemoryStore());
+        var upper = new RemoteFilesystem(store);
+        var lower = mock(LocalFilesystem.class);
+        var paths = IntStream.range(0, 100).mapToObj(i -> "/doc-" + i + ".MD").toList();
+        when(lower.glob(RT, "*.md", "/"))
+                .thenReturn(
+                        GlobResult.success(
+                                paths.stream().map(p -> FileInfo.ofFile(p, 1, "")).toList()));
+        // Slashless persisted files and implied directories both shadow an exact lower spelling.
+        store.put(List.of("filesystem"), "doc-0.MD", Map.of("content", "upper"));
+        assertTrue(upper.write(RT, "doc-1.MD/child", "upper").isSuccess());
+        assertTrue(upper.write(RT, "DOC-2.MD", "different key").isSuccess());
+        clearInvocations(store);
+        var fs = new OverlayFilesystem(new BakedContextFilesystem(upper, RT), lower);
+        assertEquals(
+                paths.subList(2, 100),
+                fs.glob(RT, "*.md", "/").matches().stream().map(FileInfo::path).toList());
+        verify(store, times(2)).listKeys(any(), anyString(), anyInt(), anyInt());
+        verify(store, never()).get(any(), anyString());
+        verify(store, never()).getMany(any(), any());
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void mountedCaseOnlyGlobBatchesRemoteOriginChecks(@TempDir Path dir) throws Exception {
+        var store = spy(new InMemoryStore());
+        var overlay =
+                new OverlayFilesystem(new RemoteFilesystem(store), new LocalFilesystem(dir, true));
+        var mounted =
+                new CompositeFilesystem(
+                        new RemoteFilesystem(new InMemoryStore()), Map.of("team/docs/", overlay));
+        for (int count : List.of(1, 100)) {
+            var expected =
+                    IntStream.range(0, count).mapToObj(i -> "doc-" + i + ".MD").sorted().toList();
+            for (String name : expected) {
+                Files.writeString(dir.resolve(name), "local");
+            }
+            for (String scope : List.of("/", "team")) {
+                clearInvocations(store);
+                assertEquals(
+                        expected.stream().map(name -> "team/docs/" + name).toList(),
+                        mounted.glob(RT, "*.md", scope).matches().stream()
+                                .map(FileInfo::path)
+                                .toList());
+                verify(store, times(2)).listKeys(any(), anyString(), anyInt(), anyInt());
+                verify(store, never()).get(any(), anyString());
+                verify(store, never()).getMany(any(), any());
+            }
+        }
+    }
+
+    @Test
+    void mountedOriginChecksStayWithinTheirRouteAndBakedNamespace() {
+        var store = spy(new InMemoryStore());
+        var upper = new RemoteFilesystem(store, rc -> List.of(rc.getUserId()));
+        var local = mock(LocalFilesystem.class);
+        var matcher =
+                new WorkspaceGlob.MountMatcher(
+                        "*.md", true, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        var left = RuntimeContext.builder().userId("left").build();
+        var right = RuntimeContext.builder().userId("right").build();
+        store.put(List.of("left"), "sub/doc-0.MD", Map.of("content", "override"));
+        store.put(List.of("right"), "/sub/doc-1.MD/child", Map.of("content", "implicit directory"));
+        var overlay = new OverlayFilesystem(upper, local);
+        var mounted =
+                new CompositeFilesystem(
+                        local,
+                        Map.of(
+                                "left/", new BakedContextFilesystem(overlay, left),
+                                "right/", new BakedContextFilesystem(overlay, right)));
+        var origins = mounted.globOrigins(RT, "/");
+        clearInvocations(store);
+        for (int i = 0; i < 100; i++) {
+            String file = "/sub/doc-" + i + ".MD";
+            assertEquals(i != 0, matcher.matches(origins, "left" + file, "left" + file));
+            assertEquals(i != 1, matcher.matches(origins, "right" + file, "right" + file));
+        }
+        verify(store, times(4)).listKeys(any(), anyString(), anyInt(), anyInt());
+        verify(store, never()).get(any(), anyString());
+        verify(store, never()).getMany(any(), any());
+    }
+
+    @Test
+    void nestedExactMountChecksTheFileWithoutEnumeratingUnrelatedKeys(@TempDir Path dir)
+            throws Exception {
+        var store = spy(new InMemoryStore());
+        store.put(List.of(), "/unrelated/file", Map.of("content", "other"));
+        Files.writeString(dir.resolve("Guide.MD"), "local");
+        var local = new LocalFilesystem(dir, true);
+        var overlay = new OverlayFilesystem(new RemoteFilesystem(store), local);
+        var inner = new CompositeFilesystem(local, Map.of("Guide.MD", overlay));
+        var outer = new CompositeFilesystem(local, Map.of("team/", inner));
+        var matcher =
+                new WorkspaceGlob.MountMatcher(
+                        "*.md", true, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+
+        clearInvocations(store);
+        assertTrue(matcher.matches(outer.globOrigins(RT, "/"), "team/Guide.MD", "team/Guide.MD"));
+        verify(store, never()).listKeys(any(), eq(""), anyInt(), anyInt());
+        verify(store, never()).listKeys(any(), eq("/"), anyInt(), anyInt());
     }
 
     @Test

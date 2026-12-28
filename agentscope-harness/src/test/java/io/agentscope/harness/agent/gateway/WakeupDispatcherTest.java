@@ -34,6 +34,7 @@ import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
 import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
@@ -51,6 +52,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -95,6 +97,44 @@ class WakeupDispatcherTest {
                 "Expected runWakeup to be called within 6s");
         assertEquals(1, target.wokenSessions.size());
         assertEquals("sess-wakeup-1", target.wokenSessions.get(0));
+    }
+
+    @Test
+    void sessionListingFailureDoesNotDelayOtherWakeups() {
+        var unavailable = new AtomicReference<String>();
+        var fs =
+                new LocalFilesystem(tmpDir, true) {
+                    @Override
+                    public LsResult ls(RuntimeContext ctx, String path) {
+                        if (path.replaceAll("/+$", "").equals(unavailable.get())) {
+                            return new LsResult("output limit", null, true);
+                        }
+                        return super.ls(ctx, path);
+                    }
+                };
+        var bus = new WorkspaceMessageBus(fs, "/bus", Duration.ofDays(1));
+        bus.backgroundCompletion("user", "retry", "agent", "first", Map.of(), true).block();
+        String directory =
+                fs.ls(RuntimeContext.empty(), "/bus/background").entries().stream()
+                        .filter(entry -> entry.isDirectory())
+                        .findFirst()
+                        .orElseThrow()
+                        .path();
+        bus.backgroundCompletion("user", "healthy", "agent", "second", Map.of(), true).block();
+        unavailable.set(directory.replaceAll("/+$", ""));
+        target.addKnown("retry");
+        target.addKnown("healthy");
+
+        try (var firstPoll = new WakeupDispatcher(bus, target)) {
+            firstPoll.start();
+            assertEquals(List.of("healthy"), target.wokenSessions);
+        }
+        bus.acknowledgeBackgroundCompletion("user", "healthy", "second").block();
+        unavailable.set(null);
+        try (var nextPoll = new WakeupDispatcher(bus, target)) {
+            nextPoll.start();
+            assertEquals(List.of("healthy", "retry"), target.wokenSessions);
+        }
     }
 
     @Test

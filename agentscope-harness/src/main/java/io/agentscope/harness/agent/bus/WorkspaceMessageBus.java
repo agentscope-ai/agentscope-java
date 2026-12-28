@@ -146,10 +146,19 @@ public class WorkspaceMessageBus implements MessageBus {
         return Mono.fromCallable(
                 () -> {
                     String dir = busRoot + "/background";
-                    return listDirectory(dir).stream()
-                            .filter(FileInfo::isDirectory)
-                            .flatMap(entry -> readCompletions(entry.path(), true, 1).stream())
-                            .toList();
+                    List<BackgroundCompletion> candidates = new ArrayList<>();
+                    for (FileInfo entry : listDirectory(dir)) {
+                        if (!entry.isDirectory()) continue;
+                        try {
+                            candidates.addAll(readCompletions(entry.path(), true, 1));
+                        } catch (RuntimeException error) {
+                            log.warn(
+                                    "Skipping background wakeup directory {} until the next poll",
+                                    entry.path(),
+                                    error);
+                        }
+                    }
+                    return candidates;
                 });
     }
 

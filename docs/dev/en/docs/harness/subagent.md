@@ -138,6 +138,8 @@ For Durable execution, list workers with `SubagentDeclaration.async(...)` on a `
 
 With a shared workspace bus, upgrade the dispatchers and the Harness processes that read the completion inbox before upgrading the processes that publish completions. Existing wakeup queue entries are still drained during the upgrade.
 
+If a completion or stale-tool lookup signals an error, the session inbox stays queued for the next reasoning attempt. The workspace registry updates an offloaded tool by its session and call ID, even when its root listing is incomplete. If one session’s completion directory cannot be scanned, the dispatcher continues waking other sessions in the same poll and retries the skipped directory on its next poll.
+
 The setting also applies when a local task is promoted after a synchronous timeout, or when a remote task keeps running after the synchronous wait expires. The application's `TaskRepository.SUPPRESS_COMPLETION_CALLBACK` runtime context flag takes precedence, suppressing both the inbox hint and the wakeup while keeping the stored result available.
 
 When a local subagent returns `GenerateReason.MAX_ITERATIONS`, its result is marked `status: max_iterations` and explicitly identified as partial, preserving all text and document references. This applies to synchronous replies, background results and timeout-promoted results. The tool result remains successful and the background task lifecycle remains `COMPLETED`; these mean execution returned, not that the requested work is complete. Other replies and inherited iteration budgets are unchanged. Remote tasks without a protocol-provided generation reason are not inferred from reply text.

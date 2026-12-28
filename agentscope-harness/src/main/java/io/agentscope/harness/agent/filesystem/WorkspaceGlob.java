@@ -68,6 +68,21 @@ public final class WorkspaceGlob {
     /** Transparent views translate the context and path before testing a result's origin. */
     interface View {
         boolean testGlobOrigin(RuntimeContext rc, String path, Predicate<AbstractFilesystem> test);
+
+        default Origins globOrigins(RuntimeContext rc, String scope) {
+            return (path, test) -> testGlobOrigin(rc, path, test);
+        }
+    }
+
+    @FunctionalInterface
+    interface Origins {
+        boolean test(String path, Predicate<AbstractFilesystem> test);
+    }
+
+    static Origins origins(AbstractFilesystem fs, RuntimeContext rc, String scope) {
+        return fs instanceof View view
+                ? view.globOrigins(rc, scope)
+                : (path, test) -> test.test(fs);
     }
 
     static boolean testOrigin(
@@ -78,16 +93,22 @@ public final class WorkspaceGlob {
         return fs instanceof View view ? view.testGlobOrigin(rc, path, test) : test.test(fs);
     }
 
-    /** One matcher per search. Only host-origin results use the native path provider. */
+    /** Apply host folding only to candidates from a local filesystem. */
     static final class MountMatcher {
-        private final String glob;
-        private final boolean replay = replayMatching();
         private final Predicate<String> matcher;
-        private Predicate<String> host;
+        private final Predicate<String> host;
 
         MountMatcher(String glob, boolean recursive) {
-            this.glob = glob;
+            this(glob, recursive, HOST_FLAGS);
+        }
+
+        MountMatcher(String glob, boolean recursive, int hostFlags) {
+            boolean replay = replayMatching();
             matcher = compileRecursive(glob, recursive, replay);
+            host =
+                    replay || hostFlags == 0
+                            ? matcher
+                            : compileRecursive(glob, recursive, false, hostFlags);
         }
 
         boolean matchesKey(String key) {
@@ -95,23 +116,28 @@ public final class WorkspaceGlob {
         }
 
         boolean matches(AbstractFilesystem fs, RuntimeContext rc, String path, String key) {
-            if (matcher.test(key)) {
-                return true;
-            }
-            if (replay || HOST_FLAGS == 0) {
-                return false;
-            }
-            if (host == null) {
-                host = compileRecursive(glob, true, false, HOST_FLAGS);
-            }
-            return host.test(key)
-                    && testOrigin(fs, rc, path, leaf -> leaf instanceof LocalFilesystem);
+            return matches((file, test) -> testOrigin(fs, rc, file, test), path, key);
         }
 
-        boolean acceptsDefault(AbstractFilesystem fs, RuntimeContext rc, String path, String key) {
+        boolean matches(Origins origins, String path, String key) {
+            boolean portableMatch = matcher.test(key);
+            if (host == matcher) {
+                return portableMatch;
+            }
+            boolean hostMatch = host.test(key);
+            if (hostMatch == portableMatch) {
+                return portableMatch;
+            }
+            // Folding can remove a match too, for example [!a] against a Windows file named A.
+            return origins.test(path, leaf -> leaf instanceof LocalFilesystem)
+                    ? hostMatch
+                    : portableMatch;
+        }
+
+        boolean acceptsDefault(Origins origins, String path, String key) {
             // A shell's find -name can return extra candidates; other defaults already matched.
             return matcher.test(key)
-                    || testOrigin(fs, rc, path, leaf -> !(leaf instanceof BaseSandboxFilesystem));
+                    || origins.test(path, leaf -> !(leaf instanceof BaseSandboxFilesystem));
         }
     }
 

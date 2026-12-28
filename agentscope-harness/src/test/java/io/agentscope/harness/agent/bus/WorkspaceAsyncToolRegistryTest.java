@@ -34,9 +34,16 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 class WorkspaceAsyncToolRegistryTest {
 
@@ -179,6 +186,96 @@ class WorkspaceAsyncToolRegistryTest {
         List<AsyncToolRecord> staleS2 = registry.findStale("s2", Duration.ofMinutes(5)).block();
         assertEquals(1, staleS2.size());
         assertEquals("r2", staleS2.get(0).id());
+    }
+
+    @Test
+    void staleScanChecksStoredSessionWhenSanitizedDirectoriesCollide() {
+        var foreign =
+                new AsyncToolRecord(
+                        "foreign",
+                        "a/b",
+                        "private-tool",
+                        "f",
+                        AsyncToolRecord.RUNNING,
+                        Instant.EPOCH);
+        var mine =
+                new AsyncToolRecord(
+                        "mine", "a_b", "tool", "m", AsyncToolRecord.RUNNING, Instant.EPOCH);
+        registry.register(foreign).block();
+        registry.register(mine).block();
+
+        assertEquals(List.of(mine), registry.findStale("a_b", Duration.ZERO).block());
+        registry.markTimeout("a_b", "mine").block();
+        assertTrue(registry.findStale("a_b", Duration.ZERO).block().isEmpty());
+        assertEquals(List.of(foreign), registry.findStale("a/b", Duration.ZERO).block());
+    }
+
+    @Test
+    void claimingATimeoutPreservesExistingRegistryOverrides() {
+        var calls = new AtomicInteger();
+        registry =
+                new WorkspaceAsyncToolRegistry(new LocalFilesystem(tempDir, true), "/registry") {
+                    @Override
+                    public Mono<Void> markTimeout(String id) {
+                        return Mono.defer(
+                                        () -> {
+                                            calls.incrementAndGet();
+                                            return super.markTimeout(id);
+                                        })
+                                .subscribeOn(Schedulers.boundedElastic());
+                    }
+                };
+        var record =
+                new AsyncToolRecord(
+                        "r", "s", "tool", "call", AsyncToolRecord.RUNNING, Instant.EPOCH);
+        registry.register(record).block();
+
+        var claim = registry.tryMarkTimeout(record);
+        assertEquals(true, claim.block());
+        assertEquals(false, claim.block());
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void onlyOneWorkspaceInstanceClaimsTheRunningRecord() throws Exception {
+        var other =
+                new WorkspaceAsyncToolRegistry(new LocalFilesystem(tempDir, true), "/async-tools");
+        var record =
+                new AsyncToolRecord("t", "s", "tool", "t", AsyncToolRecord.RUNNING, Instant.EPOCH);
+        registry.register(record).block();
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var claims =
+                    List.of(registry, other).stream()
+                            .map(
+                                    view ->
+                                            pool.submit(
+                                                    () -> {
+                                                        ready.countDown();
+                                                        start.await();
+                                                        return view.tryMarkTimeout(record).block();
+                                                    }))
+                            .toList();
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            start.countDown();
+            int winners = 0;
+            for (var claim : claims) {
+                if (claim.get(5, TimeUnit.SECONDS)) winners++;
+            }
+            assertEquals(1, winners);
+            assertEquals(
+                    AsyncToolRecord.TIMEOUT,
+                    JsonUtils.getJsonCodec()
+                            .fromJson(
+                                    Files.readString(tempDir.resolve("async-tools/s/t.json")),
+                                    AsyncToolRecord.class)
+                            .status());
+        } finally {
+            start.countDown();
+            pool.shutdownNow();
+        }
     }
 
     @Test

@@ -71,6 +71,35 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
     }
 
     @Override
+    public WorkspaceGlob.Origins globOrigins(RuntimeContext rc, String scope) {
+        // Public glob overrides and custom origin routing must retain their own semantics.
+        if (getClass() != OverlayFilesystem.class && getClass() != ShellAwareOverlay.class) {
+            return WorkspaceGlob.View.super.globOrigins(rc, scope);
+        }
+        return new WorkspaceGlob.Origins() {
+            private Predicate<String> upperExists;
+            private final WorkspaceGlob.Origins upperOrigins =
+                    WorkspaceGlob.origins(upper, rc, scope);
+            private final WorkspaceGlob.Origins lowerOrigins =
+                    WorkspaceGlob.origins(lower, rc, scope);
+
+            @Override
+            public boolean test(String path, Predicate<AbstractFilesystem> test) {
+                // Most patterns agree across backends. Only enumerate keys on the first
+                // disagreement.
+                if (upperExists == null) {
+                    try {
+                        upperExists = GlobListing.presence(upper, rc, scope);
+                    } catch (SecurityException invisible) {
+                        upperExists = file -> upper.exists(rc, file);
+                    }
+                }
+                return (contains(upperExists, path) ? upperOrigins : lowerOrigins).test(path, test);
+            }
+        };
+    }
+
+    @Override
     public <T> T readSnapshot(Supplier<T> read) {
         return upper.readSnapshot(() -> lower.readSnapshot(read));
     }
@@ -223,9 +252,10 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
         LsResult upperResult = lsOrNothing(upper, runtimeContext, path);
         LsResult lowerResult = lsOrNothing(lower, runtimeContext, path);
 
-        if (!Boolean.TRUE.equals(LEGACY_LISTING.get())) {
-            if (upperResult.truncated()) return upperResult;
-            if (lowerResult.truncated()) return lowerResult;
+        boolean replay = Boolean.TRUE.equals(LEGACY_LISTING.get());
+        if (!replay) {
+            if (upperResult.truncated() && !upperResult.isSuccess()) return upperResult;
+            if (lowerResult.truncated() && !lowerResult.isSuccess()) return lowerResult;
         }
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
             return lowerResult;
@@ -236,6 +266,12 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
         Map<String, FileInfo> merged = new LinkedHashMap<>();
         if (lowerResult.isSuccess() && lowerResult.entries() != null) {
             for (FileInfo fi : lowerResult.entries()) {
+                // A missing entry in an incomplete upper page may still shadow this lower entry.
+                if (!replay
+                        && upperResult.truncated()
+                        && contains(upper, runtimeContext, listedPath(fi))) {
+                    continue;
+                }
                 merged.put(listingKey(lower, runtimeContext, fi), fi);
             }
         }
@@ -244,7 +280,10 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
                 merged.put(listingKey(upper, runtimeContext, fi), fi);
             }
         }
-        return LsResult.success(new ArrayList<>(merged.values()));
+        return new LsResult(
+                null,
+                new ArrayList<>(merged.values()),
+                !replay && (upperResult.truncated() || lowerResult.truncated()));
     }
 
     private String listingKey(AbstractFilesystem layer, RuntimeContext rc, FileInfo file) {
@@ -252,11 +291,16 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
         if (path.indexOf('\\') < 0 || requiresLegacyFilesystemReplay()) {
             return FilesystemUtils.entryKey(path);
         }
-        // Remote ls appends a slash to directories. Backslashes in their names are literal.
-        if (file.isDirectory() && path.endsWith("/")) {
-            path = path.substring(0, path.length() - 1);
-        }
-        return searchKey(layer, rc, path);
+        return searchKey(layer, rc, listedPath(file));
+    }
+
+    private static String listedPath(FileInfo file) {
+        // ls appends a slash to directories. Look up the name itself in the other layer,
+        // where it may refer to a regular file. Backslashes in remote names remain literal.
+        String path = file.path();
+        return file.isDirectory() && path.length() > 1 && path.endsWith("/")
+                ? path.substring(0, path.length() - 1)
+                : path;
     }
 
     @Override
@@ -315,9 +359,10 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
         GrepResult upperResult = listing.result();
         GrepResult lowerResult = grepOrNothing(lower, runtimeContext, pattern, path, glob);
 
-        if (!WorkspaceGlob.replayMatching()) {
-            if (upperResult.truncated()) return upperResult;
-            if (lowerResult.truncated()) return lowerResult;
+        boolean replay = WorkspaceGlob.replayMatching();
+        if (!replay) {
+            if (upperResult.truncated() && !upperResult.isSuccess()) return upperResult;
+            if (lowerResult.truncated() && !lowerResult.isSuccess()) return lowerResult;
         }
 
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
@@ -329,7 +374,6 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
             // grep filters content before the merge. No upper hit does not imply no upper file.
             Map<String, Boolean> shadowed = new HashMap<>();
             var upperExists = listing.exists();
-            boolean replay = WorkspaceGlob.replayMatching();
             if (!replay && upperResult.isSuccess() && upperResult.matches() != null) {
                 upperResult.matches().forEach(hit -> shadowed.put(hit.path(), true));
             }
@@ -345,7 +389,10 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
                 merged.put(searchKey(upper, runtimeContext, m.path()) + ":" + m.line(), m);
             }
         }
-        return GrepResult.success(new ArrayList<>(merged.values()));
+        return new GrepResult(
+                null,
+                new ArrayList<>(merged.values()),
+                !replay && (upperResult.truncated() || lowerResult.truncated()));
     }
 
     @Override
@@ -356,18 +403,29 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
     }
 
     private GlobResult globLayers(RuntimeContext runtimeContext, String pattern, String path) {
-        GlobResult upperResult = globOrNothing(upper, runtimeContext, pattern, path);
+        GlobListing listing;
+        try {
+            listing = GlobListing.search(upper, runtimeContext, pattern, path);
+        } catch (SecurityException invisible) {
+            listing =
+                    new GlobListing(
+                            GlobResult.success(List.of()),
+                            file -> contains(upper, runtimeContext, file));
+        }
+        GlobResult upperResult = listing.result();
         GlobResult lowerResult = globOrNothing(lower, runtimeContext, pattern, path);
 
-        if (!WorkspaceGlob.replayMatching()) {
-            if (upperResult.truncated()) return upperResult;
-            if (lowerResult.truncated()) return lowerResult;
+        boolean replay = WorkspaceGlob.replayMatching();
+        if (!replay) {
+            if (upperResult.truncated() && !upperResult.isSuccess()) return upperResult;
+            if (lowerResult.truncated() && !lowerResult.isSuccess()) return lowerResult;
         }
 
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
             return lowerResult;
         }
 
+        boolean truncated = !replay && (upperResult.truncated() || lowerResult.truncated());
         Map<String, FileInfo> merged = new LinkedHashMap<>();
         if (lowerResult.isSuccess() && lowerResult.matches() != null) {
             var matcher =
@@ -381,11 +439,15 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
                             : searchKey(lower, runtimeContext, path);
             for (FileInfo fi : lowerResult.matches()) {
                 String key = searchKey(lower, runtimeContext, fi.path());
-                // If both layers match the name, the normal merge below already prefers upper.
+                // For incomplete pages, a matching name need not have a returned upper row.
                 if (matcher == null
-                        || matcher.matches(
-                                upper, runtimeContext, fi.path(), relativeGlobKey(key, directory))
-                        || !contains(upper, runtimeContext, fi.path())) {
+                        || (!truncated
+                                && matcher.matches(
+                                        upper,
+                                        runtimeContext,
+                                        fi.path(),
+                                        relativeGlobKey(key, directory)))
+                        || !contains(listing.exists(), fi.path())) {
                     merged.put(key, fi);
                 }
             }
@@ -395,7 +457,7 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
                 merged.put(searchKey(upper, runtimeContext, fi.path()), fi);
             }
         }
-        return GlobResult.success(new ArrayList<>(merged.values()));
+        return new GlobResult(null, new ArrayList<>(merged.values()), truncated);
     }
 
     private static boolean contains(AbstractFilesystem backend, RuntimeContext rc, String path) {
