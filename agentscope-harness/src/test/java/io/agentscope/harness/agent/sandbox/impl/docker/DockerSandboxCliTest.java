@@ -241,6 +241,49 @@ class DockerSandboxCliTest {
         }
     }
 
+    @Test
+    void hydratePropagatesArchiveReadFailureWhenTarExitsSuccessfully() throws Exception {
+        DockerSandbox sandbox =
+                new DockerSandbox(state("hydrate-write-failure")) {
+                    @Override
+                    void runDockerCliBlocking(int timeoutSeconds, String... command) {
+                        // The mkdir round trip is covered by other CLI tests.
+                    }
+                };
+        Process tar = mock(Process.class);
+        when(tar.getOutputStream()).thenReturn(new ByteArrayOutputStream());
+        when(tar.getErrorStream()).thenReturn(new ByteArrayInputStream(new byte[0]));
+        when(tar.waitFor(anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(tar.exitValue()).thenReturn(0);
+        InputStream archive =
+                new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        throw new IOException("archive read failed");
+                    }
+                };
+
+        try (var ignored =
+                mockConstruction(
+                        ProcessBuilder.class,
+                        (builder, context) -> {
+                            when(builder.start()).thenReturn(tar);
+                        })) {
+            SandboxException.SandboxRuntimeException error =
+                    assertThrows(
+                            SandboxException.SandboxRuntimeException.class,
+                            () -> sandbox.doHydrateWorkspace(archive));
+
+            assertEquals(
+                    io.agentscope.harness.agent.sandbox.SandboxErrorCode
+                            .WORKSPACE_ARCHIVE_WRITE_ERROR,
+                    error.getErrorCode());
+            assertTrue(error.getCause() instanceof IOException);
+            assertEquals("archive read failed", error.getCause().getMessage());
+            verify(tar).waitFor(anyLong(), any(TimeUnit.class));
+        }
+    }
+
     private static DockerSandboxState state(String sessionId) {
         DockerSandboxState state = new DockerSandboxState();
         state.setSessionId(sessionId);

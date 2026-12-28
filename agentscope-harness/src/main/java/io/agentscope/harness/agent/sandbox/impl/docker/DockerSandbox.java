@@ -36,6 +36,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -384,10 +385,6 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                         () -> {
                             try (OutputStream stdin = process.getOutputStream()) {
                                 archive.transferTo(stdin);
-                            } catch (IOException e) {
-                                log.warn(
-                                        "[sandbox-docker] Error writing archive to container stdin",
-                                        e);
                             }
                             return null;
                         });
@@ -399,7 +396,12 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
 
         boolean exited = false;
         try {
-            writeFuture.get(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            Throwable writeFailure = null;
+            try {
+                writeFuture.get(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } catch (ExecutionException e) {
+                writeFailure = e.getCause() != null ? e.getCause() : e;
+            }
             exited = process.waitFor(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!exited) {
                 throw new SandboxException.SandboxRuntimeException(
@@ -407,12 +409,24 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                         "docker tar extract timed out for container: " + containerId);
             }
 
+            String stderr = stderrFuture.get();
             int exitCode = process.exitValue();
             if (exitCode != 0) {
-                String stderr = stderrFuture.get();
+                SandboxException.SandboxRuntimeException failure =
+                        new SandboxException.SandboxRuntimeException(
+                                SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
+                                "docker tar extract failed (exit=" + exitCode + "): " + stderr);
+                if (writeFailure != null) {
+                    failure.addSuppressed(writeFailure);
+                }
+                throw failure;
+            }
+            if (writeFailure != null) {
                 throw new SandboxException.SandboxRuntimeException(
-                        SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
-                        "docker tar extract failed (exit=" + exitCode + "): " + stderr);
+                        SandboxErrorCode.WORKSPACE_ARCHIVE_WRITE_ERROR,
+                        "Failed to write workspace archive to docker tar stdin for container: "
+                                + containerId,
+                        writeFailure);
             }
         } finally {
             if (!exited) {
