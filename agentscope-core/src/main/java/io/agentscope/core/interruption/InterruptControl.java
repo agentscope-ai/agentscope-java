@@ -18,6 +18,8 @@ package io.agentscope.core.interruption;
 import io.agentscope.core.message.Msg;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
 /** A runtime-only cooperative interrupt signal owned by one execution, never by a session. */
 public final class InterruptControl {
@@ -26,6 +28,7 @@ public final class InterruptControl {
     private final AtomicReference<Msg> userMessage = new AtomicReference<>(null);
     private final AtomicReference<InterruptSource> source =
             new AtomicReference<>(InterruptSource.USER);
+    private volatile Sinks.Empty<Void> signal = Sinks.empty();
 
     /**
      * Raise the interrupt signal.
@@ -35,11 +38,21 @@ public final class InterruptControl {
      *     null})
      */
     public void trigger(InterruptSource src, Msg msg) {
-        this.source.set(src != null ? src : InterruptSource.USER);
-        if (msg != null) {
-            this.userMessage.set(msg);
+        Sinks.Empty<Void> current;
+        synchronized (this) {
+            this.source.set(src != null ? src : InterruptSource.USER);
+            if (msg != null) {
+                this.userMessage.set(msg);
+            }
+            this.flag.set(true);
+            current = signal;
         }
-        this.flag.set(true);
+        current.tryEmitEmpty();
+    }
+
+    /** Completes when the current execution is interrupted, even if it emits no more data. */
+    public Mono<Void> whenInterrupted() {
+        return signal.asMono();
     }
 
     /** @return {@code true} if this execution has been interrupted and not yet reset */
@@ -58,10 +71,11 @@ public final class InterruptControl {
     }
 
     /** Clear the interrupt signal back to its initial (non-interrupted) state. */
-    public void reset() {
+    public synchronized void reset() {
         flag.set(false);
         userMessage.set(null);
         source.set(InterruptSource.USER);
+        signal = Sinks.empty();
     }
 
     /** Build an {@link InterruptContext} snapshot of the current signal. */
