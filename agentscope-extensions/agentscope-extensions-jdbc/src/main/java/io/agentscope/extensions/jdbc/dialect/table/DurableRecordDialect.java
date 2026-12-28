@@ -100,7 +100,9 @@ public interface DurableRecordDialect {
 
     /** Isolation needed before starting the transaction, or NONE to leave the session alone. */
     default int durableIsolation(boolean writable) {
-        return writable ? Connection.TRANSACTION_READ_COMMITTED : Connection.TRANSACTION_REPEATABLE_READ;
+        return writable
+                ? Connection.TRANSACTION_READ_COMMITTED
+                : Connection.TRANSACTION_REPEATABLE_READ;
     }
 
     /** Close after commit or rollback, before returning the connection to its pool. */
@@ -110,7 +112,8 @@ public interface DurableRecordDialect {
         void close() throws SQLException;
     }
 
-    default TransactionSettings prepareDurableTransaction(Connection c, boolean writable) throws SQLException {
+    default TransactionSettings prepareDurableTransaction(Connection c, boolean writable)
+            throws SQLException {
         int required = durableIsolation(writable);
         if (required == Connection.TRANSACTION_NONE) return () -> {};
         int previous = c.getTransactionIsolation();
