@@ -1945,7 +1945,55 @@ class ReActAgentFinalAnswerGateTest {
         assertCumulativeCacheRead(null, null);
     }
 
-    private static void assertCumulativeCacheRead(ChatUsage first, ChatUsage second) {
+    @Test
+    void cumulativeCacheReadPreservesPresenceAfterMessageJsonRoundTrip() {
+        ChatUsage missing = ChatUsage.builder().inputTokens(100).outputTokens(20).build();
+        ChatUsage reportedZero =
+                ChatUsage.builder().inputTokens(100).outputTokens(20).cachedTokens(0).build();
+        ChatUsage reportedPositive =
+                ChatUsage.builder().inputTokens(100).outputTokens(20).cachedTokens(80).build();
+
+        for (boolean metadata : new boolean[] {false, true}) {
+            ChatUsage restoredMissing = roundTripUsageInMessage(missing, metadata);
+            ChatUsage restoredZero = roundTripUsageInMessage(reportedZero, metadata);
+            ChatUsage restoredPositive = roundTripUsageInMessage(reportedPositive, metadata);
+            assertEquals(missing, restoredMissing);
+            assertEquals(reportedZero, restoredZero);
+            assertEquals(reportedPositive, restoredPositive);
+
+            assertRestoredCumulativeCacheRead(restoredZero, restoredZero, 0, true);
+            assertRestoredCumulativeCacheRead(restoredZero, restoredMissing, 0, false);
+            assertRestoredCumulativeCacheRead(restoredMissing, restoredZero, 0, false);
+            assertRestoredCumulativeCacheRead(restoredPositive, restoredMissing, 80, false);
+            assertRestoredCumulativeCacheRead(restoredMissing, restoredPositive, 80, false);
+            assertRestoredCumulativeCacheRead(restoredPositive, restoredZero, 80, true);
+        }
+    }
+
+    private static ChatUsage roundTripUsageInMessage(ChatUsage usage, boolean metadata) {
+        Msg.Builder builder = Msg.builder().role(MsgRole.ASSISTANT).textContent("reply");
+        if (metadata) {
+            builder.metadata(Map.of(MessageMetadataKeys.CHAT_USAGE, usage));
+        } else {
+            builder.usage(usage);
+        }
+        var codec = JsonUtils.getJsonCodec();
+        return codec.fromJson(codec.toJson(builder.build()), Msg.class).getChatUsage();
+    }
+
+    private static void assertRestoredCumulativeCacheRead(
+            ChatUsage first, ChatUsage second, int expectedCachedTokens, boolean expectedReported) {
+        GateRecorder gate = recordCumulativeCacheRead(first, second);
+        ChatUsage total = gate.inputs.get(1).cumulativeUsage();
+        assertNotNull(total);
+        assertEquals(expectedReported, total.hasCachedTokens());
+        assertEquals(expectedCachedTokens, total.getCachedTokens());
+        assertEquals(200, total.getInputTokens());
+        assertEquals(40, total.getOutputTokens());
+        assertEquals(240, total.getTotalTokens());
+    }
+
+    private static GateRecorder recordCumulativeCacheRead(ChatUsage first, ChatUsage second) {
         ScriptedModel model =
                 new ScriptedModel(
                         List.of(
@@ -1975,6 +2023,11 @@ class ReActAgentFinalAnswerGateTest {
         agent.call(List.of(new UserMessage("hi"))).block(TIMEOUT);
 
         assertEquals(List.of(0, 1), gate.retryCounts());
+        return gate;
+    }
+
+    private static void assertCumulativeCacheRead(ChatUsage first, ChatUsage second) {
+        GateRecorder gate = recordCumulativeCacheRead(first, second);
         ChatUsage firstTotal = gate.inputs.get(0).cumulativeUsage();
         if (first == null) {
             assertNull(firstTotal);
