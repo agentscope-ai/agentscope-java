@@ -18,11 +18,15 @@ package io.agentscope.extensions.mysql.sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxExecutionGuard;
 import io.agentscope.harness.agent.sandbox.SandboxIsolationKey;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.Objects;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
@@ -47,6 +51,7 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
     private static final Logger log = LoggerFactory.getLogger(JdbcSandboxExecutionGuard.class);
 
     private static final String DEFAULT_KEY_PREFIX = "agentscope:sandbox:lock:";
+    private static final int MAX_LOCK_NAME_LENGTH = 64;
 
     private final DataSource dataSource;
     private final String keyPrefix;
@@ -98,12 +103,19 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
 
     private String composeLockName(SandboxIsolationKey key) {
         String raw = keyPrefix + key.getScope().name().toLowerCase() + ":" + key.getValue();
-        if (raw.length() <= 64) {
+        if (raw.length() <= MAX_LOCK_NAME_LENGTH) {
             return raw;
         }
-        // MySQL GET_LOCK() supports max 64 characters; hash if longer
-        int hash = raw.hashCode();
-        return raw.substring(0, 50) + ":" + Integer.toHexString(hash);
+        // Match the unified JDBC MySQL dialect's prefix and 128-bit SHA-256 suffix.
+        try {
+            byte[] digest =
+                    MessageDigest.getInstance("SHA-256")
+                            .digest(raw.getBytes(StandardCharsets.UTF_8));
+            String suffix = HexFormat.of().formatHex(digest, 0, 16);
+            return raw.substring(0, MAX_LOCK_NAME_LENGTH - 1 - suffix.length()) + ":" + suffix;
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm not available", e);
+        }
     }
 
     private static final class MysqlLease implements SandboxLease {
@@ -160,12 +172,18 @@ public final class JdbcSandboxExecutionGuard implements SandboxExecutionGuard {
             return this;
         }
 
+        /** Sets the positive lock timeout in whole seconds, with a minimum of one second. */
         public Builder lockTimeout(Duration timeout) {
             Objects.requireNonNull(timeout, "timeout");
             if (timeout.isNegative() || timeout.isZero()) {
                 throw new IllegalArgumentException("timeout must be positive");
             }
-            this.lockTimeoutSeconds = (int) timeout.toSeconds();
+            long seconds = timeout.toSeconds();
+            if (seconds > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException(
+                        "timeout must not exceed " + Integer.MAX_VALUE + " whole seconds");
+            }
+            this.lockTimeoutSeconds = Math.max(1, (int) seconds);
             return this;
         }
 
