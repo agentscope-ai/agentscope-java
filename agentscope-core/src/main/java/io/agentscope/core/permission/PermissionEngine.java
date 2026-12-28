@@ -43,9 +43,14 @@ import reactor.core.publisher.Mono;
  * <p>The engine snapshots rules from the supplied {@link PermissionContextState} into its own mutable
  * tables on construction; the original context is never mutated. Use {@link #addRule} to extend
  * the engine's rule set at runtime.
+ *
+ * <p>Rule table access is guarded by an internal lock so concurrent {@link #addRule}, {@link
+ * #checkPermission}, and snapshot getter calls are thread-safe. Rule evaluation iterates over
+ * immutable snapshots without holding the lock.
  */
 public final class PermissionEngine {
 
+    private final Object rulesLock = new Object();
     private final PermissionContextState context;
     private final Map<String, List<PermissionRule>> allowRules;
     private final Map<String, List<PermissionRule>> denyRules;
@@ -98,12 +103,14 @@ public final class PermissionEngine {
      */
     public void addRule(PermissionRule rule) {
         Objects.requireNonNull(rule, "rule must not be null");
-        switch (rule.behavior()) {
-            case ALLOW -> PermissionContextState.addIfAbsent(allowRules, rule);
-            case DENY -> PermissionContextState.addIfAbsent(denyRules, rule);
-            case ASK -> PermissionContextState.addIfAbsent(askRules, rule);
-            case PASSTHROUGH -> {
-                // PASSTHROUGH rules are not stored; they signal "defer to engine".
+        synchronized (rulesLock) {
+            switch (rule.behavior()) {
+                case ALLOW -> PermissionContextState.addIfAbsent(allowRules, rule);
+                case DENY -> PermissionContextState.addIfAbsent(denyRules, rule);
+                case ASK -> PermissionContextState.addIfAbsent(askRules, rule);
+                case PASSTHROUGH -> {
+                    // PASSTHROUGH rules are not stored; they signal "defer to engine".
+                }
             }
         }
     }
@@ -123,13 +130,15 @@ public final class PermissionEngine {
         return unmodifiableSnapshot(askRules);
     }
 
-    private static Map<String, List<PermissionRule>> unmodifiableSnapshot(
+    private Map<String, List<PermissionRule>> unmodifiableSnapshot(
             Map<String, List<PermissionRule>> source) {
-        Map<String, List<PermissionRule>> snapshot = new HashMap<>();
-        for (Map.Entry<String, List<PermissionRule>> e : source.entrySet()) {
-            snapshot.put(e.getKey(), List.copyOf(e.getValue()));
+        synchronized (rulesLock) {
+            Map<String, List<PermissionRule>> snapshot = new HashMap<>();
+            for (Map.Entry<String, List<PermissionRule>> e : source.entrySet()) {
+                snapshot.put(e.getKey(), List.copyOf(e.getValue()));
+            }
+            return Collections.unmodifiableMap(snapshot);
         }
-        return Collections.unmodifiableMap(snapshot);
     }
 
     /**
@@ -304,10 +313,12 @@ public final class PermissionEngine {
         return null;
     }
 
-    private static List<PermissionRule> rulesFor(
+    private List<PermissionRule> rulesFor(
             Map<String, List<PermissionRule>> table, String toolName) {
-        List<PermissionRule> rules = table.get(toolName);
-        return rules == null ? List.of() : rules;
+        synchronized (rulesLock) {
+            List<PermissionRule> rules = table.get(toolName);
+            return rules == null ? List.of() : List.copyOf(rules);
+        }
     }
 
     private boolean ruleMatches(ToolBase tool, PermissionRule rule, Map<String, Object> input) {
