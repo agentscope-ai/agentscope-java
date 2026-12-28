@@ -7161,6 +7161,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             String userId, String sessionId, PermissionContextState permissionContext) {
         replacePermissionContext(stateContext(userId, sessionId), permissionContext);
     }
+    /**
+     * Rebuilds the cached {@link PermissionEngine} for the session identified by {@code ctx} from
+     * its current in-memory {@link AgentState} without persisting state.
+     */
+    public void refreshPermissionEngine(RuntimeContext ctx) {
+        AgentState state = getAgentState(ctx);
+        permissionEngineCache.put(slotKey(ctx), new PermissionEngine(state.getPermissionContext()));
+    }
+
 
     public void replacePermissionContext(
             RuntimeContext context, PermissionContextState permissionContext) {
