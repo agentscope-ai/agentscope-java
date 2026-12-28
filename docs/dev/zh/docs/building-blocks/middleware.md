@@ -237,6 +237,8 @@ ReActAgent agent =
 
 采集的 span 包含 Agent 名称、模型名、消息数和工具名。模型返回用量时，也会记录 token 数。
 
+默认不采集工具内容。可通过 `new OtelTracingMiddleware(true)` 或 `new OtelTracingMiddleware(appSdk, true)` 为单个实例开启采集。仅在允许向导出端发送敏感工具数据时启用。非文本输出块只记录类型，超过 16,384 个字符的 JSON 内容不会导出。
+
 ### TaskReminderMiddleware
 
 `enableTaskList(true)` 会同时注册 `todo_write` 工具和提醒中间件。模型优先从最新的完整工具结果读取待办进度，必要时通过临时的 `<TASK_STATE>` 提醒获取当前状态。提醒不会写入对话历史。
