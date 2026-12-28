@@ -16,7 +16,6 @@
 package io.agentscope.extensions.redis.state;
 
 import io.agentscope.core.state.AgentStateStore;
-import io.agentscope.core.state.ListHashUtil;
 import io.agentscope.core.state.State;
 import io.agentscope.core.state.VersionedState;
 import io.agentscope.core.util.JsonUtils;
@@ -320,41 +319,19 @@ public class RedisAgentStateStore implements AgentStateStore {
     public void save(String userId, String sessionId, String key, List<? extends State> values) {
         RedisAgentStateKeyLayout keyLayout = resolveKeyLayout(userId, sessionId);
         String listKey = keyLayout.getListKey(key);
-        String hashKey = listKey + HASH_SUFFIX;
-        String keysKey = keyLayout.getKeysKey();
-        try {
-            // Compute current hash
-            String currentHash = ListHashUtil.computeHash(values);
-            // Get stored hash
-            String storedHash = client.get(hashKey);
-            // Get current list length
-            long existingCount = client.getListLength(listKey);
-            // Determine if full rewrite is needed
-            boolean needsFullRewrite =
-                    ListHashUtil.needsFullRewrite(values, storedHash, (int) existingCount);
-            if (needsFullRewrite) {
-                // Delete and recreate the list
-                client.deleteKeys(listKey);
-                for (State item : values) {
-                    String json = JsonUtils.getJsonCodec().toJson(item);
-                    client.rightPushList(listKey, json);
-                }
-            } else if (values.size() > existingCount) {
-                // Incremental append
-                List<? extends State> newItems = values.subList((int) existingCount, values.size());
-                for (State item : newItems) {
-                    String json = JsonUtils.getJsonCodec().toJson(item);
-                    client.rightPushList(listKey, json);
-                }
+        // Use Lua script for atomic list save: delete + RPUSH all + set hash + add to set
+        String payload = "";
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) {
+                payload += ",";
             }
-            // else: no change, skip
-            // Update hash
-            client.set(hashKey, currentHash);
-            // Track this key in the session's key set
-            client.addToSet(keysKey, keyLayout.getListTrackKey(key));
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to save list: " + key, e);
+            payload += JsonUtils.getJsonCodec().toJson(values.get(i));
         }
+        client.evalScript(
+                RedisStateVersionSupport.LIST_SAVE_SCRIPT,
+                List.of(listKey, listKey + HASH_SUFFIX, keyLayout.getKeysKey()),
+                RedisStateVersionSupport.listSaveScriptArgs(
+                        payload, null, keyLayout.getListTrackKey(key)));
     }
 
     @Override

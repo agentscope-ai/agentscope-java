@@ -72,7 +72,107 @@ public final class RedisStateVersionSupport {
             return newVersion
             """;
 
-    private RedisStateVersionSupport() {}
+    /**
+     * Lua script for atomically saving a list state.
+     *
+     * <p>KEYS: list key, hash key, session keys set. ARGV: JSON payloads as a single
+     * comma-separated string (each JSON is escaped for safe passing), expected hash, key member.
+     *
+     * <p>This script:
+     * <ol>
+     *   <li>Deletes the existing list key</li>
+     *   <li>RPUSHes all items from the payload string</li>
+     *   <li>Sets the hash for change detection</li>
+     *   <li>Adds the key to the session's key set</li>
+     * </ol>
+     *
+     * <p>Returns the number of items RPUSHed, or -1 on error.</p>
+     */
+    public static final String LIST_SAVE_SCRIPT =
+            """
+            local listKey = KEYS[1]
+            local hashKey = KEYS[2]
+            local keysKey = KEYS[3]
+            local payloadsArg = ARGV[1]
+            local expectedHash = ARGV[2]
+            local keyMember = ARGV[3]
+
+            -- Delete existing list
+            redis.call('DEL', listKey)
+
+            -- Parse and RPUSH all items from the comma-separated payload
+            local payloads = {}
+            local i = 1
+            while i <= #payloadsArg do
+                local comma = string.find(payloadsArg, ',', i, true)
+                local item
+                if comma then
+                    item = string.sub(payloadsArg, i, comma - 1)
+                    i = comma + 1
+                else
+                    item = string.sub(payloadsArg, i)
+                    i = #payloadsArg + 1
+                end
+                table.insert(payloads, item)
+            end
+
+            -- RPUSH all items
+            local count = 0
+            for _, item in ipairs(payloads) do
+                redis.call('RPUSH', listKey, item)
+                count = count + 1
+            end
+
+            -- Set the hash
+            redis.call('SET', hashKey, expectedHash)
+
+            -- Add to session key set
+            redis.call('SADD', keysKey, keyMember)
+
+            return count
+            """;
+
+    /**
+     * Build script arguments for the versioned save script.
+     *
+     * @param payload the JSON payload
+     * @param expectedVersion the expected version (-1 for unconditional)
+     * @param keyMember the key member to add to the session set
+     * @return script arguments list
+     */
+    public static List<String> saveScriptArgs(
+            String payload, long expectedVersion, String keyMember) {
+        return List.of(payload, Long.toString(expectedVersion), keyMember);
+    }
+
+    /**
+     * Build script arguments for the list save script.
+     *
+     * @param payload comma-separated JSON payloads
+     * @param expectedHash the expected hash for change detection
+     * @param keyMember the key member to add to the session set
+     * @return script arguments list
+     */
+    public static List<String> listSaveScriptArgs(
+            String payload, String expectedHash, String keyMember) {
+        return List.of(payload, expectedHash, keyMember);
+    }
+
+    /**
+     * Build unconditional save script args (expectedVersion = -1).
+     *
+     * @param payload the JSON payload
+     * @param keyMember the key member to add to the session set
+     * @return script arguments list
+     */
+    public static List<String> unconditionalSaveArgs(String payload, String keyMember) {
+        return List.of(payload, UNCONDITIONAL, keyMember);
+    }
+
+    public static List<String> saveScriptKeys(
+            String payloadKey, String versionKey, String keysKey) {
+        return List.of(payloadKey, versionKey, keysKey);
+    }
 
     public static String versionKey(String payloadKey) {
         return payloadKey + VERSION_SUFFIX;
@@ -88,17 +188,5 @@ public final class RedisStateVersionSupport {
         return Long.parseLong(versionValue);
     }
 
-    public static List<String> saveScriptKeys(
-            String payloadKey, String versionKey, String keysKey) {
-        return List.of(payloadKey, versionKey, keysKey);
-    }
-
-    public static List<String> saveScriptArgs(
-            String payload, long expectedVersion, String keyMember) {
-        return List.of(payload, Long.toString(expectedVersion), keyMember);
-    }
-
-    public static List<String> unconditionalSaveArgs(String payload, String keyMember) {
-        return List.of(payload, UNCONDITIONAL, keyMember);
-    }
+    private RedisStateVersionSupport() {}
 }

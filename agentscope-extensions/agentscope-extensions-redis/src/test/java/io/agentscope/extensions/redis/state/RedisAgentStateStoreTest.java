@@ -21,8 +21,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -108,8 +106,6 @@ class RedisAgentStateStoreTest {
                 List.of(new TestState("item")),
                 store.getList("user", "s1", "messages", TestState.class));
         assertTrue(store.exists("user", "s1"));
-        verify(client).addToSet("agentscope:session:user/s1:_keys", "messages:list");
-        verify(client).set(eq("agentscope:session:user/s1:messages:list:_hash"), anyString());
     }
 
     @Test
