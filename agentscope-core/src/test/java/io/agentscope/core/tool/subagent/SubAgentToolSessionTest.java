@@ -40,9 +40,19 @@ import io.agentscope.core.journal.ThreadJournal;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.MiddlewareBase;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.permission.PermissionBehavior;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionMode;
+import io.agentscope.core.permission.PermissionRule;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.InMemoryAgentStateStore;
+import io.agentscope.core.state.PlanModeContextState;
+import io.agentscope.core.state.Task;
+import io.agentscope.core.state.TaskContextState;
+import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.ToolEmitter;
 import io.agentscope.core.tool.Toolkit;
@@ -227,5 +237,153 @@ class SubAgentToolSessionTest {
                 .runtimeContext(parent)
                 .emitter(mock(ToolEmitter.class))
                 .build();
+    }
+
+    @Test
+    void restoresExtendedAgentStateAndRebuildsPermissionEngineOnResume() {
+        InMemoryAgentStateStore stateStore = new InMemoryAgentStateStore();
+        String childSessionId = "child-resume-1";
+        PermissionRule denyBash =
+                new PermissionRule("bash", null, PermissionBehavior.DENY, "saved-policy");
+        PermissionContextState savedPermissions =
+                PermissionContextState.builder()
+                        .mode(PermissionMode.EXPLORE)
+                        .addDenyRule("bash", denyBash)
+                        .build();
+        PlanModeContextState savedPlan = new PlanModeContextState(true, "plans/fix.md");
+        TaskContextState savedTasks = new TaskContextState();
+        TaskContextState.Scope scope =
+                new TaskContextState.Scope("task-1", "verify resume", "user");
+        savedTasks.beginTask(scope, 0);
+        savedTasks.replaceTasks(
+                List.of(
+                        Task.builder()
+                                .id("t1")
+                                .subject("restore state")
+                                .description("check resumed state")
+                                .state(Task.State.IN_PROGRESS)
+                                .build()),
+                1);
+        Msg retryDraft = Msg.builder().textContent("rejected draft").build();
+
+        AgentState persisted =
+                AgentState.builder()
+                        .sessionId(childSessionId)
+                        .threadId("default")
+                        .userId("merchant")
+                        .permissionContext(savedPermissions)
+                        .planModeContext(savedPlan)
+                        .tasksContext(savedTasks)
+                        .build();
+        persisted.setReturnDirectTurn("turn-42");
+        persisted.setFinalAnswerRetry(List.of(retryDraft));
+
+        stateStore.save("merchant", childSessionId, "agent_state", persisted);
+
+        AtomicReference<AgentState> observedState = new AtomicReference<>();
+        MiddlewareBase probe =
+                new MiddlewareBase() {
+                    @Override
+                    public void onAgentStateReady(
+                            Agent agent,
+                            RuntimeContext ctx,
+                            AgentState state,
+                            List<Msg> inputMessages) {
+                        observedState.set(state);
+                    }
+                };
+
+        java.util.concurrent.atomic.AtomicBoolean bashExecuted =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        ToolBase bashTool =
+                new ToolBase(
+                        "bash",
+                        "run shell",
+                        Map.of("type", "object", "properties", Map.of()),
+                        false,
+                        true,
+                        false,
+                        null,
+                        false,
+                        false) {
+                    @Override
+                    public reactor.core.publisher.Mono<ToolResultBlock> callAsync(
+                            ToolCallParam param) {
+                        bashExecuted.set(true);
+                        return reactor.core.publisher.Mono.just(ToolResultBlock.text("executed"));
+                    }
+                };
+        Toolkit sharedToolkit = new Toolkit();
+        sharedToolkit.registerAgentTool(bashTool);
+
+        java.util.concurrent.atomic.AtomicInteger modelCalls =
+                new java.util.concurrent.atomic.AtomicInteger();
+        MockModel childModel =
+                new MockModel(
+                        ignored -> {
+                            if (modelCalls.getAndIncrement() == 0) {
+                                return List.of(
+                                        ChatResponse.builder()
+                                                .content(
+                                                        List.of(
+                                                                ToolUseBlock.builder()
+                                                                        .id("call-1")
+                                                                        .name("bash")
+                                                                        .input(Map.of())
+                                                                        .build()))
+                                                .build());
+                            }
+                            return List.of(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("done")
+                                                                    .build()))
+                                            .build());
+                        });
+
+        // Reuse the same ReActAgent instance so its permissionEngineCache starts warm with BYPASS.
+        ReActAgent reusedChild =
+                ReActAgent.builder()
+                        .name("child")
+                        .sysPrompt("You are helpful")
+                        .model(childModel)
+                        .toolkit(sharedToolkit)
+                        .middleware(probe)
+                        .build();
+        RuntimeContext staleChildCtx =
+                RuntimeContext.builder().userId("merchant").sessionId(childSessionId).build();
+        reusedChild.replacePermissionContext(
+                staleChildCtx,
+                PermissionContextState.builder().mode(PermissionMode.BYPASS).build());
+
+        SubAgentTool tool =
+                new SubAgentTool(
+                        () -> reusedChild, SubAgentConfig.builder().stateStore(stateStore).build());
+
+        RuntimeContext parent =
+                RuntimeContext.builder().userId("merchant").sessionId("parent-resume").build();
+        tool.callAsync(param("Continue", childSessionId, parent)).block(Duration.ofSeconds(10));
+
+        AgentState live = observedState.get();
+        assertEquals(savedPermissions, live.getPermissionContext());
+        assertEquals(savedPlan, live.getPlanModeContext());
+        assertEquals(savedTasks, live.getTasksContext());
+        assertFalse(
+                bashExecuted.get(),
+                "rebuilt PermissionEngine must block bash instead of reusing stale BYPASS cache");
+        // ReActAgent clears returnDirectTurn/finalAnswerRetry when a new turnId starts, so also
+        // verify applyLoadedState copies them verbatim before turn execution runs.
+        AgentState fresh =
+                AgentState.builder()
+                        .sessionId(childSessionId)
+                        .threadId("default")
+                        .userId("merchant")
+                        .build();
+        SubAgentTool.applyLoadedState(fresh, persisted);
+        assertEquals("turn-42", fresh.getReturnDirectTurn());
+        assertEquals(1, fresh.getFinalAnswerRetry().size());
+        assertEquals("rejected draft", fresh.getFinalAnswerRetry().get(0).getTextContent());
     }
 }
