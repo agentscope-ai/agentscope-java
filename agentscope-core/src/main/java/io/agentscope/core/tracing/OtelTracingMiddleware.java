@@ -19,6 +19,7 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.message.ToolUseBlock;
@@ -218,6 +219,21 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                                     span.setAttribute(
                                                             "agentscope.agent.reply_id",
                                                             rse.getReplyId());
+                                                }
+                                            })
+                                    .doOnNext(
+                                            event -> {
+                                                if (event
+                                                                instanceof
+                                                                ExternalExecutionResultEvent result
+                                                        && result.getSource() == null
+                                                        && span.isRecording()) {
+                                                    ExternalToolSpans.record(
+                                                            getTracer(),
+                                                            otelCtx,
+                                                            ctx,
+                                                            result,
+                                                            captureToolContent);
                                                 }
                                             })
                                     .doOnComplete(

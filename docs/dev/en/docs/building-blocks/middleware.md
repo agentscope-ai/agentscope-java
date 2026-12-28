@@ -239,6 +239,8 @@ Recorded spans include the agent and model names, message counts, tool names and
 
 Tool content capture is disabled by default. To opt in for one middleware instance, use `new OtelTracingMiddleware(true)` or `new OtelTracingMiddleware(appSdk, true)`. Enable this only when the exporter can receive sensitive tool data. Non-text output blocks expose only their type. JSON payloads over 16,384 characters are omitted.
 
+An external result creates an `execute_tool` child of the resuming `invoke_agent` span for each returned call. Its duration measures receipt of the result. Use `agentscope.agent.reply_id` to match the pending request and `agentscope.agent.is_external_execution` to identify external calls. With tool content capture enabled, `gen_ai.tool.call.result` contains the returned output blocks.
+
 ### TaskReminderMiddleware
 
 `enableTaskList(true)` registers both `todo_write` and the reminder middleware. The model sees the latest full tool result when available, or a transient `<TASK_STATE>` when needed. The reminder stays out of conversation history.
