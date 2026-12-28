@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.openai.core.JsonValue;
 import com.openai.core.ObjectMappers;
 import com.openai.models.responses.EasyInputMessage;
@@ -69,10 +70,12 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -359,24 +362,124 @@ class ResponsesRequestMapperTest {
     @Nested
     class AdditionalBodyParams {
 
-        @Test
-        void store() {
+        static Stream<Object> enabledStoreValues() {
+            return Stream.of(true, "true");
+        }
+
+        @ParameterizedTest
+        @MethodSource("enabledStoreValues")
+        void storeTrueOmitsEncryptedContentDefault(Object store) {
             GenerateOptions opts =
                     GenerateOptions.builder().modelName(MODEL).stream(false)
-                            .additionalBodyParam("store", true)
+                            .additionalBodyParam("store", store)
                             .build();
             ResponseCreateParams params = mapWith(opts, null, null);
             assertTrue(params.store().orElseThrow());
+            assertTrue(params.include().isEmpty());
         }
 
         @Test
-        void storeAcceptsStringValue() {
+        void includeListMapped() {
             GenerateOptions opts =
                     GenerateOptions.builder().modelName(MODEL).stream(false)
-                            .additionalBodyParam("store", "true")
+                            .additionalBodyParam(
+                                    "include",
+                                    List.of(
+                                            "reasoning.encrypted_content",
+                                            "message.output_text.logprobs"))
                             .build();
             ResponseCreateParams params = mapWith(opts, null, null);
-            assertTrue(params.store().orElseThrow());
+            List<ResponseIncludable> includes = params.include().orElseThrow();
+            assertEquals(
+                    List.of(
+                            ResponseIncludable.REASONING_ENCRYPTED_CONTENT,
+                            ResponseIncludable.MESSAGE_OUTPUT_TEXT_LOGPROBS),
+                    includes);
+        }
+
+        @Test
+        void includeSingleStringMapped() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", "reasoning.encrypted_content")
+                            .build();
+            ResponseCreateParams params = mapWith(opts, null, null);
+            assertEquals(
+                    List.of(ResponseIncludable.REASONING_ENCRYPTED_CONTENT),
+                    params.include().orElseThrow());
+        }
+
+        static Stream<Object> invalidIncludes() {
+            return Stream.of(List.of("not_a_real_include"), Map.of("key", "value"), List.of(42));
+        }
+
+        @ParameterizedTest
+        @MethodSource("invalidIncludes")
+        void invalidIncludeThrows(Object include) {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", include)
+                            .build();
+            assertThrows(OpenAIOfficialModelException.class, () -> mapWith(opts, null, null));
+        }
+
+        @Test
+        void autoIncludeReasoningEncryptedContentWhenStoreFalse() {
+            ResponseCreateParams params = mapWith(baseOptions(), null, null);
+            assertFalse(params.store().orElseThrow());
+            assertEquals(
+                    List.of(ResponseIncludable.REASONING_ENCRYPTED_CONTENT),
+                    params.include().orElseThrow());
+        }
+
+        @Test
+        void explicitIncludeTakesPrecedenceOverAutoInclude() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", List.of("message.output_text.logprobs"))
+                            .build();
+            ResponseCreateParams params = mapWith(opts, null, null);
+            assertEquals(
+                    List.of(ResponseIncludable.MESSAGE_OUTPUT_TEXT_LOGPROBS),
+                    params.include().orElseThrow());
+        }
+
+        @Test
+        void explicitEmptyIncludeIsPreservedOnTheWire() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", List.of())
+                            .build();
+            ResponseCreateParams params = mapWith(opts, null, null);
+
+            JsonNode body = ObjectMappers.jsonMapper().valueToTree(params._body());
+            assertEquals(ObjectMappers.jsonMapper().createArrayNode(), body.path("include"));
+        }
+
+        @Test
+        void explicitIncludeMergesWithServerToolIncludes() {
+            GenerateOptions opts =
+                    GenerateOptions.builder().modelName(MODEL).stream(false)
+                            .additionalBodyParam("include", "reasoning.encrypted_content")
+                            .build();
+            OpenAIServerTool serverTool =
+                    OpenAIServerTool.of(
+                            Tool.ofWebSearch(
+                                    WebSearchTool.builder()
+                                            .type(WebSearchTool.Type.WEB_SEARCH)
+                                            .build()));
+
+            ResponseCreateParams params = mapWithServerTools(opts, null, List.of(serverTool));
+
+            JsonNode body = ObjectMappers.jsonMapper().valueToTree(params._body());
+            assertEquals(
+                    ObjectMappers.jsonMapper()
+                            .valueToTree(
+                                    List.of(
+                                            "reasoning.encrypted_content",
+                                            "web_search_call.results",
+                                            "web_search_call.action.sources")),
+                    body.path("include"));
         }
 
         @Test

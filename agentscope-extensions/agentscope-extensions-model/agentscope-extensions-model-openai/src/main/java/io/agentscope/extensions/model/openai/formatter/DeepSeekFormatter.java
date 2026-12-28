@@ -79,6 +79,11 @@ public class DeepSeekFormatter extends OpenAIChatFormatter {
         return false;
     }
 
+    @Override
+    protected boolean usesOfficialChatOptions() {
+        return false;
+    }
+
     /**
      * Apply DeepSeek-specific message format fixes.
      *

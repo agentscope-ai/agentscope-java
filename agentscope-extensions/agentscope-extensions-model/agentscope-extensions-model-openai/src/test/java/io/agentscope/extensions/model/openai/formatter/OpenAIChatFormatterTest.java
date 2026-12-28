@@ -16,6 +16,7 @@
 package io.agentscope.extensions.model.openai.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -23,6 +24,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.formatter.JsonSchema;
 import io.agentscope.core.formatter.ResponseFormat;
 import io.agentscope.core.message.ContentBlock;
@@ -41,6 +46,13 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.util.JsonSchemaUtils;
+import io.agentscope.core.util.JsonUtils;
+import io.agentscope.extensions.model.openai.compat.deepseek.DeepSeekFormatter;
+import io.agentscope.extensions.model.openai.compat.deepseek.DeepSeekMultiAgentFormatter;
+import io.agentscope.extensions.model.openai.compat.glm.GLMFormatter;
+import io.agentscope.extensions.model.openai.compat.glm.GLMMultiAgentFormatter;
+import io.agentscope.extensions.model.openai.compat.kimi.KimiFormatter;
+import io.agentscope.extensions.model.openai.compat.kimi.KimiMultiAgentFormatter;
 import io.agentscope.extensions.model.openai.dto.OpenAIChoice;
 import io.agentscope.extensions.model.openai.dto.OpenAIMessage;
 import io.agentscope.extensions.model.openai.dto.OpenAIRequest;
@@ -51,11 +63,17 @@ import io.agentscope.extensions.model.openai.dto.OpenAIUsage;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Unit tests for OpenAIChatFormatter.
@@ -224,7 +242,8 @@ class OpenAIChatFormatterTest {
         formatter.applyOptions(request, options, defaultOptions);
 
         assertEquals(0.7, request.getTemperature());
-        assertEquals(1000, request.getMaxTokens());
+        assertEquals(1000, request.getMaxCompletionTokens());
+        assertNull(request.getMaxTokens());
         assertEquals(0.9, request.getTopP());
         assertEquals(0.5, request.getFrequencyPenalty());
         assertEquals(0.3, request.getPresencePenalty());
@@ -242,7 +261,8 @@ class OpenAIChatFormatterTest {
         formatter.applyOptions(request, null, defaultOptions);
 
         assertEquals(0.8, request.getTemperature());
-        assertEquals(500, request.getMaxTokens());
+        assertEquals(500, request.getMaxCompletionTokens());
+        assertNull(request.getMaxTokens());
     }
 
     @Test
@@ -345,7 +365,8 @@ class OpenAIChatFormatterTest {
         assertEquals("gpt-4", request.getModel());
         assertEquals(messages, request.getMessages());
         assertEquals(0.7, request.getTemperature());
-        assertEquals(1000, request.getMaxTokens());
+        assertEquals(1000, request.getMaxCompletionTokens());
+        assertNull(request.getMaxTokens());
         assertNotNull(request.getTools());
         assertEquals(1, request.getTools().size());
         assertNotNull(request.getToolChoice());
@@ -508,6 +529,256 @@ class OpenAIChatFormatterTest {
             formatter.applyOptions(request, null, defaultOptions);
 
             assertEquals("medium", request.getReasoningEffort());
+        }
+
+        @ParameterizedTest
+        @CsvSource({
+            "gpt-5.1, true",
+            "gpt-5.1-2025-11-13, true",
+            "gpt-5.2, true",
+            "gpt-5.2-2025-12-11, true",
+            "gpt-5.4, true",
+            "gpt-5.4-2026-03-05, true",
+            "gpt-5.4-mini, true",
+            "gpt-5.4-mini-2026-03-17, true",
+            "gpt-5.4-nano, true",
+            "gpt-5.4-nano-2026-03-17, true",
+            "gpt-5.5, true",
+            "gpt-5.5-2026-04-23, true",
+            "gpt-5.6, true",
+            "gpt-5.6-sol, true",
+            "gpt-5.6-terra, true",
+            "gpt-5.6-luna, true",
+            "gpt-5, false",
+            "gpt-5-2025-08-07, false",
+            "gpt-5-mini, false",
+            "o1, false",
+            "o3-mini, false",
+            "o4-mini, false",
+            "gpt-5.1-chat-latest, false",
+            "gpt-5.3-codex, false",
+            "gpt-5.4-pro, false",
+            "gpt-5.1-2099-01-01, false",
+            "provider/gpt-5.1, false",
+            "gpt-6.2-astra, false",
+            "gpt-4o, false",
+            "deepseek-v4-flash, false"
+        })
+        void testExplicitThinkingDisableUsesVerifiedModelIds(String model, boolean supportsNone) {
+            GenerateOptions disable = GenerateOptions.builder().includeThoughts(false).build();
+            JsonNode body = wireOptions(formatter, model, disable, null);
+            JsonNode withEffort =
+                    wireOptions(
+                            formatter,
+                            model,
+                            disable,
+                            GenerateOptions.builder().reasoningEffort("high").build());
+
+            if (supportsNone) {
+                assertEquals("none", body.path("reasoning_effort").asText());
+            } else {
+                assertFalse(body.has("reasoning_effort"));
+            }
+            assertEquals(
+                    supportsNone ? "none" : "high", withEffort.path("reasoning_effort").asText());
+        }
+
+        @Test
+        void testCompatibleFormattersKeepLegacyTokenFieldWithoutConfiguredUrl() {
+            for (OpenAIChatFormatter compatible :
+                    List.of(new DeepSeekFormatter(), new DeepSeekMultiAgentFormatter())) {
+                JsonNode body =
+                        wireOptions(
+                                compatible,
+                                "deepseek-chat",
+                                GenerateOptions.builder().maxTokens(64).build(),
+                                null);
+                assertEquals(64, body.path("max_tokens").asInt());
+                assertFalse(body.has("max_completion_tokens"));
+            }
+        }
+
+        @Test
+        void testGlmUsesLegacyFieldWithPerCallLimit() {
+            for (OpenAIChatFormatter glm :
+                    List.of(new GLMFormatter(), new GLMMultiAgentFormatter())) {
+                JsonNode body =
+                        wireOptions(
+                                glm,
+                                "glm-5.2",
+                                GenerateOptions.builder().maxCompletionTokens(64).build(),
+                                GenerateOptions.builder().maxTokens(128).build());
+                assertEquals(64, body.path("max_tokens").asInt());
+                assertFalse(body.has("max_completion_tokens"));
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"max_tokens", "max_completion_tokens"})
+        void testRawLimitOverridesMatchingTypedFieldWithoutDuplicateJson(String key)
+                throws JsonProcessingException {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("custom-model").messages(List.of()).build();
+            GenerateOptions.Builder defaults =
+                    GenerateOptions.builder().baseUrl("https://compat.example/v1");
+            if ("max_tokens".equals(key)) {
+                defaults.maxTokens(128);
+            } else {
+                defaults.maxCompletionTokens(128);
+            }
+            GenerateOptions call = GenerateOptions.builder().additionalBodyParam(key, 64L).build();
+
+            formatter.applyOptions(request, call, defaults.build());
+            assertEquals(64, strictWire(request).path(key).intValue());
+
+            // Raw parameters remain an escape hatch, including non-integer values.
+            defaults.additionalBodyParam(key, "provider-default");
+            OpenAIRequest second =
+                    OpenAIRequest.builder().model("custom-model").messages(List.of()).build();
+            formatter.applyOptions(second, null, defaults.build());
+            assertEquals("provider-default", strictWire(second).path(key).textValue());
+            formatter.applyOptions(second, call, defaults.build());
+            assertEquals(64, strictWire(second).path(key).intValue());
+        }
+
+        static Stream<Arguments> nativeTokenFormatters() {
+            return Stream.of(
+                    Arguments.of(new GLMFormatter(), true),
+                    Arguments.of(new GLMMultiAgentFormatter(), true),
+                    Arguments.of(new KimiFormatter(), false),
+                    Arguments.of(new KimiMultiAgentFormatter(), false));
+        }
+
+        @ParameterizedTest
+        @MethodSource("nativeTokenFormatters")
+        void testExplicitAliasReplacesPrepopulatedNativeLimit(
+                OpenAIChatFormatter requestFormatter, boolean legacy)
+                throws JsonProcessingException {
+            OpenAIRequest.Builder request =
+                    OpenAIRequest.builder()
+                            .model(legacy ? "glm-5.2" : "kimi-k3")
+                            .messages(List.of());
+            GenerateOptions.Builder call =
+                    GenerateOptions.builder().baseUrl("https://compat.example/v1");
+            String nativeKey;
+            String aliasKey;
+            if (legacy) {
+                request.maxTokens(128);
+                call.maxCompletionTokens(64);
+                nativeKey = "max_tokens";
+                aliasKey = "max_completion_tokens";
+            } else {
+                request.maxCompletionTokens(128);
+                call.maxTokens(64);
+                nativeKey = "max_completion_tokens";
+                aliasKey = "max_tokens";
+            }
+
+            OpenAIRequest payload = request.build();
+            requestFormatter.applyOptions(payload, call.build(), null);
+
+            JsonNode body = strictWire(payload);
+            assertEquals(64, body.path(nativeKey).intValue());
+            assertFalse(body.has(aliasKey));
+        }
+
+        private static JsonNode strictWire(OpenAIRequest request) throws JsonProcessingException {
+            return new ObjectMapper()
+                    .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                    .readTree(JsonUtils.getJsonCodec().toJson(request));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"https://api.openai.com", "https://api.openai.com/v1/"})
+        void testOfficialTokenMappingRespectsPerCallLimit(String baseUrl) {
+            JsonNode body =
+                    wireOptions(
+                            formatter,
+                            "gpt-5.1",
+                            GenerateOptions.builder().maxTokens(64).includeThoughts(false).build(),
+                            GenerateOptions.builder()
+                                    .baseUrl(baseUrl)
+                                    .maxCompletionTokens(128)
+                                    .build());
+
+            assertEquals(64, body.path("max_completion_tokens").asInt());
+            assertEquals("none", body.path("reasoning_effort").asText());
+            assertFalse(body.has("max_tokens"));
+        }
+
+        @Test
+        void testNonstandardOpenAIPathDoesNotOptIntoAutomaticMapping() {
+            JsonNode body =
+                    wireOptions(
+                            formatter,
+                            "gpt-5.1",
+                            GenerateOptions.builder()
+                                    .endpointPath("/custom/chat")
+                                    .includeThoughts(false)
+                                    .maxTokens(64)
+                                    .build(),
+                            null);
+
+            assertEquals(64, body.path("max_tokens").asInt());
+            assertFalse(body.has("max_completion_tokens"));
+            assertFalse(body.has("reasoning_effort"));
+        }
+
+        private JsonNode wireOptions(
+                OpenAIChatFormatter requestFormatter,
+                String model,
+                GenerateOptions options,
+                GenerateOptions defaults) {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model(model).messages(List.of()).build();
+            requestFormatter.applyOptions(request, options, defaults);
+            var codec = JsonUtils.getJsonCodec();
+            return codec.fromJson(codec.toJson(request), JsonNode.class);
+        }
+
+        @Test
+        @DisplayName("Should keep explicit reasoningEffort when thinking is not disabled")
+        void testReasoningEffortWithThinkingEnabled() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("gpt-5.1").messages(List.of()).build();
+
+            formatter.applyOptions(
+                    request,
+                    GenerateOptions.builder().includeThoughts(true).reasoningEffort("high").build(),
+                    GenerateOptions.builder()
+                            .includeThoughts(false)
+                            .reasoningEffort("low")
+                            .build());
+
+            assertEquals("high", request.getReasoningEffort());
+        }
+
+        @Test
+        @DisplayName("Should prefer maxCompletionTokens over maxTokens")
+        void testMaxCompletionTokensPreferred() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("gpt-4o").messages(List.of()).build();
+
+            formatter.applyOptions(
+                    request,
+                    GenerateOptions.builder().maxTokens(1000).maxCompletionTokens(2000).build(),
+                    null);
+
+            assertEquals(2000, request.getMaxCompletionTokens());
+            assertNull(request.getMaxTokens());
+        }
+
+        @Test
+        @DisplayName("Should map maxTokens to max_completion_tokens when alone")
+        void testMaxTokensMappedToMaxCompletionTokens() {
+            OpenAIRequest request =
+                    OpenAIRequest.builder().model("gpt-4o").messages(List.of()).build();
+
+            formatter.applyOptions(
+                    request, GenerateOptions.builder().maxTokens(1000).build(), null);
+
+            assertEquals(1000, request.getMaxCompletionTokens());
+            assertNull(request.getMaxTokens());
         }
 
         @Test

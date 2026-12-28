@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.openai.formatter;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.Msg;
@@ -236,7 +237,8 @@ class OpenAIMultiAgentFormatterTest {
         formatter.applyOptions(request, options, defaultOptions);
 
         assertEquals(0.7, request.getTemperature());
-        assertEquals(1000, request.getMaxTokens());
+        assertEquals(1000, request.getMaxCompletionTokens());
+        assertNull(request.getMaxTokens());
     }
 
     @Test

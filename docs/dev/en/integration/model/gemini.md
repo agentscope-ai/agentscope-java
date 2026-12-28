@@ -54,6 +54,12 @@ GenerateOptions.builder()
 
 Unsupported values and combinations are rejected by the Gemini API.
 
+For Gemini 4 models (`gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-neon`),
+`GeminiChatModel` validates the request before sending: `thinkingBudget` is rejected and
+`reasoningEffort` must be `low`, `medium`, or `high` (`xhigh` is also accepted on `hydrogen` and
+`neon`). `maxTokens` values above 65536 are clamped to 65536, and sampling parameters
+(`temperature`, `topP`, `topK`) are omitted because Gemini 4 ignores them.
+
 ## Server-side tools
 
 Gemini built-in tools run on the model provider instead of the local AgentScope toolkit. Build a

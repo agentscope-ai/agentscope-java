@@ -99,4 +99,9 @@ public class DeepSeekMultiAgentFormatter extends OpenAIMultiAgentFormatter {
     protected boolean supportsStrict() {
         return false;
     }
+
+    @Override
+    protected boolean usesOfficialChatOptions() {
+        return false;
+    }
 }

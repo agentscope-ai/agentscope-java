@@ -46,6 +46,7 @@ final class OpenAIOfficialConstants {
                     "service_tier",
                     "safety_identifier",
                     "store",
+                    "include",
                     "reasoning.summary",
                     "reasoning.context",
                     "reasoning.mode");
