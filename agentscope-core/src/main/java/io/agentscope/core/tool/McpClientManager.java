@@ -492,7 +492,9 @@ class McpClientManager {
         if (tracked != claim) {
             claim.drainTools().forEach(this::removeToolBinding);
         }
-        if (released.get()) {
+        // A stateless registration owns only its subscription. Other toolkits and direct
+        // callers may still be using the same wrapper.
+        if (released.get() && !claim.wrapper.isStateless()) {
             try {
                 claim.wrapper.close();
             } catch (RuntimeException cleanupError) {

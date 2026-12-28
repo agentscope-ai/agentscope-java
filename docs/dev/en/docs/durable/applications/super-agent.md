@@ -114,7 +114,7 @@ Use the `jobId` from the receipt. `getJob(jobId, null)` selects the latest admit
 
 An interrupt settles the old Turn and closes its pending approvals before the child Thread advances its queue. A replacement host keeps the selected child Turn and wait deadline. Cancelling the wait or the caller's Turn leaves an accepted job running.
 
-Use `/jobs.html` in the [HTTP Server example](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/integrated/http-server) to inspect existing jobs in the same backend, select a child Turn and submit approvals. The AG-UI adapter uses `agentscope.*` custom events for delegation, approval, Turn status and remote receipts.
+Use `/jobs.html` in the [HTTP Server example](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/integrated/http-server) to inspect existing jobs in the same backend, select a child Turn and submit approvals. The AG-UI adapter uses `agentscope.*` custom events for delegation, approval, Turn status and remote receipts. These events carry Durable Turn IDs and cursors and precede the AG-UI terminal event. After the Run ends, follow the Durable event stream or query the Job for later changes.
 
 </Accordion>
 

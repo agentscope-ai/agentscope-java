@@ -17,10 +17,13 @@
 package io.agentscope.extensions.judge.jev.browser;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.extensions.judge.jev.BoxAnswer;
+import io.agentscope.extensions.judge.jev.ImageAsset;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -76,6 +79,22 @@ public interface JevBrowserSession {
                     || title.length() > 1000
                     || url.length() > 2000
                     || omitted < 0) throw new IllegalArgumentException("invalid snapshot bounds");
+        }
+    }
+
+    /** A transient screenshot and the visible bounds of each authorized link, in viewport fractions. */
+    record Viewport(ImageAsset image, Map<String, BoxAnswer.Box> linkBounds) {
+        public Viewport {
+            Objects.requireNonNull(image);
+            linkBounds = Map.copyOf(linkBounds);
+            for (var box : linkBounds.values()) {
+                if (!validSpan(box.top(), box.bottom()) || !validSpan(box.left(), box.right()))
+                    throw new IllegalArgumentException("invalid viewport link bounds");
+            }
+        }
+
+        private static boolean validSpan(Double start, Double end) {
+            return start != null && end != null && 0 <= start && start < end && end <= 1;
         }
     }
 
@@ -149,6 +168,15 @@ public interface JevBrowserSession {
     Scope scope();
 
     Mono<Snapshot> observe();
+
+    /**
+     * Capture the expected page for an explicitly enabled visual judgment. Return empty if the
+     * page changed during capture. Implementations must also recheck link layout before dispatch.
+     * The image will be sent to the configured judge. Omit sensitive information.
+     */
+    default Mono<Viewport> capture(Snapshot expected) {
+        return Mono.error(new UnsupportedOperationException("BROWSER_VISION_UNSUPPORTED"));
+    }
 
     /** Must atomically recheck the page/target guard and consume the permit before input.
      * STALE guarantees that NO input was dispatched. Errors after dispatch must be UNKNOWN. */
