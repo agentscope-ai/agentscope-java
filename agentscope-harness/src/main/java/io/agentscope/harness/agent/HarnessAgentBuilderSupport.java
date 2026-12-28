@@ -48,7 +48,6 @@ import io.agentscope.harness.agent.subagent.SubagentFactory;
 import io.agentscope.harness.agent.subagent.WorkspaceMode;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.WorkspaceTaskRepository;
-import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -155,18 +154,11 @@ final class HarnessAgentBuilderSupport {
     // -----------------------------------------------------------------
 
     static AbstractFilesystem resolveFilesystem(
-            HarnessAgent.Builder b,
-            Path workspace,
-            String agentId,
-            WorkspaceIndex workspaceIndex,
-            NamespaceFactory nsFactory) {
+            HarnessAgent.Builder b, Path workspace, String agentId, NamespaceFactory nsFactory) {
         if (b.abstractFilesystem != null) {
             return b.abstractFilesystem;
         }
         if (b.remoteFilesystemSpec != null) {
-            if (workspaceIndex != null) {
-                b.remoteFilesystemSpec.workspaceIndex(workspaceIndex);
-            }
             return b.remoteFilesystemSpec.toFilesystem(workspace, agentId, nsFactory);
         }
         if (b.localFilesystemSpec != null) {

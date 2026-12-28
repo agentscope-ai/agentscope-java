@@ -607,7 +607,15 @@ public class OpenAIClient {
         if (options != null) {
             Map<String, String> additionalHeaders = options.getAdditionalHeaders();
             if (additionalHeaders != null && !additionalHeaders.isEmpty()) {
-                headers.putAll(additionalHeaders);
+                additionalHeaders.forEach(
+                        (name, value) -> {
+                            headers.keySet()
+                                    .removeIf(
+                                            existing ->
+                                                    existing != null
+                                                            && existing.equalsIgnoreCase(name));
+                            headers.put(name, value);
+                        });
             }
         }
 

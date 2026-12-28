@@ -80,6 +80,11 @@ public final class RoutedSandboxFilesystem implements AbstractSandboxFilesystem 
     }
 
     @Override
+    public boolean requiresLegacyFilesystemReplay() {
+        return composite.requiresLegacyFilesystemReplay();
+    }
+
+    @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
         return composite.ls(runtimeContext, path);
     }

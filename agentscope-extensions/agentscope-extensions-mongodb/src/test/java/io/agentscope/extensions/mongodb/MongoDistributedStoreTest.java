@@ -24,8 +24,10 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.mongodb.client.ListIndexesIterable;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.util.JsonUtils;
@@ -45,6 +47,8 @@ class MongoDistributedStoreTest {
     @Mock private MongoClient mongoClient;
     @Mock private MongoDatabase mongoDatabase;
     @Mock private MongoCollection<Document> collection;
+    @Mock private ListIndexesIterable<Document> indexes;
+    @Mock private MongoCursor<Document> indexCursor;
 
     private AutoCloseable mocks;
 
@@ -57,6 +61,10 @@ class MongoDistributedStoreTest {
         // GridFSBuckets.create() needs getCollection(name, Class) + withCodecRegistry
         when(mongoDatabase.getCollection(anyString(), any(Class.class))).thenReturn(collection);
         when(collection.withCodecRegistry(any())).thenReturn(collection);
+        when(collection.listIndexes()).thenReturn(indexes);
+        when(indexes.iterator()).thenReturn(indexCursor);
+        when(indexCursor.hasNext()).thenReturn(true, false);
+        when(indexCursor.next()).thenReturn(new Document("name", "_id_"));
     }
 
     @AfterEach
