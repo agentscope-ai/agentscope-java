@@ -183,6 +183,7 @@ public final class DurableRuntime implements AutoCloseable {
     private final Function<ThreadKey, DurableSettings> settings;
     private final Predicate<Throwable> retryableFailure;
     private final LiveEvents liveEvents;
+    private final boolean nativeReconciliation;
     private final String owner = UUID.randomUUID().toString();
     private static final int MAX_WAITING_DISPATCHES = 1024;
     private final Map<TurnDispatch, Active> waitingDispatches = new LinkedHashMap<>();
@@ -261,6 +262,7 @@ public final class DurableRuntime implements AutoCloseable {
         volatile Thread thread;
         volatile Lease lease;
         volatile boolean invoking;
+        volatile Runnable localAbort;
         Active next;
         boolean wakeAgain;
 
@@ -352,6 +354,7 @@ public final class DurableRuntime implements AutoCloseable {
         settings = b.settings;
         retryableFailure = b.retryableFailure;
         liveEvents = b.liveEvents;
+        nativeReconciliation = b.nativeReconciliation;
         if (discoveryInterval.toMillis() < 1
                 || releaseDelay.isNegative()
                 || observationInterval.toMillis() < 1
@@ -850,8 +853,42 @@ public final class DurableRuntime implements AutoCloseable {
     private void interruptActive(ThreadKey key, Active invocation, boolean onlyWhileInvoking) {
         synchronized (active) {
             if (active.get(key) != invocation || onlyWhileInvoking && !invocation.invoking) return;
+        }
+        // Run the adapter's local stop hook before fencing: once stopped/interrupt is set, every
+        // journal write is rejected, so partial output must be committed first.
+        runLocalAbort(invocation);
+        synchronized (active) {
+            if (active.get(key) != invocation) return;
             if (invocation.stopped.compareAndSet(false, true)) invocation.thread.interrupt();
         }
+    }
+
+    private static void runLocalAbort(Active invocation) {
+        Runnable abort = invocation.localAbort;
+        if (abort == null) return;
+        try {
+            abort.run();
+        } catch (RuntimeException ignored) {
+            // Best effort: a broken stop hook must not prevent fencing the invocation.
+        }
+    }
+
+    /** Cancel the local attempt in the same process; a remote deployment has no Active. */
+    public void cancelLocal(ThreadKey key, String turnId) {
+        Active invocation = active.get(key);
+        if (invocation == null && turnId != null) {
+            for (Active candidate : active.values()) {
+                if (candidate.lease != null && turnId.equals(candidate.lease.turnId())) {
+                    invocation = candidate;
+                    break;
+                }
+            }
+        }
+        if (invocation == null) return;
+        runLocalAbort(invocation);
+        invocation.stopped.set(true);
+        Thread thread = invocation.thread;
+        if (thread != null) thread.interrupt();
     }
 
     private boolean offer(ThreadKey key, Active invocation, Source source) {
@@ -1117,7 +1154,15 @@ public final class DurableRuntime implements AutoCloseable {
                             TimeUnit.MILLISECONDS);
             long frameStartedAt = System.nanoTime();
             Frame frame = recoverFrame(claimed);
-            if (activeCall.stopped.get() || frame.turn().status() == TurnStatus.PAUSING) return;
+            if (activeCall.stopped.get()) {
+                // The attempt was fenced (stop). A cancelled Turn still needs its terminal
+                // settlement, which must run on a context that is not gated by the stop flag:
+                // the lease is still ours, so the closing commit is a normal write.
+                if (frame.turn().status() == TurnStatus.CANCELLING)
+                    settleCancelled(activeCall, lease);
+                return;
+            }
+            if (frame.turn().status() == TurnStatus.PAUSING) return;
             if (frame.delegationPolicy() != null && !harness.supportsDelegationPolicy())
                 throw new DurableException(
                         DurableException.Code.INVALID,
@@ -1157,8 +1202,10 @@ public final class DurableRuntime implements AutoCloseable {
                     || !accepting.get()) return;
             context = context(activeCall, lease, frame, policy);
             if (frame.turn().cancellationRequested() || startupControl.cancellationRequested()) {
-                if (frame.tools().stream().allMatch(t -> t.result().state().terminal()))
-                    harness.settle(context, TurnStatus.CANCELLED, null);
+                // An UNKNOWN tool outcome is not ExecutionState.terminal(), but it must not block
+                // cancellation: settle() synthesizes an INTERRUPTED result for such calls. Waiting
+                // for all tools to be terminal would park CANCELLING forever and starve the queue.
+                harness.settle(context, TurnStatus.CANCELLED, null);
                 return;
             }
             if (recoveryStopped(frame.turn())) {
@@ -1229,6 +1276,10 @@ public final class DurableRuntime implements AutoCloseable {
             if (heartbeat != null) heartbeat.cancel(false);
             // Shutdown and cancellation can interrupt an invocation before it reaches release.
             Thread.interrupted();
+            // An interrupted execution skips the cancel branch in `try`, so the cancelled Turn
+            // has to be settled here while the lease is still ours. settleCancelled is idempotent
+            // and only acts on a CANCELLING Turn.
+            if (activeCall.stopped.get() && lease != null) settleCancelled(activeCall, lease);
             if (context == null || !context.ownershipReleased()) {
                 try {
                     backend.release(lease, accepting.get() ? releaseDelay : Duration.ZERO);
@@ -1269,7 +1320,41 @@ public final class DurableRuntime implements AutoCloseable {
                 () -> !accepting.get(),
                 frame,
                 () -> observeControl(activeCall, lease),
-                policy);
+                policy,
+                abort -> activeCall.localAbort = abort,
+                nativeReconciliation);
+    }
+
+    /**
+     * Settles a cancelled Turn whose attempt was already fenced. The closing commit is a normal
+     * write under our still-valid lease; it uses a context whose stop flag is independent so the
+     * settlement is not blocked by the fence that stopped execution.
+     */
+    private void settleCancelled(Active activeCall, Lease lease) {
+        try {
+            // The worker thread was interrupted to stop execution. Settlement is the closing
+            // write of this attempt, so clear the interrupt flag before it performs journal IO.
+            Thread.interrupted();
+            Frame fresh = backend.frame(lease);
+            if (fresh.turn().status() != TurnStatus.CANCELLING) return;
+            var settling =
+                    new HarnessContext(
+                            backend,
+                            lease,
+                            new AtomicBoolean(false),
+                            liveEvents,
+                            () -> !accepting.get(),
+                            fresh,
+                            () -> observeControl(activeCall, lease),
+                            Objects.requireNonNull(
+                                    settings.apply(lease.thread()), "Missing Durable settings"),
+                            abort -> activeCall.localAbort = abort,
+                            nativeReconciliation);
+            adapter(fresh.definition()).settle(settling, TurnStatus.CANCELLED, null);
+        } catch (Exception failure) {
+            // A later claim or recovery retries; do not crash the worker.
+            reportError(lease.thread().session(), failure);
+        }
     }
 
     private void settleFailure(Frame frame, HarnessContext context) throws Exception {
@@ -1451,8 +1536,6 @@ public final class DurableRuntime implements AutoCloseable {
         waits.forEach(
                 wait -> wait.completeExceptionally(new IllegalStateException("Runtime closed")));
         observers.shutdownNow();
-        awaitDeadlines.shutdownNow();
-        awaitCompletions.shutdownNow();
         active.values()
                 .forEach(
                         a -> {
@@ -1462,6 +1545,8 @@ public final class DurableRuntime implements AutoCloseable {
         timer.shutdownNow();
         heartbeats.shutdownNow();
         pendingWakeups.clear();
+        awaitDeadlines.shutdownNow();
+        awaitCompletions.shutdownNow();
         workers.shutdownNow();
         if (wakeupSubscription != null)
             try {
@@ -1474,14 +1559,7 @@ public final class DurableRuntime implements AutoCloseable {
         if (!ownedThreads.contains(Thread.currentThread())) {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             try {
-                for (var executor :
-                        List.of(
-                                observers,
-                                awaitDeadlines,
-                                awaitCompletions,
-                                timer,
-                                heartbeats,
-                                workers))
+                for (var executor : List.of(observers, timer, heartbeats, workers))
                     executor.awaitTermination(
                             Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
             } catch (InterruptedException interrupted) {
@@ -1565,6 +1643,7 @@ public final class DurableRuntime implements AutoCloseable {
                 key -> DurableSettings.builder().build();
         private Predicate<Throwable> retryableFailure = DurableRuntime::transientFailure;
         private LiveEvents liveEvents = LiveEvents.local();
+        private boolean nativeReconciliation = false;
         private int parallelism = 4;
         private int observerParallelism = 2;
         private BiConsumer<SessionKey, Throwable> errors =
@@ -1683,6 +1762,16 @@ public final class DurableRuntime implements AutoCloseable {
          */
         public Builder liveEvents(LiveEvents value) {
             liveEvents = Objects.requireNonNull(value);
+            return this;
+        }
+
+        /**
+         * Declares whether this deployment can supply native tool reconciliation evidence through
+         * {@code backend.signal}. Off by default: a deployment without a reconciler must not park
+         * interrupted native calls waiting for evidence that will never arrive.
+         */
+        public Builder nativeReconciliation(boolean value) {
+            nativeReconciliation = value;
             return this;
         }
 

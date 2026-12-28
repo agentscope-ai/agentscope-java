@@ -89,9 +89,15 @@ public final class SessionEventSubscription implements AutoCloseable {
             if (closed) return;
             if (!options.deltas().isEmpty()) {
                 try {
+                    // Thread-scoped subscription replays LocalLiveEvents' accumulated window on
+                    // reconnect: prior deltas are merged into one large delta, then live frames
+                    // follow. The unscoped overload only delivers future events, so a reconnect
+                    // would lose the already-streamed prefix that lives only in the window.
                     liveSubscription =
                             session.liveEvents()
                                     .subscribe(
+                                            session.key(),
+                                            filter.threadId(),
                                             event -> {
                                                 if (!closed
                                                         && session.key().equals(event.session())
@@ -193,7 +199,7 @@ public final class SessionEventSubscription implements AutoCloseable {
 
     private int drainLive() {
         int delivered = 0;
-        for (int i = 0; i < EventStreamOptions.LIVE_BUFFER_CAPACITY; i++) {
+        for (int i = 0; i < EventStreamOptions.LIVE_DRAIN_BATCH; i++) {
             LiveEvent event = live.poll();
             if (event == null || closed) break;
             if (!previews.accepts(event)) continue;

@@ -19,7 +19,13 @@ import io.agentscope.core.util.JsonUtils;
 import java.util.Map;
 import java.util.Objects;
 
-/** An immutable native fact. Payload is JSON captured at acceptance, never a mutable Msg reference. */
+/**
+ * An immutable native fact. Payload is JSON captured at acceptance, never a mutable Msg reference.
+ *
+ * <p>Construction and scanning do not parse {@code payloadJson}; payloads are parsed lazily by
+ * {@link #payload(Class)} / {@link #data()}. Persistent writes must call {@link #validatePayload()}
+ * at the commit boundary so malformed payloads never enter a journal.
+ */
 public record JournalEvent(
         int schemaVersion,
         String eventId,
@@ -38,11 +44,21 @@ public record JournalEvent(
         Objects.requireNonNull(eventId);
         Objects.requireNonNull(type);
         Objects.requireNonNull(payloadJson);
-        JsonUtils.getJsonCodec().fromJson(payloadJson, Object.class);
+        // Payload JSON is parsed lazily by payload()/data(). Eager parsing here made every scan
+        // of a large journal history pay for payloads that observers never inspect.
     }
 
     public <T> T payload(Class<T> type) {
         return JsonUtils.getJsonCodec().fromJson(payloadJson, type);
+    }
+
+    /**
+     * Validates {@code payloadJson} under the currently configured codec and returns this event.
+     * Journal implementations must call this before persisting an event.
+     */
+    public JournalEvent validatePayload() {
+        JsonUtils.getJsonCodec().fromJson(payloadJson, Object.class);
+        return this;
     }
 
     @SuppressWarnings("unchecked")

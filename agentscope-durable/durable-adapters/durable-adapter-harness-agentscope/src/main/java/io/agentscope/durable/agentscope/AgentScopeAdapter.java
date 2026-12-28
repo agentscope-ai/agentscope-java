@@ -24,6 +24,7 @@ import io.agentscope.core.agent.RunOutcome;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.ConfirmResult;
+import io.agentscope.core.journal.JournalEvent;
 import io.agentscope.core.journal.JournalProjection;
 import io.agentscope.core.journal.ModelCallPolicy;
 import io.agentscope.core.journal.ModelInvocation;
@@ -35,6 +36,7 @@ import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.ToolCallState;
+import io.agentscope.core.message.ToolExecutionDetails;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
@@ -58,7 +60,9 @@ import io.agentscope.durable.DurableRuntime.HarnessModule;
 import io.agentscope.durable.DurableRuntime.Registration;
 import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventInput;
+import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.JournalAppend;
+import io.agentscope.durable.DurableTypes.LiveEventInput;
 import io.agentscope.durable.DurableTypes.Signal;
 import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
@@ -80,6 +84,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -159,6 +164,16 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     }
 
     /** Visibility of middleware-produced thinking previews and completed public messages. */
+    /**
+     * Whether a Step's reasoning is streamed live and whether it survives into the committed
+     * message.
+     *
+     * @param preview stream reasoning deltas while the Step runs; they are visible only on the
+     *     live connection
+     * @param save keep the reasoning in the committed message so history and reconnects can replay
+     *     it. With {@code save=false} reasoning is live-only: once the message is committed the
+     *     live preview is cleared, so a reconnect or history read will not show it
+     */
     public record ThinkingPolicy(boolean preview, boolean save) {
         static final ThinkingPolicy DISABLED = new ThinkingPolicy(false, false);
     }
@@ -174,6 +189,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
     private final Duration replyTimeout;
     private final Map<String, DurableTool> durableTools;
     private final AgentScopeToolHooks toolHooks;
+    private final InterruptedRunHandler interruptedRunHandler;
+    private final Set<String> resultMetadataKeys;
 
     private AgentScopeAdapter(
             Function<InvocationBinding, NativeAgent> factory,
@@ -190,7 +207,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 ThinkingPolicy.DISABLED,
                 Map.of(),
                 null,
-                Map.of());
+                Map.of(),
+                InterruptedRunHandler.RESUME,
+                Set.of());
     }
 
     private AgentScopeAdapter(
@@ -204,11 +223,15 @@ public final class AgentScopeAdapter implements HarnessAdapter {
             ThinkingPolicy thinking,
             Map<String, NativeToolRecovery.Replay> replay,
             NativeToolRecovery.ModelCheck modelCheck,
-            Map<String, DurableTool> durableTools) {
+            Map<String, DurableTool> durableTools,
+            InterruptedRunHandler interruptedRunHandler,
+            Set<String> resultMetadataKeys) {
         this.durableTools = Map.copyOf(durableTools);
         this.replay = Map.copyOf(replay);
         this.modelCheck = modelCheck;
         this.thinking = Objects.requireNonNull(thinking);
+        this.interruptedRunHandler = Objects.requireNonNull(interruptedRunHandler);
+        this.resultMetadataKeys = Set.copyOf(resultMetadataKeys);
         this.replyTimeout = replyTimeout;
         this.modelExecutions = modelExecutions;
         this.modelRoute = modelRoute;
@@ -239,7 +262,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 thinking,
                 replay,
                 modelCheck,
-                tools);
+                tools,
+                interruptedRunHandler,
+                resultMetadataKeys);
     }
 
     /** Configure durable tool hooks for this adapter's pinned Harness definition. */
@@ -255,7 +280,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 thinking,
                 replay,
                 modelCheck,
-                durableTools);
+                durableTools,
+                interruptedRunHandler,
+                resultMetadataKeys);
     }
 
     public AgentScopeAdapter withThinking(ThinkingPolicy policy) {
@@ -270,7 +297,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 policy,
                 replay,
                 modelCheck,
-                durableTools);
+                durableTools,
+                interruptedRunHandler,
+                resultMetadataKeys);
     }
 
     /** Configure native dispatches by tool name. Unlisted tools default to NEVER. */
@@ -290,7 +319,33 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 thinking,
                 policies,
                 check,
-                durableTools);
+                durableTools,
+                interruptedRunHandler,
+                resultMetadataKeys);
+    }
+
+    /**
+     * Publishes the listed {@code AgentResultEvent} metadata keys as one {@code x.result_metadata}
+     * public event per Run. Msg-only native journals do not persist event metadata; replaying the
+     * committed event keeps these values available after reconnect/restart.
+     */
+    public AgentScopeAdapter withResultMetadataKeys(String... keys) {
+        var selected = new LinkedHashSet<String>();
+        for (String key : keys) if (key != null && !key.isBlank()) selected.add(key);
+        return new AgentScopeAdapter(
+                factory,
+                executors,
+                bindings,
+                modelExecutions,
+                modelRoute,
+                replyTimeout,
+                toolHooks,
+                thinking,
+                replay,
+                modelCheck,
+                durableTools,
+                interruptedRunHandler,
+                selected);
     }
 
     /** Hand off reasoning to a lease-based Model Worker. */
@@ -313,7 +368,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                 thinking,
                 replay,
                 modelCheck,
-                durableTools);
+                durableTools,
+                interruptedRunHandler,
+                resultMetadataKeys);
     }
 
     /**
@@ -407,8 +464,16 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
     public static AgentScopeAdapter forHarness(
             Function<Binding, HarnessAgent.Builder> factory, Collection<ToolBinding> tools) {
+        return forHarness(factory, tools, InterruptedRunHandler.RESUME);
+    }
+
+    public static AgentScopeAdapter forHarness(
+            Function<Binding, HarnessAgent.Builder> factory,
+            Collection<ToolBinding> tools,
+            InterruptedRunHandler interruptedRunHandler) {
         var frozen = ToolBinding.catalog(tools);
-        return createHarness(factory, ToolBinding.routes(frozen.values()), frozen);
+        return createHarness(
+                factory, ToolBinding.routes(frozen.values()), frozen, interruptedRunHandler);
     }
 
     public static AgentScopeAdapter forReAct(
@@ -416,10 +481,31 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         return createReAct(factory, executors, Map.of());
     }
 
+    /**
+     * Configures the policy for native runs left unfinished by a previous host. The default
+     * ({@link InterruptedRunHandler#RESUME}) keeps automatic resume; a handler may settle the
+     * Turn as INTERRUPTED instead of replaying the abandoned invocation.
+     */
+    public static AgentScopeAdapter forReAct(
+            Function<Binding, ReActAgent.Builder> factory,
+            Map<String, String> executors,
+            InterruptedRunHandler interruptedRunHandler) {
+        return createReAct(factory, executors, Map.of(), interruptedRunHandler, Set.of());
+    }
+
     private static AgentScopeAdapter createReAct(
             Function<Binding, ReActAgent.Builder> factory,
             Map<String, String> executors,
             Map<String, ToolBinding> bindings) {
+        return createReAct(factory, executors, bindings, InterruptedRunHandler.RESUME, Set.of());
+    }
+
+    private static AgentScopeAdapter createReAct(
+            Function<Binding, ReActAgent.Builder> factory,
+            Map<String, String> executors,
+            Map<String, ToolBinding> bindings,
+            InterruptedRunHandler interruptedRunHandler,
+            Set<String> resultMetadataKeys) {
         Objects.requireNonNull(factory);
         return new AgentScopeAdapter(
                 invocation -> {
@@ -462,18 +548,36 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     };
                 },
                 executors,
-                bindings);
+                bindings,
+                null,
+                null,
+                ExecutionConfig.MODEL_DEFAULTS.getTimeout(),
+                AgentScopeToolHooks.NONE,
+                ThinkingPolicy.DISABLED,
+                Map.of(),
+                null,
+                Map.of(),
+                interruptedRunHandler,
+                resultMetadataKeys);
     }
 
     public static AgentScopeAdapter forHarness(
             Function<Binding, HarnessAgent.Builder> factory, Map<String, String> executors) {
-        return createHarness(factory, executors, Map.of());
+        return forHarness(factory, executors, InterruptedRunHandler.RESUME);
+    }
+
+    public static AgentScopeAdapter forHarness(
+            Function<Binding, HarnessAgent.Builder> factory,
+            Map<String, String> executors,
+            InterruptedRunHandler interruptedRunHandler) {
+        return createHarness(factory, executors, Map.of(), interruptedRunHandler);
     }
 
     private static AgentScopeAdapter createHarness(
             Function<Binding, HarnessAgent.Builder> factory,
             Map<String, String> executors,
-            Map<String, ToolBinding> bindings) {
+            Map<String, ToolBinding> bindings,
+            InterruptedRunHandler interruptedRunHandler) {
         Objects.requireNonNull(factory);
         return new AgentScopeAdapter(
                 invocation -> {
@@ -521,7 +625,17 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     };
                 },
                 executors,
-                bindings);
+                bindings,
+                null,
+                null,
+                ExecutionConfig.MODEL_DEFAULTS.getTimeout(),
+                AgentScopeToolHooks.NONE,
+                ThinkingPolicy.DISABLED,
+                Map.of(),
+                null,
+                Map.of(),
+                interruptedRunHandler,
+                Set.of());
     }
 
     private static void route(Toolkit toolkit, Set<String> names) {
@@ -558,17 +672,20 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     new BackendThreadJournal(
                             context, executors, bindings, thinking, replay, durableTools);
         }
+        if (declineInterruptedRun(context, log)) return;
+        // Use the projection's uncertain set, not the in-memory unsettled map: an UNKNOWN outcome
+        // can leave a call uncertain in the projection while the unsettled map is already clear.
+        // Skipping reconciliation here lets InvocationRecorder reject the run on every claim.
+        if (resolveNativeToolOutcomes(context, log, JournalProjection.read(log)) == null) return;
         var nativeCalls = new HashSet<String>();
         var dispatches = new ArrayList<NativeToolRecovery.Dispatch>();
         if (log.hasUnsettledNativeTools(turnId)) {
             var projection = JournalProjection.read(log);
-            if (frame.signals().stream()
+            if (!frame.signals().stream()
                     .anyMatch(
                             signal ->
                                     WaitCondition.NATIVE_TOOL_RECONCILIATION.equals(
                                             signal.key()))) {
-                if (resolveNativeToolOutcomes(context, log, projection) == null) return;
-            } else {
                 nativeCalls.addAll(projection.uncertainToolCalls());
                 frame.tools().forEach(tool -> nativeCalls.remove(tool.request().call().callId()));
                 for (var event : log.scan(log.recoveryPosition(), log.head().seq())) {
@@ -581,7 +698,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     }
                 }
                 if (!nativeCalls.isEmpty() && dispatches.isEmpty()) {
-                    parkNativeToolOutcomes(context, nativeCalls);
+                    parkNativeToolOutcomes(context, log, nativeCalls, false);
                     return;
                 }
             }
@@ -730,6 +847,9 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         .build();
         if (context.settings().hasModelLimits())
             runtimeContext.put(ModelCallPolicy.CONTEXT_KEY, new ModelBudget(context));
+        // A local cancellation must stop model effects before the runtime fences the attempt.
+        context.registerLocalAbort(
+                () -> io.agentscope.core.journal.RecordedModels.cancelTurn(frame.turn().turnId()));
         ThreadJournalStore logs =
                 (key, ignored) -> {
                     if (!Objects.equals(
@@ -813,12 +933,32 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                     ThreadRecovery.reconcileOne(log, normalized, reason);
                     nativeCalls.remove(dispatch.call().getId());
                 }
-                if (!nativeCalls.isEmpty()) parkNativeToolOutcomes(context, nativeCalls);
+                if (!nativeCalls.isEmpty())
+                    parkNativeToolOutcomes(context, log, nativeCalls, false);
                 return;
             }
             // A view fixed by the claim can recover without a separate native start commit.
             host.deferInvocationStart(workspace.pinInvocationWorkspace());
-            agent.stream(List.copyOf(input), runtimeContext).blockLast();
+            // Framework-level cancellation backstop: poll the durable cancel flag so the
+            // model stream is disposed within 200ms even if the host's abort hook misses an
+            // in-flight subscription. The hook above remains the primary (synchronous) path.
+            agent.stream(List.copyOf(input), runtimeContext)
+                    .doOnNext(event -> publishResultMetadata(context, log, runtimeContext, event))
+                    .takeUntilOther(
+                            Flux.interval(Duration.ofMillis(200))
+                                    .filter(
+                                            ignored -> {
+                                                if (!context.cancelled()) return false;
+                                                io.agentscope.core.journal.RecordedModels
+                                                        .cancelTurn(turnId);
+                                                return true;
+                                            })
+                                    .next()
+                                    .then())
+                    .blockLast();
+            // Result metadata may arrive after the recorder's final commit; publish its replayable
+            // public event now. Best effort: an optional payload never fails the Run.
+            log.flushQueuedResultMetadata(turnId);
         } catch (DurableException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -843,7 +983,8 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         if (pauseIfRequested(context)) return;
         if (host.yieldingForDrain()) return;
         if (host.waitingForNativeReconciliation()) {
-            parkNativeToolOutcomes(context, JournalProjection.read(log).uncertainToolCalls());
+            parkNativeToolOutcomes(
+                    context, log, JournalProjection.read(log).uncertainToolCalls(), false);
             return;
         }
         if (host.waitingForModel() != null) {
@@ -877,6 +1018,48 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                     "interaction:" + request.data().get("requestId"), 0));
         } else {
             waitFor(context, log, new WaitCondition("continue", 0));
+        }
+    }
+
+    /**
+     * Queues selected result-event metadata for the next native commit and publishes a live copy.
+     * The committed x.result_metadata event is the replay source; the live copy is best effort.
+     */
+    private void publishResultMetadata(
+            HarnessContext harnessContext,
+            BackendThreadJournal log,
+            RuntimeContext context,
+            AgentEvent event) {
+        if (resultMetadataKeys.isEmpty()) return;
+        var attached = event.getMetadata();
+        if (attached == null || attached.isEmpty()) return;
+        var selected = new LinkedHashMap<String, Object>();
+        for (String key : resultMetadataKeys)
+            if (attached.containsKey(key)) selected.put(key, attached.get(key));
+        if (selected.isEmpty()) return;
+        // An unserializable optional payload must not fail an invocation that already produced a
+        // result.
+        try {
+            DurableJson.value(selected);
+        } catch (RuntimeException ignored) {
+            return;
+        }
+        log.queueResultMetadata(context.getRunId(), selected);
+        try {
+            harnessContext.publish(
+                    List.of(
+                            new LiveEventInput(
+                                    "x.result_metadata:"
+                                            + context.getRunId()
+                                            + ":"
+                                            + DurableJson.hash(selected),
+                                    System.currentTimeMillis(),
+                                    "x.result_metadata",
+                                    DurableJson.value(selected),
+                                    context.getRunId(),
+                                    null)));
+        } catch (RuntimeException ignored) {
+            // The committed event still carries the metadata for reconnect replay.
         }
     }
 
@@ -1084,8 +1267,27 @@ public final class AgentScopeAdapter implements HarnessAdapter {
 
     private JournalProjection resolveNativeToolOutcomes(
             HarnessContext context, BackendThreadJournal log, JournalProjection projection) {
+        return resolveNativeToolOutcomes(context, log, projection, TurnStatus.SUCCEEDED, true);
+    }
+
+    private JournalProjection resolveNativeToolOutcomes(
+            HarnessContext context,
+            BackendThreadJournal log,
+            JournalProjection projection,
+            TurnStatus settlementStatus) {
+        return resolveNativeToolOutcomes(context, log, projection, settlementStatus, true);
+    }
+
+    private JournalProjection resolveNativeToolOutcomes(
+            HarnessContext context,
+            BackendThreadJournal log,
+            JournalProjection projection,
+            TurnStatus settlementStatus,
+            boolean parkIfUnresolved) {
         var pending = projection.uncertainToolCalls();
         if (pending.isEmpty()) return projection;
+        if (escalateUnknownOutcomes(
+                context, log, context.lease().turnId(), projection, settlementStatus)) return null;
         var frame = context.frame();
         var evidence =
                 frame.signals().stream()
@@ -1095,14 +1297,18 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                                 signal.key()))
                         .findFirst();
         if (evidence.isEmpty()) {
-            parkNativeToolOutcomes(context, pending);
+            // A normal execution parks and waits for host evidence. Settlement must not: the Turn
+            // is closing, so unresolved calls are synthesized (INTERRUPTED) further down instead
+            // of parking a CANCELLING Turn forever.
+            if (!parkIfUnresolved) return projection;
+            parkNativeToolOutcomes(context, log, pending, false);
             return null;
         }
         var signal = evidence.get();
         var reconciliation = matchNativeEvidence(signal, pending);
         if (reconciliation == null) {
             context.rejectNativeToolReconciliation(signal);
-            parkNativeToolOutcomes(context, pending);
+            parkNativeToolOutcomes(context, log, pending, true);
             return null;
         }
         var calls = new LinkedHashMap<String, ToolUseBlock>();
@@ -1154,17 +1360,146 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         return null;
     }
 
-    private static void parkNativeToolOutcomes(HarnessContext context, Set<String> pending) {
+    /** Bounded UNKNOWN settlement: at most this many wakeups while native outcomes stay missing. */
+    private static final int UNKNOWN_SETTLE_ATTEMPTS = 3;
+
+    /** Absolute cap on waiting for native outcomes before settling them as UNKNOWN. */
+    private static final long UNKNOWN_SETTLE_WINDOW_MILLIS = 60L * 1000;
+
+    /** One waiting stretch between wakeups; the runtime re-invokes the host past the deadline. */
+    private static final long UNKNOWN_PARK_MILLIS = 20_000;
+
+    /** Model-facing warning carried by every UNKNOWN-settled tool result. */
+    static final String UNKNOWN_OUTCOME_WARNING =
+            "Outcome unknown: this tool call was still running when the Turn was interrupted."
+                    + " Do not assume it succeeded, failed, or had any side effect."
+                    + " Verify the external state before retrying anything that is not idempotent.";
+
+    private record ReconcilingWait(
+            long startedAt, int attempt, List<String> pending, long deadline) {}
+
+    /** Latest reconciliation wait episode for this Turn, or null before the first park. */
+    private static ReconcilingWait reconcilingWait(BackendThreadJournal log, String turnId) {
+        ReconcilingWait last = null;
+        for (var event : log.scanMetadata(log.recoveryPosition(), log.head().seq())) {
+            if (!turnId.equals(event.turnId())
+                    || !DurableEventSchemas.WAIT_RECONCILING.equals(event.type())) continue;
+            var data = log.materialize(event).data();
+            long startedAt =
+                    data.get("startedAt") instanceof Number started ? started.longValue() : 0L;
+            int attempt = data.get("attempt") instanceof Number count ? count.intValue() : 0;
+            var pending = new ArrayList<String>();
+            if (data.get("pending") instanceof List<?> ids)
+                for (var id : ids) pending.add(String.valueOf(id));
+            long deadline = data.get("deadline") instanceof Number until ? until.longValue() : 0L;
+            last = new ReconcilingWait(startedAt, attempt, List.copyOf(pending), deadline);
+        }
+        return last;
+    }
+
+    /**
+     * Settles native tools as UNKNOWN once the wait bound is exhausted: 30 wakeups or 10 minutes
+     * with the same calls still unconfirmed. Frame-level external executions keep their own
+     * deadlines and still conflict here.
+     */
+    private boolean escalateUnknownOutcomes(
+            HarnessContext context,
+            BackendThreadJournal log,
+            String turnId,
+            JournalProjection projection,
+            TurnStatus settlementStatus) {
+        var uncertain = projection.uncertainToolCalls().stream().sorted().toList();
+        if (uncertain.isEmpty()) return false;
+        var wait = reconcilingWait(log, turnId);
+        if (wait == null || !wait.pending().equals(uncertain)) return false;
+        long now = context.frame().now();
+        if (wait.attempt() < UNKNOWN_SETTLE_ATTEMPTS
+                && now - wait.startedAt() < UNKNOWN_SETTLE_WINDOW_MILLIS) return false;
+        // The pending set is exactly the native calls whose outcomes never arrived; frame-level
+        // external executions keep their own deadlines and are not in this set.
+        settleUnknown(context, uncertain, settlementStatus);
+        return true;
+    }
+
+    /**
+     * Offers an interrupted native run to the configured {@link InterruptedRunHandler}. The
+     * default handler resumes, so the journal is only read when a policy is installed.
+     *
+     * @return {@code true} when the Turn was settled and must not execute
+     */
+    private boolean declineInterruptedRun(HarnessContext context, BackendThreadJournal log) {
+        if (interruptedRunHandler == InterruptedRunHandler.RESUME) return false;
         var frame = context.frame();
+        var projection = JournalProjection.read(log);
+        if (projection.activeRuns().isEmpty()) return false;
+        // UNKNOWN/NOT_FOUND are non-terminal but are exactly what settlement resolves; only a
+        // genuinely pending execution (still running) must keep the previous recovery path.
+        // Using the same predicate as settleWith keeps an installed InterruptedRunHandler from
+        // being skipped silently when an interrupted run left an uncertain native call.
+        if (frame.tools().stream()
+                .anyMatch(
+                        tool -> {
+                            var state = tool.result().state();
+                            return state != ExecutionState.UNKNOWN
+                                    && state != ExecutionState.NOT_FOUND
+                                    && !state.terminal();
+                        })) return false;
+        var settlement =
+                interruptedRunHandler.decide(
+                        new InterruptedRunHandler.InterruptedRun(
+                                frame.definition().key(),
+                                frame.definition(),
+                                frame.turn(),
+                                projection.activeRuns()));
+        Objects.requireNonNull(
+                settlement, "InterruptedRunHandler.decide must return a settlement, not null");
+        if (settlement.isEmpty()) return false;
+        settle(context, settlement.get().status(), settlement.get().reason());
+        return true;
+    }
+
+    private void settleUnknown(HarnessContext context, List<String> pending, TurnStatus status) {
+        settleWith(
+                context,
+                status,
+                null,
+                "unknown",
+                "UNKNOWN",
+                AgentScopeAdapter::unknownOutcome,
+                false);
+    }
+
+    /** A terminal result for a call whose side effects cannot be confirmed. */
+    private static ToolResultBlock unknownOutcome(ToolUseBlock call) {
+        return ToolResultBlock.text(UNKNOWN_OUTCOME_WARNING)
+                .withIdAndName(call.getId(), call.getName())
+                .withState(ToolResultState.INTERRUPTED)
+                .withExecutionDetails(
+                        new ToolExecutionDetails(
+                                "native", ToolExecutionDetails.Outcome.UNKNOWN, null, false));
+    }
+
+    private static void parkNativeToolOutcomes(
+            HarnessContext context,
+            BackendThreadJournal log,
+            Set<String> pending,
+            boolean evidenceExamined) {
+        var frame = context.frame();
+        long now = frame.now();
+        var sorted = pending.stream().sorted().toList();
+        var last = reconcilingWait(log, context.lease().turnId());
+        boolean same = last != null && last.pending().equals(sorted);
+        // Only an expired wait or freshly rejected evidence opens a new attempt: re-parks from
+        // duplicate ticks refresh the deadline without fast-forwarding the bound.
+        boolean expired = !same || now >= last.deadline();
+        int attempt = !same ? 1 : expired || evidenceExamined ? last.attempt() + 1 : last.attempt();
+        long startedAt = same ? last.startedAt() : now;
+        long deadline = Math.addExact(now, UNKNOWN_PARK_MILLIS);
         var condition =
-                new WaitCondition(
-                        WaitCondition.NATIVE_TOOL_RECONCILIATION,
-                        0,
-                        pending.stream().sorted().toList());
+                new WaitCondition(WaitCondition.NATIVE_TOOL_RECONCILIATION, deadline, sorted);
         if (condition.equals(frame.turn().waiting())) return;
         var events =
-                pending.stream()
-                        .sorted()
+                sorted.stream()
                         .map(
                                 callId ->
                                         new EventInput(
@@ -1183,6 +1518,29 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                                                 "reason",
                                                                 "execution_outcome_unconfirmed"))))
                         .toList();
+        // Marker and WAITING status share one transaction: a journal-only commit would clear the
+        // wait, and a status-only commit would lose the attempt count on crash.
+        var marker =
+                new JournalEvent(
+                        JournalEvent.SCHEMA_VERSION,
+                        "wait-reconciling:" + context.lease().turnId() + ":" + attempt,
+                        log.head().seq() + 1,
+                        now,
+                        DurableEventSchemas.WAIT_RECONCILING,
+                        null,
+                        context.lease().turnId(),
+                        false,
+                        JsonUtils.getJsonCodec()
+                                .toJson(
+                                        Map.of(
+                                                "startedAt",
+                                                startedAt,
+                                                "attempt",
+                                                attempt,
+                                                "deadline",
+                                                deadline,
+                                                "pending",
+                                                sorted)));
         context.commit(
                 new Commit(
                         "native-outcome-wait:" + UUID.randomUUID(),
@@ -1196,16 +1554,54 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                         condition,
                         null,
                         null,
-                        null));
+                        new JournalAppend(log.head().seq(), List.of(DurableJson.value(marker)))));
     }
 
     @Override
     public void settle(HarnessContext context, TurnStatus status, String error) {
-        if (status != TurnStatus.CANCELLED && status != TurnStatus.FAILED)
-            throw new IllegalArgumentException("Settlement requires FAILED or CANCELLED");
-        String reason = status == TurnStatus.CANCELLED ? "cancelled" : "failed";
+        if (status != TurnStatus.CANCELLED
+                && status != TurnStatus.FAILED
+                && status != TurnStatus.INTERRUPTED)
+            throw new IllegalArgumentException(
+                    "Settlement requires FAILED, CANCELLED, or INTERRUPTED");
+        String reason =
+                status == TurnStatus.CANCELLED
+                        ? "cancelled"
+                        : status == TurnStatus.INTERRUPTED ? "interrupted" : "failed";
+        settleWith(
+                context,
+                status,
+                error,
+                reason,
+                status.name(),
+                call ->
+                        ToolResultBlock.text(
+                                        "Tool did not execute because the Turn was " + reason + ".")
+                                .withIdAndName(call.getId(), call.getName())
+                                .withState(ToolResultState.INTERRUPTED),
+                true);
+    }
+
+    private void settleWith(
+            HarnessContext context,
+            TurnStatus status,
+            String error,
+            String reason,
+            String settlementLabel,
+            java.util.function.Function<ToolUseBlock, ToolResultBlock> buildSynthetic,
+            boolean resolveFirst) {
         var frame = context.frame();
-        if (frame.tools().stream().anyMatch(tool -> !tool.result().state().terminal()))
+        // UNKNOWN/NOT_FOUND are non-terminal by definition but are exactly what settlement
+        // resolves: settleWith synthesizes an INTERRUPTED result for them. Only genuinely pending
+        // executions (still running) must be reconciled before closing the Turn.
+        if (frame.tools().stream()
+                .anyMatch(
+                        tool -> {
+                            var state = tool.result().state();
+                            return state != ExecutionState.UNKNOWN
+                                    && state != ExecutionState.NOT_FOUND
+                                    && !state.terminal();
+                        }))
             throw new DurableException(
                     DurableException.Code.CONFLICT,
                     "External tool outcome requires reconciliation");
@@ -1221,8 +1617,10 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                 Collectors.toMap(
                                         tool -> tool.request().call().callId(),
                                         Function.identity()));
-        if (projection.uncertainToolCalls().stream().anyMatch(id -> !executions.containsKey(id))) {
-            projection = resolveNativeToolOutcomes(context, log, projection);
+        if (resolveFirst
+                && projection.uncertainToolCalls().stream()
+                        .anyMatch(id -> !executions.containsKey(id))) {
+            projection = resolveNativeToolOutcomes(context, log, projection, status, false);
             if (projection == null) return;
             frame = context.frame();
         }
@@ -1249,13 +1647,18 @@ public final class AgentScopeAdapter implements HarnessAdapter {
         var calls = new LinkedHashMap<String, ToolUseBlock>();
         var responses = new LinkedHashMap<String, Signal>();
         var messages = state.contextMutable();
-        if (turnId.equals(projection.positionTurnId())) {
-            var pending = MessageUtils.pendingToolUseIds(messages);
-            var assistant = MessageUtils.lastAssistantMessage(messages);
-            if (assistant != null)
-                for (var call : assistant.getContentBlocks(ToolUseBlock.class))
-                    if (pending.contains(call.getId())) calls.put(call.getId(), call);
-        }
+        // A crash between model/end(completed) and its state checkpoint leaves a committed model
+        // response that was never applied to native state. Materialize it as an interrupted
+        // assistant fact so the settled turn keeps the step and its tool request.
+        String materializedRun =
+                materializeUnappliedAssistant(
+                        log, turnId, status, messages, facts, status != TurnStatus.SUCCEEDED);
+        if (turnId.equals(projection.positionTurnId()))
+            // Close every call the history still shows as unsettled, not only the newest
+            // assistant message. A compaction replacement or a lost checkpoint can strand calls
+            // in older messages, and the next Turn's model-input validation rejects the whole
+            // history when even one of them has no result.
+            calls.putAll(unsettledCalls(messages));
         var completed = new HashSet<String>();
         for (var message : messages)
             for (var result : message.getContentBlocks(ToolResultBlock.class))
@@ -1324,19 +1727,14 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                 manualToolResult(call, value),
                                 DurableJson.hash(value));
             } else {
-                result =
-                        ToolResultBlock.text(
-                                        phase != null
-                                                ? "Tool stopped at phase "
-                                                        + phase.phase()
-                                                        + " because the Turn was "
-                                                        + reason
-                                                        + "."
-                                                : "Tool did not execute because the Turn was "
-                                                        + reason
-                                                        + ".")
-                                .withIdAndName(callId, call.getName())
-                                .withState(ToolResultState.INTERRUPTED);
+                // A call that was dispatched may already have produced side effects. Settlement
+                // cannot observe them, so it must not claim "did not execute": close it as UNKNOWN
+                // and let the model verify. Only a call that never reached an executor is
+                // guaranteed not to have run.
+                boolean mayHaveExecuted =
+                        projection.uncertainToolCalls().contains(callId)
+                                || (execution != null && execution.dispatchAttempted());
+                result = mayHaveExecuted ? unknownOutcome(call) : buildSynthetic.apply(call);
             }
             var message =
                     ToolResultMessage.builder()
@@ -1354,7 +1752,7 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                             "synthetic",
                                             true,
                                             "settlement",
-                                            status.name())
+                                            settlementLabel)
                                     : Map.of("message", message)));
         }
         for (int i = 0; i < messages.size(); i++) {
@@ -1377,7 +1775,16 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                 1,
                                 "reason",
                                 reason)));
-        if (!projection.activeRuns().isEmpty() || !projection.uncertainToolCalls().isEmpty())
+        if (!projection.activeRuns().isEmpty() || !projection.uncertainToolCalls().isEmpty()) {
+            // Every call this settlement closed — including native ones that only existed as
+            // uncertain dispatch records — must be reported resolved, or the projection keeps
+            // them uncertain and the next Turn parks on tools the previous Turn already settled.
+            var resolved = new java.util.LinkedHashSet<String>(executions.keySet());
+            resolved.addAll(calls.keySet());
+            // Calls the projection still marks uncertain may have no message of their own in this
+            // Turn's window. Settlement closes them anyway, so report every one: otherwise the
+            // next Turn parks on the same stale ids forever.
+            resolved.addAll(projection.uncertainToolCalls());
             facts.add(
                     Map.entry(
                             "recovery/applied",
@@ -1385,10 +1792,145 @@ public final class AgentScopeAdapter implements HarnessAdapter {
                                     "interruptedRuns",
                                     projection.activeRuns(),
                                     "resolvedToolCallIds",
-                                    executions.keySet(),
+                                    resolved,
                                     "reason",
                                     reason)));
+        }
         log.consuming(responses.values().stream().map(Signal::id).toList());
-        log.append(turnId, facts, status, error);
+        log.append(turnId, facts, status, error, materializedRun);
+    }
+
+    /**
+     * Tool calls the history still leaves without a result, across every assistant message.
+     *
+     * <p>{@link MessageUtils#pendingToolUseIds(List)} reports only the newest assistant message,
+     * which is right for driving a live step but wrong for settlement: a compaction replacement or
+     * a lost checkpoint can strand calls in older messages, and {@code
+     * HarnessContextBuilder.validateToolPairs} rejects the whole history for any one of them.
+     */
+    static Map<String, ToolUseBlock> unsettledCalls(List<Msg> messages) {
+        var calls = new LinkedHashMap<String, ToolUseBlock>();
+        for (var message : messages)
+            for (var call : message.getContentBlocks(ToolUseBlock.class))
+                if (!call.isServerTool()) calls.put(call.getId(), call);
+        for (var message : messages)
+            for (var result : message.getContentBlocks(ToolResultBlock.class))
+                calls.remove(result.getId());
+        return calls;
+    }
+
+    /** State baselines that supersede every fact recorded before them. */
+    private static final Set<String> STATE_BASELINES =
+            Set.of("state/checkpoint", "state/initialized", "state/restored", "migration/baseline");
+
+    /**
+     * Model responses this Turn recorded after the newest state baseline. Anything older is already
+     * represented by that baseline — including responses a compaction folded into a summary — and
+     * must not be replayed as if it had never been applied.
+     */
+    static List<JournalEvent> unappliedModelEnds(Iterable<JournalEvent> events, String turnId) {
+        var unapplied = new ArrayList<JournalEvent>();
+        for (var event : events) {
+            if (STATE_BASELINES.contains(event.type())) {
+                unapplied.clear();
+            } else if ("model/end".equals(event.type()) && turnId.equals(event.turnId())) {
+                unapplied.add(event);
+            }
+        }
+        return unapplied;
+    }
+
+    private static String materializeUnappliedAssistant(
+            BackendThreadJournal log,
+            String turnId,
+            TurnStatus status,
+            List<Msg> messages,
+            List<Map.Entry<String, Object>> facts,
+            boolean interrupted) {
+        var known = new HashSet<String>();
+        for (var message : messages) known.add(message.getId());
+        String name = null;
+        for (var message : messages)
+            if (message.getRole() == io.agentscope.core.message.MsgRole.ASSISTANT
+                    && message.getName() != null) name = message.getName();
+        if (name == null) name = "assistant";
+        long upper = log.head().seq();
+        String materializedRun = null;
+        for (var event :
+                unappliedModelEnds(log.scanMetadata(log.recoveryPosition(), upper), turnId)) {
+            var data = log.materialize(event).data();
+            if (!"completed".equals(String.valueOf(data.get("status")))) continue;
+            if (!(data.get(ModelCapture.OUTCOME) instanceof Map<?, ?> outcome)) continue;
+            if (!(outcome.get("responses") instanceof List<?> responses)) continue;
+            for (var raw : responses) {
+                String responseId = null;
+                List<io.agentscope.core.message.ContentBlock> blocks = null;
+                List<?> rawBlocks = List.of();
+                try {
+                    if (!(raw instanceof Map<?, ?> response)) continue;
+                    Object id = response.get("id");
+                    responseId = id == null ? null : String.valueOf(id);
+                    Object content = response.get("content");
+                    if (content instanceof List<?> list) rawBlocks = list;
+                    blocks =
+                            content == null
+                                    ? List.of()
+                                    : JsonUtils.getJsonCodec()
+                                            .convertValue(
+                                                    content,
+                                                    new com.fasterxml.jackson.core.type
+                                                                    .TypeReference<
+                                                            List<
+                                                                    io.agentscope.core.message
+                                                                            .ContentBlock>>() {});
+                } catch (RuntimeException convertError) {
+                    continue;
+                }
+                if (responseId == null || !known.add(responseId)) continue;
+                if (blocks == null) blocks = List.of();
+                if (blocks.isEmpty()) continue;
+                var assistant =
+                        io.agentscope.core.message.AssistantMessage.builder()
+                                .id(responseId)
+                                .name(name)
+                                .content(blocks)
+                                .metadata(
+                                        interrupted
+                                                ? Map.of(
+                                                        "interrupted",
+                                                        true,
+                                                        "settlement",
+                                                        status.name())
+                                                : Map.of("settlement", status.name()))
+                                .build();
+                messages.add(assistant);
+                var payload = new LinkedHashMap<String, Object>();
+                payload.put("message", assistant);
+                if (data.get("modelCallId") != null)
+                    payload.put("modelCallId", String.valueOf(data.get("modelCallId")));
+                if (data.get("stepId") instanceof String stepId) payload.put("stepId", stepId);
+                facts.add(Map.entry("message/assistant", payload));
+                // Store the raw frozen block maps: the commit path converts them exactly like
+                // recorder-written facts, avoiding a lossy double round-trip.
+                for (int i = 0; i < blocks.size() && i < rawBlocks.size(); i++) {
+                    if (!(blocks.get(i) instanceof ToolUseBlock)) continue;
+                    if (!(rawBlocks.get(i) instanceof Map<?, ?> block)) continue;
+                    Object callId = block.get("id");
+                    if (callId == null) continue;
+                    facts.add(
+                            Map.entry(
+                                    "tool/requested",
+                                    Map.of(
+                                            "messageId",
+                                            assistant.getId(),
+                                            "toolCallId",
+                                            String.valueOf(callId),
+                                            "call",
+                                            block)));
+                }
+                if (event.executionRunId() != null) materializedRun = event.executionRunId();
+            }
+        }
+        return materializedRun;
     }
 }

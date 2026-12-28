@@ -132,6 +132,9 @@ public class AguiStreamContext {
     }
 
     public void startTextMessage(String messageId) {
+        // A message id may be reused after its previous stream closed (retry/replay); clear the
+        // ended marker so the new stream opens and closes its own boundaries.
+        if (endedTextMessages.remove(messageId)) startedTextMessages.remove(messageId);
         if (startedTextMessages.add(messageId)) {
             emit(new AguiEvent.TextMessageStart(threadId, runId, messageId, "assistant"));
         }
@@ -166,6 +169,7 @@ public class AguiStreamContext {
     }
 
     public void startReasoningMessage(String messageId) {
+        if (endedReasoningMessages.remove(messageId)) startedReasoningMessages.remove(messageId);
         if (startedReasoningMessages.add(messageId)) {
             emit(new AguiEvent.ReasoningMessageStart(threadId, runId, messageId, "reasoning"));
         }

@@ -262,6 +262,16 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public void onThreadClosed(ThreadKey thread, Runnable cleanup) {
+        delegate.onThreadClosed(thread, cleanup);
+    }
+
+    @Override
+    public void onSessionClosed(SessionKey session, Runnable cleanup) {
+        delegate.onSessionClosed(session, cleanup);
+    }
+
+    @Override
     public SessionPage listSessions(String namespace, String cursor, int limit) {
         return delegate.listSessions(namespace, cursor, limit);
     }
@@ -611,6 +621,11 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public List<JsonNode> journal(Lease lease, long after, int limit) {
         return delegate.journal(lease, after, limit);
+    }
+
+    @Override
+    public List<JsonNode> committedJournal(ThreadKey thread, String branch, long after, int limit) {
+        return delegate.committedJournal(thread, branch, after, limit);
     }
 
     @Override

@@ -170,6 +170,16 @@ public class ReasoningContext {
      * @return The complete reasoning message with all blocks, or null if no content
      */
     public Msg buildFinalMessage() {
+        return buildFinalMessage(false);
+    }
+
+    /**
+     * Builds the final message, optionally dropping tool calls whose streamed arguments never
+     * formed valid JSON. An interrupted run must not persist such a call: it was never executed,
+     * and a dangling tool_use would block cancellation settlement. Normal completion keeps the
+     * call so the ReAct loop can synthesize its ERROR result.
+     */
+    public Msg buildFinalMessage(boolean excludeMalformedToolCalls) {
         List<ContentBlock> blocks = new ArrayList<>();
 
         // Add thinking content if present
@@ -185,6 +195,8 @@ public class ReasoningContext {
         // Add all tool calls, placing server tool results right after their calls
         boolean outputLimitReached = isTruncated();
         List<ToolUseBlock> toolCalls = toolCallsAcc.buildAllToolCalls(outputLimitReached);
+        if (excludeMalformedToolCalls)
+            toolCalls = toolCalls.stream().filter(call -> !call.hasMalformedArguments()).toList();
         blocks.addAll(serverToolResults.placeAfterToolCalls(toolCalls));
 
         // If no content at all, return null

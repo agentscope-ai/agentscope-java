@@ -82,6 +82,25 @@ final class BackendThreadJournal implements ThreadJournal {
     private final JsonNode initialInput;
     private final Set<String> sealed = new HashSet<>();
     private final List<String> signalsToApply = new ArrayList<>();
+    private final String journalBranch;
+
+    @Override
+    public void registerExportSink(io.agentscope.core.journal.JournalExportSink sink) {
+        JournalExportCoordinator.register(context.backend(), context.lease().thread(), sink);
+    }
+
+    @Override
+    public boolean ownsExport() {
+        return true;
+    }
+
+    @Override
+    public void requestExport() {
+        var coordinator =
+                JournalExportCoordinator.find(context.backend(), context.lease().thread());
+        if (coordinator != null) coordinator.request(this);
+    }
+
     private final Set<String> unappliedToolCalls = new HashSet<>();
     private volatile String owner;
     private final Object presentation = new Object();
@@ -111,6 +130,10 @@ final class BackendThreadJournal implements ThreadJournal {
 
     private final Map<String, NativeToolRecovery.Replay> replay;
     private final Map<String, ModelCapture> captures = new LinkedHashMap<>();
+    private final Map<String, QueuedResultMetadata> queuedResultMetadata = new LinkedHashMap<>();
+
+    private record QueuedResultMetadata(String runId, Map<String, Object> values) {}
+
     private ObjectNode cached;
     private final long recoveryPosition;
     private SessionResources.Version workspaceVersion;
@@ -170,6 +193,7 @@ final class BackendThreadJournal implements ThreadJournal {
         cached.putArray("events");
         cached.putObject("receipts");
         var persistedHead = frame.journalHead();
+        journalBranch = persistedHead.branch();
         var commitId = persistedHead.commitId();
         cached.put(
                 "lastCommit",
@@ -292,14 +316,14 @@ final class BackendThreadJournal implements ThreadJournal {
     }
 
     private JournalEvent capture(JournalEvent event) {
-        if (!durableTools.isEmpty() && "interaction/requested".equals(event.type())) {
-            var call =
-                    JsonUtils.getJsonCodec()
-                            .convertValue(event.data().get("call"), ToolUseBlock.class);
+        String type = event.type();
+        if (!durableTools.isEmpty() && "interaction/requested".equals(type)) {
+            var data = event.data();
+            var call = JsonUtils.getJsonCodec().convertValue(data.get("call"), ToolUseBlock.class);
             var tool = durableTools.get(call.getName());
             if (tool != null) {
-                var data = new LinkedHashMap<>(event.data());
-                data.put("phaseBinding", tool.binding());
+                var updated = new LinkedHashMap<>(data);
+                updated.put("phaseBinding", tool.binding());
                 return new JournalEvent(
                         event.schemaVersion(),
                         event.eventId(),
@@ -309,42 +333,45 @@ final class BackendThreadJournal implements ThreadJournal {
                         event.executionRunId(),
                         event.turnId(),
                         event.required(),
-                        JsonUtils.getJsonCodec().toJson(data));
+                        JsonUtils.getJsonCodec().toJson(updated));
             }
         }
-        if ("tool/dispatch".equals(event.type())
-                && event.data().get("name") instanceof String name
-                && !executors.containsKey(name)) {
-            var data = new LinkedHashMap<>(event.data());
-            data.put(
-                    "replay",
-                    replay.getOrDefault(name, NativeToolRecovery.Replay.NEVER)
-                            .name()
-                            .toLowerCase(Locale.ROOT));
-            return new JournalEvent(
-                    event.schemaVersion(),
-                    event.eventId(),
-                    event.seq(),
-                    event.occurredAt(),
-                    event.type(),
-                    event.executionRunId(),
-                    event.turnId(),
-                    event.required(),
-                    JsonUtils.getJsonCodec().toJson(data));
+        if ("tool/dispatch".equals(type)) {
+            var data = event.data();
+            if (data.get("name") instanceof String name && !executors.containsKey(name)) {
+                var updated = new LinkedHashMap<>(data);
+                updated.put(
+                        "replay",
+                        replay.getOrDefault(name, NativeToolRecovery.Replay.NEVER)
+                                .name()
+                                .toLowerCase(Locale.ROOT));
+                return new JournalEvent(
+                        event.schemaVersion(),
+                        event.eventId(),
+                        event.seq(),
+                        event.occurredAt(),
+                        event.type(),
+                        event.executionRunId(),
+                        event.turnId(),
+                        event.required(),
+                        JsonUtils.getJsonCodec().toJson(updated));
+            }
         }
-        if ("model/request_started".equals(event.type())) {
+        if ("model/request_started".equals(type)) {
             var capture = captures.get(String.valueOf(event.data().get("modelCallId")));
             if (capture != null) capture.nextAttempt();
         }
-        boolean prepared = "request/prepared".equals(event.type());
-        if (!prepared && !"model/end".equals(event.type())) return event;
-        var capture = captures.get(String.valueOf(event.data().get("modelCallId")));
+        boolean prepared = "request/prepared".equals(type);
+        if (!prepared && !"model/end".equals(type)) return event;
+        var data = event.data();
+        var capture = captures.get(String.valueOf(data.get("modelCallId")));
         if (capture == null) return event;
-        var data = new LinkedHashMap<String, Object>(event.data());
+        var updated = new LinkedHashMap<String, Object>(data);
         if (prepared) {
-            data.put("durableRequestHash", capture.replayHash);
-            data.put("durableProviderKey", capture.providerKey);
-        } else data.put(ModelCapture.OUTCOME, capture.freeze(String.valueOf(data.get("status"))));
+            updated.put("durableRequestHash", capture.replayHash);
+            updated.put("durableProviderKey", capture.providerKey);
+        } else
+            updated.put(ModelCapture.OUTCOME, capture.freeze(String.valueOf(data.get("status"))));
         return new JournalEvent(
                 event.schemaVersion(),
                 event.eventId(),
@@ -354,7 +381,7 @@ final class BackendThreadJournal implements ThreadJournal {
                 event.executionRunId(),
                 event.turnId(),
                 event.required(),
-                JsonUtils.getJsonCodec().toJson(data));
+                JsonUtils.getJsonCodec().toJson(updated));
     }
 
     synchronized void consuming(List<String> signals) {
@@ -367,6 +394,25 @@ final class BackendThreadJournal implements ThreadJournal {
 
     synchronized boolean unsettledNativeTool(String turnId, String callId) {
         return toolEvents.unsettled(turnId, callId);
+    }
+
+    @Override
+    public String journalBranch() {
+        return journalBranch;
+    }
+
+    @Override
+    public long exportCursor(String sink) {
+        var coordinator =
+                JournalExportCoordinator.find(context.backend(), context.lease().thread());
+        return coordinator == null ? 0L : coordinator.cursor(sink, journalBranch);
+    }
+
+    @Override
+    public void advanceExportCursor(String sink, long expected, long next) {
+        var coordinator =
+                JournalExportCoordinator.find(context.backend(), context.lease().thread());
+        if (coordinator != null) coordinator.advance(sink, journalBranch, expected, next);
     }
 
     @Override
@@ -417,8 +463,11 @@ final class BackendThreadJournal implements ThreadJournal {
 
     @Override
     public synchronized void renew(Writer writer, Duration lease) {
+        // Lease renewal is owned by the outer runtime. A control check here would reject the
+        // final flush after cancellation has fenced the attempt (stopped=true), which poisons
+        // the recorder and prevents the closing checkpoint from ever being written. Writer
+        // ownership is the only fencing this SPI needs.
         checkWriter(writer);
-        context.control(); // Outer runtime exclusively owns lease renewal.
     }
 
     @Override
@@ -440,6 +489,7 @@ final class BackendThreadJournal implements ThreadJournal {
             TurnStatus turnStatus,
             String terminalError,
             boolean invocationFacts) {
+        events.forEach(JournalEvent::validatePayload);
         events = events.stream().map(this::capture).toList();
         String digest =
                 DurableJson.hash(
@@ -469,6 +519,11 @@ final class BackendThreadJournal implements ThreadJournal {
         synchronized (presentation) {
             nextMessages = new AgentScopeMessageEvents(previews);
         }
+        // A committed assistant message supersedes the Step's streamed preview. Replaying that
+        // preview after a reconnect would deliver the same content a second time under the
+        // stream id, while the committed message (and the history row built from it) uses
+        // another id, so the client shows a duplicate bubble.
+        boolean committedAssistant = false;
         var nextToolEvents = new AgentScopeToolEvents(toolEvents);
         RunChange runChange = null;
         var stepChanges = new ArrayList<StepChange>();
@@ -482,8 +537,6 @@ final class BackendThreadJournal implements ThreadJournal {
                 throw new DurableException(
                         DurableException.Code.CONFLICT, "Non-contiguous native batch");
             var data = event.data();
-            var modelEvent = modelEvent(event);
-            if (modelEvent != null) publicEvents.add(modelEvent);
             if ("verification/result".equals(event.type()) && data.get("verification") != null) {
                 var check =
                         JsonUtils.getJsonCodec()
@@ -621,8 +674,20 @@ final class BackendThreadJournal implements ThreadJournal {
                 }
             }
             var message = nextMessages.accept(event);
-            if (message.durable() != null) publicEvents.add(message.durable());
+            if (message.durable() != null) {
+                publicEvents.add(message.durable());
+                // Only a Step-scoped committed assistant message supersedes a live preview.
+                // An empty assistant yields Output.none(); a run/output is run-scoped and can
+                // share its batch with other Steps' still-uncommitted previews. Clearing the
+                // thread-wide live buffer for either would drop those previews on reconnect.
+                if ("message/assistant".equals(event.type())) committedAssistant = true;
+            }
             liveEvents.addAll(message.live());
+            // Resolve the Step message id against the machine that just accepted this event:
+            // a stopped partial must reconcile with the Step's live preview, and its request
+            // may share this very batch.
+            var modelEvent = modelEvent(event, nextMessages);
+            if (modelEvent != null) publicEvents.add(firstPublicEvent, modelEvent);
             publicEvents.addAll(nextToolEvents.accept(event, nextMessages));
             var toolPreview = nextToolEvents.preview(event, context.lease().epoch());
             if (toolPreview != null) liveEvents.add(toolPreview);
@@ -640,6 +705,17 @@ final class BackendThreadJournal implements ThreadJournal {
                 }
             }
         }
+        for (var metadata : queuedResultMetadata.values())
+            publicEvents.add(
+                    new EventInput(
+                            "x.result_metadata:"
+                                    + metadata.runId()
+                                    + ":"
+                                    + DurableJson.hash(metadata.values()),
+                            "x.result_metadata",
+                            DurableJson.value(metadata.values()),
+                            metadata.runId(),
+                            null));
         var nativeEntries = events.stream().map(DurableJson::value).toList();
         Head result = head(seq, batchId);
         var observedResults =
@@ -703,7 +779,9 @@ final class BackendThreadJournal implements ThreadJournal {
         }
         toolEvents = nextToolEvents;
         if (hasCheckpoint) signalsToApply.clear();
+        queuedResultMetadata.clear();
         context.publish(liveEvents);
+        if (committedAssistant) context.clearLiveMessages();
         return result;
     }
 
@@ -736,7 +814,7 @@ final class BackendThreadJournal implements ThreadJournal {
                 details);
     }
 
-    private static EventInput modelEvent(JournalEvent event) {
+    private static EventInput modelEvent(JournalEvent event, AgentScopeMessageEvents committed) {
         String type =
                 switch (event.type()) {
                     case "request/prepared" -> "model.call.started";
@@ -760,6 +838,21 @@ final class BackendThreadJournal implements ThreadJournal {
             data.put("status", nativeData.required("status").asText().toUpperCase(Locale.ROOT));
             data.put("endedAt", event.occurredAt());
             data.put("usage", usage(nativeData.get("usage")));
+            // A stopped model call carries the assembled partial as one committed fact so a
+            // reconnect can render it without replaying per-token deltas. The Step message id
+            // lets the client reconcile it with the live preview it may already have shown.
+            var outcome = nativeData.path(ModelCapture.OUTCOME);
+            String partial = outcome.path("partial").path("text").asText(null);
+            if (partial != null && !partial.isEmpty()) {
+                String callId = nativeData.path("modelCallId").asText(null);
+                String messageId = callId == null ? null : committed.stepMessageId(callId);
+                var stopped = new LinkedHashMap<String, Object>();
+                stopped.put("text", partial);
+                stopped.put("interrupted", true);
+                data.put("partial", stopped);
+                // Top-level like message.completed so preview tracking reconciles by Step.
+                if (messageId != null) data.put("messageId", messageId);
+            }
         } else {
             data.put("requestId", nativeData.required("requestId").asText());
             if (type.equals("model.request.started")) {
@@ -839,7 +932,7 @@ final class BackendThreadJournal implements ThreadJournal {
     public synchronized List<JournalEvent> readAfter(long after, int limit) {
         if (after < 0 || limit < 1) throw new IllegalArgumentException("Invalid native range");
         if (after < recoveryPosition)
-            return context.journal(after, limit).stream()
+            return context.committedJournal(journalBranch, after, limit).stream()
                     .map(entry -> DurableJson.convert(entry, JournalEvent.class))
                     .toList();
         var events = cached.path("events");
@@ -850,6 +943,26 @@ final class BackendThreadJournal implements ThreadJournal {
         return List.copyOf(result);
     }
 
+    /** Queues result metadata for the recorder's next commit; never appends its own batch. */
+    synchronized void queueResultMetadata(String runId, Map<String, Object> values) {
+        if (runId == null || values == null || values.isEmpty()) return;
+        var merged = new LinkedHashMap<String, Object>();
+        var previous = queuedResultMetadata.get(runId);
+        if (previous != null) merged.putAll(previous.values());
+        merged.putAll(values);
+        queuedResultMetadata.put(runId, new QueuedResultMetadata(runId, merged));
+    }
+
+    /** Publishes metadata that arrived after the recorder's final commit. */
+    synchronized void flushQueuedResultMetadata(String turnId) {
+        if (turnId == null || queuedResultMetadata.isEmpty()) return;
+        try {
+            append(turnId, List.of(Map.entry(DurableEventSchemas.RESULT_METADATA, Map.of())));
+        } catch (RuntimeException ignored) {
+            // Optional metadata must not turn a completed invocation into a failure.
+        }
+    }
+
     void append(String turnId, List<Map.Entry<String, Object>> facts) {
         append(turnId, facts, TurnStatus.RUNNING, null);
     }
@@ -857,6 +970,16 @@ final class BackendThreadJournal implements ThreadJournal {
     /** Native settlement and the terminal task outcome share one Backend transaction. */
     synchronized void append(
             String turnId, List<Map.Entry<String, Object>> facts, TurnStatus status, String error) {
+        append(turnId, facts, status, error, null);
+    }
+
+    /** Appends facts with an explicit run identity, for materialized results of an older run. */
+    synchronized void append(
+            String turnId,
+            List<Map.Entry<String, Object>> facts,
+            TurnStatus status,
+            String error,
+            String executionRunId) {
         var writer = acquire("adapter:" + UUID.randomUUID(), Duration.ofMinutes(1));
         try {
             long sequence = head().seq();
@@ -869,7 +992,7 @@ final class BackendThreadJournal implements ThreadJournal {
                                 ++sequence,
                                 context.now(),
                                 fact.getKey(),
-                                writer.owner(),
+                                executionRunId != null ? executionRunId : writer.owner(),
                                 turnId,
                                 true,
                                 JsonUtils.getJsonCodec().toJson(fact.getValue())));
@@ -883,6 +1006,9 @@ final class BackendThreadJournal implements ThreadJournal {
                     false);
         } finally {
             release(writer);
+            // Settlement and recovery facts are committed outside the recorder, so the shared
+            // coordinator is asked to export them; its cursor keeps this idempotent.
+            requestExport();
         }
     }
 }

@@ -22,6 +22,7 @@ import io.agentscope.core.agent.AgentExecutionPosition;
 import io.agentscope.core.agent.RunOutcome;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.JournalEvent;
 import io.agentscope.core.journal.JournalSchedulers;
 import io.agentscope.core.journal.ModelInvocation;
 import io.agentscope.core.message.ContentBlock;
@@ -422,44 +423,51 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
         this.modelRoute = modelRoute;
         this.toolHooks = toolHooks;
         this.replyTimeoutMillis = replyTimeout.toMillis();
+        String currentTurnId = durable.lease().turnId();
         for (var event : log.scan(log.recoveryPosition(), log.head().seq())) {
-            if ("state/checkpoint".equals(event.type())) {
+            var type = event.type();
+            if ("state/checkpoint".equals(type)) {
                 replayAfter = event.seq();
                 pendingProviderKeys.clear();
                 replayingModelReply = false;
             }
-            if (!durable.lease().turnId().equals(event.turnId())) continue;
-            var data = event.data();
-            if ("request/prepared".equals(event.type())
-                    && data.get("durableRequestHash") instanceof String hash
-                    && data.get("durableProviderKey") instanceof String key)
-                pendingProviderKeys.put(hash, key);
-            if ("model/end".equals(event.type())
-                    && data.get(ModelCapture.OUTCOME) instanceof Map<?, ?> outcome)
-                pendingProviderKeys.remove(outcome.get("replayHash"));
-            // A recorded local reply replays against its original request.
-            if ("model/end".equals(event.type())
-                    && "completed".equals(data.get("status"))
-                    && data.containsKey(ModelCapture.OUTCOME)) replayingModelReply = true;
-            if (DurableEventSchemas.QUEUED_MODEL.equals(event.type())) {
+            if (!currentTurnId.equals(event.turnId())) continue;
+            if ("state/checkpoint".equals(type)) {
+                if (pendingRequest != null) {
+                    var data = event.data();
+                    if (data.get("executionPosition") instanceof Map<?, ?> position
+                            && position.get("reasoningIteration") instanceof Number iteration
+                            && iteration.intValue() > pendingIteration) pendingRequest = null;
+                }
+                continue;
+            }
+            if ("request/prepared".equals(type)) {
+                var data = event.data();
+                if (data.get("durableRequestHash") instanceof String hash
+                        && data.get("durableProviderKey") instanceof String key)
+                    pendingProviderKeys.put(hash, key);
+            } else if ("model/end".equals(type)) {
+                var data = event.data();
+                if (data.get(ModelCapture.OUTCOME) instanceof Map<?, ?> outcome)
+                    pendingProviderKeys.remove(outcome.get("replayHash"));
+                // A recorded local reply replays against its original request.
+                if ("completed".equals(data.get("status"))
+                        && data.containsKey(ModelCapture.OUTCOME)) replayingModelReply = true;
+            } else if (DurableEventSchemas.QUEUED_MODEL.equals(type)) {
+                var data = event.data();
                 pendingRequest =
                         DurableJson.convert(
                                 DurableJson.value(data.get("request")), QueuedModelRequest.class);
                 pendingIteration = ((Number) data.get("iteration")).intValue();
                 queuedFallback = Boolean.TRUE.equals(data.get("fallback"));
                 replyDeadline = 0;
-            } else if (isQueued(data.get("modelCallId"))) {
-                if (DurableEventSchemas.MODEL_ACCEPTED.equals(event.type())) {
+            } else if (DurableEventSchemas.MODEL_ACCEPTED.equals(type)) {
+                var data = event.data();
+                if (isQueued(data.get("modelCallId")))
                     replyDeadline = ((Number) data.get("replyDeadline")).longValue();
-                }
             }
-            // A completed response is still pending until the native state has applied it.
-            if (pendingRequest != null
-                    && "state/checkpoint".equals(event.type())
-                    && data.get("executionPosition") instanceof Map<?, ?> position
-                    && position.get("reasoningIteration") instanceof Number iteration
-                    && iteration.intValue() > pendingIteration) pendingRequest = null;
-            if (DurableEventSchemas.START.equals(event.type())) {
+            if (DurableEventSchemas.START.equals(type)) {
+                var data = event.data();
                 frame =
                         new Frame(
                                 (String) data.get("id"),
@@ -476,10 +484,11 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                         DurableJson.value(data.get("workspaceVersion")),
                                         SessionResources.Version.class));
                 completed = false;
-            } else if (DurableEventSchemas.END.equals(event.type())
-                    && frame != null
-                    && frame.id().equals(data.get("id"))) completed = true;
-            if ("run/end".equals(event.type()) && completed) {
+            } else if (DurableEventSchemas.END.equals(type) && frame != null) {
+                var data = event.data();
+                if (frame.id().equals(data.get("id"))) completed = true;
+            }
+            if ("run/end".equals(type) && completed) {
                 // A later invocation for accepted input must not replay this finished reply.
                 frame = null;
                 completed = false;
@@ -611,20 +620,27 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                     var digest = requestDigest(model, purpose, messages, tools, options);
                     String hash = digest.current();
                     String id = null;
-                    long checkpoint = 0;
                     var history = log.scan(log.recoveryPosition(), log.head().seq());
-                    if (active) {
-                        int index = slot.getAndIncrement();
+                    boolean finalization = active;
+                    int index = finalization ? slot.getAndIncrement() : -1;
+                    long checkpoint = finalization ? 0 : replayAfter;
+                    String turnId = durable.lease().turnId();
+                    if (finalization) {
+                        var modelEnds = new ArrayList<JournalEvent>();
                         for (var event : history) {
-                            var data = event.data();
-                            if (DurableEventSchemas.MODEL.equals(event.type())
-                                    && frame.id().equals(data.get("frame"))
-                                    && ((Number) data.get("slot")).intValue() == index) {
-                                if (!digest.matches(data.get("requestHash")))
-                                    throw new DurableException(
-                                            DurableException.Code.CONFLICT,
-                                            "Finalization replay request differs");
-                                id = (String) data.get("modelCallId");
+                            var type = event.type();
+                            if (DurableEventSchemas.MODEL.equals(type)) {
+                                var data = event.data();
+                                if (frame.id().equals(data.get("frame"))
+                                        && ((Number) data.get("slot")).intValue() == index) {
+                                    if (!digest.matches(data.get("requestHash")))
+                                        throw new DurableException(
+                                                DurableException.Code.CONFLICT,
+                                                "Finalization replay request differs");
+                                    id = (String) data.get("modelCallId");
+                                }
+                            } else if (turnId.equals(event.turnId()) && "model/end".equals(type)) {
+                                modelEnds.add(event);
                             }
                         }
                         if (id == null) {
@@ -643,33 +659,45 @@ final class AgentScopeExecutionHost implements AgentExecutionHost, ModelInvocati
                                             id),
                                     true);
                         }
-                    } else checkpoint = replayAfter;
-                    for (var event : history) {
-                        if (!durable.lease().turnId().equals(event.turnId())
-                                || !"model/end".equals(event.type())
-                                || !"completed".equals(event.data().get("status"))) continue;
-                        var data = event.data();
-                        if (!(data.get(ModelCapture.OUTCOME) instanceof Map<?, ?> outcome))
-                            continue;
-                        boolean pendingReasoning =
-                                !active
-                                        && "REASONING".equals(purpose)
-                                        && isQueued(data.get("modelCallId"))
-                                        && model.equals(pendingRequest.model())
-                                        && InvocationRecorder.from(context)
-                                                        .executionPosition()
-                                                        .reasoningIteration()
-                                                == pendingIteration;
-                        if (!replayed.contains(event.eventId())
-                                && (pendingReasoning
-                                        || digest.matches(outcome.get("replayHash"))
-                                                && (active
-                                                        ? id.equals(data.get("modelCallId"))
-                                                        : event.seq() > checkpoint))) {
-                            replayed.add(event.eventId());
-                            log.replayModel(String.valueOf(data.get("modelCallId")));
-                            return Flux.fromIterable((List<?>) outcome.get("responses"))
-                                    .map(value -> response((Map<?, ?>) value));
+                        for (var event : modelEnds) {
+                            var data = event.data();
+                            if (!"completed".equals(data.get("status"))) continue;
+                            if (!(data.get(ModelCapture.OUTCOME) instanceof Map<?, ?> outcome))
+                                continue;
+                            if (!replayed.contains(event.eventId())
+                                    && digest.matches(outcome.get("replayHash"))
+                                    && id.equals(data.get("modelCallId"))) {
+                                replayed.add(event.eventId());
+                                log.replayModel(String.valueOf(data.get("modelCallId")));
+                                return Flux.fromIterable((List<?>) outcome.get("responses"))
+                                        .map(value -> response((Map<?, ?>) value));
+                            }
+                        }
+                    } else {
+                        for (var event : history) {
+                            if (!turnId.equals(event.turnId()) || !"model/end".equals(event.type()))
+                                continue;
+                            var data = event.data();
+                            if (!"completed".equals(data.get("status"))) continue;
+                            if (!(data.get(ModelCapture.OUTCOME) instanceof Map<?, ?> outcome))
+                                continue;
+                            boolean pendingReasoning =
+                                    "REASONING".equals(purpose)
+                                            && isQueued(data.get("modelCallId"))
+                                            && model.equals(pendingRequest.model())
+                                            && InvocationRecorder.from(context)
+                                                            .executionPosition()
+                                                            .reasoningIteration()
+                                                    == pendingIteration;
+                            if (!replayed.contains(event.eventId())
+                                    && (pendingReasoning
+                                            || digest.matches(outcome.get("replayHash"))
+                                                    && event.seq() > checkpoint)) {
+                                replayed.add(event.eventId());
+                                log.replayModel(String.valueOf(data.get("modelCallId")));
+                                return Flux.fromIterable((List<?>) outcome.get("responses"))
+                                        .map(value -> response((Map<?, ?>) value));
+                            }
                         }
                     }
                     String candidate = id == null ? UUID.randomUUID().toString() : id;

@@ -663,4 +663,44 @@ class ReasoningContextTest {
         assertTrue(emitted.isEmpty());
         assertNull(context.buildFinalMessage());
     }
+
+    @Test
+    @DisplayName("Interrupted final message drops malformed tool_use but keeps normal completion")
+    void interruptedFinalMessageExcludesMalformedToolUse() {
+        ChatResponse chunk =
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(
+                                List.of(
+                                        ToolUseBlock.builder()
+                                                .id("call_truncated")
+                                                .name("tool")
+                                                .content("")
+                                                .metadata(
+                                                        java.util.Map.of(
+                                                                ToolUseBlock
+                                                                        .METADATA_MALFORMED_ARGUMENTS,
+                                                                true))
+                                                .build(),
+                                        TextBlock.builder().text("partial answer").build()))
+                        .finishReason("incomplete")
+                        .build();
+        context.processChunk(chunk);
+
+        // Normal completion keeps the call so the ReAct loop synthesizes its ERROR result.
+        Msg normal = context.buildFinalMessage();
+        assertNotNull(normal);
+        assertTrue(
+                normal.getContentBlocks(ToolUseBlock.class).stream()
+                        .anyMatch(call -> call.getId().equals("call_truncated")));
+
+        // An interrupted run drops it: it was never executed and must not be persisted, while the
+        // partial text is still kept for context recovery.
+        Msg interrupted = context.buildFinalMessage(true);
+        assertNotNull(interrupted);
+        assertTrue(
+                interrupted.getContentBlocks(ToolUseBlock.class).stream()
+                        .noneMatch(call -> call.getId().equals("call_truncated")));
+        assertEquals("partial answer", interrupted.getTextContent());
+    }
 }
