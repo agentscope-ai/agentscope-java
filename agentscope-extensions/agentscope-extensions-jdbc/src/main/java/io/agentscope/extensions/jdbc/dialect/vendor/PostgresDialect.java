@@ -695,10 +695,14 @@ public class PostgresDialect extends AbstractJdbcDialect {
     }
 
     @Override
-    public void prepareDurableTransaction(Connection c, boolean writable) throws SQLException {
-        if (!writable) {
-            c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
-            c.setReadOnly(true);
+    public int durableIsolation(boolean writable) {
+        return Connection.TRANSACTION_NONE;
+    }
+
+    @Override
+    public void beginDurableSnapshot(Connection c) throws SQLException {
+        try (var statement = c.createStatement()) {
+            statement.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
         }
     }
 

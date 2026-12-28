@@ -98,11 +98,33 @@ public interface DurableRecordDialect {
 
     default void configureDurableConnection(Connection c) throws SQLException {}
 
-    default void prepareDurableTransaction(Connection c, boolean writable) throws SQLException {
-        c.setTransactionIsolation(
-                writable
-                        ? Connection.TRANSACTION_READ_COMMITTED
-                        : Connection.TRANSACTION_REPEATABLE_READ);
+    /** Isolation needed before starting the transaction, or NONE to leave the session alone. */
+    default int durableIsolation(boolean writable) {
+        return writable ? Connection.TRANSACTION_READ_COMMITTED : Connection.TRANSACTION_REPEATABLE_READ;
+    }
+
+    /** Close after commit or rollback, before returning the connection to its pool. */
+    @FunctionalInterface
+    interface TransactionSettings extends AutoCloseable {
+        @Override
+        void close() throws SQLException;
+    }
+
+    default TransactionSettings prepareDurableTransaction(Connection c, boolean writable) throws SQLException {
+        int required = durableIsolation(writable);
+        if (required == Connection.TRANSACTION_NONE) return () -> {};
+        int previous = c.getTransactionIsolation();
+        if (previous == required) return () -> {};
+        c.setTransactionIsolation(required);
+        return () -> c.setTransactionIsolation(previous);
+    }
+
+    /** Called after disabling auto-commit, before the first snapshot query. */
+    default void beginDurableSnapshot(Connection c) throws SQLException {}
+
+    /** Queue tie-breakers follow the ready indexes, independently of key-range scans. */
+    default String durableQueueKey(String column) {
+        return column;
     }
 
     default void beginDurableWrite(Connection c, long idleMillis) throws SQLException {}
