@@ -931,17 +931,17 @@ public class ConversationCompactor {
                         error -> {
                             if (parts.size() > 1) {
                                 int split = parts.size() / 2;
-                                return summarizeInOrder(
-                                        parts.subList(0, split),
-                                        parts.subList(split, parts.size()),
-                                        prior,
-                                        template);
+                                List<String> first = parts.subList(0, split);
+                                List<String> rest =
+                                        carryDateHeader(first, parts.subList(split, parts.size()));
+                                return summarizeInOrder(first, rest, prior, template);
                             }
                             if (parts.isEmpty() || !template.contains("{messages}")) {
                                 return Mono.error(error);
                             }
                             String part = parts.get(0);
-                            int labelEnd = part.indexOf(": ");
+                            int bodyStart = dateHeaderPrefixLength(part);
+                            int labelEnd = part.indexOf(": ", bodyStart);
                             if (labelEnd < 0) {
                                 return Mono.error(error);
                             }
@@ -963,6 +963,34 @@ public class ConversationCompactor {
                                     prior,
                                     template);
                         });
+    }
+
+    private static List<String> carryDateHeader(List<String> first, List<String> rest) {
+        if (rest.isEmpty() || rest.get(0).startsWith("Date: ")) {
+            return rest;
+        }
+        for (int i = first.size() - 1; i >= 0; i--) {
+            String header = extractDateHeader(first.get(i));
+            if (header != null) {
+                List<String> carried = new ArrayList<>(rest);
+                carried.set(0, header + "\n\n" + carried.get(0));
+                return carried;
+            }
+        }
+        return rest;
+    }
+
+    private static String extractDateHeader(String part) {
+        int end = dateHeaderPrefixLength(part);
+        return end == 0 ? null : part.substring(0, end - 2);
+    }
+
+    private static int dateHeaderPrefixLength(String part) {
+        if (!part.startsWith("Date: ")) {
+            return 0;
+        }
+        int sep = part.indexOf("\n\n");
+        return sep < 0 ? 0 : sep + 2;
     }
 
     private Mono<Optional<String>> summarizeInOrder(
@@ -1074,21 +1102,22 @@ public class ConversationCompactor {
             return rendered.stream().map(RenderedMessage::text).toList();
         }
 
-        List<String> chunks = new ArrayList<>(rendered.size() + observedDates.size());
+        List<String> chunks = new ArrayList<>(rendered.size());
         LocalDate currentDate = null;
         for (RenderedMessage entry : rendered) {
             Msg m = entry.message();
             MessageDates.DateRange range = messageDateRange(m, effectiveZone);
+            String dateHeader = null;
             if (range != null) {
                 if (SUMMARY_MSG_NAME.equals(m.getName())) {
-                    chunks.add("Date: " + range.format());
+                    dateHeader = "Date: " + range.format();
                     currentDate = range.isSingleDay() ? range.end() : null;
                 } else if (!range.start().equals(currentDate)) {
-                    chunks.add("Date: " + MessageDates.formatDate(range.start()));
+                    dateHeader = "Date: " + MessageDates.formatDate(range.start());
                     currentDate = range.start();
                 }
             }
-            chunks.add(entry.text());
+            chunks.add(dateHeader != null ? dateHeader + "\n\n" + entry.text() : entry.text());
         }
         return chunks;
     }

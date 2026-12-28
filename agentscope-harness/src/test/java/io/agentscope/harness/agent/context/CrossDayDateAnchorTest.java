@@ -306,6 +306,63 @@ class CrossDayDateAnchorTest {
     }
 
     @Test
+    void batchedCompactionSplitsKeepCrossDayDateHeadersIntact(@TempDir Path ws) throws Exception {
+        List<String> prompts = new CopyOnWriteArrayList<>();
+        Model small = stubModel(10_000, prompts);
+        CompactionConfig cfg =
+                CompactionConfig.builder()
+                        .triggerMessages(2)
+                        .triggerTokens(0)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .truncateArgs(null)
+                        .prune(null)
+                        .build();
+        String chunk = "detail ".repeat(1_200);
+        try (WorkspaceManager wm = new WorkspaceManager(ws)) {
+            var b =
+                    new HarnessContextBuilder(
+                            ContextPolicy.defaults(),
+                            new CompactionMiddleware(wm, small, cfg, null, false),
+                            null);
+            // Multi-message split: parts[2] shares Day 1 without its own header and must inherit
+            // Date: 2026-12-08 (Tuesday) from the first half.
+            List<Msg> multi =
+                    List.of(
+                            u("m1", "D1a " + chunk, "2026-12-08 09:00:00.000"),
+                            a("m2", "D1b " + chunk, "2026-12-08 09:05:00.000"),
+                            u("m3", "D1c " + chunk, "2026-12-08 09:10:00.000"),
+                            a("m4", "D2a " + chunk, "2026-12-12 10:00:00.000"),
+                            u("m5", "tail", "2026-12-12 10:05:00.000"));
+            AgentState sMulti = AgentState.builder().context(multi).build();
+            prep(b, rc(sMulti, D2_CLK), multi, small);
+            assertTrue(
+                    prompts.size() >= 2, "expected batched summary calls, got " + prompts.size());
+            assertTrue(
+                    prompts.stream()
+                            .noneMatch(p -> p.matches("(?s).*Date: [^\\n]+\\s*</messages>.*")));
+            assertTrue(
+                    prompts.stream()
+                            .anyMatch(p -> p.contains("Date: 2026-12-08 (Tuesday)\n\nHuman: D1c ")),
+                    "second half should inherit Day 1 Date header");
+
+            // Single oversized dated message split: both halves keep Date header and Human label.
+            prompts.clear();
+            List<Msg> single =
+                    List.of(
+                            u("sd1", "huge " + "alpha ".repeat(4_000), "2026-12-08 09:00:00.000"),
+                            u("sd2", "tail day2", "2026-12-12 10:00:00.000"));
+            AgentState sSingle = AgentState.builder().context(single).build();
+            prep(b, rc(sSingle, D2_CLK), single, small);
+            assertEquals(2, prompts.size());
+            assertTrue(prompts.get(0).contains("Date: 2026-12-08 (Tuesday)\n\nHuman: huge "));
+            assertTrue(
+                    prompts.get(1).contains("Date: 2026-12-08 (Tuesday)\n\nHuman: [continued] "));
+        }
+    }
+
+    @Test
     void harnessAgentDay2ToolLoopEndsOnToolWithStablePrefix(@TempDir Path ws) throws Exception {
         Files.createDirectories(ws);
         Toolkit tk = new Toolkit();
