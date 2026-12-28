@@ -16,8 +16,8 @@
 package io.agentscope.extensions.postgresql.state;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -90,12 +90,14 @@ class PostgresAgentStateStoreTest {
         // ("alice", "team:s1") and ("alice:team", "s1") used to share the row
         // "alice:team:s1"; the escaped encoding keeps them apart.
         assertNotEquals(
-                PostgresAgentStateStore.slotId("alice", "team:s1"), PostgresAgentStateStore.slotId("alice:team", "s1"));
+                PostgresAgentStateStore.slotId("alice", "team:s1"),
+                PostgresAgentStateStore.slotId("alice:team", "s1"));
         // Colon/percent-free ids keep their historical stored form.
         assertEquals("alice:s1", PostgresAgentStateStore.slotId("alice", "s1"));
         // A literal escape sequence in the input cannot forge another pair's slot.
         assertNotEquals(
-                PostgresAgentStateStore.slotId("a%b", "c:d"), PostgresAgentStateStore.slotId("a", "b%3Ac:d"));
+                PostgresAgentStateStore.slotId("a%b", "c:d"),
+                PostgresAgentStateStore.slotId("a", "b%3Ac:d"));
     }
 
     @Test

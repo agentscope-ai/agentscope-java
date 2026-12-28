@@ -901,6 +901,7 @@ public class MysqlAgentStateStore implements AgentStateStore {
         }
         return escapeSegment(normalizeUser(userId)) + ":" + escapeSegment(sessionId);
     }
+
     /**
      * Percent-escape the slot separator ({@code :}) and the escape character itself ({@code %})
      * inside one segment so the {@code user:session} encoding is injective: without it
@@ -932,7 +933,6 @@ public class MysqlAgentStateStore implements AgentStateStore {
         }
         return out.toString();
     }
-
 
     /**
      * Close the session and release any resources.

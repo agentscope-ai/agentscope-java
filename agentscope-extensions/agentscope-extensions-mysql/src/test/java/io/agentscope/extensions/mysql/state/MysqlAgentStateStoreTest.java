@@ -16,8 +16,8 @@
 package io.agentscope.extensions.mysql.state;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -123,12 +123,14 @@ class MysqlAgentStateStoreTest {
         // ("alice", "team:s1") and ("alice:team", "s1") used to share the row
         // "alice:team:s1"; the escaped encoding keeps them apart.
         assertNotEquals(
-                MysqlAgentStateStore.slotId("alice", "team:s1"), MysqlAgentStateStore.slotId("alice:team", "s1"));
+                MysqlAgentStateStore.slotId("alice", "team:s1"),
+                MysqlAgentStateStore.slotId("alice:team", "s1"));
         // Colon/percent-free ids keep their historical stored form.
         assertEquals("alice:s1", MysqlAgentStateStore.slotId("alice", "s1"));
         // A literal escape sequence in the input cannot forge another pair's slot.
         assertNotEquals(
-                MysqlAgentStateStore.slotId("a%b", "c:d"), MysqlAgentStateStore.slotId("a", "b%3Ac:d"));
+                MysqlAgentStateStore.slotId("a%b", "c:d"),
+                MysqlAgentStateStore.slotId("a", "b%3Ac:d"));
     }
 
     @Test
