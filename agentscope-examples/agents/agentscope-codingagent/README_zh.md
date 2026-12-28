@@ -116,6 +116,18 @@ workspace、聊天记录、配置都和你的项目目录、其他 harness 应�
 - **聊天记录**（per-thread SQLite）：`./.agentscope/codingagent.db`（相对你 `mvn` 的目录）
 - **配置**：硬编码在 `CodingChatCli` 里 —— CLI 会忽略项目根目录的 `.agentscope/agentscope.json`，避免别的 harness 应用留下的旧配置覆盖它。
 
+### 使用 Moli 渲染动态网页（可选）
+
+`fetch_url` 默认只读取初始 HTTP 响应。对于依赖 JavaScript 加载正文的页面，工具可能只读到“加载中”。此时可以安装 [Moli](https://github.com/lexmount/moli)，并在启动 CodingAgent 前设置其可执行文件的绝对路径。如果 `moli` 已在 `PATH` 中，可以执行以下命令。
+
+```bash
+export CODING_MOLI_PATH="$(command -v moli)"
+```
+
+启用后，`fetch_url` 会等页面的网络请求趋于平稳再提取文本，沿用原有清理规则，最多保留 20,000 个字符。如果渲染失败、耗时超过 30 秒或输出的 HTML 超过 8 MiB，工具会返回错误，不会自动改用普通 HTTP 重试。要恢复普通 HTTP 抓取，请取消设置或清空 `CODING_MOLI_PATH`，然后重启 CodingAgent。
+
+请仅在可信场景下启用。即使会话使用 Docker，Moli 也会在运行应用的主机上执行并使用主机网络。此模式仅支持公开的 HTTP(S) 网页。示例通过 Moli 1.1.33 的 `--block-host-file-access` 和 `--block-private-networks` 参数禁止访问本地文件、本机地址和私有网络。
+
 ### 可选：让 agent 评审一个真实的 GitHub PR
 
 ```bash

@@ -366,7 +366,7 @@ At sandbox `start()`, harness tars the workspace's "static assets" and hydrates 
 AGENTS.md  skills/  subagents/  knowledge/  .skills-cache/
 ```
 
-So `workspace/skills/` (including `<userId>/skills/`) and the `.skills-cache/` produced by step 1 are hydrated together. The projection computes one overall SHA-256 over all included files; if it matches the previous run, hydration is skipped — so repeated `call()`s don't re-transfer identical files, and content only re-enters on change.
+So `workspace/skills/` (including `<userId>/skills/`) and the `.skills-cache/` produced by step 1 are hydrated together. The projection computes one overall SHA-256 over all included files; a preserved workspace can skip hydration when it matches the previous run. A fresh workspace without a restored snapshot always receives the projection, even when the hash is unchanged, so skill scripts are available after container recreation with the default `NoopSnapshotSpec`.
 
 Tunables (on `DockerFilesystemSpec` / `KubernetesFilesystemSpec` / other sandbox specs):
 
