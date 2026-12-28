@@ -454,7 +454,7 @@ public class PostgresDialect extends AbstractJdbcDialect {
                         try (ResultSet rs = ps.executeQuery()) {
                             if (rs.next() && rs.getBoolean(1)) {
                                 LOG.debug("[postgres-lock] Acquired: {}", lockKey);
-                                return new PostgresLease(conn, lockKey);
+                                return PostgresLease.acquire(conn, lockKey);
                             }
                         }
                     }
@@ -510,6 +510,11 @@ public class PostgresDialect extends AbstractJdbcDialect {
 
         private final Connection conn;
         private final long lockKey;
+
+        // Keep the optional Harness lease implementation out of dialect class verification.
+        static SandboxLease acquire(Connection conn, long lockKey) {
+            return new PostgresLease(conn, lockKey);
+        }
 
         PostgresLease(Connection conn, long lockKey) {
             this.conn = conn;
@@ -690,10 +695,14 @@ public class PostgresDialect extends AbstractJdbcDialect {
     }
 
     @Override
-    public void prepareDurableTransaction(Connection c, boolean writable) throws SQLException {
-        if (!writable) {
-            c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
-            c.setReadOnly(true);
+    public int durableIsolation(boolean writable) {
+        return Connection.TRANSACTION_NONE;
+    }
+
+    @Override
+    public void beginDurableSnapshot(Connection c) throws SQLException {
+        try (var statement = c.createStatement()) {
+            statement.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
         }
     }
 

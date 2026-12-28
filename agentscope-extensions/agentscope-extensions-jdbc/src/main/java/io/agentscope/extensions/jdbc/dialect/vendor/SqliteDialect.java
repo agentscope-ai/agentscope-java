@@ -327,7 +327,7 @@ public class SqliteDialect extends AbstractJdbcDialect {
     }
 
     @Override
-    public void prepareDurableTransaction(java.sql.Connection c, boolean writable) {}
+    public int durableIsolation(boolean writable) { return java.sql.Connection.TRANSACTION_NONE; }
 
     @Override
     public boolean durableLockReturnsClock() {
