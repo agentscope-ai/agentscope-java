@@ -1143,7 +1143,9 @@ public class ConversationCompactor {
             }
             if (latest == null || !range.end().isBefore(latest)) {
                 latest = range.end();
-                if (msg.getTimestamp() != null && !msg.getTimestamp().isBlank()) {
+                if (msg.getTimestamp() != null
+                        && !msg.getTimestamp().isBlank()
+                        && MessageDates.parseDate(msg.getTimestamp(), zone) != null) {
                     latestTimestamp = msg.getTimestamp();
                 }
             }

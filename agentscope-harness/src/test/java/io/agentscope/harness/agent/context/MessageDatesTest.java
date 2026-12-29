@@ -44,6 +44,34 @@ class MessageDatesTest {
         assertNull(MessageDates.parseDate("   ", UTC));
         assertNull(MessageDates.parseDate("not-a-timestamp", UTC));
         assertNull(MessageDates.parseDate("2026-13-45 99:00:00", UTC));
+        assertNull(MessageDates.parseDate("2026-02-29 01:02:03", UTC));
+        assertNull(MessageDates.parseDate("2026-02-29 01:02:03.456", UTC));
+        assertNull(MessageDates.parseDate("2026-04-31 09:00:00", UTC));
+        assertNull(MessageDates.parseDate("2026-12-08 24:00:00", UTC));
+        assertNull(MessageDates.parseDate("2026-02-29T01:02:03", UTC));
+        assertNull(MessageDates.parseDate("2026-02-29T01:02:03.456", UTC));
+        assertNull(MessageDates.parseDate("2026-02-29T01:02:03Z", UTC));
+        assertNull(MessageDates.parseDate("2026-04-31T09:00:00", UTC));
+        assertNull(MessageDates.parseDate("2026-04-31T09:00:00+08:00", UTC));
+        assertNull(MessageDates.parseDate("2026-02-29", UTC));
+        assertNull(MessageDates.parseDate("2026-04-31", UTC));
+        assertNull(
+                MessageDates.resolveSummaryDateRange(
+                        Msg.builder()
+                                .role(MsgRole.USER)
+                                .name(ConversationCompactor.SUMMARY_MSG_NAME)
+                                .textContent("s")
+                                .timestamp("2026-02-29 01:02:03")
+                                .metadata(
+                                        Map.of(
+                                                MessageDates.METADATA_COVERED_DATE_START,
+                                                "2026-02-29",
+                                                MessageDates.METADATA_COVERED_DATE_END,
+                                                "2026-04-31"))
+                                .build(),
+                        UTC));
+        assertDate(2024, 2, 29, "2024-02-29 01:02:03.456", UTC);
+        assertDate(2024, 2, 29, "2024-02-29T01:02:03.456Z", UTC);
         assertDate(2026, 12, 8, "2026-12-08 09:15:30.123", SH);
         assertDate(2026, 12, 8, "2026-12-08 09:15:30", UTC);
         assertDate(2026, 4, 12, "2026-04-11T23:00:00Z", SH);
