@@ -44,6 +44,48 @@ class ReasoningContextTest {
     }
 
     @Test
+    void usageOnlyChunkUpdatesOnlyReportedDetails() {
+        context.processChunk(
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(List.of(TextBlock.builder().text("Hello").build()))
+                        .usage(new ChatUsage(20, 5, 0.5, 2L, 8L, 4L))
+                        .build());
+        ChatResponse tail =
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(List.of())
+                        .usage(new ChatUsage(20, 10, 1.5, 3L, null, 0L))
+                        .build();
+
+        assertTrue(context.processChunk(tail).isEmpty());
+        Msg message = context.buildFinalMessage();
+
+        assertEquals("Hello", message.getTextContent());
+        for (ChatUsage usage : List.of(context.getChatUsage(), message.getChatUsage())) {
+            assertEquals(30, usage.getTotalTokens());
+            assertEquals(1.5, usage.getTime());
+            assertEquals(3L, usage.getReasoningTokens());
+            assertEquals(8L, usage.getCachedInputTokens());
+            assertEquals(0L, usage.getCacheWriteInputTokens());
+        }
+    }
+
+    @Test
+    void explicitZeroDetailSurvivesWithoutContentOrTotals() {
+        ChatResponse chunk =
+                ChatResponse.builder()
+                        .id("msg-1")
+                        .content(List.of())
+                        .usage(ChatUsage.builder().cachedInputTokens(0L).build())
+                        .build();
+
+        assertTrue(context.processChunk(chunk).isEmpty());
+        assertNull(context.buildFinalMessage());
+        assertEquals(0L, context.getChatUsage().getCachedInputTokens());
+    }
+
+    @Test
     @DisplayName("Should accumulate ChatUsage from single chunk")
     void testSingleChunkUsage() {
         ChatUsage usage = ChatUsage.builder().inputTokens(100).outputTokens(50).time(1.5).build();

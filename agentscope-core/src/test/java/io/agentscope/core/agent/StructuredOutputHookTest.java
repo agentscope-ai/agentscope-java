@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
+import io.agentscope.core.hook.PostActingEvent;
 import io.agentscope.core.hook.PostReasoningEvent;
 import io.agentscope.core.hook.PreReasoningEvent;
 import io.agentscope.core.memory.InMemoryMemory;
@@ -30,9 +31,13 @@ import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.StructuredOutputReminder;
 import io.agentscope.core.model.ToolChoice;
+import io.agentscope.core.tool.Toolkit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +59,36 @@ class StructuredOutputHookTest {
     void setUp() {
         memory = new InMemoryMemory();
         mockAgent = mock(Agent.class);
+    }
+
+    @Test
+    void testAggregatesReportedUsageDetailsAcrossStructuredOutputAttempts() {
+        StructuredOutputHook hook =
+                new StructuredOutputHook(StructuredOutputReminder.PROMPT, null, memory);
+        ToolUseBlock call =
+                ToolUseBlock.builder().id("call").name(StructuredOutputHook.TOOL_NAME).build();
+        List<ChatUsage> attempts =
+                List.of(
+                        new ChatUsage(10, 5, 0.5, 2L, null, null),
+                        new ChatUsage(20, 8, 1, 3L, 0L, null));
+        for (ChatUsage usage : attempts) {
+            memory.addMessage(
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(call)
+                            .metadata(Map.of(MessageMetadataKeys.CHAT_USAGE, usage))
+                            .build());
+        }
+        ToolResultBlock result =
+                ToolResultBlock.builder().metadata(Map.of("success", true)).build();
+
+        hook.onEvent(new PostActingEvent(mockAgent, new Toolkit(), call, result)).block();
+
+        ChatUsage usage = hook.getAggregatedUsage();
+        assertEquals(43, usage.getTotalTokens());
+        assertEquals(5L, usage.getReasoningTokens());
+        assertEquals(0L, usage.getCachedInputTokens());
+        assertNull(usage.getCacheWriteInputTokens());
     }
 
     @Test
