@@ -255,6 +255,32 @@ class RemoteFilesystemSpecTest {
     }
 
     @Test
+    void defaultBackendKeepsReadWriteAndEditInsideCallerNamespace() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        Path workspaceRoot = Files.createDirectories(workspace.resolve("workspace"));
+        Path secret = Files.writeString(workspace.resolve("secret.txt"), "top secret");
+        Path sibling =
+                Files.createDirectories(workspaceRoot.resolve("other-user")).resolve("private.txt");
+        Files.writeString(sibling, "private");
+        AbstractFilesystem fs =
+                new RemoteFilesystemSpec(store)
+                        .toFilesystem(workspaceRoot, "agent-a", rc -> List.of("local-user"));
+
+        assertThrows(SecurityException.class, () -> fs.read(RT, secret.toString(), 0, 0));
+        assertThrows(SecurityException.class, () -> fs.write(RT, secret.toString(), "pwned"));
+        assertThrows(
+                SecurityException.class, () -> fs.edit(RT, secret.toString(), "top", "no", false));
+        assertThrows(IllegalArgumentException.class, () -> fs.read(RT, "../secret.txt", 0, 0));
+        assertThrows(SecurityException.class, () -> fs.read(RT, sibling.toString(), 0, 0));
+
+        assertTrue(fs.write(RT, "notes.md", "inside").isSuccess());
+        ReadResult read = fs.read(RT, "notes.md", 0, 0);
+        assertTrue(read.isSuccess(), read::error);
+        assertEquals("inside", read.fileData().content());
+        assertTrue(Files.isRegularFile(workspaceRoot.resolve("local-user/notes.md")));
+    }
+
+    @Test
     void sharedRoutesKeepStoreNamespaceWithSharedLocalWorkspace() {
         InMemoryStore store = new InMemoryStore();
         AbstractFilesystem fs =

@@ -24,6 +24,7 @@ import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -211,7 +212,7 @@ public class RemoteFilesystemSpec {
      * {@code list_files} / {@code grep_files}, and absolute paths outside the workspace are
      * rejected instead of traversing up to the filesystem root — with the default namespaced
      * backend such reads resolve to {@code {workspace}/{userId}/...}, which the host never
-     * writes, and UNRESTRICTED resolution lets {@code list_files} walk up to the drive root.
+     * writes; its ROOTED resolution also keeps absolute paths inside the workspace.
      *
      * <p>Shared prefix routes ({@code memory/}, {@code skills/}, ...) keep their per-user store
      * namespaces; only the default backend changes.
@@ -235,7 +236,10 @@ public class RemoteFilesystemSpec {
      * Builds the composite filesystem described by this spec.
      *
      * <ul>
-     *   <li>default backend: {@link LocalFilesystem} (no shell), per-user namespaced
+     *   <li>default backend: {@link LocalFilesystem} (no shell), {@link LocalFsMode#ROOTED}
+     *       with the namespace boundary enabled, so absolute host paths, traversal, and sibling
+     *       namespace paths are rejected for read/write/edit/enumeration alike; relative paths
+     *       stay scoped to the caller's namespace
      *   <li>shared <b>prefix</b> routes ({@code memory/}, {@code skills/}, {@code subagents/},
      *       {@code knowledge/}, {@code plans/}, {@code agents/<id>/sessions/},
      *       {@code agents/<id>/tasks/}, plus
@@ -268,7 +272,13 @@ public class RemoteFilesystemSpec {
         AbstractFilesystem local =
                 sharedLocalWorkspace
                         ? new LocalFilesystem(workspace, true, 10, null)
-                        : new LocalFilesystem(workspace, false, 10, localNamespaceFactory);
+                        : new LocalFilesystem(
+                                        workspace,
+                                        LocalFsMode.ROOTED,
+                                        null,
+                                        10,
+                                        localNamespaceFactory)
+                                .namespaceBoundary(true);
 
         // Read-only workspace-root template view for the exact-file overlays below. The lower
         // technically exposes the entire workspace, but CompositeFilesystem does not recurse into
