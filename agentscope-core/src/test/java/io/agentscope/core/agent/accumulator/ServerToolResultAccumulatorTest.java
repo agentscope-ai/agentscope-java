@@ -25,6 +25,7 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatResponse;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
@@ -119,6 +120,44 @@ class ServerToolResultAccumulatorTest {
         assertInstanceOf(ToolUseBlock.class, blocks.get(0));
         assertEquals("orphan_1", assertInstanceOf(ToolResultBlock.class, blocks.get(1)).getId());
         assertEquals("orphan_2", assertInstanceOf(ToolResultBlock.class, blocks.get(2)).getId());
+    }
+
+    @Test
+    void preservesMixedUnmatchedResultsInFinalMessage() {
+        ReasoningContext context = new ReasoningContext("assistant");
+        ToolUseBlock matchedCall = toolCall("matched");
+        ToolResultBlock noId = toolResult(null, "no ID");
+        ToolResultBlock orphan = toolResult("orphan", "orphan final result");
+        ToolResultBlock blankId = toolResult(" ", "blank ID");
+        ToolResultBlock matched = toolResult("matched", "matched result");
+
+        for (ContentBlock block :
+                List.of(
+                        matchedCall,
+                        noId,
+                        orphan.withState(ToolResultState.RUNNING),
+                        matched,
+                        blankId,
+                        orphan)) {
+            context.processChunk(
+                    ChatResponse.builder().id("message").content(List.of(block)).build());
+        }
+
+        List<ContentBlock> blocks = context.buildFinalMessage().getContent();
+        assertEquals("matched", assertInstanceOf(ToolUseBlock.class, blocks.get(0)).getId());
+        assertEquals(List.of(matched, noId, orphan, blankId), blocks.subList(1, blocks.size()));
+    }
+
+    @Test
+    void preservesMixedResultOrderWithoutToolCalls() {
+        ToolResultBlock noId = toolResult(null, "first");
+        ToolResultBlock keyed = toolResult("keyed", "second");
+        ToolResultBlock blankId = toolResult("", "third");
+        accumulator.add(noId);
+        accumulator.add(keyed);
+        accumulator.add(blankId);
+
+        assertEquals(List.of(noId, keyed, blankId), accumulator.placeAfterToolCalls(List.of()));
     }
 
     @Test

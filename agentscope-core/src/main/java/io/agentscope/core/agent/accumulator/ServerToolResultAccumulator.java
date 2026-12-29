@@ -20,9 +20,11 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -41,8 +43,8 @@ final class ServerToolResultAccumulator {
 
     private static final Logger log = LoggerFactory.getLogger(ServerToolResultAccumulator.class);
 
-    private final Map<String, ToolResultBlock> resultsById = new LinkedHashMap<>();
-    private final List<ToolResultBlock> resultsWithoutId = new ArrayList<>();
+    private final List<ToolResultBlock> results = new ArrayList<>();
+    private final Map<String, Integer> positionsById = new HashMap<>();
 
     /**
      * Adds a server tool result.
@@ -61,12 +63,15 @@ final class ServerToolResultAccumulator {
 
         String id = result.getId();
         if (id == null || id.isBlank()) {
-            resultsWithoutId.add(result);
+            results.add(result);
             return;
         }
-        ToolResultBlock existing = resultsById.get(id);
-        if (existing == null || existing.getState() == ToolResultState.RUNNING) {
-            resultsById.put(id, result);
+        Integer position = positionsById.get(id);
+        if (position == null) {
+            positionsById.put(id, results.size());
+            results.add(result);
+        } else if (results.get(position).getState() == ToolResultState.RUNNING) {
+            results.set(position, result);
         }
     }
 
@@ -77,7 +82,7 @@ final class ServerToolResultAccumulator {
      * @return true if at least one result is present
      */
     boolean hasContent() {
-        return !resultsById.isEmpty() || !resultsWithoutId.isEmpty();
+        return !results.isEmpty();
     }
 
     /**
@@ -87,8 +92,6 @@ final class ServerToolResultAccumulator {
      * @return an immutable list of server tool results
      */
     List<ToolResultBlock> buildAllToolResults() {
-        List<ToolResultBlock> results = new ArrayList<>(resultsById.values());
-        results.addAll(resultsWithoutId);
         return List.copyOf(results);
     }
 
@@ -105,23 +108,25 @@ final class ServerToolResultAccumulator {
             return List.copyOf(buildAllToolResults());
         }
 
-        Map<String, ToolResultBlock> unmatched = new LinkedHashMap<>(resultsById);
+        Set<Integer> matchedPositions = new HashSet<>();
         List<ContentBlock> blocks = new ArrayList<>();
         for (ToolUseBlock toolCall : toolCalls) {
             blocks.add(toolCall);
-            ToolResultBlock result = unmatched.remove(toolCall.getId());
-            if (result != null) {
-                blocks.add(result);
+            Integer position = positionsById.get(toolCall.getId());
+            if (position != null && matchedPositions.add(position)) {
+                blocks.add(results.get(position));
             }
         }
 
-        if (!unmatched.isEmpty() || !resultsWithoutId.isEmpty()) {
-            log.warn(
-                    "{} server tool result(s) have no matching tool call",
-                    unmatched.size() + resultsWithoutId.size());
+        int unmatchedCount = results.size() - matchedPositions.size();
+        if (unmatchedCount > 0) {
+            log.warn("{} server tool result(s) have no matching tool call", unmatchedCount);
+            for (int i = 0; i < results.size(); i++) {
+                if (!matchedPositions.contains(i)) {
+                    blocks.add(results.get(i));
+                }
+            }
         }
-        blocks.addAll(unmatched.values());
-        blocks.addAll(resultsWithoutId);
         return blocks;
     }
 
@@ -131,7 +136,7 @@ final class ServerToolResultAccumulator {
      * @hidden
      */
     void reset() {
-        resultsById.clear();
-        resultsWithoutId.clear();
+        positionsById.clear();
+        results.clear();
     }
 }
