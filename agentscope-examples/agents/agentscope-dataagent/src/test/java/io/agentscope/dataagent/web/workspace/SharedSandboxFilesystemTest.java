@@ -16,6 +16,7 @@
 package io.agentscope.dataagent.web.workspace;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -24,14 +25,36 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.Sandbox;
+import io.agentscope.harness.agent.sandbox.SandboxException;
 import java.util.Base64;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SharedSandboxFilesystemTest {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void executePreservesTruncationWhenCommandFails(boolean truncated) throws Exception {
+        Sandbox sandbox = mock(Sandbox.class);
+        RuntimeContext runtimeContext = RuntimeContext.builder().userId("user-1").build();
+        when(sandbox.exec(runtimeContext, "command", 30))
+                .thenThrow(
+                        new SandboxException.ExecException(
+                                new ExecResult(7, "partial output", "error", truncated)));
+
+        ExecuteResponse result =
+                new SharedSandboxFilesystem(sandbox).execute(runtimeContext, "command", 30);
+
+        assertEquals(7, result.exitCode());
+        assertEquals("partial output\nerror", result.output());
+        assertEquals(truncated, result.truncated());
+    }
 
     @Test
     void downloadDecodesPosixBase64WithEmbeddedLineWraps() throws Exception {

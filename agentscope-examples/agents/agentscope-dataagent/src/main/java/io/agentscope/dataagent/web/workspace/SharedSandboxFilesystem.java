@@ -83,7 +83,7 @@ public final class SharedSandboxFilesystem extends BaseSandboxFilesystem {
                             + (e.getStderr() != null && !e.getStderr().isBlank()
                                     ? "\n" + e.getStderr()
                                     : "");
-            return new ExecuteResponse(combined, e.getExitCode(), false);
+            return new ExecuteResponse(combined, e.getExitCode(), e.isTruncated());
         } catch (Exception e) {
             log.error("[shared-sandbox-fs] execute failed: {}", command, e);
             return new ExecuteResponse("Internal sandbox error: " + e.getMessage(), -1, false);
