@@ -24,14 +24,14 @@ import io.agentscope.harness.agent.sandbox.SandboxFileTransfer;
 import io.agentscope.harness.agent.sandbox.WorkspaceMountSupport;
 import io.agentscope.harness.agent.sandbox.layout.BindMountEntry;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceEntry;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
@@ -40,6 +40,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -304,30 +305,38 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
 
         Process process = pb.start();
 
-        ExecutorService ioExecutor =
-                Executors.newFixedThreadPool(
-                        2,
-                        r -> {
-                            Thread t =
-                                    new Thread(
-                                            r, "sandbox-docker-tar-" + dockerState.getSessionId());
-                            t.setDaemon(true);
-                            return t;
-                        });
-        Future<byte[]> stdoutFuture =
-                ioExecutor.submit(
-                        () -> {
-                            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-                            process.getInputStream().transferTo(buffer);
-                            return buffer.toByteArray();
-                        });
-        Future<String> stderrFuture =
-                ioExecutor.submit(
-                        () -> readStream(process.getErrorStream(), OUTPUT_TRUNCATE_BYTES));
-        ioExecutor.shutdown();
-
+        Path tempArchive = null;
+        ExecutorService ioExecutor = null;
         boolean exited = false;
+        boolean transferred = false;
         try {
+            tempArchive = createPersistTempFile();
+            Path archivePath = tempArchive;
+
+            ioExecutor =
+                    Executors.newFixedThreadPool(
+                            2,
+                            r -> {
+                                Thread t =
+                                        new Thread(
+                                                r,
+                                                "sandbox-docker-tar-" + dockerState.getSessionId());
+                                t.setDaemon(true);
+                                return t;
+                            });
+            Future<Void> stdoutFuture =
+                    ioExecutor.submit(
+                            () -> {
+                                try (OutputStream out = Files.newOutputStream(archivePath)) {
+                                    process.getInputStream().transferTo(out);
+                                }
+                                return null;
+                            });
+            Future<String> stderrFuture =
+                    ioExecutor.submit(
+                            () -> readStream(process.getErrorStream(), OUTPUT_TRUNCATE_BYTES));
+            ioExecutor.shutdown();
+
             exited = process.waitFor(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (!exited) {
                 throw new SandboxException.SandboxRuntimeException(
@@ -335,7 +344,7 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                         "docker tar command timed out for container: " + containerId);
             }
 
-            byte[] stdout = stdoutFuture.get(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            stdoutFuture.get(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             String stderr = stderrFuture.get(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             int exitCode = process.exitValue();
             if (exitCode != 0) {
@@ -344,12 +353,67 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                         "docker tar command failed (exit=" + exitCode + "): " + stderr);
             }
 
-            return new ByteArrayInputStream(stdout);
+            InputStream archiveStream = openDeleteOnCloseStream(archivePath);
+            transferred = true;
+            return archiveStream;
         } finally {
             if (!exited) {
                 process.destroyForcibly();
             }
-            ioExecutor.shutdownNow();
+            if (ioExecutor != null) {
+                ioExecutor.shutdownNow();
+            }
+            if (!transferred && tempArchive != null) {
+                if (ioExecutor != null) {
+                    awaitExecutorQuietly(ioExecutor);
+                }
+                deleteQuietly(tempArchive);
+            }
+        }
+    }
+
+    /** Creates the temporary host file used to spool workspace tar archives off the JVM heap. */
+    Path createPersistTempFile() throws IOException {
+        return Files.createTempFile("agentscope-docker-persist-", ".tar");
+    }
+
+    private static InputStream openDeleteOnCloseStream(Path archivePath) throws IOException {
+        InputStream in = Files.newInputStream(archivePath, StandardOpenOption.DELETE_ON_CLOSE);
+        return new FilterInputStream(in) {
+            private final AtomicBoolean closed = new AtomicBoolean(false);
+
+            @Override
+            public void close() throws IOException {
+                if (!closed.compareAndSet(false, true)) {
+                    return;
+                }
+                try {
+                    super.close();
+                } finally {
+                    deleteQuietly(archivePath);
+                }
+            }
+        };
+    }
+
+    private static void awaitExecutorQuietly(ExecutorService executor) {
+        boolean interrupted = Thread.interrupted();
+        try {
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            interrupted = true;
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static void deleteQuietly(Path path) {
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException e) {
+            log.warn("[sandbox-docker] Failed to delete temporary workspace archive {}", path, e);
         }
     }
 
