@@ -489,7 +489,7 @@ public abstract class SessionBackendContract {
         var target = new SessionKey("tenant", "fork-recovery");
         var thread = new ThreadKey(target, "main");
         var definition = new ThreadSpec(thread, new ThreadBinding("test", "v1", "1"));
-        var checkpoint = DurableJson.value(Map.of("state", "at-source-checkpoint"));
+        var checkpoint = DurableJson.value(Map.of("state", "at-source-checkpoint".repeat(600)));
         var resource =
                 new SessionResources.Value(
                         List.of("workspace"), "note", DurableJson.value(Map.of("text", "copy")), 1);
@@ -503,6 +503,11 @@ public abstract class SessionBackendContract {
         code(DurableException.Code.NOT_FOUND, () -> backend.session(target));
         assertTrue(store.transaction(target.storageKey(), tx -> tx.keys("", null, 100)).isEmpty());
 
+        assertTrue(
+                store.snapshot(
+                                "journal-chunks:" + DurableJson.hash(target),
+                                tx -> tx.keys("", null, 1))
+                        .isEmpty());
         lostReply.set(true);
         code(DurableException.Code.UNAVAILABLE, () -> faulty.restore(fork));
         var committed = backend.snapshot(target);
@@ -2454,7 +2459,11 @@ public abstract class SessionBackendContract {
         assertEquals(2, writes.get());
         assertEquals(big, host.frame(lease).checkpoint());
         assertEquals(List.of(big), host.journal(lease, 0, 5));
-        assertTrue(store.keys("journal-chunks:", null, 1).isEmpty());
+        assertTrue(
+                store.snapshot(
+                                "journal-chunks:" + DurableJson.hash(key),
+                                tx -> tx.keys("", null, 1))
+                        .isEmpty());
     }
 
     @Test
@@ -2478,6 +2487,11 @@ public abstract class SessionBackendContract {
                         null,
                         null,
                         new JournalAppend(0, List.of(big))));
+        assertFalse(
+                store.snapshot(
+                                "journal-chunks:" + DurableJson.hash(key),
+                                tx -> tx.keys("", null, 1))
+                        .isEmpty());
         assertEquals(big, backend.frame(lease).checkpoint());
         assertEquals(List.of(big), backend.journal(lease, 0, 5));
         store.snapshot(

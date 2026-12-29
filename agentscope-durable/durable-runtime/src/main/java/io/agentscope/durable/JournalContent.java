@@ -71,27 +71,40 @@ final class JournalContent {
         return ref;
     }
 
-    private void flush(String scope, Map<Reference, byte[]> pending) {
-        if (pending.isEmpty()) return;
-        records.transaction(
-                "journal-chunks:" + scope,
-                tx -> {
-                    tx.prefetch(pending.keySet().stream().map(Reference::digest).toList());
-                    pending.forEach(
-                            (ref, bytes) -> {
-                                var existing = tx.get(ref.digest());
-                                if (existing == null)
-                                    tx.put(ref.digest(), DurableJson.value(encode(bytes)));
-                                else
-                                    ObjectStore.verify(
-                                            ID, ref, decode(existing.asText(), bytes.length));
-                            });
-                    return null;
-                });
-        remember(pending);
+    // One batch per append or restore. The owning transaction may retry its callback.
+    final class Batch {
+        private final String scope;
+        private final Map<Reference, byte[]> pending = new LinkedHashMap<>();
+        private boolean flushed;
+
+        Batch(String scope) {
+            this.scope = scope;
+        }
+
+        Root stage(byte[] bytes) {
+            return JournalContent.this.stageRoot(scope, bytes, pending);
+        }
+
+        void flush(RecordStore.Transaction owner) {
+            if (pending.isEmpty()) return;
+            var tx = owner.scope("journal-chunks:" + scope);
+            tx.prefetch(pending.keySet().stream().map(Reference::digest).toList());
+            pending.forEach(
+                    (ref, bytes) -> {
+                        var existing = tx.get(ref.digest());
+                        if (existing == null)
+                            tx.put(ref.digest(), DurableJson.value(encode(bytes)));
+                        else ObjectStore.verify(ID, ref, decode(existing.asText(), bytes.length));
+                    });
+            flushed = true;
+        }
+
+        void committed() {
+            if (flushed) remember(pending);
+        }
     }
 
-    private byte[] load(String scope, List<Reference> refs) {
+    private Map<Reference, byte[]> load(String scope, List<Reference> refs) {
         var available = new LinkedHashMap<Reference, byte[]>();
         var missing = new java.util.LinkedHashSet<Reference>();
         for (var ref : refs) {
@@ -124,9 +137,7 @@ final class JournalContent {
             remember(loaded);
             available.putAll(loaded);
         }
-        var out = new ByteArrayOutputStream();
-        for (var ref : refs) out.writeBytes(available.get(ref));
-        return out.toByteArray();
+        return available;
     }
 
     // Keep incompressible objects raw. The marker is outside the Base64 alphabet.
@@ -166,8 +177,7 @@ final class JournalContent {
         }
     }
 
-    Root put(String scope, byte[] bytes) {
-        var pending = new LinkedHashMap<Reference, byte[]>();
+    private Root stageRoot(String scope, byte[] bytes, Map<Reference, byte[]> pending) {
         if (bytes.length > ObjectStore.MAX_BYTES)
             throw new IllegalArgumentException("Journal content too large");
         byte[] layer = bytes.length <= MAX ? bytes.clone() : bytes;
@@ -207,7 +217,6 @@ final class JournalContent {
             levels++;
         }
         var top = stage(pending, scope, layer);
-        flush(scope, pending);
         return new Root(top, levels, bytes.length, ObjectStore.digest(bytes));
     }
 
@@ -236,33 +245,67 @@ final class JournalContent {
     }
 
     byte[] read(String scope, Root root) {
-        if (!ID.equals(root.reference().store())
-                || root.reference().size() > MAX
-                || !root.reference().scope().equals(scope)
-                || root.levels() < 0
-                || root.levels() > 8)
-            throw new DurableException(DurableException.Code.INVALID, "Invalid journal index");
-        var expected = new Reference(ID, scope, root.digest(), root.size());
-        byte[] layer = load(scope, List.of(root.reference()));
-        for (int level = root.levels(); level > 0; level--) {
-            if (layer.length % DESCRIPTOR != 0)
-                throw new DurableException(
-                        DurableException.Code.INVALID, "Incomplete journal index");
-            var index = ByteBuffer.wrap(layer);
-            var refs = new ArrayList<Reference>();
-            int restored = 0;
-            while (index.hasRemaining()) {
-                int length = index.getInt();
-                if (length <= 0 || length > MAX || length > root.size() - restored)
-                    throw new DurableException(
-                            DurableException.Code.INVALID, "Invalid journal chunk size");
-                byte[] digest = new byte[32];
-                index.get(digest);
-                refs.add(new Reference(ID, scope, HEX.formatHex(digest), length));
-                restored += length;
-            }
-            layer = load(scope, refs);
+        return readPage(scope, List.of(root)).get(0);
+    }
+
+    // Fetch the missing references for all active roots together, even when depths differ.
+    List<byte[]> readPage(String scope, List<Root> roots) {
+        var refs = new ArrayList<Reference>();
+        for (var root : roots) {
+            if (!ID.equals(root.reference().store())
+                    || root.reference().size() > MAX
+                    || !root.reference().scope().equals(scope)
+                    || root.levels() < 0
+                    || root.levels() > 8
+                    || root.size() < 0
+                    || root.size() > ObjectStore.MAX_BYTES)
+                throw new DurableException(DurableException.Code.INVALID, "Invalid journal index");
+            refs.add(root.reference());
         }
-        return ObjectStore.verify(ID, expected, layer);
+        var chunks = load(scope, refs);
+        var layers = new ArrayList<byte[]>(roots.size());
+        for (var ref : refs) layers.add(chunks.get(ref).clone());
+        for (int level = 0; ; level++) {
+            refs.clear();
+            var ends = new int[roots.size()];
+            for (int i = 0; i < roots.size(); i++) {
+                if (level < roots.get(i).levels()) {
+                    descriptors(scope, roots.get(i), layers.get(i), refs);
+                }
+                ends[i] = refs.size();
+            }
+            if (refs.isEmpty()) break;
+            chunks = load(scope, refs);
+            int offset = 0;
+            for (int i = 0; i < roots.size(); i++) {
+                if (offset == ends[i]) continue;
+                var out = new ByteArrayOutputStream();
+                while (offset < ends[i]) out.writeBytes(chunks.get(refs.get(offset++)));
+                layers.set(i, out.toByteArray());
+            }
+        }
+        for (int i = 0; i < roots.size(); i++) {
+            var root = roots.get(i);
+            ObjectStore.verify(
+                    ID, new Reference(ID, scope, root.digest(), root.size()), layers.get(i));
+        }
+        return layers;
+    }
+
+    private static void descriptors(String scope, Root root, byte[] layer, List<Reference> refs) {
+        if (layer.length == 0 || layer.length % DESCRIPTOR != 0)
+            throw new DurableException(DurableException.Code.INVALID, "Incomplete journal index");
+        var index = ByteBuffer.wrap(layer);
+        int restored = 0;
+        while (index.hasRemaining()) {
+            int length = index.getInt();
+            if (length <= 0 || length > MAX || length > root.size() - restored)
+                throw new DurableException(
+                        DurableException.Code.INVALID, "Invalid journal chunk size");
+            byte[] digest = new byte[32];
+            index.get(digest);
+            refs.add(new Reference(ID, scope, HEX.formatHex(digest), length));
+            restored += length;
+        }
     }
 }

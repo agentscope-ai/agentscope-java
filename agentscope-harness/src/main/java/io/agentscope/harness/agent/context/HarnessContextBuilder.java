@@ -32,6 +32,7 @@ import io.agentscope.core.middleware.TaskContextProjection;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
 import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +50,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -283,7 +285,8 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             current = copy(current, candidate.input().messages());
             history = candidate.history();
         }
-        long limit = inputLimit(current);
+        long window = modelWindow(current);
+        long limit = inputLimit(current, window);
         if (purpose == Purpose.REASONING) {
             List<String> order = List.copyOf(selectionPolicy.omissionOrder(List.copyOf(selected)));
             Map<String, ContextItem> byId = new LinkedHashMap<>();
@@ -327,27 +330,44 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .toList();
         Mono<CompactionMiddleware.Candidate> compiled;
         if (reducible && compaction != null) {
+            long basis = window > 0 ? window : limit;
+            int ratioBudget =
+                    (int)
+                            Math.min(
+                                    Integer.MAX_VALUE,
+                                    policy.maxInputTokens() > 0
+                                            ? Math.min(basis, policy.maxInputTokens())
+                                            : basis);
             MessagePrices prices = new MessagePrices(policy.estimator(), before);
             long fixedMessageTokens = prices.price(fixed);
+            ToLongFunction<List<Msg>> conversationTokens =
+                    messages -> {
+                        List<Msg> assembled = new ArrayList<>(prefix);
+                        assembled.addAll(messages);
+                        ModelCallInput request =
+                                layout(
+                                        withRequestProjections(
+                                                copy(before, assembled), snapshot, purpose),
+                                        canonical);
+                        return Math.max(0, prices.price(request.messages()) - fixedMessageTokens);
+                    };
+            if (policy.estimator() == ContextTokenEstimator.approximate()) {
+                conversationTokens =
+                        ConversationCompactor.withTailLowerBound(
+                                conversationTokens,
+                                HarnessContextBuilder::retainedMessageLowerBound,
+                                fixedMessageTokens);
+            }
             compiled =
-                    compaction.prepareCandidate(
+                    compaction.prepareRequestCandidate(
                             agent,
                             rc,
                             current,
                             conversationBudget,
+                            ratioBudget,
+                            fixedTokens,
                             history,
-                            messages -> {
-                                List<Msg> assembled = new ArrayList<>(prefix);
-                                assembled.addAll(messages);
-                                ModelCallInput request =
-                                        layout(
-                                                withRequestProjections(
-                                                        copy(before, assembled), snapshot, purpose),
-                                                canonical);
-                                // Measure the candidate's messages, charging fixed inputs once.
-                                return Math.max(
-                                        0, prices.price(request.messages()) - fixedMessageTokens);
-                            },
+                            conversationTokens,
                             prices::price);
         } else {
             compiled = Mono.just(new CompactionMiddleware.Candidate(current, history));
@@ -362,7 +382,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     withRequestProjections(result, snapshot, purpose),
                                     candidate.history());
                     var estimate = policy.estimator().estimate(prepared);
-                    long finalLimit = inputLimit(prepared);
+                    long finalLimit = inputLimit(prepared, window);
                     RuntimeException validationError = null;
                     String validation = "passed";
                     try {
@@ -734,11 +754,13 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         return copy(input, List.copyOf(rebuilt));
     }
 
-    private long inputLimit(ModelCallInput input) {
-        long window =
-                learnedWindows != null
-                        ? learnedWindows.effectiveWindow(input.model())
-                        : input.model().getContextWindowSize();
+    private long modelWindow(ModelCallInput input) {
+        return learnedWindows != null
+                ? learnedWindows.effectiveWindow(input.model())
+                : input.model().getContextWindowSize();
+    }
+
+    private long inputLimit(ModelCallInput input, long window) {
         long output = policy.reservedOutputTokens();
         if (output == 0) output = window > 0 ? Math.min(4096, Math.max(1, window / 8)) : 4096;
         if (input.options() != null) {
@@ -803,6 +825,20 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     private static boolean sessionState(Msg msg) {
         return synthetic(msg)
                 && SESSION_STATE.equals(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND));
+    }
+
+    private static long retainedMessageLowerBound(Msg msg) {
+        // Todo results and framework projections may shrink after re-layout; skip those
+        // non-monotonic costs.
+        if (synthetic(msg)
+                || msg.getContent().stream()
+                        .anyMatch(
+                                block ->
+                                        block instanceof ToolResultBlock result
+                                                && "todo_write".equals(result.getName()))) {
+            return 0;
+        }
+        return ApproximateContextTokenEstimator.messageTokens(msg);
     }
 
     private static String escape(String text) {

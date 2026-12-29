@@ -10,7 +10,7 @@ A client sees a tool result, then the Agent process exits before the next model 
 
 ## Journal and checkpoint storage
 
-With `RecordObjectStore`, serialized journal entries and checkpoints larger than 8 KiB share content-defined chunks within each Session. A write checks and stores chunks in one transaction. Cold reads load one index or data layer per snapshot. File, S3 and OSS object stores retain their whole-object paths.
+With `RecordObjectStore`, serialized journal entries and checkpoints larger than 8 KiB share content-defined chunks within each Session. An append or restore publishes chunks and their references in the same transaction. Rollback discards new chunks. Cold replay batches missing chunks across entries on the page, loading one index or data layer per snapshot. Pages exceeding 64 MiB of serialized chunked content are processed in smaller groups. File, S3 and OSS object stores retain their whole-object paths.
 
 New readers can load older records. Older readers cannot load chunked entries. Pause writers and upgrade all readers and writers before resuming writes. To roll back, restore a pre-upgrade backup. When pruning history, retain chunks referenced by any other journal entry or checkpoint.
 
