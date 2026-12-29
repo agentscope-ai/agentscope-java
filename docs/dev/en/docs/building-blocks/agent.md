@@ -597,6 +597,8 @@ Structured output works alongside tools — the agent can call tools to gather i
 
 When an [external-execution tool](#external-tool-execution) needs a result from the caller, a structured-output call can pause with `GenerateReason.TOOL_SUSPENDED`. This message contains the pending tool calls and has no structured data yet. Submit matching `ToolResultBlock`s through the next `call` or `streamEvents`, using the same session and output class or schema. Read `getStructuredData` after the agent produces its final answer; the pause itself does not trigger a fallback or repeat the model request.
 
+The same non-fallback preservation applies to other non-completed stop reasons (such as `PERMISSION_ASKING`, `MAX_ITERATIONS`, `ALL_TOOLS_DENIED`, `HOST_PAUSED`, `INTERRUPTED`, and hook/middleware stop requests): the call returns that non-completed `Msg` without structured data, preserves the accumulated context, and does not fall back to the synthetic-tool path or repeat the model request.
+
 ### How it works
 
 The framework automatically selects the implementation path based on model capabilities:

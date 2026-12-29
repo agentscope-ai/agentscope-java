@@ -177,6 +177,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -197,6 +198,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.FluxSink;
 import reactor.core.publisher.Mono;
 import reactor.util.context.Context;
+import reactor.util.context.ContextView;
 
 /**
  * ReAct (Reasoning and Acting) Agent implementation.
@@ -2108,31 +2110,59 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             getAgentId(),
                             getName());
                     if (useNative) {
-                        return doNativeStructuredCall(msgs, jsonSchema)
-                                .onErrorResume(
-                                        e -> {
-                                            if (e instanceof AgentExecutionHost.Paused)
-                                                return Mono.error(e);
-                                            // A gate-raised failure (consultation error,
-                                            // tripped fuse, failed retry re-entry) fails the
-                                            // call: the fallback re-runs the model, which
-                                            // would silently overturn the gate's verdict.
-                                            if (e
-                                                    instanceof
-                                                    FinalAnswerGateEngine.GateError gateError) {
-                                                return Mono.error(gateError.getCause());
-                                            }
-                                            log.warn(
-                                                    "Native structured output failed ({}) — falling"
-                                                            + " back to synthetic tool path",
-                                                    e.getMessage() != null
-                                                            ? e.getMessage()
-                                                            : e.getClass().getSimpleName());
-                                            return doFallbackStructuredCall(msgs, jsonSchema);
-                                        });
+                        return doNativeStructuredCall(msgs, jsonSchema);
                     }
                     return doFallbackStructuredCall(msgs, jsonSchema);
                 });
+    }
+
+    private static boolean shouldSkipStructuredFallback(Throwable error) {
+        return error instanceof AgentExecutionHost.Paused
+                || error instanceof ConcurrentSessionModificationException
+                || ExceptionUtils.containsInterruptedException(error)
+                || JournalException.causedBy(error)
+                || ActionObservationException.causedBy(error);
+    }
+
+    private static boolean shouldPreserveRawStructuredResult(Msg result) {
+        GenerateReason reason = result.getGenerateReason();
+        return reason == GenerateReason.TOOL_RETURN_DIRECT
+                || RunOutcome.fromReason(reason).status() != RunOutcome.Status.COMPLETED;
+    }
+
+    private static void bindStructuredEventEmitters(CallExecution scope, ContextView cv) {
+        boolean hasForwardingEmitter = cv.hasKey(AgentEventEmitter.FORWARDING_CONTEXT_KEY);
+        if (!hasForwardingEmitter) {
+            Object sink = cv.getOrDefault(EVENT_SINK_KEY, null);
+            if (sink instanceof FluxSink) {
+                @SuppressWarnings("unchecked")
+                FluxSink<AgentEvent> eventSink = (FluxSink<AgentEvent>) sink;
+                scope.eventSink = eventSink;
+            }
+        }
+        if (scope.eventSink == null) {
+            AgentEventEmitter.fromForwardingContext(cv)
+                    .ifPresent(ae -> scope.externalEventEmitter = ae);
+        }
+    }
+
+    private static boolean hasToolMessagesSince(List<Msg> ctx, int startIndex) {
+        for (int i = startIndex; i < ctx.size(); i++) {
+            if (ctx.get(i).getRole() == MsgRole.TOOL) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void trimTrailingAssistantWithoutToolUse(List<Msg> ctx, int minSize) {
+        if (ctx.size() <= minSize) {
+            return;
+        }
+        Msg last = ctx.get(ctx.size() - 1);
+        if (last.getRole() == MsgRole.ASSISTANT && !last.hasContentBlocks(ToolUseBlock.class)) {
+            ctx.remove(ctx.size() - 1);
+        }
     }
 
     /**
@@ -2144,20 +2174,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return Mono.deferContextual(
                 cv -> {
                     CallExecution scope = scopeFrom(cv);
-                    boolean hasForwardingEmitter =
-                            cv.hasKey(AgentEventEmitter.FORWARDING_CONTEXT_KEY);
-                    if (!hasForwardingEmitter) {
-                        Object sink = cv.getOrDefault(EVENT_SINK_KEY, null);
-                        if (sink instanceof FluxSink) {
-                            @SuppressWarnings("unchecked")
-                            FluxSink<AgentEvent> eventSink = (FluxSink<AgentEvent>) sink;
-                            scope.eventSink = eventSink;
-                        }
-                    }
-                    if (scope.eventSink == null) {
-                        AgentEventEmitter.fromForwardingContext(cv)
-                                .ifPresent(ae -> scope.externalEventEmitter = ae);
-                    }
+                    bindStructuredEventEmitters(scope, cv);
 
                     scope.nativeResponseFormat =
                             ResponseFormat.jsonSchema(
@@ -2166,43 +2183,63 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             .schema(jsonSchema)
                                             .build());
 
+                    boolean hadPendingBefore =
+                            !MessageUtils.pendingToolUseIds(scope.state.contextMutable()).isEmpty();
                     int contextSizeBefore = scope.state.contextMutable().size();
 
                     return scope.doCallInner(msgs)
-                            .flatMap(
-                                    result -> {
-                                        Msg out =
-                                                result.getGenerateReason()
-                                                                == GenerateReason.TOOL_SUSPENDED
-                                                        ? result
-                                                        : wrapStructuredResult(
-                                                                result,
-                                                                scope.nativeResponseFormat
-                                                                        .getJsonSchema());
-                                        return saveStateToSession(scope).thenReturn(out);
-                                    })
-                            .switchIfEmpty(
-                                    Mono.defer(
-                                            () ->
-                                                    saveStateToSession(scope)
-                                                            .then(Mono.<Msg>empty())))
-                            .doOnError(
-                                    e -> {
+                            .map(
+                                    result ->
+                                            shouldPreserveRawStructuredResult(result)
+                                                    ? result
+                                                    : wrapStructuredResult(
+                                                            result,
+                                                            scope.nativeResponseFormat
+                                                                    .getJsonSchema()))
+                            .map(Optional::of)
+                            .defaultIfEmpty(Optional.empty())
+                            .doOnNext(ignored -> scope.nativeResponseFormat = null)
+                            .onErrorResume(
+                                    error -> {
                                         scope.nativeResponseFormat = null;
-                                        if (e instanceof FinalAnswerGateEngine.GateError gateError
-                                                && !(gateError.getCause()
-                                                        instanceof AgentExecutionHost.Paused)) {
-                                            // A gate verdict fails the call without the
-                                            // fallback re-run, so the conversation keeps what
-                                            // this call wrote; the turn's retry does not.
-                                            scope.state.setFinalAnswerRetry(null);
-                                            return;
+                                        if (error
+                                                instanceof
+                                                FinalAnswerGateEngine.GateError gateError) {
+                                            Throwable cause = gateError.getCause();
+                                            if (!(cause instanceof AgentExecutionHost.Paused)) {
+                                                // A gate verdict fails the call without the
+                                                // fallback re-run, so the conversation keeps what
+                                                // this call wrote; the turn's retry does not.
+                                                scope.state.setFinalAnswerRetry(null);
+                                            }
+                                            return Mono.error(cause);
                                         }
                                         List<Msg> ctx = scope.state.contextMutable();
+                                        boolean toolsCompleted =
+                                                hasToolMessagesSince(ctx, contextSizeBefore);
+                                        if (shouldSkipStructuredFallback(error)
+                                                || (hadPendingBefore && !toolsCompleted)) {
+                                            return saveStateAfterCallFailure(scope, error);
+                                        }
+                                        log.warn(
+                                                "Native structured output failed ({}) — falling"
+                                                        + " back to synthetic tool path",
+                                                error.getMessage() != null
+                                                        ? error.getMessage()
+                                                        : error.getClass().getSimpleName());
+                                        if (toolsCompleted) {
+                                            trimTrailingAssistantWithoutToolUse(
+                                                    ctx, contextSizeBefore);
+                                            return runFallbackStructuredAttempt(
+                                                    scope, List.of(), jsonSchema);
+                                        }
                                         while (ctx.size() > contextSizeBefore) {
                                             ctx.remove(ctx.size() - 1);
                                         }
-                                    });
+                                        return runFallbackStructuredAttempt(
+                                                scope, msgs, jsonSchema);
+                                    })
+                            .flatMap(out -> saveStateToSession(scope).then(Mono.justOrEmpty(out)));
                 });
     }
 
@@ -2215,62 +2252,38 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return Mono.deferContextual(
                 cv -> {
                     CallExecution scope = scopeFrom(cv);
-                    boolean hasForwardingEmitter =
-                            cv.hasKey(AgentEventEmitter.FORWARDING_CONTEXT_KEY);
-                    if (!hasForwardingEmitter) {
-                        Object sink = cv.getOrDefault(EVENT_SINK_KEY, null);
-                        if (sink instanceof FluxSink) {
-                            @SuppressWarnings("unchecked")
-                            FluxSink<AgentEvent> eventSink = (FluxSink<AgentEvent>) sink;
-                            scope.eventSink = eventSink;
-                        }
-                    }
-                    if (scope.eventSink == null) {
-                        AgentEventEmitter.fromForwardingContext(cv)
-                                .ifPresent(ae -> scope.externalEventEmitter = ae);
-                    }
-
-                    scope.soTool = createStructuredOutputTool(jsonSchema);
-                    // On this path the tool's call arguments are the final-answer candidate:
-                    // under a gate its lifecycle stays off the public stream.
-                    scope.finalAnswerGateEngine.structuredOutputTool(true);
-
-                    return scope.doCallInner(msgs)
-                            .onErrorResume(error -> saveStateAfterCallFailure(scope, error))
-                            .flatMap(
-                                    result -> {
-                                        Msg out = result;
-                                        // Gate the structured answer only when the loop
-                                        // ended via the acting stop of a successful
-                                        // generate_response — that terminal never passes
-                                        // the in-loop gate. Any other terminal (give-up
-                                        // round, or a retry round after a gate veto) was
-                                        // already gated in the loop and must not be
-                                        // re-gated or overwritten by a stale extraction.
-                                        if (scope.soCompleted
-                                                && scope.soResultMsg != null
-                                                && result.getGenerateReason()
-                                                        == GenerateReason.ACTING_STOP_REQUESTED) {
-                                            // The completed structured answer passes the
-                                            // final-answer gate before delivery: this is a
-                                            // completion exit, not an interrupt-like stop —
-                                            // memory write and any certified projection land
-                                            // inside the gate. A veto re-enters reasoning,
-                                            // so the session is saved only after the gate.
-                                            return certifyFallbackCompletion(scope, jsonSchema)
-                                                    .flatMap(
-                                                            gated ->
-                                                                    saveStateToSession(scope)
-                                                                            .thenReturn(gated));
-                                        }
-                                        return saveStateToSession(scope).thenReturn(out);
-                                    })
-                            .switchIfEmpty(
-                                    Mono.defer(
-                                            () ->
-                                                    saveStateToSession(scope)
-                                                            .then(Mono.<Msg>empty())));
+                    bindStructuredEventEmitters(scope, cv);
+                    return runFallbackStructuredAttempt(scope, msgs, jsonSchema)
+                            .flatMap(out -> saveStateToSession(scope).then(Mono.justOrEmpty(out)));
                 });
+    }
+
+    private Mono<Optional<Msg>> runFallbackStructuredAttempt(
+            CallExecution scope, List<Msg> msgs, Map<String, Object> jsonSchema) {
+        scope.soTool = createStructuredOutputTool(jsonSchema);
+        // On this path the tool's call arguments are the final-answer candidate:
+        // under a gate its lifecycle stays off the public stream.
+        scope.finalAnswerGateEngine.structuredOutputTool(true);
+
+        return scope.doCallInner(msgs)
+                .onErrorResume(error -> saveStateAfterCallFailure(scope, error))
+                .flatMap(
+                        result -> {
+                            // Gate the structured answer only when the loop ended via the acting
+                            // stop of a successful generate_response — that terminal never passes
+                            // the in-loop gate. Any other terminal (give-up round, or a retry
+                            // round after a gate veto) was already gated in the loop and must not
+                            // be re-gated or overwritten by a stale extraction.
+                            if (scope.soCompleted
+                                    && scope.soResultMsg != null
+                                    && result.getGenerateReason()
+                                            == GenerateReason.ACTING_STOP_REQUESTED) {
+                                return certifyFallbackCompletion(scope, jsonSchema)
+                                        .map(Optional::of);
+                            }
+                            return Mono.just(Optional.of(result));
+                        })
+                .defaultIfEmpty(Optional.empty());
     }
 
     /**
@@ -6229,7 +6242,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 // elsewhere callers get the original error.
                 return Mono.error(nativeResponseFormat != null ? gateError : gateError.getCause());
             }
-            if (error instanceof InterruptedException) {
+            if (error instanceof InterruptedException
+                    || (nativeResponseFormat != null && shouldSkipStructuredFallback(error))) {
                 return Mono.error(error);
             }
             log.error("Error generating summary", error);
