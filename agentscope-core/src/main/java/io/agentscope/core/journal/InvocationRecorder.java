@@ -63,6 +63,7 @@ import jdk.jfr.StackTrace;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.Disposable;
+import reactor.core.Disposables;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
@@ -110,6 +111,8 @@ public final class InvocationRecorder {
     private final Set<String> recordedMessages = new HashSet<>();
     private final Set<String> inputMessages = new HashSet<>();
     private final Disposable heartbeat;
+    private final Disposable.Composite auxiliaryCalls = Disposables.composite();
+    private final List<Mono<Void>> auxiliaryOutcomes = new ArrayList<>();
     private final JournalProjection initial;
     private final JournalExporter exporter;
     private static final Logger LOGGER = LoggerFactory.getLogger(InvocationRecorder.class);
@@ -947,7 +950,13 @@ public final class InvocationRecorder {
     }
 
     /** Finalization continues the current Step, or starts a new continuation after recovery. */
-    public synchronized void finalizationStep() {
+    public void finalizationStep() {
+        // No further reasoning can consume an auxiliary reply. Cancel outside the journal lock.
+        cancelAuxiliaryCalls();
+        enterFinalization();
+    }
+
+    private synchronized void enterFinalization() {
         if (stepId == null) {
             startStep(executionPosition.reasoningIteration(), "FINALIZATION", interruptedStep);
         } else if (!"FINALIZATION".equals(stepPhase)) {
@@ -986,8 +995,48 @@ public final class InvocationRecorder {
         resultOutcome = RunOutcome.fromResult(result);
     }
 
+    /**
+     * Cancels an auxiliary call before the terminal journal entries, including on failure or
+     * subscriber cancellation. Its model/end event still needs the active writer.
+     */
+    public void cancelOnFinish(Disposable call) {
+        auxiliaryCalls.add(call);
+    }
+
+    /** Stop standalone background streams even when no parent task owns their subscription. */
+    Mono<Void> onFinish() {
+        return Mono.create(
+                sink -> {
+                    Disposable stop = sink::success;
+                    cancelOnFinish(stop);
+                    sink.onCancel(() -> auxiliaryCalls.remove(stop));
+                });
+    }
+
+    // Once usingWhen starts a terminal callback, disposing its subscription cannot cancel or
+    // join that callback. Register the journal barrier before the provider can emit anything.
+    synchronized boolean trackAuxiliaryOutcome(Mono<Void> outcome) {
+        if (auxiliaryCalls.isDisposed()) return false;
+        auxiliaryOutcomes.add(outcome);
+        return true;
+    }
+
+    private void cancelAuxiliaryCalls() {
+        try {
+            auxiliaryCalls.dispose();
+        } catch (RuntimeException error) {
+            LOGGER.warn("Failed to cancel auxiliary model call", error);
+        }
+    }
+
+    private synchronized Mono<Void> awaitAuxiliaryOutcomes() {
+        return Mono.when(auxiliaryOutcomes);
+    }
+
     public Mono<Void> finish(AgentState state, String status) {
-        return Mono.defer(() -> bufferedStartup() ? flush() : Mono.<Void>empty())
+        return Mono.fromRunnable(this::cancelAuxiliaryCalls)
+                .then(Mono.defer(this::awaitAuxiliaryOutcomes))
+                .then(Mono.defer(() -> bufferedStartup() ? flush() : Mono.empty()))
                 .then(
                         Mono.defer(
                                 () -> {
@@ -1036,6 +1085,7 @@ public final class InvocationRecorder {
     }
 
     public void close() {
+        cancelAuxiliaryCalls();
         writerLock.lock();
         try {
             synchronized (this) {
@@ -1227,7 +1277,8 @@ public final class InvocationRecorder {
                 () -> {
                     synchronized (this) {
                         if (preparation == ModelPreparation.HANDOFF) pendingModelCallId = callId;
-                        captureState(state, "before_model");
+                        // Background models run concurrently with the owner of the mutable state.
+                        if (state != null) captureState(state, "before_model");
                         var payload = new LinkedHashMap<String, Object>();
                         payload.put("modelCallId", callId);
                         if (preparation == ModelPreparation.COLLECT)

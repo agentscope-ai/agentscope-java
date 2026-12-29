@@ -268,13 +268,14 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                         + estimateTokens(agentsContent)
                         + estimateTokens(knowledgeBlock)
                         + estimateTokens(additionalBlock);
+        rc.put(MemoryWindow.class, null);
         if (includeMemoryContext) {
             int memoryTokens = estimateTokens(memoryContent);
             int available = maxContextTokens - fixedTokens;
             if (available <= 0) {
                 memoryContent = "";
             } else if (memoryTokens > available) {
-                memoryContent = truncateToTokenBudget(memoryContent, available);
+                memoryContent = truncateToTokenBudget(rc, memoryContent, available);
             }
         }
 
@@ -631,19 +632,23 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
         return text == null || text.isEmpty() ? 0 : text.length() / 4;
     }
 
-    private String truncateToTokenBudget(String text, int maxTokens) {
+    /** Lengths of the two parts of MEMORY.md retained in this turn's workspace projection. */
+    public record MemoryWindow(int headChars, int tailChars) {}
+
+    String truncateToTokenBudget(RuntimeContext rc, String text, int maxTokens) {
         int maxChars = maxTokens * 4;
-        if (text.length() <= maxChars) {
-            return text;
-        }
+        if (text.length() <= maxChars) return text;
         String notice =
                 disableMemoryTools ? TRUNCATION_NOTICE_PLAIN : TRUNCATION_NOTICE_WITH_SEARCH;
-        if (maxChars <= notice.length()) {
-            return text.substring(text.length() - maxChars);
-        }
+        if (maxChars <= notice.length()) notice = "";
         int kept = maxChars - notice.length();
-        int head = kept / MEMORY_HEAD_SHARE;
-        return text.substring(0, head) + notice + text.substring(text.length() - (kept - head));
+        int head = notice.isEmpty() ? 0 : kept / MEMORY_HEAD_SHARE;
+        int tailStart = text.length() - (kept - head);
+        if (head > 0 && Character.isLowSurrogate(text.charAt(head))) head--;
+        if (tailStart < text.length() && Character.isLowSurrogate(text.charAt(tailStart)))
+            tailStart++;
+        rc.put(MemoryWindow.class, new MemoryWindow(head, text.length() - tailStart));
+        return text.substring(0, head) + notice + text.substring(tailStart);
     }
 
     private String buildKnowledgeBlock(

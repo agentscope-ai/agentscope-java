@@ -92,6 +92,7 @@ import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
 import io.agentscope.harness.agent.memory.MemoryConfig;
 import io.agentscope.harness.agent.memory.MemoryConsolidator;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
+import io.agentscope.harness.agent.memory.MemoryRetrievalMiddleware;
 import io.agentscope.harness.agent.memory.compaction.CompactContextTool;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ToolResultEvictionConfig;
@@ -218,6 +219,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     private final BiFunction<String, String, WorkspaceManager> workspaceFactory;
     private final SandboxContext defaultSandboxContext;
     private final CompactionMiddleware compactionHook;
+    private final MemoryRetrievalMiddleware retrieval;
     private final SandboxLifecycleMiddleware sandboxLifecycleMw;
 
     /** Per-user grant resolver; {@code null} = no trimming at the harness layer. */
@@ -254,6 +256,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             BiFunction<String, String, WorkspaceManager> workspaceFactory,
             SandboxContext defaultSandboxContext,
             CompactionMiddleware compactionHook,
+            MemoryRetrievalMiddleware retrieval,
             SandboxLifecycleMiddleware sandboxLifecycleMw,
             CapabilityResolver capabilityResolver,
             List<AgentSkillRepository> skillRepositories,
@@ -273,6 +276,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         this.workspaceFactory = workspaceFactory;
         this.defaultSandboxContext = defaultSandboxContext;
         this.compactionHook = compactionHook;
+        this.retrieval = retrieval;
         this.sandboxLifecycleMw = sandboxLifecycleMw;
         this.capabilityResolver = capabilityResolver;
         this.skillRepositories =
@@ -531,6 +535,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
     @Override
     public void close() {
         try {
+            if (retrieval != null) retrieval.close();
             // Drain fire-and-forget memory flush/maintenance so async memory/*.md writes do not
             // race with resource cleanup (e.g., temp workspace deletion in tests).
             io.agentscope.harness.agent.memory.MemoryBackgroundTasks.awaitQuiescence(
@@ -1531,6 +1536,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         String environmentMemory;
         AbstractFilesystem abstractFilesystem;
         boolean leafSubagent = false;
+        private IsolationScope inheritedIsolationScope = IsolationScope.USER;
         boolean agentTracingLogEnabled = true;
         CompactionConfig compactionConfig = CompactionConfig.builder().build();
         MemoryConfig memoryConfig = MemoryConfig.defaults();
@@ -2789,7 +2795,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
 
         /**
-         * Skips registration of {@code memory_search} / {@code memory_get} / {@code memory_save} /
+         * Disables automatic retrieval and skips registration of {@code memory_search} / {@code memory_get} / {@code memory_save} /
          * {@code thread_search}, and omits matching Memory Recall / tool-based Persistence
          * guidance from the workspace system prompt. Only meaningful together with {@link
          * #enableLongTermMemory()}; the Thread tools remain opt-out even when long-term memory is
@@ -2801,7 +2807,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         }
 
         /**
-         * Disables memory flush + background consolidation, and removes the "automatically
+         * Disables retrieval, memory flush and background consolidation, and removes the "automatically
          * extracted" Persistence line from the workspace system prompt. Combined with {@link
          * #disableMemoryTools()}, also skips {@code MEMORY.md} injection into
          * the reference materials in {@code HARNESS_CONTEXT}. Only meaningful together with {@link
@@ -2824,6 +2830,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             return this;
         }
 
+        /** Disables automatic workspace context and memory retrieval, leaving manual tools available. */
         public Builder disableWorkspaceContext() {
             this.disableWorkspaceContext = true;
             return this;
@@ -2849,8 +2856,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
          * because only {@link HarnessAgentBuilderSupport} subagent factories should mark agents
          * as leaves.
          */
-        Builder asLeafSubagent() {
+        Builder asLeafSubagent(IsolationScope parentScope) {
             this.leafSubagent = true;
+            this.inheritedIsolationScope = parentScope;
             return this;
         }
 
@@ -2929,6 +2937,22 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     : (name != null && !name.isBlank() ? name : "ReActAgent");
         }
 
+        IsolationScope filesystemIsolationScope() {
+            if (remoteFilesystemSpec != null && remoteFilesystemSpec.getIsolationScope() != null) {
+                return remoteFilesystemSpec.getIsolationScope();
+            }
+            if (sandboxFilesystemSpec != null
+                    && sandboxFilesystemSpec.getIsolationScope() != null) {
+                return sandboxFilesystemSpec.getIsolationScope();
+            }
+            if (localFilesystemSpec != null && localFilesystemSpec.getIsolationScope() != null) {
+                return localFilesystemSpec.getIsolationScope();
+            }
+            // Children that share a sandbox proxy or workspace root may have no spec of
+            // their own. Host-side memory files still need the parent's namespace policy.
+            return inheritedIsolationScope;
+        }
+
         private HarnessAgent buildInstance(ReActAgent.Builder inner) {
             // Shared by the compaction trigger and the final request compiler; learns from
             // provider overflow errors when a model reports no window.
@@ -3002,16 +3026,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                             : new LocalPeriodicGate();
 
             AgentStateStore effectiveSession = stateStoreOverride;
-            IsolationScope fsIsolationScope = IsolationScope.USER;
-            if (remoteFilesystemSpec != null && remoteFilesystemSpec.getIsolationScope() != null) {
-                fsIsolationScope = remoteFilesystemSpec.getIsolationScope();
-            } else if (sandboxFilesystemSpec != null
-                    && sandboxFilesystemSpec.getIsolationScope() != null) {
-                fsIsolationScope = sandboxFilesystemSpec.getIsolationScope();
-            } else if (localFilesystemSpec != null
-                    && localFilesystemSpec.getIsolationScope() != null) {
-                fsIsolationScope = localFilesystemSpec.getIsolationScope();
-            }
+            IsolationScope fsIsolationScope = filesystemIsolationScope();
             NamespaceFactory nsFactory = fsIsolationScope.toNamespaceFactory();
             // Keep the 2.0 state location available while a main Thread is empty. ReActAgent reads
             // it once and commits the imported baseline into the Thread journal.
@@ -3168,6 +3183,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
             boolean artifactDeliveryEnabled =
                     artifactDeliveryTarget != null && !disableFilesystemTools;
+            MemoryRetrievalMiddleware retrieval = null;
             if (!disableWorkspaceContext) {
                 WorkspaceContextMiddleware markdownMw =
                         new WorkspaceContextMiddleware(
@@ -3180,6 +3196,12 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 markdownMw.setAdditionalContextFiles(additionalContextFiles);
                 markdownMw.setArtifactDeliveryEnabled(artifactDeliveryEnabled);
                 inner.middleware(markdownMw);
+                if (memoryConfig.retrievalEnabled()
+                        && !effectiveDisableMemoryHooks
+                        && !effectiveDisableMemoryTools) {
+                    retrieval = new MemoryRetrievalMiddleware(wsManager, memoryConfig);
+                    inner.middleware(retrieval);
+                }
             }
             if (!disableAtPathExpansion) {
                 inner.middleware(new AtPathExpansionMiddleware(wsManager));
@@ -3637,6 +3659,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     workspaceFactoryFn,
                     defaultSandboxContext,
                     compactionHook,
+                    retrieval,
                     sandboxLifecycleMw,
                     capabilityResolver,
                     orderedSkillRepos,

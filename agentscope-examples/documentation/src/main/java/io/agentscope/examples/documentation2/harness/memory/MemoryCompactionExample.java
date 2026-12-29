@@ -78,6 +78,9 @@ public class MemoryCompactionExample {
                                         .build())
                         .memory(
                                 MemoryConfig.builder()
+                                        // Let each reply look up relevant entries from earlier
+                                        // turns.
+                                        .retrievalEnabled(true)
                                         .flushTrigger(MemoryConfig.FlushTrigger.always())
                                         .consolidationMinGap(Duration.ofSeconds(5))
                                         .build())
