@@ -3,7 +3,7 @@ title: "问题类型、评审状态与执行模式"
 en_link: /dev/en/docs/harness/jev/concepts
 ---
 
-构建一个判断时，先决定你需要的是概率、单选结果还是分级评分；再决定应用如何使用它。结果符合结构并不保证语义正确。
+构建一个判断时，先决定你需要的是概率、单选结果、分级评分还是图中位置，再决定应用如何使用它。结果符合结构并不保证语义正确。
 
 ## 先以条件性退款为例
 
@@ -11,13 +11,14 @@ en_link: /dev/en/docs/harness/jev/concepts
 
 即使 JEV 认为退款操作合适，也要检查订单事实与执行权限。把业务输入、语义建议和执行结果分开，后面各项 API 的状态才不会被误读。
 
-## 三种问题类型
+## 问题类型
 
 | 类型 | API | 返回值 | 典型用途 |
 |---|---|---|---|
 | 是非判断 | `NoulQuestion` / `NoulAnswer` | 陈述为真的概率 | 工具是否适用、回答是否有依据 |
 | 单选 | `ChoiceQuestion` / `ChoiceAnswer` | 选项、完整分布和置信度 | 模型路由、动作选择 |
 | 评分 | `ScoreQuestion` / `ScoreAnswer` | 等级分布、加权分数和置信度 | 风险严重度、分级评估 |
+| [图像定位](/dev/zh/docs/harness/jev/guides/client)（实验性） | `BoxQuestion` / `BoxAnswer` | 边界框和置信度 | 定位截图中的按钮 |
 
 一个 `SystemOneRequest` 包含共享 `state` 和按 ID 命名的多个问题。把业务材料放入 state，把判断标准写进问题；不要把金标答案或隐式授权混入待评输入。多选适用性应逐候选判断，不能用一次互斥 Choice 代替。
 

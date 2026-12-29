@@ -78,7 +78,7 @@ public final class AgentScopeCheckpoints {
                     DurableException.Code.INCOMPATIBLE,
                     "Checkpoint scope or frozen definition differs");
         String statePayload = null;
-        long after = 0;
+        long after = Math.max(0, snapshot.journalAnchor() - 1);
         while (after < snapshot.journalPosition()) {
             var page = backend.checkpointJournal(source, position, after, 1000);
             if (page.isEmpty())

@@ -71,7 +71,7 @@ Harness 是否展示这些信息由 taskContext 配置控制；字段与更新�
 
 ### Thread 日志与 AgentStateStore 的关系
 
-`call` / `streamEvents` 可独立保存和恢复同一 Thread 的上下文。需要持久排队、后台接管和任务控制时使用 [Durable](/dev/zh/docs/harness/durable)，由 Runtime 的 Client 操作 Session、Thread 与 Turn。直接调用见[快速开始](/dev/zh/docs/quickstart)。
+`call` / `streamEvents` 可独立保存和恢复同一 Thread 的上下文。需要持久排队、后台接管和任务控制时使用 [Durable](/dev/zh/docs/durable/index)，由 Runtime 的 Client 操作 Session、Thread 与 Turn。直接调用见[快速开始](/dev/zh/docs/quickstart)。
 
 HarnessAgent 默认日志模式：已有原生日志时，AgentState 从日志 checkpoint 及后续可应用事实重建，保存时向日志提交 checkpoint；AgentStateStore 不再是该会话的恢复权威。快照模式和未启用日志的 Core Agent 使用下文的状态存储链路。
 
@@ -262,7 +262,7 @@ agent.interrupt("alice", "session-001");
 agent.interrupt("alice", "session-001", new UserMessage("请停止。"));
 ```
 
-Durable 任务通过 `turn.pause(requestId)` 请求暂停，观察到 PAUSED 后携带 revision 调用 `turn.resume`；取消使用 `turn.cancel`。这些持久控制与一次原生调用的中断不同，见 [Durable](/dev/zh/docs/harness/durable)。
+Durable 任务通过 `turn.pause(requestId)` 请求暂停，观察到 PAUSED 后携带 revision 调用 `turn.resume`；取消使用 `turn.cancel`。这些持久控制与一次原生调用的中断不同，见 [Durable](/dev/zh/docs/durable/index)。
 
 推理循环在协作检查点读取本次执行的信号。用户中断会生成带中断标记的恢复回复并保存会话状态。已废弃的无参 `interrupt()` 定位默认 session 的当前执行，不读取最近一次调用的上下文。
 

@@ -85,9 +85,18 @@ public final class DurableMessages {
     }
 
     public record Message(
-            String schemaVersion, String messageId, String role, List<Content> content) {
+            String schemaVersion,
+            String messageId,
+            String role,
+            List<Content> content,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> thinking) {
         public Message {
             content = List.copyOf(content);
+            thinking = thinking == null ? List.of() : List.copyOf(thinking);
+        }
+
+        public Message(String schemaVersion, String messageId, String role, List<Content> content) {
+            this(schemaVersion, messageId, role, content, List.of());
         }
     }
 

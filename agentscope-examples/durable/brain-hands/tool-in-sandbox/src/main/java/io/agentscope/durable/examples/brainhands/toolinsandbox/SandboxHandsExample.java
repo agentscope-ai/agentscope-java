@@ -19,6 +19,8 @@ import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ExecutionMessages.Command;
 import io.agentscope.durable.store.RecordStore;
+import io.agentscope.durable.worker.HandsToolResolver;
+import io.agentscope.durable.worker.SseHandsWorker;
 import io.agentscope.extensions.durable.jdbc.JdbcRecordStore;
 import io.agentscope.extensions.durable.rocketmq.RocketMqWorker;
 import io.agentscope.extensions.durable.sandbox.LocalSandboxClient;
@@ -50,47 +52,72 @@ public final class SandboxHandsExample implements ApplicationRunner {
     public void run(ApplicationArguments args) throws Exception {
         properties.validate();
         Path directory = Files.createDirectories(dataDirectory().toAbsolutePath());
-        var config =
-                ClientConfiguration.newBuilder().setEndpoints(properties.getEndpoint()).build();
         try (var records = JdbcRecordStore.sqlite(directory.resolve("hands.db"));
-                var bindings = sandboxBindings(records, directory);
-                var worker =
+                var bindings = sandboxBindings(records, directory)) {
+            bindings.start();
+            var tool = SandboxTool.tool();
+            var resolve =
+                    new HandsToolResolver(
+                            Map.of(
+                                    tool,
+                                    request ->
+                                            bindings.executor(
+                                                    resourceBinding(request.session().sessionId()),
+                                                    tool)));
+            if (properties.usesSse()) {
+                try (var worker =
+                        SseHandsWorker.builder(properties.sseEndpoint(), "hands", records, resolve)
+                                .authorize(this::authorize)
+                                .build()) {
+                    runWorker(worker::start, worker);
+                }
+            } else {
+                var config =
+                        ClientConfiguration.newBuilder()
+                                .setEndpoints(properties.getEndpoint())
+                                .build();
+                try (var worker =
                         RocketMqWorker.builder()
-                                .executor(
-                                        "hands",
-                                        bindings.executor(resourceBinding(), SandboxTool.tool()))
+                                .resolver("hands", resolve)
                                 .recordStore(records)
                                 .clientConfiguration(config)
                                 .namespace(properties.getMqNamespace())
                                 .authorize(this::authorize)
                                 .build()) {
-            var stopped = new CountDownLatch(1);
-            var hook =
-                    new Thread(
-                            () -> {
-                                try {
-                                    worker.close();
-                                } finally {
-                                    try {
-                                        bindings.close();
-                                    } finally {
-                                        stopped.countDown();
-                                    }
-                                }
-                            },
-                            "tool-in-sandbox-hands-shutdown");
-            Runtime.getRuntime().addShutdownHook(hook);
-            try {
-                bindings.start();
-                worker.start();
-                System.out.println("tool-in-sandbox hands ready");
-                stopped.await();
-            } finally {
-                try {
-                    Runtime.getRuntime().removeShutdownHook(hook);
-                } catch (IllegalStateException shuttingDown) {
-                    // JVM shutdown already owns the hook.
+                    runWorker(worker::start, worker);
                 }
+            }
+        }
+    }
+
+    private void runWorker(Runnable start, AutoCloseable worker) throws InterruptedException {
+        var stopped = new CountDownLatch(1);
+        var hook =
+                new Thread(
+                        () -> {
+                            try {
+                                worker.close();
+                            } catch (Exception failure) {
+                                System.getLogger(SandboxHandsExample.class.getName())
+                                        .log(
+                                                System.Logger.Level.WARNING,
+                                                "Cannot close example Worker",
+                                                failure);
+                            } finally {
+                                stopped.countDown();
+                            }
+                        },
+                        "tool-in-sandbox-hands-shutdown");
+        Runtime.getRuntime().addShutdownHook(hook);
+        try {
+            start.run();
+            System.out.println("tool-in-sandbox hands ready");
+            stopped.await();
+        } finally {
+            try {
+                Runtime.getRuntime().removeShutdownHook(hook);
+            } catch (IllegalStateException shuttingDown) {
+                // JVM shutdown already owns the hook.
             }
         }
     }
@@ -106,18 +133,22 @@ public final class SandboxHandsExample implements ApplicationRunner {
     }
 
     SandboxBindings.Binding resourceBinding() {
+        return resourceBinding(properties.getSessionId());
+    }
+
+    private SandboxBindings.Binding resourceBinding(String sessionId) {
         return new SandboxBindings.Binding(
-                properties.getNamespace(),
-                properties.getSessionId(),
-                "v1",
-                DurableJson.value(Map.of()));
+                properties.getNamespace(), sessionId, "v1", DurableJson.value(Map.of()));
     }
 
     void authorize(Command command) {
         ExecutionMessages.validate(command);
         var request = command.request();
         if (!properties.getNamespace().equals(request.session().namespace())
-                || !properties.getSessionId().equals(request.session().sessionId()))
+                || !(properties.getSessionId().equals(request.session().sessionId())
+                        || properties.usesSse()
+                                && (properties.getSessionId() + "-second")
+                                        .equals(request.session().sessionId())))
             throw new SecurityException("Example permits only its configured namespace/session");
         SandboxTool.tool().verify(request);
         if (!DurableJson.value(SandboxTool.commandArguments()).equals(request.call().arguments()))

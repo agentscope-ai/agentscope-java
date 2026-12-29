@@ -19,12 +19,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.extensions.jdbc.dialect.vendor.H2Dialect;
 import io.agentscope.extensions.jdbc.dialect.vendor.MysqlDialect;
 import io.agentscope.extensions.jdbc.dialect.vendor.PostgresDialect;
 import io.agentscope.extensions.jdbc.dialect.vendor.SqliteDialect;
 import java.io.ByteArrayInputStream;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -233,6 +241,208 @@ class DialectSqlTests {
         assertTrue(session.get(0).startsWith("CREATE TABLE IF NOT EXISTS"));
         assertTrue(session.get(1).startsWith("CREATE INDEX IF NOT EXISTS"));
         assertTrue(session.get(1).contains("session_id"));
+    }
+
+    // ------------------------------------------------------------------
+    //  StoreDialect — key listing predicates
+    // ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("PostgresDialect key listing uses the key range when a safe upper bound exists")
+    void postgresListKeysUsesRangePredicate() {
+        var d = new PostgresDialect();
+        BoundSql range = d.storeListKeys("ns", "/notes/", 10, 2);
+
+        assertTrue(range.sql().startsWith("SELECT item_key FROM"), range.sql());
+        assertTrue(
+                range.sql()
+                        .contains(
+                                "WHERE namespace_path = ?"
+                                        + " AND item_key::text COLLATE pg_catalog.\"C\" >= ?"
+                                        + " AND item_key::text COLLATE pg_catalog.\"C\" < ?"
+                                        + " ORDER BY item_key LIMIT ? OFFSET ?"),
+                range.sql());
+        assertEquals(List.of("ns", "/notes/", "/notes0", 10, 2), range.params());
+    }
+
+    @Test
+    @DisplayName("PostgresDialect key listing falls back to LIKE without a safe upper bound")
+    void postgresListKeysFallsBackToLike() {
+        var d = new PostgresDialect();
+        String max = "\uDBFF\uDFFF";
+        BoundSql maxPrefix = d.storeListKeys("ns", max, 10, 0);
+
+        assertTrue(maxPrefix.sql().contains(" LIKE ? ESCAPE '!'"), maxPrefix.sql());
+        assertEquals(List.of("ns", max + "%", 10, 0), maxPrefix.params());
+
+        // A non-ASCII successor is not representable in every server encoding.
+        for (String prefix : List.of("/\uD83D\uDE00", "/\u00E4", "\u007F")) {
+            BoundSql bound = d.storeListKeys("ns", prefix, 10, 0);
+            assertTrue(bound.sql().contains(" LIKE ? ESCAPE '!'"), bound.sql());
+            assertEquals(List.of("ns", prefix + "%", 10, 0), bound.params());
+        }
+        BoundSql escaped = d.storeListKeys("ns", "/a_b%!\u007F", 10, 0);
+        assertEquals(List.of("ns", "/a!_b!%!!\u007F%", 10, 0), escaped.params());
+        // 0x7E has the ASCII successor 0x7F, so it still uses the range.
+        assertTrue(
+                d.storeListKeys("ns", "\u007E", 10, 0).sql().contains(">= ? AND"),
+                "0x7E should use the range predicate");
+    }
+
+    @Test
+    @DisplayName("PostgresDialect connection-aware listing probes encodings only for Unicode")
+    void postgresListKeysUsesConnectionEncodingForUnicode() throws Exception {
+        var dialect = new PostgresDialect();
+        Connection ascii = mock(Connection.class);
+        BoundSql asciiRange = dialect.storeListKeys(ascii, "ns", "/notes/", 10, 0);
+        assertTrue(asciiRange.sql().contains(">= ? AND"), asciiRange.sql());
+        assertEquals(List.of("ns", "/notes/", "/notes0", 10, 0), asciiRange.params());
+        verifyNoInteractions(ascii);
+
+        for (String prefix : new String[] {null, ""}) {
+            Connection emptyConnection = mock(Connection.class);
+            BoundSql empty = dialect.storeListKeys(emptyConnection, "ns", prefix, 10, 0);
+            assertTrue(
+                    empty.sql()
+                            .contains(
+                                    "WHERE namespace_path = ? ORDER BY item_key LIMIT ? OFFSET ?"),
+                    empty.sql());
+            assertEquals(List.of("ns", 10, 0), empty.params());
+            verifyNoInteractions(emptyConnection);
+        }
+
+        Connection utf8 = mock(Connection.class);
+        stubPostgresEncoding(utf8, true);
+        BoundSql unicode = dialect.storeListKeys(utf8, "ns", "/\u7B14\u8BB0", 10, 0);
+        assertTrue(unicode.sql().contains(">= ? AND"), unicode.sql());
+        assertEquals(List.of("ns", "/\u7B14\u8BB0", "/\u7B14\u8BB1", 10, 0), unicode.params());
+        BoundSql del = dialect.storeListKeys(utf8, "ns", "\u007F", 10, 0);
+        assertTrue(del.sql().contains(">= ? AND"), del.sql());
+        assertEquals(List.of("ns", "\u007F", "\u0080", 10, 0), del.params());
+
+        Connection latin1 = mock(Connection.class);
+        stubPostgresEncoding(latin1, false);
+        BoundSql fallback = dialect.storeListKeys(latin1, "ns", "/\u7B14\u8BB0", 10, 0);
+        assertTrue(fallback.sql().contains(" LIKE ? ESCAPE '!'"), fallback.sql());
+        assertEquals(List.of("ns", "/\u7B14\u8BB0%", 10, 0), fallback.params());
+
+        BoundSql max = dialect.storeListKeys(utf8, "ns", "\uDBFF\uDFFF", 10, 0);
+        assertTrue(max.sql().contains(" LIKE ? ESCAPE '!'"), max.sql());
+
+        Connection broken = mock(Connection.class);
+        when(broken.createStatement()).thenThrow(new SQLException("closed"));
+        assertThrows(
+                SQLException.class,
+                () -> dialect.storeListKeys(broken, "ns", "/\u7B14\u8BB0", 10, 0));
+    }
+
+    @Test
+    @DisplayName("PostgresDialect key listing reads the whole namespace without a prefix")
+    void postgresListKeysWithoutPrefix() {
+        for (String prefix : new String[] {null, ""}) {
+            BoundSql bound = new PostgresDialect().storeListKeys("ns", prefix, 10, 0);
+
+            assertTrue(
+                    bound.sql()
+                            .contains(
+                                    "WHERE namespace_path = ? ORDER BY item_key LIMIT ? OFFSET ?"),
+                    bound.sql());
+            assertEquals(List.of("ns", 10, 0), bound.params());
+        }
+    }
+
+    @Test
+    @DisplayName("SqliteDialect lists keys with the binary key range on UTF-8 databases")
+    void sqliteListKeysUsesBinaryRangeOnUtf8() throws Exception {
+        var dialect = new SqliteDialect();
+        Connection utf8 = sqliteEncodingConnection("UTF-8");
+        BoundSql range = dialect.storeListKeys(utf8, "ns", "/notes/", 10, 0);
+
+        assertTrue(
+                range.sql()
+                        .contains("item_key COLLATE BINARY >= ? AND item_key COLLATE BINARY < ?"),
+                range.sql());
+        assertTrue(range.sql().contains("ORDER BY item_key LIMIT ? OFFSET ?"), range.sql());
+        assertEquals(List.of("ns", "/notes/", "/notes0", 10, 0), range.params());
+
+        // UTF-8 byte order equals code point order, so non-ASCII successors are safe too.
+        BoundSql unicode = dialect.storeListKeys(utf8, "ns", "/\uD83D\uDE00", 10, 0);
+        assertTrue(unicode.sql().contains("COLLATE BINARY >= ?"), unicode.sql());
+        assertEquals(List.of("ns", "/\uD83D\uDE00", "/\uD83D\uDE01", 10, 0), unicode.params());
+    }
+
+    @Test
+    @DisplayName("SqliteDialect keeps the byte comparison without a UTF-8 connection")
+    void sqliteListKeysFallsBackToByteComparisonWithoutUtf8() throws Exception {
+        var dialect = new SqliteDialect();
+        for (String encoding : List.of("UTF-16le", "UTF-16be")) {
+            BoundSql bound =
+                    dialect.storeListKeys(
+                            sqliteEncodingConnection(encoding), "ns", "/notes/", 10, 0);
+            assertTrue(
+                    bound.sql().contains("instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1"),
+                    bound.sql());
+            assertEquals(List.of("ns", "/notes/", 10, 0), bound.params());
+        }
+        // Without a connection the database encoding is unknown, so the byte comparison stays.
+        BoundSql noConnection = dialect.storeListKeys("ns", "/notes/", 10, 0);
+        assertTrue(noConnection.sql().contains("instr("), noConnection.sql());
+
+        Connection broken = mock(Connection.class);
+        when(broken.createStatement()).thenThrow(new SQLException("closed"));
+        BoundSql failedProbe = dialect.storeListKeys(broken, "ns", "/notes/", 10, 0);
+        assertTrue(failedProbe.sql().contains("instr("), failedProbe.sql());
+
+        Connection noRow = mock(Connection.class);
+        Statement noRowStatement = mock(Statement.class);
+        ResultSet noRowResult = mock(ResultSet.class);
+        when(noRow.createStatement()).thenReturn(noRowStatement);
+        when(noRowStatement.executeQuery("PRAGMA encoding")).thenReturn(noRowResult);
+        when(noRowResult.next()).thenReturn(false);
+        BoundSql noRowFallback = dialect.storeListKeys(noRow, "ns", "/notes/", 10, 0);
+        assertTrue(noRowFallback.sql().contains("instr("), noRowFallback.sql());
+
+        BoundSql max =
+                dialect.storeListKeys(
+                        sqliteEncodingConnection("UTF-8"), "ns", "\uDBFF\uDFFF", 10, 0);
+        assertTrue(max.sql().contains("instr("), max.sql());
+        assertEquals(List.of("ns", "\uDBFF\uDFFF", 10, 0), max.params());
+
+        for (String prefix : new String[] {null, ""}) {
+            Connection emptyConnection = mock(Connection.class);
+            BoundSql empty = dialect.storeListKeys(emptyConnection, "ns", prefix, 10, 0);
+            assertTrue(
+                    empty.sql()
+                            .contains(
+                                    "WHERE namespace_path = ? ORDER BY item_key LIMIT ? OFFSET ?"),
+                    empty.sql());
+            assertEquals(List.of("ns", 10, 0), empty.params());
+            verifyNoInteractions(emptyConnection);
+        }
+        BoundSql empty = dialect.storeListKeys("ns", "", 10, 0);
+        BoundSql nullPrefix = dialect.storeListKeys("ns", null, 10, 0);
+        assertEquals(empty.sql(), nullPrefix.sql());
+        assertEquals(empty.params(), nullPrefix.params());
+    }
+
+    private static Connection sqliteEncodingConnection(String encoding) throws Exception {
+        Connection connection = mock(Connection.class);
+        Statement statement = mock(Statement.class);
+        ResultSet row = mock(ResultSet.class);
+        when(connection.createStatement()).thenReturn(statement);
+        when(statement.executeQuery("PRAGMA encoding")).thenReturn(row);
+        when(row.next()).thenReturn(true);
+        when(row.getString(1)).thenReturn(encoding);
+        return connection;
+    }
+
+    private static void stubPostgresEncoding(Connection connection, boolean utf8) throws Exception {
+        Statement statement = mock(Statement.class);
+        ResultSet row = mock(ResultSet.class);
+        when(connection.createStatement()).thenReturn(statement);
+        when(statement.executeQuery(anyString())).thenReturn(row);
+        when(row.next()).thenReturn(true);
+        when(row.getBoolean(1)).thenReturn(utf8);
     }
 
     // ------------------------------------------------------------------

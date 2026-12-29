@@ -6,7 +6,9 @@ en_link: /dev/en/docs/building-blocks/permission-system
 
 ## 概述
 
-Permission system（`io.agentscope.core.permission`）拦截 agent 的每一次工具调用，给出三种决策之一：**允许（ALLOW）** 执行、**拒绝（DENY）** 执行，或者**询问用户（ASK）** 确认。
+Permission System（`io.agentscope.core.permission`）评估对 `ToolBase` 工具的调用，可以允许执行（**ALLOW**）、拒绝执行（**DENY**）或请求用户确认（**ASK**）。
+
+若不同角色可以使用的工具也不同，请配合 Capability Grant。参见[仅主管可退款、每笔退款须确认的完整配置](/dev/zh/docs/building-blocks/capability-grant#同时配置角色授权与退款确认)。
 
 它把静态配置与动态运行时分析组合起来。三个组件共同决定结果：
 

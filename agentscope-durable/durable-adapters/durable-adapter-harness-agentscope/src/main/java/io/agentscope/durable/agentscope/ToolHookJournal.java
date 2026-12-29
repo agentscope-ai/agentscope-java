@@ -76,7 +76,7 @@ final class ToolHookJournal {
         this.hooks = hooks;
         this.definition = definition;
         this.turnId = turnId;
-        for (var event : log.scan(0, log.head().seq())) {
+        for (var event : log.scan(log.recoveryPosition(), log.head().seq())) {
             if (!turnId.equals(event.turnId())) continue;
             if (DurableEventSchemas.TOOL_POLICY.equals(event.type())) {
                 for (var value : DurableJson.value(event.data()).required("decisions")) {

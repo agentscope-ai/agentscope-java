@@ -15,6 +15,7 @@
  */
 package io.agentscope.durable;
 
+import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import java.util.List;
 import java.util.Objects;
@@ -23,11 +24,12 @@ import java.util.Objects;
 public record TurnDispatch(
         String version,
         ThreadKey thread,
+        ThreadBinding binding,
         String turnId,
         long generation,
         long revision,
         Reason reason) {
-    public static final String VERSION = "2";
+    public static final String VERSION = "3";
 
     public enum Reason {
         SUBMIT,
@@ -46,6 +48,7 @@ public record TurnDispatch(
             throw new IllegalArgumentException(
                     "Invalid Turn dispatch version, generation or revision");
         Objects.requireNonNull(thread);
+        Objects.requireNonNull(binding);
         Objects.requireNonNull(reason);
         DurableJson.text(turnId, "turnId");
     }

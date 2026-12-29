@@ -15,18 +15,29 @@
  */
 package io.agentscope.harness.agent.context;
 
-import io.agentscope.core.message.ContentBlock;
-import io.agentscope.core.message.TextBlock;
-import io.agentscope.core.message.ThinkingBlock;
-import io.agentscope.core.message.ToolResultBlock;
-import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.message.Msg;
 import io.agentscope.core.middleware.ModelCallInput;
-import io.agentscope.core.util.JsonUtils;
+import java.util.List;
 
 /** Replace with an adapter-specific tokenizer when available. Estimates are not provider usage. */
 @FunctionalInterface
 public interface ContextTokenEstimator {
     Estimate estimate(ModelCallInput input);
+
+    /**
+     * Estimates the messages of {@code input} on their own: tool schemas are never serialised and
+     * per-request overhead is differenced out, so the result is the marginal cost of the messages
+     * and does not grow with the number of tools the request carries. Use it whenever a single
+     * message or a candidate history has to be priced inside a loop; {@link #estimate} stays the
+     * entry point for charging a complete request. Callers price one message at a time and reuse
+     * the number per message instance, so keep the per-call overhead low.
+     */
+    default long estimateMessages(ModelCallInput input) {
+        return Math.max(
+                0,
+                estimate(messagesOnly(input, input.messages())).tokens()
+                        - estimate(messagesOnly(input, List.of())).tokens());
+    }
 
     record Estimate(long tokens, String method, boolean exact) {
         public Estimate {
@@ -36,39 +47,10 @@ public interface ContextTokenEstimator {
     }
 
     static ContextTokenEstimator approximate() {
-        return input -> {
-            long count = 0;
-            for (var msg : input.messages()) {
-                count += 12 + text(msg.getName());
-                for (var block : msg.getContent()) count += block(block);
-            }
-            for (var tool : input.tools()) {
-                count += 16 + text(JsonUtils.getJsonCodec().toJson(tool));
-            }
-            return new Estimate(count, "mixed-text-2.5chars-media-2048-v1", false);
-        };
+        return ApproximateContextTokenEstimator.INSTANCE;
     }
 
-    private static long text(String value) {
-        return value == null ? 0 : (long) Math.ceil(value.length() / 2.5);
-    }
-
-    private static long block(ContentBlock block) {
-        if (block instanceof TextBlock text) return text(text.getText());
-        if (block instanceof ThinkingBlock thinking) return text(thinking.getThinking());
-        if (block instanceof ToolUseBlock use) {
-            return 12
-                    + text(use.getId())
-                    + text(use.getName())
-                    + text(JsonUtils.getJsonCodec().toJson(use.getInput()))
-                    + text(use.getContent());
-        }
-        if (block instanceof ToolResultBlock result) {
-            long tokens = 12 + text(result.getId()) + text(result.getName());
-            for (var output : result.getOutput()) tokens += block(output);
-            return tokens;
-        }
-        // Explicitly approximate: media cost depends on provider, resolution and duration.
-        return 2048;
+    private static ModelCallInput messagesOnly(ModelCallInput input, List<Msg> messages) {
+        return new ModelCallInput(messages, List.of(), input.options(), input.model());
     }
 }

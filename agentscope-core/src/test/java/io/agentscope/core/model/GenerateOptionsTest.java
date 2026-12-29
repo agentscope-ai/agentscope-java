@@ -30,6 +30,69 @@ import org.junit.jupiter.api.Test;
  */
 @DisplayName("GenerateOptions Tests")
 class GenerateOptionsTest {
+    @Test
+    void headerOrderTracksLastAssignmentWithoutHidingConflictingValues() {
+        var headers = new java.util.LinkedHashMap<String, String>();
+        headers.put("X-Title", "first");
+        headers.put("x-title", "second");
+        var options =
+                GenerateOptions.builder()
+                        .additionalHeaders(headers)
+                        .additionalHeader("X-Title", "third")
+                        .build();
+        assertEquals(
+                java.util.List.of("second", "third"),
+                java.util.List.copyOf(options.getAdditionalHeaders().values()));
+    }
+
+    @Test
+    @DisplayName("A request maxTokens replaces either inherited output limit")
+    void requestMaxTokensReplacesInheritedCompletionLimit() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().maxTokens(64).build(),
+                        GenerateOptions.builder().maxCompletionTokens(16000).build());
+
+        assertEquals(64, merged.getMaxTokens());
+        assertNull(merged.getMaxCompletionTokens());
+    }
+
+    @Test
+    @DisplayName("A request maxCompletionTokens replaces either inherited output limit")
+    void requestCompletionLimitReplacesInheritedMaxTokens() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().maxCompletionTokens(64).build(),
+                        GenerateOptions.builder().maxTokens(16000).build());
+
+        assertEquals(64, merged.getMaxCompletionTokens());
+        assertNull(merged.getMaxTokens());
+    }
+
+    @Test
+    @DisplayName("Request options without an output limit keep both inherited limits")
+    void requestWithoutOutputLimitKeepsInheritedLimits() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().temperature(0.1).build(),
+                        GenerateOptions.builder().maxCompletionTokens(16000).build());
+
+        assertEquals(16000, merged.getMaxCompletionTokens());
+        assertNull(merged.getMaxTokens());
+        assertEquals(0.1, merged.getTemperature());
+    }
+
+    @Test
+    @DisplayName("A request supplying both output limits keeps both")
+    void requestSupplyingBothLimitsKeepsBoth() {
+        GenerateOptions merged =
+                GenerateOptions.mergeOptions(
+                        GenerateOptions.builder().maxTokens(64).maxCompletionTokens(128).build(),
+                        GenerateOptions.builder().maxTokens(16000).build());
+
+        assertEquals(64, merged.getMaxTokens());
+        assertEquals(128, merged.getMaxCompletionTokens());
+    }
 
     @Test
     @DisplayName("Should build GenerateOptions with all parameters using builder")

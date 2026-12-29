@@ -18,10 +18,13 @@ package io.agentscope.durable.agentscope;
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.durable.DurableSettings;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
@@ -33,6 +36,12 @@ public interface ModelExecutor {
     Flux<ChatResponse> execute(QueuedModelRequest request);
 
     static ModelExecutor using(Function<String, Model> models) {
+        return using(models, DurableSettings.builder().build());
+    }
+
+    /** Apply the Worker's own provider retry policy. The Runtime admits the logical call. */
+    static ModelExecutor using(Function<String, Model> models, DurableSettings settings) {
+        Objects.requireNonNull(settings, "settings");
         Objects.requireNonNull(models, "models");
         return request ->
                 Flux.defer(
@@ -45,11 +54,31 @@ public interface ModelExecutor {
                                     codec.convertValue(
                                             request.tools(),
                                             new TypeReference<List<ToolSchema>>() {});
-                            GenerateOptions options = request.decodeOptions();
+                            GenerateOptions options =
+                                    providerOptions(settings, request.decodeOptions());
                             Model model =
                                     Objects.requireNonNull(
                                             models.apply(request.model()), "configured model");
                             return model.stream(messages, tools, options);
                         });
+    }
+
+    static GenerateOptions providerOptions(DurableSettings settings, GenerateOptions options) {
+        // Host retry timing belongs to provider dispatch, outside the journal and replay hash.
+        var policy = settings.modelRetry();
+        if (policy != null) {
+            var retry =
+                    ExecutionConfig.builder()
+                            .maxAttempts(policy.maxRetries() + 1)
+                            .initialBackoff(Duration.ofMillis(policy.initialDelayMillis()))
+                            .maxBackoff(Duration.ofMillis(policy.maxDelayMillis()))
+                            .backoffMultiplier(2.0)
+                            .retryOn(ExecutionConfig.RETRYABLE_ERRORS)
+                            .build();
+            options =
+                    GenerateOptions.mergeOptions(
+                            GenerateOptions.builder().executionConfig(retry).build(), options);
+        }
+        return options;
     }
 }

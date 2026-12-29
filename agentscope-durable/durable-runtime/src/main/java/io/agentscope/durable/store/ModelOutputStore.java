@@ -16,16 +16,16 @@
 package io.agentscope.durable.store;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import io.agentscope.durable.ModelExecutions.Batch;
+import io.agentscope.durable.ModelExecutions.Result;
 
 /** Immutable, replayable output. Only references committed by the execution ledger are visible. */
 public interface ModelOutputStore {
     /**
-     * Durably store a batch. The locator may contain an object reference or a broker position
+     * Durably store the completed response. The locator may contain an object reference or a broker position
      * that supports independent reads after consumer or process replacement.
      */
-    JsonNode write(Batch batch);
+    JsonNode write(Result result);
 
-    /** Read an existing batch without advancing a consumer-group cursor. */
-    Batch read(JsonNode locator);
+    /** Read a completed response without advancing a consumer-group cursor. */
+    Result read(JsonNode locator);
 }

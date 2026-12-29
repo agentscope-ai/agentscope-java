@@ -16,6 +16,8 @@
 package io.agentscope.extensions.sandbox.agentrun;
 
 import io.agentscope.harness.agent.sandbox.SandboxState;
+import java.util.ArrayList;
+import java.util.List;
 
 /** Serializable state for an AgentRun-backed sandbox. */
 public class AgentRunSandboxState extends SandboxState {
@@ -29,6 +31,9 @@ public class AgentRunSandboxState extends SandboxState {
     private String accountId;
     private String region;
     private String mcpServerUrl;
+    private String dataPlaneBaseUrl;
+    private AgentRunNasMountConfig nasConfig;
+    private List<AgentRunOssMountConfig> ossMountConfigs;
     private boolean sandboxOwned = true;
     private boolean workspaceOnNas = false;
 
@@ -78,6 +83,30 @@ public class AgentRunSandboxState extends SandboxState {
 
     public void setMcpServerUrl(String mcpServerUrl) {
         this.mcpServerUrl = mcpServerUrl;
+    }
+
+    public String getDataPlaneBaseUrl() {
+        return dataPlaneBaseUrl;
+    }
+
+    public void setDataPlaneBaseUrl(String dataPlaneBaseUrl) {
+        this.dataPlaneBaseUrl = dataPlaneBaseUrl;
+    }
+
+    public AgentRunNasMountConfig getNasConfig() {
+        return nasConfig;
+    }
+
+    public void setNasConfig(AgentRunNasMountConfig nasConfig) {
+        this.nasConfig = nasConfig;
+    }
+
+    public List<AgentRunOssMountConfig> getOssMountConfigs() {
+        return ossMountConfigs;
+    }
+
+    public void setOssMountConfigs(List<AgentRunOssMountConfig> ossMountConfigs) {
+        this.ossMountConfigs = ossMountConfigs != null ? new ArrayList<>(ossMountConfigs) : null;
     }
 
     public boolean isSandboxOwned() {

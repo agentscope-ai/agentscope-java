@@ -63,7 +63,7 @@ final class ResponsesResponseParser {
         ResponsesServerToolHelper.HostedToolSearchPairing toolSearchPairing =
                 new ResponsesServerToolHelper.HostedToolSearchPairing();
 
-        List<ResponseOutputItem> output = response.output();
+        List<ResponseOutputItem> output = response.outputOrThrow();
         for (ResponseOutputItem item : output) {
             if (item.isReasoning()) {
                 ResponseReasoningItem reasoning = item.asReasoning();
@@ -126,7 +126,7 @@ final class ResponsesResponseParser {
         contentBlocks.addAll(toolBlocks);
 
         // ── Metadata + usage + finishReason ──
-        String responseId = response.id();
+        String responseId = response.idOrThrow();
         Map<String, Object> metadata = ResponsesHelper.extractResponseMetadata(response);
         String finishReason = (String) metadata.get(OpenAIOfficialConstants.MD_RESPONSE_STATUS);
         ChatUsage usage = ResponsesHelper.extractUsage(response, startTime);
@@ -145,26 +145,26 @@ final class ResponsesResponseParser {
             StringBuilder summaryBuilder,
             StringBuilder reasoningTextBuilder) {
         // Summary parts: concatenate all .text() for each summary item
-        for (ResponseReasoningItem.Summary summary : reasoning.summary()) {
-            summaryBuilder.append(summary.text());
+        for (ResponseReasoningItem.Summary summary : reasoning.summaryOrThrow()) {
+            summaryBuilder.append(summary.textOrThrow());
         }
         // Reasoning text content: concatenate all .text() for each content item
         Optional<List<ResponseReasoningItem.Content>> contentOpt = reasoning.content();
         if (contentOpt.isPresent()) {
             for (ResponseReasoningItem.Content content : contentOpt.get()) {
-                reasoningTextBuilder.append(content.text());
+                reasoningTextBuilder.append(content.textOrThrow());
             }
         }
     }
 
     private static void extractMessage(
             ResponseOutputMessage message, StringBuilder textBuilder, String modelName) {
-        for (ResponseOutputMessage.Content content : message.content()) {
+        for (ResponseOutputMessage.Content content : message.contentOrThrow()) {
             if (content.isOutputText()) {
-                textBuilder.append(content.asOutputText().text());
+                textBuilder.append(content.asOutputText().textOrThrow());
             } else if (content.isRefusal()) {
                 throw new OpenAIOfficialModelException(
-                        "Model response was refused: " + content.asRefusal().refusal(),
+                        "Model response was refused: " + content.asRefusal().refusalOrThrow(),
                         null,
                         modelName);
             }
@@ -173,9 +173,9 @@ final class ResponsesResponseParser {
     }
 
     private static ToolUseBlock extractFunctionCall(ResponseFunctionToolCall call) {
-        String callId = call.callId();
-        String name = call.name();
-        String arguments = call.arguments();
+        String callId = call.callIdOrThrow();
+        String name = call.nameOrThrow();
+        String arguments = call.argumentsOrThrow();
         if (!ToolValidator.requireNonBlank("OpenAI official", name, callId)) {
             return null;
         }

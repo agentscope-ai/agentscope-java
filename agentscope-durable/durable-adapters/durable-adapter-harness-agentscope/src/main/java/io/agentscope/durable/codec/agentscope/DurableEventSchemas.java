@@ -18,6 +18,8 @@ package io.agentscope.durable.codec.agentscope;
 import io.agentscope.core.agent.AgentExecutionPosition;
 import io.agentscope.core.journal.JournalEventCodecRegistry;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.SessionResources;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
@@ -82,6 +84,12 @@ public final class DurableEventSchemas {
                 new JournalEventCodecRegistry.Codec(
                         data -> {
                             text(data, "id");
+                            if (!(data.get("workspaceVersion") instanceof Map<?, ?>))
+                                throw new IllegalArgumentException(
+                                        "Missing finalization workspace version");
+                            DurableJson.convert(
+                                    DurableJson.value(data.get("workspaceVersion")),
+                                    SessionResources.Version.class);
                             if (!(data.get("startedAt") instanceof Number at)
                                     || at.longValue() < 1
                                     || !(data.get("result") instanceof Map))

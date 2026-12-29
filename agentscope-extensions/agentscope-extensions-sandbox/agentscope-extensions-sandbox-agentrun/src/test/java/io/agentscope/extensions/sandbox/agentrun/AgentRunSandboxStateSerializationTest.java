@@ -17,6 +17,7 @@ package io.agentscope.extensions.sandbox.agentrun;
 
 import io.agentscope.harness.agent.sandbox.SandboxState;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
+import java.util.List;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -34,6 +35,21 @@ class AgentRunSandboxStateSerializationTest {
         state.setAccountId("123456789012");
         state.setRegion("cn-hangzhou");
         state.setMcpServerUrl("https://example.com/mcp");
+        state.setDataPlaneBaseUrl("https://123456789012.agentrun-data.cn-hangzhou.aliyuncs.com");
+        state.setNasConfig(
+                new AgentRunNasMountConfig()
+                        .setServerAddr("nas.example.com")
+                        .setMountDir("/mnt/nas")
+                        .setRemotePath("/agentscope")
+                        .setEnableTLS(true));
+        state.setOssMountConfigs(
+                List.of(
+                        new AgentRunOssMountConfig()
+                                .setBucketName("bucket")
+                                .setBucketPath("/prefix")
+                                .setEndpoint("oss.example.com")
+                                .setMountDir("/mnt/oss")
+                                .setReadOnly(false)));
         state.setSandboxOwned(true);
         state.setWorkspaceOnNas(true);
         state.setWorkspaceRootReady(true);
@@ -55,6 +71,18 @@ class AgentRunSandboxStateSerializationTest {
         Assertions.assertEquals("123456789012", r.getAccountId());
         Assertions.assertEquals("cn-hangzhou", r.getRegion());
         Assertions.assertEquals("https://example.com/mcp", r.getMcpServerUrl());
+        Assertions.assertEquals(
+                "https://123456789012.agentrun-data.cn-hangzhou.aliyuncs.com",
+                r.getDataPlaneBaseUrl());
+        Assertions.assertEquals("nas.example.com", r.getNasConfig().getServerAddr());
+        Assertions.assertEquals("/agentscope", r.getNasConfig().getRemotePath());
+        Assertions.assertTrue(r.getNasConfig().isEnableTLS());
+        Assertions.assertEquals(1, r.getOssMountConfigs().size());
+        Assertions.assertEquals("bucket", r.getOssMountConfigs().get(0).getBucketName());
+        Assertions.assertEquals("/prefix", r.getOssMountConfigs().get(0).getBucketPath());
+        Assertions.assertEquals("oss.example.com", r.getOssMountConfigs().get(0).getEndpoint());
+        Assertions.assertEquals("/mnt/oss", r.getOssMountConfigs().get(0).getMountDir());
+        Assertions.assertFalse(r.getOssMountConfigs().get(0).isReadOnly());
         Assertions.assertTrue(r.isSandboxOwned());
         Assertions.assertTrue(r.isWorkspaceOnNas());
         Assertions.assertTrue(r.isWorkspaceRootReady());

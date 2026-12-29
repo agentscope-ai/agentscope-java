@@ -16,6 +16,7 @@
 package io.agentscope.durable.agui;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.agentscope.core.agui.AguiInterruptConstants;
 import io.agentscope.core.agui.event.AguiEvent;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableTypes.LiveEvent;
@@ -39,19 +40,31 @@ public final class DurableAguiEventAdapter {
     private final Set<String> messages = new HashSet<>();
     private final Map<String, StringBuilder> messageText = new HashMap<>();
     private final Set<String> tools = new HashSet<>();
+    private boolean runClosed;
 
     public List<AguiEvent> map(SessionStreamEvent event) {
         Objects.requireNonNull(event);
         if (event instanceof SessionStreamEvent.Committed committed)
             return committed(committed.event());
+        if (runClosed) return List.of();
         if (event instanceof SessionStreamEvent.PreviewStarted preview) {
             if (preview.previewType() != EventDeltaType.MESSAGE) return List.of();
             return startMessage(
                     preview.threadId(), require(preview.runId(), "runId"), preview.data());
         }
         if (event instanceof SessionStreamEvent.EventDelta delta) {
+            if (delta.deltaType() == EventDeltaType.TOOL_PROGRESS)
+                return toolPreview(
+                        delta.threadId(),
+                        delta.runId(),
+                        "agentscope.tool_progress_delta",
+                        delta.data());
             if (delta.deltaType() == EventDeltaType.TOOL_OUTPUT)
-                return toolOutput(delta.threadId(), delta.runId(), delta.data());
+                return toolPreview(
+                        delta.threadId(),
+                        delta.runId(),
+                        "agentscope.tool_output_delta",
+                        delta.data());
             String runId = require(delta.runId(), "runId");
             if (delta.deltaType() == EventDeltaType.MESSAGE)
                 return messageDelta(delta.threadId(), runId, delta.data());
@@ -65,9 +78,13 @@ public final class DurableAguiEventAdapter {
         Objects.requireNonNull(event);
         String threadId = event.threadId();
         String runId = event.runId();
+        if ("run.started".equals(event.type())) {
+            var start = new AguiEvent.RunStarted(threadId, require(runId, "runId"));
+            runClosed = false;
+            return List.of(start);
+        }
+        if (runClosed) return List.of();
         return switch (event.type()) {
-            case "run.started" ->
-                    List.of(new AguiEvent.RunStarted(threadId, require(runId, "runId")));
             case "run.ended" -> runEnded(event);
             case "step.started" ->
                     List.of(
@@ -83,15 +100,42 @@ public final class DurableAguiEventAdapter {
                                     require(event.stepId(), "stepId")));
             case "message.completed" -> message(event);
             case "tool.call.updated" -> tool(event);
+            case "turn.delegated",
+                    "tool.delegated",
+                    "turn.waiting",
+                    "turn.resumed",
+                    "turn.cancel_requested",
+                    "turn.cancelled",
+                    "turn.succeeded",
+                    "turn.failed",
+                    "interaction.requested",
+                    "interaction.resolved",
+                    "x.remote-subagent.admitted",
+                    "x.remote-subagent.progress",
+                    "x.remote-subagent.control",
+                    "x.remote-subagent.outcome" ->
+                    List.of(
+                            new AguiEvent.Custom(
+                                    threadId,
+                                    runId == null ? require(event.turnId(), "turnId") : runId,
+                                    "agentscope." + event.type(),
+                                    DurableJson.convert(DurableJson.value(event), Object.class),
+                                    event.occurredAt(),
+                                    null));
             default -> List.of();
         };
     }
 
     List<AguiEvent> live(LiveEvent event) {
         Objects.requireNonNull(event);
+        if (runClosed) return List.of();
         String threadId = event.threadId();
         if (ToolOutputDelta.TYPE.equals(event.type()))
-            return toolOutput(threadId, event.runId(), event.data());
+            return toolPreview(
+                    threadId, event.runId(), "agentscope.tool_output_delta", event.data());
+        if ("tool.progress.delta".equals(event.type()))
+            return toolPreview(
+                    threadId, event.runId(), "agentscope.tool_progress_delta", event.data());
         String runId = require(event.runId(), "runId");
         var data = event.data();
         return switch (event.type()) {
@@ -102,27 +146,70 @@ public final class DurableAguiEventAdapter {
         };
     }
 
-    private static List<AguiEvent> toolOutput(String threadId, String runId, JsonNode data) {
+    private static List<AguiEvent> toolPreview(
+            String threadId, String runId, String name, JsonNode data) {
         if (runId == null) return List.of();
         return List.of(
                 new AguiEvent.Custom(
-                        threadId,
-                        runId,
-                        "agentscope.tool_output_delta",
-                        DurableJson.convert(data, Object.class)));
+                        threadId, runId, name, DurableJson.convert(data, Object.class)));
     }
 
     private List<AguiEvent> runEnded(PublicEvent event) {
+        String runId = require(event.runId(), "runId");
         String status = event.data().path("status").asText();
-        if ("FAILED".equals(status) || "LOST".equals(status))
-            return List.of(
+        AguiEvent terminal;
+        if ("FAILED".equals(status) || "LOST".equals(status)) {
+            terminal =
                     new AguiEvent.RunError(
                             event.threadId(),
-                            require(event.runId(), "runId"),
+                            runId,
                             event.data().path("reason").asText("Durable Run failed"),
-                            status));
-        return List.of(
-                new AguiEvent.RunFinished(event.threadId(), require(event.runId(), "runId")));
+                            status);
+        } else {
+            var interrupts = new ArrayList<AguiEvent.Interrupt>();
+            event.data()
+                    .path("interrupts")
+                    .forEach(interaction -> interrupts.add(interrupt(interaction)));
+            terminal =
+                    new AguiEvent.RunFinished(
+                            event.threadId(),
+                            runId,
+                            null,
+                            interrupts.isEmpty()
+                                    ? null
+                                    : new AguiEvent.RunFinishedInterruptOutcome(interrupts));
+        }
+        runClosed = true;
+        messages.clear();
+        messageText.clear();
+        tools.clear();
+        return List.of(terminal);
+    }
+
+    private static AguiEvent.Interrupt interrupt(JsonNode interaction) {
+        String kind = interaction.required("kind").asText();
+        boolean confirmation = "confirmation".equals(kind);
+        String toolName = interaction.path("call").path("name").asText("tool");
+        var metadata = new HashMap<String, Object>();
+        metadata.put(
+                AguiInterruptConstants.METADATA_AGENTSCOPE_INTERRUPT_KIND,
+                confirmation ? AguiInterruptConstants.INTERRUPT_KIND_PERMISSION_CONFIRM : kind);
+        metadata.put(AguiInterruptConstants.METADATA_TOOL_NAME, toolName);
+        var arguments = interaction.path("call").path("arguments");
+        if (!arguments.isMissingNode() && !arguments.isNull())
+            metadata.put(
+                    AguiInterruptConstants.METADATA_TOOL_INPUT,
+                    DurableJson.convert(arguments, Object.class));
+        return new AguiEvent.Interrupt(
+                interaction.required("id").asText(),
+                AguiInterruptConstants.TOOL_CALL_INTERRUPT_REASON,
+                confirmation
+                        ? "Tool '" + toolName + "' requires user confirmation"
+                        : "Tool '" + toolName + "' requires an external result",
+                interaction.required("requestId").asText(),
+                confirmation ? Map.of("type", "boolean") : null,
+                null,
+                metadata);
     }
 
     private List<AguiEvent> startMessage(String threadId, String runId, JsonNode data) {

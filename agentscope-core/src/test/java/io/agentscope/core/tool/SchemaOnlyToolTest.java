@@ -23,6 +23,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ToolSchema;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -209,6 +211,35 @@ class SchemaOnlyToolTest {
 
         // Verify exactly the expected entries are in the tool's parameters
         assertEquals(2, toolParams.size(), "Tool should have only the original 2 entries");
+    }
+
+    @Test
+    @DisplayName("Should preserve parameter order when copying a ToolSchema")
+    void testParameterOrderPreservedFromToolSchema() {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("zeta", Map.of("type", "string"));
+        properties.put("alpha", Map.of("type", "integer"));
+
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        parameters.put("type", "object");
+        parameters.put("properties", properties);
+        parameters.put("required", List.of("zeta"));
+
+        ToolSchema schema =
+                ToolSchema.builder()
+                        .name("ordered_query")
+                        .description("Ordered query")
+                        .parameters(parameters)
+                        .build();
+
+        SchemaOnlyTool tool = new SchemaOnlyTool(schema);
+
+        assertEquals(
+                List.of("type", "properties", "required"),
+                new ArrayList<>(tool.getParameters().keySet()));
+        assertEquals(
+                List.of("zeta", "alpha"),
+                new ArrayList<>(((Map<?, ?>) tool.getParameters().get("properties")).keySet()));
     }
 
     @Test

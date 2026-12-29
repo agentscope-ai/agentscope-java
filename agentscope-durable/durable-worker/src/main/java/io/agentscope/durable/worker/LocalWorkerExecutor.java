@@ -17,7 +17,7 @@ package io.agentscope.durable.worker;
 
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
-import io.agentscope.durable.DurableTypes.OutputPage;
+import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.Executor;
 
 /**
@@ -27,7 +27,7 @@ import io.agentscope.durable.Executor;
  * stop Hands execution.
  */
 public final class LocalWorkerExecutor implements Executor {
-    private static final Capabilities CAPABILITIES = new Capabilities(true, true, true, true);
+    private static final Capabilities CAPABILITIES = new Capabilities(true, true, true, false);
 
     private final WorkerRuntime worker;
 
@@ -37,28 +37,27 @@ public final class LocalWorkerExecutor implements Executor {
 
     @Override
     public Capabilities capabilities() {
-        // These are ledger guarantees, not claims about external effects. A provider without an
-        // output stream has an empty terminal page; captured bytes never require reconnecting it.
         return CAPABILITIES;
     }
 
     @Override
     public ExecutionResult startExecution(ExecutionRequest request) {
-        return worker.admit(request);
+        return decision(worker.admit(request), request);
     }
 
     @Override
     public ExecutionResult query(ExecutionRequest request, String handle) {
-        return worker.queryExecution(request);
+        return decision(worker.queryExecution(request), request);
     }
 
     @Override
     public ExecutionResult cancel(ExecutionRequest request, String handle) {
-        return worker.cancelExecution(request);
+        return decision(worker.cancelExecution(request), request);
     }
 
-    @Override
-    public OutputPage output(ExecutionRequest request, long offset) {
-        return worker.readOutput(request, offset);
+    private static ExecutionResult decision(ExecutionResult result, ExecutionRequest request) {
+        return result.state() == ExecutionState.RUNNING
+                ? new ExecutionResult(ExecutionState.PENDING, request.executionId(), null, null)
+                : result;
     }
 }

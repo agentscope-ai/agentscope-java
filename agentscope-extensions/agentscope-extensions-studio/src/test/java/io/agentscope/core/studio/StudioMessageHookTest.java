@@ -169,6 +169,35 @@ class StudioMessageHookTest {
     }
 
     @Test
+    void testShutdownBetweenAssemblyAndSubscriptionStopsForwarding() {
+        Msg msg = Msg.builder().name("agent").role(MsgRole.ASSISTANT).textContent("hello").build();
+        PostCallEvent event = new PostCallEvent(mockAgent, msg);
+        when(mockStudioClient.pushMessage(any(Msg.class))).thenReturn(Mono.empty());
+        Mono<PostCallEvent> result = hook.onEvent(event);
+
+        hook.deactivate();
+
+        StepVerifier.create(result).expectNext(event).verifyComplete();
+        verify(mockStudioClient, never()).pushMessage(any(Msg.class));
+    }
+
+    @Test
+    void testClientChangeBetweenAssemblyAndSubscriptionUsesCurrentClient() {
+        Msg msg = Msg.builder().name("agent").role(MsgRole.ASSISTANT).textContent("hello").build();
+        PostCallEvent event = new PostCallEvent(mockAgent, msg);
+        when(mockStudioClient.pushMessage(any(Msg.class))).thenReturn(Mono.empty());
+        Mono<PostCallEvent> result = hook.onEvent(event);
+        StudioClient current = mock(StudioClient.class);
+        when(current.pushMessage(any(Msg.class))).thenReturn(Mono.empty());
+
+        hook.updateClient(current);
+
+        StepVerifier.create(result).expectNext(event).verifyComplete();
+        verify(current).pushMessage(msg);
+        verify(mockStudioClient, never()).pushMessage(any(Msg.class));
+    }
+
+    @Test
     @DisplayName("Constructor should accept StudioClient")
     void testConstructor() {
         StudioClient client = mock(StudioClient.class);

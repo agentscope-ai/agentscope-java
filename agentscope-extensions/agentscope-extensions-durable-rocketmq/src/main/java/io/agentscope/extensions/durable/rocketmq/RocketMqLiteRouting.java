@@ -33,15 +33,20 @@ final class RocketMqLiteRouting {
         return key(thread.session().namespace(), thread.session().sessionId(), thread.threadId());
     }
 
+    static String model(String route) {
+        return key("model-worker", DurableJson.text(route, "model route"));
+    }
+
     static String owner(String runnerId) {
         return key("turn-owner", runnerId);
     }
 
     static String execution(ExecutionRequest execution) {
-        return key(
-                execution.session().namespace(),
-                execution.session().sessionId(),
-                execution.executionId());
+        return execution(execution.thread(), execution.executionId());
+    }
+
+    static String execution(ThreadKey thread, String executionId) {
+        return key(thread.session().namespace(), thread.session().sessionId(), executionId);
     }
 
     static void require(MessageView message, String route, String key) {

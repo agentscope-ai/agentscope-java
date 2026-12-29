@@ -169,7 +169,12 @@ class SandboxToolExampleTest {
                 .isInstanceOf(DurableException.class)
                 .hasMessageContaining("binding");
         var changedTool =
-                new ToolCall(call.callId(), "hands", "echo", call.arguments(), tool.digest());
+                new ToolCall(
+                        call.callId(),
+                        "hands",
+                        "unregistered_tool",
+                        call.arguments(),
+                        tool.digest());
         assertThatThrownBy(
                         () ->
                                 example.authorize(

@@ -3,7 +3,7 @@ title: "Create a client and request typed decisions"
 zh_link: /dev/zh/docs/harness/jev/guides/client
 ---
 
-Use `JevClient` for structured decisions returning probabilities, choices or scores. The generation model you configure still writes the user's answer.
+Use `JevClient` for structured decisions returning probabilities, choices, scores or bounding boxes. The generation model you configure still writes the user's answer.
 
 ## Add the dependency
 
@@ -48,6 +48,32 @@ System.out.println("Probability the record supports the answer: " + answer.noul(
 The returned number is not refund status and does not change business records. For PASS/FAIL/INCONCLUSIVE and threshold handling, use [conditional reviews](/dev/en/docs/harness/jev/guides/judge-api) rather than reimplementing the branches.
 
 In reactive services return or compose the `Mono`; do not subscribe twice just to log the result. Keep shared state unchanged until completion. Add multiple `.question(...)` calls with distinct IDs to the same builder for multiple judgments.
+
+## Check a screenshot and locate a button
+
+Jev 1.13 and 1.14 accept images for yes/no, choice and score questions. Use Jev 1.14 for [Box questions](https://docs.typesafe.ai/primitives/box). These features are experimental. The following example reuses the client above and reads a local PNG in a method that can throw `IOException`.
+
+```java
+byte[] bytes = java.nio.file.Files.readAllBytes(java.nio.file.Path.of("screen.png"));
+String ref = java.util.UUID.randomUUID().toString();
+SystemOneRequest vision = SystemOneRequest.builder()
+    .model("jev-1.14.0")
+    .state(Map.of("screen", ref))
+    .asset(ref, ImageAsset.fromBytes("png", bytes))
+    .question("visible", new NoulQuestion("Is the Save button visible in the screenshot?", null))
+    .question("location", new BoxQuestion("Locate the Save button in the screenshot"))
+    .build();
+Map<String, Answer> answers = client.systemOneBlocking(vision).answers();
+NoulAnswer visible = (NoulAnswer) answers.get("visible");
+BoxAnswer location = (BoxAnswer) answers.get("location");
+System.out.println(visible.noul());
+System.out.println(location.box());
+System.out.println(location.confidence());
+```
+
+A Box answer can contain coordinates even when the button is absent. Check the separate presence probability before using the box. Multiply `left` and `right` by the image width and `top` and `bottom` by its height to get pixel coordinates.
+
+Attach each image once and include its unique reference in the state, instructions or criteria. The client sends PNG or JPEG files as Base64 in the top-level `assets` field and adds `TypeSafe-Danger-Zone-Images: true` only for requests with images. Prepare the file according to [TypeSafe's image limits](https://docs.typesafe.ai/images#limits) before sending. The client does not resize images. Use `JevClient` for these requests. The text-only `JevTextBackend` rejects them.
 
 ## Configuration and errors
 

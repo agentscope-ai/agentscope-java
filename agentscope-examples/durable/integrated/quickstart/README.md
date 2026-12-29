@@ -1,46 +1,36 @@
-# Quickstart 场景
+# 本地 Durable 快速开始
 
-[English](README.en.md) · [返回总览](../../README.md)
+[English](README.en.md) · [返回示例总览](../../README.md)
 
-该场景把 AgentScope `ReActAgent`、`DurableRuntime` 和本地文件 Backend 放在同一个
-Spring Boot 进程，适合学习最小集成和幂等恢复。模型是确定性的离线实现，无需 API Key。
+该示例将 `HarnessAgent` 通过 `AgentScopeAdapter.forHarness` 接入 `DurableRuntime`，使用 SQLite 保存 Session 和 Turn。Spring Boot 提供命令行入口。离线模型固定回复 `Durable hello`，无需 API Key。
 
-```mermaid
-sequenceDiagram
-    participant App as Spring Boot
-    participant Session
-    participant Runtime
-    participant Agent as ReActAgent
-    participant Store as LocalBackend
-    App->>Session: submit(requestId, "hello")
-    Session->>Store: 幂等受理 Turn
-    Runtime->>Agent: 执行 Run
-    Agent-->>Store: session journal + model call + result
-    Store-->>App: turn.succeeded + cursor
-```
+## 运行
 
-代码在 `QuickstartExample` 中完成以下动作：
-
-1. 使用 `AgentScopeAdapter.forReAct` 返回每次调用所需的 Agent Builder；adapter
-   自动注入原生 Thread Journal 并构建 Agent。
-2. 用 `session.observe` 同时消费初始快照和增量事件，再提交 Turn、启动 Runtime。
-3. 成功后通过 `turn.listRuns` 和 `turn.listModelCalls` 检查可观测证据。
-4. 相同 `namespace/sessionId/requestId` 再次启动时，提交返回原 Turn，不再调用模型。
-
-运行：
+准备 JDK 17 或以上版本和 Maven，在仓库根目录执行：
 
 ```sh
 bash agentscope-examples/durable/integrated/quickstart/run.sh
 ```
 
-脚本启动两个独立 Spring Boot 进程并复用同一数据目录。验收条件是两个输出的 Turn ID
-相同、状态均为 `SUCCEEDED`，首次 `modelInvocations=1`，第二次为 `0`，且 Run 和模型调用
-记录仍可查询。若要观察持久数据，直接运行 JAR并把
-`--durable.quickstart.data-directory` 指向固定目录。
+[QuickstartExample.java](src/main/java/io/agentscope/durable/examples/quickstart/QuickstartExample.java) 包含 Agent 工厂、请求受理、Session 事件订阅和恢复逻辑。脚本创建临时数据目录，依次启动三个 JVM。
 
-## 模块与配置
+| 启动 | 操作 | 预期输出 |
+| --- | --- | --- |
+| 1 | `createSession` 后用 `submit` 受理请求，保存打印的 `turn`，关闭 Runtime | `status=QUEUED`，`modelInvocations=0` |
+| 2 | 从原目录用 `getSession`、`getTurn` 找回任务，订阅快照及后续事件，调用 `runtime.start()` 和 `turn.await(...)` | 同一 `turn`，`status=SUCCEEDED`，`modelInvocations=1` |
+| 3 | 按同一 Turn ID 查看已保存的答复和运行记录 | `answer=Durable hello`，`modelInvocations=0` |
 
-独立 Maven 模块 `agentscope-durable-example-quickstart`，打包为
-`agentscope-examples/durable/integrated/quickstart/target/agentscope-durable-example-quickstart.jar`。配置前缀为 `durable.quickstart`，可用属性：
-`data-directory`、`namespace`、`session-id`、`request-id`、`timeout`；默认值见 `src/main/resources/application.yml`，可通过命令行参数、环境变量或外部
-`application.yml` 覆盖。
+## 手动运行与配置
+
+Maven 构建模块 `agentscope-durable-example-quickstart` 后，可单独运行 JAR 来保留数据。以下命令从仓库根目录执行，第一次请使用新目录。第二次把 `TURN_ID` 设为第一次输出的实际值。
+
+```sh
+jar=agentscope-examples/durable/integrated/quickstart/target/agentscope-durable-example-quickstart.jar
+java -jar "$jar" --durable.quickstart.data-directory=./durable-demo --durable.quickstart.start-runtime=false
+TURN_ID='第一次输出的 turn 值'
+java -jar "$jar" --durable.quickstart.data-directory=./durable-demo --durable.quickstart.turn-id="$TURN_ID"
+```
+
+直接运行 JAR 时默认提交并执行。可用配置前缀为 `durable.quickstart`，包括 `data-directory`、`namespace`、`session-id`、`request-id`、`timeout`、`start-runtime`（默认 true）和 `turn-id`（可选）。设置 `turn-id` 后，示例打开主 Thread 上已存在的 Turn。省略该参数时，相同请求 ID 和输入会找回原有提交。
+
+如果业务需要把一个 Turn 的工作派给后台 Worker，先在 Router 上声明 Worker 列表，再把根定义交给同一个 `DurableRuntime`。本地与远程 Worker 的完整接入示例见 [Durable 指南](../../../../docs/dev/zh/docs/durable/applications/super-agent.md#独立运行的-job)。

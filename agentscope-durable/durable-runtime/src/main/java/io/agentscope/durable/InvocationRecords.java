@@ -15,6 +15,7 @@
  */
 package io.agentscope.durable;
 
+import io.agentscope.durable.DurableTypes.Commit;
 import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.ModelCallView;
 import io.agentscope.durable.DurableTypes.ModelObservation;
@@ -33,6 +34,7 @@ import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.TransactionalSessionBackend.TurnData;
 import io.agentscope.durable.store.RecordStore;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -55,6 +57,7 @@ final class InvocationRecords {
         public String id;
         public String model;
         public String purpose;
+        public boolean collecting;
         public int iteration;
         public long startedAt;
         public Long endedAt;
@@ -67,6 +70,22 @@ final class InvocationRecords {
         return "model-call:" + DurableJson.hash(List.of(runId, id));
     }
 
+    static void commitParts(Commit commit, Collection<String> parts) {
+        if (commit.run() != null) parts.add(runKey(commit.run().runId()));
+        for (var step : commit.steps()) {
+            parts.add(runKey(step.runId()));
+            parts.add(stepKey(step.stepId()));
+            if (step.resumedFromStepId() != null) parts.add(stepKey(step.resumedFromStepId()));
+        }
+        for (var event : commit.events()) {
+            if (event.runId() == null) continue;
+            parts.add(runKey(event.runId()));
+            if (event.stepId() != null) parts.add(stepKey(event.stepId()));
+            if (event.type().startsWith("model.") && event.data().hasNonNull("modelCallId"))
+                parts.add(modelKey(event.runId(), event.data().path("modelCallId").asText()));
+        }
+    }
+
     String modelOrder(String runId, String stepId) {
         require(runId);
         if (stepId != null) step(runId, stepId);
@@ -76,7 +95,6 @@ final class InvocationRecords {
     }
 
     private ModelCall requireModel(String runId, String id) {
-        require(runId);
         var value = tx.get(modelKey(runId, id));
         if (value == null) throw failure(DurableException.Code.NOT_FOUND, "Model call not found");
         var call = DurableJson.convert(value, ModelCall.class);
@@ -86,9 +104,17 @@ final class InvocationRecords {
     }
 
     ModelCallView modelCall(String runId, String id) {
+        var run = require(runId);
+        return view(requireModel(runId, id), run.view.status().terminal());
+    }
+
+    void addUsage(DurableUsage.Accumulator usage, String runId, String id, boolean terminal) {
         var call = requireModel(runId, id);
-        boolean lost =
-                call.status == ModelStatus.RUNNING && require(runId).view.status().terminal();
+        usage.model(view(call, terminal), call.collecting);
+    }
+
+    private ModelCallView view(ModelCall call, boolean terminal) {
+        boolean lost = call.status == ModelStatus.RUNNING && terminal;
         var requests =
                 call.requests.stream()
                         .map(
@@ -123,7 +149,7 @@ final class InvocationRecords {
         return new ModelCallView(
                 thread,
                 turn.id,
-                runId,
+                call.runId,
                 call.stepId,
                 call.id,
                 call.model,
@@ -166,6 +192,7 @@ final class InvocationRecords {
             call.id = id;
             call.model = data.required("model").asText();
             call.purpose = data.required("purpose").asText();
+            call.collecting = data.path("collecting").asBoolean();
             call.iteration = data.required("iteration").asInt();
             call.startedAt = data.required("startedAt").asLong();
             long index = ++run.modelCount;
@@ -335,6 +362,12 @@ final class InvocationRecords {
             owned(previous);
             return previous.view;
         }
+        var prepared = prepareRun("run_" + UUID.randomUUID(), requestId, now);
+        tx.put(receiptKey, DurableJson.value(prepared.runId()));
+        return prepared;
+    }
+
+    private RunView prepareRun(String id, String requestId, long now) {
         if (turn.cancel
                 || turn.status == TurnStatus.PAUSING
                 || turn.failedEpoch == turn.epoch
@@ -342,8 +375,9 @@ final class InvocationRecords {
             throw failure(DurableException.Code.CONFLICT, "Turn is stopping");
         if (turn.lastRunId != null && !require(turn.lastRunId).view.status().terminal())
             throw failure(DurableException.Code.CONFLICT, "Previous Run has not ended");
+        if (tx.get(runKey(id)) != null)
+            throw failure(DurableException.Code.CONFLICT, "Run identity has already been used");
         var run = new Invocation();
-        String id = "run_" + UUID.randomUUID();
         run.view =
                 new RunView(
                         thread,
@@ -362,7 +396,6 @@ final class InvocationRecords {
         turn.lastRunId = id;
         tx.put(runKey(id), DurableJson.value(run));
         tx.put(runOrder() + position(++turn.invocationCount), DurableJson.value(id));
-        tx.put(receiptKey, DurableJson.value(id));
         emitRun(run.view, "prepared");
         return run.view;
     }
@@ -378,7 +411,15 @@ final class InvocationRecords {
             List<EventInput> modelEvents,
             List<RunStepRef> effectPositions,
             long now) {
-        if (change != null && change.status() == RunStatus.RUNNING) changeRun(change, now);
+        if (change != null && change.status() == RunStatus.RUNNING) {
+            if (change.prepareOnStart()) {
+                String planned = HarnessContext.plannedRunId(thread, turn.id, turn.epoch);
+                if (!planned.equals(change.runId()))
+                    throw failure(DurableException.Code.FENCED, "Run belongs to a different claim");
+                prepareRun(planned, planned, now);
+            }
+            changeRun(change, now);
+        }
         for (var step : steps) changeStep(step, now);
         for (var event : modelEvents) modelEvent(event, steps);
         for (var position : effectPositions) validateEffectPosition(position, steps);

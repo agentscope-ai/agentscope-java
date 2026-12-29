@@ -85,9 +85,9 @@ public class HttpTransportConfig {
     /**
      * Get the response timeout for streaming requests.
      *
-     * <p>For {@link JdkHttpTransport} streaming requests, this bounds the time from request start
-     * until the first emitted SSE/NDJSON chunk. {@link OkHttpTransport} does not consume this
-     * option; it relies on OkHttp's {@link #getReadTimeout()} for stream reads.
+     * <p>{@link ReactorNettyHttpTransport} and {@link JdkHttpTransport} bound the time from request
+     * start until the first emitted SSE/NDJSON chunk. {@link OkHttpTransport} uses {@link
+     * #getReadTimeout()} for stream reads.
      *
      * @return the response timeout duration
      */
@@ -98,9 +98,9 @@ public class HttpTransportConfig {
     /**
      * Get the stream idle timeout.
      *
-     * <p>For {@link JdkHttpTransport} streaming requests, this bounds the maximum wait between two
-     * consecutive emitted SSE/NDJSON chunks. {@link OkHttpTransport} does not consume this option;
-     * it relies on OkHttp's {@link #getReadTimeout()} for stream reads.
+     * <p>{@link ReactorNettyHttpTransport} and {@link JdkHttpTransport} bound the maximum wait
+     * between consecutive emitted SSE/NDJSON chunks. {@link OkHttpTransport} uses {@link
+     * #getReadTimeout()} for stream reads.
      *
      * @return the stream idle timeout duration
      */
@@ -111,10 +111,9 @@ public class HttpTransportConfig {
     /**
      * Get the read timeout.
      *
-     * <p>{@link OkHttpTransport} applies this as OkHttp's read timeout for both standard and
-     * streaming requests. {@link JdkHttpTransport} applies this to non-streaming requests only; JDK
-     * streaming requests use {@link #getResponseTimeout()} and {@link #getStreamIdleTimeout()}
-     * instead.
+     * <p>{@link ReactorNettyHttpTransport} and {@link OkHttpTransport} apply this between network
+     * reads, including streaming requests. {@link JdkHttpTransport} uses it for standard requests
+     * and uses {@link #getResponseTimeout()} and {@link #getStreamIdleTimeout()} for streams.
      *
      * @return the read timeout duration
      */

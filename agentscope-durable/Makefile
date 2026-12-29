@@ -5,10 +5,10 @@ MVN := mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone
 empty :=
 space := $(empty) $(empty)
 ACCEPTANCE_MODULES := :agentscope-durable-runtime,:agentscope-durable-worker,\
- :agentscope-durable-adapter-harness-agentscope,:agentscope-extensions-durable-jdbc,\
- :agentscope-extensions-durable-http
+ :agentscope-durable-adapter-harness-agentscope,:agentscope-extensions-durable-jdbc
 ACCEPTANCE_TESTS := DurableProtocolTest,SessionStreamEventTest,DurableBackendTest,DurableUserApiTest,\
  PublicHttpUserApiTest,PublicHttpBoundaryTest,DurableHttpTest,DurableHttpRecoveryTest,\
+ HttpBackendContractTest,PostgresSessionSseTest,RemoteSubagentAdapterTest,\
  AgentScopeAdapterTest,ModelWorkerTest,ProcessRecoveryTest,QueuedModelRecoveryTest,\
  HarnessExternalToolProcessRecoveryTest,QueuedExecutorTest,WorkerRuntimeTest
 ROCKETMQ_TESTS := RocketMqExecutionTest,RocketMqLoopTest,RocketMqTurnSchedulerTest,RocketMqWakeupsTest

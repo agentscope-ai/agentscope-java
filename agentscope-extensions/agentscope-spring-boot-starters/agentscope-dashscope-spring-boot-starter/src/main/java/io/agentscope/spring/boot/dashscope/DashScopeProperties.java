@@ -28,7 +28,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *   dashscope:
  *     enabled: true
  *     api-key: ${DASHSCOPE_API_KEY}
- *     model-name: qwen-plus
+ *     model-name: qwen4-max
  *     # base-url: # optional
  *     stream: true
  *     enable-thinking: true
@@ -49,9 +49,9 @@ public class DashScopeProperties {
     private String apiKey;
 
     /**
-     * DashScope model name, for example {@code qwen-plus} or {@code qwen-max}.
+     * DashScope model name. Defaults to {@code qwen4-max}.
      */
-    private String modelName = "qwen-plus";
+    private String modelName = "qwen4-max";
 
     /**
      * Optional DashScope API base URL.

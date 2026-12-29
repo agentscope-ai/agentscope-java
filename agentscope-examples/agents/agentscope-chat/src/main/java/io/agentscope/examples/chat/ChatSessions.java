@@ -247,7 +247,7 @@ public final class ChatSessions implements AutoCloseable {
 
     public EventPage events(String sessionId, String cursor, int limit) {
         if (limit < 1 || limit > 256) throw new IllegalArgumentException("Limit must be 1–256");
-        return session(sessionId).events(cursor, limit);
+        return session(sessionId).listEvents(cursor, limit);
     }
 
     public RunPage runs(String sessionId, String turnId, String cursor, int limit) {

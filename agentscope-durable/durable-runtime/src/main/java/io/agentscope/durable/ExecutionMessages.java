@@ -17,7 +17,6 @@ package io.agentscope.durable;
 
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
-import io.agentscope.durable.DurableTypes.ExecutionState;
 import io.agentscope.durable.DurableTypes.OutputPage;
 import java.util.HashSet;
 import java.util.List;
@@ -29,8 +28,7 @@ public final class ExecutionMessages {
 
     public enum Kind {
         EXECUTE,
-        CANCEL,
-        QUERY
+        CANCEL
     }
 
     public record Command(
@@ -38,17 +36,7 @@ public final class ExecutionMessages {
             String commandId,
             String requestDigest,
             Kind kind,
-            ExecutionRequest request,
-            long afterSequence) {
-        public Command(
-                String version,
-                String commandId,
-                String requestDigest,
-                Kind kind,
-                ExecutionRequest request) {
-            this(version, commandId, requestDigest, kind, request, 0);
-        }
-    }
+            ExecutionRequest request) {}
 
     public record Event(
             String version,
@@ -56,8 +44,7 @@ public final class ExecutionMessages {
             String requestDigest,
             long sequence,
             ExecutionRequest request,
-            ExecutionResult result,
-            OutputPage output) {}
+            ExecutionResult result) {}
 
     /** One Hands dispatch envelope for the approved calls of a single action and route. */
     public record ExecuteBatch(String version, String batchId, List<ExecutionRequest> requests) {
@@ -93,26 +80,16 @@ public final class ExecutionMessages {
     }
 
     public static Command command(Kind kind, ExecutionRequest request) {
-        return command(kind, request, 0);
-    }
-
-    public static Command command(Kind kind, ExecutionRequest request, long afterSequence) {
         String digest = DurableJson.hash(request);
         return new Command(
                 DurableProtocol.VERSION,
-                DurableJson.hash(List.of(digest, kind, afterSequence)),
+                DurableJson.hash(List.of(digest, kind)),
                 digest,
                 kind,
-                request,
-                afterSequence);
+                request);
     }
 
     public static Event event(ExecutionRequest request, long sequence, ExecutionResult result) {
-        return event(request, sequence, result, null);
-    }
-
-    public static Event event(
-            ExecutionRequest request, long sequence, ExecutionResult result, OutputPage output) {
         String digest = DurableJson.hash(request);
         return new Event(
                 DurableProtocol.VERSION,
@@ -120,24 +97,19 @@ public final class ExecutionMessages {
                 digest,
                 sequence,
                 request,
-                result,
-                output);
+                result);
     }
 
     public static void validate(Command command) {
         DurableProtocol.validate("executionCommand", command);
-        var expected = command(command.kind(), command.request(), command.afterSequence());
-        if (!expected.equals(command)) invalid();
+        if (!command(command.kind(), command.request()).equals(command)) invalid();
     }
 
     public static void validate(Event event) {
         DurableProtocol.validate("executionEvent", event);
-        var expected = event(event.request(), event.sequence(), event.result(), event.output());
-        if (!expected.equals(event)
-                || (event.result() == null) == (event.output() == null)
-                || event.result() != null && event.result().state() == ExecutionState.NOT_FOUND)
+        var expected = event(event.request(), event.sequence(), event.result());
+        if (!expected.equals(event) || event.result() == null || !event.result().state().decision())
             invalid();
-        if (event.output() != null) validate(event.output());
     }
 
     public static void validate(OutputPage page) {

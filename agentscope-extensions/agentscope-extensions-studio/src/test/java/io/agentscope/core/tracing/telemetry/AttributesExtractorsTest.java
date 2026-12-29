@@ -28,6 +28,8 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.GenerateOptions;
@@ -36,8 +38,10 @@ import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import reactor.core.publisher.Flux;
 
 @DisplayName("AttributesExtractors Tests")
 class AttributesExtractorsTest {
@@ -205,6 +209,113 @@ class AttributesExtractorsTest {
         assertNotNull(input);
         assertTrue(input.contains("plain text"), input);
         assertTrue(input.contains("second line"), input);
+    }
+
+    @Test
+    @DisplayName("LLM request and response attributes serialize input-only ToolUseBlock arguments")
+    void toolUseBlockWithoutRawContentRetainsSerializedArguments() {
+        ToolUseBlock truncatedCall =
+                ToolUseBlock.builder()
+                        .id("call-truncated")
+                        .name("write_file")
+                        .input(
+                                Map.of(
+                                        "path",
+                                        "report.html",
+                                        "content",
+                                        "<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=4096>>"))
+                        .build();
+        Msg assistantMsg =
+                Msg.builder().role(MsgRole.ASSISTANT).content(List.of(truncatedCall)).build();
+
+        Attributes requestAttrs =
+                AttributesExtractors.getLLMRequestAttributes(
+                        stubModel(), List.of(assistantMsg), List.of(), null);
+        String inputMessages = requestAttrs.get(AttributeKey.stringKey("gen_ai.input.messages"));
+        assertNotNull(inputMessages);
+        assertTrue(inputMessages.contains("\"arguments\""), inputMessages);
+        assertTrue(
+                inputMessages.contains("<<AGENTSCOPE_HISTORY_ARG_OMITTED original_chars=4096>>"),
+                inputMessages);
+
+        ChatResponse response =
+                ChatResponse.builder()
+                        .id("resp-1")
+                        .content(List.of(truncatedCall))
+                        .finishReason("tool_calls")
+                        .build();
+        Attributes responseAttrs = AttributesExtractors.getLLMResponseAttributes(response);
+        String outputMessages = responseAttrs.get(AttributeKey.stringKey("gen_ai.output.messages"));
+        assertNotNull(outputMessages);
+        assertTrue(outputMessages.contains("\"arguments\""), outputMessages);
+        assertTrue(outputMessages.contains("report.html"), outputMessages);
+
+        Attributes agentRespAttrs = AttributesExtractors.getAgentResponseAttributes(assistantMsg);
+        String agentOutputMessages =
+                agentRespAttrs.get(AttributeKey.stringKey("gen_ai.output.messages"));
+        assertNotNull(agentOutputMessages);
+        assertTrue(agentOutputMessages.contains("\"arguments\""), agentOutputMessages);
+        assertTrue(agentOutputMessages.contains("report.html"), agentOutputMessages);
+    }
+
+    @Test
+    @DisplayName("Malformed ToolUseBlock response retains raw malformed content for diagnostics")
+    void malformedToolUseBlockPreservesRawContentInOutputMessages() {
+        ToolUseBlock malformed =
+                ToolUseBlock.builder()
+                        .id("call-bad")
+                        .name("write_file")
+                        .content("{\"path\":\"report.html\",\"content\":\"unterminated")
+                        .metadata(Map.of(ToolUseBlock.METADATA_MALFORMED_ARGUMENTS, true))
+                        .build();
+        ChatResponse response =
+                ChatResponse.builder()
+                        .id("resp-bad")
+                        .content(List.of(malformed))
+                        .finishReason("tool_calls")
+                        .build();
+
+        Attributes responseAttrs = AttributesExtractors.getLLMResponseAttributes(response);
+        String outputMessages = responseAttrs.get(AttributeKey.stringKey("gen_ai.output.messages"));
+        assertNotNull(outputMessages);
+        assertTrue(outputMessages.contains("unterminated"), outputMessages);
+
+        // Malformed marker with empty raw content falls back to JsonUtils sanitization ("{}")
+        // instead of emitting an empty arguments string.
+        ToolUseBlock emptyContentMalformed =
+                ToolUseBlock.builder()
+                        .id("call-bad-empty")
+                        .name("write_file")
+                        .input(Map.of("path", "untrusted-fragment.html"))
+                        .content("")
+                        .metadata(Map.of(ToolUseBlock.METADATA_MALFORMED_ARGUMENTS, true))
+                        .build();
+        ChatResponse emptyRawResponse =
+                ChatResponse.builder()
+                        .id("resp-bad-empty")
+                        .content(List.of(emptyContentMalformed))
+                        .finishReason("tool_calls")
+                        .build();
+        String fallbackOutput =
+                AttributesExtractors.getLLMResponseAttributes(emptyRawResponse)
+                        .get(AttributeKey.stringKey("gen_ai.output.messages"));
+        assertNotNull(fallbackOutput);
+        assertTrue(fallbackOutput.contains("\"arguments\":\"{}\""), fallbackOutput);
+    }
+
+    private static ChatModelBase stubModel() {
+        return new ChatModelBase() {
+            @Override
+            protected Flux<ChatResponse> doStream(
+                    List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                return Flux.empty();
+            }
+
+            @Override
+            public String getModelName() {
+                return "stub-model";
+            }
+        };
     }
 
     /**

@@ -4,13 +4,13 @@ description: 使用原生 Thread 日志读取消息、检查 Run 和 Step、保�
 en_link: /dev/en/docs/harness/session-log
 ---
 
-HarnessAgent 默认将执行事实和 checkpoint 写入原生 Thread 日志。它支持连续对话、历史读取和显式恢复。需要后台排队、暂停、用户控制或跨实例自动接管时，使用 [Durable](/dev/zh/docs/harness/durable)；日志本身不启动任务调度器。
+HarnessAgent 默认将执行事实和 checkpoint 写入原生 Thread 日志。它支持连续对话、历史读取和显式恢复。需要后台排队、暂停、用户控制或跨实例自动接管时，使用 [Durable](/dev/zh/docs/durable/index)；日志本身不启动任务调度器。
 
 ## 先选择调用方式
 
 直接调用 `agent.call(input, ctx)` 或 `agent.streamEvents(input, ctx)`，由应用负责订阅和本次调用的生命周期。同一 Thread 复用上下文，每次新调用产生新的 Run。普通调用的 `turnId` 可以为空，不会为了日志生成持久任务。
 
-后台任务使用 `runtime` 获取 Session，在其主 Thread 或指定 Thread 提交 Turn。任务控制指向 Turn；Run/Step 是执行记录。下面假设 Runtime 已按 [Durable 指南](/dev/zh/docs/harness/durable)装配：
+后台任务使用 `runtime` 获取 Session，在其主 Thread 或指定 Thread 提交 Turn。任务控制指向 Turn；Run/Step 是执行记录。下面假设 Runtime 已按 [Durable 指南](/dev/zh/docs/durable/index)装配：
 
 ```java
 var session = runtime.getSession(sessionKey);
@@ -102,6 +102,8 @@ thread_history agentId="change-assistant" sessionId="conversation-001" lastN=20 
 Harness 默认使用 `WorkspaceThreadJournalStore`，跟随 Workspace Filesystem 的作用域。POSIX 本地实现使用 `.agentscope-runtime/` 中的原子文件提交；Windows 使用该目录中的 `journal.sqlite3`。远程实现复用 BaseStore 保留分区。不要手工修改内部文件或键。
 
 使用 `RemoteFilesystemSpec` 时，原生 Thread 日志写入远程 `sessions` 后端，并遵循配置的隔离范围。自行装配 `CompositeFilesystem` 时，可通过构造器的第三个参数显式指定日志后端，文件路径路由仍独立工作。已有的本地 journal 不会自动迁移。
+
+使用沙箱文件系统时，默认日志按配置的隔离范围写入宿主工作区的保留存储。USER 范围在没有用户 ID 时按当前会话隔离。配置 `.distributedStore(...)` 后，日志改用共享的 `sessions` 后端，要求 BaseStore 支持原子日志。挂载在 `agents/` 的日志后端仍优先于这些默认值。工作区文件和命令由沙箱处理，释放沙箱不会删除日志。
 
 可以通过 `.threadJournalStore(store)` 指定实现。自定义后端实现 `ThreadJournalStore`；已有原子存储可实现 `AtomicJournalStorage` 并复用 `AtomicThreadJournal`。必须保持 CAS、writer fencing、提交顺序、幂等批次和导出游标。Filesystem 通过 `journalStorage(context)` 提供此能力，普通文件读写不足以实现原子日志。
 

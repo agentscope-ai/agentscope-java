@@ -28,6 +28,7 @@ import io.agentscope.core.journal.JournalEvent;
 import io.agentscope.core.journal.JournalException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -40,6 +41,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SqliteJournalStorageTest {
     @TempDir Path directory;
@@ -75,6 +78,134 @@ class SqliteJournalStorageTest {
         for (String path : List.of("a%/z", "ab/other", "a%/b"))
             assertTrue(storage.compareAndSet(path, 0, new byte[] {1}));
         assertEquals(List.of("a%/b", "a%/z"), storage.listPaths("a%/"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"UTF-8", "UTF-16le", "UTF-16be"})
+    void discoveryPreservesDirectoryPrefixesAcrossDatabaseEncodings(String encoding)
+            throws Exception {
+        try (var connection =
+                        DriverManager.getConnection(
+                                "jdbc:sqlite:" + directory.resolve("journal.sqlite3"));
+                var statement = connection.createStatement()) {
+            statement.execute("PRAGMA encoding='" + encoding + "'");
+            statement.executeUpdate(
+                    "CREATE TABLE session_objects (path TEXT PRIMARY KEY, version INTEGER NOT NULL"
+                            + " CHECK(version > 0), payload BLOB NOT NULL)");
+        }
+        var storage = new SqliteJournalStorage(directory);
+        for (String path :
+                List.of(
+                        "a/",
+                        "a/z",
+                        "a/a",
+                        "a/\0x",
+                        "a.",
+                        "a0",
+                        "aį",
+                        "a%/z",
+                        "a%/b",
+                        "ab/other",
+                        "a_/z",
+                        "a_/b",
+                        "ax/other",
+                        "a!/x",
+                        "a\\/x",
+                        "中文/😀/z",
+                        "中文/😀/b",
+                        "中文/😀0",
+                        "\uD7FF/x",
+                        "\uE000/x",
+                        "\uFFFF/x",
+                        "\uDBFF\uDFFF/x")) {
+            assertTrue(storage.compareAndSet(path, 0, new byte[] {1}));
+        }
+
+        assertEquals(List.of("a/", "a/\0x", "a/a", "a/z"), storage.listPaths("a/"));
+        assertEquals(List.of("a%/b", "a%/z"), storage.listPaths("a%/"));
+        assertEquals(List.of("a_/b", "a_/z"), storage.listPaths("a_/"));
+        assertEquals(List.of("a!/x"), storage.listPaths("a!/"));
+        assertEquals(List.of("a\\/x"), storage.listPaths("a\\/"));
+        assertEquals(List.of("中文/😀/b", "中文/😀/z"), storage.listPaths("中文/😀/"));
+        for (String prefix : List.of("\uD7FF/", "\uE000/")) {
+            assertEquals(List.of(prefix + "x"), storage.listPaths(prefix));
+        }
+        // SQLite can replace noncharacters when converting UTF-16 results to UTF-8. Preserve
+        // what the original query returns rather than assuming the inserted spelling survives.
+        try (var connection =
+                        DriverManager.getConnection(
+                                "jdbc:sqlite:" + directory.resolve("journal.sqlite3"));
+                var statement =
+                        connection.prepareStatement(
+                                "SELECT path FROM session_objects WHERE substr(path, 1, length(?))"
+                                        + " = ? ORDER BY path")) {
+            for (String prefix : List.of("\uFFFF/", "\uDBFF\uDFFF/")) {
+                statement.setString(1, prefix);
+                statement.setString(2, prefix);
+                var expected = new ArrayList<String>();
+                try (var result = statement.executeQuery()) {
+                    while (result.next()) expected.add(result.getString(1));
+                }
+                assertEquals(expected, storage.listPaths(prefix));
+            }
+        }
+        assertTrue(storage.listPaths("missing/").isEmpty());
+    }
+
+    @Test
+    void discoveryRetainsEmptyNonDirectoryAndNulPrefixBehavior() {
+        var storage = new SqliteJournalStorage(directory);
+        var paths = List.of("", "a", "alpha", "alphabet", "literal%/x", "literal_/x", "a\0/x");
+        for (String path : paths) assertTrue(storage.compareAndSet(path, 0, new byte[] {1}));
+
+        assertEquals(paths.stream().sorted().toList(), storage.listPaths(""));
+        assertEquals(List.of("alpha", "alphabet"), storage.listPaths("alph"));
+        assertEquals(List.of("literal%/x"), storage.listPaths("literal%"));
+        assertEquals(List.of("literal_/x"), storage.listPaths("literal_"));
+        assertTrue(storage.listPaths("a\0/").isEmpty());
+        assertTrue(storage.listPaths(null).isEmpty());
+    }
+
+    @Test
+    void discoveryKeepsSqliteOrderingForSupplementaryCharacters() {
+        var storage = new SqliteJournalStorage(directory);
+        var paths = List.of("u/\uE000", "u/\uFFFF", "u/\uD800\uDC00", "u/\uDBFF\uDFFF");
+        for (String path : paths) assertTrue(storage.compareAndSet(path, 0, new byte[] {1}));
+
+        assertEquals(paths, storage.listPaths("u/"));
+    }
+
+    @Test
+    void discoveryOnlyReturnsTargetThreadCommitsInASharedDatabase() throws Exception {
+        var storage = new SqliteJournalStorage(directory);
+        var key = new ThreadKey("user", "agent", "session", "thread");
+        String prefix = key.storagePath() + "/commits/";
+        var expected = List.of(prefix + "a.json", prefix + "z.json");
+        for (String path : expected) assertTrue(storage.compareAndSet(path, 0, new byte[] {1}));
+        assertTrue(storage.compareAndSet(key.storagePath() + "/head.json", 0, new byte[] {1}));
+        assertTrue(storage.compareAndSet(key.storagePath() + "/blobs/a", 0, new byte[] {1}));
+
+        try (var connection =
+                        DriverManager.getConnection(
+                                "jdbc:sqlite:" + directory.resolve("journal.sqlite3"));
+                var statement =
+                        connection.prepareStatement(
+                                "INSERT INTO session_objects VALUES (?, 1, ?)")) {
+            connection.setAutoCommit(false);
+            for (int thread = 0; thread < 32; thread++) {
+                String other =
+                        new ThreadKey("user", "agent", "session", "thread-" + thread).storagePath();
+                for (int commit = 0; commit < 32; commit++) {
+                    statement.setString(1, other + "/commits/" + commit + ".json");
+                    statement.setBytes(2, new byte[] {1});
+                    statement.addBatch();
+                }
+            }
+            statement.executeBatch();
+            connection.commit();
+        }
+
+        assertEquals(expected, new SqliteJournalStorage(directory).listPaths(prefix));
     }
 
     @Test

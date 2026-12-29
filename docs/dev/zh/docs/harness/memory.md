@@ -61,9 +61,15 @@ Flush（路径 1）会在以下三个时机被触发：
 
 这三处用的是 **同一份** `flushPrompt`，定制后三处行为一致。
 
+通过 `HarnessAgent.builder().memory(MemoryConfig.builder().flushPrompt(...).build())` 设置。
+无论使用 `call()` 还是 `streamEvents()`，达到阈值触发压缩和上下文溢出恢复时的预提取都会使用这份提示词。
+未设置时使用 `MemoryFlushManager.DEFAULT_FLUSH_PROMPT`；该配置不改变压缩摘要的提示词。
+
 每轮结束后的长期记忆 Flush 在后台执行；压缩前 Flush 属于压缩步骤。原生 Thread 日志 在执行边界提交，不能把它当作异步日志副本：关键事实提交失败会阻止继续执行。
 
 Flush 只在完整的提炼流正常结束后追加提取的文字。明确因输出上限终止（如 `length`）、包含工具块的输出（即使混有文字）、空输出、`NO_REPLY`、模型异常和取消都不会把部分文字追加到日流水账。旧 provider 未报告 finish reason 时仍兼容接受。若有用事实未被保存，应从对话历史取回，并显式保存已确认的事实，不要把部分提炼结果当成持久记忆。
+
+作为去重上下文回放给 Flush 的 `MEMORY.md` 只取开头、当日流水账只取结尾，各不超过 32,000 字符，被裁掉的部分在提示词中以省略标记说明，并记一条 WARN 日志。`MEMORY.md` 本应受 consolidation 的体积约束，但 `memory_save` 直接追加的内容不受该约束；若回放不设上限，文件一旦超过模型输入窗口，Flush 与 consolidation 会一起持续失败，`MEMORY.md` 也就再无法收缩。
 
 <span id="开启压缩" />
 
@@ -88,13 +94,20 @@ HarnessAgent agent = HarnessAgent.builder()
 
 | 参数 | 默认 | 含义 |
 |------|------|------|
-| `triggerMessages` | `50` | 按条数触发（`0` 表示关闭） |
-| `triggerTokens` | `0` | 按 token 估算触发（`0` 表示动态计算，依据最终模型请求为对话历史留下的预算） |
+| `triggerMessages` | `0` | 按条数触发（`0` 表示关闭；默认纯按 token 水印触发） |
+| `triggerTokens` | `0` | 正数指定历史 token 触发阈值，`0` 使用按整份输入计算的动态水位 |
+| `triggerRatio` | `0.80` | 当 `triggerTokens` 为 `0` 时，按模型窗口或更低的输入上限计算（范围 `(0, 1]`） |
+| `reserved` | `20_000` | 独立调用压缩器时，先从已知模型窗口扣除此值，再按比例计算水位和尾部。若预留量达到或超过窗口大小，则以半个窗口作为预算。Harness 构建完整请求时单独计算输出预留和安全余量。 |
 | `keepMessages` | `20` | 保留尾部条数 |
-| `keepTokens` | `-1` | `-1` 表示动态计算（基于最终模型请求的对话剩余预算）；`0` 表示使用 `keepMessages`；`>0` 表示固定 token 预算并覆盖 `keepMessages` |
+| `keepTokens` | `-1` | `-1` 按比例保留尾部，`0` 使用 `keepMessages`，正数指定固定 token 目标 |
+| `keepTokensRatio` | `0.10` | 按模型窗口或更低的输入上限计算尾部，仍受可用空间和显式上下限约束 |
 | `flushBeforeCompact` | `true` | 压缩前先把新事实写入日流水账（路径 2） |
 | `summaryPrompt` | 见 `DEFAULT_SUMMARY_PROMPT` | 路径 3 的摘要 prompt（必须含 `{messages}` 占位符） |
 | `model` | `null`（使用 agent 主模型） | 压缩摘要使用的独立模型 |
+
+按十进制比例计算后舍去不足一个 token 的部分。例如，预算为 100 个 token、触发比例为 0.58 时，扣除固定输入之前的阈值为 58 个 token。
+
+对于超大窗口，可用 `builder.contextPolicy(ContextPolicy.fromMap(Map.of("maxInputTokens", 128_000)))` 给整份模型输入设估算 token 硬上限。`.triggerTokens(100_000)` 则将压缩触发点设为固定的对话大小。累计工具结果裁剪默认关闭，可用 `.prune(CompactionConfig.PruneConfig.defaults())` 显式开启。
 
 **上下文溢出自动恢复**：模型返回 `context_length_exceeded` 等错误时，只要没有禁用压缩，框架就会尝试强制压缩。默认的 原生日志 执行模式会在本次执行内重试当前推理一次，无需手工调用 `.compaction(...)` 开启；如果仍然溢出，错误会返回调用方。
 
@@ -107,7 +120,6 @@ CompactionConfig.builder()
     .triggerMessages(80)
     .truncateArgs(CompactionConfig.TruncateArgsConfig.builder()
         .maxArgLength(2000)
-        .truncationText("... [truncated] ...")
         .build())
     .build();
 ```
@@ -297,6 +309,8 @@ Memory 的记录边界为一行，Session 的记录边界为一条 entry，不�
 进入维护流程不一定会调用模型：如果自上次成功合并以来没有新增日流水账内容，consolidation 会跳过 LLM 请求。`FlushTrigger.never()` 不会关闭这条维护路径。
 
 Consolidation 仍要求结果完整、非空、仅含文字，并在配置的记忆正文预算内，才会替换 `MEMORY.md`。写入后还需回读确认，才会推进标记已处理台账的 watermark。若确认失败，正文可能已经写入，但 watermark 不变，下一次维护会重试这些台账。不能仅凭一次写入尝试就认定合并已完成。
+
+Consolidation 的输入同样有上限。当前 `MEMORY.md` 只取开头 60,000 字符（上限不低于其正文目标，正常体积的文件不会被裁）。新增台账按最旧优先合并，每次最多 60,000 字符；单条超过上限的条目只合并其开头。若上限截断了本批，watermark 保持不动，状态记录每个台账已读到的位置，后续维护从这些位置继续合并剩余条目——包括期间追加到任意台账的新内容——然后才推进 watermark。没有条目会被跳过，只是推迟到后续轮次。
 
 所有阈值都可以通过 `.memory(MemoryConfig.builder()...)` 调，绝大多数项目不需要碰。
 

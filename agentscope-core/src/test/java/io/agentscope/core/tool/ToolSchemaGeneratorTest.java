@@ -23,11 +23,17 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.util.JsonUtils;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -234,5 +240,123 @@ class ToolSchemaGeneratorTest {
         assertEquals(false, itemsObj.get("additionalProperties"));
         // And deeply nested objects should also get it
         assertEquals(false, nestedProp.get("additionalProperties"));
+    }
+
+    public static class ZetaDetail {
+        private String label;
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(String label) {
+            this.label = label;
+        }
+    }
+
+    public static class ZetaEnvelope {
+        private List<ZetaDetail> primaryItems;
+        private List<ZetaDetail> secondaryItems;
+
+        public List<ZetaDetail> getPrimaryItems() {
+            return primaryItems;
+        }
+
+        public void setPrimaryItems(List<ZetaDetail> primaryItems) {
+            this.primaryItems = primaryItems;
+        }
+
+        public List<ZetaDetail> getSecondaryItems() {
+            return secondaryItems;
+        }
+
+        public void setSecondaryItems(List<ZetaDetail> secondaryItems) {
+            this.secondaryItems = secondaryItems;
+        }
+    }
+
+    public static class AlphaDetail {
+        private String code;
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(String code) {
+            this.code = code;
+        }
+    }
+
+    public static class AlphaEnvelope {
+        private List<AlphaDetail> primaryItems;
+        private List<AlphaDetail> secondaryItems;
+
+        public List<AlphaDetail> getPrimaryItems() {
+            return primaryItems;
+        }
+
+        public void setPrimaryItems(List<AlphaDetail> primaryItems) {
+            this.primaryItems = primaryItems;
+        }
+
+        public List<AlphaDetail> getSecondaryItems() {
+            return secondaryItems;
+        }
+
+        public void setSecondaryItems(List<AlphaDetail> secondaryItems) {
+            this.secondaryItems = secondaryItems;
+        }
+    }
+
+    static class OrderedToolFixture {
+        @Tool(name = "ordered", description = "Tool with non-alphabetical parameters")
+        public String execute(
+                @ToolParam(name = "zeta", description = "zeta param", required = true)
+                        ZetaEnvelope zeta,
+                @ToolParam(name = "alpha", description = "alpha param", required = true)
+                        AlphaEnvelope alpha,
+                @ToolParam(name = "mid", description = "mid param", required = false) String mid) {
+            return "ok";
+        }
+    }
+
+    @Test
+    @DisplayName("Should produce deterministic key order for top-level, properties, and $defs")
+    void testGenerateParameterSchemaDeterministicKeyOrder() throws Exception {
+        Method method =
+                OrderedToolFixture.class.getDeclaredMethod(
+                        "execute", ZetaEnvelope.class, AlphaEnvelope.class, String.class);
+
+        Map<String, Object> generated = generator.generateParameterSchema(method, Set.of());
+        String generatedJson = JsonUtils.getJsonCodec().toJson(generated);
+
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode generatedRoot = mapper.readTree(generatedJson);
+
+        List<String> topLevelKeys = new ArrayList<>();
+        generatedRoot.fieldNames().forEachRemaining(topLevelKeys::add);
+        assertEquals(List.of("type", "properties", "required", "$defs"), topLevelKeys);
+
+        List<String> propertyKeys = new ArrayList<>();
+        generatedRoot.get("properties").fieldNames().forEachRemaining(propertyKeys::add);
+        assertEquals(List.of("zeta", "alpha", "mid"), propertyKeys);
+
+        List<String> requiredList = new ArrayList<>();
+        generatedRoot.get("required").forEach(node -> requiredList.add(node.asText()));
+        assertEquals(List.of("zeta", "alpha"), requiredList);
+
+        List<String> defsKeys = new ArrayList<>();
+        generatedRoot.get("$defs").fieldNames().forEachRemaining(defsKeys::add);
+        assertEquals(List.of("AlphaDetail", "ZetaDetail"), defsKeys);
+
+        // Ensure ToolSchema retains the exact same deterministic key ordering
+        ToolSchema toolSchema =
+                ToolSchema.builder()
+                        .name("ordered")
+                        .description("desc")
+                        .parameters(generated)
+                        .build();
+        String toolSchemaParamsJson = JsonUtils.getJsonCodec().toJson(toolSchema.getParameters());
+        assertEquals(generatedJson, toolSchemaParamsJson);
     }
 }

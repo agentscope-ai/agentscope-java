@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" viewBox="0 0 1072 686" width="1072" height="686" role="img" aria-labelledby="title desc">
+  <title id="title">Turn 故障恢复架构</title>
+  <desc id="desc">客户端通过 API 提交并观察 Turn。API 通过 MQ 派发 Turn。Brain 调用模型、接收 Turn 和工具结果，通过 MQ 发送恢复派发与工具命令。Hands 通过 MQ 接收命令、返回输出和结果，并调用外部工具。三个服务使用持久存储，Brain 通过 Redis 向 API 提供实时预览。</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; fill: #132d49; }
+      .canvas { fill: #fff; stroke: #d1dce4; }
+      .heading { font-size: 35px; font-weight: 700; }
+      .endpoint { fill: #f6f8fa; stroke: #c9d4dd; }
+      .endpoint-title { font-size: 21px; font-weight: 600; }
+      .icon { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+      .slate { color: #435e72; }
+      .blue { color: #286494; }
+      .white { color: #fff; }
+      .teal { color: #197069; }
+      .service-group { fill: #eef5fa; stroke: #c9dce9; }
+      .group-label { font-size: 15px; font-weight: 650; fill: #3d6481; }
+      .service { fill: #fff; stroke: #aac7db; stroke-width: 1.4; }
+      .service-icon-bg { fill: #e3f0fa; }
+      .service-title { font-size: 25px; font-weight: 700; }
+      .role { font-size: 16px; fill: #3e5a70; }
+      .edge-label, .port { font-size: 16px; font-weight: 550; }
+      .edge-label { fill: #41576a; }
+      .port { fill: #264e70; }
+      .wire, .bus-wire, .state-wire, .live-wire { fill: none; stroke-width: 2; }
+      .wire { stroke: #5c7283; }
+      .bus-wire { stroke: #366486; }
+      .state-wire { stroke: #52687b; }
+      .live-wire { stroke: #24786f; }
+      .bus { fill: #244766; }
+      .bus-title { fill: #fff; font-weight: 700; font-size: 28px; }
+      .bus-label { fill: #f1f6fb; font-size: 19px; }
+      .state-panel { fill: #f5f7fa; stroke: #cbd6e0; }
+      .live-panel { fill: #edf7f4; stroke: #bcdad3; }
+      .panel-title { font-size: 22px; font-weight: 650; }
+      .chip { fill: #fff; stroke: #bdcdd8; }
+      .chip-label { font-size: 18px; font-weight: 600; }
+      .redis { fill: #d8eee7; stroke: #8fbfb3; }
+      .read, .feed { font-size: 15px; font-weight: 550; text-anchor: middle; }
+      .read { fill: #41586c; }
+      .feed { fill: #246a61; }
+      .note { font-size: 16px; fill: #365466; }
+    </style>
+    <marker id="wire-tip" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L9 5 L0 10 Z" fill="#5c7283"/></marker>
+    <marker id="bus-wire-tip" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L9 5 L0 10 Z" fill="#366486"/></marker>
+    <marker id="state-wire-tip" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L9 5 L0 10 Z" fill="#52687b"/></marker>
+    <marker id="live-wire-tip" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L9 5 L0 10 Z" fill="#24786f"/></marker>
+  </defs>
+
+  <rect x="1" y="1" width="1070" height="684" rx="18" class="canvas"/>
+  <text x="48" y="54" class="heading">Turn 故障恢复架构</text>
+
+  <g>
+    <rect x="48" y="82" width="288" height="54" rx="12" class="endpoint"/>
+    <g transform="translate(66 96)" class="icon slate"><rect x="2" y="3" width="22" height="16" rx="2"/><path d="M9 23h8m-4-4v4"/></g>
+    <text x="106" y="116" class="endpoint-title">客户端</text>
+  </g>
+  <g>
+    <rect x="392" y="82" width="288" height="54" rx="12" class="endpoint"/>
+    <g transform="translate(410 96)" class="icon slate"><path d="m13 2 10 5.5v11L13 24 3 18.5v-11zM3 7.5l10 5.8 10-5.8M13 13.3V24"/></g>
+    <text x="450" y="116" class="endpoint-title">模型服务</text>
+  </g>
+  <g>
+    <rect x="736" y="82" width="288" height="54" rx="12" class="endpoint"/>
+    <g transform="translate(754 96)" class="icon slate"><rect x="1" y="3" width="24" height="20" rx="3"/><path d="m6 9 4 4-4 4m7 0h6"/></g>
+    <text x="794" y="116" class="endpoint-title">工具服务 / Sandbox</text>
+  </g>
+
+  <rect x="28" y="187" width="1016" height="134" rx="15" class="service-group"/>
+  <text x="47" y="214" class="group-label">独立部署的服务</text>
+  <path d="M304 140 L304 225" class="wire" marker-start="url(#wire-tip)" marker-end="url(#wire-tip)"/>
+  <text x="289" y="170" class="edge-label" text-anchor="end">提交、查询与订阅</text>
+  <path d="M648 140 L648 225" class="wire" marker-start="url(#wire-tip)" marker-end="url(#wire-tip)"/>
+  <text x="633" y="170" class="edge-label" text-anchor="end">推理请求与回复</text>
+  <path d="M992 140 L992 225" class="wire" marker-start="url(#wire-tip)" marker-end="url(#wire-tip)"/>
+  <text x="977" y="170" class="edge-label" text-anchor="end">执行、查证与结果</text>
+  <g>
+    <rect x="48" y="229" width="288" height="76" rx="12" class="service"/>
+    <rect x="62" y="247" width="40" height="40" rx="9" class="service-icon-bg"/>
+    <g transform="translate(69 254)" class="icon blue"><path d="M3 6h14m-4-4 4 4-4 4m10 10H9m4-4-4 4 4 4"/></g>
+    <text x="115" y="259" class="service-title">API</text>
+    <text x="115" y="285" class="role">受理请求与查询状态</text>
+  </g>
+  <g>
+    <rect x="392" y="229" width="288" height="76" rx="12" class="service"/>
+    <rect x="406" y="247" width="40" height="40" rx="9" class="service-icon-bg"/>
+    <g transform="translate(413 254)" class="icon blue"><path d="M5 8h12a4 4 0 0 1 4 4v1m-16 5h12m-5-4 5 4-5 4"/><circle cx="5" cy="8" r="2.6"/><path d="M21 16v1"/></g>
+    <text x="459" y="259" class="service-title">Brain</text>
+    <text x="459" y="285" class="role">模型推理与 Turn 接管</text>
+  </g>
+  <g>
+    <rect x="736" y="229" width="288" height="76" rx="12" class="service"/>
+    <rect x="750" y="247" width="40" height="40" rx="9" class="service-icon-bg"/>
+    <g transform="translate(757 254)" class="icon blue"><path d="m2 9 6-5 6 5-6 5zm10 8 6-5 6 5-6 5z"/><path d="m12 8 5 4M7 14l4 3"/></g>
+    <text x="803" y="259" class="service-title">Hands</text>
+    <text x="803" y="285" class="role">工具执行与接管</text>
+  </g>
+
+  <path d="M110 306 L110 393" class="bus-wire" marker-end="url(#bus-wire-tip)"/>
+  <text x="124" y="357" class="port">Turn 派发</text>
+  <path d="M404 396 L404 309" class="bus-wire" marker-end="url(#bus-wire-tip)"/>
+  <text x="418" y="347" class="port">Turn 派发</text>
+  <text x="418" y="370" class="port">工具结果</text>
+  <path d="M554 306 L554 393" class="bus-wire" marker-end="url(#bus-wire-tip)"/>
+  <text x="568" y="347" class="port">恢复派发</text>
+  <text x="568" y="370" class="port">执行 / 取消</text>
+  <path d="M748 396 L748 309" class="bus-wire" marker-end="url(#bus-wire-tip)"/>
+  <text x="762" y="357" class="port">执行 / 取消</text>
+  <path d="M905 306 L905 393" class="bus-wire" marker-end="url(#bus-wire-tip)"/>
+  <text x="919" y="347" class="port">工具输出</text>
+  <text x="919" y="370" class="port">执行结果</text>
+  <rect x="48" y="397" width="976" height="59" rx="12" class="bus"/>
+  <g transform="translate(69 414)" class="icon white"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="m3 6 9 6 9-6m-15 15h18V9"/></g>
+  <text x="111" y="436" class="bus-title">MQ</text>
+  <path d="M185 411v31" stroke="#66859e"/>
+  <text x="204" y="434" class="bus-label">发送确认后，由 MQ 投递和重投</text>
+
+  <g>
+    <rect x="28" y="482" width="548" height="177" rx="14" class="state-panel"/>
+    <g transform="translate(48 501)" class="icon slate"><ellipse cx="13" cy="6" rx="9" ry="3.8"/><path d="M4 6v13c0 2.1 4 3.8 9 3.8s9-1.7 9-3.8V6m-18 6.4c0 2.1 4 3.8 9 3.8s9-1.7 9-3.8"/></g>
+    <text x="85" y="523" class="panel-title">持久状态</text>
+    <rect x="49" y="558" width="193" height="42" rx="8" class="chip"/>
+  <text x="145.5" y="585" class="chip-label" text-anchor="middle">API · Brain · Hands</text>
+    <path d="M247 579 L395 579" class="state-wire" marker-start="url(#state-wire-tip)" marker-end="url(#state-wire-tip)"/>
+    <text x="321" y="570" class="read">进度与结果</text>
+    <rect x="400" y="558" width="153" height="42" rx="8" class="chip"/>
+  <text x="476.5" y="585" class="chip-label" text-anchor="middle">PostgreSQL</text>
+    <text x="49" y="633" class="note">可选对象存储保存大结果和恢复数据。</text>
+  </g>
+  <g>
+    <rect x="594" y="482" width="450" height="177" rx="14" class="live-panel"/>
+    <g transform="translate(614 501)" class="icon teal"><path d="M2 14h5l3-8 5 15 3-10 2 3h4"/></g>
+    <text x="652" y="523" class="panel-title">实时预览</text>
+    <rect x="615" y="558" width="77" height="42" rx="8" class="chip"/>
+  <text x="653.5" y="585" class="chip-label" text-anchor="middle">Brain</text>
+    <path d="M692 579 L780 579" class="live-wire" marker-end="url(#live-wire-tip)"/>
+    <text x="735" y="569" class="feed">发布</text>
+    <rect x="783" y="558" width="83" height="42" rx="8" class="redis"/>
+  <text x="824.5" y="585" class="chip-label" text-anchor="middle">Redis</text>
+    <path d="M866 579 L947 579" class="live-wire" marker-end="url(#live-wire-tip)"/>
+    <text x="906" y="569" class="feed">推送</text>
+    <rect x="950" y="558" width="71" height="42" rx="8" class="chip"/>
+  <text x="985.5" y="585" class="chip-label" text-anchor="middle">API</text>
+    <text x="615" y="633" class="note">实时片段可丢失，最终回复可从持久状态读取。</text>
+  </g>
+</svg>

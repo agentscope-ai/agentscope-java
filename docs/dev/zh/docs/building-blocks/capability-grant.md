@@ -1,58 +1,96 @@
 ---
 title: Capability Grant (能力裁剪)
-description: 按用户/请求的实际权限，把 agent 无权的能力彻底切除
+description: 在请求入口传入用户获准使用的工具和技能，或由 Agent 在调用开始时查询授权。
 en_link: /dev/en/docs/building-blocks/capability-grant
 ---
 
 ## 概述
 
-一句话定位：**SkillFilter 决定这个 agent 设计上有什么；grant 决定这个用户被授权用什么。有效能力 = 两者之交。**
+一个订单客服 Agent 注册了两个工具：查单工具 `lookup_order` 和退款工具 `issue_refund`。客服只能查单，主管还可以退款，两类用户共用同一套 Agent 配置。**Capability Grant（能力授权）**让客服的模型只看到查单工具。即使模型按名字发起退款调用，工具执行器也会拒绝执行。
 
-为什么需要 grant：企业部署里，同一个 agent 面向大量权限不同的用户（多租户、多角色）。grant 层按用户的实际权限，把无权的能力**彻底切除**——被切除的能力对模型**不存在**：不进 tool schema、不可枚举、不可被 `reset_equipped_tools` 激活、不可被 `load_skill_through_path` 加载、不可执行。Harness 的技能链路（`HarnessSkillMiddleware` 的提示词与技能目录、harness 版 `load_skill_through_path`）同样受授权面约束。暂存缓存同样收口：沙箱 workspace projection 只投影本次已获授技能的 `.skills-cache` 子树——早前更宽授权暂存的残留文件仍在磁盘（由宽限期 GC 负责清理），但不再进入本次调用的沙箱；已进入复用或快照恢复工作区的残留文件，也会在授权收窄后的下一次调用中被撤销。
+`CapabilitySurface` 是一次调用的授权清单，创建后不可变，可以按技能、工具组或单个工具授权。应用根据已认证的用户身份确定清单，Agent 在生成工具描述、准备技能目录、激活能力和执行工具时使用它。至于用户能查哪一笔订单，仍由订单服务校验。
 
-它与其他既有层正交，各层只回答一个问题：
-
-| 层                              | 关系                                                                               |
-| ------------------------------- | ---------------------------------------------------------------------------------- |
-| **grant（本页）**               | 设置了白名单则只放行白名单内能力；未配置 resolver 或 resolver 返回 null 时为 ALLOW_ALL（不裁剪） |
-| SkillFilter / 动态可见性（`skillFilter(...)`、RuntimeContext overlay、`filterVisible`） | 配置意图层：决定 agent 设计上展示哪些技能；运行时 overlay 可放宽也可收紧（灰度、临时启停是合法用途）。grant 排在其后执行，最终可见技能 = SkillFilter ∩ grant——overlay 抬不高授权面 |
-| activation（`activatedGroups`） | 会话级软开关，决定已存在的能力「当前是否激活」；与 grant 独立叠加                  |
-| Permission system               | 执行期审批（ALLOW / DENY / ASK）；grant 是事前切除，两者互补                       |
-| 外部工具（`ToolRequestConfig`） | 由调用方经请求传入、外部工具在客户端执行无服务端安全问题、调用方自控，不在裁剪范围 |
-
-一句话组合链：一个能力要真正执行，须依次通过——配置意图（SkillFilter）→ 用户授权（grant）→ 当前激活（activation）→ 本次 Permission 审批。各层只回答一个问题，交集生效，不存在同一问题两处配置。
+| 订单客服的需求 | 需要的配置 |
+| --- | --- |
+| 客服能查单，主管还可退款，退款无需额外确认。 | 只配 Grant，传入授权清单或配置 `capabilityResolver`。 |
+| 所有人都能查单和退款，但每笔退款执行前都要确认。 | 只配 Permission，在 `permissionContext` 中设置退款确认规则。 |
+| 只有主管能退款，而且每笔退款执行前都要确认。 | 同时配置角色授权和退款确认规则。 |
 
 ## 快速接入
 
-只需两件事：实现 `CapabilityResolver`，注册到 agent。
+授权信息在哪里取得，就从哪里提供清单。下面两种方式使用同一组订单工具。示例中的 `CapabilitySurface`、`CapabilityResolver` 和 `RuntimeContext` 均来自 `io.agentscope.core.agent` 包。
+
+### 在请求入口传入 CapabilitySurface
+
+如果服务端在处理请求时已经完成身份认证并取得权限，可以直接传入授权清单。下面的 `userId` 和 `grantedToolNames` 都取自服务端的鉴权结果。普通客服的工具集合是 `Set.of("lookup_order")`，主管的是 `Set.of("lookup_order", "issue_refund")`。示例按工具名授权，因此构造函数前两个参数（技能和工具组）均为空集合。
 
 ```java
-CapabilityResolver resolver = (ctx, agent) -> {
-    String userId = ctx.getUserId();
-    // 粒度自选：按 (userId, agentId) 做 per-agent 差异，
-    // 或忽略 agentId 按用户出一份数据（框架一视同仁）
-    return new CapabilitySurface(
-            authzService.allowedSkills(userId),      // 允许的 skill 名；null = 未设置
-            authzService.allowedToolGroups(userId),  // 允许的 ToolGroup 名；null = 未设置
-            authzService.allowedTools(userId));      // 允许的工具名；null = 未设置
-};
+Mono<Msg> answer(ReActAgent.Builder supportBuilder, String userId, String sessionId,
+                 Set<String> grantedToolNames, String question) {
+    CapabilitySurface surface = new CapabilitySurface(Set.of(), Set.of(), grantedToolNames);
+    RuntimeContext ctx = RuntimeContext.builder()
+            .userId(userId)
+            .sessionId(sessionId)
+            .put(CapabilitySurface.class, surface)
+            .build();
 
-ReActAgent agent = ReActAgent.builder()
-        .name("enterprise-agent").model(model)
-        .toolkit(toolkit)
-        .skillRepositories(repos)       // 多租户用动态路径；勿用静态 skillBox()（见下文）
-        .capabilityResolver(resolver)   // 框架在每次 call 入口调用
-        .build();
+    return Mono.using(supportBuilder::build, agent -> agent.call(question, ctx), ReActAgent::close);
+}
 ```
 
-运行规则：
+为 `supportBuilder` 配好模型和工具集，保持 resolver 未设置。每个请求创建独立的上下文，这样不同用户的授权清单各自生效。
 
-- **何时解析**：每次 `call()` 入口、服务端、恰好一次；resolver 返回 `null` 等同不裁剪。
-- **生命周期**：解析结果随 `RuntimeContext` 走完整条调用链，请求内冻结、不持久化。
-- **子代理**：未自配 resolver 的子 agent 直接复用父授权面，零重算。
-- **Harness**：`HarnessAgent.builder().capabilityResolver(...)` 同样支持；解析发生在沙箱 acquire 与技能暂存之前，暂存清单、提示词目录与各道门看到同一份授权面。
-- **缓存**：resolver 每次调用入口都会执行；后端是 DB / RPC 等高成本查询时，可按业务需要自行加缓存（如按 `userId` + TTL），并接受相应的权限变更生效延迟，框架不代管。
-- **超集安全**：surface 内容可超出 agent 的实际能力范围——本 agent 没有的名字不会被任何读点命中。
+### 同时配置角色授权与退款确认
+
+通过 `CapabilityResolver` 在每次调用时查询已认证用户的角色。示例中的 `supportRoles` 是应用的角色服务，`lookupOrder` 和 `issueRefund` 是两个 `ToolBase` 工具实例，注册名分别为 `lookup_order` 和 `issue_refund`。在应用启动时配置一次 builder 即可。
+
+```java
+CapabilityResolver grants = (ctx, agent) -> {
+    Set<String> tools = switch (supportRoles.roleOf(ctx.getUserId())) {
+        case STAFF -> Set.of("lookup_order");
+        case SUPERVISOR -> Set.of("lookup_order", "issue_refund");
+        default -> Set.of();
+    };
+    return new CapabilitySurface(Set.of(), Set.of(), tools);
+};
+
+var lookup = new PermissionRule("lookup_order", null, PermissionBehavior.ALLOW, "order-support");
+var refund = new PermissionRule("issue_refund", null, PermissionBehavior.ASK, "order-support");
+var approvals = PermissionContextState.builder()
+        .addAllowRule(lookup.toolName(), lookup)
+        .addAskRule(refund.toolName(), refund)
+        .build();
+
+Toolkit toolkit = new Toolkit();
+toolkit.registerAgentTool(lookupOrder);
+toolkit.registerAgentTool(issueRefund);
+ReActAgent.Builder supportBuilder = ReActAgent.builder()
+        .name("order-support").agentId("order-support")
+        .model(model).toolkit(toolkit)
+        .capabilityResolver(grants)
+        .permissionContext(approvals);
+```
+
+处理请求时传入已认证的用户和会话。
+
+```java
+RuntimeContext ctx = RuntimeContext.builder().userId(userId).sessionId(sessionId).build();
+return Mono.using(supportBuilder::build, agent -> agent.call(question, ctx), ReActAgent::close);
+```
+
+客服和主管都可以直接查单。客服尝试退款时，调用在审批前就会被拒绝。主管发起退款时，Agent 会在工具执行前暂停，等待确认。参见[如何处理确认请求](/dev/zh/docs/building-blocks/permission-system#交互流程)。
+
+`HarnessAgent.builder()` 同样支持 resolver。若请求中已有清单，已配置的 resolver 会替换它。返回 `null` 表示 `ALLOW_ALL`，明确不授予业务能力时请返回 `CapabilitySurface.DENY_ALL`。未配置 resolver 的 Agent 或子 Agent 沿用传入的清单，两处都没有清单时不做裁剪。
+
+## 与 Middleware、Permission 的分工
+
+Agent Middleware 可用于记录工具调用或调整推理过程。Grant 决定调用者可以使用哪些工具，Permission 决定一次具体的工具调用能否执行。
+
+第一种接入方式可以由服务端的请求中间件提供清单。Agent Middleware 的执行时机更晚：Harness **先读取清单，再获取沙箱、准备技能文件**。等到 Agent 的 `onAgent` 钩子里才查询权限，就已经错过了这些步骤。之后生成提示词、加载技能和执行工具时，框架都会使用入口确定的授权。参见 [Middleware](/dev/zh/docs/building-blocks/middleware) 和 [Permission System](/dev/zh/docs/building-blocks/permission-system)。
+
+`SkillFilter` 及其运行时覆盖决定当前配置展示哪些技能，grant 进一步限定用户能使用的部分。会话的激活状态决定已获授权的工具组当前是否启用。调用方通过 `ToolRequestConfig` 传入的外部工具由客户端执行，其权限由调用方控制。
+
+授权清单随请求上下文传递，不作为用户权限持久化。后续调用取得新清单时，权限变更才会生效。如果缓存 resolver 的查询结果，应按业务允许的撤权延迟设置有效期。清单中即使包含 Agent 尚未注册的能力，也不会因此增加工具或技能。
 
 ## 三维语义（必读）
 
@@ -117,5 +155,9 @@ new CapabilitySurface(Set.of(), Set.of(), Set.of());
 授权兼容：`skillBox(...)` 与 capability resolver **可以组合**。静态提示词在注入前按当次授权面裁剪——SkillHook 从调用上下文读取授权面，经同一渲染管线过滤；未启用授权（或授权面为 ALLOW_ALL）时提示词与历史版本逐字节一致，零技能获授时整块不注入；子代理继承父级授权面时同样生效。
 
 仍被拒绝的组合只有一种：`skillRepositories(...)` + `dynamicSkillsEnabled(false)` + resolver——该形态没有任何 per-call 技能提示词可供裁剪，配置等于无效授权，`build()` 直接抛 `IllegalStateException`（授权配置绝不允许静默退化为不裁剪的 agent）。
+
+## 沙箱中的技能文件与持久化
+
+Harness 只把当前获准使用的技能的 `.skills-cache` 子目录投影到沙箱。下一次请求的授权缩小时，即使复用工作区或从快照恢复，Harness 也会撤回先前投影的相应文件。底层缓存文件可以保留到清理宽限期结束。
 
 持久化与降级：授权状态（surface、托管标记、撤销范围）从不写入持久化状态；撤销清单（`projectedWorkspacePaths`）仅在启用授权后写入——未启用的部署持久化 JSON 与旧版逐字段一致，可安全回滚。已启用授权的部署回滚到旧版时，旧版无法识别该字段，会放弃恢复的沙箱状态并重建工作区（WARN 提示，不影响调用）。多实例部署请配置真实的执行互斥（`DistributedStore`）——默认的 Noop 互斥下，同作用域并发调用的投影状态为最后写入者胜出。

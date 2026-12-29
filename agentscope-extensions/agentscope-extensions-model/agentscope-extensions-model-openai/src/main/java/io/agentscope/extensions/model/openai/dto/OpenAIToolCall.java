@@ -104,6 +104,26 @@ public class OpenAIToolCall {
         this.thoughtSignature = thoughtSignature;
     }
 
+    /**
+     * Returns a shallow copy of this tool call, cloning its nested {@link OpenAIFunction}.
+     *
+     * @return copied tool call instance
+     */
+    public OpenAIToolCall copy() {
+        OpenAIFunction copiedFunction = null;
+        if (function != null) {
+            copiedFunction = OpenAIFunction.of(function.getName(), function.getArguments());
+            copiedFunction.setThoughtSignature(function.getThoughtSignature());
+        }
+        return OpenAIToolCall.builder()
+                .id(id)
+                .type(type)
+                .function(copiedFunction)
+                .index(index)
+                .thoughtSignature(thoughtSignature)
+                .build();
+    }
+
     public static Builder builder() {
         return new Builder();
     }

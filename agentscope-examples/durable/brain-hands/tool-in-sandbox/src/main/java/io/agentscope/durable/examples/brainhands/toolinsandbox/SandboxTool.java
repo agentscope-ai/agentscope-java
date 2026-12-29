@@ -15,9 +15,8 @@
  */
 package io.agentscope.durable.examples.brainhands.toolinsandbox;
 
-import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.ToolBinding;
-import java.util.List;
+import io.agentscope.extensions.durable.sandbox.SandboxOperation;
 import java.util.Map;
 
 /** Frozen tool contract shared by Brain and Hands, without either process's runtime wiring. */
@@ -29,29 +28,11 @@ final class SandboxTool {
     private SandboxTool() {}
 
     static ToolBinding tool() {
-        return new ToolBinding(
+        return SandboxOperation.EXEC.bind(
                 "sandbox.exec",
                 "v1",
                 "hands",
-                DurableJson.value(
-                        Map.of(
-                                "name",
-                                "sandbox.exec",
-                                "description",
-                                "Run the fixed demonstration command in the durable" + " Sandbox",
-                                "parameters",
-                                Map.of(
-                                        "type",
-                                        "object",
-                                        "properties",
-                                        Map.of(
-                                                "command", Map.of("type", "string"),
-                                                "timeout_seconds", Map.of("type", "integer")),
-                                        "required",
-                                        List.of("command", "timeout_seconds"),
-                                        "additionalProperties",
-                                        false))),
-                DurableJson.value(Map.of("operation", "sandbox.exec")));
+                "Run the fixed demonstration command in the durable Sandbox");
     }
 
     static Map<String, Object> commandArguments() {

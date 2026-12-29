@@ -17,15 +17,17 @@ agentscope-examples/durable/
 │   ├── quickstart/             # Minimal in-process integration
 │   ├── http-server/            # HTTP API and SSE host
 │   └── tool-in-sandbox/        # Colocated Brain + Sandbox tool, restart recovery
-└── brain-hands/                # Queue-decoupled, independent Brain and Hands processes
-    ├── echo-tool/              # RocketMQ + echo tool
-    └── tool-in-sandbox/        # RocketMQ + Sandbox tool
+└── brain-hands/                # Independent Brain and Hands processes
+    ├── sse-sandbox-tests/      # SSE + Sandbox doctest
+    ├── mcp-tool/               # RocketMQ + MCP service directory
+    └── tool-in-sandbox/        # RocketMQ or SSE + Sandbox tool
 ```
 
-The distinction is whether a queue separates Brain and Hands, not whether HTTP or restarts are
-involved. The `start` and `resume` JVMs in `integrated/tool-in-sandbox` run sequentially, with
+The directories distinguish colocated tools from independently deployed Hands workers. The `start` and `resume` JVMs in `integrated/tool-in-sandbox` run sequentially, with
 Brain and Hands colocated in each JVM. `http-server` is an API-only host: it starts neither Brain
 nor a queue Worker.
+
+The [Super Agent example](../super-agent/README.en.md) uses Durable to follow customer service ticket CS-0317 across a restart.
 
 ## Integrated
 
@@ -45,31 +47,32 @@ bash agentscope-examples/durable/integrated/tool-in-sandbox/run.sh
 
 | Scenario | Demonstrates | artifactId | Configuration prefix |
 | --- | --- | --- | --- |
-| [`echo-tool`](brain-hands/echo-tool/README.en.md) | RocketMQ 5 separates Brain and echo Hands | `agentscope-durable-example-echo-tool` | `durable.echo-tool` |
-| [`tool-in-sandbox`](brain-hands/tool-in-sandbox/README.en.md) | RocketMQ 5 separates Brain and Sandbox Hands; Hands persists resource bindings and execution records | `agentscope-durable-example-brain-hands-tool-in-sandbox` | `durable.brain-hands-tool-in-sandbox` |
+| [`sse-sandbox-tests`](brain-hands/sse-sandbox-tests/README.en.md) | Run workspace tests in a session sandbox and return the report over HTTP | `agentscope-durable-example-sse-sandbox-tests` | `durable.sse-sandbox-tests` |
+| [`mcp-tool`](brain-hands/mcp-tool/README.en.md) | Hands calls an independent MCP service over Streamable HTTP and returns its report to Brain via RocketMQ | `agentscope-durable-example-mcp-tool` | `durable.mcp-tool` |
+| [`tool-in-sandbox`](brain-hands/tool-in-sandbox/README.en.md) | Sandbox tools over RocketMQ 5 message queues (default) or SSE/HTTP | `agentscope-durable-example-brain-hands-tool-in-sandbox` | `durable.brain-hands-tool-in-sandbox` |
 
 Each scenario remains one Maven module, but Brain and Hands have separate Java launchers and
 example files, packaged as `<artifactId>-brain.jar` and `<artifactId>-hands.jar`. There is no
 `role` configuration switch and no single `run()` mixing both sides' resource assembly. Brain
-configures only the Agent, Runtime, and remote executor; Hands configures only the Worker and
-local tool. Each process uses its own data directory and exchanges requests and results only
-through the queue.
+configures the Agent, Runtime and remote executor. Hands configures the Worker and either
+the MCP connection or the sandbox provider. Each process uses its own data directory and exchanges requests and results over
+SSE/HTTP or RocketMQ.
 
-The Sandbox scenario defaults to a separate MQ namespace to avoid sharing topics with the echo
-scenario. Once a broker is ready, run these commands in separate terminals:
+Start with the SSE sandbox example. Launch Brain in one terminal, then Hands in another after Brain prints its listening address. Hands needs Python 3 and a POSIX shell.
 
 ```sh
-bash agentscope-examples/durable/brain-hands/echo-tool/run.sh hands localhost:8081
-bash agentscope-examples/durable/brain-hands/echo-tool/run.sh brain localhost:8081
+bash agentscope-examples/durable/brain-hands/sse-sandbox-tests/run.sh brain http://127.0.0.1:8088/hands/
+bash agentscope-examples/durable/brain-hands/sse-sandbox-tests/run.sh hands http://127.0.0.1:8088/hands/
 ```
 
 The script takes `<brain|hands> <endpoint> [data-directory]`; the optional third argument sets
 that process's data directory. `run.sh` selects the corresponding JAR rather than passing a role
 property to Java. You can also launch each JAR directly with `java -jar`; see the scenario guides
-for entry points, broker setup, and Sandbox operations. Without a broker, verify packaging only:
+for entry points, broker setup, MCP connections and sandbox operations. To build without launching either process:
 
 ```sh
-bash agentscope-examples/durable/brain-hands/echo-tool/run.sh --compile-only
+bash agentscope-examples/durable/brain-hands/sse-sandbox-tests/run.sh --compile-only
+bash agentscope-examples/durable/brain-hands/mcp-tool/run.sh --compile-only
 bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-only
 ```
 
@@ -78,7 +81,7 @@ bash agentscope-examples/durable/brain-hands/tool-in-sandbox/run.sh --compile-on
 Run from the repository root, for example `quickstart`:
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
+mvn -B -ntp -T1C \
   -pl :agentscope-durable-example-quickstart -am package
 
 java -jar agentscope-examples/durable/integrated/quickstart/target/agentscope-durable-example-quickstart.jar \
@@ -94,14 +97,14 @@ and external `application.yml` files can override the defaults.
 Select only tests in the example packages without requiring full upstream integration acceptance:
 
 ```sh
-mvn -B -ntp -T1 -f agentscope-durable/pom.xml -Pdurable-standalone \
-  -pl :agentscope-durable-example-quickstart,:agentscope-durable-example-http-server,:agentscope-durable-example-tool-in-sandbox,:agentscope-durable-example-echo-tool,:agentscope-durable-example-brain-hands-tool-in-sandbox \
+mvn -B -ntp -T1 \
+  -pl :agentscope-durable-example-quickstart,:agentscope-durable-example-http-server,:agentscope-durable-example-tool-in-sandbox,:agentscope-durable-example-mcp-tool,:agentscope-durable-example-sse-sandbox-tests,:agentscope-durable-example-brain-hands-tool-in-sandbox \
   -am -Djacoco.skip=true \
   '-Dtest=%regex[io/agentscope/durable/examples/.*Test.class]' \
   -Dsurefire.failIfNoSpecifiedTests=false test
 ```
 
-HTTP tests run a real Tomcat on a random port and check cross-client submission, queries,
+HTTP tests run a real Tomcat server on a random port and check cross-client submission, queries,
 cancellation, and SSE. Queue tests use local tools and in-memory transport to verify result
 application, recovery, and idempotency, and check isolation of the two Spring entry points.
 They do not replace real RocketMQ SDK, broker, or multi-host fault acceptance. No example

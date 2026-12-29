@@ -54,12 +54,14 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.test.StepVerifier;
 
 /** Verifies that overflow recovery continues the current reasoning step and preserves its input. */
 @HarnessQuiescence
@@ -104,6 +106,50 @@ class HarnessAgentOverflowRecoveryTest {
         assertTrue(
                 retryInput.stream().noneMatch(m -> priorTurn(0).equals(m.getTextContent())),
                 "retry must run on the compacted context, not the reloaded original");
+    }
+
+    @Test
+    void streamEventsRecoversFromContextOverflow() {
+        ScriptedModel model = new ScriptedModel();
+        try (HarnessAgent agent =
+                newAgent(model, new InMemoryAgentStateStore(), new Toolkit(), false)) {
+            RuntimeContext ctx = runPriorTurns(agent);
+            Msg input = userMsg("final question");
+            int before = model.mainInputs.size();
+            model.script(overflow());
+
+            StepVerifier.create(
+                            agent.streamEvents(input, ctx)
+                                    .ofType(AgentResultEvent.class)
+                                    .map(AgentResultEvent::getResult))
+                    .assertNext(result -> assertEquals("ok", result.getTextContent()))
+                    .verifyComplete();
+
+            assertEquals(before + 2, model.mainInputs.size(), "one failed attempt and one retry");
+            assertEquals(1, count(model.lastMainInput(), input), "retry sends the input once");
+        }
+    }
+
+    @Test
+    void streamEventsPropagatesNonOverflowErrorsWithoutRetry() {
+        ScriptedModel model = new ScriptedModel();
+        try (HarnessAgent agent =
+                newAgent(model, new InMemoryAgentStateStore(), new Toolkit(), false)) {
+            RuntimeContext ctx = runPriorTurns(agent);
+            Msg input = userMsg("final question");
+            int before = model.mainInputs.size();
+            model.script(Flux.error(new IllegalStateException("provider unavailable")));
+
+            StepVerifier.create(agent.streamEvents(input, ctx).ofType(AgentResultEvent.class))
+                    .expectErrorSatisfies(
+                            error -> {
+                                assertEquals("provider unavailable", error.getMessage());
+                            })
+                    .verify(Duration.ofSeconds(30));
+
+            assertEquals(
+                    before + 1, model.mainInputs.size(), "non-overflow errors are not retried");
+        }
     }
 
     /** Overflow after a tool step: the retry continues from it instead of redoing the turn. */

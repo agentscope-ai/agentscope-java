@@ -62,9 +62,16 @@ Flush (path 1) is triggered at three different moments:
 
 All three sites share the **same** `flushPrompt`, so customizing it changes all three.
 
+Set it through `HarnessAgent.builder().memory(MemoryConfig.builder().flushPrompt(...).build())`.
+Pre-compaction extraction uses this prompt for both threshold-triggered compaction and
+context-overflow recovery, with either `call()` or `streamEvents()`. Leaving it unset uses
+`MemoryFlushManager.DEFAULT_FLUSH_PROMPT`; it does not change the compaction summary prompt.
+
 Per-call long-term memory flush runs in the background; pre-compaction flush belongs to the compaction step. Native Thread journal commits at execution boundaries: it is not a background copy, and failure to commit required facts stops further execution.
 
 Flush appends extracted text only after the complete extraction stream finishes normally. Explicit output-limit termination such as `length`, output containing tool blocks even when mixed with text, empty output, `NO_REPLY`, model errors and cancellation do not append partial text to the daily ledger. A missing finish reason remains accepted for older providers that do not report it. If useful facts were not saved, retrieve them from the conversation history and save the confirmed facts explicitly rather than treat a partial extraction as durable memory.
+
+Replayed to Flush as deduplication context, `MEMORY.md` keeps only its leading 32,000 characters and today's ledger only its trailing 32,000 characters; the cut is marked in the prompt and logged at WARN. `MEMORY.md` is meant to be size-bounded by consolidation, but entries appended directly by `memory_save` are not. Without that cap, once the files outgrow the model's input window, flush and consolidation keep failing together and `MEMORY.md` can never shrink again.
 
 <span id="enable-compaction" />
 
@@ -89,13 +96,20 @@ Common options:
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `triggerMessages` | `50` | Trigger by message count (`0` = off) |
-| `triggerTokens` | `0` | Trigger by estimated tokens; `0` = dynamic, based on the budget left for conversation history in the final model request |
+| `triggerMessages` | `0` | Trigger by message count (`0` = off; token-watermark driven by default) |
+| `triggerTokens` | `0` | A positive value sets the history-token threshold. `0` uses the dynamic full-input watermark. |
+| `triggerRatio` | `0.80` | Fraction in `(0, 1]` of the model window or a lower input cap when `triggerTokens` is `0` |
+| `reserved` | `20_000` | Standalone compaction deducts this amount from a known model window before applying the ratios. If it would consume the whole window, half the window is used as the budget instead. Harness request preparation uses its own output and safety reservations. |
 | `keepMessages` | `20` | Number of tail messages to keep |
-| `keepTokens` | `-1` | `-1` = dynamic (based on the remaining conversation budget in the final model request); `0` = use `keepMessages`; `>0` = fixed token budget, overriding `keepMessages` |
+| `keepTokens` | `-1` | `-1` uses the proportional tail. `0` uses `keepMessages`. A positive value sets a fixed token target. |
+| `keepTokensRatio` | `0.10` | Fraction of the model window or a lower input cap kept as the dynamic tail, subject to available space and optional minimum and maximum |
 | `flushBeforeCompact` | `true` | Extract new facts to the daily log before compacting (path 2) |
 | `summaryPrompt` | see `DEFAULT_SUMMARY_PROMPT` | Path-3 summary prompt (must contain `{messages}`) |
 | `model` | `null` (uses the agent's primary model) | Dedicated model for the compaction summarization call |
+
+Ratios use decimal arithmetic before dropping fractional tokens. For example, a trigger ratio of 0.58 on a 100-token budget yields 58 tokens before fixed inputs are deducted.
+
+For a very large window, `builder.contextPolicy(ContextPolicy.fromMap(Map.of("maxInputTokens", 128_000)))` sets a hard limit on estimated input. Set `.triggerTokens(100_000)` to start compaction at a fixed conversation size. Aggregate tool-result pruning is off by default. Use `.prune(CompactionConfig.PruneConfig.defaults())` to enable it explicitly.
 
 **Auto-recovery on overflow**: when the model returns `context_length_exceeded` or a similar error, the framework attempts forced compaction unless compaction is disabled. In the default native journal execution mode, it retries the current reasoning step once within the same execution. No explicit `.compaction(...)` call is needed to enable this; a repeated overflow propagates to the caller.
 
@@ -108,7 +122,6 @@ CompactionConfig.builder()
     .triggerMessages(80)
     .truncateArgs(CompactionConfig.TruncateArgsConfig.builder()
         .maxArgLength(2000)
-        .truncationText("... [truncated] ...")
         .build())
     .build();
 ```
@@ -298,6 +311,8 @@ When memory is enabled, a throttled background job also runs. The first eligible
 Entering maintenance does not necessarily call the model: consolidation skips the LLM request when there are no new daily ledger entries since the last successful consolidation. `FlushTrigger.never()` does not disable this maintenance path.
 
 Consolidation still requires a complete, non-empty, text-only result within the configured memory-body budget before replacing `MEMORY.md`. It advances the watermark marking processed ledger entries only after confirming the write by reading the file back. If confirmation fails, the body may already have been written, but the watermark stays unchanged so the next maintenance pass retries those entries. Do not interpret a write attempt alone as a completed consolidation.
+
+The consolidation input is bounded too. The current `MEMORY.md` keeps only its leading 60,000 characters (never below its body target, so a memory within target is not cut). New ledger entries are merged oldest first, at most 60,000 characters per run; a single entry larger than that is merged head-truncated. When the cap cuts the batch, the watermark stays where it was and the state records how far each ledger has been read, so the next maintenance runs resume there and merge the remaining entries — including anything appended in the meantime, to whichever ledger — before the watermark advances. No entry is skipped: it is only deferred to a later run.
 
 All thresholds are tunable via `.memory(MemoryConfig.builder()...)`, though most projects don't need to touch them.
 

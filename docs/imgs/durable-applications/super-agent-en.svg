@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="424" viewBox="0 0 1200 424" role="img" aria-labelledby="title desc" lang="en">
+  <title id="title">Delegating work within a Session</title>
+  <desc id="desc">The main agent delegates to child Threads. Durable tracks the parent and child Turns. The main agent can wait for results or receive a notification when a background job finishes.</desc>
+  <defs>
+    <marker id="blue" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" viewBox="0 0 10 10" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" refX="9" refY="5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; fill: #14364c }
+    .heading { font-size: 24px; font-weight: 700 }
+    .title { font-size: 22px; font-weight: 650 }
+    .note { font-size: 18px; font-weight: 500 }
+    .label { font-size: 18px; font-weight: 600 }
+    .blue { fill: #305e7e }
+    .green { fill: #0c675d }
+    .white { fill: #fff }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .zone { fill: #ebf6f3; stroke: #75b3a9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .worker { fill: #fff; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    .inset { fill: #22796f; stroke: #64b3a9 }
+    rect { stroke-width: 1.6 }
+    .wire { fill: none; stroke-width: 2.45; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="424" fill="#f9fbfc"/>
+  <rect x="18" y="18" width="1164" height="388" rx="18" class="group"/>
+  <text x="42" y="49" class="heading blue" style="text-anchor: start">One Session</text>
+  <text x="1158" y="49" class="note blue" style="text-anchor: end">Each Thread has its own context and Turn queue</text>
+
+  <!-- Parent Thread -->
+  <rect x="39" y="82" width="272" height="302" rx="14" class="panel"/>
+  <text x="175" y="112" class="title blue">Main Thread</text>
+  <rect x="55" y="150" width="240" height="100" rx="12" class="panel"/>
+  <text x="175" y="185" class="title">Main agent · router</text>
+  <text x="175" y="216" class="note blue">Assign and review work</text>
+  <text x="175" y="291" class="label">Wait for child results</text>
+  <text x="175" y="329" class="label">or reply before they finish</text>
+
+  <!-- Durable delegation and delivery -->
+  <rect x="458" y="82" width="284" height="302" rx="14" class="accent"/>
+  <text x="600" y="116" class="heading white">Durable Runtime</text>
+  <rect x="476" y="147" width="248" height="96" rx="12" class="inset"/>
+  <text x="600" y="180" class="title white">Delegation</text>
+  <text x="600" y="211" class="note white">Parent and child Turns</text>
+  <rect x="476" y="263" width="248" height="96" rx="12" class="inset"/>
+  <text x="600" y="296" class="title white">Result delivery</text>
+  <text x="600" y="327" class="note white">Waits and notifications</text>
+
+  <!-- Child Threads -->
+  <rect x="889" y="82" width="272" height="302" rx="14" class="zone"/>
+  <text x="1025" y="112" class="title green">Parallel tasks</text>
+  <rect x="905" y="147" width="240" height="96" rx="12" class="worker"/>
+  <text x="1025" y="180" class="title">Subagent A</text>
+  <text x="1025" y="211" class="note green">Thread A · own context</text>
+  <rect x="905" y="263" width="240" height="96" rx="12" class="worker"/>
+  <text x="1025" y="296" class="title">Subagent B</text>
+  <text x="1025" y="327" class="note green">Thread B · own context</text>
+  <path d="M297 180H456" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="377" y="161" class="label green">Delegate</text>
+  <path d="M456 225H297" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="377" y="246" class="label green">Results</text>
+  <path d="M744 181H903" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="823" y="163" class="label green">Schedule</text>
+  <path d="M903 209H744" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="823" y="228" class="label blue">Return result</text>
+  <path d="M744 297H903" class="wire" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="823" y="279" class="label green">Schedule</text>
+  <path d="M903 325H744" class="wire" stroke="#305e7e" marker-end="url(#blue)"/>
+  <text x="823" y="344" class="label blue">Return result</text>
+</svg>

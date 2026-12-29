@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.bus;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -43,6 +44,63 @@ import reactor.core.publisher.Mono;
  * </ul>
  */
 public interface MessageBus extends AutoCloseable {
+
+    /** A terminal result addressed to the owning session. */
+    record BackgroundCompletion(
+            String userId,
+            String sessionId,
+            String agentId,
+            String executionId,
+            Map<String, Object> payload,
+            boolean wake) {}
+
+    /**
+     * Publishes a terminal result. Implementations with a persistent completion inbox override
+     * this and the corresponding list and acknowledgement methods.
+     */
+    default Mono<Void> backgroundCompletion(
+            String userId,
+            String sessionId,
+            String agentId,
+            String executionId,
+            Map<String, Object> payload,
+            boolean wake) {
+        return inboxPush(sessionId, payload)
+                .then(
+                        wake
+                                ? Mono.defer(() -> enqueueWakeup(userId, sessionId, agentId))
+                                : Mono.empty());
+    }
+
+    /** Returns unacknowledged results for a reasoning boundary. */
+    default Mono<List<BackgroundCompletion>> backgroundCompletions(
+            String userId, String sessionId, int max) {
+        return Mono.just(List.of());
+    }
+
+    /** Returns wake candidates without consuming them. */
+    default Mono<List<BackgroundCompletion>> backgroundWakeups() {
+        return Mono.just(List.of());
+    }
+
+    /** Indicates whether a wakeup candidate is still pending for a session. */
+    default Mono<Boolean> hasBackgroundWakeup(String userId, String sessionId) {
+        return backgroundWakeups()
+                .map(
+                        results ->
+                                results.stream()
+                                        .anyMatch(
+                                                result ->
+                                                        sessionId.equals(result.sessionId())
+                                                                && Objects.equals(
+                                                                        userId, result.userId())));
+    }
+
+    /** Acknowledges a result after its notification has been persisted in conversation history. */
+    default Mono<Void> acknowledgeBackgroundCompletion(
+            String userId, String sessionId, String executionId) {
+        return Mono.empty();
+    }
 
     // ---- Mode A: drain queue (at-most-once delivery) ----
 
@@ -94,6 +152,17 @@ public interface MessageBus extends AutoCloseable {
      */
     default Mono<Boolean> inboxHasMessages(String sessionId) {
         return queuePeek("agentscope:inbox:" + sessionId);
+    }
+
+    /** Checks legacy inbox messages and unacknowledged completions for the owning slot. */
+    default Mono<Boolean> inboxHasMessages(String userId, String sessionId) {
+        return inboxHasMessages(sessionId)
+                .flatMap(
+                        present ->
+                                present
+                                        ? Mono.just(true)
+                                        : backgroundCompletions(userId, sessionId, 1)
+                                                .map(results -> !results.isEmpty()));
     }
 
     // ---- Mode C: replay log (multi-consumer, externally bounded) ----

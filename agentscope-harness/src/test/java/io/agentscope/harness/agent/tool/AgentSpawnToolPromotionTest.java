@@ -219,15 +219,14 @@ class AgentSpawnToolPromotionTest {
         // ===== Proof #2: the captured spec is AdoptedTaskRunSpec (not Local/Remote) =====
         TaskRunSpec spec = capturedSpec.get();
         assertNotNull(spec, "Captured TaskRunSpec was null");
-        assertTrue(
-                spec instanceof TaskRunSpec.AdoptedTaskRunSpec,
-                "Expected AdoptedTaskRunSpec but got " + spec.getClass().getSimpleName());
+        var adopted = assertInstanceOf(TaskRunSpec.AdoptedTaskRunSpec.class, spec);
+        assertNull(adopted.wakeOnCompletion());
 
         // ===== Proof #3: the adopted future eventually completes with the agent's reply =====
         // This is the critical assertion: the orphan-cancel fix must NOT dispose the inner
         // subscription when the timeout fires via race.orTimeout (CompletableFuture), otherwise
         // the agent would be killed and this future would never complete.
-        CompletableFuture<String> adoptedFuture = ((TaskRunSpec.AdoptedTaskRunSpec) spec).future();
+        CompletableFuture<String> adoptedFuture = adopted.future();
         String finalReply = adoptedFuture.get(15, TimeUnit.SECONDS);
         assertNotNull(finalReply, "Adopted future completed with null");
         assertTrue(
@@ -261,13 +260,14 @@ class AgentSpawnToolPromotionTest {
         RuntimeContext context = RuntimeContext.builder().sessionId("parent").build();
 
         ToolResultBlock promoted =
-                tool.agentSpawn(context, null, "worker", "go", null, 1, null)
+                tool.agentSpawn(context, null, "worker", "go", true, null, 1, null, false)
                         .block(Duration.ofSeconds(5));
         assertNoErrorMetadata(promoted);
         assertTrue(
                 assertText(promoted, ToolResultState.SUCCESS).contains("status: timeout_promoted"));
         TaskRunSpec.AdoptedTaskRunSpec adopted =
                 assertInstanceOf(TaskRunSpec.AdoptedTaskRunSpec.class, capturedSpec.get());
+        assertEquals(Boolean.FALSE, adopted.wakeOnCompletion());
         assertFalse(pendingReply.isCancelled());
         assertFalse(adopted.future().isDone());
 

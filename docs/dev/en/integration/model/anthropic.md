@@ -74,6 +74,31 @@ factories. Start-of-conversation system instructions continue to use the top-lev
 When the service includes an error code or request ID in an HTTP failure,
 AgentScope includes the available fields in the reported error.
 
+## Prompt caching
+
+Enable automatic prompt-caching breakpoints per request or via `defaultOptions` with
+`GenerateOptions.builder().cacheControl(true).build()`, and optionally configure `cacheTtl("1h")` on
+`AnthropicChatModel.builder()` (defaulting to Anthropic's 5-minute ephemeral cache).
+The built-in formatters reserve space for explicit breakpoints on tools, the system prompt,
+and conversation messages, including a top-level `cache_control` supplied through
+`additionalBodyParams`. AgentScope uses the remaining slots in order for the last eager client tool,
+the leading system prompt, and the latest eligible conversation message. When the supplied
+breakpoints exceed four, AgentScope logs a warning and sends them unchanged. The provider
+decides whether to accept the request.
+
+`MessageMetadataKeys.CACHE_CONTROL` controls where the built-in formatters place breakpoints:
+
+- `true` places a breakpoint on the last eligible block of the message or the leading
+  `SYSTEM` prompt, even when automatic placement is disabled.
+- `false` skips that message or leading `SYSTEM` prompt when placing a breakpoint.
+  A later breakpoint can still cache the prefix that contains it.
+
+With automatic placement enabled, the formatters look backward past excluded messages and
+thinking-only messages. Setting `GenerateOptions.cacheControl` to `null` or `false` disables
+AgentScope's automatic placement. Subclasses inherit the built-in cache policy unless they
+override a legacy hook such as `format(List)` or `applyCacheControl(List)`. A formatter that
+overrides an options-aware formatting hook uses the request-scoped path.
+
 ## Server-side tools
 
 Anthropic built-in tools run on Anthropic's infrastructure instead of the local AgentScope toolkit.

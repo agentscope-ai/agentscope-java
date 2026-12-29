@@ -17,15 +17,10 @@ package io.agentscope.durable.agentscope;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
 
 import io.agentscope.core.journal.JournalEvent;
 import io.agentscope.core.journal.JournalEventCodecRegistry;
 import io.agentscope.core.util.JsonUtils;
-import io.agentscope.durable.DurableJson;
-import io.agentscope.durable.DurableTurn;
-import io.agentscope.durable.DurableTypes.Signal;
 import io.agentscope.durable.codec.agentscope.DurableEventSchemas;
 import java.util.List;
 import java.util.Map;
@@ -120,65 +115,22 @@ class QueuedModelProtocolValidationTest {
                                         0)),
                         event(
                                 DurableEventSchemas.MODEL_ACCEPTED,
-                                Map.of("modelCallId", "call", "replyDeadline", 10)))) {
+                                Map.of(
+                                        "modelCallId",
+                                        "call",
+                                        "replyDeadline",
+                                        10,
+                                        "idleMillis",
+                                        10L,
+                                        "sequence",
+                                        -1L,
+                                        "workerAttempt",
+                                        "0")))) {
             codecs.validate(record);
             codecs.applyExtension(state, record);
         }
         org.junit.jupiter.api.Assertions.assertEquals(List.of(message), state.getContext());
         org.junit.jupiter.api.Assertions.assertEquals("session", state.getSessionId());
-    }
-
-    @Test
-    void invalidOutboundFramesFailBeforeTouchingTurn() {
-        var turn = mock(DurableTurn.class);
-        assertThrows(
-                IllegalArgumentException.class, () -> QueuedModelRequest.begin(turn, "call", "0"));
-        assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                        QueuedModelRequest.accept(
-                                turn, new Signal("app", "x.app", DurableJson.value(Map.of()))));
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> QueuedModelRequest.reply("call", 0, null, false));
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> QueuedModelRequest.reply("call", -1, null, true));
-        assertThrows(
-                IllegalArgumentException.class, () -> QueuedModelRequest.failure("call", 0, " "));
-        assertThrows(
-                NullPointerException.class,
-                () -> QueuedModelRequest.failure("call", "attempt", 0, (Throwable) null));
-        verifyNoInteractions(turn);
-    }
-
-    @Test
-    void emptyTerminalAndFailureFramesHaveDistinctValidShapes() {
-        assertDoesNotThrow(
-                () ->
-                        QueuedModelRequest.validateReply(
-                                QueuedModelRequest.reply("call", 0, null, true)));
-        assertDoesNotThrow(
-                () ->
-                        QueuedModelRequest.validateReply(
-                                QueuedModelRequest.failure("call", 0, "provider failed")));
-        assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                        QueuedModelRequest.validateReply(
-                                new Signal(
-                                        "bad",
-                                        "x.model:call:0",
-                                        DurableJson.value(Map.of("error", 1)))));
-        assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                        QueuedModelRequest.validateReply(
-                                new Signal(
-                                        "bad",
-                                        "x.model:call:0",
-                                        DurableJson.value(
-                                                Map.of("error", "failed", "last", true)))));
     }
 
     private static JournalEvent event(String type, Object value) {

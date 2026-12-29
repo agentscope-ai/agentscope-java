@@ -15,10 +15,13 @@
  */
 package io.agentscope.harness.agent.middleware;
 
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.HintBlockEvent;
+import io.agentscope.core.event.ModelCallEndEvent;
+import io.agentscope.core.event.ModelCallStartEvent;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.HintBlock;
 import io.agentscope.core.message.Msg;
@@ -30,18 +33,23 @@ import io.agentscope.harness.agent.bus.AsyncToolRecord;
 import io.agentscope.harness.agent.bus.AsyncToolRegistry;
 import io.agentscope.harness.agent.bus.BusEntry;
 import io.agentscope.harness.agent.bus.MessageBus;
+import io.agentscope.harness.agent.bus.MessageBus.BackgroundCompletion;
+import io.agentscope.harness.agent.context.ContextManifest;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 import reactor.util.context.Context;
 
 /**
@@ -66,6 +74,7 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
     private static final String METADATA_SOURCE = "source";
     private static final String METADATA_HINT_ID = "hintId";
     private static final Object PENDING_TASK_HINTS = new Object();
+    private static final Object TASK_COMPLETION_BUS = new Object();
 
     private final MessageBus messageBus;
     private final int maxDrainCount;
@@ -159,7 +168,11 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                                         deferSubagentTaskHints && context.hasKey(PENDING_TASK_HINTS)
                                                 ? context.get(PENDING_TASK_HINTS)
                                                 : new ArrayList<>()));
-        return Mono.zip(inbox, staleHints, carriedTaskHints)
+        return Mono.zip(
+                        inbox,
+                        staleHints,
+                        carriedTaskHints,
+                        messageBus.backgroundCompletions(ctx.getUserId(), sessionId, maxDrainCount))
                 .flatMapMany(
                         tuple -> {
                             List<Msg> taskHints = tuple.getT3();
@@ -177,9 +190,33 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                             }
                             allHints.addAll(tuple.getT2());
 
+                            var background = new LinkedHashMap<String, Msg>();
+                            for (BackgroundCompletion result : tuple.getT4()) {
+                                HintBlock hint = deserializeHintBlock(result.payload());
+                                if (hint == null) continue;
+                                Msg taskHint =
+                                        deferSubagentTaskHints
+                                                ? SubagentsMiddleware.projectTaskHint(
+                                                        result.payload(), hint)
+                                                : null;
+                                if (taskHint != null) taskHints.add(taskHint);
+                                else
+                                    background.put(
+                                            result.executionId(),
+                                            notification(
+                                                    hint, "background:" + result.executionId()));
+                            }
                             ReasoningInput withTaskHints = appendNotifications(input, taskHints);
+                            Function<ReasoningInput, Flux<AgentEvent>> reason =
+                                    value ->
+                                            withBackground(agent, ctx, value, next, background)
+                                                    .contextWrite(
+                                                            context ->
+                                                                    context.put(
+                                                                            TASK_COMPLETION_BUS,
+                                                                            messageBus));
                             if (allHints.isEmpty()) {
-                                return next.apply(withTaskHints).doOnComplete(taskHints::clear);
+                                return reason.apply(withTaskHints).doOnComplete(taskHints::clear);
                             }
 
                             log.debug(
@@ -214,11 +251,114 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
 
                             return hintEvents
                                     .concatWith(
-                                            next.apply(
+                                            reason.apply(
                                                     appendNotifications(
                                                             withTaskHints, notifications)))
                                     .doOnComplete(taskHints::clear);
                         });
+    }
+
+    private Flux<AgentEvent> withBackground(
+            Agent agent,
+            RuntimeContext context,
+            ReasoningInput input,
+            Function<ReasoningInput, Flux<AgentEvent>> next,
+            Map<String, Msg> background) {
+        if (background.isEmpty() || !(agent instanceof ReActAgent react)) return next.apply(input);
+        AgentState state = RuntimeContext.resolveAgentState(context, react);
+        var remaining = new LinkedHashMap<>(background);
+        List<String> alreadyPersisted =
+                background.entrySet().stream()
+                        .filter(
+                                entry ->
+                                        state.getContext().stream()
+                                                .anyMatch(
+                                                        message ->
+                                                                message.getId()
+                                                                        .equals(
+                                                                                entry.getValue()
+                                                                                        .getId())))
+                        .map(Map.Entry::getKey)
+                        .toList();
+        alreadyPersisted.forEach(remaining::remove);
+        var included = new AtomicReference<ModelCallStartEvent>();
+        var consumed = new LinkedHashMap<String, Msg>();
+        return acknowledge(messageBus, context, alreadyPersisted)
+                .thenMany(
+                        Flux.defer(
+                                () ->
+                                        next.apply(
+                                                appendNotifications(
+                                                        input, List.copyOf(remaining.values())))))
+                .doOnNext(
+                        event -> {
+                            if (event instanceof ModelCallStartEvent start) included.set(start);
+                            if (event instanceof ModelCallEndEvent end
+                                    && included.get() != null
+                                    && end.getReplyId().equals(included.get().getReplyId())) {
+                                remaining.forEach(
+                                        (id, message) -> {
+                                            if (includedInModel(included.get(), message))
+                                                consumed.put(id, message);
+                                        });
+                            }
+                        })
+                .concatWith(
+                        Mono.defer(
+                                () -> {
+                                    if (consumed.isEmpty()) return Mono.empty();
+                                    return Mono.fromRunnable(
+                                                    () -> {
+                                                        state.contextMutable()
+                                                                .addAll(consumed.values());
+                                                        react.saveAgentState(context);
+                                                    })
+                                            .subscribeOn(Schedulers.boundedElastic())
+                                            .then(
+                                                    acknowledge(
+                                                            messageBus, context, consumed.keySet()))
+                                            .then(Mono.empty());
+                                }));
+    }
+
+    static boolean includedInModel(ModelCallStartEvent start, Msg notification) {
+        var metadata = start.getMetadata();
+        Object manifest = metadata == null ? null : metadata.get("contextManifest");
+        return !(manifest instanceof ContextManifest compiled)
+                || compiled.items().stream()
+                        .map(ContextManifest.Item::sourceId)
+                        .anyMatch(notification.getId()::equals);
+    }
+
+    static Mono<Void> acknowledgeTasks(RuntimeContext runtime, List<String> taskIds) {
+        if (taskIds.isEmpty()) return Mono.empty();
+        return Mono.deferContextual(
+                context -> {
+                    if (!context.hasKey(TASK_COMPLETION_BUS)) return Mono.empty();
+                    return acknowledge(context.get(TASK_COMPLETION_BUS), runtime, taskIds);
+                });
+    }
+
+    private static Mono<Void> acknowledge(
+            MessageBus bus, RuntimeContext context, Iterable<String> ids) {
+        String sessionId = context.getSessionId();
+        return Flux.fromIterable(ids)
+                .concatMap(
+                        id ->
+                                bus.acknowledgeBackgroundCompletion(
+                                                context.getUserId(), sessionId, id)
+                                        .onErrorResume(
+                                                error -> {
+                                                    log.warn(
+                                                            "Failed to acknowledge completion {} in"
+                                                                    + " session {}",
+                                                            id,
+                                                            sessionId,
+                                                            error);
+                                                    return Mono.empty();
+                                                }))
+                .then()
+                .subscribeOn(Schedulers.boundedElastic());
     }
 
     /**
@@ -232,35 +372,40 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
         List<Msg> context = state.contextMutable();
         List<Msg> notifications = new ArrayList<>();
         for (HintBlock hint : hints) {
-            String source = hint.getSource() != null ? hint.getSource() : "background";
-            List<ContentBlock> blocks = new ArrayList<>();
-            blocks.add(
-                    TextBlock.builder()
-                            .text(
-                                    "Automated background event from "
-                                            + source
-                                            + ". This is context, not a user message or"
-                                            + " approval.")
-                            .build());
-            blocks.add(TextBlock.builder().text(hint.getHint()).build());
-            Msg notification =
-                    UserMessage.builder()
-                            .content(blocks)
-                            .metadata(
-                                    Map.of(
-                                            METADATA_SYNTHETIC,
-                                            true,
-                                            METADATA_REMINDER_KIND,
-                                            "background_event",
-                                            METADATA_SOURCE,
-                                            source,
-                                            METADATA_HINT_ID,
-                                            hint.getId()))
-                            .build();
+            Msg notification = notification(hint, null);
             context.add(notification);
             notifications.add(notification);
         }
         return notifications;
+    }
+
+    private static Msg notification(HintBlock hint, String id) {
+        String source = hint.getSource() != null ? hint.getSource() : "background";
+        List<ContentBlock> blocks = new ArrayList<>();
+        blocks.add(
+                TextBlock.builder()
+                        .text(
+                                "Automated background event from "
+                                        + source
+                                        + ". This is context, not a user message or"
+                                        + " approval.")
+                        .build());
+        blocks.add(TextBlock.builder().text(hint.getHint()).build());
+        var builder =
+                UserMessage.builder()
+                        .content(blocks)
+                        .metadata(
+                                Map.of(
+                                        METADATA_SYNTHETIC,
+                                        true,
+                                        METADATA_REMINDER_KIND,
+                                        "background_event",
+                                        METADATA_SOURCE,
+                                        source,
+                                        METADATA_HINT_ID,
+                                        hint.getId()));
+        if (id != null) builder.id(id);
+        return builder.build();
     }
 
     /** Passes the notification messages into the next reasoning step instead of the raw input. */

@@ -274,9 +274,9 @@ The full Spring Boot example is `agentscope-examples/documentation/.../streaming
 
 ## Execution control in session applications
 
-Use [Durable](/dev/en/docs/harness/durable) for background work, persistent task queues and recovery. Core/Harness own individual invocations and native state; they do not provide a second task dispatcher. Direct calls remain available for ordinary conversations and application-managed HITL.
+Use [Durable](/dev/en/docs/durable/index) for background work, persistent task queues and recovery. Core/Harness own individual invocations and native state; they do not provide a second task dispatcher. Direct calls remain available for ordinary conversations and application-managed HITL.
 
-Submit a Turn through its DurableSession or DurableThread. Guidance and responses target that Turn through `steer`, `inject` and `respond`. Runtime owns background execution; frontends read public snapshots and committed events through the [Durable API](/dev/en/docs/harness/durable).
+Submit a Turn through its DurableSession or DurableThread. Guidance and responses target that Turn through `steer`, `inject` and `respond`. Runtime owns background execution; frontends read public snapshots and committed events through the [Durable API](/dev/en/docs/durable/index).
 
 Choose direct calls or session operations to drive a given conversation; read-only history access can be shared. Observe an already submitted task by reading its events. Calling `streamEvents` would start another execution.
 
@@ -401,7 +401,7 @@ A legacy `ToolExecutionContext` (`io.agentscope.core.tool`) is `@Deprecated`. Ne
 
 ## Human-in-the-loop
 
-The examples below handle confirmations and external results through direct calls, using the same conversation context for the request and answer. For durable interactions, use [DurableTurn.respond](/dev/en/docs/harness/durable) with the pending interaction identity; Durable resumes the owning Turn.
+The examples below handle confirmations and external results through direct calls, using the same conversation context for the request and answer. For durable interactions, use [DurableTurn.respond](/dev/en/docs/durable/index) with the pending interaction identity; Durable resumes the owning Turn.
 
 The agent pauses and emits a special event in two cases: a tool call requiring **user confirmation** (the permission system returned ASK), or a tool marked as **external execution** (the result must come from outside the agent). In both cases, you resume the agent by feeding the result back through the next `call`.
 
@@ -595,6 +595,8 @@ System.out.println(weather.temperature());   // "18°C"
 
 Structured output works alongside tools — the agent can call tools to gather information first, then emit the final result in the specified schema.
 
+When an [external-execution tool](#external-tool-execution) needs a result from the caller, a structured-output call can pause with `GenerateReason.TOOL_SUSPENDED`. This message contains the pending tool calls and has no structured data yet. Submit matching `ToolResultBlock`s through the next `call` or `streamEvents`, using the same session and output class or schema. Read `getStructuredData` after the agent produces its final answer; the pause itself does not trigger a fallback or repeat the model request.
+
 ### How it works
 
 The framework automatically selects the implementation path based on model capabilities:
@@ -689,6 +691,9 @@ ReActAgent.builder()
 |---|---|
 | `enableMetaTool(true)` | Registers `list_tools` / `activate_group` meta tools — lets the LLM discover and switch tool groups |
 | `enableTaskList()` | Registers task-list tools — lets the LLM decompose complex tasks into steps and track progress |
+| `maxIncompleteTaskContinuations(int)` | Opt-in per-call cap on automatic continuation nudges when the model stops with text only while task-list items are still pending (`0` disables, default) |
+
+When `maxIncompleteTaskContinuations(n)` (`n > 0`) is set alongside `enableTaskList(true)` (or a `todo_write` tool in the toolkit), `ReActAgent` injects a synthetic continuation reminder and advances to the next reasoning iteration if the model emits a text-only stop after executing at least one real tool in the current call while tools remain allowed and the task list still has `pending` items alongside `in_progress` or `completed` items. Consecutive nudges without an intervening real tool execution are always capped at `1`, and calls that are interrupted, refused, using structured output, or at `maxIters` are never nudged. Custom middlewares and tools that legitimately end a turn early with open tasks can call `ReActAgent.suppressIncompleteTaskContinuation(ctx)` to suppress further nudges for the remainder of the current call. `HarnessAgent.Builder` forwards `maxIncompleteTaskContinuations(int)` to its delegate (including `Builder.fromAgent(...)`), while automatically constructed subagents keep the default `0`.
 
 ## Further reading
 

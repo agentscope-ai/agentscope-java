@@ -64,7 +64,7 @@ class ChatControllerTest {
                 new ChatSessions(
                         workspace,
                         new DemoChatModel(Duration.ofMillis(2), Duration.ofMillis(10)))) {
-            var web = WebTestClient.bindToController(new ChatController(sessions)).build();
+            var web = webClient(new ChatController(sessions));
             web.get().uri("/api/sessions/conversation").exchange().expectStatus().isNotFound();
             assertTrue(sessions.list().isEmpty());
             web.post().uri("/api/sessions/conversation").exchange().expectStatus().isOk();
@@ -188,7 +188,7 @@ class ChatControllerTest {
             assertEquals(turn, payload.path("turnId").asText());
             ChatSessionsTest.await(
                     sessions, s -> ChatSessionsTest.status(s, turn) == TurnStatus.SUCCEEDED);
-            var web = WebTestClient.bindToController(controller).build();
+            var web = webClient(controller);
             web.get()
                     .uri("/api/sessions/conversation/events?after=invalid")
                     .accept(MediaType.APPLICATION_JSON)
@@ -220,5 +220,19 @@ class ChatControllerTest {
             assertEquals("TOOL_OUTPUT", delta.path("deltaType").asText());
             assertFalse(delta.path("data").path("data").asText().isBlank());
         }
+    }
+
+    /**
+     * Every exchange that reaches the store borrows a SQLite connection with {@code
+     * busy_timeout}=10s and commits its writes durably, so WebTestClient's default 5s response
+     * timeout is below the store's own budget: #4481 (2026-11-28, windows-latest) crossed it on the
+     * idempotent replay, 6.61s for the test against 1.45-6.00s when green on windows-latest
+     * (0.45-2.30s on ubuntu).
+     */
+    private static WebTestClient webClient(ChatController controller) {
+        return WebTestClient.bindToController(controller)
+                .configureClient()
+                .responseTimeout(Duration.ofSeconds(15))
+                .build();
     }
 }
