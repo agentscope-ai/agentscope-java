@@ -366,6 +366,29 @@ class PermissionEngineTest {
         }
 
         @Test
+        @DisplayName("Remembered allow rule does not suppress a mandatory-approval tool ASK")
+        void rememberedAllowDoesNotSuppressMandatoryAsk() {
+            // Mandatory per-call approval (e.g. plan_exit) is marked explicitly on the
+            // decision, not inferred from the wording of a reason: even a matching ALLOW
+            // rule must not turn it into ALLOW.
+            FakePermissionTool tool =
+                    new FakePermissionTool("plan_exit", false)
+                            .withPermissionDecision(
+                                    PermissionDecision.askMandatory(
+                                            "Approve to continue in BUILD mode"));
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.BYPASS));
+            engine.addRule(allowAll("plan_exit"));
+
+            StepVerifier.create(engine.checkPermission(tool, Map.of()))
+                    .assertNext(
+                            decision -> {
+                                assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+                                assertTrue(decision.isMandatoryApproval());
+                            })
+                    .verifyComplete();
+        }
+
+        @Test
         @DisplayName("Tool PASSTHROUGH falls through to allow rules / mode fallback")
         void toolPassthroughFallsThrough() {
             FakePermissionTool tool = new FakePermissionTool("custom", false);

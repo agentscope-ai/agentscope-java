@@ -32,12 +32,20 @@ import java.util.Objects;
  * optional fields used by the engine (rewritten inputs, suggested follow-up rules).
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
-@JsonPropertyOrder({"behavior", "message", "decision_reason", "updated_input", "suggested_rules"})
+@JsonPropertyOrder({
+    "behavior",
+    "message",
+    "decision_reason",
+    "mandatory_approval",
+    "updated_input",
+    "suggested_rules"
+})
 public final class PermissionDecision {
 
     private final PermissionBehavior behavior;
     private final String message;
     private final String decisionReason;
+    private final boolean mandatoryApproval;
     private final Map<String, Object> updatedInput;
     private final List<PermissionRule> suggestedRules;
 
@@ -45,6 +53,7 @@ public final class PermissionDecision {
         this.behavior = Objects.requireNonNull(builder.behavior, "behavior must not be null");
         this.message = Objects.requireNonNull(builder.message, "message must not be null");
         this.decisionReason = builder.decisionReason;
+        this.mandatoryApproval = builder.mandatoryApproval;
         this.updatedInput =
                 builder.updatedInput == null
                         ? null
@@ -58,12 +67,14 @@ public final class PermissionDecision {
             @JsonProperty("behavior") PermissionBehavior behavior,
             @JsonProperty("message") String message,
             @JsonProperty("decision_reason") String decisionReason,
+            @JsonProperty("mandatory_approval") Boolean mandatoryApproval,
             @JsonProperty("updated_input") Map<String, Object> updatedInput,
             @JsonProperty("suggested_rules") List<PermissionRule> suggestedRules) {
         return builder()
                 .behavior(behavior)
                 .message(message)
                 .decisionReason(decisionReason)
+                .mandatoryApproval(Boolean.TRUE.equals(mandatoryApproval))
                 .updatedInput(updatedInput)
                 .suggestedRules(suggestedRules)
                 .build();
@@ -82,6 +93,16 @@ public final class PermissionDecision {
     @JsonProperty("decision_reason")
     public String getDecisionReason() {
         return decisionReason;
+    }
+
+    /**
+     * Whether this ASK is a mandatory per-call approval that must prompt every time, even when a
+     * remembered allow rule matches. Only meaningful for {@link PermissionBehavior#ASK}; ordinary
+     * ASK decisions may be suppressed by a matching allow rule (remembered consent).
+     */
+    @JsonProperty("mandatory_approval")
+    public boolean isMandatoryApproval() {
+        return mandatoryApproval;
     }
 
     @JsonProperty("updated_input")
@@ -106,6 +127,19 @@ public final class PermissionDecision {
         return builder().behavior(PermissionBehavior.ASK).message(message).build();
     }
 
+    /**
+     * An ASK that must prompt on every call: a matching allow rule (remembered consent) never
+     * suppresses it. Use for deliberate hand-offs such as leaving plan mode, where each occurrence
+     * needs fresh human approval.
+     */
+    public static PermissionDecision askMandatory(String message) {
+        return builder()
+                .behavior(PermissionBehavior.ASK)
+                .message(message)
+                .mandatoryApproval(true)
+                .build();
+    }
+
     public static PermissionDecision passthrough(String message) {
         return builder().behavior(PermissionBehavior.PASSTHROUGH).message(message).build();
     }
@@ -121,6 +155,7 @@ public final class PermissionDecision {
                 .behavior(behavior)
                 .message(message)
                 .decisionReason(decisionReason)
+                .mandatoryApproval(Boolean.TRUE.equals(mandatoryApproval))
                 .updatedInput(updatedInput)
                 .suggestedRules(suggestedRules)
                 .build();
@@ -141,13 +176,15 @@ public final class PermissionDecision {
         return behavior == other.behavior
                 && Objects.equals(message, other.message)
                 && Objects.equals(decisionReason, other.decisionReason)
+                && mandatoryApproval == other.mandatoryApproval
                 && Objects.equals(updatedInput, other.updatedInput)
                 && Objects.equals(suggestedRules, other.suggestedRules);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(behavior, message, decisionReason, updatedInput, suggestedRules);
+        return Objects.hash(
+                behavior, message, decisionReason, mandatoryApproval, updatedInput, suggestedRules);
     }
 
     @Override
@@ -169,6 +206,7 @@ public final class PermissionDecision {
         private PermissionBehavior behavior;
         private String message;
         private String decisionReason;
+        private boolean mandatoryApproval;
         private Map<String, Object> updatedInput;
         private List<PermissionRule> suggestedRules;
 
@@ -186,6 +224,11 @@ public final class PermissionDecision {
 
         public Builder decisionReason(String decisionReason) {
             this.decisionReason = decisionReason;
+            return this;
+        }
+
+        public Builder mandatoryApproval(boolean mandatoryApproval) {
+            this.mandatoryApproval = mandatoryApproval;
             return this;
         }
 

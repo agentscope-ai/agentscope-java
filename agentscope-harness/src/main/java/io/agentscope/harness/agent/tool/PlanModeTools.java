@@ -186,7 +186,7 @@ public final class PlanModeTools {
         public Mono<PermissionDecision> checkPermissions(
                 Map<String, Object> toolInput, PermissionContextState context) {
             return Mono.just(
-                    PermissionDecision.ask(
+                    PermissionDecision.askMandatory(
                             "The agent wants to finish planning and start executing. Approve to"
                                     + " continue in BUILD mode, or reject to keep planning."));
         }
