@@ -15,7 +15,10 @@
  */
 package io.agentscope.harness.agent.sandbox.impl.docker;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -27,6 +30,7 @@ import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import java.io.ByteArrayInputStream;
@@ -35,12 +39,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class DockerSandboxCliTest {
 
@@ -194,6 +202,181 @@ class DockerSandboxCliTest {
             assertTrue(daemonReaders.get());
         } finally {
             release.countDown();
+        }
+    }
+
+    @Test
+    void persistStreamsArchiveToTempFileAndDeletesOnClose(@TempDir Path tempDir) throws Exception {
+        AtomicReference<Path> createdArchive = new AtomicReference<>();
+        DockerSandbox sandbox =
+                new DockerSandbox(state("persist-stream")) {
+                    @Override
+                    Path createPersistTempFile() throws IOException {
+                        Path path = Files.createTempFile(tempDir, "persist-test-", ".tar");
+                        createdArchive.set(path);
+                        return path;
+                    }
+                };
+        byte[] payload = new byte[128 * 1024 + 37];
+        for (int i = 0; i < payload.length; i++) {
+            payload[i] = (byte) (i * 31 + 7);
+        }
+
+        Process tar = mock(Process.class);
+        when(tar.getInputStream()).thenReturn(new ByteArrayInputStream(payload));
+        when(tar.getErrorStream()).thenReturn(new ByteArrayInputStream(new byte[0]));
+        when(tar.waitFor(anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(tar.exitValue()).thenReturn(0);
+
+        try (var cli =
+                mockConstruction(
+                        ProcessBuilder.class,
+                        (builder, context) -> when(builder.start()).thenReturn(tar))) {
+            InputStream archive = sandbox.doPersistWorkspace();
+            assertNotNull(createdArchive.get());
+            assertFalse(
+                    archive instanceof ByteArrayInputStream,
+                    "archive must stream from disk rather than buffering in JVM heap");
+
+            byte[] read;
+            try (archive) {
+                read = archive.readAllBytes();
+            }
+            // Repeated close must be idempotent.
+            archive.close();
+
+            assertArrayEquals(payload, read);
+            assertFalse(
+                    Files.exists(createdArchive.get()),
+                    "temporary tar archive must be deleted when the returned stream is closed");
+        }
+    }
+
+    @Test
+    void persistDeletesTempFileOnNonZeroExit(@TempDir Path tempDir) throws Exception {
+        AtomicReference<Path> createdArchive = new AtomicReference<>();
+        DockerSandbox sandbox =
+                new DockerSandbox(state("persist-fail")) {
+                    @Override
+                    Path createPersistTempFile() throws IOException {
+                        Path path = Files.createTempFile(tempDir, "persist-fail-", ".tar");
+                        createdArchive.set(path);
+                        return path;
+                    }
+                };
+        Process tar = mock(Process.class);
+        when(tar.getInputStream()).thenReturn(new ByteArrayInputStream(new byte[] {1, 2, 3}));
+        when(tar.getErrorStream())
+                .thenReturn(
+                        new ByteArrayInputStream(
+                                "tar: permission denied".getBytes(StandardCharsets.UTF_8)));
+        when(tar.waitFor(anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(tar.exitValue()).thenReturn(2);
+
+        try (var cli =
+                mockConstruction(
+                        ProcessBuilder.class,
+                        (builder, context) -> when(builder.start()).thenReturn(tar))) {
+            SandboxException.SandboxRuntimeException error =
+                    assertThrows(
+                            SandboxException.SandboxRuntimeException.class,
+                            sandbox::doPersistWorkspace);
+
+            assertEquals(SandboxErrorCode.WORKSPACE_ARCHIVE_WRITE_ERROR, error.getErrorCode());
+            assertTrue(error.getMessage().contains("tar: permission denied"));
+            assertNotNull(createdArchive.get());
+            assertFalse(
+                    Files.exists(createdArchive.get()),
+                    "temporary tar archive must be cleaned up when tar exits non-zero");
+        }
+    }
+
+    @Test
+    void timedOutPersistCleansUpTempFile(@TempDir Path tempDir) throws Exception {
+        AtomicReference<Path> createdArchive = new AtomicReference<>();
+        DockerSandbox sandbox =
+                new DockerSandbox(state("persist-timeout-cleanup")) {
+                    @Override
+                    Path createPersistTempFile() throws IOException {
+                        Path path = Files.createTempFile(tempDir, "persist-timeout-", ".tar");
+                        createdArchive.set(path);
+                        return path;
+                    }
+                };
+        CountDownLatch readers = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean daemonReaders = new AtomicBoolean(true);
+        Process tar = mock(Process.class);
+        when(tar.getInputStream()).thenReturn(blockedStream(readers, release, daemonReaders));
+        when(tar.getErrorStream()).thenReturn(new ByteArrayInputStream(new byte[0]));
+        when(tar.waitFor(anyLong(), any(TimeUnit.class)))
+                .thenAnswer(
+                        invocation -> {
+                            assertTrue(readers.await(5, TimeUnit.SECONDS));
+                            return false;
+                        });
+        doAnswer(
+                        invocation -> {
+                            release.countDown();
+                            return tar;
+                        })
+                .when(tar)
+                .destroyForcibly();
+
+        try (var cli =
+                mockConstruction(
+                        ProcessBuilder.class,
+                        (builder, context) -> when(builder.start()).thenReturn(tar))) {
+            SandboxException.SandboxRuntimeException error =
+                    assertThrows(
+                            SandboxException.SandboxRuntimeException.class,
+                            sandbox::doPersistWorkspace);
+
+            assertEquals(SandboxErrorCode.WORKSPACE_ARCHIVE_WRITE_ERROR, error.getErrorCode());
+            verify(tar).destroyForcibly();
+            assertNotNull(createdArchive.get());
+            assertFalse(
+                    Files.exists(createdArchive.get()),
+                    "temporary tar archive must be cleaned up after timeout");
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void persistDeletesTempFileWhenStdoutTransferFails(@TempDir Path tempDir) throws Exception {
+        AtomicReference<Path> createdArchive = new AtomicReference<>();
+        DockerSandbox sandbox =
+                new DockerSandbox(state("persist-io-fail")) {
+                    @Override
+                    Path createPersistTempFile() throws IOException {
+                        Path path = Files.createTempFile(tempDir, "persist-io-fail-", ".tar");
+                        createdArchive.set(path);
+                        return path;
+                    }
+                };
+        InputStream failingStream =
+                new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        throw new IOException("broken tar stream");
+                    }
+                };
+        Process tar = mock(Process.class);
+        when(tar.getInputStream()).thenReturn(failingStream);
+        when(tar.getErrorStream()).thenReturn(new ByteArrayInputStream(new byte[0]));
+        when(tar.waitFor(anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(tar.exitValue()).thenReturn(0);
+
+        try (var cli =
+                mockConstruction(
+                        ProcessBuilder.class,
+                        (builder, context) -> when(builder.start()).thenReturn(tar))) {
+            assertThrows(Exception.class, sandbox::doPersistWorkspace);
+            assertNotNull(createdArchive.get());
+            assertFalse(
+                    Files.exists(createdArchive.get()),
+                    "temporary tar archive must be cleaned up when stdout streaming fails");
         }
     }
 
