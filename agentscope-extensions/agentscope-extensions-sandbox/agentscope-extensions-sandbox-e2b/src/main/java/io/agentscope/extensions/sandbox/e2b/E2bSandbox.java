@@ -28,6 +28,7 @@ import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshot;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -315,6 +316,16 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
         envd().uploadFile(e2bState, requireWorkspaceTransferPath(absolutePath), content);
     }
 
+    @Override
+    public void uploadFile(String absolutePath, InputStream content, long contentLength)
+            throws Exception {
+        envd().uploadFile(
+                        e2bState,
+                        requireWorkspaceTransferPath(absolutePath),
+                        content,
+                        contentLength);
+    }
+
     /**
      * Download a file from the sandbox filesystem via the E2B Filesystem REST API.
      *
@@ -324,6 +335,11 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
     @Override
     public byte[] downloadFile(String absolutePath) throws Exception {
         return envd().downloadFile(e2bState, requireWorkspaceTransferPath(absolutePath));
+    }
+
+    @Override
+    public void downloadFile(String absolutePath, OutputStream sink) throws Exception {
+        envd().downloadFile(e2bState, requireWorkspaceTransferPath(absolutePath), sink);
     }
 
     @Override

@@ -28,6 +28,7 @@ import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.message.ToolExecutionDetails;
@@ -44,6 +45,7 @@ import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.tool.ShellExecuteTool;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.time.Duration;
 import java.util.Base64;
 import org.junit.jupiter.api.BeforeEach;
@@ -285,6 +287,41 @@ class KubernetesSandboxTest {
         when(files.read(eq("out/report.pdf"))).thenReturn(content);
 
         assertArrayEquals(content, sandbox.downloadFile("/workspace/out/report.pdf"));
+    }
+
+    @Test
+    void streamingFileTransferPreservesStreamsAndUsesFileApiRelativePaths() throws Exception {
+        when(commands.run(anyString())).thenReturn(new ExecutionResult("", "", 0));
+        InputStream source = mock(InputStream.class);
+        OutputStream sink = mock(OutputStream.class);
+
+        sandbox.uploadFile("/workspace/nested/data.bin", source, 5);
+        sandbox.downloadFile("/workspace/nested/data.bin", sink);
+
+        verify(commands).run("mkdir -p '/workspace/nested'");
+        verify(files).write("nested/data.bin", source, 5);
+        verify(files).read("nested/data.bin", sink);
+        verifyNoInteractions(source, sink);
+    }
+
+    @Test
+    void streamingFileTransferRejectsUnsafePathsAndInactiveConnectionsBeforeConsumingStreams() {
+        InputStream source = mock(InputStream.class);
+        OutputStream sink = mock(OutputStream.class);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> sandbox.uploadFile("/etc/private.bin", source, 1));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> sandbox.downloadFile("/workspace/../private.bin", sink));
+        when(sdkSandbox.isActive()).thenReturn(false);
+        assertThrows(
+                SandboxException.SandboxRuntimeException.class,
+                () -> sandbox.uploadFile("/workspace/data.bin", source, 1));
+        assertThrows(
+                SandboxException.SandboxRuntimeException.class,
+                () -> sandbox.downloadFile("/workspace/data.bin", sink));
+        verifyNoInteractions(source, sink, files, commands);
     }
 
     @Test

@@ -21,7 +21,13 @@ import io.agentscope.core.event.ToolCallStartEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.UserMessage;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
+import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -36,6 +42,8 @@ import java.nio.file.Path;
  *   <li><b>Multi-user path isolation</b> — different {@code userId} values bucket runtime data
  *       into separate workspace sub-directories (e.g. {@code workspace/alice/} vs
  *       {@code workspace/bob/}).</li>
+ *   <li><b>Streaming file transfers</b> — uploads and downloads use caller-owned streams
+ *       through the configured {@link AbstractFilesystem}.</li>
  *   <li><b>Shell execution</b> — the agent can run host commands via {@code execute}.</li>
  * </ol>
  *
@@ -85,6 +93,27 @@ public class WorkspaceLocalShellExample {
 
         RuntimeContext aliceCtx =
                 RuntimeContext.builder().userId("alice").sessionId("alice-s1").build();
+
+        // ── Upload and download through the filesystem API ──────────────────
+
+        AbstractFilesystem filesystem = agent.getWorkspaceManager().getFilesystem();
+        Path source = workspace.resolve("transfer-source.txt");
+        Files.writeString(source, "Hello from streamed file transfer");
+        try (InputStream content = Files.newInputStream(source)) {
+            FileUploadResponse upload =
+                    filesystem.uploadFile(aliceCtx, "transfer.txt", content, Files.size(source));
+            if (!upload.isSuccess()) {
+                throw new IOException("Upload failed: " + upload.error());
+            }
+        }
+        Path downloaded = workspace.resolve("transfer-downloaded.txt");
+        try (OutputStream sink = Files.newOutputStream(downloaded)) {
+            FileDownloadResponse download = filesystem.downloadFile(aliceCtx, "transfer.txt", sink);
+            if (!download.isSuccess()) {
+                throw new IOException("Download failed: " + download.error());
+            }
+        }
+        System.out.println("Downloaded file: " + Files.readString(downloaded));
 
         System.out.print("Agent: ");
         agent.streamEvents(
