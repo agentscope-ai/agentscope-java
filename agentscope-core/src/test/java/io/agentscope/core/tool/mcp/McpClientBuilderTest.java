@@ -31,6 +31,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 
 class McpClientBuilderTest {
 
@@ -85,10 +87,8 @@ class McpClientBuilderTest {
     }
 
     @Test
+    @EnabledOnOs(OS.WINDOWS)
     void testStdioTransport_WindowsCmdExe_Varargs() {
-        if (!System.getProperty("os.name").toLowerCase().contains("win")) {
-            return;
-        }
         McpClientWrapper wrapper =
                 McpClientBuilder.create("stdio-client")
                         .stdioTransport(
@@ -110,14 +110,17 @@ class McpClientBuilderTest {
     }
 
     @Test
+    @EnabledOnOs(OS.WINDOWS)
     void testStdioTransport_WindowsCmdExe_List() {
-        if (!System.getProperty("os.name").toLowerCase().contains("win")) {
-            return;
-        }
         McpClientWrapper wrapper =
                 McpClientBuilder.create("stdio-client")
                         .stdioTransport(
-                                "uvx", List.of("mcp-server-time", "--local-timezone=UTC"), Map.of())
+                                "npx",
+                                List.of(
+                                        "-y",
+                                        "@modelcontextprotocol/server-filesystem",
+                                        System.getProperty("java.io.tmpdir")),
+                                Map.of())
                         .initializationTimeout(Duration.ofSeconds(120))
                         .buildSync();
         try {
