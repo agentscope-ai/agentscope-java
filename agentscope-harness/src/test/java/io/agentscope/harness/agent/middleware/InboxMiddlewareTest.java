@@ -48,6 +48,7 @@ import io.agentscope.harness.agent.bus.WorkspaceAsyncToolRegistry;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import java.nio.file.Files;
 import java.time.Duration;
@@ -252,11 +253,12 @@ class InboxMiddlewareTest {
                     boolean truncate = true;
 
                     @Override
-                    public LsResult ls(RuntimeContext runtime, String path) {
+                    public ListingResult<LsResult> lsDetailed(RuntimeContext runtime, String path) {
                         if (truncate && path.startsWith("/bus/queues/")) {
-                            return new LsResult("inbox listing incomplete", null, true);
+                            return new ListingResult<>(
+                                    LsResult.fail("inbox listing incomplete"), true);
                         }
-                        return super.ls(runtime, path);
+                        return super.lsDetailed(runtime, path);
                     }
                 };
         var registry = new WorkspaceAsyncToolRegistry(fs, "/reg");

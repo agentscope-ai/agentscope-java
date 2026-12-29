@@ -17,10 +17,19 @@ package io.agentscope.harness.agent.filesystem;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import java.util.function.Predicate;
 
 /** Grep hits and an existence check for paths in that search, including nonmatching files. */
-public record GrepListing(GrepResult result, Predicate<String> exists) {
+public record GrepListing(GrepResult result, boolean truncated, Predicate<String> exists) {
+    public GrepListing(GrepResult result, Predicate<String> exists) {
+        this(result, false, exists);
+    }
+
+    public GrepListing(ListingResult<GrepResult> page, Predicate<String> exists) {
+        this(page.result(), page.truncated(), exists);
+    }
+
     /** A backend that can reuse its search listing when merging an overlay. */
     public interface Source {
         GrepListing grepWithListing(RuntimeContext rc, String pattern, String path, String glob);
@@ -28,9 +37,13 @@ public record GrepListing(GrepResult result, Predicate<String> exists) {
 
     static GrepListing search(
             AbstractFilesystem fs, RuntimeContext rc, String pattern, String path, String glob) {
-        if (!WorkspaceGlob.replayMatching() && fs instanceof Source source) {
+        if (WorkspaceGlob.replayMatching()) {
+            return new GrepListing(fs.grep(rc, pattern, path, glob), file -> fs.exists(rc, file));
+        }
+        if (fs instanceof Source source) {
             return source.grepWithListing(rc, pattern, path, glob);
         }
-        return new GrepListing(fs.grep(rc, pattern, path, glob), file -> fs.exists(rc, file));
+        return new GrepListing(
+                fs.grepDetailed(rc, pattern, path, glob), file -> fs.exists(rc, file));
     }
 }

@@ -35,6 +35,7 @@ import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
@@ -515,7 +516,8 @@ class CompositeFilesystemRoutingTest {
     @ValueSource(strings = {"/", "."})
     void rootLsPropagatesDefaultFailure(String path) {
         var fallback = mock(AbstractFilesystem.class);
-        when(fallback.ls(CTX, "/")).thenReturn(LsResult.fail("default unavailable"));
+        when(fallback.lsDetailed(CTX, "/"))
+                .thenReturn(ListingResult.of(LsResult.fail("default unavailable")));
         var fs = new CompositeFilesystem(fallback, Map.of());
         var result = fs.ls(CTX, path);
         assertFalse(result.isSuccess());
@@ -527,8 +529,8 @@ class CompositeFilesystemRoutingTest {
     @org.junit.jupiter.params.provider.NullSource
     void rootGlobPropagatesDefaultFailure(String path) {
         var fallback = mock(AbstractFilesystem.class);
-        when(fallback.glob(CTX, "**/*.md", path))
-                .thenReturn(GlobResult.fail("default unavailable"));
+        when(fallback.globDetailed(CTX, "**/*.md", path))
+                .thenReturn(ListingResult.of(GlobResult.fail("default unavailable")));
         var fs = new CompositeFilesystem(fallback, Map.of());
         var result = fs.glob(CTX, "**/*.md", path);
         assertFalse(result.isSuccess());
@@ -539,7 +541,8 @@ class CompositeFilesystemRoutingTest {
     void rootGlobPropagatesRelevantRouteFailure() {
         var fallback = new RemoteFilesystem(new InMemoryStore(), List.of("default"));
         var route = mock(AbstractFilesystem.class);
-        when(route.glob(CTX, "**/*.md", "/")).thenReturn(GlobResult.fail("route unavailable"));
+        when(route.globDetailed(CTX, "**/*.md", "/"))
+                .thenReturn(ListingResult.of(GlobResult.fail("route unavailable")));
         var fs = new CompositeFilesystem(fallback, Map.of("memory/", route));
         var result = fs.glob(CTX, "**/*.md", "/");
         assertFalse(result.isSuccess());
@@ -591,6 +594,7 @@ class CompositeFilesystemRoutingTest {
     void rootGlobCanUseABasenameOnlyMountedBackend() {
         var fallback = new RemoteFilesystem(new InMemoryStore());
         var mount = mock(AbstractFilesystem.class);
+        when(mount.globDetailed(eq(CTX), anyString(), eq("/"))).thenCallRealMethod();
         when(mount.glob(eq(CTX), anyString(), eq("/")))
                 .thenAnswer(
                         call ->
@@ -855,12 +859,18 @@ class CompositeFilesystemRoutingTest {
         var child = mock(AbstractFilesystem.class);
         var unrelated = mock(AbstractFilesystem.class);
         var fallback = mock(AbstractFilesystem.class);
-        when(parent.glob(CTX, "*.md", "/sub")).thenReturn(GlobResult.success(List.of()));
-        when(parent.grep(CTX, "NEEDLE", "/sub", null)).thenReturn(GrepResult.success(List.of()));
-        when(child.glob(CTX, "*.md", "/"))
-                .thenReturn(GlobResult.success(List.of(FileInfo.ofFile("/a.md", 1L, ""))));
-        when(child.grep(CTX, "NEEDLE", "/", null))
-                .thenReturn(GrepResult.success(List.of(new GrepMatch("/a.md", 1, "NEEDLE"))));
+        when(parent.globDetailed(CTX, "*.md", "/sub"))
+                .thenReturn(ListingResult.of(GlobResult.success(List.of())));
+        when(parent.grepDetailed(CTX, "NEEDLE", "/sub", null))
+                .thenReturn(ListingResult.of(GrepResult.success(List.of())));
+        when(child.globDetailed(CTX, "*.md", "/"))
+                .thenReturn(
+                        ListingResult.of(
+                                GlobResult.success(List.of(FileInfo.ofFile("/a.md", 1L, "")))));
+        when(child.grepDetailed(CTX, "NEEDLE", "/", null))
+                .thenReturn(
+                        ListingResult.of(
+                                GrepResult.success(List.of(new GrepMatch("/a.md", 1, "NEEDLE")))));
         var fs =
                 new CompositeFilesystem(
                         fallback,
@@ -878,21 +888,22 @@ class CompositeFilesystemRoutingTest {
                 fs.grep(CTX, "NEEDLE", "scratch/sub", null).matches().stream()
                         .map(GrepMatch::path)
                         .toList());
-        verify(parent, never()).glob(CTX, "*.md", "/");
-        verify(parent, never()).grep(CTX, "NEEDLE", "/", null);
-        verify(unrelated, never()).glob(any(), anyString(), anyString());
-        verify(unrelated, never()).grep(any(), anyString(), any(), any());
-        verify(fallback, never()).glob(any(), anyString(), anyString());
-        verify(fallback, never()).grep(any(), anyString(), any(), any());
+        verify(parent, never()).globDetailed(CTX, "*.md", "/");
+        verify(parent, never()).grepDetailed(CTX, "NEEDLE", "/", null);
+        verify(unrelated, never()).globDetailed(any(), anyString(), anyString());
+        verify(unrelated, never()).grepDetailed(any(), anyString(), any(), any());
+        verify(fallback, never()).globDetailed(any(), anyString(), anyString());
+        verify(fallback, never()).grepDetailed(any(), anyString(), any(), any());
     }
 
     @Test
     void scopedSearchPropagatesDescendantRouteFailures() {
         var parent = new RemoteFilesystem(new InMemoryStore(), List.of("parent"));
         var child = mock(AbstractFilesystem.class);
-        when(child.glob(CTX, "*.md", "/")).thenReturn(GlobResult.fail("child glob unavailable"));
-        when(child.grep(CTX, "NEEDLE", "/", null))
-                .thenReturn(GrepResult.fail("child grep unavailable"));
+        when(child.globDetailed(CTX, "*.md", "/"))
+                .thenReturn(ListingResult.of(GlobResult.fail("child glob unavailable")));
+        when(child.grepDetailed(CTX, "NEEDLE", "/", null))
+                .thenReturn(ListingResult.of(GrepResult.fail("child grep unavailable")));
         var fs =
                 new CompositeFilesystem(
                         new RemoteFilesystem(new InMemoryStore(), List.of("default")),
@@ -963,7 +974,7 @@ class CompositeFilesystemRoutingTest {
                 fs.glob(CTX, "*.md", "scratch/deep/").matches().stream()
                         .map(FileInfo::path)
                         .toList());
-        verify(unrelated, never()).glob(any(), anyString(), anyString());
+        verify(unrelated, never()).globDetailed(any(), anyString(), anyString());
     }
 
     @Test
@@ -1084,9 +1095,12 @@ class CompositeFilesystemRoutingTest {
     @ValueSource(strings = {"scratch", "scratch/"})
     void routedEnumerationPropagatesFailures(String prefix) {
         var routed = mock(AbstractFilesystem.class);
-        when(routed.ls(CTX, "/")).thenReturn(LsResult.fail("ls unavailable"));
-        when(routed.glob(CTX, "*.md", "/")).thenReturn(GlobResult.fail("glob unavailable"));
-        when(routed.grep(CTX, "NEEDLE", "/", null)).thenReturn(GrepResult.fail("grep unavailable"));
+        when(routed.lsDetailed(CTX, "/"))
+                .thenReturn(ListingResult.of(LsResult.fail("ls unavailable")));
+        when(routed.globDetailed(CTX, "*.md", "/"))
+                .thenReturn(ListingResult.of(GlobResult.fail("glob unavailable")));
+        when(routed.grepDetailed(CTX, "NEEDLE", "/", null))
+                .thenReturn(ListingResult.of(GrepResult.fail("grep unavailable")));
         var fs =
                 new CompositeFilesystem(
                         new RemoteFilesystem(new InMemoryStore(), List.of("default")),
@@ -1101,7 +1115,8 @@ class CompositeFilesystemRoutingTest {
     @Test
     void rootLsExposesMountsWithoutEnumeratingTheirContents() {
         var routed = mock(AbstractFilesystem.class);
-        when(routed.ls(CTX, "/")).thenReturn(LsResult.fail("route unavailable"));
+        when(routed.lsDetailed(CTX, "/"))
+                .thenReturn(ListingResult.of(LsResult.fail("route unavailable")));
         var fs =
                 new CompositeFilesystem(
                         new RemoteFilesystem(new InMemoryStore(), List.of("default")),
@@ -1109,7 +1124,7 @@ class CompositeFilesystemRoutingTest {
         assertEquals(
                 List.of("scratch/"),
                 fs.ls(CTX, "/").entries().stream().map(FileInfo::path).toList());
-        verify(routed, never()).ls(CTX, "/");
+        verify(routed, never()).lsDetailed(CTX, "/");
     }
 
     @Test

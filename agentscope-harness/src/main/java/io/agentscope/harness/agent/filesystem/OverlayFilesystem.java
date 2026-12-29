@@ -16,6 +16,7 @@
 package io.agentscope.harness.agent.filesystem;
 
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.harness.agent.filesystem.internal.ListingCompatibility;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ExecuteResponse;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -24,6 +25,7 @@ import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -200,46 +202,73 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
      * same location then listed as an exception but read as not found.
      */
 
-    private static LsResult lsOrNothing(
-            AbstractFilesystem layer, RuntimeContext runtimeContext, String path) {
+    private static ListingResult<LsResult> lsOrNothing(
+            AbstractFilesystem layer, RuntimeContext runtimeContext, String path, boolean replay) {
         try {
-            return layer.ls(runtimeContext, path);
+            return replay
+                    ? ListingResult.of(layer.ls(runtimeContext, path))
+                    : layer.lsDetailed(runtimeContext, path);
         } catch (SecurityException invisible) {
-            return LsResult.success(List.of());
+            return ListingResult.of(LsResult.success(List.of()));
         }
     }
 
-    private static GrepResult grepOrNothing(
+    private static ListingResult<GrepResult> grepOrNothing(
             AbstractFilesystem layer,
             RuntimeContext runtimeContext,
             String pattern,
             String path,
-            String glob) {
+            String glob,
+            boolean replay) {
         try {
-            return layer.grep(runtimeContext, pattern, path, glob);
+            return replay
+                    ? ListingResult.of(layer.grep(runtimeContext, pattern, path, glob))
+                    : layer.grepDetailed(runtimeContext, pattern, path, glob);
         } catch (SecurityException invisible) {
-            return GrepResult.success(List.of());
+            return ListingResult.of(GrepResult.success(List.of()));
         }
     }
 
-    private static GlobResult globOrNothing(
-            AbstractFilesystem layer, RuntimeContext runtimeContext, String pattern, String path) {
+    private static ListingResult<GlobResult> globOrNothing(
+            AbstractFilesystem layer,
+            RuntimeContext runtimeContext,
+            String pattern,
+            String path,
+            boolean replay) {
         try {
-            return layer.glob(runtimeContext, pattern, path);
+            return replay
+                    ? ListingResult.of(layer.glob(runtimeContext, pattern, path))
+                    : layer.globDetailed(runtimeContext, pattern, path);
         } catch (SecurityException invisible) {
-            return GlobResult.success(List.of());
+            return ListingResult.of(GlobResult.success(List.of()));
         }
     }
 
     @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
+        return ListingCompatibility.legacyLs(queryLs(runtimeContext, path));
+    }
+
+    @Override
+    public ListingResult<LsResult> lsDetailed(RuntimeContext runtimeContext, String path) {
+        if (ListingCompatibility.overridesLs(this, OverlayFilesystem.class)) {
+            return ListingResult.of(ls(runtimeContext, path));
+        }
+        return queryLs(runtimeContext, path);
+    }
+
+    private ListingResult<LsResult> queryLs(RuntimeContext runtimeContext, String path) {
         return requiresLegacyFilesystemReplay()
                 ? withLegacyListing(() -> listLayers(runtimeContext, path))
                 : listLayers(runtimeContext, path);
     }
 
-    static LsResult withLegacyListing(Supplier<LsResult> listing) {
-        if (Boolean.TRUE.equals(LEGACY_LISTING.get())) return listing.get();
+    static boolean legacyListing() {
+        return Boolean.TRUE.equals(LEGACY_LISTING.get());
+    }
+
+    static <T> T withLegacyListing(Supplier<T> listing) {
+        if (legacyListing()) return listing.get();
         LEGACY_LISTING.set(true);
         try {
             return listing.get();
@@ -248,17 +277,17 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
         }
     }
 
-    private LsResult listLayers(RuntimeContext runtimeContext, String path) {
-        LsResult upperResult = lsOrNothing(upper, runtimeContext, path);
-        LsResult lowerResult = lsOrNothing(lower, runtimeContext, path);
+    private ListingResult<LsResult> listLayers(RuntimeContext runtimeContext, String path) {
+        boolean replay = legacyListing();
+        var upperPage = lsOrNothing(upper, runtimeContext, path, replay);
+        var lowerPage = lsOrNothing(lower, runtimeContext, path, replay);
+        var upperResult = upperPage.result();
+        var lowerResult = lowerPage.result();
 
-        boolean replay = Boolean.TRUE.equals(LEGACY_LISTING.get());
-        if (!replay) {
-            if (upperResult.truncated() && !upperResult.isSuccess()) return upperResult;
-            if (lowerResult.truncated() && !lowerResult.isSuccess()) return lowerResult;
-        }
+        if (upperPage.truncated() && !upperResult.isSuccess()) return upperPage;
+        if (lowerPage.truncated() && !lowerResult.isSuccess()) return lowerPage;
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
-            return lowerResult;
+            return lowerPage;
         }
 
         // Keyed by entry, not by spelling: the layers disagree on the leading slash, so the raw
@@ -267,9 +296,7 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
         if (lowerResult.isSuccess() && lowerResult.entries() != null) {
             for (FileInfo fi : lowerResult.entries()) {
                 // A missing entry in an incomplete upper page may still shadow this lower entry.
-                if (!replay
-                        && upperResult.truncated()
-                        && contains(upper, runtimeContext, listedPath(fi))) {
+                if (upperPage.truncated() && contains(upper, runtimeContext, listedPath(fi))) {
                     continue;
                 }
                 merged.put(listingKey(lower, runtimeContext, fi), fi);
@@ -280,10 +307,9 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
                 merged.put(listingKey(upper, runtimeContext, fi), fi);
             }
         }
-        return new LsResult(
-                null,
-                new ArrayList<>(merged.values()),
-                !replay && (upperResult.truncated() || lowerResult.truncated()));
+        return new ListingResult<>(
+                LsResult.success(new ArrayList<>(merged.values())),
+                upperPage.truncated() || lowerPage.truncated());
     }
 
     private String listingKey(AbstractFilesystem layer, RuntimeContext rc, FileInfo file) {
@@ -340,14 +366,29 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        return ListingCompatibility.legacyGrep(queryGrep(runtimeContext, pattern, path, glob));
+    }
+
+    @Override
+    public ListingResult<GrepResult> grepDetailed(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        if (ListingCompatibility.overridesGrep(this, OverlayFilesystem.class)) {
+            return ListingResult.of(grep(runtimeContext, pattern, path, glob));
+        }
+        return queryGrep(runtimeContext, pattern, path, glob);
+    }
+
+    private ListingResult<GrepResult> queryGrep(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
         return requiresLegacyFilesystemReplay()
                 ? WorkspaceGlob.withReplayMatcher(
                         () -> grepLayers(runtimeContext, pattern, path, glob))
                 : grepLayers(runtimeContext, pattern, path, glob);
     }
 
-    private GrepResult grepLayers(
+    private ListingResult<GrepResult> grepLayers(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        boolean replay = WorkspaceGlob.replayMatching();
         GrepListing listing;
         try {
             listing = GrepListing.search(upper, runtimeContext, pattern, path, glob);
@@ -356,17 +397,17 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
                     new GrepListing(
                             GrepResult.success(List.of()), p -> contains(upper, runtimeContext, p));
         }
-        GrepResult upperResult = listing.result();
-        GrepResult lowerResult = grepOrNothing(lower, runtimeContext, pattern, path, glob);
+        var lowerPage = grepOrNothing(lower, runtimeContext, pattern, path, glob, replay);
+        var upperResult = listing.result();
+        var lowerResult = lowerPage.result();
 
-        boolean replay = WorkspaceGlob.replayMatching();
-        if (!replay) {
-            if (upperResult.truncated() && !upperResult.isSuccess()) return upperResult;
-            if (lowerResult.truncated() && !lowerResult.isSuccess()) return lowerResult;
+        if (listing.truncated() && !upperResult.isSuccess()) {
+            return new ListingResult<>(upperResult, true);
         }
+        if (lowerPage.truncated() && !lowerResult.isSuccess()) return lowerPage;
 
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
-            return lowerResult;
+            return lowerPage;
         }
 
         Map<String, GrepMatch> merged = new LinkedHashMap<>();
@@ -389,20 +430,35 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
                 merged.put(searchKey(upper, runtimeContext, m.path()) + ":" + m.line(), m);
             }
         }
-        return new GrepResult(
-                null,
-                new ArrayList<>(merged.values()),
-                !replay && (upperResult.truncated() || lowerResult.truncated()));
+        return new ListingResult<>(
+                GrepResult.success(new ArrayList<>(merged.values())),
+                listing.truncated() || lowerPage.truncated());
     }
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
+        return ListingCompatibility.legacyGlob(queryGlob(runtimeContext, pattern, path));
+    }
+
+    @Override
+    public ListingResult<GlobResult> globDetailed(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        if (ListingCompatibility.overridesGlob(this, OverlayFilesystem.class)) {
+            return ListingResult.of(glob(runtimeContext, pattern, path));
+        }
+        return queryGlob(runtimeContext, pattern, path);
+    }
+
+    private ListingResult<GlobResult> queryGlob(
+            RuntimeContext runtimeContext, String pattern, String path) {
         return requiresLegacyFilesystemReplay()
                 ? WorkspaceGlob.withReplayMatcher(() -> globLayers(runtimeContext, pattern, path))
                 : globLayers(runtimeContext, pattern, path);
     }
 
-    private GlobResult globLayers(RuntimeContext runtimeContext, String pattern, String path) {
+    private ListingResult<GlobResult> globLayers(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        boolean replay = WorkspaceGlob.replayMatching();
         GlobListing listing;
         try {
             listing = GlobListing.search(upper, runtimeContext, pattern, path);
@@ -412,24 +468,24 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
                             GlobResult.success(List.of()),
                             file -> contains(upper, runtimeContext, file));
         }
-        GlobResult upperResult = listing.result();
-        GlobResult lowerResult = globOrNothing(lower, runtimeContext, pattern, path);
+        var lowerPage = globOrNothing(lower, runtimeContext, pattern, path, replay);
+        var upperResult = listing.result();
+        var lowerResult = lowerPage.result();
 
-        boolean replay = WorkspaceGlob.replayMatching();
-        if (!replay) {
-            if (upperResult.truncated() && !upperResult.isSuccess()) return upperResult;
-            if (lowerResult.truncated() && !lowerResult.isSuccess()) return lowerResult;
+        if (listing.truncated() && !upperResult.isSuccess()) {
+            return new ListingResult<>(upperResult, true);
         }
+        if (lowerPage.truncated() && !lowerResult.isSuccess()) return lowerPage;
 
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
-            return lowerResult;
+            return lowerPage;
         }
 
-        boolean truncated = !replay && (upperResult.truncated() || lowerResult.truncated());
+        boolean truncated = listing.truncated() || lowerPage.truncated();
         Map<String, FileInfo> merged = new LinkedHashMap<>();
         if (lowerResult.isSuccess() && lowerResult.matches() != null) {
             var matcher =
-                    WorkspaceGlob.replayMatching() || lowerResult.matches().isEmpty()
+                    replay || lowerResult.matches().isEmpty()
                             ? null
                             : new WorkspaceGlob.MountMatcher(
                                     WorkspaceGlob.relativePattern(pattern), true);
@@ -457,7 +513,7 @@ public class OverlayFilesystem implements AbstractFilesystem, WorkspaceGlob.View
                 merged.put(searchKey(upper, runtimeContext, fi.path()), fi);
             }
         }
-        return new GlobResult(null, new ArrayList<>(merged.values()), truncated);
+        return new ListingResult<>(GlobResult.success(new ArrayList<>(merged.values())), truncated);
     }
 
     private static boolean contains(AbstractFilesystem backend, RuntimeContext rc, String path) {

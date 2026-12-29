@@ -112,7 +112,7 @@ Remote file search matches keys case-sensitively with `/` as the separator. For 
 
 An overlay calls a custom layer's `grep` implementation. During normal workspace use,
 `ls`, `grep`, and `glob` return an error if either layer reports truncated sandbox output.
-A custom backend can also return rows with `truncated=true`. Workspace file tools show the visible rows and report that the total is unknown, including when the returned page is empty. Local mounts use host matching rules. On Windows, `[!a].md` excludes local `A.md` but can match the remote key `A.md`.
+Use `lsDetailed`, `grepDetailed`, or `globDetailed` to receive a `ListingResult` containing the ordinary result and the backend’s truncation flag. A backend can return partial rows with `truncated=true`. Existing backends inherit detailed methods that call their ordinary operations. Built-in workspace views return an error to ordinary callers when a successful page is known to be incomplete. Workspace file tools show the visible rows and report that the total is unknown, including when the returned page is empty. Local mounts use host matching rules. On Windows, `[!a].md` excludes local `A.md` but can match the remote key `A.md`.
 Historical replay retains the original listing and search behavior. Ordinary directory listings preserve literal backslashes
 in remote names, so the file `notes\` and the directory `notes/` are both visible.
 

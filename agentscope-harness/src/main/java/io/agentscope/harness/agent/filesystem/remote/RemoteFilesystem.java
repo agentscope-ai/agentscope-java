@@ -489,9 +489,12 @@ public class RemoteFilesystem
     @Override
     public GrepListing grepWithListing(
             RuntimeContext rc, String pattern, String path, String glob) {
-        // Subclasses may override either grep or exists. Preserve their public dispatch.
-        if (getClass() != RemoteFilesystem.class) {
+        if (usesLegacyKeys() || WorkspaceGlob.replayMatching()) {
             return new GrepListing(grep(rc, pattern, path, glob), file -> exists(rc, file));
+        }
+        // A subclass can override the search or existence check independently.
+        if (getClass() != RemoteFilesystem.class) {
+            return new GrepListing(grepDetailed(rc, pattern, path, glob), file -> exists(rc, file));
         }
         return grepListing(rc, pattern, path, glob, true);
     }
@@ -583,9 +586,12 @@ public class RemoteFilesystem
 
     @Override
     public GlobListing globWithListing(RuntimeContext rc, String pattern, String path) {
-        // Subclasses can override glob or exists independently.
-        if (getClass() != RemoteFilesystem.class || usesLegacyKeys()) {
+        if (usesLegacyKeys() || WorkspaceGlob.replayMatching()) {
             return new GlobListing(glob(rc, pattern, path), file -> exists(rc, file));
+        }
+        // A subclass can override the search or existence check independently.
+        if (getClass() != RemoteFilesystem.class) {
+            return new GlobListing(globDetailed(rc, pattern, path), file -> exists(rc, file));
         }
         return globListing(rc, pattern, path, true);
     }

@@ -27,6 +27,7 @@ import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -105,7 +106,8 @@ class WorkspaceAsyncToolRegistryTest {
     @Test
     void truncatedListingLeavesRunningRecordAvailableForCompletionRetry() throws IOException {
         var lower = mock(AbstractFilesystem.class);
-        when(lower.ls(any(), anyString())).thenReturn(LsResult.success(List.of()));
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(ListingResult.of(LsResult.success(List.of())));
         var overlay = OverlayFilesystem.of(new LocalFilesystem(tempDir, true), lower);
         registry = new WorkspaceAsyncToolRegistry(overlay, "/async-tools");
         var record =
@@ -114,7 +116,8 @@ class WorkspaceAsyncToolRegistryTest {
         registry.register(record).block();
         assertEquals(List.of(record), registry.findStale("s1", Duration.ZERO).block());
 
-        when(lower.ls(any(), anyString())).thenReturn(new LsResult("output limit", null, true));
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(new ListingResult<>(LsResult.fail("output limit"), true));
         var scanError =
                 assertThrows(
                         IllegalStateException.class,
@@ -125,7 +128,8 @@ class WorkspaceAsyncToolRegistryTest {
                         IllegalStateException.class, () -> registry.complete("r1", "done").block());
         assertTrue(completeError.getMessage().contains("truncated"));
 
-        when(lower.ls(any(), anyString())).thenReturn(LsResult.success(List.of()));
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(ListingResult.of(LsResult.success(List.of())));
         assertEquals(List.of(record), registry.findStale("s1", Duration.ZERO).block());
         registry.complete("r1", "done").block();
         String stored = Files.readString(tempDir.resolve("async-tools/s1/r1.json"));

@@ -34,6 +34,7 @@ import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
 import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
@@ -105,11 +106,11 @@ class WakeupDispatcherTest {
         var fs =
                 new LocalFilesystem(tmpDir, true) {
                     @Override
-                    public LsResult ls(RuntimeContext ctx, String path) {
+                    public ListingResult<LsResult> lsDetailed(RuntimeContext ctx, String path) {
                         if (path.replaceAll("/+$", "").equals(unavailable.get())) {
-                            return new LsResult("output limit", null, true);
+                            return new ListingResult<>(LsResult.fail("output limit"), true);
                         }
-                        return super.ls(ctx, path);
+                        return super.lsDetailed(ctx, path);
                     }
                 };
         var bus = new WorkspaceMessageBus(fs, "/bus", Duration.ofDays(1));

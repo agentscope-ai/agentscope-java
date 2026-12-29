@@ -110,17 +110,19 @@ class BaseSandboxFilesystemTest {
             var partial = new FixedResponseFilesystem(new ExecuteResponse("partial", 0, true));
             var complete = new RemoteFilesystem(new InMemoryStore());
             assertTrue(complete.write(RT, "workspace/a.txt", "needle").isSuccess());
+            var ls = partial.lsDetailed(RT, "/workspace");
+            var glob = partial.globDetailed(RT, "*.txt", "/workspace");
+            var grep = partial.grepDetailed(RT, "needle", "/workspace", null);
+            assertTrue(ls.truncated());
+            assertTrue(glob.truncated());
+            assertTrue(grep.truncated());
             for (var overlay :
                     List.of(
                             OverlayFilesystem.of(partial, complete),
                             OverlayFilesystem.of(complete, partial))) {
-                assertEquals(partial.ls(RT, "/workspace"), overlay.ls(RT, "/workspace"));
-                assertEquals(
-                        partial.glob(RT, "*.txt", "/workspace"),
-                        overlay.glob(RT, "*.txt", "/workspace"));
-                assertEquals(
-                        partial.grep(RT, "needle", "/workspace", null),
-                        overlay.grep(RT, "needle", "/workspace", null));
+                assertEquals(ls, overlay.lsDetailed(RT, "/workspace"));
+                assertEquals(glob, overlay.globDetailed(RT, "*.txt", "/workspace"));
+                assertEquals(grep, overlay.grepDetailed(RT, "needle", "/workspace", null));
             }
         }
 

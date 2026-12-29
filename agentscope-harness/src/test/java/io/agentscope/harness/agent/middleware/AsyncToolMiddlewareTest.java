@@ -36,6 +36,7 @@ import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceAsyncToolRegistry;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import java.nio.file.Files;
 import java.time.Duration;
@@ -170,10 +171,10 @@ class AsyncToolMiddlewareTest {
         var fs =
                 new LocalFilesystem(tempDir, true) {
                     @Override
-                    public LsResult ls(RuntimeContext context, String path) {
+                    public ListingResult<LsResult> lsDetailed(RuntimeContext context, String path) {
                         return "/registry".equals(path)
-                                ? new LsResult("output limit", null, true)
-                                : super.ls(context, path);
+                                ? new ListingResult<>(LsResult.fail("output limit"), true)
+                                : super.lsDetailed(context, path);
                     }
                 };
         var callbacks = new java.util.ArrayList<String>();

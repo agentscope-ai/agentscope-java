@@ -17,11 +17,13 @@ package io.agentscope.harness.agent.filesystem;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.journal.AtomicJournalStorage;
+import io.agentscope.harness.agent.filesystem.internal.ListingCompatibility;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -96,7 +98,15 @@ public final class BakedContextFilesystem
 
     @Override
     public LsResult ls(RuntimeContext runtimeContext, String path) {
-        return delegate.ls(bakedRc, path);
+        return ListingCompatibility.legacyLs(lsDetailed(runtimeContext, path));
+    }
+
+    @Override
+    public ListingResult<LsResult> lsDetailed(RuntimeContext runtimeContext, String path) {
+        if (OverlayFilesystem.legacyListing() || requiresLegacyFilesystemReplay()) {
+            return ListingResult.of(delegate.ls(bakedRc, path));
+        }
+        return delegate.lsDetailed(bakedRc, path);
     }
 
     @Override
@@ -127,12 +137,30 @@ public final class BakedContextFilesystem
     @Override
     public GrepResult grep(
             RuntimeContext runtimeContext, String pattern, String path, String glob) {
-        return delegate.grep(bakedRc, pattern, path, glob);
+        return ListingCompatibility.legacyGrep(grepDetailed(runtimeContext, pattern, path, glob));
+    }
+
+    @Override
+    public ListingResult<GrepResult> grepDetailed(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        if (WorkspaceGlob.replayMatching() || requiresLegacyFilesystemReplay()) {
+            return ListingResult.of(delegate.grep(bakedRc, pattern, path, glob));
+        }
+        return delegate.grepDetailed(bakedRc, pattern, path, glob);
     }
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
-        return delegate.glob(bakedRc, pattern, path);
+        return ListingCompatibility.legacyGlob(globDetailed(runtimeContext, pattern, path));
+    }
+
+    @Override
+    public ListingResult<GlobResult> globDetailed(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        if (WorkspaceGlob.replayMatching() || requiresLegacyFilesystemReplay()) {
+            return ListingResult.of(delegate.glob(bakedRc, pattern, path));
+        }
+        return delegate.globDetailed(bakedRc, pattern, path);
     }
 
     @Override

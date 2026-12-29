@@ -39,6 +39,7 @@ import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -81,7 +82,8 @@ class WorkspaceMessageBusTest {
 
     private AbstractFilesystem useOverlayBus(LocalFilesystem upper) {
         var lower = mock(AbstractFilesystem.class);
-        when(lower.ls(any(), anyString())).thenReturn(LsResult.success(List.of()));
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(ListingResult.of(LsResult.success(List.of())));
         bus = new WorkspaceMessageBus(OverlayFilesystem.of(upper, lower), "/bus");
         return lower;
     }
@@ -157,13 +159,15 @@ class WorkspaceMessageBusTest {
         bus.backgroundCompletion(
                         "user", "session", "agent", "execution", completion.payload(), true)
                 .block();
-        when(lower.ls(any(), anyString())).thenReturn(new LsResult("output limit", null, true));
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(new ListingResult<>(LsResult.fail("output limit"), true));
 
         assertListingTruncated(bus.backgroundWakeups());
         assertListingTruncated(bus.hasBackgroundWakeup("user", "session"));
         assertListingTruncated(bus.backgroundCompletions("user", "session", 1));
 
-        when(lower.ls(any(), anyString())).thenReturn(LsResult.success(List.of()));
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(ListingResult.of(LsResult.success(List.of())));
         assertEquals(List.of(completion), bus.backgroundWakeups().block());
         assertTrue(bus.hasBackgroundWakeup("user", "session").block());
         assertEquals(List.of(completion), bus.backgroundCompletions("user", "session", 1).block());
@@ -260,12 +264,11 @@ class WorkspaceMessageBusTest {
         Path ready = tempDir.resolve(entry.substring(1) + ".ready");
         Path body = ready.resolveSibling(id + ".payload");
         Path claim = ready.resolveSibling(id + ".ready.claim");
-        LsResult truncated =
+        LsResult result =
                 hasPartialEntries
-                        ? new LsResult(
-                                null, List.of(FileInfo.ofFile(entry + ".ready", 0, null)), true)
-                        : new LsResult("output limit", null, true);
-        when(lower.ls(any(), anyString())).thenReturn(truncated);
+                        ? LsResult.success(List.of(FileInfo.ofFile(entry + ".ready", 0, null)))
+                        : LsResult.fail("output limit");
+        when(lower.lsDetailed(any(), anyString())).thenReturn(new ListingResult<>(result, true));
 
         assertListingTruncated(bus.queuePeek("q1"));
         assertListingTruncated(bus.queueDrain("q1", 1));
@@ -273,7 +276,8 @@ class WorkspaceMessageBusTest {
         assertTrue(Files.exists(body));
         assertFalse(Files.exists(claim));
 
-        when(lower.ls(any(), anyString())).thenReturn(LsResult.success(List.of()));
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(ListingResult.of(LsResult.success(List.of())));
         assertTrue(bus.queuePeek("q1").block());
         assertEquals(List.of(new BusEntry(id, payload)), bus.queueDrain("q1", 1).block());
         assertFalse(Files.exists(ready));
@@ -636,13 +640,15 @@ class WorkspaceMessageBusTest {
         Map<String, Object> first = Map.of("message", "first");
         Map<String, Object> next = Map.of("message", "next");
         String firstId = bus.logAppend("log1", first, 1).block();
-        when(lower.ls(any(), anyString())).thenReturn(new LsResult("output limit", null, true));
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(new ListingResult<>(LsResult.fail("output limit"), true));
 
         assertListingTruncated(bus.logRead("log1", null, 10));
         assertListingTruncated(bus.logAppend("log1", next, 1));
         verify(upper, times(1)).write(any(), endsWith(".json"), anyString());
 
-        when(lower.ls(any(), anyString())).thenReturn(LsResult.success(List.of()));
+        when(lower.lsDetailed(any(), anyString()))
+                .thenReturn(ListingResult.of(LsResult.success(List.of())));
         assertEquals(List.of(new BusEntry(firstId, first)), bus.logRead("log1", null, 10).block());
         String nextId = bus.logAppend("log1", next, 1).block();
         verify(upper, times(2)).write(any(), endsWith(".json"), anyString());

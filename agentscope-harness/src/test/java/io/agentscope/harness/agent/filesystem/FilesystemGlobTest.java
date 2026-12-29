@@ -23,7 +23,6 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -39,6 +38,7 @@ import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.sandbox.BaseSandboxFilesystem;
@@ -142,9 +142,11 @@ class FilesystemGlobTest {
         assertTrue(upper.write(RT, "team/notes.md", "remote").isSuccess());
         assertTrue(upper.write(RT, "team\\notes.md", "literal").isSuccess());
         var lower = mock(AbstractFilesystem.class);
-        when(lower.glob(RT, "*.md", "."))
+        when(lower.globDetailed(RT, "*.md", "."))
                 .thenReturn(
-                        GlobResult.success(List.of(FileInfo.ofFile("./team\\notes.md", 1, ""))));
+                        ListingResult.of(
+                                GlobResult.success(
+                                        List.of(FileInfo.ofFile("./team\\notes.md", 1, "")))));
         var fs = new OverlayFilesystem(upper, lower);
         assertEquals(
                 List.of("/team/notes.md", "/team\\notes.md"),
@@ -173,7 +175,8 @@ class FilesystemGlobTest {
         var remote = new RemoteFilesystem(new InMemoryStore());
         assertTrue(remote.write(RT, "runbook:api.md", "upper").isSuccess());
         var project = mock(ProjectAwareOverlay.class);
-        when(project.glob(RT, "*.md", "/")).thenReturn(GlobResult.success(List.of()));
+        when(project.globDetailed(RT, "*.md", "/"))
+                .thenReturn(ListingResult.of(GlobResult.success(List.of())));
         doThrow(new InvalidPathException("runbook:api.md", "not a Windows host path"))
                 .when(project)
                 .testGlobOrigin(any(), anyString(), any());
@@ -239,7 +242,8 @@ class FilesystemGlobTest {
                         new GrepMatch("/GUIDE.MD", 1, "quota template"),
                         new GrepMatch("/GUIDE.MD", 2, "quota obsolete"),
                         new GrepMatch("/only.md", 1, "quota baseline"));
-        when(lower.grep(RT, "quota", "/", "*.md")).thenReturn(GrepResult.success(lowerHits));
+        when(lower.grepDetailed(RT, "quota", "/", "*.md"))
+                .thenReturn(ListingResult.of(GrepResult.success(lowerHits)));
         var overlay = new OverlayFilesystem(upper, lower);
 
         assertEquals("quota current", overlay.read(RT, "/GUIDE.MD", 0, 0).fileData().content());
@@ -317,17 +321,18 @@ class FilesystemGlobTest {
         var sandbox = mock(BaseSandboxFilesystem.class);
         var owner = RuntimeContext.builder().userId("catalog").build();
         String pattern = "[^A]*.md";
-        when(sandbox.glob(owner, pattern, "/"))
+        when(sandbox.globDetailed(owner, pattern, "/"))
                 .thenReturn(
-                        GlobResult.success(
-                                List.of(
-                                        FileInfo.ofFile("README.md", 6, ""),
-                                        FileInfo.ofFile("^guide.md", 1, ""))));
+                        ListingResult.of(
+                                GlobResult.success(
+                                        List.of(
+                                                FileInfo.ofFile("README.md", 6, ""),
+                                                FileInfo.ofFile("^guide.md", 1, "")))));
         var fs = new CompositeFilesystem(new BakedContextFilesystem(sandbox, owner), Map.of());
         assertEquals(
                 List.of("^guide.md"),
                 fs.glob(RT, pattern, "/").matches().stream().map(FileInfo::path).toList());
-        verify(sandbox).glob(owner, pattern, "/");
+        verify(sandbox).globDetailed(owner, pattern, "/");
     }
 
     @Test
@@ -509,10 +514,13 @@ class FilesystemGlobTest {
         var upper = new RemoteFilesystem(store);
         var lower = mock(LocalFilesystem.class);
         var paths = IntStream.range(0, 100).mapToObj(i -> "/doc-" + i + ".MD").toList();
-        when(lower.glob(RT, "*.md", "/"))
+        when(lower.globDetailed(RT, "*.md", "/"))
                 .thenReturn(
-                        GlobResult.success(
-                                paths.stream().map(p -> FileInfo.ofFile(p, 1, "")).toList()));
+                        ListingResult.of(
+                                GlobResult.success(
+                                        paths.stream()
+                                                .map(p -> FileInfo.ofFile(p, 1, ""))
+                                                .toList())));
         // Slashless persisted files and implied directories both shadow an exact lower spelling.
         store.put(List.of("filesystem"), "doc-0.MD", Map.of("content", "upper"));
         assertTrue(upper.write(RT, "doc-1.MD/child", "upper").isSuccess());
@@ -682,8 +690,10 @@ class FilesystemGlobTest {
     void sandboxRootStillFiltersResultsFromShellGlob() {
         var sandbox = mock(BaseSandboxFilesystem.class);
         String pattern = "[^A]*.md";
-        when(sandbox.glob(RT, pattern, "/"))
-                .thenReturn(GlobResult.success(List.of(FileInfo.ofFile("README.md", 6, ""))));
+        when(sandbox.globDetailed(RT, pattern, "/"))
+                .thenReturn(
+                        ListingResult.of(
+                                GlobResult.success(List.of(FileInfo.ofFile("README.md", 6, "")))));
         var composite = new CompositeFilesystem(sandbox, Map.of());
         assertTrue(composite.glob(RT, pattern, "/").matches().isEmpty());
     }
@@ -691,10 +701,18 @@ class FilesystemGlobTest {
     @Test
     void rootMountSearchRespectsAnOverriddenOverlayGlob() {
         var empty = new RemoteFilesystem(new InMemoryStore());
-        var overlay = spy(new OverlayFilesystem(empty, empty));
-        var overridden = GlobResult.success(List.of(FileInfo.ofFile("README.md", 6, "")));
-        doReturn(overridden).when(overlay).glob(RT, "README.md", "/");
-        doReturn(overridden).when(overlay).glob(RT, "**/*", "/");
+        var overlay =
+                new OverlayFilesystem(empty, empty) {
+                    @Override
+                    public GlobResult glob(RuntimeContext rc, String pattern, String path) {
+                        if (RT.equals(rc)
+                                && "/".equals(path)
+                                && List.of("README.md", "**/*").contains(pattern)) {
+                            return GlobResult.success(List.of(FileInfo.ofFile("README.md", 6, "")));
+                        }
+                        return super.glob(rc, pattern, path);
+                    }
+                };
         var composite =
                 new CompositeFilesystem(
                         new RemoteFilesystem(new InMemoryStore()), Map.of("mounted/", overlay));

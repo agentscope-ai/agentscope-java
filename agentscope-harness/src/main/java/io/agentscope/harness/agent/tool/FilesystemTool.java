@@ -25,6 +25,7 @@ import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -438,7 +439,9 @@ public class FilesystemTool {
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
         }
         String normalizedPath = norm(path, runtimeContext);
-        GrepResult r = abstractFilesystem.grep(runtimeContext, pattern, normalizedPath, glob);
+        ListingResult<GrepResult> page =
+                abstractFilesystem.grepDetailed(runtimeContext, pattern, normalizedPath, glob);
+        GrepResult r = page.result();
         if (!r.isSuccess()) {
             return filesystemError(
                     r.error(),
@@ -447,7 +450,7 @@ public class FilesystemTool {
         return ToolResultBlock.success(
                 boundedListing(
                         r.matches(),
-                        r.truncated(),
+                        page.truncated(),
                         effectiveLimit,
                         "matches",
                         "No matches found",
@@ -490,7 +493,9 @@ public class FilesystemTool {
                     .withMetadata(ToolErrorMetadata.of(ToolErrorKind.INVALID_ARGUMENT));
         }
         String normalizedPath = norm(path, runtimeContext);
-        GlobResult r = abstractFilesystem.glob(runtimeContext, pattern, normalizedPath);
+        ListingResult<GlobResult> page =
+                abstractFilesystem.globDetailed(runtimeContext, pattern, normalizedPath);
+        GlobResult r = page.result();
         if (!r.isSuccess()) {
             return filesystemError(
                     r.error(),
@@ -499,7 +504,7 @@ public class FilesystemTool {
         return ToolResultBlock.success(
                 boundedListing(
                         r.matches(),
-                        r.truncated(),
+                        page.truncated(),
                         effectiveLimit,
                         "files",
                         "No matching files found",
@@ -526,14 +531,16 @@ public class FilesystemTool {
             RuntimeContext runtimeContext,
             @ToolParam(name = "path", description = "Directory path to list") String path) {
         String normalizedPath = norm(path, runtimeContext);
-        LsResult r = abstractFilesystem.ls(runtimeContext, normalizedPath);
+        ListingResult<LsResult> page =
+                abstractFilesystem.lsDetailed(runtimeContext, normalizedPath);
+        LsResult r = page.result();
         if (!r.isSuccess()) {
             return filesystemError(r.error(), normalizedPath);
         }
         return ToolResultBlock.success(
                 boundedListing(
                         r.entries(),
-                        r.truncated(),
+                        page.truncated(),
                         MAX_LISTING_ENTRIES,
                         "entries",
                         "Empty directory: " + path,

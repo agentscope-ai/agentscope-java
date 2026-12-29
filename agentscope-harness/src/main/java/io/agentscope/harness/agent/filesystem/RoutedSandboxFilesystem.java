@@ -23,6 +23,7 @@ import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -103,6 +104,11 @@ public final class RoutedSandboxFilesystem
     }
 
     @Override
+    public ListingResult<LsResult> lsDetailed(RuntimeContext runtimeContext, String path) {
+        return composite.lsDetailed(runtimeContext, path);
+    }
+
+    @Override
     public ReadResult read(RuntimeContext runtimeContext, String filePath, int offset, int limit) {
         return composite.read(runtimeContext, filePath, offset, limit);
     }
@@ -129,8 +135,20 @@ public final class RoutedSandboxFilesystem
     }
 
     @Override
+    public ListingResult<GrepResult> grepDetailed(
+            RuntimeContext runtimeContext, String pattern, String path, String glob) {
+        return composite.grepDetailed(runtimeContext, pattern, path, glob);
+    }
+
+    @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
         return composite.glob(runtimeContext, pattern, path);
+    }
+
+    @Override
+    public ListingResult<GlobResult> globDetailed(
+            RuntimeContext runtimeContext, String pattern, String path) {
+        return composite.globDetailed(runtimeContext, pattern, path);
     }
 
     @Override

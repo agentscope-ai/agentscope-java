@@ -26,6 +26,7 @@ import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
@@ -52,26 +53,30 @@ class PartialFilesystemListingTest {
         var visible = List.of("/scope/base.txt", "scope/mount/file.txt");
 
         for (String path : List.of("/", "/scope")) {
-            var glob = fs.glob(RC, "*.txt", path);
-            var grep = fs.grep(RC, "hit", path, null);
+            var glob = fs.globDetailed(RC, "*.txt", path);
+            var grep = fs.grepDetailed(RC, "hit", path, null);
             assertEquals(defaultPartial || mountPartial, glob.truncated());
             assertEquals(defaultPartial || mountPartial, grep.truncated());
-            assertEquals(visible, glob.matches().stream().map(FileInfo::path).sorted().toList());
-            assertEquals(visible, grep.matches().stream().map(GrepMatch::path).sorted().toList());
+            assertEquals(
+                    visible,
+                    glob.result().matches().stream().map(FileInfo::path).sorted().toList());
+            assertEquals(
+                    visible,
+                    grep.result().matches().stream().map(GrepMatch::path).sorted().toList());
         }
 
-        var ls = fs.ls(RC, "/scope");
+        var ls = fs.lsDetailed(RC, "/scope");
         assertEquals(defaultPartial, ls.truncated());
         assertEquals(
                 List.of("/scope/base.txt", "scope/mount/"),
-                ls.entries().stream().map(FileInfo::path).toList());
-        var mounted = fs.ls(RC, "/scope/mount");
+                ls.result().entries().stream().map(FileInfo::path).toList());
+        var mounted = fs.lsDetailed(RC, "/scope/mount");
         assertEquals(mountPartial, mounted.truncated());
         assertEquals(
                 List.of("scope/mount/file.txt"),
-                mounted.entries().stream().map(FileInfo::path).toList());
-        assertEquals(mountPartial, fs.glob(RC, "*.txt", "/scope/mount").truncated());
-        assertEquals(mountPartial, fs.grep(RC, "hit", "/scope/mount", null).truncated());
+                mounted.result().entries().stream().map(FileInfo::path).toList());
+        assertEquals(mountPartial, fs.globDetailed(RC, "*.txt", "/scope/mount").truncated());
+        assertEquals(mountPartial, fs.grepDetailed(RC, "hit", "/scope/mount", null).truncated());
     }
 
     @Test
@@ -82,22 +87,31 @@ class PartialFilesystemListingTest {
                 new CompositeFilesystem(
                         new PagedFilesystem(false), Map.of("scope/omitted.txt", mount));
         for (String path : List.of("/", "/scope", "/scope/omitted.txt")) {
-            var grep = fs.grep(RC, "hit", path, null);
-            assertEquals(new GrepResult(null, List.of(), true), grep);
+            var grep = fs.grepDetailed(RC, "hit", path, null);
+            assertEquals(new ListingResult<>(GrepResult.success(List.of()), true), grep);
         }
     }
 
     @Test
     void emptyBackendPagesStayIncompleteThroughRoutedAndBakedViews() {
         var backend = mock(AbstractSandboxFilesystem.class);
-        when(backend.ls(any(), any())).thenReturn(new LsResult(null, null, true));
-        when(backend.grep(any(), any(), any(), any())).thenReturn(new GrepResult(null, null, true));
-        when(backend.glob(any(), any(), any())).thenReturn(new GlobResult(null, null, true));
+        when(backend.lsDetailed(any(), any()))
+                .thenReturn(new ListingResult<>(LsResult.success(null), true));
+        when(backend.grepDetailed(any(), any(), any(), any()))
+                .thenReturn(new ListingResult<>(GrepResult.success(null), true));
+        when(backend.globDetailed(any(), any(), any()))
+                .thenReturn(new ListingResult<>(GlobResult.success(null), true));
         var fs = new BakedContextFilesystem(new RoutedSandboxFilesystem(backend, Map.of()), RC);
         for (String path : List.of("/", "/scope")) {
-            assertEquals(new LsResult(null, List.of(), true), fs.ls(RC, path));
-            assertEquals(new GrepResult(null, List.of(), true), fs.grep(RC, "hit", path, null));
-            assertEquals(new GlobResult(null, List.of(), true), fs.glob(RC, "*", path));
+            assertEquals(
+                    new ListingResult<>(LsResult.success(List.of()), true),
+                    fs.lsDetailed(RC, path));
+            assertEquals(
+                    new ListingResult<>(GrepResult.success(List.of()), true),
+                    fs.grepDetailed(RC, "hit", path, null));
+            assertEquals(
+                    new ListingResult<>(GlobResult.success(List.of()), true),
+                    fs.globDetailed(RC, "*", path));
         }
     }
 
@@ -105,12 +119,12 @@ class PartialFilesystemListingTest {
     void incompleteNotFoundCannotBeHiddenByAMountedDirectory() {
         var backend = mock(AbstractFilesystem.class);
         String path = "/scope";
-        var failure = new LsResult(LsResult.notFound(path).error(), null, true);
-        when(backend.ls(RC, path)).thenReturn(failure);
+        var failure = new ListingResult<>(LsResult.notFound(path), true);
+        when(backend.lsDetailed(RC, path)).thenReturn(failure);
         var fs =
                 new CompositeFilesystem(
                         backend, Map.of("scope/mount/", new PagedFilesystem(false)));
-        assertEquals(failure, fs.ls(RC, path));
+        assertEquals(failure, fs.lsDetailed(RC, path));
     }
 
     @ParameterizedTest
@@ -128,28 +142,34 @@ class PartialFilesystemListingTest {
         var fs = new OverlayFilesystem(upper, lower);
         var truncated = upperPartial || lowerPartial;
 
-        var grep = fs.grep(RC, "hit", "/", null);
+        var grep = fs.grepDetailed(RC, "hit", "/", null);
         assertEquals(truncated, grep.truncated());
         assertEquals(
                 List.of("hit lower", "hit upper"),
-                grep.matches().stream().map(GrepMatch::text).sorted().toList());
-        assertEquals(new GrepResult(null, List.of(), truncated), fs.grep(RC, "stale", "/", null));
+                grep.result().matches().stream().map(GrepMatch::text).sorted().toList());
+        assertEquals(
+                new ListingResult<>(GrepResult.success(List.of()), truncated),
+                fs.grepDetailed(RC, "stale", "/", null));
 
         var expected =
                 upperPartial
                         ? List.of("/lower.txt", "/shared.txt", "/upper.txt")
                         : List.of("/lower.txt", "/omitted.txt", "/shared.txt", "/upper.txt");
-        var ls = fs.ls(RC, "/");
-        var glob = fs.glob(RC, "*.txt", "/");
+        var ls = fs.lsDetailed(RC, "/");
+        var glob = fs.globDetailed(RC, "*.txt", "/");
         assertEquals(truncated, ls.truncated());
         assertEquals(truncated, glob.truncated());
-        assertEquals(expected, ls.entries().stream().map(FileInfo::path).sorted().toList());
-        assertEquals(expected, glob.matches().stream().map(FileInfo::path).sorted().toList());
+        assertEquals(
+                expected, ls.result().entries().stream().map(FileInfo::path).sorted().toList());
+        assertEquals(
+                expected, glob.result().matches().stream().map(FileInfo::path).sorted().toList());
         assertTrue(
-                ls.entries().stream()
+                ls.result().entries().stream()
                         .filter(f -> f.path().equals("/shared.txt"))
                         .allMatch(f -> f.size() == "new content".length()));
-        assertEquals(new GlobResult(null, List.of(), truncated), fs.glob(RC, "*.png", "/"));
+        assertEquals(
+                new ListingResult<>(GlobResult.success(List.of()), truncated),
+                fs.globDetailed(RC, "*.png", "/"));
     }
 
     @Test
@@ -160,9 +180,11 @@ class PartialFilesystemListingTest {
         lower.write(RC, "guide.txt", "old");
         lower.write(RC, "visible.txt", "hit");
         var fs = new OverlayFilesystem(upper, lower);
-        var glob = fs.glob(RC, "*.txt", "/");
+        var glob = fs.globDetailed(RC, "*.txt", "/");
         assertTrue(glob.truncated());
-        assertEquals(List.of("/visible.txt"), glob.matches().stream().map(FileInfo::path).toList());
+        assertEquals(
+                List.of("/visible.txt"),
+                glob.result().matches().stream().map(FileInfo::path).toList());
     }
 
     @Test
@@ -170,30 +192,32 @@ class PartialFilesystemListingTest {
         var lower = new PagedFilesystem(false);
         lower.write(RC, "omitted.txt/child", "hit");
         var upper = mock(AbstractFilesystem.class);
-        when(upper.ls(RC, "/")).thenReturn(new LsResult(null, List.of(), true));
+        when(upper.lsDetailed(RC, "/"))
+                .thenReturn(new ListingResult<>(LsResult.success(List.of()), true));
         when(upper.exists(RC, "/omitted.txt")).thenReturn(true);
         var fs = new OverlayFilesystem(upper, lower);
-        assertEquals(new LsResult(null, List.of(), true), fs.ls(RC, "/"));
+        assertEquals(
+                new ListingResult<>(LsResult.success(List.of()), true), fs.lsDetailed(RC, "/"));
     }
 
     @Test
     void truncatedErrorsTakePrecedenceOverSuccessfulPartialPagesInEitherLayer() {
         var error = mock(AbstractFilesystem.class);
-        var ls = new LsResult("listing cut short", null, true);
-        var grep = new GrepResult("search cut short", null, true);
-        var glob = new GlobResult("glob cut short", null, true);
-        when(error.ls(RC, "/")).thenReturn(ls);
-        when(error.grep(RC, "hit", "/", null)).thenReturn(grep);
-        when(error.glob(RC, "*", "/")).thenReturn(glob);
+        var ls = new ListingResult<>(LsResult.fail("listing cut short"), true);
+        var grep = new ListingResult<>(GrepResult.fail("search cut short"), true);
+        var glob = new ListingResult<>(GlobResult.fail("glob cut short"), true);
+        when(error.lsDetailed(RC, "/")).thenReturn(ls);
+        when(error.grepDetailed(RC, "hit", "/", null)).thenReturn(grep);
+        when(error.globDetailed(RC, "*", "/")).thenReturn(glob);
         var partial = new PagedFilesystem(true);
         partial.write(RC, "visible.txt", "hit");
         for (var fs :
                 List.of(
                         new OverlayFilesystem(partial, error),
                         new OverlayFilesystem(error, partial))) {
-            assertEquals(ls, fs.ls(RC, "/"));
-            assertEquals(grep, fs.grep(RC, "hit", "/", null));
-            assertEquals(glob, fs.glob(RC, "*", "/"));
+            assertEquals(ls, fs.lsDetailed(RC, "/"));
+            assertEquals(grep, fs.grepDetailed(RC, "hit", "/", null));
+            assertEquals(glob, fs.globDetailed(RC, "*", "/"));
         }
     }
 
@@ -211,29 +235,31 @@ class PartialFilesystemListingTest {
         }
 
         @Override
-        public LsResult ls(RuntimeContext rc, String path) {
-            var result = super.ls(rc, path);
-            return new LsResult(
-                    null,
-                    result.entries().stream().filter(f -> onPage(f.path())).toList(),
+        public ListingResult<LsResult> lsDetailed(RuntimeContext rc, String path) {
+            var result = super.lsDetailed(rc, path).result();
+            return new ListingResult<>(
+                    LsResult.success(
+                            result.entries().stream().filter(f -> onPage(f.path())).toList()),
                     partial);
         }
 
         @Override
-        public GrepResult grep(RuntimeContext rc, String pattern, String path, String glob) {
-            var result = super.grep(rc, pattern, path, glob);
-            return new GrepResult(
-                    null,
-                    result.matches().stream().filter(m -> onPage(m.path())).toList(),
+        public ListingResult<GrepResult> grepDetailed(
+                RuntimeContext rc, String pattern, String path, String glob) {
+            var result = super.grepDetailed(rc, pattern, path, glob).result();
+            return new ListingResult<>(
+                    GrepResult.success(
+                            result.matches().stream().filter(m -> onPage(m.path())).toList()),
                     partial);
         }
 
         @Override
-        public GlobResult glob(RuntimeContext rc, String pattern, String path) {
-            var result = super.glob(rc, pattern, path);
-            return new GlobResult(
-                    null,
-                    result.matches().stream().filter(f -> onPage(f.path())).toList(),
+        public ListingResult<GlobResult> globDetailed(
+                RuntimeContext rc, String pattern, String path) {
+            var result = super.globDetailed(rc, pattern, path).result();
+            return new ListingResult<>(
+                    GlobResult.success(
+                            result.matches().stream().filter(f -> onPage(f.path())).toList()),
                     partial);
         }
     }

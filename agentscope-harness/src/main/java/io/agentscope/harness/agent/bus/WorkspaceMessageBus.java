@@ -19,6 +19,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
@@ -530,8 +531,9 @@ public class WorkspaceMessageBus implements MessageBus {
         if (!fs.exists(RC, dir)) {
             return List.of();
         }
-        LsResult listing = fs.ls(RC, dir);
-        if (listing.truncated()) {
+        ListingResult<LsResult> page = fs.lsDetailed(RC, dir);
+        LsResult listing = page.result();
+        if (page.truncated()) {
             throw new IllegalStateException(
                     "Message bus listing truncated for "
                             + dir

@@ -32,6 +32,7 @@ import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
 import io.agentscope.harness.agent.filesystem.model.GrepMatch;
 import io.agentscope.harness.agent.filesystem.model.GrepResult;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import java.util.List;
 import java.util.stream.IntStream;
@@ -51,10 +52,15 @@ class FilesystemToolPartialListingTest {
     @ValueSource(booleans = {false, true})
     void keepsReturnedRowsAndMarksIncompleteResults(boolean truncated) {
         List<FileInfo> files = List.of(FileInfo.ofDir("dir", ""), FileInfo.ofFile("f", 7, ""));
-        when(filesystem.ls(RT, ".")).thenReturn(new LsResult(null, files, truncated));
-        when(filesystem.glob(RT, "*", ".")).thenReturn(new GlobResult(null, files, truncated));
-        when(filesystem.grep(RT, "hit", ".", null))
-                .thenReturn(new GrepResult(null, List.of(new GrepMatch("f", 2, "hit")), truncated));
+        when(filesystem.lsDetailed(RT, "."))
+                .thenReturn(new ListingResult<>(LsResult.success(files), truncated));
+        when(filesystem.globDetailed(RT, "*", "."))
+                .thenReturn(new ListingResult<>(GlobResult.success(files), truncated));
+        when(filesystem.grepDetailed(RT, "hit", ".", null))
+                .thenReturn(
+                        new ListingResult<>(
+                                GrepResult.success(List.of(new GrepMatch("f", 2, "hit"))),
+                                truncated));
 
         String notice = truncated ? BACKEND_NOTICE : "";
         assertEquals(
@@ -68,10 +74,12 @@ class FilesystemToolPartialListingTest {
     void distinguishesEmptyResultsFromIncompleteSearches(boolean truncated, boolean nullRows) {
         List<FileInfo> files = nullRows ? null : List.of();
         List<GrepMatch> matches = nullRows ? null : List.of();
-        when(filesystem.ls(RT, ".")).thenReturn(new LsResult(null, files, truncated));
-        when(filesystem.glob(RT, "*", ".")).thenReturn(new GlobResult(null, files, truncated));
-        when(filesystem.grep(RT, "hit", ".", null))
-                .thenReturn(new GrepResult(null, matches, truncated));
+        when(filesystem.lsDetailed(RT, "."))
+                .thenReturn(new ListingResult<>(LsResult.success(files), truncated));
+        when(filesystem.globDetailed(RT, "*", "."))
+                .thenReturn(new ListingResult<>(GlobResult.success(files), truncated));
+        when(filesystem.grepDetailed(RT, "hit", ".", null))
+                .thenReturn(new ListingResult<>(GrepResult.success(matches), truncated));
 
         assertEquals(
                 truncated ? "0 entries returned." + BACKEND_NOTICE : "Empty directory: .",
@@ -88,8 +96,10 @@ class FilesystemToolPartialListingTest {
     void listingAndSearchLimitsApplyToReturnedRowsWhenTheTotalIsUnknown() {
         List<FileInfo> files =
                 IntStream.rangeClosed(0, 200).mapToObj(i -> FileInfo.ofDir("d" + i, "")).toList();
-        when(filesystem.ls(RT, ".")).thenReturn(new LsResult(null, files, true));
-        when(filesystem.glob(RT, "*", ".")).thenReturn(new GlobResult(null, files, true));
+        when(filesystem.lsDetailed(RT, "."))
+                .thenReturn(new ListingResult<>(LsResult.success(files), true));
+        when(filesystem.globDetailed(RT, "*", "."))
+                .thenReturn(new ListingResult<>(GlobResult.success(files), true));
 
         String listing = successText(tool.listFiles(RT, "."));
         assertEquals(200L, listing.lines().filter(line -> line.startsWith("[DIR]")).count());
@@ -108,13 +118,13 @@ class FilesystemToolPartialListingTest {
 
     @Test
     void characterBudgetReportsOnlyDisplayedMatchesWhenTheBackendAlsoTruncates() {
-        when(filesystem.grep(RT, "hit", ".", null))
+        when(filesystem.grepDetailed(RT, "hit", ".", null))
                 .thenReturn(
-                        new GrepResult(
-                                null,
-                                List.of(
-                                        new GrepMatch("f", 1, "hit"),
-                                        new GrepMatch("f", 2, "x".repeat(16_000))),
+                        new ListingResult<>(
+                                GrepResult.success(
+                                        List.of(
+                                                new GrepMatch("f", 1, "hit"),
+                                                new GrepMatch("f", 2, "x".repeat(16_000)))),
                                 true));
 
         assertEquals(
@@ -127,10 +137,12 @@ class FilesystemToolPartialListingTest {
     @Test
     void backendErrorsTakePrecedenceOverTheTruncationFlag() {
         String error = "Path does not exist: missing";
-        when(filesystem.ls(RT, "missing")).thenReturn(new LsResult(error, null, true));
-        when(filesystem.glob(RT, "*", "missing")).thenReturn(new GlobResult(error, null, true));
-        when(filesystem.grep(RT, "hit", "missing", null))
-                .thenReturn(new GrepResult(error, null, true));
+        when(filesystem.lsDetailed(RT, "missing"))
+                .thenReturn(new ListingResult<>(LsResult.fail(error), true));
+        when(filesystem.globDetailed(RT, "*", "missing"))
+                .thenReturn(new ListingResult<>(GlobResult.fail(error), true));
+        when(filesystem.grepDetailed(RT, "hit", "missing", null))
+                .thenReturn(new ListingResult<>(GrepResult.fail(error), true));
 
         for (ToolResultBlock result :
                 List.of(

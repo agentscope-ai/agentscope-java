@@ -19,6 +19,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
+import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import java.time.Duration;
@@ -281,8 +282,9 @@ public class WorkspaceAsyncToolRegistry implements AsyncToolRegistry {
     }
 
     private List<FileInfo> listRecordsDirectory(String dir) {
-        LsResult listing = fs.ls(RC, dir);
-        if (listing.truncated()) {
+        ListingResult<LsResult> page = fs.lsDetailed(RC, dir);
+        LsResult listing = page.result();
+        if (page.truncated()) {
             throw new IllegalStateException(
                     "Async tool registry listing truncated for "
                             + dir
