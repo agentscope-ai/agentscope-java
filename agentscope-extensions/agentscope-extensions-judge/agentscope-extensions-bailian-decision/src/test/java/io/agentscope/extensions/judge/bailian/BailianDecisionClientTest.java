@@ -36,6 +36,7 @@ import io.agentscope.core.model.transport.HttpTransportException;
 import io.agentscope.core.model.transport.HttpTransportFactory;
 import io.agentscope.extensions.judge.jev.ChoiceAnswer;
 import io.agentscope.extensions.judge.jev.ChoiceQuestion;
+import io.agentscope.extensions.judge.jev.ImageAsset;
 import io.agentscope.extensions.judge.jev.NoulAnswer;
 import io.agentscope.extensions.judge.jev.NoulQuestion;
 import io.agentscope.extensions.judge.jev.ScoreAnswer;
@@ -208,6 +209,28 @@ class BailianDecisionClientTest {
     }
 
     @Test
+    void preservesExplicitStateNullsAndOmitsAbsentProtocolFields() throws Exception {
+        Map<String, Object> state = new LinkedHashMap<>();
+        state.put("approved", null);
+        SystemOneRequest request =
+                SystemOneRequest.builder()
+                        .state(state)
+                        .question("team", new ChoiceQuestion(null, Map.of("other", "Other")))
+                        .build();
+        when(transport.execute(any(HttpRequest.class)))
+                .thenReturn(response(200, choiceResponse("other", Map.of("other", 1.0))));
+
+        client().decideBlocking(request);
+
+        ArgumentCaptor<HttpRequest> captor = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(transport).execute(captor.capture());
+        JsonNode body = BailianDecisionClient.MAPPER.readTree(captor.getValue().getBody());
+        assertTrue(body.at("/state/approved").isNull());
+        assertFalse(body.has("assets"));
+        assertFalse(body.at("/questions/team").has("instructions"));
+    }
+
+    @Test
     void requestModelOverridesClientModel() throws Exception {
         when(transport.execute(any(HttpRequest.class))).thenReturn(response(200, triageResponse()));
         SystemOneRequest base = triageRequest();
@@ -309,6 +332,38 @@ class BailianDecisionClientTest {
     }
 
     @Test
+    void rejectsAssetsOnTextQuestionsBeforeSending() {
+        SystemOneRequest request =
+                SystemOneRequest.builder()
+                        .state(Map.of("attachment", "screenshot"))
+                        .question("q", new NoulQuestion("Is the order paid?", null))
+                        .asset("screenshot", new ImageAsset("png", "iVBORw=="))
+                        .build();
+
+        IllegalArgumentException error =
+                assertThrows(
+                        IllegalArgumentException.class, () -> client().decideBlocking(request));
+
+        assertTrue(error.getMessage().contains("assets"));
+        verify(transport, never()).execute(any(HttpRequest.class));
+    }
+
+    @Test
+    void rejectsNullChoiceDescriptionsBeforeSending() {
+        Map<String, Object> options = new LinkedHashMap<>();
+        options.put("billing", "payment");
+        options.put("other", null);
+        SystemOneRequest request = choiceRequest(options);
+
+        IllegalArgumentException error =
+                assertThrows(
+                        IllegalArgumentException.class, () -> client().decideBlocking(request));
+
+        assertTrue(error.getMessage().contains("other"));
+        verify(transport, never()).execute(any(HttpRequest.class));
+    }
+
+    @Test
     void enforcesChoiceOptionBounds() {
         assertThrows(
                 IllegalArgumentException.class,
@@ -361,6 +416,32 @@ class BailianDecisionClientTest {
     }
 
     // ---------------------------------------------------------- malformed answers
+
+    @Test
+    void rejectsDuplicateAnswerKeysWithoutRetrying() {
+        String body =
+                """
+                {"model":"decision-model","answers":{
+                    "q":{"type":"noul","noul":0},
+                    "q":{"type":"noul","noul":1}
+                }}
+                """;
+        when(transport.execute(any(HttpRequest.class))).thenReturn(response(200, body));
+        SystemOneRequest request =
+                SystemOneRequest.builder()
+                        .state("ticket")
+                        .question("q", new NoulQuestion("Escalate?", null))
+                        .build();
+
+        BailianDecisionException error =
+                assertThrows(
+                        BailianDecisionException.class, () -> client().decideBlocking(request));
+
+        assertFalse(error.isRetryable());
+        assertEquals(200, error.getStatusCode());
+        assertEquals(body, error.getResponseBody());
+        verify(transport).execute(any(HttpRequest.class));
+    }
 
     @Test
     void rejectsMismatchedAnswerKeysWithoutRetrying() {

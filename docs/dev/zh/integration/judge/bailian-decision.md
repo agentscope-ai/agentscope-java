@@ -6,14 +6,9 @@ en_link: /dev/en/integration/judge/bailian-decision
 
 阿里云百炼的决策模型针对一份共享的 `state` 回答问题，返回概率、固定选项或量表评分。扩展 `agentscope-extensions-bailian-decision` 位于 `agentscope-extensions-judge` 下，复用 JEV 中的 System One 请求和答案类型，通过独立于聊天模型 API 的 `BailianDecisionClient` 使用。
 
-客户端支持两个模型：
+请使用 `decision-model`。预览模型 `decision-model-preview` 的计划下线日期为 2026 年 12 月 14 日。迁移时，请同时检查客户端配置和单次请求中指定的模型名。
 
-| 模型 | 上下文上限 | 说明 |
-| --- | --- | --- |
-| `decision-model` | 268,288 tokens | 推荐使用。 |
-| `decision-model-preview` | 65,536 tokens | 2026-12-14 下线，请迁移到 `decision-model`。 |
-
-客户端不统计 token。上下文上限由服务端校验，超限时以 HTTP 错误返回。
+服务端校验 [268,288 个 token 的输入上限](https://help.aliyun.com/zh/model-studio/decision-model-stable)，超限时返回 HTTP 错误。客户端不统计 token。
 
 ## 依赖
 
@@ -77,9 +72,9 @@ builder 上必须且只能设置以下一种：
 | `ChoiceQuestion` | 1–255 个具名选项 | `ChoiceAnswer`：`choice`、每个选项的 `probabilities`、`confidence` |
 | `ScoreQuestion` | 2–255 个有序等级 | `ScoreAnswer`：`score` 位于 [0, 等级数 − 1]，`legend` 和 `probabilities` 的键为 `"0"`…，以及 `confidence` |
 
-请求必须有非空的 `state`，问题数为 1–16。超出这些限制的请求在发送前就会被客户端拒绝。本扩展暂不支持图片输入（`image`、`images`、`assets`）。
+请求必须有非空的 `state`，问题数为 1–16。客户端会保留 `state` 中显式传入的 `null`，例如 `{"approved": null}`。每个选择题选项的描述都不能为 `null`。客户端暂不支持图片输入，即使是文本问题，只要 `assets` 非空，客户端就会在发送前拒绝请求。
 
-客户端也会校验每个响应：答案的键必须与问题 ID 一致，答案类型必须与问题匹配，所选选项必须存在，概率的键必须与选项一致，概率之和必须为 1，评分不能超出量表范围。不满足这些条件的响应会抛出不可重试的 `BailianDecisionException`。
+客户端会拒绝包含重复 JSON 键的决策响应。每个问题 ID 必须恰好对应一个类型匹配的答案，所选选项必须存在，概率的键必须与选项一致，概率之和必须为 1，评分不能超出量表范围。不满足这些条件的响应会抛出不可重试的 `BailianDecisionException`。
 
 ## 结果元数据
 

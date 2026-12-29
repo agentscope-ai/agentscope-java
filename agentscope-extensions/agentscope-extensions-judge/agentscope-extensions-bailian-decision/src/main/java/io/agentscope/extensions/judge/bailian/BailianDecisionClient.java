@@ -16,6 +16,7 @@
 package io.agentscope.extensions.judge.bailian;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -83,10 +84,14 @@ public final class BailianDecisionClient {
     private static final Pattern HOST_LABEL =
             Pattern.compile("[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?");
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private interface QuestionMixin {}
+
     static final ObjectMapper MAPPER =
             new ObjectMapper()
                     .setPropertyNamingStrategy(PropertyNamingStrategies.SNAKE_CASE)
-                    .setSerializationInclusion(JsonInclude.Include.NON_NULL)
+                    .addMixIn(Question.class, QuestionMixin.class)
+                    .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                     .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
     private final String apiKey;
@@ -299,6 +304,9 @@ public final class BailianDecisionClient {
         if (request.state() == null) {
             throw new IllegalArgumentException("state must not be null");
         }
+        if (!request.assets().isEmpty()) {
+            throw new IllegalArgumentException("BailianDecisionClient does not support assets");
+        }
         Map<String, Question> questions = request.questions();
         if (questions == null || questions.isEmpty()) {
             throw new IllegalArgumentException("questions must not be empty");
@@ -330,10 +338,18 @@ public final class BailianDecisionClient {
                                 + MAX_CHOICE_OPTIONS
                                 + " options");
             }
-            for (String option : choice.criteria().keySet()) {
-                if (option == null || option.isBlank()) {
+            for (Map.Entry<String, Object> option : choice.criteria().entrySet()) {
+                if (option.getKey() == null || option.getKey().isBlank()) {
                     throw new IllegalArgumentException(
                             "question '" + id + "' option names must not be blank");
+                }
+                if (option.getValue() == null) {
+                    throw new IllegalArgumentException(
+                            "question '"
+                                    + id
+                                    + "' option '"
+                                    + option.getKey()
+                                    + "' description must not be null");
                 }
             }
         } else if (question instanceof ScoreQuestion score) {

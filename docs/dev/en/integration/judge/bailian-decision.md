@@ -6,14 +6,9 @@ zh_link: /dev/zh/integration/judge/bailian-decision
 
 The Alibaba Cloud Model Studio (Bailian) decision model answers questions about a shared `state` with a probability, a fixed choice, or a rubric score. The `agentscope-extensions-bailian-decision` extension lives under `agentscope-extensions-judge`, reuses the System One request and answer types from JEV, and exposes `BailianDecisionClient` independently of the chat model APIs.
 
-The client supports two models:
+Use `decision-model`. If you previously used `decision-model-preview`, update the model name in both the client configuration and any per-request overrides. The preview model was scheduled for retirement on December 14, 2026.
 
-| Model | Context limit | Notes |
-| --- | --- | --- |
-| `decision-model` | 268,288 tokens | Recommended. |
-| `decision-model-preview` | 65,536 tokens | Goes offline on 2026-12-14; migrate to `decision-model`. |
-
-The client does not count tokens. The provider enforces the context limit and reports violations as HTTP errors.
+The provider enforces the [268,288-token input limit](https://help.aliyun.com/zh/model-studio/decision-model-stable) and reports violations as HTTP errors. The client does not count tokens.
 
 ## Dependency
 
@@ -77,9 +72,9 @@ The workspace ID and region must be DNS labels. Documented regions include `cn-b
 | `ChoiceQuestion` | 1–255 named options | `ChoiceAnswer`: `choice`, `probabilities` per option, `confidence` |
 | `ScoreQuestion` | 2–255 ordered levels | `ScoreAnswer`: `score` in [0, levels − 1], `legend` and `probabilities` keyed `"0"`…, `confidence` |
 
-A request needs a non-null `state` and 1–16 questions. The client rejects requests outside these limits before sending anything. Image inputs (`image`, `images`, `assets`) are not supported by this extension yet.
+A request needs a non-null `state` and 1–16 questions. The client preserves explicit `null` values inside `state`, such as `{"approved": null}`. Each choice option needs a non-null description. The client does not support image inputs and rejects non-empty `assets` before sending the request, even for text questions.
 
-The client also checks every response: the answer keys must equal the question IDs, each answer type must match its question, a chosen option must exist, probability keys must match the criteria, probabilities must sum to 1, and scores must stay inside the rubric. A response that fails these checks raises a non-retryable `BailianDecisionException`.
+The client rejects duplicate JSON keys in a decision response. Each question ID must have exactly one answer of the expected type. A chosen option must exist, probability keys must match the criteria, probabilities must sum to 1, and scores must stay inside the rubric. A response that fails these checks raises a non-retryable `BailianDecisionException`.
 
 ## Result metadata
 
