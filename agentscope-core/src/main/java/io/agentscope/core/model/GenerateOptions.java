@@ -21,6 +21,7 @@ import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
 import io.agentscope.core.formatter.ResponseFormat;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.BiConsumer;
 
@@ -90,7 +91,8 @@ public class GenerateOptions {
         this.responseFormat = builder.responseFormat;
         this.additionalHeaders =
                 builder.additionalHeaders != null
-                        ? Collections.unmodifiableMap(new HashMap<>(builder.additionalHeaders))
+                        ? Collections.unmodifiableMap(
+                                new LinkedHashMap<>(builder.additionalHeaders))
                         : Collections.emptyMap();
         this.additionalBodyParams =
                 builder.additionalBodyParams != null
@@ -883,8 +885,11 @@ public class GenerateOptions {
          */
         public Builder additionalHeader(String key, String value) {
             if (this.additionalHeaders == null) {
-                this.additionalHeaders = new HashMap<>();
+                this.additionalHeaders = new LinkedHashMap<>();
             }
+            // Preserve assignment order for transports while retaining distinct spellings
+            // for providers that validate conflicting values.
+            this.additionalHeaders.remove(key);
             this.additionalHeaders.put(key, value);
             return this;
         }
@@ -896,7 +901,7 @@ public class GenerateOptions {
          * @return this builder instance
          */
         public Builder additionalHeaders(Map<String, String> headers) {
-            this.additionalHeaders = headers != null ? new HashMap<>(headers) : null;
+            this.additionalHeaders = headers != null ? new LinkedHashMap<>(headers) : null;
             return this;
         }
 

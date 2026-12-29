@@ -39,6 +39,7 @@ class SubagentDeclarationPhaseATest {
                         compaction:
                           triggerMessages: 9
                           triggerTokens: 12000
+                          triggerRatio: 0.8
                           reserved: 1000
                           keepMessages: 3
                           keepTokens: 0
@@ -57,6 +58,7 @@ class SubagentDeclarationPhaseATest {
         assertNotNull(config);
         assertEquals(9, config.getTriggerMessages());
         assertEquals(12000, config.getTriggerTokens());
+        assertEquals(0.8, config.getTriggerRatio());
         assertEquals(1000, config.getReserved());
         assertEquals(3, config.getKeepMessages());
         assertEquals(0, config.getKeepTokens());
@@ -103,6 +105,10 @@ class SubagentDeclarationPhaseATest {
                     "{keepTokensMin: -1}",
                     "{keepTokensMax: -1}",
                     "{keepTokensMin: 9000, keepTokensMax: 2000}",
+                    "{triggerRatio: 0}",
+                    "{triggerRatio: -0.1}",
+                    "{triggerRatio: 1.1}",
+                    "{triggerRatio: nope}",
                     "{keepTokensRatio: 0}",
                     "{keepTokensRatio: -0.1}",
                     "{keepTokensRatio: 1.1}"
@@ -123,6 +129,11 @@ class SubagentDeclarationPhaseATest {
                         "---\ndescription: worker\ncompaction: {keepTokensRatio: .nan}\n---\nbody",
                         "worker",
                         null));
+        assertNull(
+                AgentSpecLoader.parse(
+                        "---\ndescription: worker\ncompaction: {triggerRatio: .nan}\n---\nbody",
+                        "worker",
+                        null));
     }
 
     @Test
@@ -131,9 +142,10 @@ class SubagentDeclarationPhaseATest {
                 AgentSpecLoader.parse(
                         "---\n"
                             + "description: worker\n"
-                            + "compaction: {triggerMessages: 0, triggerTokens: 0, reserved: 0,"
-                            + " keepMessages: 0, keepTokens: -1, keepTokensMin: 0, keepTokensMax:"
-                            + " 0, keepTokensRatio: 1, summaryPrompt: '{messages}'}\n"
+                            + "compaction: {triggerMessages: 0, triggerTokens: 0, triggerRatio: 1,"
+                            + " reserved: 0, keepMessages: 0, keepTokens: -1, keepTokensMin: 0,"
+                            + " keepTokensMax: 0, keepTokensRatio: 1, summaryPrompt:"
+                            + " '{messages}'}\n"
                             + "---\n"
                             + "body",
                         "worker",
@@ -141,6 +153,7 @@ class SubagentDeclarationPhaseATest {
         assertNotNull(decl);
         assertNotNull(decl.getCompactionConfig());
         assertEquals(0, decl.getCompactionConfig().getTriggerMessages());
+        assertEquals(1.0, decl.getCompactionConfig().getTriggerRatio());
         assertEquals(-1, decl.getCompactionConfig().getKeepTokens());
         assertEquals(1, decl.getCompactionConfig().getKeepTokensRatio());
     }

@@ -135,6 +135,8 @@ header:
     # Generated sources (controller-gen / protoc output)
     - '**/zz_generated.*.go'
     - '**/*.pb.go'
+    - 'agentscope-examples/managed-agents/control-plane/sdk/python/managed_agents/proto/runtime_pb2*'
+    - 'agentscope-examples/managed-agents/build-support/agent-service-java-routes.csv'
   comment: on-failure
 
   license-location-threshold: 130

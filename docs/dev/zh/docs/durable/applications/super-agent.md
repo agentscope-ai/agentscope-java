@@ -4,15 +4,25 @@ description: "让主 Agent 在一段对话中分派工作、接收补充要求�
 en_link: /dev/en/docs/durable/applications/super-agent
 ---
 
-商户报了一张工单 **CS-0317**。系统有 1,001 笔订单，导出的 CSV 却只有 1,000 行。客服希望马上开始调查，财务稍后又补充了要求，修复后必须保留原表头和列顺序。用户只想跟进一张工单，调查、修复和评审却需要不同的工具、上下文和权限。
-
 **Super Agent 让一个主 Agent 对用户负责，多个子 Agent 围绕同一目标分工。** 主 Agent（Router）在主 Thread 维护目标、约束和验收条件。子 Agent（Worker）在各自的 Thread 中工作，向主 Agent 交回结论、证据和产物引用。Harness 决定怎样分工和汇总，Durable 保存委派关系、每项工作的进度和结果的去向。
 
 ![主 Agent 将任务委派给同一 Session 的两个子 Thread。Durable 记录父子 Turn 的关系，向主 Thread 交付结果或完成通知。](/imgs/durable-applications/super-agent-zh.svg)
 
 图中展示同一 Session 内的委派关系。主 Agent 可以在当前 Turn 等待子任务结果，也可以先答复用户，在后台任务完成后接收通知。每个 Thread 有独立的上下文和 Turn 队列。一个 Turn 内的多轮推理和普通工具调用仍在原 Thread 中完成。这里的 Worker 是能独立推理的子 Agent，它也可以把工具交给 [Hands](/dev/zh/docs/durable/deployment/brain-and-hands) 执行。
 
+## 在哪里使用多 Agent 协作
+
+| 运行方式 | 如何分派 | 如何跟进 |
+| --- | --- | --- |
+| [Personal Agent 本机模式](/dev/zh/docs/durable/applications/personal-agent/local) | 在助手配置的 `workers` 中定义角色。离线模型可用 `/delegate` 委派 | `tasks` 查看子 Thread 进度，`inbox --pending` 汇总各会话待办 |
+| [Managed Agents](/dev/zh/docs/durable/applications/managed-agents) | 发布团队角色。主 Agent 可以并行调用角色工具，或用 `start_job` 启动后台任务 | 在 Web Chat 或 CLI 查看任务树。平台用子 Session 承载角色工作，后台任务完成后在原会话排入汇报 Turn |
+| 直接使用 Durable SDK | 由应用创建子 Thread，选择等待结果或接收通知 | 根据父子关系查询、取消和汇总，下面的示例展示这种方式 |
+
+取消时需要区分两类工作。托管平台上，取消父 Turn 会向正在等待的角色调用传播。已经独立启动的后台任务需要单独取消。
+
 ## 运行工单示例
+
+商户报了一张工单 **CS-0317**。系统有 1,001 笔订单，导出的 CSV 却只有 1,000 行。客服希望马上开始调查，财务稍后又补充了要求，修复后必须保留原表头和列顺序。用户只想跟进一张工单，调查、修复和评审却需要不同的工具、上下文和权限。
 
 在仓库根目录执行以下命令。示例使用 JDK 17+、Maven、离线模型和本地 SQLite。
 
@@ -104,7 +114,7 @@ var progress = childTurn.progress();
 
 中断替换时，旧 Turn 结清并关闭未完成的审批后，子 Thread 再继续处理队列。接管实例沿用已选定的子 Turn 和等待期限。取消等待或取消调用方 Turn 都不会停止已受理的 Job。
 
-[HTTP Server 示例](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/integrated/http-server)的 `/jobs.html` 可以查看同一后端中已有的 Job、选择子 Turn 并提交审批。AG-UI 适配器用 `agentscope.*` 自定义事件传递委派、审批、Turn 状态和远端回执。
+[HTTP Server 示例](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/integrated/http-server)的 `/jobs.html` 可以查看同一后端中已有的 Job、选择子 Turn 并提交审批。AG-UI 适配器用 `agentscope.*` 自定义事件传递委派、审批、Turn 状态和远端回执。这些事件携带 Durable Turn 标识和游标，在 AG-UI Run 结束前发送。Run 结束后，可通过 Durable 事件流或 Job 查询接口跟踪后续变化。
 
 </Accordion>
 

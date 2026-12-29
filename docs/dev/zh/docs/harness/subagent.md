@@ -197,7 +197,7 @@ RuntimeContext ctx = RuntimeContext.builder()
 | `task_output` | 通过 `task_id` 获取后台任务结果（阻塞或非阻塞） |
 | `wait_async_results` | 等待后台结果到达；可按 `task_ids` 等指定任务全部完成，或用 `wait_all=true` 等待当前 session 未完成任务快照全部完成 |
 | `task_cancel` | 取消正在运行的后台任务 |
-| `task_list` | 列出所有后台任务及其当前状态 |
+| `task_list` | 列出当前会话的后台任务，可按 `running`、`completed`、`failed` 或 `cancelled` 筛选。`pending` 只匹配支持返回该状态的任务仓库。省略筛选条件或传 `all` 可列出当前会话的全部任务。未知状态会返回错误。 |
 
 `agent_spawn` / `agent_send` 管理子 agent **实例**（创建、复用、通信）；`task_output` / `wait_async_results` / `task_cancel` / `task_list` 管理后台**任务结果**（查状态、取结果、等待、取消）。两者的桥梁是 `task_id`——在 `agent_spawn` 或 `agent_send` 使用 `timeout_seconds=0` 时返回。
 

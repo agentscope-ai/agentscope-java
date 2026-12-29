@@ -52,7 +52,9 @@ import javax.sql.DataSource;
  * </ul>
  *
  * <p>The target database must already exist; schema and tables are created automatically by
- * default.
+ * default. Startup leaves an existing workspace table unchanged, even if it has no prefix
+ * index. To speed up prefix queries on a live table, apply the explicit concurrent index
+ * migration documented by {@link PostgresBaseStore}.
  *
  * @deprecated Use {@code io.agentscope.extensions.jdbc.JdbcDistributedStore} from the
  * {@code agentscope-extensions-jdbc} module instead. The new module provides a unified

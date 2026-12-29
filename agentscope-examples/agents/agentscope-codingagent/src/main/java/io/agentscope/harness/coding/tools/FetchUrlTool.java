@@ -19,6 +19,7 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -35,8 +36,14 @@ public class FetchUrlTool {
     private static final Pattern MULTI_SPACE = Pattern.compile("[ \t]{2,}");
 
     private final HttpClient client;
+    private final MoliRenderer renderer;
 
     public FetchUrlTool() {
+        this(MoliRenderer.fromPath(System.getenv("CODING_MOLI_PATH")));
+    }
+
+    FetchUrlTool(MoliRenderer renderer) {
+        this.renderer = renderer;
         this.client =
                 HttpClient.newBuilder()
                         .connectTimeout(Duration.ofSeconds(30))
@@ -51,6 +58,10 @@ public class FetchUrlTool {
                             + " http_request instead.")
     public String fetch_url(@ToolParam(name = "url", description = "URL to fetch") String url) {
         try {
+            if (renderer != null) {
+                return extractText(renderer.render(new URI(url)));
+            }
+
             HttpRequest request =
                     HttpRequest.newBuilder()
                             .uri(URI.create(url))
@@ -66,16 +77,17 @@ public class FetchUrlTool {
                 return "Error: HTTP " + response.statusCode() + " for " + url;
             }
 
-            String body = response.body();
-            String text = simplifyHtml(body);
-            return truncate(text, 20000);
-
-        } catch (IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+            return extractText(response.body());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "Error fetching URL: interrupted";
+        } catch (IOException | URISyntaxException e) {
             return "Error fetching URL: " + e.getMessage();
         }
+    }
+
+    private static String extractText(String html) {
+        return truncate(simplifyHtml(html), 20000);
     }
 
     private static String simplifyHtml(String html) {

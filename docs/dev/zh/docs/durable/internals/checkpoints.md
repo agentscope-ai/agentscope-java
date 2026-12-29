@@ -82,7 +82,7 @@ flowchart TB
 
 显式恢复会验证检查点摘要、版本、已结清标记及原生状态中的工具结果。带委派权限限制的子 Thread 拒绝公共恢复与分叉。
 
-**自动接管与显式恢复的注册方式不同。** `.harness(...)` 注册的适配器可以继续中断的 Turn。若要调用 `restore`、`fork` 或 `forkSession`，受理请求的 Runtime 还要用同一个 Harness 名称注册 `.checkpoints(...)`。仅提供 API 的进程也要[注册检查点处理器](/dev/zh/docs/durable/applications/managed-agents)，无需构造 Agent。
+**自动接管与显式恢复的注册方式不同。** `.harness(...)` 注册的适配器可以继续中断的 Turn。若要调用 `restore`、`fork` 或 `forkSession`，受理请求的 Runtime 还要用同一个 Harness 名称注册 `.checkpoints(...)`。仅提供 API 的进程也要[注册检查点处理器](/dev/zh/docs/durable/applications/managed-agents/custom-service)，无需构造 Agent。
 
 沿用[快速开始](/dev/zh/docs/durable/quickstart)的 `backend` 和 `adapter`，导入 `io.agentscope.durable.codec.agentscope.AgentScopeCheckpoints`，把 Runtime 初始化改为以下写法。
 

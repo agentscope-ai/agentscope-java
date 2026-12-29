@@ -1,86 +1,47 @@
 ---
 title: "Personal Agent"
-description: "让用户在电脑上交办、在手机上确认，隔天回到原对话查看结果，同时控制私人资料和设备的访问范围。"
+sidebarTitle: "概览"
+description: "选择本机或托管模式，用 SDK、CLI、编辑器和 Web Chat 处理同一项工作，并决定哪些工具可以访问个人设备。"
 en_link: /dev/en/docs/durable/applications/personal-agent
 ---
 
-“帮我整理本周报销，提交前让我确认。”用户在电脑上交办，关掉页面去开会。助手在后台核对报销规则，等用户在手机上审阅清单并批准后再提交。第二天，用户从桌面打开原对话，就能看到报销单号和处理结果。
+**Personal Agent 让同一个助手在用户熟悉的工作环境里持续处理任务。** 在终端提交请求后，可以关闭终端，在编辑器中查看进度，等工具需要确认时再回来。需要从其他设备访问，或把一段对话交给同事时，可以将助手运行在 [Managed Agents](/dev/zh/docs/durable/applications/managed-agents) 平台。
 
-**Personal Agent 长期服务于同一个人，每项工作都能从原来的位置继续。** 用户可以更换对话入口，也可以授权某台设备执行工具。这两种选择相互独立。手机可以批准报销，电脑上的文件仍由获授权的电脑读取。
+[Personal Agent 示例](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/personal-agent/README_zh.md)提供 TypeScript SDK、CLI 和 ACP 编辑器接入。**用哪个客户端、在哪里运行 Agent、由哪台设备执行工具，是三个独立选择。**
 
-![电脑、手机和群聊按授权访问同一会话。云端个人助手内嵌 DurableRuntime，获授权电脑上的 Hands 读取指定发票。](/imgs/durable-applications/personal-agent-zh.svg)
+![CLI、ACP 和应用通过 Personal Agent SDK 选择本机 Java 进程或托管平台。Web Chat 连接托管平台。平台可以把获批的工具交给配对设备。](/imgs/durable-applications/personal-modes-zh.svg)
 
-图中的云端个人助手将 `DurableRuntime` 嵌入应用进程。团队可以自行部署该应用，也可以使用 [Managed Agents](/dev/zh/docs/durable/applications/managed-agents) 平台。子 Agent 分工和设备上的 Hands 都按需启用。只处理云端日程的助手，用一个主 Agent 和远程服务就可以开始。
+## 选择运行方式
 
-## 同一个助手可以有多段对话
+| 需要完成的工作 | Agent 在哪里运行 | 会话保存在何处 | 从哪里继续 |
+| --- | --- | --- | --- |
+| 在自己的电脑上处理项目文件 | 本机 Java 进程 | 本机 SQLite | 同一台电脑上的 CLI、SDK 或 ACP 编辑器 |
+| 在多台设备间跟进工作，邀请同事审批 | 托管平台的 Agent Service | 平台的持久存储 | 有权限的 Web Chat、CLI、SDK 或 ACP 客户端 |
+| 离开电脑后仍要推进任务，偶尔需要本机工具 | 托管平台，本机只接收获准的工具请求 | 原托管会话 | 用任意获授权的入口跟进，工具仍需指定设备在线 |
 
-用户在手机上打开“本周报销”，需要看到桌面上整理到一半的清单。新建“下周出差”时，可以沿用本人的差旅偏好，但应当有独立的消息历史。
+本机模式把推理循环、工具调度和恢复放在本机。选择在线模型时，Harness 仍会把相应的上下文发送给模型服务。托管模式可以只使用平台工具，只有需要访问个人设备时才需要配对。
 
-| 用户要找什么 | 如何定位 | 谁保存什么 |
-| --- | --- | --- |
-| 我的助手 | 产品层的 `agentId` | 应用保存所有者、可用版本、记忆范围和授权连接。`definitionVersion` 标识实际采用的定义版本 |
-| 本周报销这段对话 | `SessionKey` | 应用把各渠道的入口关联到同一个 Session，Durable 保存会话事件和各 Thread 的状态 |
-| 整理、核对和提交的进度 | `threadId` 和 `turnId` | 主 Thread 维护对话。原 Turn 记录等待条件、工具调用和结果，接续执行时可以产生新的 Run |
-| 待我确认的报销单 | 所属 Turn 和 `interactionId` | Durable 记录这次交互，应用核验审批人、单据版本和金额，报销系统保存正式单据 |
+## 重回原任务，还是开始新工作
 
-**长期偏好由助手的记忆服务管理，任务进度由 Durable 保存。** Harness 只加载当前对话获准使用的记忆和材料。即使对话很长、早期消息已经[压缩](/dev/zh/docs/durable/features/context-compaction)，也应通过原任务和单据标识查询提交结果。
+- **换客户端**时，选择相同的后端和身份，再打开原会话 ID。新客户端读取快照，看到已提交的消息、等待中的工具和审批，再订阅后续事件。断开连接不会取消任务。
+- **换话题**时，新建会话可以获得独立的对话历史。只要新会话有相应权限，就可以复用助手的偏好、记忆和 Skill。长期记忆保存偏好和事实，Durable 保存每项任务的进度和结果。
+- **换执行环境**时，本机和平台各自保存会话。切换 `--backend` 只改变连接目标。可以[预览并接续已完成的对话](/dev/zh/docs/durable/applications/personal-agent/sdk)，在目标会话提交下一项任务。正在执行的工具和审批留在原处。
 
-## 从另一台设备继续
+## 多项工作如何同时推进
 
-桌面端关闭时只需结束订阅。手机收到通知后，应用重新校验当前用户的访问权限，按保存的会话标识打开原 Session。新设备先读取快照，再从快照对应的游标接收后续变化。
+不同会话可以并行运行。同一主对话里的新问题通常排队，补充要求可以直接交给正在执行的 Turn。本机助手把子任务交给独立的 Thread。托管平台上的角色任务可以在子 Session 中运行。主对话仍可跟进任务，具体等待和汇总方式由[委派策略](/dev/zh/docs/durable/applications/super-agent)决定。
 
-```java
-var session = runtime.getSession(savedSessionKey);
-var options = EventStreamOptions.builder().fromSnapshot().build();
-var subscription = session.subscribeEvents(options, listener);
-```
-
-这里的 `listener` 使用[会话事件流](/dev/zh/docs/durable/features/session-events)中的监听器处理快照和已提交事件。保留了本地视图的客户端可以用 `.after(savedCursor)` 续读。实时文字和工具输出预览只用于当前展示。用户离开时调用 `subscription.close()`，重新打开页面无需调用 `resume`。
-
-手机从[尚待答复的交互](/dev/zh/docs/durable/features/multi-client#筛选仍可答复的待办)中选出工具确认请求。用户核对单据后，服务端校验审批权限和原调用参数，再把决定交给待办所属的 Turn。
-
-```java
-var report = session.getThread(threadId).getTurn(turnId);
-var receipt = report.respond(responseRequestId, interactionId, approved);
-```
-
-- **两端同时确认。** 同一交互只接受一个有效决定。响应丢失时用原 `responseRequestId` 和相同决定重试，另一端发现待办已处理就刷新状态。审批获准后还要等报销系统返回单号。
-- **临时补充要求。** “把出租车发票也算上”可以用 `report.steer(...)` 指向正在执行的任务。新问题用 `session.submit(...)` 排队。已提交审批的金额发生变化时，应用应重新核验并请求确认。
-- **任务已暂停。** 暂停期间可以记录答复，仍需显式调用 `report.resume(requestId, pausedRevision)` 才能继续。仅等待审批的任务在收到对应决定后由框架调度。
-
-## 云端工作与本地设备如何配合
-
-报销规则可以在云端核查，发票可能只在某台电脑的指定目录中。如果希望两项工作同时推进，主 Agent 可以按 [Super Agent](/dev/zh/docs/durable/applications/super-agent) 的方式委派两个后台 Job。一个子 Thread 等设备回执时，另一个可以继续核对政策。主 Agent 收齐结果后生成清单，再请用户确认。
-
-| 工作发生在哪里 | 接入方式 | 用户离开后 |
-| --- | --- | --- |
-| 云端模型和业务服务 | 常驻执行实例运行 Harness，调用远程工具 | 关闭网页不影响执行。实例退出后，兼容实例从已提交进度接手 |
-| 手机临时拍摄一张发票 | 注册客户端工具，应用用 `turn.respondTool(...)` 交回对应交互的结果 | 需要用户打开客户端并完成拍摄，云端保留待办 |
-| 指定电脑上读取本地目录 | 可用 `SseHandsWorker` 常驻并主动连接服务，在本机校验目录和操作权限 | 关闭 CLI 后进程仍可运行。电脑离线时，依赖该结果的工作按工具的等待与超时策略处理 |
-
-**换一个聊天入口，不会改变已经派发的工具调用。** 应用负责设备配对、能力登记、撤销授权和定向路由。派发前应将 `executionId` 与设备和工作区关联。修改默认电脑只影响后续尚未绑定的调用。共用一条 Hands 路由的多个实例需要能访问同一执行记录和目标环境，不能把任意在线设备当作原设备。
-
-设备重新上线后，Hands 按原执行标识补送已记录的结果。若操作可能已生效但回执丢失，先查原设备或业务系统的记录。还无法确定时，请用户核实，避免再次提交报销。参见[工具执行环境](/dev/zh/docs/durable/features/tool-execution)和 [Hands 部署](/dev/zh/docs/durable/deployment/brain-and-hands)。
-
-## 让协作者参与指定工作
-
-**共享助手和共享会话需要分别授权。** 团队成员可以使用同一套助手能力开新对话。若要共同核对这张报销单，所有者再授予指定会话的查看、发言、调整任务或审批权限。成员变更时，应用要重新检查现有订阅和后续工具调用的权限。
-
-例如，同事可以在群聊里确认项目编号。应用只向群聊发送获准共享的摘要，发票原件、个人连接和最终确认保留在本人的私有入口。主 Agent 也只向子 Agent 传递完成分工所需的资料和权限。接入方式见[多端协作](/dev/zh/docs/durable/features/multi-client)。
-
-如果用户希望每周五自动整理一次报销，由应用的定时服务保存执行身份、资料范围、截止时间和通知渠道。每次触发用计划 ID 和本次触发时间生成稳定请求号，调用 `session.submit(...)`。同一次触发重试沿用原请求号，下周的任务使用新请求号。
-
-## 在本机验证跨进程接续
-
-[Session Chat 示例](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/agents/agentscope-chat)使用离线模型和本地存储，演示单用户的会话、待办和恢复。设备配对、群聊和报销服务由业务应用接入。
-
-```sh
-mvn -B -T1C -pl agentscope-examples/agents/agentscope-chat -am package -DskipTests
-java -jar agentscope-examples/agents/agentscope-chat/target/agentscope-chat.jar
-```
-
-1. 从仓库根目录启动后，打开 [Session Chat](http://127.0.0.1:8087)，新建会话，发送 `/ask`。看到待答表单后记下 Turn ID。
-2. 关闭页面并停止服务。保留默认目录 `~/.agentscope/session-chat`，再次执行上面的 `java -jar` 命令，在另一个浏览器窗口打开原会话。
-3. 在原表单中填写答案。待办消失，原 Turn 继续执行，页面上的任务数仍为 1。`/ask` 演示回答问题，实际报销审批还需要为提交工具配置确认策略。
-
-“执行记录”显示本次连接收到的公共事件。要核对重启前后的两次 Run，点开事件获取完整的 `turnId`，用示例的 `GET /api/sessions/{sessionId}/turns/{turnId}/runs` 查询。两条记录的 `runId` 不同。
+<CardGroup cols={2}>
+  <Card title="在本机运行" icon="laptop" href="/dev/zh/docs/durable/applications/personal-agent/local">
+    创建助手，用一次待审批的请求验证进程重启后仍能继续。
+  </Card>
+  <Card title="多端协作与设备工具" icon="users" href="/dev/zh/docs/durable/applications/personal-agent/collaboration">
+    从 Web Chat、终端和 IDE 接续会话，授权本机工具。
+  </Card>
+  <Card title="SDK 与跨环境接续" icon="code" href="/dev/zh/docs/durable/applications/personal-agent/sdk">
+    在应用中选择后端，发布配置，传递已完成的问答。
+  </Card>
+  <Card title="开发自己的多端应用" icon="window-restore" href="/dev/zh/docs/durable/applications/personal-agent/build-client">
+    用 Durable Java API 实现快照、审批和客户端回调。
+  </Card>
+</CardGroup>

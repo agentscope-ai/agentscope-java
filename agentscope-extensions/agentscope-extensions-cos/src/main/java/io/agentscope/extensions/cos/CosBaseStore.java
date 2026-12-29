@@ -34,20 +34,29 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
  * Tencent Cloud COS backed {@link BaseStore} for the harness remote filesystem.
  *
- * <p>Items are stored as JSON objects in COS. The object key layout is:
+ * <p>The default V0 layout stores items as JSON objects in COS:
  *
  * <pre>
  * {keyPrefix}{namespace[0]}/{namespace[1]}/.../{key}.json       — item data
  * {keyPrefix}{namespace[0]}/{namespace[1]}/.../{key}.version    — version counter
  * </pre>
+ *
+ * <p>V0 flattens namespaces: namespace {@code ["a"]} with key {@code b/k} and
+ * namespace {@code ["a", "b"]} with key {@code k} address the same object. Select
+ * {@link KeyLayoutVersion#V1} with a dedicated, non-overlapping key prefix for exact
+ * namespaces. V1 separates data and version objects and never falls back to V0.
+ * Its hexadecimal UTF-8 encoding expands object names, which must still fit the provider's
+ * key length limit. Conditional writes are not atomic across writers in either layout.
  *
  * <p>Usage:
  *
@@ -70,10 +79,14 @@ public class CosBaseStore implements BaseStore {
     private static final String DEFAULT_KEY_PREFIX = "agentscope/store/";
     private static final String JSON_SUFFIX = ".json";
     private static final String VERSION_SUFFIX = ".version";
+    private static final HexFormat HEX = HexFormat.of();
+    private static final String V1_DATA_PREFIX = "data/k";
+    private static final String V1_VERSION_PREFIX = "vers/k";
 
     private final COSClient cosClient;
     private final String bucketName;
     private final String keyPrefix;
+    private final KeyLayoutVersion keyLayoutVersion;
 
     private CosBaseStore(Builder builder) {
         this.cosClient = Objects.requireNonNull(builder.cosClient, "cosClient must not be null");
@@ -82,6 +95,13 @@ public class CosBaseStore implements BaseStore {
         }
         this.bucketName = builder.bucketName;
         this.keyPrefix = normalizePrefix(builder.keyPrefix);
+        this.keyLayoutVersion = builder.keyLayoutVersion;
+        if (keyLayoutVersion == KeyLayoutVersion.V1
+                && (keyPrefix.startsWith(DEFAULT_KEY_PREFIX)
+                        || DEFAULT_KEY_PREFIX.startsWith(keyPrefix))) {
+            throw new IllegalArgumentException(
+                    "V1 requires a dedicated, non-overlapping keyPrefix");
+        }
     }
 
     public static Builder builder() {
@@ -141,29 +161,12 @@ public class CosBaseStore implements BaseStore {
 
     @Override
     public List<StoreItem> search(List<String> namespace, int limit, int offset) {
+        if (keyLayoutVersion == KeyLayoutVersion.V1) {
+            return getMany(namespace, listKeys(namespace, "", limit, offset));
+        }
         String prefix = namespacePrefix(namespace);
         try {
-            List<String> dataKeys = new ArrayList<>();
-            String marker = null;
-            do {
-                ListObjectsRequest request = new ListObjectsRequest();
-                request.setBucketName(bucketName);
-                request.setPrefix(prefix);
-                request.setMaxKeys(1000);
-                if (marker != null) {
-                    request.setMarker(marker);
-                }
-                ObjectListing result = cosClient.listObjects(request);
-                for (COSObjectSummary summary : result.getObjectSummaries()) {
-                    String k = summary.getKey();
-                    if (k.endsWith(JSON_SUFFIX) && !k.endsWith(VERSION_SUFFIX)) {
-                        dataKeys.add(k);
-                    }
-                }
-                marker = result.isTruncated() ? result.getNextMarker() : null;
-            } while (marker != null);
-
-            Collections.sort(dataKeys);
+            List<String> dataKeys = listDataKeys(prefix);
 
             int start = Math.min(offset, dataKeys.size());
             int end = Math.min(start + limit, dataKeys.size());
@@ -171,8 +174,7 @@ public class CosBaseStore implements BaseStore {
 
             List<StoreItem> items = new ArrayList<>(page.size());
             for (String dataKey : page) {
-                String itemKey =
-                        dataKey.substring(prefix.length(), dataKey.length() - JSON_SUFFIX.length());
+                String itemKey = itemKey(prefix, dataKey);
                 String json = getString(dataKey);
                 if (json != null) {
                     Map<String, Object> val =
@@ -191,6 +193,52 @@ public class CosBaseStore implements BaseStore {
     }
 
     @Override
+    public boolean supportsNativeKeyListing() {
+        return keyLayoutVersion == KeyLayoutVersion.V1;
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String namespacePath = namespacePrefix(namespace);
+        String keyPrefix = prefix == null ? "" : prefix;
+        try {
+            if (keyLayoutVersion == KeyLayoutVersion.V1) {
+                // Point operations strip leading slashes, but listing matches stored spelling.
+                if (keyPrefix.startsWith("/")) {
+                    return List.of();
+                }
+                String dataPrefix = namespacePath + V1_DATA_PREFIX;
+                String objectPrefix = dataPrefix + encode(keyPrefix);
+                // Encoded names are ASCII; the provider's order is stable across pages.
+                return listObjectKeys(
+                        objectPrefix,
+                        objectKey ->
+                                objectKey.startsWith(objectPrefix)
+                                        ? decode(objectKey.substring(dataPrefix.length()))
+                                        : null,
+                        Math.max(0, offset),
+                        limit);
+            }
+            return listDataKeys(namespacePath + keyPrefix).stream()
+                    .map(key -> itemKey(namespacePath, key))
+                    // The physical prefix may also match part of the .json suffix.
+                    .filter(key -> key.startsWith(keyPrefix))
+                    .skip(Math.max(0, offset))
+                    .limit(limit)
+                    .toList();
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to list namespace keys", e);
+        }
+    }
+
+    private static String itemKey(String namespacePath, String dataKey) {
+        return dataKey.substring(namespacePath.length(), dataKey.length() - JSON_SUFFIX.length());
+    }
+
+    @Override
     public void delete(List<String> namespace, String key) {
         String dataKey = dataObjectKey(namespace, key);
         String versionKey = versionObjectKey(namespace, key);
@@ -204,14 +252,27 @@ public class CosBaseStore implements BaseStore {
         }
     }
 
+    @Override
+    public boolean normalizesKeys() {
+        return true;
+    }
+
     // ---- internal helpers ----
 
     private String dataObjectKey(List<String> namespace, String key) {
-        return namespacePrefix(namespace) + stripLeadingSlashes(key) + JSON_SUFFIX;
+        String normalized = stripLeadingSlashes(key);
+        return namespacePrefix(namespace)
+                + (keyLayoutVersion == KeyLayoutVersion.V1
+                        ? V1_DATA_PREFIX + encode(normalized)
+                        : normalized + JSON_SUFFIX);
     }
 
     private String versionObjectKey(List<String> namespace, String key) {
-        return namespacePrefix(namespace) + stripLeadingSlashes(key) + VERSION_SUFFIX;
+        String normalized = stripLeadingSlashes(key);
+        return namespacePrefix(namespace)
+                + (keyLayoutVersion == KeyLayoutVersion.V1
+                        ? V1_VERSION_PREFIX + encode(normalized)
+                        : normalized + VERSION_SUFFIX);
     }
 
     private static String stripLeadingSlashes(String s) {
@@ -227,10 +288,38 @@ public class CosBaseStore implements BaseStore {
 
     private String namespacePrefix(List<String> namespace) {
         StringBuilder sb = new StringBuilder(keyPrefix);
+        if (keyLayoutVersion == KeyLayoutVersion.V1) {
+            sb.append("ns-");
+            for (String component : namespace) {
+                sb.append(encode(component)).append('.');
+            }
+            return sb.append('/').toString();
+        }
         for (String component : namespace) {
             sb.append(component).append('/');
         }
         return sb.toString();
+    }
+
+    private static String encode(String value) {
+        if (value == null || !StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
+            throw new IllegalArgumentException(
+                    "V1 namespace components and keys must be valid UTF-8");
+        }
+        return HEX.formatHex(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String decode(String encoded) {
+        try {
+            String key = new String(HEX.parseHex(encoded), StandardCharsets.UTF_8);
+            // Reject foreign objects whose spelling would not round-trip to the same address.
+            return !key.startsWith("/")
+                            && encoded.equals(HEX.formatHex(key.getBytes(StandardCharsets.UTF_8)))
+                    ? key
+                    : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     private long readVersion(String versionKey) {
@@ -278,7 +367,19 @@ public class CosBaseStore implements BaseStore {
         }
     }
 
-    private List<String> listAllKeys(String prefix) {
+    private List<String> listDataKeys(String prefix) {
+        List<String> keys =
+                listObjectKeys(
+                        prefix,
+                        key -> key.endsWith(JSON_SUFFIX) ? key : null,
+                        0,
+                        Integer.MAX_VALUE);
+        Collections.sort(keys);
+        return keys;
+    }
+
+    private List<String> listObjectKeys(
+            String prefix, Function<String, String> select, int skip, int limit) {
         List<String> keys = new ArrayList<>();
         String marker = null;
         do {
@@ -291,7 +392,18 @@ public class CosBaseStore implements BaseStore {
             }
             ObjectListing result = cosClient.listObjects(request);
             for (COSObjectSummary summary : result.getObjectSummaries()) {
-                keys.add(summary.getKey());
+                String key = select.apply(summary.getKey());
+                if (key == null) {
+                    continue;
+                }
+                if (skip > 0) {
+                    skip--;
+                    continue;
+                }
+                keys.add(key);
+                if (keys.size() == limit) {
+                    return keys;
+                }
             }
             marker = result.isTruncated() ? result.getNextMarker() : null;
         } while (marker != null);
@@ -327,11 +439,18 @@ public class CosBaseStore implements BaseStore {
         return p.isEmpty() ? DEFAULT_KEY_PREFIX : p;
     }
 
+    /** Physical object layout in the bucket. */
+    public enum KeyLayoutVersion {
+        V0,
+        V1
+    }
+
     public static class Builder {
 
         private COSClient cosClient;
         private String bucketName;
         private String keyPrefix = DEFAULT_KEY_PREFIX;
+        private KeyLayoutVersion keyLayoutVersion = KeyLayoutVersion.V0;
 
         public Builder cosClient(COSClient cosClient) {
             this.cosClient = cosClient;
@@ -345,6 +464,12 @@ public class CosBaseStore implements BaseStore {
 
         public Builder keyPrefix(String keyPrefix) {
             this.keyPrefix = keyPrefix;
+            return this;
+        }
+
+        /** Selects the layout. V1 requires a dedicated prefix not used by any V0 store. */
+        public Builder keyLayoutVersion(KeyLayoutVersion keyLayoutVersion) {
+            this.keyLayoutVersion = Objects.requireNonNull(keyLayoutVersion, "keyLayoutVersion");
             return this;
         }
 
