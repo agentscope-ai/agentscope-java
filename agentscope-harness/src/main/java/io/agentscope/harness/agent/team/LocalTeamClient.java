@@ -460,17 +460,27 @@ public final class LocalTeamClient implements TeamClient {
 
     @Override
     public Mono<List<TeamMemberInfo>> listMembers(String namespace, String teamName) {
-        return Mono.fromCallable(
+        return Mono.<List<TeamMemberInfo>>fromCallable(
                         () -> {
-                            List<StoreItem> items =
-                                    store.search(memberNs(namespace, teamName), 100, 0);
-                            List<TeamMemberInfo> out = new ArrayList<>();
-                            for (StoreItem item : items) {
-                                if (item != null && item.value() != null) {
-                                    out.add(TeamMemberInfo.fromMap(item.value()));
+                            List<String> memberNamespace = memberNs(namespace, teamName);
+                            Map<String, TeamMemberInfo> members = new LinkedHashMap<>();
+                            int offset = 0;
+                            while (true) {
+                                List<String> keys =
+                                        store.listKeys(memberNamespace, "", 100, offset);
+                                if (keys.isEmpty()) {
+                                    return new ArrayList<>(members.values());
                                 }
+                                for (StoreItem item : store.getMany(memberNamespace, keys)) {
+                                    if (item != null && item.value() != null) {
+                                        // Adjacent pages can overlap when the roster changes.
+                                        members.computeIfAbsent(
+                                                item.key(),
+                                                key -> TeamMemberInfo.fromMap(item.value()));
+                                    }
+                                }
+                                offset = Math.addExact(offset, keys.size());
                             }
-                            return out;
                         })
                 .subscribeOn(Schedulers.boundedElastic());
     }

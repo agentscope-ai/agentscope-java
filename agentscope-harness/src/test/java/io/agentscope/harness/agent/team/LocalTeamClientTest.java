@@ -20,12 +20,72 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 
 class LocalTeamClientTest {
+
+    @Test
+    void broadcastIncludesMembersBeyondTheFirstPage() {
+        List<TeamMemberSpec> members =
+                IntStream.range(0, 105)
+                        .mapToObj(i -> new TeamMemberSpec("worker-" + i, "agent", "", "byo"))
+                        .toList();
+        assertCompleteRosterAndBroadcast(new InMemoryStore(), members);
+    }
+
+    @Test
+    void broadcastContinuesAfterShortRosterPages() {
+        InMemoryStore store =
+                new InMemoryStore() {
+                    @Override
+                    public List<StoreItem> search(List<String> namespace, int limit, int offset) {
+                        return super.search(namespace, Math.min(limit, 2), offset);
+                    }
+
+                    @Override
+                    public List<String> listKeys(
+                            List<String> namespace, String prefix, int limit, int offset) {
+                        return super.listKeys(namespace, prefix, Math.min(limit, 2), offset);
+                    }
+                };
+        assertCompleteRosterAndBroadcast(
+                store,
+                List.of(
+                        new TeamMemberSpec("alice", "a", "", "byo"),
+                        new TeamMemberSpec("bob", "b", "", "byo"),
+                        new TeamMemberSpec("carol", "c", "", "byo"),
+                        new TeamMemberSpec("dan", "d", "", "byo")));
+    }
+
+    private static void assertCompleteRosterAndBroadcast(
+            InMemoryStore store, List<TeamMemberSpec> members) {
+        LocalTeamClient client = new LocalTeamClient(store);
+        client.createTeam(new TeamCreateSpec("demo", "ns", "test", "lead-agent", "", members))
+                .block();
+
+        List<String> recipients = members.stream().map(TeamMemberSpec::name).sorted().toList();
+        List<String> expectedRoster =
+                Stream.concat(Stream.of("lead"), recipients.stream()).sorted().toList();
+        List<String> roster =
+                client.listMembers("ns", "demo").block().stream()
+                        .map(TeamMemberInfo::memberName)
+                        .toList();
+        List<String> broadcast =
+                client.broadcastMessage("ns", "demo", "lead", "status update").block().stream()
+                        .map(TeamMessage::to)
+                        .sorted()
+                        .toList();
+
+        assertEquals(expectedRoster.size(), roster.size(), "roster size");
+        assertEquals(expectedRoster, roster);
+        assertEquals(recipients, broadcast);
+    }
 
     @Test
     void assignThenOwnerClaim_selfClaimRejectedForOthers() {
