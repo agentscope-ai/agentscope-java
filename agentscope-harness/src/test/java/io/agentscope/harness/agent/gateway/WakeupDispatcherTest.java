@@ -31,6 +31,7 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.harness.agent.bus.InboxReadException;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
@@ -45,6 +46,7 @@ import io.agentscope.harness.agent.tool.AgentSpawnTool;
 import io.agentscope.harness.agent.tool.TaskTool;
 import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -136,6 +138,58 @@ class WakeupDispatcherTest {
             nextPoll.start();
             assertEquals(List.of("healthy", "retry"), target.wokenSessions);
         }
+    }
+
+    @Test
+    void failedQueueScanStillDispatchesBackgroundCompletions() {
+        var fs =
+                new LocalFilesystem(tmpDir, true) {
+                    @Override
+                    public ListingResult<LsResult> lsDetailed(RuntimeContext rc, String path) {
+                        if (path.contains("agentscope_wakeups")) {
+                            return new ListingResult<>(LsResult.fail("output limit"), true);
+                        }
+                        return super.lsDetailed(rc, path);
+                    }
+                };
+        var bus = new WorkspaceMessageBus(fs, "/bus", Duration.ofDays(1));
+        bus.enqueueWakeup("user", "queued", "agent").block();
+        bus.backgroundCompletion("user", "healthy", "agent", "done", Map.of(), true).block();
+        target.addKnown("healthy");
+        try (var poll = new WakeupDispatcher(bus, target)) {
+            poll.start();
+        }
+        assertEquals(List.of("healthy"), target.wokenSessions);
+    }
+
+    @Test
+    void onlyAnUndeliveredWakeupReturnsToTheQueueWithItsOwner() {
+        var bus =
+                new WorkspaceMessageBus(
+                        new LocalFilesystem(tmpDir, true), "/bus", Duration.ofDays(1));
+        var attempts = new ArrayList<String>();
+        WakeupDispatcher.WakeupTarget failing =
+                new StubTarget() {
+                    @Override
+                    public Mono<Msg> runWakeup(String user, String session, String agent) {
+                        attempts.add(user + "/" + session + "/" + agent);
+                        if (session.equals("model"))
+                            return Mono.error(new IllegalStateException("model failed"));
+                        return attempts.size() == 1
+                                ? Mono.error(
+                                        new InboxReadException(
+                                                new IllegalStateException("partial scan")))
+                                : Mono.empty();
+                    }
+                };
+        bus.enqueueWakeup("u", "retry", "a").block();
+        bus.enqueueWakeup("u", "model", "b").block();
+        for (int poll = 0; poll < 3; poll++) {
+            try (var dispatcher = new WakeupDispatcher(bus, failing)) {
+                dispatcher.start();
+            }
+        }
+        assertEquals(List.of("u/retry/a", "u/model/b", "u/retry/a"), attempts);
     }
 
     @Test

@@ -248,6 +248,31 @@ class WorkspaceMessageBusTest {
     }
 
     @Test
+    void transientListingFailureKeepsTheWakeupAvailableForTheNextPoll() {
+        var fs =
+                new LocalFilesystem(tempDir, true) {
+                    boolean unavailable = true;
+
+                    @Override
+                    public LsResult ls(io.agentscope.core.agent.RuntimeContext ctx, String path) {
+                        return unavailable
+                                ? LsResult.fail("temporarily unavailable")
+                                : super.ls(ctx, path);
+                    }
+                };
+        var queue = new WorkspaceMessageBus(fs, "/bus");
+        var payload = Map.<String, Object>of("sessionId", "waiting");
+        queue.queuePush("wake", payload).block();
+        var drain = queue.queueDrain("wake", 1);
+        var error = assertThrows(IllegalStateException.class, drain::block);
+        assertTrue(error.getMessage().contains("temporarily unavailable"));
+
+        fs.unavailable = false;
+        assertEquals(List.of(payload), drain.block().stream().map(BusEntry::payload).toList());
+        assertTrue(drain.block().isEmpty());
+    }
+
+    @Test
     void drainEmptyQueueReturnsEmpty() {
         List<BusEntry> drained = bus.queueDrain("nonexistent", 10).block();
         assertNotNull(drained);

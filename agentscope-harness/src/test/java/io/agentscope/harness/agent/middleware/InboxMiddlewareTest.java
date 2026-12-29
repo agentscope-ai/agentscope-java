@@ -43,6 +43,7 @@ import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.bus.AsyncToolRecord;
 import io.agentscope.harness.agent.bus.AsyncToolRegistry;
+import io.agentscope.harness.agent.bus.InboxReadException;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.WorkspaceAsyncToolRegistry;
 import io.agentscope.harness.agent.bus.WorkspaceMessageBus;
@@ -197,7 +198,7 @@ class InboxMiddlewareTest {
                                         })
                                 .blockLast();
 
-        assertSame(unavailable, assertThrows(IllegalStateException.class, reason::run));
+        assertSame(unavailable, assertThrows(InboxReadException.class, reason::run).getCause());
         assertTrue(inputs.isEmpty());
         assertTrue(agentState.getContext().isEmpty());
         reason.run();
@@ -271,7 +272,8 @@ class InboxMiddlewareTest {
         var reasoning = hints(new InboxMiddleware(workspaceBus, 100, registry, Duration.ZERO));
 
         assertTrue(
-                assertThrows(IllegalStateException.class, reasoning::block)
+                assertThrows(InboxReadException.class, reasoning::block)
+                        .getCause()
                         .getMessage()
                         .contains("truncated"));
         assertEquals(List.of(stale), registry.findStale(session, Duration.ZERO).block());
@@ -329,6 +331,129 @@ class InboxMiddlewareTest {
         assertEquals(1, retry.size());
         assertTrue(retry.get(0).contains("'first'"));
         assertTrue(reasoning.block().isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pendingClaimExposesDrainedAndSettledHintsBeforeCancellationOrNext(boolean cancel) {
+        String session = ctx.getSessionId();
+        var delayed = Sinks.<Void>empty();
+        var registry =
+                new WorkspaceAsyncToolRegistry(new LocalFilesystem(tempDir, true), "/reg") {
+                    @Override
+                    public Mono<Boolean> tryMarkTimeout(AsyncToolRecord candidate) {
+                        var claim = super.tryMarkTimeout(candidate);
+                        return candidate.id().equals("t2") && session.equals(candidate.sessionId())
+                                ? delayed.asMono().then(claim)
+                                : claim;
+                    }
+                };
+        registry.register(
+                        new AsyncToolRecord(
+                                "t1",
+                                session,
+                                "first",
+                                "t1",
+                                AsyncToolRecord.RUNNING,
+                                Instant.EPOCH))
+                .block();
+        var second =
+                new AsyncToolRecord(
+                        "t2", session, "second", "t2", AsyncToolRecord.RUNNING, Instant.EPOCH);
+        registry.register(second).block();
+        bus.inboxPush(session, Map.of("id", "ordinary", "hint", "ready")).block();
+
+        var inbox = new InboxMiddleware(bus, 100, registry, Duration.ZERO);
+        var prior = UserMessage.builder().textContent("prior").build();
+        var input = new ReasoningInput(List.of(prior), List.of(), null);
+        var inputs = new ArrayList<ReasoningInput>();
+        var events = new ArrayList<HintBlockEvent>();
+        var run =
+                inbox.onReasoning(
+                                stubAgent(),
+                                ctx,
+                                input,
+                                next -> {
+                                    inputs.add(next);
+                                    return Flux.empty();
+                                })
+                        .ofType(HintBlockEvent.class)
+                        .doOnNext(events::add)
+                        .then()
+                        .toFuture();
+
+        assertFalse(run.isDone());
+        assertEquals(1, delayed.currentSubscriberCount());
+        assertTrue(inputs.isEmpty());
+        assertEquals(2, events.size());
+        assertEquals("ordinary", events.get(0).getBlockId());
+        assertTrue(events.get(1).getHint().contains("'first'"));
+        assertEquals(
+                events.stream().map(HintBlockEvent::getBlockId).toList(),
+                agentState.getContext().stream()
+                        .map(msg -> msg.getMetadata().get("hintId"))
+                        .toList());
+        assertEquals(List.of(second), registry.findStale(session, Duration.ZERO).block());
+
+        // Another session can settle the same call ID while the first is suspended.
+        var otherState = AgentState.builder().build();
+        var other = RuntimeContext.builder().sessionId("other").agentState(otherState).build();
+        registry.register(
+                        new AsyncToolRecord(
+                                "t2",
+                                "other",
+                                "elsewhere",
+                                "t2",
+                                AsyncToolRecord.RUNNING,
+                                Instant.EPOCH))
+                .block();
+        var otherInputs = new ArrayList<ReasoningInput>();
+        var otherEvents =
+                inbox.onReasoning(
+                                stubAgent(),
+                                other,
+                                input,
+                                value -> {
+                                    otherInputs.add(value);
+                                    return Flux.empty();
+                                })
+                        .ofType(HintBlockEvent.class)
+                        .collectList()
+                        .block();
+        assertEquals(1, otherEvents.size());
+        assertTrue(otherEvents.get(0).getHint().contains("'elsewhere'"));
+        assertEquals(List.of(prior, otherState.getContext().get(0)), otherInputs.get(0).messages());
+
+        if (cancel) {
+            assertTrue(run.cancel(true));
+            assertEquals(0, delayed.currentSubscriberCount());
+            delayed.tryEmitEmpty().orThrow();
+            assertTrue(inputs.isEmpty());
+            var retry = hints(inbox).block();
+            assertEquals(1, retry.size());
+            assertTrue(retry.get(0).contains("'second'"));
+        } else {
+            delayed.tryEmitEmpty().orThrow();
+            run.join();
+            assertEquals(3, events.size());
+            assertTrue(events.get(2).getHint().contains("'second'"));
+            assertEquals(1, inputs.size());
+            var messages = inputs.get(0).messages();
+            assertSame(prior, messages.get(0));
+            assertEquals(agentState.getContext(), messages.subList(1, messages.size()));
+        }
+        assertEquals(3, agentState.getContext().size());
+        assertTrue(hints(inbox).block().isEmpty());
+    }
+
+    @Test
+    void downstreamErrorAfterHintDeliveryKeepsItsOriginalType() {
+        bus.inboxPush(ctx.getSessionId(), Map.of("id", "ready", "hint", "finished")).block();
+        var error = new IllegalStateException("model failed");
+        var input = new ReasoningInput(List.of(), List.of(), null);
+        var reasoning = middleware.onReasoning(stubAgent(), ctx, input, next -> Flux.error(error));
+        assertSame(error, assertThrows(IllegalStateException.class, reasoning::blockLast));
+        assertEquals("ready", agentState.getContext().get(0).getMetadata().get("hintId"));
     }
 
     private Mono<List<String>> hints(InboxMiddleware inbox) {

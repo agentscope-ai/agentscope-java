@@ -539,8 +539,9 @@ public class WorkspaceMessageBus implements MessageBus {
                             + dir
                             + (listing.error() == null ? "" : ": " + listing.error()));
         }
+        if (listing.isNotFound()) return List.of();
         if (!listing.isSuccess() || listing.entries() == null) {
-            return List.of();
+            throw new IllegalStateException("Failed to list " + dir + ": " + listing.error());
         }
         return listing.entries();
     }

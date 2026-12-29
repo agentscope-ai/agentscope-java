@@ -32,6 +32,7 @@ import io.agentscope.core.state.AgentState;
 import io.agentscope.harness.agent.bus.AsyncToolRecord;
 import io.agentscope.harness.agent.bus.AsyncToolRegistry;
 import io.agentscope.harness.agent.bus.BusEntry;
+import io.agentscope.harness.agent.bus.InboxReadException;
 import io.agentscope.harness.agent.bus.MessageBus;
 import io.agentscope.harness.agent.bus.MessageBus.BackgroundCompletion;
 import io.agentscope.harness.agent.context.ContextManifest;
@@ -51,7 +52,6 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import reactor.util.context.Context;
-import reactor.util.function.Tuples;
 
 /**
  * Middleware that drains the message bus inbox before each reasoning step and injects the messages
@@ -69,7 +69,7 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
     private static final Logger log = LoggerFactory.getLogger(InboxMiddleware.class);
     private static final Duration DEFAULT_STALE_TTL = Duration.ofMinutes(10);
 
-    // Metadata keys carried by each synthetic notification message (see injectHintsToContext).
+    // Metadata keys carried by each synthetic notification message.
     private static final String METADATA_SYNTHETIC = "synthetic";
     private static final String METADATA_REMINDER_KIND = "reminderKind";
     private static final String METADATA_SOURCE = "source";
@@ -133,7 +133,7 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
         Mono<List<AsyncToolRecord>> staleRecords =
                 asyncToolRegistry == null
                         ? Mono.just(List.of())
-                        : asyncToolRegistry.findStale(sessionId, staleTtl);
+                        : Mono.defer(() -> asyncToolRegistry.findStale(sessionId, staleTtl));
         Mono<List<Msg>> carriedTaskHints =
                 Mono.deferContextual(
                         context ->
@@ -144,27 +144,25 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
         return Mono.zip(
                         staleRecords,
                         carriedTaskHints,
-                        messageBus.backgroundCompletions(ctx.getUserId(), sessionId, maxDrainCount))
+                        Mono.defer(
+                                () ->
+                                        messageBus.backgroundCompletions(
+                                                ctx.getUserId(), sessionId, maxDrainCount)))
                 // Draining consumes the queue. Wait until all companion reads succeed.
                 .zipWhen(reads -> messageBus.inboxDrain(sessionId, maxDrainCount))
-                .flatMap(
-                        batch -> {
-                            var reads = batch.getT1();
-                            return claimTimeouts(sessionId, reads.getT1())
-                                    .map(
-                                            claimed ->
-                                                    Tuples.of(
-                                                            claimed,
-                                                            reads.getT2(),
-                                                            reads.getT3(),
-                                                            batch.getT2()));
-                        })
+                .onErrorMap(InboxReadException::new)
                 .flatMapMany(
                         batch -> {
-                            List<AsyncToolRecord> stale = batch.getT1();
-                            List<Msg> taskHints = batch.getT2();
-                            List<HintBlock> allHints = new ArrayList<>();
-                            for (BusEntry entry : batch.getT4()) {
+                            var reads = batch.getT1();
+                            List<Msg> taskHints = reads.getT2();
+                            AgentState state = RuntimeContext.resolveAgentState(ctx, agent);
+                            String replyId =
+                                    state != null
+                                            ? state.getReplyId()
+                                            : UUID.randomUUID().toString().replace("-", "");
+                            var notifications = new ArrayList<Msg>();
+                            var inboxEvents = new ArrayList<AgentEvent>();
+                            for (BusEntry entry : batch.getT2()) {
                                 HintBlock hint = deserializeHintBlock(entry.payload());
                                 if (hint == null) continue;
                                 Msg taskHint =
@@ -173,14 +171,13 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                                                         entry.payload(), hint)
                                                 : null;
                                 if (taskHint != null) taskHints.add(taskHint);
-                                else allHints.add(hint);
-                            }
-                            for (AsyncToolRecord record : stale) {
-                                allHints.add(timeoutHint(record));
+                                else
+                                    inboxEvents.add(
+                                            deliverHint(state, replyId, notifications, hint));
                             }
 
                             var background = new LinkedHashMap<String, Msg>();
-                            for (BackgroundCompletion result : batch.getT3()) {
+                            for (BackgroundCompletion result : reads.getT3()) {
                                 HintBlock hint = deserializeHintBlock(result.payload());
                                 if (hint == null) continue;
                                 Msg taskHint =
@@ -196,59 +193,42 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                                                     hint, "background:" + result.executionId()));
                             }
                             ReasoningInput withTaskHints = appendNotifications(input, taskHints);
-                            Function<ReasoningInput, Flux<AgentEvent>> reason =
-                                    value ->
-                                            withBackground(agent, ctx, value, next, background)
-                                                    .contextWrite(
-                                                            context ->
-                                                                    context.put(
-                                                                            TASK_COMPLETION_BUS,
-                                                                            messageBus));
-                            if (allHints.isEmpty()) {
-                                return reason.apply(withTaskHints).doOnComplete(taskHints::clear);
-                            }
-
-                            log.debug(
-                                    "InboxMiddleware: injecting {} HintBlock(s) into context"
-                                            + " for session {} ({} from inbox, {} stale async"
-                                            + " tools)",
-                                    allHints.size(),
-                                    sessionId,
-                                    allHints.size() - stale.size(),
-                                    stale.size());
-
-                            AgentState state = RuntimeContext.resolveAgentState(ctx, agent);
-                            List<Msg> notifications = List.of();
-                            if (state != null) {
-                                notifications = injectHintsToContext(state, allHints);
-                            }
-
-                            String replyId =
-                                    state != null
-                                            ? state.getReplyId()
-                                            : UUID.randomUUID().toString().replace("-", "");
-
-                            Flux<AgentEvent> hintEvents =
-                                    Flux.fromIterable(allHints)
+                            // The drain is destructive. Expose its hints before waiting for any
+                            // timeout claim, then expose each successful claim before the next.
+                            Flux<AgentEvent> timeoutEvents =
+                                    claimTimeouts(sessionId, reads.getT1())
                                             .map(
-                                                    h ->
-                                                            new HintBlockEvent(
+                                                    record ->
+                                                            deliverHint(
+                                                                    state,
                                                                     replyId,
-                                                                    h.getId(),
-                                                                    h.getSource(),
-                                                                    h.getHint()));
-
-                            return hintEvents
-                                    .concatWith(
-                                            reason.apply(
-                                                    appendNotifications(
-                                                            withTaskHints, notifications)))
+                                                                    notifications,
+                                                                    timeoutHint(record)));
+                            Flux<AgentEvent> reasoning =
+                                    Flux.defer(
+                                                    () ->
+                                                            withBackground(
+                                                                    agent,
+                                                                    ctx,
+                                                                    appendNotifications(
+                                                                            withTaskHints,
+                                                                            notifications),
+                                                                    next,
+                                                                    background))
+                                            .contextWrite(
+                                                    context ->
+                                                            context.put(
+                                                                    TASK_COMPLETION_BUS,
+                                                                    messageBus));
+                            return Flux.concat(
+                                            Flux.fromIterable(inboxEvents),
+                                            timeoutEvents,
+                                            reasoning)
                                     .doOnComplete(taskHints::clear);
                         });
     }
 
-    private Mono<List<AsyncToolRecord>> claimTimeouts(
-            String sessionId, List<AsyncToolRecord> stale) {
+    private Flux<AsyncToolRecord> claimTimeouts(String sessionId, List<AsyncToolRecord> stale) {
         // A failed drain must leave every candidate available. After a successful drain, a
         // failed record update must not discard queue entries or other timeout notifications.
         return Flux.fromIterable(stale)
@@ -265,8 +245,7 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                                                             sessionId,
                                                             error);
                                                     return Mono.just(false);
-                                                }))
-                .collectList();
+                                                }));
     }
 
     private static HintBlock timeoutHint(AsyncToolRecord record) {
@@ -384,22 +363,13 @@ public class InboxMiddleware implements HarnessRuntimeMiddleware {
                 .subscribeOn(Schedulers.boundedElastic());
     }
 
-    /**
-     * Appends the drained hints to the agent's context in queue order, one user-role message per
-     * hint, each led by a provenance sentence so the model cannot mistake them for real user
-     * input or an approval. USER messages cannot carry {@link HintBlock}s (role content
-     * contract), so each hint is rendered as its own text block — formatters project hints as
-     * text anyway. Returns the created messages in order.
-     */
-    static List<Msg> injectHintsToContext(AgentState state, List<HintBlock> hints) {
-        List<Msg> context = state.contextMutable();
-        List<Msg> notifications = new ArrayList<>();
-        for (HintBlock hint : hints) {
-            Msg notification = notification(hint, null);
-            context.add(notification);
-            notifications.add(notification);
-        }
-        return notifications;
+    /** Keep the same notification in history and in the immediately following model input. */
+    private static HintBlockEvent deliverHint(
+            AgentState state, String replyId, List<Msg> notifications, HintBlock hint) {
+        Msg message = notification(hint, null);
+        if (state != null) state.contextMutable().add(message);
+        notifications.add(message);
+        return new HintBlockEvent(replyId, hint.getId(), hint.getSource(), hint.getHint());
     }
 
     private static Msg notification(HintBlock hint, String id) {

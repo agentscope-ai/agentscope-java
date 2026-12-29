@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.gateway;
 
 import io.agentscope.core.message.Msg;
 import io.agentscope.harness.agent.bus.BusEntry;
+import io.agentscope.harness.agent.bus.InboxReadException;
 import io.agentscope.harness.agent.bus.MessageBus;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +49,7 @@ public class WakeupDispatcher implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(WakeupDispatcher.class);
 
+    private static final String WAKEUP_QUEUE = "agentscope:wakeups";
     private static final int MAX_DRAIN_COUNT = 64;
 
     private final MessageBus messageBus;
@@ -170,13 +172,17 @@ public class WakeupDispatcher implements AutoCloseable {
 
     private void drainAndDispatch() {
         try {
-            List<BusEntry> entries =
-                    messageBus.queueDrain("agentscope:wakeups", MAX_DRAIN_COUNT).block();
+            List<BusEntry> entries = messageBus.queueDrain(WAKEUP_QUEUE, MAX_DRAIN_COUNT).block();
             if (entries != null) {
                 for (BusEntry entry : entries) {
                     dispatch(entry.payload());
                 }
             }
+        } catch (RuntimeException error) {
+            log.warn("WakeupDispatcher: queued wakeup scan failed", error);
+        }
+        // Background completions use a separate store and can still wake healthy sessions.
+        try {
             var completions = messageBus.backgroundWakeups().block();
             if (completions != null)
                 for (var completion : completions)
@@ -189,7 +195,7 @@ public class WakeupDispatcher implements AutoCloseable {
                                         completion.agentId(),
                                         messageBus));
         } catch (Exception e) {
-            log.warn("WakeupDispatcher: drainAndDispatch failed", e);
+            log.warn("WakeupDispatcher: background wakeup scan failed", e);
         }
     }
 
@@ -216,7 +222,25 @@ public class WakeupDispatcher implements AutoCloseable {
                 sessionId,
                 userId,
                 agentId);
-        launch(sessionId, target.runWakeup(userId, sessionId, agentId));
+        launch(
+                sessionId,
+                Mono.defer(() -> target.runWakeup(userId, sessionId, agentId))
+                        .onErrorResume(
+                                InboxReadException.class,
+                                error -> {
+                                    // The one-shot wakeup was drained, but reasoning never received
+                                    // the input.
+                                    // Leave the same owner and payload for the next poll without
+                                    // signaling a hot retry.
+                                    log.warn(
+                                            "Deferring wakeup for session {} after an inbox read"
+                                                    + " failed",
+                                            sessionId,
+                                            error);
+                                    return messageBus
+                                            .queuePush(WAKEUP_QUEUE, payload)
+                                            .then(Mono.empty());
+                                }));
     }
 
     private void launch(String sessionId, Mono<Msg> wakeup) {
