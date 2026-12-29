@@ -62,6 +62,11 @@ public final class RunControl {
         return context.put(CONTEXT_KEY, this);
     }
 
+    /** Keep nested calls in middleware independent of the outer execution handle. */
+    public static Context detach(Context context) {
+        return context.delete(CONTEXT_KEY);
+    }
+
     boolean belongsTo(String id) {
         return agentId.equals(id);
     }

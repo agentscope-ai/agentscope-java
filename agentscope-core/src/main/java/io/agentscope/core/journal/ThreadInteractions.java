@@ -52,11 +52,15 @@ public final class ThreadInteractions {
         long upper = log.head().seq();
         var result = new LinkedHashMap<String, JournalEvent>();
         for (var event : log.scanMetadata(log.recoveryPosition(), upper)) {
-            if (event.type().equals("interaction/requested"))
-                result.put(String.valueOf(event.data().get("requestId")), event);
-            if (event.type().equals("interaction/resolved"))
-                result.remove(String.valueOf(event.data().get("requestId")));
+            apply(result, event);
         }
         return Collections.unmodifiableMap(result);
+    }
+
+    static void apply(Map<String, JournalEvent> pending, JournalEvent event) {
+        if (event.type().equals("interaction/requested"))
+            pending.put(String.valueOf(event.data().get("requestId")), event);
+        if (event.type().equals("interaction/resolved"))
+            pending.remove(String.valueOf(event.data().get("requestId")));
     }
 }
