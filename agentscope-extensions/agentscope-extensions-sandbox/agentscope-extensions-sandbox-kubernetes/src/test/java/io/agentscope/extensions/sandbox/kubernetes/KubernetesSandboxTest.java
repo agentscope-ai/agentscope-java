@@ -33,6 +33,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import io.agentscope.core.message.ToolExecutionDetails;
 import io.agentscope.core.message.ToolResultBlock;
@@ -45,8 +46,10 @@ import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.sandbox.ExecResult;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
+import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.tool.ShellExecuteTool;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -55,11 +58,15 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -87,7 +94,7 @@ class KubernetesSandboxTest {
 
         state = new KubernetesSandboxState();
         state.setSessionId("session-1");
-        state.setWorkspaceSpec(new io.agentscope.harness.agent.sandbox.WorkspaceSpec());
+        state.setWorkspaceSpec(new WorkspaceSpec());
         state.setWorkspaceRoot("/workspace");
         state.setFileApiBaseDir("/workspace");
         sandbox = new KubernetesSandbox(state, sdkSandbox);
@@ -260,32 +267,17 @@ class KubernetesSandboxTest {
     @Test
     void hydrateConcurrentExtractionWithRealFlockAndTarSucceeds(@TempDir Path tempDir)
             throws Exception {
-        Assumptions.assumeTrue(
-                commandAvailable("sh") && commandAvailable("tar") && commandAvailable("flock"),
-                "Requires POSIX sh, tar, and flock");
-        Path source = Files.createDirectories(tempDir.resolve("src/skills/demo"));
-        Files.writeString(source.resolve("guide.md"), "concurrent hydrate content");
-        Files.writeString(tempDir.resolve("src/AGENTS.md"), "agent rules");
-        Path archive = tempDir.resolve("workspace.tar");
-        Process pack =
-                new ProcessBuilder(
-                                "tar",
-                                "-cf",
-                                archive.toString(),
-                                "-C",
-                                tempDir.resolve("src").toString(),
-                                ".")
-                        .redirectErrorStream(true)
-                        .start();
-        assertEquals(0, pack.waitFor());
-        byte[] tarBytes = Files.readAllBytes(archive);
-
         Path workspace = Files.createDirectories(tempDir.resolve("ws"));
         KubernetesSandboxState localState = new KubernetesSandboxState();
         localState.setSessionId("concurrent-session");
+        WorkspaceSpec localSpec = new WorkspaceSpec();
+        localSpec.setRoot(workspace.toString());
+        localState.setWorkspaceSpec(localSpec);
         localState.setWorkspaceRoot(workspace.toString());
         localState.setFileApiBaseDir(workspace.toString());
-        Filesystem localFiles = mock(Filesystem.class);
+
+        Queue<String> recordedCommands = new ConcurrentLinkedQueue<>();
+        Filesystem localFiles = mock(Filesystem.class, withSettings().stubOnly());
         doAnswer(
                         inv -> {
                             Path target = workspace.resolve((String) inv.getArgument(0));
@@ -295,29 +287,51 @@ class KubernetesSandboxTest {
                         })
                 .when(localFiles)
                 .write(anyString(), any(byte[].class));
-        CommandExecutor localCommands = mock(CommandExecutor.class);
+        CommandExecutor localCommands = mock(CommandExecutor.class, withSettings().stubOnly());
         when(localCommands.run(anyString()))
                 .thenAnswer(
                         inv -> {
-                            Process proc =
-                                    new ProcessBuilder("sh", "-c", inv.getArgument(0))
-                                            .redirectErrorStream(false)
-                                            .start();
-                            String stdout =
-                                    new String(
-                                            proc.getInputStream().readAllBytes(),
-                                            StandardCharsets.UTF_8);
-                            String stderr =
-                                    new String(
-                                            proc.getErrorStream().readAllBytes(),
-                                            StandardCharsets.UTF_8);
-                            return new ExecutionResult(stdout, stderr, proc.waitFor());
+                            String command = inv.getArgument(0);
+                            recordedCommands.add(command);
+                            return runShellCommand(command);
                         });
-        Sandbox localSdk = mock(Sandbox.class);
+        when(localCommands.run(anyString(), any(Duration.class)))
+                .thenAnswer(
+                        inv -> {
+                            String command = inv.getArgument(0);
+                            recordedCommands.add(command);
+                            return runShellCommand(command);
+                        });
+        Sandbox localSdk = mock(Sandbox.class, withSettings().stubOnly());
         when(localSdk.isActive()).thenReturn(true);
         when(localSdk.files()).thenReturn(localFiles);
         when(localSdk.commands()).thenReturn(localCommands);
+        // Construct before the platform assumption so missing WorkspaceSpec fails everywhere.
         KubernetesSandbox localSandbox = new KubernetesSandbox(localState, localSdk);
+
+        Assumptions.assumeTrue(
+                commandAvailable("sh") && commandAvailable("tar") && commandAvailable("flock"),
+                "Requires POSIX sh, tar, and flock");
+
+        Path sourceRoot = tempDir.resolve("src");
+        Path source = Files.createDirectories(sourceRoot.resolve("skills/demo"));
+        Files.writeString(source.resolve("guide.md"), "concurrent hydrate content");
+        Files.writeString(sourceRoot.resolve("AGENTS.md"), "agent rules");
+        for (int i = 0; i < 16; i++) {
+            Files.writeString(source.resolve("file-" + i + ".txt"), "payload-" + i);
+        }
+        Path archive = tempDir.resolve("workspace.tar");
+        Process pack =
+                new ProcessBuilder(
+                                "tar", "-cf", archive.toString(), "-C", sourceRoot.toString(), ".")
+                        .redirectErrorStream(true)
+                        .start();
+        pack.getOutputStream().close();
+        String packOutput =
+                new String(pack.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertTrue(pack.waitFor(20, TimeUnit.SECONDS), "tar pack timed out");
+        assertEquals(0, pack.exitValue(), packOutput);
+        byte[] tarBytes = Files.readAllBytes(archive);
 
         CyclicBarrier barrier = new CyclicBarrier(4);
         ExecutorService pool = Executors.newFixedThreadPool(4);
@@ -338,11 +352,72 @@ class KubernetesSandboxTest {
             }
         } finally {
             pool.shutdownNow();
+            for (String command : recordedCommands) {
+                if (command.contains("9>>'")) {
+                    try {
+                        Files.deleteIfExists(Path.of(extractLockPath(command)));
+                    } catch (IOException ignored) {
+                        // Best-effort cleanup for container-local lock file under /tmp.
+                    }
+                }
+            }
         }
         assertEquals(
                 "concurrent hydrate content",
                 Files.readString(workspace.resolve("skills/demo/guide.md")));
         assertEquals("agent rules", Files.readString(workspace.resolve("AGENTS.md")));
+        for (int i = 0; i < 16; i++) {
+            assertEquals(
+                    "payload-" + i,
+                    Files.readString(workspace.resolve("skills/demo/file-" + i + ".txt")));
+        }
+        List<String> extracts =
+                recordedCommands.stream().filter(c -> c.contains("tar -xpf ")).toList();
+        assertEquals(4, extracts.size());
+        for (String extract : extracts) {
+            assertTrue(extract.contains("flock 9 && "), "expected flock wrapper: " + extract);
+        }
+        Path tmpDir = workspace.resolve(".agentscope-tmp");
+        if (Files.isDirectory(tmpDir)) {
+            try (Stream<Path> entries = Files.list(tmpDir)) {
+                assertEquals(
+                        List.of(),
+                        entries.filter(p -> p.getFileName().toString().endsWith(".tar")).toList());
+            }
+        }
+    }
+
+    private static ExecutionResult runShellCommand(String command) throws Exception {
+        Process proc = new ProcessBuilder("sh", "-c", command).start();
+        proc.getOutputStream().close();
+        CompletableFuture<String> stdoutFuture = readStreamAsync(proc.getInputStream(), "stdout");
+        CompletableFuture<String> stderrFuture = readStreamAsync(proc.getErrorStream(), "stderr");
+        if (!proc.waitFor(20, TimeUnit.SECONDS)) {
+            proc.destroyForcibly();
+            throw new IllegalStateException("Shell command timed out: " + command);
+        }
+        return new ExecutionResult(
+                stdoutFuture.get(5, TimeUnit.SECONDS),
+                stderrFuture.get(5, TimeUnit.SECONDS),
+                proc.exitValue());
+    }
+
+    private static CompletableFuture<String> readStreamAsync(InputStream stream, String name) {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        Thread reader =
+                new Thread(
+                        () -> {
+                            try (InputStream in = stream) {
+                                future.complete(
+                                        new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                            } catch (IOException e) {
+                                future.completeExceptionally(e);
+                            }
+                        },
+                        "k8s-sandbox-test-" + name);
+        reader.setDaemon(true);
+        reader.start();
+        return future;
     }
 
     private static boolean commandAvailable(String command) {
