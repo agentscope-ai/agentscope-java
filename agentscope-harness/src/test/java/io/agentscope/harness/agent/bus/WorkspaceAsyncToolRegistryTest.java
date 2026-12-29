@@ -23,10 +23,12 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.OverlayFilesystem;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.ListingResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import java.io.IOException;
@@ -43,7 +45,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.core.scheduler.Schedulers;
 
 class WorkspaceAsyncToolRegistryTest {
@@ -238,6 +243,110 @@ class WorkspaceAsyncToolRegistryTest {
         assertEquals(true, claim.block());
         assertEquals(false, claim.block());
         assertEquals(2, calls.get());
+    }
+
+    @Test
+    void onlyTheWinningClaimSurvivesALostLegacyReceipt() {
+        var receipt = Sinks.<Void>empty();
+        var lostReceipt = new IllegalStateException("lost receipt");
+        registry =
+                new WorkspaceAsyncToolRegistry(new LocalFilesystem(tempDir, true), "/async-tools") {
+                    @Override
+                    public Mono<Void> markTimeout(String id) {
+                        return super.markTimeout(id).then(receipt.asMono());
+                    }
+                };
+        var record =
+                new AsyncToolRecord(
+                        "t", "s", "tool", "call", AsyncToolRecord.RUNNING, Instant.EPOCH);
+        registry.register(record).block();
+
+        var claim =
+                registry.tryMarkTimeout(record).onErrorReturn(error -> error == lostReceipt, false);
+        var winner = claim.toFuture();
+        var loser = claim.toFuture();
+        assertEquals(2, receipt.currentSubscriberCount());
+        receipt.tryEmitError(lostReceipt).orThrow();
+
+        assertEquals(true, winner.join());
+        assertEquals(false, loser.join());
+        assertTrue(registry.findStale("s", Duration.ZERO).block().isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, false", "true, true", "false, false", "false, true"})
+    void timeoutClaimChecksWhetherTheFailedEditWasApplied(boolean applied, boolean throwsError) {
+        var fs =
+                new LocalFilesystem(tempDir, true) {
+                    @Override
+                    public EditResult edit(
+                            RuntimeContext ctx,
+                            String path,
+                            String oldText,
+                            String newText,
+                            boolean all) {
+                        if (applied) {
+                            assertTrue(super.edit(ctx, path, oldText, newText, all).isSuccess());
+                        }
+                        if (throwsError) throw new IllegalStateException("edit failed");
+                        return EditResult.fail("edit failed");
+                    }
+                };
+        var faulty = new WorkspaceAsyncToolRegistry(fs, "/async-tools");
+        var record =
+                new AsyncToolRecord(
+                        "t", "s", "tool", "call", AsyncToolRecord.RUNNING, Instant.EPOCH);
+        faulty.register(record).block();
+
+        if (applied) {
+            assertEquals(true, faulty.tryMarkTimeout(record).block());
+        } else {
+            var error =
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> faulty.tryMarkTimeout(record).block());
+            assertTrue(error.getMessage().contains("edit failed"));
+        }
+        assertEquals(
+                applied ? List.of() : List.of(record),
+                registry.findStale("s", Duration.ZERO).block());
+        assertEquals(!applied, registry.tryMarkTimeout(record).block());
+        assertEquals(false, registry.tryMarkTimeout(record).block());
+    }
+
+    @Test
+    void timeoutForADifferentExecutionDoesNotConfirmTheFailedEdit() {
+        var fs =
+                new LocalFilesystem(tempDir, true) {
+                    @Override
+                    public EditResult edit(
+                            RuntimeContext ctx,
+                            String path,
+                            String oldText,
+                            String newText,
+                            boolean all) {
+                        assertTrue(
+                                super.edit(
+                                                ctx,
+                                                path,
+                                                oldText,
+                                                newText.replace("first-call", "other-call"),
+                                                all)
+                                        .isSuccess());
+                        return EditResult.fail("execution replaced");
+                    }
+                };
+        var faulty = new WorkspaceAsyncToolRegistry(fs, "/async-tools");
+        var record =
+                new AsyncToolRecord(
+                        "t", "s", "tool", "first-call", AsyncToolRecord.RUNNING, Instant.EPOCH);
+        faulty.register(record).block();
+
+        var error =
+                assertThrows(
+                        IllegalStateException.class, () -> faulty.tryMarkTimeout(record).block());
+        assertTrue(error.getMessage().contains("execution replaced"));
+        assertEquals(false, registry.tryMarkTimeout(record).block());
     }
 
     @Test

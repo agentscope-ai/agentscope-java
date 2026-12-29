@@ -28,7 +28,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -60,9 +60,13 @@ public class WorkspaceAsyncToolRegistry implements AsyncToolRegistry {
     private final AbstractFilesystem fs;
     private final String registryRoot;
 
-    // Scoped to one subscription. A custom timeout override can handle the operation itself.
-    // When it delegates to the workspace, the conditional edit supplies the actual result.
-    private record TimeoutClaim(AsyncToolRecord candidate, AtomicBoolean changed) {}
+    private enum ClaimState {
+        NOT_DELEGATED,
+        NOT_WON,
+        WON
+    }
+
+    private record TimeoutClaim(AsyncToolRecord candidate, AtomicReference<ClaimState> state) {}
 
     /**
      * @param filesystem   any {@link AbstractFilesystem} implementation
@@ -123,13 +127,16 @@ public class WorkspaceAsyncToolRegistry implements AsyncToolRegistry {
                     var candidate = claim.candidate();
                     return Mono.fromRunnable(
                             () -> {
-                                boolean changed =
-                                        updateStatus(
-                                                candidate.sessionId(),
-                                                id,
-                                                AsyncToolRecord.TIMEOUT,
-                                                candidate);
-                                claim.changed().set(changed);
+                                claim.state()
+                                        .compareAndSet(
+                                                ClaimState.NOT_DELEGATED, ClaimState.NOT_WON);
+                                if (updateStatus(
+                                        candidate.sessionId(),
+                                        id,
+                                        AsyncToolRecord.TIMEOUT,
+                                        candidate)) {
+                                    claim.state().set(ClaimState.WON);
+                                }
                             });
                 });
     }
@@ -151,9 +158,12 @@ public class WorkspaceAsyncToolRegistry implements AsyncToolRegistry {
     public Mono<Boolean> tryMarkTimeout(AsyncToolRecord candidate) {
         return Mono.defer(
                 () -> {
-                    var claim = new TimeoutClaim(candidate, new AtomicBoolean(true));
+                    var state = new AtomicReference<>(ClaimState.NOT_DELEGATED);
+                    var claim = new TimeoutClaim(candidate, state);
                     return markTimeout(candidate.sessionId(), candidate.id())
-                            .then(Mono.fromSupplier(claim.changed()::get))
+                            // A successful override may handle the timeout without delegating.
+                            .then(Mono.fromSupplier(() -> state.get() != ClaimState.NOT_WON))
+                            .onErrorReturn(error -> state.get() == ClaimState.WON, true)
                             .contextWrite(ctx -> ctx.put(timeoutClaimKey, claim));
                 });
     }
@@ -216,11 +226,19 @@ public class WorkspaceAsyncToolRegistry implements AsyncToolRegistry {
                             && !AsyncToolRecord.RUNNING.equals(record.status()))) {
                 return false;
             }
-            var edit = fs.edit(RC, path, json, recordJson(record, newStatus), false);
-            if (!edit.isSuccess()) {
-                throw new IllegalStateException("Failed to update " + path + ": " + edit.error());
+            String updated = recordJson(record, newStatus);
+            try {
+                var edit = fs.edit(RC, path, json, updated, false);
+                if (!edit.isSuccess()) {
+                    throw new IllegalStateException(
+                            "Failed to update " + path + ": " + edit.error());
+                }
+                return true;
+            } catch (RuntimeException error) {
+                // Under the record lock, only this edit could have installed the replacement.
+                if (expected != null && updated.equals(readJson(path))) return true;
+                throw error;
             }
-            return true;
         }
     }
 
