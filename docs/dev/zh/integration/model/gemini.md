@@ -3,7 +3,8 @@ title: Gemini
 en_link: /dev/en/integration/model/gemini
 ---
 
-`agentscope-extensions-model-gemini` 接入 Google Gemini 模型。它支持 Gemini API，也可以通过显式配置走 Vertex AI 路径。
+`agentscope-extensions-model-gemini` 通过两种 Google API 接入 Gemini 模型：GenerateContent 与
+Interactions。两条路由都支持 Gemini API key，也可以显式配置 Vertex AI。
 
 ## 添加依赖
 
@@ -15,7 +16,16 @@ en_link: /dev/en/integration/model/gemini
 </dependency>
 ```
 
-## ModelRegistry
+## 选择 API
+
+| 字符串 id | Google API | 适用场景 |
+| --- | --- | --- |
+| `gemini:<model>` | GenerateContent API | 使用成熟的 Gemini 对话路径，或需要服务端内置工具。 |
+| `gemini-interactions:<model>` | Interactions API | 使用无状态 Interactions 路径。 |
+
+## GenerateContent API
+
+该路由使用 `GeminiChatModel`。
 
 设置 `GEMINI_API_KEY` 后，使用 `gemini:<model>` 字符串 id：
 
@@ -26,9 +36,8 @@ ReActAgent agent = ReActAgent.builder()
     .build();
 ```
 
-## 显式 builder
-
-需要自定义 API 设置、Vertex AI credentials、formatter、transport 或生成参数时，使用 builder：
+需要自定义 API 设置、Vertex AI credentials、formatter、transport 或生成参数时，使用
+`GeminiChatModel.builder()`：
 
 ```java
 import io.agentscope.extensions.model.gemini.GeminiChatModel;
@@ -40,7 +49,7 @@ GeminiChatModel model = GeminiChatModel.builder()
     .build();
 ```
 
-## Thinking
+### Thinking
 
 Gemini 会将 `includeThoughts` 映射为思考摘要输出开关，将 `reasoningEffort` 映射为模型思考等级，
 将 `thinkingBudget` 映射为思考 token 预算：
@@ -54,7 +63,7 @@ GenerateOptions.builder()
 
 不支持的取值和组合由 Gemini API 拒绝。
 
-## 服务端工具
+### 服务端内置工具
 
 Gemini 内置工具由模型服务商执行，不会通过 AgentScope 本地 Toolkit 执行。使用显式 model
 builder 配置这些工具：
@@ -88,6 +97,30 @@ GeminiChatModel model = GeminiChatModel.builder()
 工具调用和结果。服务端工具与本地 function tools 相互独立，因此可以在同一次请求中同时提供。
 不要用它包装自定义 function tools；`GeminiServerTool.of(...)` 会拒绝这类定义。
 
+## Interactions API
+
+该路由使用 `GeminiInteractionsChatModel`。
+
+设置 `GEMINI_API_KEY` 后，使用 `gemini-interactions:<model>` 字符串 id：
+
+```java
+ReActAgent agent = ReActAgent.builder()
+    .name("assistant")
+    .model("gemini-interactions:gemini-3.6-flash")
+    .build();
+```
+
+当前实现是 Interactions API 的首个无状态功能切片。AgentScope 每轮发送完整格式化会话，并设置
+`store=false` 和 `automaticContinuation=false`。该路由支持本地 function tools、`ToolChoice`、
+原生结构化输出、多模态消息、thinking 摘要和签名回放，以及流式响应。
+
+`thinkingBudget`、provider 执行的内置工具、使用 `previous_interaction_id` 的状态化会话续链，
+以及 hop-aware automatic continuation 均不支持。不支持的每请求连接覆盖、`additionalBodyParams`
+和生成参数会快速失败。
+
+直接构造模型时，使用 `GeminiInteractionsChatModel.builder()`，核心的 model、credential、
+Vertex AI 和 streaming 设置与 `GeminiChatModel` 一致。
+
 ## Spring Boot
 
 Spring Boot 应用可以使用 Gemini starter：
@@ -99,5 +132,8 @@ Spring Boot 应用可以使用 Gemini starter：
     <version>${agentscope.version}</version>
 </dependency>
 ```
+
+当前 Gemini starter 创建的是 GenerateContent 路径的 `GeminiChatModel`。如需在 Spring Boot 中使用
+Interactions，请自行定义 `GeminiInteractionsChatModel` bean。
 
 完整 builder 选项、formatter、credential 和 registry context 细节见 [模型](/dev/zh/docs/building-blocks/model)。
