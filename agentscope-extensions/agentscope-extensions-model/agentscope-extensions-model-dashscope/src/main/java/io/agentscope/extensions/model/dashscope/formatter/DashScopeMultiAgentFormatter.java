@@ -310,7 +310,7 @@ public class DashScopeMultiAgentFormatter
         List<Msg> currentGroup = new ArrayList<>();
 
         Boolean currentProjection = null;
-        for (Msg msg : msgs) {
+        for (Msg msg : expandToolResults(msgs)) {
             boolean isToolRelated =
                     msg.getRole() == MsgRole.TOOL
                             || msg.hasContentBlocks(ToolUseBlock.class)

@@ -350,7 +350,9 @@ public final class DurableTypes {
         }
 
         private static Long sum(Long left, Long right) {
-            return left == null ? right : right == null ? left : Math.addExact(left, right);
+            if (left == null) return right;
+            if (right == null) return left;
+            return Math.addExact(left, right);
         }
     }
 
@@ -612,7 +614,19 @@ public final class DurableTypes {
             JsonNode arguments,
             String binding,
             RunStepRef origin,
-            @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode delegationContext) {
+            @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode delegationContext,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String parentCallId) {
+        public ToolCall(
+                String callId,
+                String executor,
+                String name,
+                JsonNode arguments,
+                String binding,
+                RunStepRef origin,
+                JsonNode delegationContext) {
+            this(callId, executor, name, arguments, binding, origin, delegationContext, null);
+        }
+
         public ToolCall(
                 String callId,
                 String executor,
@@ -636,10 +650,22 @@ public final class DurableTypes {
 
         public ToolCall withOrigin(RunStepRef origin) {
             return new ToolCall(
-                    callId, executor, name, arguments, binding, origin, delegationContext);
+                    callId,
+                    executor,
+                    name,
+                    arguments,
+                    binding,
+                    origin,
+                    delegationContext,
+                    parentCallId);
         }
 
         public ToolCall {
+            if (parentCallId != null) {
+                DurableJson.text(parentCallId, "parent call ID");
+                if (parentCallId.equals(callId))
+                    throw new IllegalArgumentException("A tool cannot own itself");
+            }
             if (binding != null && !binding.matches("[a-f0-9]{64}"))
                 throw new IllegalArgumentException("Invalid tool binding digest");
             DurableJson.text(callId, "callId");
@@ -1115,6 +1141,46 @@ public final class DurableTypes {
         }
     }
 
+    /** Private re-entry record for one approved, Agent-owned tool call. */
+    public record ToolPhase(
+            String binding,
+            String phase,
+            JsonNode checkpoint,
+            WaitCondition waiting,
+            DurableMessages.ToolResponse result,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String executionId) {
+        public ToolPhase(
+                String binding,
+                String phase,
+                JsonNode checkpoint,
+                WaitCondition waiting,
+                DurableMessages.ToolResponse result) {
+            this(binding, phase, checkpoint, waiting, result, null);
+        }
+
+        public ToolPhase {
+            DurableJson.text(binding, "tool binding");
+            DurableJson.text(phase, "tool phase");
+            checkpoint = DurableJson.copy(checkpoint);
+            if (executionId != null) DurableJson.text(executionId, "phase execution ID");
+            if ((result != null && waiting != null)
+                    || (executionId != null && (result != null || waiting != null)))
+                throw new IllegalArgumentException(
+                        "A tool phase can wait for one condition or finish");
+        }
+    }
+
+    /** Tool progress and business writes participate in the same fenced commit. */
+    public record PhaseChanges(Map<String, ToolPhase> tools, List<ThreadState.Write> state) {
+        public PhaseChanges {
+            tools = Map.copyOf(tools);
+            tools.keySet().forEach(id -> DurableJson.text(id, "call ID"));
+            state = List.copyOf(state);
+            if (state.stream().map(ThreadState.Write::name).distinct().count() != state.size())
+                throw new IllegalArgumentException("Duplicate state write");
+        }
+    }
+
     public record Commit(
             String commitId,
             long expectedRevision,
@@ -1129,7 +1195,41 @@ public final class DurableTypes {
             String error,
             JournalAppend journal,
             RunChange run,
-            List<StepChange> steps) {
+            List<StepChange> steps,
+            @JsonInclude(JsonInclude.Include.NON_NULL) PhaseChanges changes) {
+        public Commit(
+                String commitId,
+                long expectedRevision,
+                JsonNode checkpoint,
+                List<ToolCall> tools,
+                List<AppliedResult> appliedResults,
+                List<String> consumedSignals,
+                List<EventInput> events,
+                TurnStatus status,
+                WaitCondition waiting,
+                JsonNode output,
+                String error,
+                JournalAppend journal,
+                RunChange run,
+                List<StepChange> steps) {
+            this(
+                    commitId,
+                    expectedRevision,
+                    checkpoint,
+                    tools,
+                    appliedResults,
+                    consumedSignals,
+                    events,
+                    status,
+                    waiting,
+                    output,
+                    error,
+                    journal,
+                    run,
+                    steps,
+                    null);
+        }
+
         public Commit(
                 String commitId,
                 long expectedRevision,
@@ -1221,11 +1321,15 @@ public final class DurableTypes {
             String stateVersion,
             String position,
             String digest) {
+        boolean matches(ThreadSpec definition) {
+            return "1".equals(schemaVersion)
+                    && definition.harness().equals(harness)
+                    && definition.definitionVersion().equals(definitionVersion)
+                    && definition.stateVersion().equals(stateVersion);
+        }
+
         public void verify(ThreadSpec definition, JsonNode checkpoint) {
-            if (!"1".equals(schemaVersion)
-                    || !definition.harness().equals(harness)
-                    || !definition.definitionVersion().equals(definitionVersion)
-                    || !definition.stateVersion().equals(stateVersion))
+            if (!matches(definition))
                 throw new DurableException(
                         DurableException.Code.INCOMPATIBLE, "Checkpoint binding/version mismatch");
             if (position == null
@@ -1235,6 +1339,19 @@ public final class DurableTypes {
                         DurableException.Code.INVALID, "Checkpoint integrity check failed");
         }
     }
+
+    /** Eligibility for explicit history operations. A candidate still needs native validation. */
+    public enum CheckpointEligibility {
+        CANDIDATE,
+        UNSETTLED,
+        RESTRICTED,
+        INCOMPATIBLE_BINDING,
+        RESTORER_UNAVAILABLE
+    }
+
+    /** Public metadata and the current seal, without a native checkpoint or journal. */
+    public record CheckpointCandidate(
+            CheckpointMetadata metadata, boolean settled, CheckpointEligibility eligibility) {}
 
     public record CheckpointView(
             ThreadSpec definition,
@@ -1308,7 +1425,12 @@ public final class DurableTypes {
             SessionResources.Version resourceVersion,
             long controlSequence,
             SessionResources.Version invocationWorkspaceVersion,
-            @JsonInclude(JsonInclude.Include.NON_NULL) DelegationPolicy delegationPolicy) {
+            @JsonInclude(JsonInclude.Include.NON_NULL) DelegationPolicy delegationPolicy,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, ToolPhase> toolPhases) {
+        public Frame {
+            toolPhases = toolPhases == null ? Map.of() : Map.copyOf(toolPhases);
+        }
+
         Frame atResourceVersion(SessionResources.Version version) {
             return new Frame(
                     definition,
@@ -1323,7 +1445,8 @@ public final class DurableTypes {
                     version,
                     controlSequence,
                     invocationWorkspaceVersion,
-                    delegationPolicy);
+                    delegationPolicy,
+                    toolPhases);
         }
     }
 }

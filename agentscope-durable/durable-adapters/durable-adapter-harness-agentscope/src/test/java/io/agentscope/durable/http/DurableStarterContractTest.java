@@ -22,9 +22,13 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.durable.DurableJson;
+import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableRuntime;
+import io.agentscope.durable.DurableTypes.ControlCommand;
+import io.agentscope.durable.DurableTypes.ControlKind;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.SessionBackend;
+import io.agentscope.durable.http.DurableHttpApi.Authorizer;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
 import io.agentscope.extensions.durable.webflux.DurableWebFlux;
 import io.agentscope.extensions.durable.webmvc.DurableWebMvc;
@@ -37,6 +41,7 @@ import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Map;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -84,7 +89,23 @@ class DurableStarterContractTest {
                     DurableRuntime.builder()
                             .transport(new DurableHttp(base.resolve("/api")))
                             .build()) {
-                api.createSession(key, "agent").submit("request", "hello");
+                var turn = api.createSession(key, "agent").submit("request", "hello");
+                var before = turn.status();
+                assertEquals(
+                        403, control(base, key, turn.turnId(), "main", ControlKind.CANCEL, null));
+                assertEquals(
+                        403,
+                        control(base, key, turn.turnId(), "main", ControlKind.RESPOND, "other"));
+                assertEquals(
+                        403,
+                        control(base, key, turn.turnId(), "other", ControlKind.RESPOND, "allowed"));
+                assertEquals(
+                        403, control(base, key, "other", "main", ControlKind.RESPOND, "allowed"));
+                // This interaction does not exist. The authorized request reaches the backend.
+                assertEquals(
+                        404,
+                        control(base, key, turn.turnId(), "main", ControlKind.RESPOND, "allowed"));
+                assertEquals(before, turn.status());
             }
             var backend = new HttpSessionBackend(base.resolve("/backend"));
             byte[] data = "shared object".getBytes(StandardCharsets.UTF_8);
@@ -95,6 +116,7 @@ class DurableStarterContractTest {
             assertNotEquals(
                     first,
                     firstCursor(HttpRequest.newBuilder(events).header("Last-Event-ID", first)));
+            error(base.resolve("/events?namespace=tenant&sessionId=roundtrip&threadId=other"), 403);
             error(base.resolve("/events?namespace=denied&sessionId=roundtrip"), 403);
             error(
                     base.resolve("/events?namespace=tenant&namespace=denied&sessionId=roundtrip"),
@@ -159,6 +181,45 @@ class DurableStarterContractTest {
         assertEquals("INVALID", error.path("code").asText());
     }
 
+    private int control(
+            URI base, SessionKey key, String turn, String thread, ControlKind kind, String target)
+            throws Exception {
+        var command =
+                new ControlCommand(
+                        turn,
+                        "cmd",
+                        kind,
+                        target,
+                        target == null ? null : DurableJson.value(true),
+                        0);
+        var body =
+                DurableProtocol.request(
+                        DurableProtocol.Endpoint.USER,
+                        "control",
+                        Map.of("session", key, "threadId", thread, "command", command));
+        return client.send(
+                        HttpRequest.newBuilder(base.resolve("/api"))
+                                .header("Content-Type", "application/json")
+                                .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                                .build(),
+                        BodyHandlers.ofString())
+                .statusCode();
+    }
+
+    private static <R> Authorizer<R> policy() {
+        return Authorizer.scoped(
+                (request, scope) -> {
+                    tenant(scope.namespace());
+                    if ("other".equals(scope.threadId())) throw new SecurityException();
+                    if ("control".equals(scope.operation())
+                            && (scope.controlKind() != ControlKind.RESPOND
+                                    || !"main".equals(scope.threadId())
+                                    || !"allowed".equals(scope.target())
+                                    || "other".equals(scope.turnId())))
+                        throw new SecurityException();
+                });
+    }
+
     private static void tenant(String namespace) {
         if (!"tenant".equals(namespace)) throw new SecurityException();
     }
@@ -206,7 +267,7 @@ class DurableStarterContractTest {
                 DurableRuntime runtime,
                 SessionBackend backend,
                 SseHandsExecutor hands) {
-            return web.publicApi("/api", "/events", runtime, (r, op, ns, key) -> tenant(ns))
+            return web.publicApi("/api", "/events", runtime, policy())
                     .and(web.backend("/backend", backend, (r, op, key) -> tenant(key.namespace())))
                     .and(
                             web.hands(
@@ -226,7 +287,7 @@ class DurableStarterContractTest {
                         DurableRuntime runtime,
                         SessionBackend backend,
                         SseHandsExecutor hands) {
-            return web.publicApi("/api", "/events", runtime, (r, op, ns, key) -> tenant(ns))
+            return web.publicApi("/api", "/events", runtime, policy())
                     .and(web.backend("/backend", backend, (r, op, key) -> tenant(key.namespace())))
                     .and(
                             web.hands(

@@ -124,6 +124,8 @@ toolkit.registerTool(new SimpleTools());
 | `dangerousFiles` / `dangerousDirectories` | `String[]` | 追加自定义危险路径列表 |
 | `converter` | `Class<? extends ToolResultConverter>` | 自定义返回值到 `ToolResultBlock` 的转换器 |
 
+[CodingAgent 示例](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/agents/agentscope-codingagent/README_zh.md) 通过 `@Tool` 注册了自定义工具 `fetch_url`，默认使用 HTTP 抓取网页。要渲染依赖 JavaScript 的公开网页，请在启动示例前将 `CODING_MOLI_PATH` 设为 Moli 可执行文件的绝对路径。Moli 在会话沙箱外的应用主机上运行。
+
 ### 自定义 Tool（继承 `ToolBase`）
 
 需要自定义权限策略、外部执行或更复杂的 schema 时，继承 `ToolBase`：
@@ -377,6 +379,16 @@ Toolkit toolkit = new Toolkit();
 toolkit.registerMcpClient(weather).block();
 ```
 
+**无状态模式**。如果服务端明确允许跳过 MCP 握手直接发送 `tools/list` 和 `tools/call`，可在构建客户端前加上 `.stateless(true)`。每次操作创建独立的 MCP 会话和传输对象，跳过 `initialize` 和 `notifications/initialized`。需要协议协商或用户交互（elicitation）的服务端请保留默认的有状态模式。无状态模式仅支持 Streamable HTTP。端点必须是完整的 HTTP 或 HTTPS URL，`timeout` 必须为正值。客户端可以接收 POST 返回的 JSON 或 SSE 事件流，不会另发 GET 建立事件流。
+
+每个无状态客户端复用一个 JDK HTTP 客户端和连接池。`customizeStreamableHttpClient` 在构建每个客户端时执行一次。`buildSync()` 在调用线程上执行该回调，`buildAsync()` 在 Reactor 的 `boundedElastic` 调度器上执行。请通过 `httpRequestCustomizer` 为每次请求设置身份凭证，避免在共享的 Cookie 存储中保存租户身份。无论使用 `buildSync()` 还是 `buildAsync()`，POST 和会话清理 DELETE 的请求回调都在 Reactor 的 `boundedElastic` 调度器上执行。回调可能并发运行，需保证线程安全。
+
+使用同一个 `McpTransportContext` 实例的并发工具发现请求可以共享一次查询。单个订阅者取消不会影响其他订阅者。不同凭证请使用独立的上下文，工具集不同时还应分别创建 `Toolkit`。如果配置了 HTTP 自定义回调但未提供身份上下文，客户端会分别查询。查询完成后，客户端不缓存工具列表。
+
+无状态工具发现的所有分页共用 `timeout` 设置的时限。游标重复时，查询会报错并停止。传输清理单独计时，最长为 2 秒，且不超过 `timeout`。清理失败时，客户端记录警告并保留原始结果或异常。DELETE 返回 404（会话已不存在）或 405（服务端不支持 DELETE）时不记录警告。最后一个等待者取消后，客户端会释放本次查询的传输资源。注册失败或取消后可复用客户端。
+
+多个 `Toolkit` 共享同一个客户端时，任意一个调用 `removeMcpClient(name)` 移除它或调用 `closeMcpClients()` 都会关闭该客户端，影响所有共享方。如果需要独立关闭，请分别构建客户端。
+
 </Tab>
 
 
@@ -403,6 +415,45 @@ toolkit.registerMcpClient(search).block();
 
 
 完整运行示例：`agentscope-examples/documentation/.../mcp/McpStdioExample.java`、`mcp/McpSseExample.java`、`mcp/McpStreamableHttpExample.java`。
+
+### 按请求传递 HTTP 认证
+
+当凭证随用户或请求变化时，在应用的请求入口取得凭证，并通过 Reactor Context 传递。HTTP 请求定制器可以从 `McpTransportContext` 参数中读取它，即使执行已经切换到其他线程。存储在 Spring Security 线程局部变量中的 `Authentication` 不会自动出现在定制器中。
+
+通过 `buildSync()` 和 `buildAsync()` 创建的客户端均支持此用法，适用于 SSE 和 Streamable HTTP。同步 wrapper 仍在 `boundedElastic` 上执行阻塞的 SDK 操作。
+
+```java
+import io.agentscope.core.message.Msg;
+import io.modelcontextprotocol.common.McpTransportContext;
+import reactor.core.publisher.Mono;
+
+McpClientWrapper orders = McpClientBuilder.create("orders")
+        .streamableHttpTransport(mcpUrl)
+        .httpRequestCustomizer((builder, method, uri, body, ctx) -> {
+            String token = (String) ctx.get("orders.accessToken");
+            if (token != null) {
+                builder.setHeader("Authorization", "Bearer " + token);
+            }
+        })
+        .buildSync();
+
+Toolkit toolkit = new Toolkit();
+McpTransportContext setupContext = McpTransportContext.create(
+        Map.of("orders.accessToken", registrationToken));
+toolkit.registerMcpClient(orders)
+        .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, setupContext))
+        .block();
+
+// Build the agent with this toolkit. Capture userToken before crossing threads.
+McpTransportContext callContext = McpTransportContext.create(
+        Map.of("orders.accessToken", userToken));
+Mono<Msg> reply = agent.call(message, runtimeContext)
+        .contextWrite(ctx -> ctx.put(McpTransportContext.KEY, callContext));
+```
+
+从响应式请求处理器返回 `reply`，或在应用的执行边界订阅它。为初始化和工具发现提供注册时的凭证，再为每次 Agent 调用创建对应的上下文。同样的 `contextWrite` 也适用于 `streamEvents()`，以及 wrapper 的 `listTools()`、`callTool()` 等直接调用。将上下文放在每次返回的 publisher 上，不要在共享 Agent 或客户端上保存“当前 token”。一次调用需要多个 MCP 客户端的凭证时，使用不同的元数据键。在不同身份之间复用客户端，还要求 MCP 服务端允许这样使用其会话。
+
+`RuntimeContext` 属性和 MCP 请求的 `_meta` 不会自动转换成 HTTP 认证。如果自行构造 SDK 的 `McpSyncClient` 再传入 `McpSyncClientWrapper`，仍以其已配置的 SDK context provider 为准；builder 的 Reactor Context 桥接不会重新配置外部客户端。
 
 ### MCP 工具结果元数据
 
@@ -452,6 +503,12 @@ ReActAgent agent =
 ```
 
 多次调用 `skillRepository(...)` 按调用顺序追加（低 → 高优先级），同名 skill 后者覆盖前者；如需替换整批，调用 `skillRepositories(List<AgentSkillRepository>)`。
+
+如果使用 `DynamicSkillMiddleware.toolOnly(...)` 通过加载器按需读取资源，请将所有仓库按优先级从低到高传给这一个中间件。Agent 构建时会拒绝第二个参与生成提示词的动态技能中间件，包括由 `skillRepository(...)` 自动安装的中间件。
+
+在 `toolOnly` 模式下，请让 `load_skill_through_path` 在本地执行且不加入工具组。首次生成提示词时，中间件会拒绝预设了 `skillId` 或 `path` 的加载器，因为预设值会覆盖模型的选择。可用 `toolkit.hasToolPresetParameter(toolName, parameterName)` 检查参数是否已预设，无需读取参数值。
+
+在 `toolOnly` 模式下，每次调用的 `ToolRequestConfig` 也必须保留本地加载器。使用 `EXTERNAL_ONLY` 或传入名为 `load_skill_through_path` 的外部工具时，本次调用会在读取仓库或调用模型前失败。要同时使用技能和外部工具，请选择 `MERGE_EXTERNAL_PRIORITY` 并为外部工具使用不同的名称。后续调用仍可使用本地加载器。
 
 参考实现：`agentscope-examples/documentation/.../skill/AgentSkillExample.java`、`skill/SkillWithToolGroupExample.java`。
 

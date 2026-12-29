@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 /** Fenced completion of a model call publishes the result and wakes its Thread atomically. */
 public final class TransactionalModelExecutionStore implements ModelExecutionStore {
@@ -64,6 +65,14 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
     }
 
     @Override
+    public AutoCloseable subscribeReady(String route, Consumer<Optional<Key>> listener) {
+        if (wakeups instanceof Notifications signals)
+            return signals.subscribeModels(
+                    records, route, key -> listener.accept(Optional.of(key)));
+        return ModelExecutionStore.super.subscribeReady(route, listener);
+    }
+
+    @Override
     public void submit(Request request) {
         Key key = request.key();
         String digest = DurableJson.hash(request);
@@ -86,7 +95,9 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
                             save(tx, key, state);
                             return true;
                         });
-        if (admitted) notifyChange(key);
+        if (admitted && wakeups instanceof Notifications signals)
+            notifyChange(() -> signals.modelSubmitted(request.route(), key));
+        else if (admitted) notifyChange(() -> wakeups.publish(key.thread()));
     }
 
     @Override
@@ -124,6 +135,16 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
 
     @Override
     public Optional<Lease> claim(Key key, String workerId, Duration duration) {
+        return claimInternal(key, null, workerId, duration);
+    }
+
+    @Override
+    public Optional<Lease> claim(Key key, String route, String workerId, Duration duration) {
+        return claimInternal(key, DurableJson.text(route, "model route"), workerId, duration);
+    }
+
+    private Optional<Lease> claimInternal(
+            Key key, String route, String workerId, Duration duration) {
         DurableJson.text(workerId, "worker ID");
         long millis = leaseMillis(duration);
         var claimed =
@@ -132,6 +153,7 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
                         (thread, tx) -> {
                             var state = load(tx, key);
                             if (state == null
+                                    || (route != null && !route.equals(state.route))
                                     || state.outcome != null
                                     || state.expiresAt > tx.now()) return new Claim(null, false);
                             if (!TransactionalSessionBackend.modelTurnActive(thread, key)) {
@@ -157,7 +179,7 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
                             save(tx, key, state);
                             return new Claim(null, state.outcome.status() == Status.UNKNOWN);
                         });
-        if (claimed.wakeThread()) notifyChange(key);
+        if (claimed.wakeThread()) notifyChange(() -> wakeups.publish(key.thread()));
         return Optional.ofNullable(claimed.lease());
     }
 
@@ -212,7 +234,7 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
                             save(tx, key, state);
                             return true;
                         });
-        if (changed) notifyChange(key);
+        if (changed) notifyChange(() -> wakeups.publish(key.thread()));
     }
 
     private interface Change {
@@ -285,9 +307,9 @@ public final class TransactionalModelExecutionStore implements ModelExecutionSto
         return "model-execution:" + DurableJson.hash(key) + ":";
     }
 
-    private void notifyChange(Key key) {
+    private static void notifyChange(Runnable notification) {
         try {
-            wakeups.publish(key.thread());
+            notification.run();
         } catch (RuntimeException failure) {
             System.getLogger(TransactionalModelExecutionStore.class.getName())
                     .log(

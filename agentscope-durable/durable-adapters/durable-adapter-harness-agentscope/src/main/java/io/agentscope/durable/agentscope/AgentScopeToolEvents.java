@@ -25,8 +25,10 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableMessages;
+import io.agentscope.durable.DurableProtocol;
 import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.LiveEventInput;
 import io.agentscope.durable.DurableTypes.RunStepRef;
@@ -256,6 +258,18 @@ final class AgentScopeToolEvents {
     private static ObjectNode outcome(ToolResultBlock result) {
         var value = update(result.getId(), status(result));
         value.set("content", content(result));
+        var report = result.getMetadata().get("durable.usage");
+        if (report != null) {
+            try {
+                var tokens = DurableJson.value(report);
+                DurableProtocol.validate("tokenUsage", tokens);
+                value.set("usage", tokens);
+            } catch (DurableException | IllegalArgumentException invalid) {
+                // Optional accounting must never invalidate an already executed tool.
+                System.getLogger(AgentScopeToolEvents.class.getName())
+                        .log(System.Logger.Level.WARNING, "Ignoring malformed durable.usage");
+            }
+        }
         return value;
     }
 

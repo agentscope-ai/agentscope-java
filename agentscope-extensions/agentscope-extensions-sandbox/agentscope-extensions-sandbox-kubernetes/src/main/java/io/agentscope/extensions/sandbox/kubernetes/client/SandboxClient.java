@@ -19,6 +19,7 @@ import io.agentscope.extensions.sandbox.kubernetes.client.config.LocalTunnelConn
 import io.agentscope.extensions.sandbox.kubernetes.client.config.SandboxConnectionConfig;
 import io.agentscope.extensions.sandbox.kubernetes.client.crd.SandboxClaim;
 import io.agentscope.extensions.sandbox.kubernetes.client.crd.SandboxResource;
+import io.agentscope.extensions.sandbox.kubernetes.client.exceptions.SandboxCreationException;
 import io.agentscope.extensions.sandbox.kubernetes.client.exceptions.SandboxException;
 import io.agentscope.extensions.sandbox.kubernetes.client.exceptions.SandboxNotFoundException;
 import io.agentscope.extensions.sandbox.kubernetes.client.internal.K8sHelper;
@@ -97,6 +98,8 @@ public class SandboxClient implements AutoCloseable {
         }
         String namespace = options.namespace();
         long readyTimeout = options.sandboxReadyTimeoutSeconds();
+        boolean claimCreated = false;
+        Sandbox sandbox = null;
 
         try {
             k8sHelper.createSandboxClaim(
@@ -108,6 +111,7 @@ public class SandboxClient implements AutoCloseable {
                     options.podLabels().isEmpty() ? null : options.podLabels(),
                     options.podAnnotations().isEmpty() ? null : options.podAnnotations(),
                     options.env());
+            claimCreated = true;
 
             long startNs = System.nanoTime();
             String sandboxId = k8sHelper.resolveSandboxName(claimName, namespace, readyTimeout);
@@ -124,7 +128,7 @@ public class SandboxClient implements AutoCloseable {
                     sandboxId,
                     identity != null ? identity.getPodIP() : null);
 
-            Sandbox sandbox =
+            sandbox =
                     new Sandbox(
                             claimName,
                             sandboxId,
@@ -137,15 +141,28 @@ public class SandboxClient implements AutoCloseable {
             activeSandboxes.put(key(namespace, claimName), sandbox);
             return sandbox;
         } catch (Exception e) {
-            try {
-                k8sHelper.deleteSandboxClaim(claimName, namespace);
-            } catch (Exception cleanup) {
-                log.debug(
-                        "[sandbox-client] Failed to clean orphaned claim {}/{}: {}",
-                        namespace,
-                        claimName,
-                        cleanup.getMessage());
+            closeAfterFailedAttach(sandbox, e);
+            if (claimCreated) {
+                try {
+                    k8sHelper.deleteSandboxClaim(claimName, namespace);
+                } catch (Exception cleanup) {
+                    e.addSuppressed(cleanup);
+                    Sandbox allocated =
+                            sandbox != null
+                                    ? sandbox
+                                    : new Sandbox(
+                                            claimName,
+                                            null,
+                                            namespace,
+                                            connectionConfig,
+                                            k8sHelper,
+                                            requestTimeout,
+                                            perAttemptTimeout);
+                    throw new SandboxCreationException(allocated, e);
+                }
             }
+            // A failed create, including AlreadyExists or a lost response, does not prove that
+            // this call owns the named claim. Never delete that ambiguous remote resource.
             if (e instanceof SandboxException se) {
                 throw se;
             }
@@ -208,7 +225,8 @@ public class SandboxClient implements AutoCloseable {
             }
         } catch (Exception e) {
             if (existing != null) {
-                existing.terminate();
+                // A resolution failure does not prove that the retained remote claim is gone.
+                closeAfterFailedAttach(existing, e);
             }
             activeSandboxes.remove(key);
             if (e instanceof SandboxNotFoundException snf) {
@@ -231,8 +249,9 @@ public class SandboxClient implements AutoCloseable {
             activeSandboxes.remove(key);
         }
 
+        Sandbox handle = null;
         try {
-            Sandbox handle =
+            handle =
                     new Sandbox(
                             claimName,
                             sandboxId,
@@ -245,7 +264,19 @@ public class SandboxClient implements AutoCloseable {
             activeSandboxes.put(key, handle);
             return handle;
         } catch (Exception e) {
+            closeAfterFailedAttach(handle, e);
             throw new SandboxException("Failed to attach to sandbox: " + e.getMessage(), e);
+        }
+    }
+
+    private static void closeAfterFailedAttach(Sandbox sandbox, Exception failure) {
+        if (sandbox == null) {
+            return;
+        }
+        try {
+            sandbox.closeConnection();
+        } catch (Exception closeFailure) {
+            failure.addSuppressed(closeFailure);
         }
     }
 

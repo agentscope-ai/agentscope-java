@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="482" viewBox="0 0 1200 482" role="img" aria-labelledby="title desc" lang="zh">
+  <title id="title">Personal Agent</title>
+  <desc id="desc">CLI、编辑器和应用通过 SDK 选择本机进程或托管平台。Web Chat 直接连接托管平台，平台可按授权使用配对设备。</desc>
+  <defs>
+    <marker id="blue" markerWidth="11" markerHeight="11" refX="9" refY="5" viewBox="0 0 10 10" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#305e7e"/>
+    </marker>
+    <marker id="green" markerWidth="11" markerHeight="11" refX="9" refY="5" viewBox="0 0 10 10" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0c675d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif; text-anchor: middle; dominant-baseline: central; font-weight: 600; fill: #14364c }
+    .heading { font-size: 25px; font-weight: 700 }
+    .name { font-size: 23px }
+    .light { fill: #fff; font-size: 23px }
+    .label { fill: #305e7e; font-size: 19px }
+    .note { fill: #0c675d; font-size: 19px }
+    .group { fill: #ebf4f9; stroke: #8ab1c9 }
+    .panel { fill: #fff; stroke: #8ab1c9 }
+    .mint { fill: #e2f3ef; stroke: #75b3a9 }
+    .accent { fill: #10685f; stroke: #10685f }
+    rect { stroke-width: 1.8 }
+    .wire { fill: none; stroke-width: 2.6; stroke-linejoin: round; stroke-linecap: round }
+  </style>
+  <rect width="1200" height="482" fill="#f9fbfc"/>
+  <rect x="24" y="22" width="330" height="69" rx="14" class="panel"/>
+  <text x="189" y="56" class="name">CLI  ·  ACP  ·  用户应用</text>
+  <rect x="414" y="22" width="328" height="69" rx="14" class="accent"/>
+  <text x="578" y="56" class="light">Personal Agent SDK</text>
+  <path class="wire" d="M355 56H411" stroke="#305e7e" marker-end="url(#blue)"/>
+  <rect x="963" y="22" width="213" height="69" rx="14" class="panel"/>
+  <text x="1069" y="56" class="name">Web Chat</text>
+  <path class="wire" d="M578 92V131H294V189" stroke="#305e7e" marker-end="url(#blue)"/>
+  <path class="wire" d="M578 131H789V189" stroke="#0c675d" marker-end="url(#green)"/>
+  <text x="421" y="157" class="label">本机连接</text>
+  <text x="691" y="157" class="note">托管 API</text>
+  <path class="wire" d="M1069 92V189" stroke="#0c675d" marker-end="url(#green)"/>
+  <rect x="24" y="192" width="540" height="147" rx="14" class="group"/>
+  <text x="294" y="226" class="heading">本机 Java 进程</text>
+  <rect x="48" y="257" width="211" height="60" rx="14" class="panel"/>
+  <text x="153" y="287" class="name">Harness</text>
+  <rect x="323" y="257" width="217" height="60" rx="14" class="accent"/>
+  <text x="431" y="287" class="light">Durable SDK</text>
+  <path class="wire" d="M262 287H320" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)"/>
+  <rect x="636" y="192" width="540" height="147" rx="14" class="mint"/>
+  <text x="906" y="226" class="heading">Managed Agents</text>
+  <rect x="660" y="257" width="186" height="60" rx="14" class="panel"/>
+  <text x="753" y="287" class="name">Gateway</text>
+  <rect x="911" y="257" width="241" height="60" rx="14" class="accent"/>
+  <text x="1031" y="287" class="light">Agent Service</text>
+  <path class="wire" d="M847 287H908" stroke="#0c675d" marker-end="url(#green)"/>
+  <rect x="48" y="396" width="211" height="62" rx="14" class="panel"/>
+  <text x="153" y="427" class="name">本机工作区</text>
+  <rect x="323" y="396" width="217" height="62" rx="14" class="panel"/>
+  <text x="431" y="427" class="name">SQLite</text>
+  <path class="wire" d="M153 318V393" stroke="#305e7e" marker-end="url(#blue)"/>
+  <path class="wire" d="M431 318V393" stroke="#0c675d" marker-end="url(#green)"/>
+  <rect x="660" y="396" width="492" height="62" rx="14" class="panel"/>
+  <text x="906" y="427" class="name">配对设备  ·  本机工具</text>
+  <path class="wire" d="M1031 342V393" stroke="#0c675d" marker-end="url(#green)" marker-start="url(#green)" stroke-dasharray="8 8"/>
+  <text x="877" y="367" class="note">按需授权</text>
+</svg>

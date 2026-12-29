@@ -49,6 +49,27 @@ jobs:
           chmod +x .github/scripts/check-shade-and-bom-sync.sh
           ./.github/scripts/check-shade-and-bom-sync.sh
 
+  durable-saa:
+    name: "Spring AI Alibaba Durable adapter"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            agentscope-durable/scripts/install-saa-dependencies.sh
+      - name: Build pinned Graph Core and Agent Framework dependencies
+        run: bash agentscope-durable/scripts/install-saa-dependencies.sh
+      - name: Verify the adapter with its upstream resume APIs
+        run: mvn -B -ntp -T1C -Pdurable-saa -pl :agentscope-durable-adapter-harness-saa -am clean verify
+
   build:
     runs-on: ${{ matrix.os }}
     # Fail loudly instead of burning GitHub's 6h default when a build wedges.

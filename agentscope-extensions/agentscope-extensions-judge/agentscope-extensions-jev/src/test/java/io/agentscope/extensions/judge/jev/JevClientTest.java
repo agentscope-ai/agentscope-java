@@ -17,6 +17,7 @@
 package io.agentscope.extensions.judge.jev;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -31,6 +32,7 @@ import io.agentscope.core.model.transport.HttpRequest;
 import io.agentscope.core.model.transport.HttpResponse;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.HttpTransportFactory;
+import io.agentscope.extensions.judge.jev.evaluation.JevTextBackend;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -92,6 +94,133 @@ class JevClientTest {
           }
         }
         """;
+    }
+
+    @Test
+    void sendsInlineImagesAndReadsMixedAnswers() throws Exception {
+        var image = ImageAsset.fromBytes("png", new byte[] {(byte) 0x89, 0x50, 0x4e, 0x47});
+        var request =
+                SystemOneRequest.builder()
+                        .model("jev-1.14.0")
+                        .state(Map.of("screen", "screen-1"))
+                        .asset("screen-1", image)
+                        .asset("icon-2", new ImageAsset("jpeg", "/9j/"))
+                        .question("visible", new NoulQuestion("Does the screen show icon-2?", null))
+                        .question("location", new BoxQuestion("Locate icon-2 in the screen"))
+                        .build();
+        String json =
+                """
+                {
+                  "model": "jev-1.14.0",
+                  "answers": {
+                    "visible": {"type": "noul", "noul": 0.99},
+                    "location": {"type": "box", "confidence": 0.9,
+                                 "box": {"top": 0, "bottom": 0.4, "left": 0.5, "right": 1}}
+                  },
+                  "usage": {"input_tokens": 120, "output_tokens": 10}
+                }
+                """;
+        when(transport.execute(any())).thenReturn(response(200, json));
+
+        var result = client().systemOneBlocking(request);
+        var captor = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(transport).execute(captor.capture());
+        var sent = captor.getValue();
+        assertEquals("true", sent.getHeaders().get("TypeSafe-Danger-Zone-Images"));
+        var body = JevClient.MAPPER.readTree(sent.getBody());
+        assertEquals("jev-1.14.0", body.path("model").asText());
+        assertEquals("screen-1", body.at("/state/screen").asText());
+        assertEquals("image", body.at("/assets/screen-1/type").asText());
+        assertEquals("png", body.at("/assets/screen-1/format").asText());
+        assertEquals("iVBORw==", body.at("/assets/screen-1/data_base64").asText());
+        assertEquals("/9j/", body.at("/assets/icon-2/data_base64").asText());
+        assertEquals("box", body.at("/questions/location/type").asText());
+        assertEquals(request, JevClient.MAPPER.readValue(sent.getBody(), SystemOneRequest.class));
+        assertFalse(request.toString().contains(image.dataBase64()));
+        assertEquals(new NoulAnswer(0.99), result.answers().get("visible"));
+        assertEquals(
+                new BoxAnswer(new BoxAnswer.Box(0.0, 0.4, 0.5, 1.0), 0.9),
+                result.answers().get("location"));
+    }
+
+    @Test
+    void enablesImagesForExistingQuestionsWithoutChangingTheClientDefault() throws Exception {
+        var request =
+                SystemOneRequest.builder()
+                        .state("image-1")
+                        .asset("image-1", new ImageAsset("jpg", "/9j/"))
+                        .questions(request().questions())
+                        .build();
+        when(transport.execute(any())).thenReturn(response(200, successBody()));
+        var client = client();
+        client.systemOneBlocking(request);
+        client.systemOneBlocking(request());
+        var captor = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(transport, times(2)).execute(captor.capture());
+        var first = captor.getAllValues().get(0);
+        assertEquals("true", first.getHeaders().get("TypeSafe-Danger-Zone-Images"));
+        var body = JevClient.MAPPER.readTree(first.getBody());
+        assertEquals("jev-latest", body.path("model").asText());
+        assertEquals("jpg", body.at("/assets/image-1/format").asText());
+        var second = captor.getAllValues().get(1);
+        assertFalse(second.getHeaders().containsKey("TypeSafe-Danger-Zone-Images"));
+        assertFalse(JevClient.MAPPER.readTree(second.getBody()).has("assets"));
+    }
+
+    @Test
+    void rejectsInvalidImageRequestsBeforeTransport() {
+        assertThrows(IllegalArgumentException.class, () -> new ImageAsset("gif", "YQ=="));
+        for (String data : List.of("", "YQ", "YQ =", "Y===", "data:image/png;base64,YQ==")) {
+            assertThrows(IllegalArgumentException.class, () -> new ImageAsset("png", data));
+        }
+        var image = new ImageAsset("jpg", "/9j/");
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> SystemOneRequest.builder().asset(" ", image).build());
+        var builder =
+                SystemOneRequest.builder()
+                        .state("img-1")
+                        .question("loc", new BoxQuestion("Locate the mug"));
+        var client = client();
+        assertThrows(
+                IllegalArgumentException.class, () -> client.systemOneBlocking(builder.build()));
+        var request = builder.asset("img-1", image).build();
+        var backend =
+                new JevTextBackend(
+                        "text",
+                        body -> {
+                            throw new AssertionError("unexpected text request");
+                        });
+        StepVerifier.create(backend.apply(request))
+                .expectError(IllegalArgumentException.class)
+                .verify();
+        verify(transport, never()).execute(any());
+    }
+
+    @Test
+    void rejectsMissingInvertedOrOutOfRangeBoxesAndWrongAnswerTypes() {
+        var request =
+                SystemOneRequest.builder()
+                        .state("img-1")
+                        .asset("img-1", new ImageAsset("jpg", "/9j/"))
+                        .question("loc", new BoxQuestion("Locate the mug"))
+                        .build();
+        var valid = new BoxAnswer.Box(0.0, 1.0, 0.0, 1.0);
+        for (Answer answer :
+                List.of(
+                        new NoulAnswer(0.9),
+                        new BoxAnswer(null, 1.0),
+                        new BoxAnswer(valid, null),
+                        new BoxAnswer(valid, 1.1),
+                        new BoxAnswer(new BoxAnswer.Box(null, 0.5, 0.1, 0.4), 0.9),
+                        new BoxAnswer(new BoxAnswer.Box(0.5, 0.5, 0.1, 0.4), 0.9),
+                        new BoxAnswer(new BoxAnswer.Box(0.1, 0.5, 0.7, 0.4), 0.9),
+                        new BoxAnswer(new BoxAnswer.Box(-0.1, 0.5, 0.1, 0.4), 0.9),
+                        new BoxAnswer(new BoxAnswer.Box(0.1, 0.5, 0.1, 1.2), 0.9),
+                        new BoxAnswer(new BoxAnswer.Box(0.1, Double.NaN, 0.1, 0.4), 0.9))) {
+            var result = new SystemOneResult("jev-1.14.0", Map.of("loc", answer), new Usage(1, 1));
+            assertThrows(JevException.class, () -> JevClient.validateResponse(request, result));
+        }
     }
 
     @Test

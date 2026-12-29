@@ -16,6 +16,7 @@
 
 package io.agentscope.durable;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableTypes.DelegationTarget;
 import io.agentscope.durable.DurableTypes.DelegationView;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
@@ -35,25 +36,60 @@ public final class DelegationExecutor implements Executor {
     private final SessionBackend backend;
     private final Function<ExecutionRequest, DelegationTarget> targets;
 
+    private final int maxDepth;
+
     /** Default isolation: one deterministic child Thread per parent execution. */
     public DelegationExecutor(
             SessionBackend backend, String harness, String definitionVersion, String stateVersion) {
         this(
                 backend,
-                request ->
-                        new DelegationTarget(
-                                new ThreadSpec(
-                                        childThread(request),
-                                        new ThreadBinding(
-                                                harness, definitionVersion, stateVersion)),
-                                request.call().arguments()));
+                isolatedTarget(
+                        new ThreadBinding(harness, definitionVersion, stateVersion),
+                        request -> request.call().arguments()),
+                0);
+    }
+
+    /** Isolated child Threads. Count the first delegation as depth one. */
+    public static DelegationExecutor isolated(
+            SessionBackend backend, ThreadBinding child, int maxDepth) {
+        return isolated(backend, child, maxDepth, request -> request.call().arguments());
+    }
+
+    /**
+     * Map the frozen parent request to a child input before admitting the child. The mapper
+     * must be deterministic and side-effect free. Reject malformed input with INVALID.
+     */
+    public static DelegationExecutor isolated(
+            SessionBackend backend,
+            ThreadBinding child,
+            int maxDepth,
+            Function<ExecutionRequest, JsonNode> input) {
+        if (maxDepth < 1) throw new IllegalArgumentException("maxDepth must be positive");
+        return new DelegationExecutor(backend, isolatedTarget(child, input), maxDepth);
+    }
+
+    private static Function<ExecutionRequest, DelegationTarget> isolatedTarget(
+            ThreadBinding child, Function<ExecutionRequest, JsonNode> input) {
+        Objects.requireNonNull(child);
+        Objects.requireNonNull(input);
+        return request ->
+                new DelegationTarget(
+                        new ThreadSpec(childThread(request), child), input.apply(request));
     }
 
     /** Resolve against the parent's frozen definition. An explicit existing Thread reuses context. */
     public DelegationExecutor(
             SessionBackend backend, Function<ExecutionRequest, DelegationTarget> targets) {
+        this(backend, targets, 0);
+    }
+
+    private DelegationExecutor(
+            SessionBackend backend,
+            Function<ExecutionRequest, DelegationTarget> targets,
+            int maxDepth) {
         this.backend = Objects.requireNonNull(backend);
         this.targets = Objects.requireNonNull(targets);
+        this.maxDepth = maxDepth;
     }
 
     public static ThreadKey childThread(ExecutionRequest request) {
@@ -71,8 +107,36 @@ public final class DelegationExecutor implements Executor {
     @Override
     public ExecutionResult startExecution(ExecutionRequest request) {
         var existing = backend.delegation(request);
-        var view = existing.orElseGet(() -> backend.delegate(request, targets.apply(request)));
-        return outcome(view, null);
+        if (existing.isEmpty() && maxDepth > 0) {
+            var thread = request.thread();
+            var turn = request.turnId();
+            for (int depth = 1; ; depth++) {
+                if (thread.equals(childThread(request)) || depth > maxDepth) {
+                    return new ExecutionResult(
+                            ExecutionState.DENIED,
+                            null,
+                            null,
+                            "Unsafe delegation from Turn "
+                                    + request.turnId()
+                                    + " through Thread "
+                                    + thread.threadId());
+                }
+                var parent = backend.turn(thread, turn).parent();
+                if (parent == null) break;
+                thread = parent.thread();
+                turn = parent.turnId();
+            }
+        }
+        if (existing.isPresent()) return outcome(existing.get(), null);
+        DelegationTarget target;
+        try {
+            target = targets.apply(request);
+        } catch (DurableException invalid) {
+            // No child has been admitted. A bad input is a definitive tool failure.
+            if (invalid.code() != DurableException.Code.INVALID) throw invalid;
+            return new ExecutionResult(ExecutionState.FAILED, null, null, invalid.getMessage());
+        }
+        return outcome(backend.delegate(request, target), null);
     }
 
     @Override

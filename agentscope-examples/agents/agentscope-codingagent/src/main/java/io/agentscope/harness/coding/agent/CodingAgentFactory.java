@@ -22,7 +22,6 @@ import io.agentscope.extensions.model.dashscope.DashScopeChatModel;
 import io.agentscope.extensions.model.openai.OpenAIChatModel;
 import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.IsolationScope;
-import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
 import io.agentscope.harness.coding.model.FallbackModel;
 import io.agentscope.harness.coding.prompt.CodingSystemPrompt;
@@ -69,13 +68,7 @@ public final class CodingAgentFactory {
                         .sysPrompt(sysPrompt)
                         .workspace(workspace)
                         .toolkit(toolkit != null ? toolkit : new Toolkit())
-                        .maxIters(resolveMaxIters())
-                        .compaction(
-                                CompactionConfig.builder()
-                                        .triggerMessages(40)
-                                        .keepMessages(15)
-                                        .flushBeforeCompact(true)
-                                        .build());
+                        .maxIters(resolveMaxIters());
 
         if ("docker".equalsIgnoreCase(sandboxType)) {
             String image = resolveSandboxImage();

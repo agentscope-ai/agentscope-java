@@ -70,31 +70,36 @@ public class DashScopeChatFormatter
     private final DashScopeToolsHelper toolsHelper;
 
     public DashScopeChatFormatter() {
-        this.messageConverter = new DashScopeMessageConverter(this::convertToolResultToString);
+        this(false);
+    }
+
+    /**
+     * Creates a formatter with optional thinking replay.
+     *
+     * @param preserveThinking when true, assistant ThinkingBlocks are replayed as
+     *     {@code reasoning_content} for models officially documented to accept thinking
+     *     history (DashScope {@code preserve_thinking}). This only controls history replay;
+     *     when passing this formatter via {@code DashScopeChatModel.builder().formatter(...)},
+     *     also set {@code preserveThinking(true)} on the builder so the request carries
+     *     {@code preserve_thinking}.
+     */
+    public DashScopeChatFormatter(boolean preserveThinking) {
+        this.messageConverter =
+                new DashScopeMessageConverter(this::convertToolResultToString, preserveThinking);
         this.responseParser = new DashScopeResponseParser();
         this.toolsHelper = new DashScopeToolsHelper();
     }
 
     @Override
     protected List<DashScopeMessage> doFormat(List<Msg> msgs) {
-        List<DashScopeMessage> result = new ArrayList<>();
-        for (Msg msg : msgs) {
-            appendDocumentMessages(msg, result, null);
-            boolean hasMedia = hasMediaContent(msg);
-            DashScopeMessage dsMsg = messageConverter.convertToMessage(msg, hasMedia);
-            if (dsMsg != null) {
-                result.add(dsMsg);
-            }
-        }
-        validateDocumentUrlLimit(result);
-        return result;
+        return doFormat(msgs, null);
     }
 
     @Override
     protected List<DashScopeMessage> doFormat(List<Msg> msgs, GenerateOptions options) {
         List<DashScopeMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
-        for (Msg msg : msgs) {
+        for (Msg msg : expandToolResults(msgs)) {
             appendDocumentMessages(msg, result, cacheDirectives);
             DashScopeMessage dsMsg = messageConverter.convertToMessage(msg, hasMediaContent(msg));
             if (dsMsg != null) {
@@ -376,7 +381,7 @@ public class DashScopeChatFormatter
         checkDocumentUrlsForMultimodalEndpoint(messages);
         List<DashScopeMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
-        for (Msg msg : messages) {
+        for (Msg msg : expandToolResults(messages)) {
             appendDocumentMessages(msg, result, cacheDirectives);
             DashScopeMessage message = messageConverter.convertToMessage(msg, true);
             result.add(message);

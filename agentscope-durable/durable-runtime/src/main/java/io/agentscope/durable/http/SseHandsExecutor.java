@@ -21,6 +21,7 @@ import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.ExecutionResult;
 import io.agentscope.durable.DurableTypes.Lease;
+import io.agentscope.durable.ExecutionMessages;
 import io.agentscope.durable.ManagedExecutor;
 import io.agentscope.durable.QueuedExecutor;
 import io.agentscope.durable.SessionBackend;
@@ -90,10 +91,7 @@ public final class SseHandsExecutor implements ManagedExecutor, BatchDispatchExe
                             mailbox.publish(new Message(batch, null));
                             executor.acknowledge(batch);
                         },
-                        control -> {
-                            mailbox.publish(new Message(null, control));
-                            executor.acknowledgeCancellation(control);
-                        },
+                        this::publishControl,
                         retryInterval,
                         responseTimeout);
     }
@@ -145,6 +143,25 @@ public final class SseHandsExecutor implements ManagedExecutor, BatchDispatchExe
                 report(error);
             }
         }
+    }
+
+    private void publishControl(ExecutionMessages.Command command) {
+        mailbox.publish(new Message(null, command));
+        executor.acknowledgeCancellation(command);
+    }
+
+    @Override
+    public boolean dispatchCancellation(Lease lease, ExecutionRequest request) {
+        var command = bound().stageCancellation(lease, request);
+        if (command != null) {
+            try {
+                publishControl(command);
+            } catch (RuntimeException error) {
+                // The cancellation and event wait are durable. Repair retries the mailbox write.
+                report(error);
+            }
+        }
+        return true;
     }
 
     @Override

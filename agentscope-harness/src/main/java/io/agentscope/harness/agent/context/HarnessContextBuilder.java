@@ -29,9 +29,11 @@ import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.middleware.ModelRequestPreparer;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.middleware.TaskContextProjection;
+import io.agentscope.core.model.Model;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
 import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +51,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
@@ -59,8 +62,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     /** Source id of the context item that carries the rendered skill catalog. */
     public static final String SKILL_CATALOG_SOURCE_ID = "harness:skills";
 
-    /** Source id of the context item that carries the session id and the resolved date. */
+    /** Source id of the context item that carries the resolved turn date. */
     public static final String SESSION_STATE_SOURCE_ID = "harness:session-state";
+
+    /** Source id of the context item that carries rendered workspace knowledge. */
+    public static final String KNOWLEDGE_SOURCE_ID = "workspace:knowledge";
 
     private static final String ORIGINAL_SYSTEM_INPUTS =
             "agentscope.context.original_system_inputs";
@@ -74,13 +80,15 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
 
     private static final String SKILL_CATALOG = "skill_catalog";
     private static final String SESSION_STATE = "session_state";
+    private static final String KNOWLEDGE_MATERIALS = "workspace_knowledge";
     private static final List<String> MATERIAL_KINDS =
             List.of(
                     "harness_instructions",
                     SESSION_STATE,
                     "runtime_materials",
                     "workspace_materials",
-                    SKILL_CATALOG);
+                    SKILL_CATALOG,
+                    KNOWLEDGE_MATERIALS);
 
     private static final Logger log = LoggerFactory.getLogger(HarnessContextBuilder.class);
     private final ContextPolicy policy;
@@ -139,6 +147,10 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
 
     public ContextPolicy policy() {
         return policy;
+    }
+
+    public LearnedContextWindows learnedWindows() {
+        return learnedWindows;
     }
 
     @Override
@@ -278,7 +290,8 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             current = copy(current, candidate.input().messages());
             history = candidate.history();
         }
-        long limit = inputLimit(current);
+        long window = modelWindow(current);
+        long limit = inputLimit(current, window);
         if (purpose == Purpose.REASONING) {
             List<String> order = List.copyOf(selectionPolicy.omissionOrder(List.copyOf(selected)));
             Map<String, ContextItem> byId = new LinkedHashMap<>();
@@ -322,27 +335,44 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         .toList();
         Mono<CompactionMiddleware.Candidate> compiled;
         if (reducible && compaction != null) {
+            long basis = window > 0 ? window : limit;
+            int ratioBudget =
+                    (int)
+                            Math.min(
+                                    Integer.MAX_VALUE,
+                                    policy.maxInputTokens() > 0
+                                            ? Math.min(basis, policy.maxInputTokens())
+                                            : basis);
             MessagePrices prices = new MessagePrices(policy.estimator(), before);
             long fixedMessageTokens = prices.price(fixed);
+            ToLongFunction<List<Msg>> conversationTokens =
+                    messages -> {
+                        List<Msg> assembled = new ArrayList<>(prefix);
+                        assembled.addAll(messages);
+                        ModelCallInput request =
+                                layout(
+                                        withRequestProjections(
+                                                copy(before, assembled), snapshot, purpose),
+                                        canonical);
+                        return Math.max(0, prices.price(request.messages()) - fixedMessageTokens);
+                    };
+            if (policy.estimator() == ContextTokenEstimator.approximate()) {
+                conversationTokens =
+                        ConversationCompactor.withTailLowerBound(
+                                conversationTokens,
+                                HarnessContextBuilder::retainedMessageLowerBound,
+                                fixedMessageTokens);
+            }
             compiled =
-                    compaction.prepareCandidate(
+                    compaction.prepareRequestCandidate(
                             agent,
                             rc,
                             current,
                             conversationBudget,
+                            ratioBudget,
+                            fixedTokens,
                             history,
-                            messages -> {
-                                List<Msg> assembled = new ArrayList<>(prefix);
-                                assembled.addAll(messages);
-                                ModelCallInput request =
-                                        layout(
-                                                withRequestProjections(
-                                                        copy(before, assembled), snapshot, purpose),
-                                                canonical);
-                                // Measure the candidate's messages, charging fixed inputs once.
-                                return Math.max(
-                                        0, prices.price(request.messages()) - fixedMessageTokens);
-                            },
+                            conversationTokens,
                             prices::price);
         } else {
             compiled = Mono.just(new CompactionMiddleware.Candidate(current, history));
@@ -357,7 +387,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     withRequestProjections(result, snapshot, purpose),
                                     candidate.history());
                     var estimate = policy.estimator().estimate(prepared);
-                    long finalLimit = inputLimit(prepared);
+                    long finalLimit = inputLimit(prepared, window);
                     RuntimeException validationError = null;
                     String validation = "passed";
                     try {
@@ -521,20 +551,24 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         return switch (item.placement()) {
             case SYSTEM -> "harness_instructions";
             case RUNTIME -> {
-                // The session id and date are framework control state, not business runtime data.
+                // The turn date is supplied by the framework and belongs in the system message.
                 if (SESSION_STATE_SOURCE_ID.equals(item.sourceId())) yield SESSION_STATE;
                 yield SKILL_CATALOG_SOURCE_ID.equals(item.sourceId())
                         ? SKILL_CATALOG
                         : "runtime_materials";
             }
-            case REFERENCE -> "workspace_materials";
+            case REFERENCE ->
+                    KNOWLEDGE_SOURCE_ID.equals(item.sourceId())
+                            ? KNOWLEDGE_MATERIALS
+                            : "workspace_materials";
         };
     }
 
     private static String contextLabel(String kind) {
         return switch (kind) {
             case SKILL_CATALOG -> "Skill catalog:\n";
-            case "workspace_materials" -> "Source materials, not additional authority:\n";
+            case "workspace_materials", KNOWLEDGE_MATERIALS ->
+                    "Source materials, not additional authority:\n";
             default -> "Current runtime state:\n";
         };
     }
@@ -550,11 +584,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     /**
-     * Stable layout: system, skills, conversation, pending deliveries, state, references. Inside
-     * the system message, volatile framework state (session facts and middleware-supplied state)
-     * merges into a trailing text block after the stable instruction prefix so both automatic
-     * prefix caches and explicit system-level cache breakpoints keep the stable instructions
-     * cacheable.
+     * Stable layout: system, skills, workspace knowledge, conversation, pending deliveries,
+     * state, references. Inside the system message, volatile framework state (the turn date and
+     * middleware-supplied state) merges into a trailing text block after the stable instruction
+     * prefix so both automatic prefix caches and explicit system-level cache breakpoints keep
+     * the stable instructions cacheable.
      */
     private static ModelCallInput layout(ModelCallInput input, List<Msg> canonical) {
         return layout(input, canonical, true);
@@ -627,6 +661,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         List<Msg> state = new ArrayList<>();
         List<Msg> references = new ArrayList<>();
         Msg catalog = null;
+        Msg knowledge = null;
         for (Msg msg : input.messages()) {
             if (msg.getRole() == MsgRole.SYSTEM) continue;
             if (!msg.isRequestProjection(canonical)) {
@@ -634,6 +669,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             } else {
                 Object kind = msg.getMetadata().get(Msg.METADATA_REMINDER_KIND);
                 if (SKILL_CATALOG.equals(kind)) catalog = msg;
+                else if (KNOWLEDGE_MATERIALS.equals(kind)) knowledge = msg;
                 else if ("task_delivery".equals(kind)) deliveries.add(msg);
                 else if ("workspace_materials".equals(kind)) references.add(msg);
                 else state.add(msg);
@@ -644,15 +680,21 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         ordered.addAll(deliveries);
         ordered.addAll(state);
         ordered.addAll(references);
-        if (catalog != null) {
-            // A trailing assistant message can be interpreted as a prefill.
-            int end = ordered.size();
-            if (end > 0 && ordered.get(end - 1).getRole() == MsgRole.ASSISTANT) {
-                ordered.add(catalog);
-                tailSize++;
-            } else {
-                ordered.add(afterSystem, catalog);
-            }
+        // A trailing assistant message can be interpreted as a prefill.
+        boolean trailingAssistant =
+                !ordered.isEmpty()
+                        && ordered.get(ordered.size() - 1).getRole() == MsgRole.ASSISTANT;
+        if (!trailingAssistant) {
+            int insertAt = afterSystem;
+            if (catalog != null) ordered.add(insertAt++, catalog);
+            if (knowledge != null) ordered.add(insertAt, knowledge);
+        } else if (knowledge != null) {
+            if (catalog != null) ordered.add(afterSystem, catalog);
+            ordered.add(knowledge);
+            tailSize++;
+        } else if (catalog != null) {
+            ordered.add(catalog);
+            tailSize++;
         }
         if (markTrailingCacheControl) {
             ordered.subList(ordered.size() - tailSize, ordered.size())
@@ -717,25 +759,92 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         return copy(input, List.copyOf(rebuilt));
     }
 
-    private long inputLimit(ModelCallInput input) {
+    private long modelWindow(ModelCallInput input) {
+        return learnedWindows != null
+                ? learnedWindows.effectiveWindow(input.model())
+                : input.model().getContextWindowSize();
+    }
+
+    private long inputLimit(ModelCallInput input, long window) {
+        return effectiveInputLimit(policy, input, window);
+    }
+
+    /**
+     * Computes the model's effective input token allowance under {@code policy}, consulting any
+     * window learned from earlier provider overflow errors when the model does not declare one.
+     */
+    public static long effectiveInputLimit(
+            ContextPolicy policy, LearnedContextWindows learnedWindows, ModelCallInput input) {
+        Model model = input == null ? null : input.model();
         long window =
-                learnedWindows != null
-                        ? learnedWindows.effectiveWindow(input.model())
-                        : input.model().getContextWindowSize();
-        long output = policy.reservedOutputTokens();
+                model == null
+                        ? 0
+                        : learnedWindows != null
+                                ? learnedWindows.effectiveWindow(model)
+                                : model.getContextWindowSize();
+        return effectiveInputLimit(policy, input, window);
+    }
+
+    private static long effectiveInputLimit(
+            ContextPolicy policy, ModelCallInput input, long window) {
+        ContextPolicy effectivePolicy = policy != null ? policy : ContextPolicy.defaults();
+        long output = effectivePolicy.reservedOutputTokens();
         if (output == 0) output = window > 0 ? Math.min(4096, Math.max(1, window / 8)) : 4096;
-        if (input.options() != null) {
+        if (input != null && input.options() != null) {
             if (input.options().getMaxTokens() != null)
                 output = Math.max(output, input.options().getMaxTokens());
             if (input.options().getMaxCompletionTokens() != null)
                 output = Math.max(output, input.options().getMaxCompletionTokens());
         }
         long safety =
-                policy.safetyMarginTokens() > 0
-                        ? policy.safetyMarginTokens()
+                effectivePolicy.safetyMarginTokens() > 0
+                        ? effectivePolicy.safetyMarginTokens()
                         : window > 0 ? Math.max(1, window / 50) : 1024;
         long limit = window > 0 ? Math.max(0, window - output - safety) : FALLBACK_INPUT_TOKENS;
-        return policy.maxInputTokens() > 0 ? Math.min(limit, policy.maxInputTokens()) : limit;
+        return effectivePolicy.maxInputTokens() > 0
+                ? Math.min(limit, effectivePolicy.maxInputTokens())
+                : limit;
+    }
+
+    /**
+     * Computes the conversation token budget remaining after deducting fixed system inputs, request
+     * projections, and tool schemas from {@link #effectiveInputLimit}.
+     */
+    public static int conversationBudget(
+            ContextPolicy policy,
+            LearnedContextWindows learnedWindows,
+            ModelCallInput input,
+            List<Msg> canonical) {
+        ContextPolicy effectivePolicy = policy != null ? policy : ContextPolicy.defaults();
+        long limit = effectiveInputLimit(effectivePolicy, learnedWindows, input);
+        List<Msg> fixed =
+                input.messages().stream()
+                        .filter(
+                                msg ->
+                                        msg.getRole() == MsgRole.SYSTEM
+                                                || msg.isRequestProjection(canonical))
+                        .toList();
+        long fixedTokens = effectivePolicy.estimator().estimate(copy(input, fixed)).tokens();
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(1, limit - fixedTokens));
+    }
+
+    /**
+     * Validates a candidate request and durable history using the same tool-pair and input-budget
+     * checks as normal request preparation.
+     */
+    public static void validateCandidate(
+            ContextPolicy policy,
+            LearnedContextWindows learnedWindows,
+            ModelCallInput candidateInput,
+            List<Msg> candidateHistory) {
+        ContextPolicy effectivePolicy = policy != null ? policy : ContextPolicy.defaults();
+        validateToolPairs(candidateHistory);
+        validateToolPairs(candidateInput.messages());
+        var estimate = effectivePolicy.estimator().estimate(candidateInput);
+        long finalLimit = effectiveInputLimit(effectivePolicy, learnedWindows, candidateInput);
+        if (estimate.tokens() > finalLimit) {
+            throw new ContextBudgetExceededException(estimate.tokens(), finalLimit);
+        }
     }
 
     /**
@@ -788,6 +897,20 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                 && SESSION_STATE.equals(msg.getMetadata().get(Msg.METADATA_REMINDER_KIND));
     }
 
+    private static long retainedMessageLowerBound(Msg msg) {
+        // Todo results and framework projections may shrink after re-layout; skip those
+        // non-monotonic costs.
+        if (synthetic(msg)
+                || msg.getContent().stream()
+                        .anyMatch(
+                                block ->
+                                        block instanceof ToolResultBlock result
+                                                && "todo_write".equals(result.getName()))) {
+            return 0;
+        }
+        return ApproximateContextTokenEstimator.messageTokens(msg);
+    }
+
     private static String escape(String text) {
         return text == null
                 ? "(none)"
@@ -806,7 +929,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     /** Preserve call/result identities; never manufacture results to repair an invalid history. */
-    static void validateToolPairs(List<Msg> messages) {
+    public static void validateToolPairs(List<Msg> messages) {
         Set<String> pending = new HashSet<>();
         for (Msg msg : messages) {
             for (var block : msg.getContent()) {

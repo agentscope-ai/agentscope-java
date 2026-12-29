@@ -71,6 +71,9 @@ public final class SseHandsWorker implements AutoCloseable {
     private final AtomicReference<InputStream> activeStream = new AtomicReference<>();
     private volatile long lastActivity;
     private volatile boolean running;
+    private volatile boolean accepting;
+    private boolean admitting;
+    private boolean draining;
     private boolean closed;
 
     private SseHandsWorker(Builder builder) {
@@ -109,7 +112,9 @@ public final class SseHandsWorker implements AutoCloseable {
 
     public synchronized void start() {
         if (closed) throw new IllegalStateException("SSE Hands worker is closed");
+        if (draining) throw new IllegalStateException("SSE Hands worker is draining");
         if (running) return;
+        accepting = true;
         worker.start();
         running = true;
         connection.execute(this::connect);
@@ -120,7 +125,7 @@ public final class SseHandsWorker implements AutoCloseable {
 
     private void connect() {
         long retryMillis = pollInterval.toMillis();
-        while (running) {
+        while (accepting) {
             long openedAt = System.nanoTime();
             try {
                 receiveStream();
@@ -129,10 +134,11 @@ public final class SseHandsWorker implements AutoCloseable {
                 Thread.currentThread().interrupt();
                 return;
             } catch (IOException | RuntimeException failure) {
-                if (running) errors.accept(failure);
+                if (accepting) errors.accept(failure);
                 if (System.nanoTime() - openedAt >= Duration.ofSeconds(5).toNanos())
                     retryMillis = pollInterval.toMillis();
             }
+            if (!accepting) return;
             try {
                 Thread.sleep(retryMillis);
             } catch (InterruptedException interrupted) {
@@ -158,7 +164,7 @@ public final class SseHandsWorker implements AutoCloseable {
             lastActivity = System.nanoTime();
             activeStream.set(body);
             String frame = null;
-            while (running) {
+            while (accepting) {
                 String line = readLine(input);
                 if (line == null) return;
                 lastActivity = System.nanoTime();
@@ -166,7 +172,17 @@ public final class SseHandsWorker implements AutoCloseable {
                     if (frame != null) throw new IOException("Unexpected multiline Hands frame");
                     frame = line.substring(line.startsWith("data: ") ? 6 : 5);
                 } else if (line.isEmpty() && frame != null) {
-                    accept(DurableJson.convert(DurableJson.parse(frame), Delivery.class));
+                    synchronized (this) {
+                        if (!accepting) return;
+                        admitting = true;
+                    }
+                    try {
+                        accept(DurableJson.convert(DurableJson.parse(frame), Delivery.class));
+                    } finally {
+                        synchronized (this) {
+                            admitting = false;
+                        }
+                    }
                     frame = null;
                 }
             }
@@ -207,7 +223,7 @@ public final class SseHandsWorker implements AutoCloseable {
     }
 
     private void checkConnection() {
-        if (running && System.nanoTime() - lastActivity >= STREAM_IDLE_TIMEOUT.toNanos())
+        if (accepting && System.nanoTime() - lastActivity >= STREAM_IDLE_TIMEOUT.toNanos())
             closeStream();
     }
 
@@ -279,10 +295,41 @@ public final class SseHandsWorker implements AutoCloseable {
         return worker.statistics(limit);
     }
 
+    /**
+     * Stop command intake, finish the current receipt and provider calls, then wait for confirmed
+     * publication. A timeout leaves delivery running until close. Detached jobs and queued starts
+     * remain in the shared ledger for a replacement. A draining worker cannot be restarted.
+     */
+    public boolean drain(Duration timeout) throws InterruptedException {
+        if (timeout.isNegative()) throw new IllegalArgumentException("Negative drain timeout");
+        long deadline = System.nanoTime() + timeout.toNanos();
+        synchronized (this) {
+            if (closed) throw new IllegalStateException("SSE Hands worker is closed");
+            draining = true;
+            accepting = false;
+            worker.quiesceForHandoff();
+            // Interrupt a blocked connect/read, never a frame already being durably admitted.
+            if (admitting) connection.shutdown();
+            else connection.shutdownNow();
+        }
+        closeStream();
+        if (!connection.awaitTermination(
+                        Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)
+                || !worker.drain(Duration.ofNanos(Math.max(0, deadline - System.nanoTime()))))
+            return false;
+        while (!store.publicationsDrained(deadline)) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0 || !running) return false;
+            TimeUnit.NANOSECONDS.sleep(Math.min(left, TimeUnit.MILLISECONDS.toNanos(25)));
+        }
+        return true;
+    }
+
     @Override
     public synchronized void close() {
         if (closed) return;
         closed = true;
+        accepting = false;
         running = false;
         connection.shutdownNow();
         background.shutdownNow();

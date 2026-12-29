@@ -845,6 +845,28 @@ public final class TransactionalExecutionStore implements ExecutionStore {
                 });
     }
 
+    /** During drain include failed POSTs waiting for their next retry, even after a restart. */
+    boolean publicationsDrained(long deadline) {
+        var pending = records.hasScheduledWork("hands-events:" + prefix);
+        if (pending.isPresent()) return !pending.get();
+        // Custom stores without a queue index can inspect the committed cursors on shutdown.
+        String after = null;
+        while (true) {
+            var page = keys(after, 128);
+            for (var key : page) {
+                if (deadline - System.nanoTime() <= 0) return false;
+                if (records.snapshot(
+                        key,
+                        tx -> {
+                            var state = read(tx);
+                            return state != null && state.publishedSequence < state.sequence;
+                        })) return false;
+                after = key;
+            }
+            if (page.size() < 128) return true;
+        }
+    }
+
     public List<String> pendingPublications(int limit) {
         return records.ready("hands-events:" + prefix, limit).stream()
                 .map(RecordStore.Work::scope)

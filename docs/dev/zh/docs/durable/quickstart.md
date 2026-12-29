@@ -1,77 +1,179 @@
 ---
 title: "快速开始"
-description: "创建 Agent 和 Session，提交 Turn、订阅事件，并控制排队或运行中的任务。"
+description: "将 HarnessAgent 接入 DurableRuntime，跟踪一条消息的处理进度，并在重启后找回同一个 Turn。"
 en_link: /dev/en/docs/durable/quickstart
 ---
 
-## 先运行离线示例
+## 添加依赖
 
-为了快速上手，示例采用本地模式，用 SQLite 保存任务，使用离线模型，无需配置数据库服务或模型凭据。准备好 JDK 17 或以上版本和 Maven 后，在仓库根目录执行以下命令。首次运行时使用空数据目录，两次启动共用该目录。
+本例用 `LocalBackend` 将执行进度保存在本地 SQLite 数据库中。准备 JDK 17+ 和 Maven，并在项目中引入 Harness 适配器和 JDBC 扩展。
 
-```sh
-mvn -B -T1C -pl :agentscope-durable-example-quickstart -am package -DskipTests
-quickstart_jar=agentscope-examples/durable/integrated/quickstart/target/agentscope-durable-example-quickstart.jar
-for run in 1 2; do
-  java -jar "$quickstart_jar" --durable.quickstart.data-directory=./durable-demo
-done
+<Accordion title="Maven 依赖（pom.xml）">
+
+将 `agentscope.version` 设为项目使用的 AgentScope 版本。
+
+```xml
+<dependencies>
+    <dependency>
+        <groupId>io.agentscope</groupId>
+        <artifactId>agentscope-durable-adapter-harness-agentscope</artifactId>
+        <version>${agentscope.version}</version>
+    </dependency>
+    <dependency>
+        <groupId>io.agentscope</groupId>
+        <artifactId>agentscope-extensions-durable-jdbc</artifactId>
+        <version>${agentscope.version}</version>
+    </dependency>
+</dependencies>
 ```
 
-两次输出应有相同的 `turn` 和 `status=SUCCEEDED`。第一次的 `modelInvocations=1`，第二次为 `0`。第二次提交找回了已经完成的 Turn；执行中接管的行为见[故障恢复](/dev/zh/docs/durable/recovery)。
+</Accordion>
 
-## 把自己的 Agent 接入 Runtime
-
-在应用中引入与当前源码同版本的 `io.agentscope:agentscope-durable-adapter-harness-agentscope` 和 `io.agentscope:agentscope-extensions-durable-jdbc`。下面的方法接收应用已有的 `Model`。工厂每次返回新的 Agent builder，适配器在构建前注入该 Thread 的原生日志。`Map.of()` 表示这里没有需要路由给 Hands 的工具。
+<Accordion title="Java 导入和离线模型（无需 API Key）">
 
 ```java
-import io.agentscope.core.ReActAgent;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.model.ToolSchema;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.EventStreamOptions;
 import io.agentscope.durable.SessionStreamEvent;
 import io.agentscope.durable.agentscope.AgentScopeAdapter;
 import io.agentscope.extensions.durable.jdbc.LocalBackend;
+import io.agentscope.harness.agent.HarnessAgent;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Map;
+import java.util.List;
+import reactor.core.publisher.Flux;
+```
 
-static void runLocal(Path directory, Model model) {
-    var adapter = AgentScopeAdapter.forReAct(
-            binding -> ReActAgent.builder().name("assistant").model(model), Map.of());
-    try (var backend = LocalBackend.open(directory);
-            var runtime = DurableRuntime.builder().backend(backend)
-                    .harness("assistant", "v1", adapter).build()) {
-        var key = new SessionKey("demo", "workspace-review");
-        var session = runtime.createSession(key, "assistant");
-        try (var events = session.subscribeEvents(
-                EventStreamOptions.builder().fromSnapshot().build(),
-                event -> {
-                    if (event instanceof SessionStreamEvent.SnapshotReset reset) {
-                        System.out.println("Turns in snapshot: " + reset.snapshot().turns().size());
-                    } else if (event instanceof SessionStreamEvent.Committed committed) {
-                        System.out.println(committed.event().type());
-                    }
-                })) {
-            var turn = session.submit("review-1", "Reply with a short greeting.");
-            runtime.start();
-            var outcome = turn.await(Duration.ofSeconds(60)).toCompletableFuture().join();
-            System.out.println(turn.turnId() + " " + outcome.status());
-        }
+在 `main` 方法中定义 `model`，然后依次执行第 1 至 4 步。
+
+```java
+Model model = new Model() {
+    @Override
+    public String getModelName() {
+        return "offline-quickstart-demo";
+    }
+
+    @Override
+    public Flux<ChatResponse> stream(
+            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+        var reply = TextBlock.builder().text("Durable hello").build();
+        return Flux.just(ChatResponse.builder().content(List.of(reply)).build());
+    }
+};
+```
+
+</Accordion>
+
+## 1. 创建 Agent 并启动 Runtime
+
+应用启动时，向 `AgentScopeAdapter.forHarness` 传入一个工厂，每次调用都返回新的 `HarnessAgent.Builder`。这里的 `model` 可以是上面的离线模型，也可以是应用已有的模型。
+
+```java
+var dataDir = Path.of("durable-quickstart-data").toAbsolutePath();
+var backend = LocalBackend.open(dataDir);
+var adapter = AgentScopeAdapter.forHarness(
+        binding -> HarnessAgent.builder()
+                .name("quickstart-demo")
+                .workspace(dataDir.resolve("workspace"))
+                .model(model),
+        List.of());
+
+var runtime = DurableRuntime.builder()
+        .backend(backend)
+        .harness("quickstart-demo", "v1", adapter)
+        .build();
+runtime.start();
+```
+
+`harness` 为 Agent 定义指定名称 `quickstart-demo` 和版本 `v1`。调用 `runtime.start()` 后，Runtime 开始领取就绪的任务。
+
+## 2. 创建 Session
+
+用户第一次打开对话时，用命名空间 `demo` 和会话 ID `conversation` 组成 `SessionKey`，再指定由哪个 Agent 处理消息。
+
+```java
+var key = new SessionKey("demo", "conversation");
+var session = runtime.createSession(key, "quickstart-demo");
+```
+
+`createSession` 将会话的主 Thread 绑定到 `quickstart-demo`。用户在这段对话中继续发消息时，沿用同一个 Session。
+
+## 3. 提交请求
+
+用户发送 `hello`。应用为这条消息分配请求 ID `request-1`，调用 `submit`。
+
+```java
+var turn = session.submit("request-1", "hello");
+String turnId = turn.turnId();
+System.out.println("turn=" + turnId);
+```
+
+`submit` 返回时，Durable 已保存请求。记下输出的 `turnId`，重启后用它和 `SessionKey` 找回这次请求。
+
+如果提交回执丢失，在同一 Thread 中用原请求 ID 和相同内容重试，会得到原来的 Turn。用户发送新消息时，使用新的请求 ID。
+
+## 4. 订阅事件，跟踪请求进度
+
+用 `turn.subscribeEvents` 只观察这次请求。默认订阅会先读取该 Turn 仍保留的历史事件，再接收后续事件，因此提交后才订阅也能看到入队记录。
+
+```java
+var subscription = turn.subscribeEvents(EventStreamOptions.defaults(), event -> {
+    if (event instanceof SessionStreamEvent.Committed committed) {
+        System.out.println(committed.event().type());
+    }
+});
+```
+
+一次成功请求的关键事件依次是 `turn.queued`（已入队）、`turn.started`（开始执行）和 `turn.succeeded`（已完成）。关闭订阅只会停止接收事件，不会取消 Turn。
+
+用 `await` 确认最终结果。事件回调异步执行，示例退出时可能还没打印 `turn.succeeded`。看到 `status=SUCCEEDED` 就表示请求已成功完成。
+
+```java
+try (backend; runtime; subscription) {
+    var result = turn.await(Duration.ofSeconds(15)).toCompletableFuture().join();
+    System.out.println("status=" + result.status());
+}
+```
+
+## 5. 重启后恢复同一个 Turn
+
+新进程按第 1 步启动 Runtime，沿用**同一数据目录**、Agent 名称和版本。将第 3 步打印的 Turn ID 作为第一个命令行参数传入。用 `getSession` 和 `getTurn` 找回原请求，无需再次调用 `submit`。
+
+```java
+String savedTurnId = args[0];
+try (backend; runtime) {
+    var key = new SessionKey("demo", "conversation");
+    var session = runtime.getSession(key);
+    var turn = session.getTurn(savedTurnId);
+    var result = turn.await(Duration.ofSeconds(15)).toCompletableFuture().join();
+    System.out.println("turn=" + result.turnId() + " status=" + result.status());
+    if (result.output() != null) {
+        System.out.println(result.output().path("content").path(0).path("text").asText());
     }
 }
 ```
 
-`createSession` 建立带主 Thread 的会话。`submit` 持久受理任务，`start()` 让 Brain 开始调度。订阅先取得快照，再接收新事件。保存 `SessionKey` 和 `turn.turnId()`，下次请求就能查询原任务。等待超时仅结束这次等待。长期运行的服务在启动时装配并启动一个 Runtime，在服务关闭时释放资源。
+按第 4 步等到请求完成后再重启，会看到**相同的 Turn ID** 和离线模型的答复 `Durable hello`。这次读取的是已保存的结果，模型不会再次被调用。
 
-## 排队、插话和取消
+如果进程退出时请求还在排队，新的 Runtime 会接手执行。可以运行下面的脚本验证这一点。其他中断场景见[中断与恢复](/dev/zh/docs/durable/features/interruption-recovery)。
 
-下面是处理后续用户操作的代码。`session` 属于仍在运行的服务，`savedTurnId` 对应已经开始、尚未结束的长任务。离线示例的短回答通常在用户有机会插话前就已完成。
+<Accordion title="运行完整示例，验证重启恢复">
 
-```java
-var active = session.getTurn(savedTurnId);
-var followUp = session.submit("summary-2", "Write a follow-up report.");
-active.steer("scope-2", "Cover only the failing checks.");
-followUp.cancel("cancel-summary-2");
+在 AgentScope Java 仓库根目录运行脚本。
+
+```sh
+bash agentscope-examples/durable/integrated/quickstart/run.sh
 ```
 
-同一 Thread 的第二次 `submit` 会排队。`steer` 在原任务下一次可接收输入的推理边界补充指令。此处取消的是队列中的后续报告；若取消活动任务，还需等待已派发工具结清。操作与完成竞争时，重新读取 `active.status()`。提交回执丢失时用原请求 ID 和原输入重试。[Turn 控制](/dev/zh/docs/durable/core/turn-controls) · [SSE 与断线重连](/dev/zh/docs/durable/core/events)
+脚本第一次只提交请求就退出，第二次启动 Runtime 处理排队的请求，第三次读取已保存的答复 `Durable hello`。三次输出的 `turn` 相同，`modelInvocations` 依次为 `0`、`1`、`0`。
+
+</Accordion>
+
+[在 GitHub 查看完整示例](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/integrated/quickstart)

@@ -27,9 +27,12 @@ import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.List;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 class WorkspaceProjectionApplierTest {
@@ -41,6 +44,105 @@ class WorkspaceProjectionApplierTest {
         WorkspaceSpec spec = new WorkspaceSpec();
         spec.getEntries().clear();
         assertNull(WorkspaceProjectionApplier.build(spec));
+    }
+
+    @Test
+    void build_excludesRuntimeJournalsFromProjectedTrees() throws Exception {
+        Path source = tempDir.resolve("workspace");
+        Path runtime = source.resolve("skills/.agentscope-runtime");
+        Files.createDirectories(runtime);
+        Files.writeString(runtime.resolve("head.json"), "runtime state");
+        Files.writeString(source.resolve("skills/SKILL.md"), "skill");
+
+        var payload =
+                WorkspaceProjectionApplier.build(
+                        projectionOf(source, "skills", "skills/.agentscope-runtime/head.json"));
+        assertEquals(List.of("skills/SKILL.md"), payload.paths());
+    }
+
+    @Test
+    void build_appliesRuntimeExclusionRelativeToTheProjectionSource() throws Exception {
+        Path source = Files.createDirectories(tempDir.resolve(".agentscope-runtime/workspace"));
+        Files.writeString(source.resolve("AGENTS.md"), "workspace template");
+        Path runtime = Files.createDirectory(source.resolve(".agentscope-runtime"));
+        Files.writeString(runtime.resolve("head.json"), "runtime state");
+        assertEquals(
+                List.of("AGENTS.md"),
+                WorkspaceProjectionApplier.build(projectionOf(source, "AGENTS.md", ".")).paths());
+    }
+
+    @Test
+    void build_excludesAProjectionRootInsideTheJournalTree() throws Exception {
+        Path runtime = Files.createDirectories(tempDir.resolve(".agentscope-runtime/agents/agent"));
+        Files.writeString(runtime.resolve("head.json"), "runtime state");
+        assertTrue(WorkspaceProjectionApplier.build(projectionOf(runtime, ".")).paths().isEmpty());
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void build_preservesDepthFirstOrderForEquivalentArchivePaths() throws Exception {
+        Path source = Files.createDirectory(tempDir.resolve("workspace"));
+        Path nested = Files.createDirectories(source.resolve("a/b")).resolve("file.txt");
+        Path literal = Files.createDirectory(source.resolve("a\\b")).resolve("file.txt");
+        Files.writeString(nested, "nested");
+        Files.writeString(literal, "literal");
+        String expected;
+        try (var walk = Files.walk(source)) {
+            var selected = walk.filter(Files::isRegularFile).reduce((first, last) -> last);
+            expected = Files.readString(selected.orElseThrow());
+        }
+        var payload = WorkspaceProjectionApplier.build(projectionOf(source, "."));
+        assertEquals(List.of("a/b/file.txt"), payload.paths());
+        Path destination = Files.createDirectory(tempDir.resolve("projected"));
+        WorkspaceArchiveExtractor.extractTarArchive(
+                destination, new ByteArrayInputStream(payload.tarBytes()));
+        assertEquals(expected, Files.readString(destination.resolve("a/b/file.txt")));
+    }
+
+    @Test
+    void build_skipsPrivateRuntimeDirectoryWithoutOpeningIt() throws Exception {
+        Path runtime = Files.createDirectory(tempDir.resolve(".agentscope-runtime"));
+        assumeTrue(supportsPosix(runtime));
+        Files.writeString(tempDir.resolve("AGENTS.md"), "workspace template");
+        var initial = Files.getPosixFilePermissions(runtime);
+        Files.setPosixFilePermissions(runtime, PosixFilePermissions.fromString("---------"));
+        try {
+            assumeTrue(!Files.isReadable(runtime));
+            assertEquals(
+                    List.of("AGENTS.md"),
+                    WorkspaceProjectionApplier.build(projectionOf(tempDir, ".")).paths());
+        } finally {
+            Files.setPosixFilePermissions(runtime, initial);
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void build_excludesWindowsJunctionToPrivateRuntimeDirectory() throws Exception {
+        Path source = Files.createDirectory(tempDir.resolve("workspace"));
+        Path runtime = Files.createDirectory(tempDir.resolve(".agentscope-runtime"));
+        Files.writeString(runtime.resolve("head.json"), "runtime state");
+        Files.writeString(source.resolve("AGENTS.md"), "workspace template");
+        Path junction = source.resolve("linked-directory");
+        Process create =
+                new ProcessBuilder(
+                                "cmd",
+                                "/c",
+                                "mklink",
+                                "/J",
+                                junction.toString(),
+                                runtime.toString())
+                        .redirectErrorStream(true)
+                        .start();
+        create.getInputStream().readAllBytes();
+        assumeTrue(create.waitFor() == 0 && Files.isDirectory(junction));
+        try {
+            assertEquals(
+                    List.of("AGENTS.md"),
+                    WorkspaceProjectionApplier.build(projectionOf(source, ".")).paths());
+        } finally {
+            Files.delete(junction);
+        }
     }
 
     @Test

@@ -1074,7 +1074,8 @@ class RemoteSubagentAdapterTest {
                     RecoveryBoundary.CHECKPOINT,
                     EventDelivery.COMPLETED,
                     false,
-                    List.of("text"));
+                    List.of("text"),
+                    new Features(true, false));
         }
 
         @Override

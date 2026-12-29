@@ -81,6 +81,8 @@ public class OpenAIMessageConverter {
      * @param msg The message to convert
      * @param hasMediaContent Whether the message contains media (images/audio)
      * @return OpenAIMessage for OpenAI API
+     * @throws IllegalArgumentException if the input contains multiple tool results. Use
+     *     {@link OpenAIChatFormatter#format(List)} to emit one message per result.
      */
     public OpenAIMessage convertToMessage(Msg msg, boolean hasMediaContent) {
         // Check if SYSTEM message contains tool result - treat as TOOL role
@@ -461,7 +463,13 @@ public class OpenAIMessageConverter {
      * @return OpenAIMessage
      */
     private OpenAIMessage convertToolMessage(Msg msg) {
-        ToolResultBlock result = msg.getFirstContentBlock(ToolResultBlock.class);
+        var results = msg.getContentBlocks(ToolResultBlock.class);
+        if (results.size() > 1) {
+            throw new IllegalArgumentException(
+                    "Multiple tool results require OpenAIChatFormatter.format(List) to preserve"
+                            + " every tool_call_id");
+        }
+        ToolResultBlock result = results.isEmpty() ? null : results.get(0);
         String toolCallId =
                 result != null && result.getId() != null
                         ? result.getId()

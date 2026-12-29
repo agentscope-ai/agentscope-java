@@ -210,6 +210,9 @@ common envelope; consult `userRequest` and the operation-specific definitions in
 | `listSessions` | `namespace, cursor, limit`; returns SessionPage |
 | `createThread` | `session, threadId, definition`; returns ThreadView with pinned versions |
 | `getThread / closeThread` | `session, threadId`; returns ThreadView |
+| `getThreadState` | `session, threadId, name` returns the value, schema version and revision of a Thread-owned state key, or null before its first write |
+| `getUsage` | `session` with optional nested `threadId`, `turnId` and `runId` returns observed calls, provider attempts and token counts by model and purpose, plus independent tool reports |
+| `getTaskGraph` | `session, threadId, turnId` returns the Turn's blockers, Runs, Steps, model calls, tool ownership, applications and delegation links at one snapshot |
 | `listThreads` | `session, cursor, limit`; returns ThreadPage |
 | `submit` | `session, threadId, requestId, input`; returns TurnReceipt |
 | `getTurn / listTurns` | Thread scope plus `turnId` or `cursor, limit`; returns TurnView or TurnPage |
@@ -218,9 +221,10 @@ common envelope; consult `userRequest` and the operation-specific definitions in
 | `getStep / listSteps` | Thread/Turn/Run scope plus `stepId` or pagination; returns StepView or StepPage |
 | `getModelCall / listModelCalls` | Thread/Turn/Run scope plus `modelCallId` or nullable `stepId, cursor, limit`; returns model-call diagnostics |
 | `control` | `session, threadId, command`; returns a CommandReceipt |
-| `interactions` | `session, threadId, turnId`; returns pending interactions |
+| `interactions` | `session, threadId, turnId` and optional `answerableOnly`. Returns pending interactions or only requests open to a manual reply when true |
 | `snapshot / events` | `session` and optional `filter`; events also takes `cursor, limit` |
 | `checkpoints` | `session, threadId, after, limit`; lists checkpoint metadata |
+| `checkpointHistory` | `session, threadId, after, limit`. Returns metadata, settlement, and eligibility on this host |
 | `restore` | `session, threadId, position, expectedPosition, requestId`; returns CommitReceipt |
 | `fork` | `session, threadId, position, target, requestId`; returns the target ThreadView |
 | `forkSession` | `session, threadId, position, target (SessionKey), requestId`; atomically creates the destination and returns its SessionView |
@@ -236,6 +240,15 @@ request does not prove that a dispatched side effect stopped. Pause preserves
 in-flight Hands work and durable results; resume checks the original waiting
 conditions again. See the [public interaction contract](public-interaction-contract.en.md)
 for state preconditions and race semantics.
+
+A reply awaiting application stays pending. The answerable view excludes that
+request until the reply is withdrawn and never includes automatic work. The
+Backend rechecks availability when a client submits a reply.
+
+Checkpoint history uses the same exclusive position cursor as `checkpoints`.
+The Backend reads the seal and checks the binding and delegation policy. The
+public host also checks for a registered restorer. A `CANDIDATE` still needs
+native validation. A terminal commit can seal the last position in place.
 
 Restore and fork require valid, settled checkpoints and compatible bindings.
 Fork inherits the source binding and stays within the same namespace. A
@@ -261,12 +274,15 @@ private state and execution authority and must not be exposed as public user RPC
 | `pendingInputs` | Reads lease controls and unapplied user input signals in one snapshot |
 | `prepareRun / run / runs / step / steps` | Prepare native invocations and read invocation history |
 | `modelCall / modelCalls` | Read model-call provenance and usage |
+| `taskGraph` | Read the current Turn graph, including dependencies and blockers, at one revision. |
+| `threadState` | Read a versioned business value by Thread and key. |
+| `usage` | Read scoped model totals and breakdowns. Set `includeTools` to include reported tool usage. |
 | `frame / journal` | Read private recovery state under a lease |
 | `commit / receipt / recordFailure` | Atomically commit progress, resolve commit receipts, and record recovery failures |
 | `execution / beginDispatch / acceptResult / acceptExecutionEvent` | Read persisted intent, fence dispatch, and accept execution results/events |
 | `delegate / delegation / cancelDelegation` | Atomically admit child work, retain its mapping, and persist cancellation |
 | `snapshot / events / pruneEvents` | Read public projections and replay, or prune retained events |
-| `checkpoints / checkpoint / checkpointJournal / checkpointResources / restore` | Inspect and restore retained recovery boundaries |
+| `checkpoints / checkpointHistory / checkpoint / checkpointJournal / checkpointResources / restore` | Inspect and restore retained recovery boundaries |
 | `resource` | Resolve recovery resources under fenced access |
 | `putObject / readObject / invokeObject` | Transfer private objects and invoke referenced request envelopes |
 
@@ -283,6 +299,16 @@ local-host durable storage; PostgreSQL supports shared storage across hosts.
 `HttpSessionBackend` forwards the server's guarantees. Custom RecordStores must
 declare persistence and sharing explicitly.
 
+A Harness advertises `features.supplementalInputs` and `features.modelAccounting`.
+Execution hosts pass those flags with `claim`. The Backend pins them when it
+activates the Turn, so an API-only host can reject unsupported steering, injection
+and queue conversion before writing input. The five-argument Java capabilities
+constructor defaults both flags to false. Custom adapters must opt in only if they
+consume those inputs or enforce model budgets and record calls respectively.
+A host lacking model accounting rejects Turn model limits before execution and
+marks usage totals incomplete. Upgrade the Backend before sending claims with
+these fields. Legacy claims carry no feature declaration.
+
 ## Commits and recovery
 
 A Backend commit carries `commitId`, `expectedRevision`, structured Run/Step
@@ -298,6 +324,15 @@ An active invocation requires an application position; host settlement outside
 an invocation uses null. Result acceptance and native application are separate
 facts, and application may occur in a later Run.
 
+A recoverable Agent tool stores its private continuation in `Frame.toolPhases`,
+keyed by the original call ID. Optional `Commit.changes` associates local tool
+decisions with revision-checked Thread state writes. A stage can consume a signal
+or apply a terminal child executor result in the same transaction. The child
+intent carries `parentCallId`. Its application outside a native Run can use the
+parent's committed tool checkpoint as recovery evidence. Tool phase updates
+publish the phase and wait condition. The `x.state.changed` notification publishes
+only the state key, schema version and revision.
+
 A non-null checkpoint is bound by `Frame.checkpointMetadata` to schema version
 `1`, Harness, definition version, state version, a decimal-string position, and
 its canonical digest. The position advances only when native state changes.
@@ -309,7 +344,7 @@ AgentScope declares `TOOL_BOUNDARY` recovery and `DELTA` event delivery.
 Recovery operates on native journal boundaries, not on a serialized Java stack.
 Private Frames and native checkpoints never appear in public snapshots.
 
-The current Java transactional Session layout is format **27**. The Model Worker
+The current Java transactional Session layout is format **30**. The Model Worker
 ledger uses format **1**. These are internal storage formats distinct from the
 `durable.v1` wire version. A Model Worker publishes its terminal outcome and the
 complete result locator in the same commit as the Thread ready condition.
