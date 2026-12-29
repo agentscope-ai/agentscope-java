@@ -47,6 +47,7 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ModelCallInput;
+import io.agentscope.core.middleware.ModelRequestPreparer;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
@@ -58,19 +59,29 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.context.ContextBudgetExceededException;
+import io.agentscope.harness.agent.context.ContextPolicy;
+import io.agentscope.harness.agent.context.ContextSelectionPolicy;
+import io.agentscope.harness.agent.context.ContextSources;
+import io.agentscope.harness.agent.context.HarnessContextBuilder;
+import io.agentscope.harness.agent.context.LearnedContextWindows;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.memory.compaction.ConversationCompactionStrategy;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -1479,6 +1490,543 @@ class CompactionMiddlewareTest {
         } finally {
             recorder.close();
         }
+    }
+
+    /**
+     * Verifies that dynamic compaction trigger budgets are derived from the primary reasoning
+     * model's context window while summarization itself runs on the dedicated compaction model.
+     */
+    @Test
+    void onReasoningUsesPrimaryModelContextWindowWhileSummarizingWithDedicatedCompactionModel() {
+        Model primaryModel = fixedWindowModel("primary-small-window", 2_000);
+        ChatModelBase dedicatedCompactionModel =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "dedicated-large-window";
+                    }
+
+                    @Override
+                    public int getContextWindowSize() {
+                        return 1_000_000;
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("dedicated-summary")
+                                                                .build()))
+                                        .finishReason("stop")
+                                        .build());
+                    }
+                };
+
+        ReActAgent agent = agent();
+        when(agent.getModel(any(RuntimeContext.class))).thenReturn(primaryModel);
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .triggerMessages(0)
+                        .triggerTokens(0)
+                        .reserved(1_500)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .flushBeforeCompact(false)
+                        .truncateArgs(null)
+                        .prune(null)
+                        .model(dedicatedCompactionModel)
+                        .build();
+        CompactionMiddleware middleware =
+                new CompactionMiddleware(null, dedicatedCompactionModel, config);
+
+        List<Msg> downstream = new ArrayList<>();
+        StepVerifier.create(
+                        middleware.onReasoning(
+                                agent,
+                                context("user", "primary-window-session"),
+                                input("previous context" + PAD.repeat(2), "latest request"),
+                                next -> {
+                                    downstream.addAll(next.messages());
+                                    return Flux.empty();
+                                }))
+                .verifyComplete();
+
+        String rendered =
+                downstream.stream().map(Msg::getTextContent).collect(Collectors.joining(" "));
+        assertTrue(
+                rendered.contains("dedicated-summary"),
+                () -> "expected dedicated compaction model summary: " + rendered);
+    }
+
+    /**
+     * Verifies that overflow recovery preserves custom summary prompt and dedicated compaction
+     * model from {@link CompactionConfig}.
+     */
+    @Test
+    void overflowRecoveryPreservesCustomSummaryPromptAndDedicatedCompactionModel() {
+        AtomicInteger primaryCalls = new AtomicInteger();
+        List<List<Msg>> dedicatedInputs = new ArrayList<>();
+        ChatModelBase primaryModel =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "primary-overflow";
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (primaryCalls.getAndIncrement() == 0) {
+                            return Flux.error(new IllegalStateException("context_length_exceeded"));
+                        }
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("recovered-answer")
+                                                                .build()))
+                                        .finishReason("stop")
+                                        .build());
+                    }
+                };
+        ChatModelBase dedicatedCompactionModel =
+                new ChatModelBase() {
+                    @Override
+                    public String getModelName() {
+                        return "dedicated-recovery-compactor";
+                    }
+
+                    @Override
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        dedicatedInputs.add(List.copyOf(messages));
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text("recovered-summary")
+                                                                .build()))
+                                        .finishReason("stop")
+                                        .build());
+                    }
+                };
+
+        CompactionConfig config =
+                CompactionConfig.builder()
+                        .triggerMessages(0)
+                        .triggerTokens(Integer.MAX_VALUE)
+                        .keepMessages(1)
+                        .keepTokens(0)
+                        .summaryPrompt("CUSTOM_RECOVERY_PROMPT:\n{messages}")
+                        .flushBeforeCompact(false)
+                        .truncateArgs(null)
+                        .prune(null)
+                        .model(dedicatedCompactionModel)
+                        .build();
+        CompactionMiddleware middleware = new CompactionMiddleware(null, null, config);
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("overflow-config-preservation")
+                        .model(primaryModel)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .middleware(middleware.overflowRecovery())
+                        .build();
+
+        var ctx = context("user", "overflow-config-session");
+        var run =
+                agent.prepareCall(
+                        List.of(userMessage("old context" + PAD), userMessage("latest request")),
+                        ctx);
+
+        assertEquals(
+                "recovered-answer",
+                run.stream().blockLast(Duration.ofSeconds(10)).getTextContent());
+        assertEquals(2, primaryCalls.get());
+        assertEquals(1, dedicatedInputs.size());
+        assertTrue(
+                dedicatedInputs
+                        .get(0)
+                        .get(0)
+                        .getTextContent()
+                        .startsWith("CUSTOM_RECOVERY_PROMPT:"),
+                () -> "expected custom recovery prompt: " + dedicatedInputs.get(0));
+    }
+
+    /**
+     * Regression test for R1: overflow recovery derives the strategy budget from the overflowing
+     * model's effective input allowance rather than {@link CompactionConfig#FALLBACK_TRIGGER_TOKENS}.
+     */
+    @Test
+    void overflowRecoveryDerivesStrategyBudgetFromOverflowingModelInputAllowance() {
+        Model primaryModel = fixedWindowModel("primary-8k", 8_192);
+        List<Msg> original = recoveryConversationFixture();
+        AgentState state = AgentState.builder().context(original).build();
+        RuntimeContext ctx = RuntimeContext.builder().agentState(state).build();
+        AtomicInteger recordedBudget = new AtomicInteger(-1);
+        CompactionConfig config =
+                recoveryStrategyConfig(
+                        request -> {
+                            recordedBudget.set(request.tokenBudget());
+                            if (request.messages().get(0).getTextContent().length()
+                                    <= request.tokenBudget()) {
+                                return Mono.just(Optional.of(request.messages()));
+                            }
+                            return Mono.just(
+                                    Optional.of(
+                                            List.of(
+                                                    userMessage("short summary"),
+                                                    request.messages()
+                                                            .get(request.messages().size() - 1))));
+                        });
+        CompactionMiddleware middleware = new CompactionMiddleware(null, null, config);
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(ContextPolicy.defaults(), middleware, null);
+        ReActAgent agent = agent();
+        when(agent.getModel(any(RuntimeContext.class))).thenReturn(primaryModel);
+        when(agent.getModelRequestPreparer()).thenReturn(builder);
+
+        AtomicInteger providerCalls = new AtomicInteger();
+        AtomicReference<List<Msg>> acceptedMessages = new AtomicReference<>();
+        StepVerifier.create(
+                        middleware
+                                .overflowRecovery()
+                                .onReasoning(
+                                        agent,
+                                        ctx,
+                                        new ReasoningInput(original, List.of(), null),
+                                        ri ->
+                                                builder.prepare(
+                                                                agent,
+                                                                ctx,
+                                                                new ModelCallInput(
+                                                                        ri.messages(),
+                                                                        ri.tools(),
+                                                                        ri.options(),
+                                                                        primaryModel),
+                                                                "call-" + providerCalls.get(),
+                                                                ModelRequestPreparer.Purpose
+                                                                        .REASONING)
+                                                        .flatMapMany(
+                                                                prepared -> {
+                                                                    providerCalls.incrementAndGet();
+                                                                    if (prepared.messages().stream()
+                                                                            .anyMatch(
+                                                                                    m ->
+                                                                                            m.getTextContent()
+                                                                                                            .length()
+                                                                                                    > 8_192)) {
+                                                                        return Flux.error(
+                                                                                new IllegalStateException(
+                                                                                        "context_length_exceeded"));
+                                                                    }
+                                                                    acceptedMessages.set(
+                                                                            prepared.messages());
+                                                                    return Flux.empty();
+                                                                })))
+                .verifyComplete();
+
+        long expectedBudget =
+                HarnessContextBuilder.effectiveInputLimit(
+                        ContextPolicy.defaults(),
+                        null,
+                        new ModelCallInput(List.of(), List.of(), null, primaryModel));
+        assertEquals((int) expectedBudget, recordedBudget.get());
+        assertEquals(2, providerCalls.get());
+        assertNotNull(acceptedMessages.get());
+        assertTrue(
+                acceptedMessages.get().stream()
+                        .anyMatch(m -> "short summary".equals(m.getTextContent())));
+        assertTrue(
+                acceptedMessages.get().stream().anyMatch(m -> "latest".equals(m.getTextContent())));
+        assertEquals(2, state.getContext().size());
+        assertEquals("short summary", state.getContext().get(0).getTextContent());
+        assertEquals("latest", state.getContext().get(1).getTextContent());
+    }
+
+    /**
+     * Regression test for R1 with an undeclared model window: overflow recovery learns the limit
+     * from the provider error before computing the strategy's token budget.
+     */
+    @Test
+    void overflowRecoveryDerivesStrategyBudgetFromLearnedWindow() {
+        Model primaryModel = fixedWindowModel("undeclared-learned-8k", 0);
+        LearnedContextWindows learnedWindows = new LearnedContextWindows();
+        List<Msg> original = recoveryConversationFixture();
+        AgentState state = AgentState.builder().context(original).build();
+        RuntimeContext ctx = RuntimeContext.builder().agentState(state).build();
+        AtomicInteger recordedBudget = new AtomicInteger(-1);
+        CompactionConfig config =
+                recoveryStrategyConfig(
+                        request -> {
+                            recordedBudget.set(request.tokenBudget());
+                            if (request.messages().get(0).getTextContent().length()
+                                    <= request.tokenBudget()) {
+                                return Mono.just(Optional.of(request.messages()));
+                            }
+                            return Mono.just(
+                                    Optional.of(
+                                            List.of(
+                                                    userMessage("short summary"),
+                                                    request.messages()
+                                                            .get(request.messages().size() - 1))));
+                        });
+        CompactionMiddleware middleware =
+                new CompactionMiddleware(null, null, config, learnedWindows);
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(
+                        ContextPolicy.defaults(),
+                        middleware,
+                        null,
+                        ContextSources.empty(),
+                        ContextSelectionPolicy.defaults(),
+                        learnedWindows);
+        ReActAgent agent = agent();
+        when(agent.getModel(any(RuntimeContext.class))).thenReturn(primaryModel);
+        when(agent.getModelRequestPreparer()).thenReturn(builder);
+
+        AtomicInteger providerCalls = new AtomicInteger();
+        StepVerifier.create(
+                        middleware
+                                .overflowRecovery()
+                                .onReasoning(
+                                        agent,
+                                        ctx,
+                                        new ReasoningInput(original, List.of(), null),
+                                        ri ->
+                                                builder.prepare(
+                                                                agent,
+                                                                ctx,
+                                                                new ModelCallInput(
+                                                                        ri.messages(),
+                                                                        ri.tools(),
+                                                                        ri.options(),
+                                                                        primaryModel),
+                                                                "call-" + providerCalls.get(),
+                                                                ModelRequestPreparer.Purpose
+                                                                        .REASONING)
+                                                        .flatMapMany(
+                                                                prepared -> {
+                                                                    providerCalls.incrementAndGet();
+                                                                    if (prepared.messages().stream()
+                                                                            .anyMatch(
+                                                                                    m ->
+                                                                                            m.getTextContent()
+                                                                                                            .length()
+                                                                                                    > 8_192)) {
+                                                                        return Flux.error(
+                                                                                new IllegalStateException(
+                                                                                        "context_length_exceeded:"
+                                                                                            + " maximum"
+                                                                                            + " context"
+                                                                                            + " length"
+                                                                                            + " is 8192"
+                                                                                            + " tokens"));
+                                                                    }
+                                                                    return Flux.empty();
+                                                                })))
+                .verifyComplete();
+
+        long expectedBudget =
+                HarnessContextBuilder.effectiveInputLimit(
+                        ContextPolicy.defaults(),
+                        learnedWindows,
+                        new ModelCallInput(List.of(), List.of(), null, primaryModel));
+        assertEquals(8_192, learnedWindows.effectiveWindow(primaryModel));
+        assertEquals((int) expectedBudget, recordedBudget.get());
+        assertEquals(2, providerCalls.get());
+        assertEquals("latest", state.getContext().get(1).getTextContent());
+    }
+
+    /**
+     * Regression test for R2: a strategy candidate with broken tool-call pairs is rejected before
+     * mutating session history or invoking the provider retry.
+     */
+    @Test
+    void overflowRecoveryRejectsInvalidToolPairStrategyCandidateWithoutOverwritingHistory() {
+        Model primaryModel = fixedWindowModel("primary-8k-invalid-pairs", 8_192);
+        List<Msg> original = recoveryConversationFixture();
+        AgentState state = AgentState.builder().context(original).build();
+        RuntimeContext ctx = RuntimeContext.builder().agentState(state).build();
+        CompactionConfig config =
+                recoveryStrategyConfig(
+                        request -> Mono.just(Optional.of(request.messages().subList(2, 4))));
+        CompactionMiddleware middleware = new CompactionMiddleware(null, null, config);
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(ContextPolicy.defaults(), middleware, null);
+        ReActAgent agent = agent();
+        when(agent.getModel(any(RuntimeContext.class))).thenReturn(primaryModel);
+        when(agent.getModelRequestPreparer()).thenReturn(builder);
+
+        AtomicInteger providerCalls = new AtomicInteger();
+        StepVerifier.create(
+                        middleware
+                                .overflowRecovery()
+                                .onReasoning(
+                                        agent,
+                                        ctx,
+                                        new ReasoningInput(original, List.of(), null),
+                                        ri ->
+                                                builder.prepare(
+                                                                agent,
+                                                                ctx,
+                                                                new ModelCallInput(
+                                                                        ri.messages(),
+                                                                        ri.tools(),
+                                                                        ri.options(),
+                                                                        primaryModel),
+                                                                "call-" + providerCalls.get(),
+                                                                ModelRequestPreparer.Purpose
+                                                                        .REASONING)
+                                                        .flatMapMany(
+                                                                prepared -> {
+                                                                    providerCalls.incrementAndGet();
+                                                                    if (prepared.messages().stream()
+                                                                            .anyMatch(
+                                                                                    m ->
+                                                                                            m.getTextContent()
+                                                                                                            .length()
+                                                                                                    > 8_192)) {
+                                                                        return Flux.error(
+                                                                                new IllegalStateException(
+                                                                                        "context_length_exceeded"));
+                                                                    }
+                                                                    return Flux.empty();
+                                                                })))
+                .expectErrorSatisfies(
+                        error -> {
+                            assertTrue(error instanceof IllegalArgumentException);
+                            assertTrue(
+                                    error.getMessage()
+                                            .contains("Tool result without matching call: 1"),
+                                    () -> "unexpected error: " + error.getMessage());
+                        })
+                .verify();
+
+        assertEquals(1, providerCalls.get());
+        assertEquals(original, state.getContext());
+    }
+
+    /**
+     * Regression test for R2: a strategy candidate that still exceeds the model's input allowance
+     * is rejected before mutating session history or invoking the provider retry.
+     */
+    @Test
+    void overflowRecoveryRejectsOverBudgetStrategyCandidateWithoutOverwritingHistory() {
+        Model primaryModel = fixedWindowModel("primary-8k-over-budget", 8_192);
+        List<Msg> original = recoveryConversationFixture();
+        AgentState state = AgentState.builder().context(original).build();
+        RuntimeContext ctx = RuntimeContext.builder().agentState(state).build();
+        CompactionConfig config =
+                recoveryStrategyConfig(
+                        request ->
+                                Mono.just(
+                                        Optional.of(
+                                                List.of(
+                                                        userMessage("x".repeat(20_000)),
+                                                        request.messages().get(3)))));
+        CompactionMiddleware middleware = new CompactionMiddleware(null, null, config);
+        HarnessContextBuilder builder =
+                new HarnessContextBuilder(ContextPolicy.defaults(), middleware, null);
+        ReActAgent agent = agent();
+        when(agent.getModel(any(RuntimeContext.class))).thenReturn(primaryModel);
+        when(agent.getModelRequestPreparer()).thenReturn(builder);
+
+        AtomicInteger providerCalls = new AtomicInteger();
+        StepVerifier.create(
+                        middleware
+                                .overflowRecovery()
+                                .onReasoning(
+                                        agent,
+                                        ctx,
+                                        new ReasoningInput(original, List.of(), null),
+                                        ri ->
+                                                builder.prepare(
+                                                                agent,
+                                                                ctx,
+                                                                new ModelCallInput(
+                                                                        ri.messages(),
+                                                                        ri.tools(),
+                                                                        ri.options(),
+                                                                        primaryModel),
+                                                                "call-" + providerCalls.get(),
+                                                                ModelRequestPreparer.Purpose
+                                                                        .REASONING)
+                                                        .flatMapMany(
+                                                                prepared -> {
+                                                                    providerCalls.incrementAndGet();
+                                                                    if (prepared.messages().stream()
+                                                                            .anyMatch(
+                                                                                    m ->
+                                                                                            m.getTextContent()
+                                                                                                            .length()
+                                                                                                    > 8_192)) {
+                                                                        return Flux.error(
+                                                                                new IllegalStateException(
+                                                                                        "context_length_exceeded"));
+                                                                    }
+                                                                    return Flux.empty();
+                                                                })))
+                .expectError(ContextBudgetExceededException.class)
+                .verify();
+
+        assertEquals(1, providerCalls.get());
+        assertEquals(original, state.getContext());
+    }
+
+    private static List<Msg> recoveryConversationFixture() {
+        return List.of(
+                Msg.builder().role(MsgRole.USER).textContent("上下文".repeat(3000)).build(),
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                ToolUseBlock.builder()
+                                        .id("1")
+                                        .name("lookup")
+                                        .input(Map.of())
+                                        .content("{}")
+                                        .build())
+                        .build(),
+                toolResultMessage("1", "lookup", "ok"),
+                Msg.builder().role(MsgRole.USER).textContent("latest").build());
+    }
+
+    private static CompactionConfig recoveryStrategyConfig(
+            ConversationCompactionStrategy strategy) {
+        return CompactionConfig.builder()
+                .triggerMessages(0)
+                .triggerTokens(0)
+                .keepMessages(1)
+                .keepTokens(0)
+                .flushBeforeCompact(false)
+                .strategy(strategy)
+                .build();
+    }
+
+    private static Model fixedWindowModel(String name, int contextWindowSize) {
+        return new ChatModelBase() {
+            @Override
+            public String getModelName() {
+                return name;
+            }
+
+            @Override
+            public int getContextWindowSize() {
+                return contextWindowSize;
+            }
+
+            @Override
+            protected Flux<ChatResponse> doStream(
+                    List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                return Flux.error(
+                        new AssertionError("primary model must not perform summarization"));
+            }
+        };
     }
 
     static final class PruneDeclarationTools {

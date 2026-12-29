@@ -39,6 +39,9 @@ import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonException;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.context.ContextPolicy;
+import io.agentscope.harness.agent.context.ContextTokenEstimator;
+import io.agentscope.harness.agent.context.HarnessContextBuilder;
 import io.agentscope.harness.agent.context.LearnedContextWindows;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.journal.WorkspaceThreadJournalStore;
@@ -205,13 +208,13 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
             RuntimeContext ctx,
             ReasoningInput input,
             Function<ReasoningInput, Flux<AgentEvent>> next) {
-        Model executionModel = effectiveModel(agent, ctx);
-        int budget = config.standaloneBudget(windowOf(executionModel));
+        Model primaryModel = executionModel(agent, ctx);
+        int budget = config.standaloneBudget(windowOf(primaryModel));
         return prepare(
                         agent,
                         ctx,
                         new ModelCallInput(
-                                input.messages(), input.tools(), input.options(), executionModel),
+                                input.messages(), input.tools(), input.options(), primaryModel),
                         budget)
                 .flatMapMany(
                         prepared ->
@@ -223,21 +226,45 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     }
 
     /**
-     * Resolves the model that will actually process this conversation, so the trigger budget is
-     * derived from the effective model's context window: a dedicated {@link
-     * CompactionConfig#getModel()} when configured, else the executing {@link ReActAgent}'s
-     * per-call model (the {@link RuntimeContext} model id when set, else the build-time
-     * instance or string reference — {@link ReActAgent#getModel(RuntimeContext)} handles both).
-     * Wiring guarantees one of the two exists.
+     * Resolves the model that executes this reasoning step, so trigger budgets follow the primary
+     * model's context window rather than any dedicated summarization model.
      */
-    private Model effectiveModel(Agent agent, RuntimeContext ctx) {
+    private Model executionModel(Agent agent, RuntimeContext ctx) {
+        if (agent instanceof ReActAgent react) {
+            Model primary = react.getModel(ctx);
+            if (primary != null) {
+                return primary;
+            }
+        }
+        return resolvedCompactionModel();
+    }
+
+    /** Returns the explicit compaction model, falling back to {@link CompactionConfig#getModel()}. */
+    private Model resolvedCompactionModel() {
         if (model != null) {
             return model;
         }
-        if (agent instanceof ReActAgent react) {
-            return react.getModel(ctx);
+        return config != null ? config.getModel() : null;
+    }
+
+    /** Resolves the active {@link ContextPolicy} from the agent's context builder when wired. */
+    private static ContextPolicy recoveryPolicy(ReActAgent react) {
+        return react.getModelRequestPreparer() instanceof HarnessContextBuilder builder
+                ? builder.policy()
+                : ContextPolicy.defaults();
+    }
+
+    /**
+     * Resolves the {@link LearnedContextWindows} registry shared with the agent's context builder
+     * when this middleware was constructed without one explicitly.
+     */
+    private LearnedContextWindows effectiveLearnedWindows(ReActAgent react) {
+        if (learnedWindows != null) {
+            return learnedWindows;
         }
-        return null;
+        return react.getModelRequestPreparer() instanceof HarnessContextBuilder builder
+                ? builder.learnedWindows()
+                : null;
     }
 
     /** Declared window when available, else one learned from a previous overflow. */
@@ -250,12 +277,13 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
     }
 
     /** Learning must never turn a recoverable overflow into a different failure. */
-    private void learnOverflowWindow(Model overflowed, Throwable error) {
-        if (learnedWindows == null || overflowed == null) {
+    private void learnOverflowWindow(
+            LearnedContextWindows windows, Model overflowed, Throwable error) {
+        if (windows == null || overflowed == null) {
             return;
         }
         try {
-            learnedWindows.recordOverflow(overflowed, error);
+            windows.recordOverflow(overflowed, error);
         } catch (RuntimeException e) {
             log.debug("Could not learn the context window from the overflow error", e);
         }
@@ -289,7 +317,10 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                     // Per-call resolution (ctx-aware) so a string-reference agent
                                     // works here too.
                                     Model overflowed = react.getModel(ctx);
-                                    learnOverflowWindow(overflowed, error);
+                                    ContextPolicy policy = recoveryPolicy(react);
+                                    LearnedContextWindows effectiveLearned =
+                                            effectiveLearnedWindows(react);
+                                    learnOverflowWindow(effectiveLearned, overflowed, error);
                                     AgentState state = RuntimeContext.resolveAgentState(ctx, agent);
                                     if (state == null || state.getContext().isEmpty())
                                         return Flux.error(error);
@@ -309,43 +340,74 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                                                                                             before)))
                                             .forEach(retryMessages::add);
                                     retryMessages.addAll(before);
+                                    ModelCallInput retryInput =
+                                            new ModelCallInput(
+                                                    retryMessages,
+                                                    input.tools(),
+                                                    input.options(),
+                                                    // Per-call resolution (ctx-aware) so a
+                                                    // string-reference agent works here
+                                                    // too.
+                                                    overflowed);
+                                    int recoveryBudget =
+                                            HarnessContextBuilder.conversationBudget(
+                                                    policy, effectiveLearned, retryInput, before);
                                     var forced =
                                             new CompactionMiddleware(
                                                     workspaceManager,
-                                                    model,
-                                                    CompactionConfig.builder()
-                                                            .triggerMessages(1)
-                                                            .keepMessages(recoveryTailSize(before))
-                                                            .keepTokens(0)
-                                                            .maxImages(config.getMaxImages())
-                                                            .flushBeforeCompact(
-                                                                    config.isFlushBeforeCompact())
-                                                            .build(),
-                                                    learnedWindows,
+                                                    resolvedCompactionModel(),
+                                                    config.withOverflowRecovery(
+                                                            recoveryTailSize(before)),
+                                                    effectiveLearned,
                                                     memoryEnabled,
                                                     flushPrompt,
                                                     filesystem,
                                                     recoveryJournal,
                                                     journalAgentId);
+                                    ToLongFunction<List<Msg>> baseConversationCounter =
+                                            messages ->
+                                                    policy.estimator()
+                                                            .estimateMessages(
+                                                                    new ModelCallInput(
+                                                                            messages,
+                                                                            List.of(),
+                                                                            input.options(),
+                                                                            overflowed));
+                                    ToLongFunction<Msg> toolResultCounter =
+                                            message ->
+                                                    baseConversationCounter.applyAsLong(
+                                                            List.of(message));
+                                    ToLongFunction<List<Msg>> conversationCounter =
+                                            policy.estimator()
+                                                            == ContextTokenEstimator.approximate()
+                                                    ? ConversationCompactor.withTailLowerBound(
+                                                            baseConversationCounter,
+                                                            toolResultCounter,
+                                                            0)
+                                                    : baseConversationCounter;
                                     return forced.prepareCandidate(
                                                     agent,
                                                     ctx,
-                                                    new ModelCallInput(
-                                                            retryMessages,
-                                                            input.tools(),
-                                                            input.options(),
-                                                            // Per-call resolution (ctx-aware) so a
-                                                            // string-reference agent works here
-                                                            // too.
-                                                            overflowed),
-                                                    CompactionConfig.FALLBACK_TRIGGER_TOKENS,
-                                                    before)
+                                                    retryInput,
+                                                    recoveryBudget,
+                                                    before,
+                                                    conversationCounter,
+                                                    toolResultCounter)
                                             .flatMapMany(
                                                     candidate -> {
                                                         if (candidate.history().equals(before)
                                                                 || !state.getContext()
                                                                         .equals(before))
                                                             return Flux.error(error);
+                                                        try {
+                                                            HarnessContextBuilder.validateCandidate(
+                                                                    policy,
+                                                                    effectiveLearned,
+                                                                    candidate.input(),
+                                                                    candidate.history());
+                                                        } catch (RuntimeException validationError) {
+                                                            return Flux.error(validationError);
+                                                        }
                                                         applyToContext(state, candidate.history());
                                                         // next creates a new model call; the turn,
                                                         // execution and writer stay unchanged.
@@ -498,7 +560,7 @@ public class CompactionMiddleware implements HarnessRuntimeMiddleware {
                     // Dedicated compaction model when configured; otherwise the executing
                     // agent's per-call model (context pin or identity resolution, else its
                     // default), so the summary follows the model serving the conversation.
-                    Model compactModel = model;
+                    Model compactModel = resolvedCompactionModel();
                     if (compactModel == null && agent instanceof ReActAgent react) {
                         compactModel = react.getModel(rc);
                     }

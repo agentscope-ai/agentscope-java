@@ -29,6 +29,7 @@ import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.middleware.ModelRequestPreparer;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.middleware.TaskContextProjection;
+import io.agentscope.core.model.Model;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.util.JsonUtils;
@@ -146,6 +147,10 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
 
     public ContextPolicy policy() {
         return policy;
+    }
+
+    public LearnedContextWindows learnedWindows() {
+        return learnedWindows;
     }
 
     @Override
@@ -761,20 +766,85 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     private long inputLimit(ModelCallInput input, long window) {
-        long output = policy.reservedOutputTokens();
+        return effectiveInputLimit(policy, input, window);
+    }
+
+    /**
+     * Computes the model's effective input token allowance under {@code policy}, consulting any
+     * window learned from earlier provider overflow errors when the model does not declare one.
+     */
+    public static long effectiveInputLimit(
+            ContextPolicy policy, LearnedContextWindows learnedWindows, ModelCallInput input) {
+        Model model = input == null ? null : input.model();
+        long window =
+                model == null
+                        ? 0
+                        : learnedWindows != null
+                                ? learnedWindows.effectiveWindow(model)
+                                : model.getContextWindowSize();
+        return effectiveInputLimit(policy, input, window);
+    }
+
+    private static long effectiveInputLimit(
+            ContextPolicy policy, ModelCallInput input, long window) {
+        ContextPolicy effectivePolicy = policy != null ? policy : ContextPolicy.defaults();
+        long output = effectivePolicy.reservedOutputTokens();
         if (output == 0) output = window > 0 ? Math.min(4096, Math.max(1, window / 8)) : 4096;
-        if (input.options() != null) {
+        if (input != null && input.options() != null) {
             if (input.options().getMaxTokens() != null)
                 output = Math.max(output, input.options().getMaxTokens());
             if (input.options().getMaxCompletionTokens() != null)
                 output = Math.max(output, input.options().getMaxCompletionTokens());
         }
         long safety =
-                policy.safetyMarginTokens() > 0
-                        ? policy.safetyMarginTokens()
+                effectivePolicy.safetyMarginTokens() > 0
+                        ? effectivePolicy.safetyMarginTokens()
                         : window > 0 ? Math.max(1, window / 50) : 1024;
         long limit = window > 0 ? Math.max(0, window - output - safety) : FALLBACK_INPUT_TOKENS;
-        return policy.maxInputTokens() > 0 ? Math.min(limit, policy.maxInputTokens()) : limit;
+        return effectivePolicy.maxInputTokens() > 0
+                ? Math.min(limit, effectivePolicy.maxInputTokens())
+                : limit;
+    }
+
+    /**
+     * Computes the conversation token budget remaining after deducting fixed system inputs, request
+     * projections, and tool schemas from {@link #effectiveInputLimit}.
+     */
+    public static int conversationBudget(
+            ContextPolicy policy,
+            LearnedContextWindows learnedWindows,
+            ModelCallInput input,
+            List<Msg> canonical) {
+        ContextPolicy effectivePolicy = policy != null ? policy : ContextPolicy.defaults();
+        long limit = effectiveInputLimit(effectivePolicy, learnedWindows, input);
+        List<Msg> fixed =
+                input.messages().stream()
+                        .filter(
+                                msg ->
+                                        msg.getRole() == MsgRole.SYSTEM
+                                                || msg.isRequestProjection(canonical))
+                        .toList();
+        long fixedTokens = effectivePolicy.estimator().estimate(copy(input, fixed)).tokens();
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(1, limit - fixedTokens));
+    }
+
+    /**
+     * Validates a candidate request and durable history using the same tool-pair and input-budget
+     * checks as normal request preparation.
+     */
+    public static void validateCandidate(
+            ContextPolicy policy,
+            LearnedContextWindows learnedWindows,
+            ModelCallInput candidateInput,
+            List<Msg> candidateHistory) {
+        ContextPolicy effectivePolicy = policy != null ? policy : ContextPolicy.defaults();
+        validateToolPairs(candidateHistory);
+        validateToolPairs(candidateInput.messages());
+        var estimate = effectivePolicy.estimator().estimate(candidateInput);
+        long finalLimit = effectiveInputLimit(effectivePolicy, learnedWindows, candidateInput);
+        if (estimate.tokens() > finalLimit) {
+            throw new ContextBudgetExceededException(estimate.tokens(), finalLimit);
+        }
     }
 
     /**
@@ -859,7 +929,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     /** Preserve call/result identities; never manufacture results to repair an invalid history. */
-    static void validateToolPairs(List<Msg> messages) {
+    public static void validateToolPairs(List<Msg> messages) {
         Set<String> pending = new HashSet<>();
         for (Msg msg : messages) {
             for (var block : msg.getContent()) {

@@ -379,6 +379,25 @@ public class CompactionConfig {
         return new CompactionConfig(b);
     }
 
+    /**
+     * Derives a forced-compaction configuration for provider overflow recovery while preserving
+     * caller policies such as {@code maxImages}, {@code summaryPrompt}, {@code flushBeforeCompact},
+     * {@code truncateArgsConfig}, {@code pruneConfig}, {@code model}, {@code strategy}, and
+     * {@code compactContextBuffer}.
+     *
+     * <p>Resets {@code triggerRatio} to {@code 1.0} so {@link #resolveForRequestBudget} forwards
+     * the full overflowing-model conversation budget without preemptive ratio scaling.
+     */
+    public CompactionConfig withOverflowRecovery(int recoveryKeepMessages) {
+        Builder b = copy();
+        b.triggerMessages = 1;
+        b.triggerTokens = 0;
+        b.triggerRatio = 1.0;
+        b.keepMessages = Math.max(1, recoveryKeepMessages);
+        b.keepTokens = 0;
+        return new CompactionConfig(b);
+    }
+
     /** Resolves trigger and tail limits against the available conversation budget. */
     public CompactionConfig resolveForConversationBudget(int conversationBudget) {
         return resolveForRequestBudget(conversationBudget, conversationBudget, 0);
