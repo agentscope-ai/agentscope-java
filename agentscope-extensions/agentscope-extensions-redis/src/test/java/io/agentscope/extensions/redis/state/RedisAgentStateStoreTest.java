@@ -17,6 +17,7 @@ package io.agentscope.extensions.redis.state;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -41,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
+import redis.clients.jedis.util.JedisClusterCRC16;
 
 /** Unit tests for {@link RedisAgentStateStore}. */
 @DisplayName("RedisAgentStateStore")
@@ -378,6 +380,35 @@ class RedisAgentStateStoreTest {
         assertEquals("messages", RedisAgentStateKeyLayout.baseKeyFromListTrackKey("messages:list"));
         assertEquals("{__anon__/s1}", v1.slotId());
         assertDoesNotThrow(() -> RedisAgentStateKeyLayout.v0("custom:", "u/{x}", "s/{y}"));
+    }
+
+    @Test
+    @DisplayName("documented V1 cluster layout keeps payload, version and index in one slot")
+    void v1LayoutKeepsScriptKeysInOneClusterSlot() {
+        // Build through the real Builder with the documented Cluster configuration
+        // (default prefix + V1) and capture the keys the adapter actually receives.
+        when(client.evalScript(any(), anyList(), anyList())).thenReturn(1L);
+        RedisAgentStateStore v1Store = newStore(RedisAgentStateStore.KeyLayoutVersion.V1);
+        v1Store.saveIfVersion(
+                "user", "s1", "agent_state", new TestState("v"), AgentStateStore.UNVERSIONED);
+
+        List<String> v1Keys = capturedLuaKeys();
+        assertEquals(3, v1Keys.size());
+        int slot = JedisClusterCRC16.getSlot(v1Keys.get(0));
+        assertEquals(slot, JedisClusterCRC16.getSlot(v1Keys.get(1)));
+        assertEquals(slot, JedisClusterCRC16.getSlot(v1Keys.get(2)));
+
+        // The same session under the default V0 layout is not slot-safe: the payload and
+        // its version key hash to different slots, which is why Cluster requires V1.
+        RedisAgentStateStore v0Store = newStore(RedisAgentStateStore.KeyLayoutVersion.V0);
+        v0Store.saveIfVersion(
+                "user", "s1", "agent_state", new TestState("v"), AgentStateStore.UNVERSIONED);
+
+        ArgumentCaptor<List<String>> keysCaptor = ArgumentCaptor.forClass(List.class);
+        verify(client, times(2)).evalScript(any(), keysCaptor.capture(), anyList());
+        List<String> v0Keys = keysCaptor.getAllValues().get(1);
+        assertNotEquals(
+                JedisClusterCRC16.getSlot(v0Keys.get(0)), JedisClusterCRC16.getSlot(v0Keys.get(1)));
     }
 
     private RedisAgentStateStore newStore(RedisAgentStateStore.KeyLayoutVersion version) {

@@ -53,6 +53,10 @@ import redis.clients.jedis.JedisPool;
  *   <li>Type-safe state serialization using Jackson
  *   <li>Automatic session key tracking
  * </ul>
+ *
+ * <p>This deprecated store always uses the untagged (V0-style) key layout and has no V1 option,
+ * so its multi-key Lua scripts are not safe on Redis Cluster ({@code CROSSSLOT}). For Cluster,
+ * use {@link RedisAgentStateStore} with {@code keyLayoutVersion(KeyLayoutVersion.V1)}.
  */
 @Deprecated
 public class JedisAgentStateStore implements AgentStateStore {

@@ -50,6 +50,7 @@ import redis.clients.jedis.UnifiedJedis;
 UnifiedJedis jedis = new redis.clients.jedis.JedisPooled("localhost", 6379);
 AgentStateStore stateStore = RedisAgentStateStore.builder()
     .jedisClient(jedis)   // UnifiedJedis, JedisCluster, JedisSentineled all work
+    // JedisCluster additionally requires .keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)
     .build();
 ```
 
@@ -64,6 +65,7 @@ RedisClusterClient clusterClient = RedisClusterClient.create(
 
 AgentStateStore stateStore = RedisAgentStateStore.builder()
     .lettuceClusterClient(clusterClient)
+    .keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)
     .build();
 ```
 
@@ -82,7 +84,7 @@ AgentStateStore stateStore = RedisAgentStateStore.builder()
     .build();
 ```
 
-> Redisson also supports `useClusterServers()` / `useSentinelServers()` / `useMasterSlaveServers()`; pass the resulting `RedissonClient` to `redissonClient(...)`.
+> Redisson also supports `useClusterServers()` / `useSentinelServers()` / `useMasterSlaveServers()`; pass the resulting `RedissonClient` to `redissonClient(...)`. With `useClusterServers()` you must also set `.keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)` — see [Redis Cluster and key layout](#redis-cluster-and-key-layout).
 
 ## Custom key prefix
 
@@ -107,6 +109,20 @@ The `(userId, sessionId)` pair is packed into a single slot id `{userSegment}/{s
 | Session index | `{prefix}{userSegment}/{sessionId}:_keys` (Redis Set tracking all stateKeys) |
 
 The `_keys` index makes `delete(userId, sessionId)` and `exists(userId, sessionId)` O(1) without needing `KEYS *`.
+
+## Redis Cluster and key layout
+
+The default key layout is **V0**: keys look like `agentscope:session:user/session:state`, with no Redis hash tag. **On Redis Cluster you must select V1**, whichever client you use (Jedis, Lettuce, or Redisson):
+
+```java
+.keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)
+```
+
+V1 wraps the session segment in a hash tag: `agentscope:session:{user/session}:state`. This puts the payload, `:ver` version key, and `:_keys` index in the same cluster slot. Built-in versioned reads use one Lua script accessing the payload and version keys; writes also access the session index. With V0, these keys can land in different slots and Redis rejects the script with `CROSSSLOT`. Standalone and Sentinel deployments can keep the default V0.
+
+V1 changes the physical key names. A store configured for V1 cannot see existing V0 keys, and the store does not set a TTL by default. There is no automatic migration. Before switching layouts, stop all writers sharing the key prefix, check that the prefix, user IDs, and session IDs satisfy the V1 restrictions (no braces in the prefix; no braces or slashes in the IDs), and migrate all related keys while preserving their Redis types, versions, and TTLs. This includes list state, list hashes, the version key and session index. Redis Cluster does not support cross-slot `RENAME`. If old state is disposable, remove the old keys explicitly instead. Switch all stores sharing the prefix to the new layout together.
+
+**Scripting and ACL permissions:** versioned reads now require permission to execute Lua as well as access to the relevant keys. Jedis and Lettuce use `EVAL` for reads and writes. With Redisson 4.2.0's default script cache enabled, reads use `EVALSHA_RO` on Redis 7 or later (`EVALSHA` if the server does not support the read-only command), and writes use `EVALSHA`. A cache miss may require `SCRIPT LOAD`. With script caching disabled, reads and writes use `EVAL`. Allow the commands relevant to your client and server configuration. Commands executed inside scripts are ACL-checked too: reads use `GET` (the default custom-adapter verification also uses `EXISTS`), and writes use `EXISTS`, `GET`, `SET`, and `SADD`. The ACL key pattern must cover the keys used by each script.
 
 ## Wire into an agent
 
@@ -157,5 +173,6 @@ races. Overriding `readVersionedPair` is only needed to get the single-request r
 | `redissonClient(RedissonClient)` | Redisson, any deployment mode |
 | `clientAdapter(RedisClientAdapter)` | Custom adapter |
 | `keyPrefix(String)` | Default `agentscope:session:` |
+| `keyLayoutVersion(KeyLayoutVersion)` | Default `V0`; **required `V1` on Redis Cluster** |
 
 > The client setters are mutually exclusive — set exactly one.
