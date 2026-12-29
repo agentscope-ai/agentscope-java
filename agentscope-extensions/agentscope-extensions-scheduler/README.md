@@ -113,7 +113,7 @@ ModelConfig modelConfig = DashScopeModelConfig.builder()
 AgentConfig agentConfig = AgentConfig.builder()
     .name("MyScheduledAgent")  // Agent name (will be used as JobHandler name)
     .modelConfig(modelConfig)
-    .sysPrompt("You are a helpful assistant")  // Agent's function description and business execution flow definition
+    .sysPrompt("You are a helpful assistant")  // Optional. Omit or pass "" to run without a system prompt.
     .build();
 
 // 【Method 2】Using RuntimeAgentConfig (transitional approach)

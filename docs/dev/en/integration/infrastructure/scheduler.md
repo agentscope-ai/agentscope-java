@@ -21,6 +21,8 @@ The SPI lives in `agentscope-extensions-scheduler-common` so you can plug in oth
 
 Each trigger creates a fresh Agent instance for execution to avoid leaked state.
 
+For both `AgentConfig` and `RuntimeAgentConfig`, you can omit `sysPrompt` or pass an empty string to run without a system prompt.
+
 ## Quartz mode
 
 ### Add the dependency

@@ -18,13 +18,17 @@ package io.agentscope.harness.coding.store;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.nio.file.Path;
+import java.sql.DriverManager;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** Unit tests for {@link SqliteBaseStore} using an in-memory SQLite database. */
 class SqliteBaseStoreTest {
@@ -115,6 +119,89 @@ class SqliteBaseStoreTest {
 
         assertEquals("from-ns1", store.get(ns1, "key").value().get("val"));
         assertEquals("from-ns2", store.get(ns2, "key").value().get("val"));
+    }
+
+    @Test
+    void listKeys_matchesKeyCaseAndNamespaceExactly() {
+        assertTrue(store.supportsNativeKeyListing());
+        List<String> ns = List.of("ws");
+        store.put(ns, "/MEMORY/a.md", Map.of("c", 1));
+        store.put(ns, "/memory/b.md", Map.of("c", 2));
+        store.put(List.of("ws", "child"), "/memory/c.md", Map.of("c", 3));
+
+        assertEquals(List.of("/memory/b.md"), store.listKeys(ns, "/memory/", 10, 0));
+        assertEquals(List.of("/MEMORY/a.md", "/memory/b.md"), store.listKeys(ns, "", 10, 0));
+    }
+
+    @Test
+    void listKeys_matchesNulAndMetacharactersLiterallyBeforePaging() {
+        var namespace = List.of("ws");
+        String prefix = "a\u0000b%_!/";
+        store.put(namespace, prefix + "1", Map.of());
+        store.put(namespace, prefix + "2", Map.of());
+        store.put(namespace, "a\u0000c/0", Map.of());
+        store.put(namespace, "a/0", Map.of());
+        store.put(List.of("ws", "child"), prefix + "0", Map.of());
+
+        assertEquals(List.of(prefix + "1"), store.listKeys(namespace, prefix, 1, 0));
+        assertEquals(List.of(prefix + "2"), store.listKeys(namespace, prefix, 1, 1));
+        assertEquals(List.of(), store.listKeys(namespace, prefix, 1, 2));
+        assertEquals(4, store.listKeys(namespace, "", 10, 0).size());
+        assertEquals(4, store.listKeys(namespace, null, 10, 0).size());
+    }
+
+    @Test
+    void listKeys_matchesLongLiteralPrefixBeforePaging() {
+        var namespace = List.of("ws");
+        String prefix = "%".repeat(25_001);
+        store.put(namespace, prefix + "A", Map.of());
+        store.put(namespace, prefix + "a", Map.of());
+        store.put(namespace, "%".repeat(25_000) + "&a", Map.of());
+        store.put(List.of("ws", "child"), prefix + "a", Map.of());
+
+        assertEquals(
+                List.of(prefix + "A", prefix + "a"), store.listKeys(namespace, prefix, 10, -1));
+        assertEquals(List.of(prefix + "a"), store.listKeys(namespace, prefix, 1, 1));
+        assertEquals(List.of(), store.listKeys(namespace, prefix, 1, 2));
+    }
+
+    @Test
+    void listKeys_matchesLiteralUnicodePrefixesAtRangeBoundaries() {
+        var namespace = List.of("ws");
+        String lastScalar = new String(Character.toChars(Character.MAX_CODE_POINT));
+        for (String prefix : List.of("文%_!\\", "\uD7FF", "p" + lastScalar, lastScalar)) {
+            store.put(namespace, prefix, Map.of());
+            store.put(namespace, prefix + "x", Map.of());
+        }
+        store.put(namespace, "\uE000", Map.of());
+        store.put(namespace, "q", Map.of());
+        store.put(namespace, "文abc", Map.of());
+
+        for (String prefix : List.of("文%_!\\", "\uD7FF", "p" + lastScalar, lastScalar)) {
+            assertEquals(List.of(prefix, prefix + "x"), store.listKeys(namespace, prefix, 10, 0));
+        }
+        assertEquals(11, store.listKeys(namespace, "", 20, 0).size());
+    }
+
+    @Test
+    void listKeys_preservesLongAndUnicodePrefixesInExistingUtf16Database(@TempDir Path directory)
+            throws Exception {
+        Path db = directory.resolve("utf16.db");
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + db);
+                var statement = connection.createStatement()) {
+            statement.execute("PRAGMA encoding = 'UTF-16le'");
+            statement.execute("CREATE TABLE fixture (id INTEGER)");
+        }
+        try (var utf16 = new SqliteBaseStore(db.toString())) {
+            var namespace = List.of("ws");
+            utf16.put(namespace, "\u00ff!", Map.of());
+            utf16.put(namespace, "\u0100!", Map.of());
+            assertEquals(List.of("\u00ff!"), utf16.listKeys(namespace, "\u00ff", 10, 0));
+
+            String prefix = "%".repeat(25_001);
+            utf16.put(namespace, prefix + "a", Map.of());
+            assertEquals(List.of(prefix + "a"), utf16.listKeys(namespace, prefix, 10, 0));
+        }
     }
 
     @Test
