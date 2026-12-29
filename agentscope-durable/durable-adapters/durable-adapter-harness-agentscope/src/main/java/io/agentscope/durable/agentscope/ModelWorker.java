@@ -20,6 +20,7 @@ import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.ExecutionConfig;
+import io.agentscope.core.model.ModelRequestObserver;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.durable.DurableException;
 import io.agentscope.durable.DurableException.Code;
@@ -197,8 +198,16 @@ public final class ModelWorker implements AutoCloseable {
                     interval,
                     TimeUnit.MILLISECONDS);
             var capture = new ModelCapture();
+            // Provider retries may follow metadata-only chunks. Keep capture fields attempt-local.
+            ModelRequestObserver attemptObserver =
+                    (source, model, provider) -> {
+                        capture.nextAttempt();
+                        return source;
+                    };
             var previewSequence = new AtomicLong();
             Flux.defer(() -> executor.execute(request))
+                    .contextWrite(
+                            context -> context.put(ModelRequestObserver.class, attemptObserver))
                     .doOnNext(
                             chunk -> {
                                 capture.accept(chunk);
