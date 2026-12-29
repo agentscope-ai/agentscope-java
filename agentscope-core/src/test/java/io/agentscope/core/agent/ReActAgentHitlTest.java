@@ -351,6 +351,32 @@ class ReActAgentHitlTest {
     }
 
     @Test
+    void reusedToolIdRequiresFreshConfirmationAndExecution() {
+        var model =
+                new ScriptedModel(
+                        List.of(
+                                () -> Flux.just(toolUseResponse("id", "ask", "first")),
+                                () -> Flux.just(textResponse("done")),
+                                () -> Flux.just(toolUseResponse("id", "ask", "second")),
+                                () -> Flux.just(textResponse("done"))));
+        try (ReActAgent agent = buildAgent(model, toolkitWith(new AskingTool("ask")))) {
+            for (String query : List.of("first", "second")) {
+                Msg request = agent.call(query).block();
+                assertEquals(GenerateReason.PERMISSION_ASKING, request.getGenerateReason());
+                ToolUseBlock call = request.getContentBlocks(ToolUseBlock.class).get(0);
+                assertEquals(query, call.getInput().get("query"));
+                agent.call(List.of(confirmMsg(true, call))).block();
+            }
+            assertEquals(
+                    List.of("executed:first", "executed:second"),
+                    agent.getAgentState().getContext().stream()
+                            .flatMap(msg -> msg.getContentBlocks(ToolResultBlock.class).stream())
+                            .map(ReActAgentHitlTest::toolResultText)
+                            .toList());
+        }
+    }
+
+    @Test
     void askingToolEmitsRequireUserConfirmAndRequestStopEvents() {
         ChatModelBase model =
                 new ScriptedModel(List.of(() -> Flux.just(toolUseResponse("tc1", "ask", "x"))));

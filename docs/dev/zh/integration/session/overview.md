@@ -36,6 +36,8 @@ BaseStore 能保存文件，也不等于具备日志要求的 CAS 和 writer fen
 | `JdbcAgentStateStore` | `agentscope-extensions-jdbc` | [已有数据库的场景](/dev/zh/integration/distributed/jdbc) |
 | `OssAgentStateStore` | `agentscope-extensions-oss` | [阿里云生态](/dev/zh/integration/distributed/oss) |
 
+使用增量保存的后端会根据列表中已有元素的 JSON 内容判断是否需要重写。升级后首次保存旧列表时，后端可能会完整重写一次。已有数据无需手动迁移。
+
 ## 单独配置
 
 ```java
@@ -51,3 +53,28 @@ ReActAgent agent = ReActAgent.builder()
 - [Redis](/dev/zh/integration/distributed/redis#1-redisagentstatestore)
 - [JDBC](/dev/zh/integration/distributed/jdbc#1-jdbcagentstatestore)
 - [OSS](/dev/zh/integration/distributed/oss#1-ossagentstatestore)
+
+## 保存一次 SOP 运行的进度
+
+用 `Sop` 定义标准操作流程（SOP）时，步骤顺序就固定了。同一份定义可以重复使用。示例中的起草步骤 `draft` 和审核步骤 `review` 都是你实现的 `SopStepBase` 子类实例，都使用默认的状态类型 `SopStepRunState`。
+
+每次运行时，按流程顺序为每个步骤新建一份状态，再用独立的键保存这次运行的 `SopRunState`。这样，各次运行的进度与各个 Agent 的对话可以分开存储。流程根据各步骤的状态计算整体状态。
+
+```java
+import io.agentscope.core.sop.Sop;
+import io.agentscope.core.sop.state.SopPhase;
+import io.agentscope.core.sop.state.SopRunState;
+import io.agentscope.core.sop.state.SopStepRunState;
+import java.util.List;
+
+var report = new Sop("report", List.of(draft, review));
+var states = report.steps().stream().map(s -> new SopStepRunState()).toList();
+var run = new SopRunState(List.of(), states);
+var step = run.steps().get(0);
+step.setPhase(SopPhase.AWAITING);
+stateStore.save("alice", "session-1", "sop-report-" + run.id(), run);
+```
+
+当步骤处于等待状态时，`step.getSubmission() == null` 表示执行方尚未交付成果。空列表也算已交付，可以继续验收，无需重复执行。
+
+在 `SopStepBase.streamEvents` 中，拿到验收结果后再调用 `record(state, passed, message, verifier)`。验收通过时，步骤完成并保留交付内容。验收被拒绝时，步骤清空交付内容并回到待处理状态（`PENDING`），同时保留原始输入和历次验收记录。每个步骤默认最多尝试三次。

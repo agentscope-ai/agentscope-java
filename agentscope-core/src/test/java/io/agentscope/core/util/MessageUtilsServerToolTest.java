@@ -16,18 +16,56 @@
 package io.agentscope.core.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import io.agentscope.core.message.AssistantMessage;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultMessage;
 import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.ToolUseBlock;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class MessageUtilsServerToolTest {
+
+    @Test
+    void reusedIdsOnlyMatchResultsFromTheCurrentToolRound() {
+        var reused = new ToolUseBlock("id", "lookup", Map.of());
+        var denied =
+                ToolResultBlock.success("old")
+                        .withIdAndName("id", "lookup")
+                        .withState(ToolResultState.DENIED);
+        Msg previous = AssistantMessage.builder().name("assistant").content(reused).build();
+        Msg request =
+                AssistantMessage.builder()
+                        .name("assistant")
+                        .content(
+                                List.of(
+                                        reused,
+                                        new ToolUseBlock("external", "lookup", Map.of()),
+                                        new ToolUseBlock(
+                                                "server",
+                                                "search",
+                                                Map.of(),
+                                                Map.of(ToolUseBlock.METADATA_SERVER_TOOL, true)),
+                                        new ToolUseBlock("inline", "lookup", Map.of()),
+                                        ToolResultBlock.success("inline")
+                                                .withIdAndName("inline", "lookup")))
+                        .build();
+        List<Msg> messages =
+                List.of(
+                        previous,
+                        new ToolResultMessage(denied),
+                        request,
+                        new ToolResultMessage("external", "lookup", "found"));
+
+        assertEquals(Set.of("id"), MessageUtils.pendingToolUseIds(messages));
+        assertFalse(MessageUtils.allToolCallsDenied(messages, List.of(reused)));
+    }
 
     @Test
     void shouldReturnOnlyInlineServerToolResultIds() {

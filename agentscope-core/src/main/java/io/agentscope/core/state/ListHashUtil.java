@@ -15,37 +15,19 @@
  */
 package io.agentscope.core.state;
 
+import io.agentscope.core.util.JsonUtils;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 
 /**
- * Utility class for computing hash values of state lists.
+ * Detects edits to the persisted prefix of a state list before an incremental append.
  *
- * <p>This class provides hash computation for change detection in AgentStateStore implementations.
- * The hash is used to detect if a list has been modified (not just appended) since the last save
- * operation.
- *
- * <p>The hash covers every element so that replacing any element changes it. Full iteration is
- * both necessary and cheap: a sample of positions would miss edits outside the sampled indices,
- * and a save already serializes the whole list to JSON and commits it to storage, which costs
- * orders of magnitude more than reading one {@code hashCode()} per element.
- *
- * <p>Stability of the hash depends on the elements comparing by content, which {@link State}
- * requires of implementations stored in lists.
- *
- * <p>Usage in AgentStateStore implementations:
- *
- * <pre>{@code
- * String currentHash = ListHashUtil.computeHash(values);
- * String storedHash = readStoredHash();
- *
- * if (storedHash != null && !storedHash.equals(currentHash)) {
- *     // List was modified, need full rewrite
- *     rewriteEntireList(values);
- * } else if (values.size() > existingCount) {
- *     // List grew, can append incrementally
- *     appendNewItems(values);
- * }
- * }</pre>
+ * <p>Fingerprint the JSON written by the store. Different state values can have the same
+ * Java hash code, so comparing those codes alone can silently discard an update. Older
+ * fingerprints differ in length and cause a one-time rewrite on the next save.
  */
 public final class ListHashUtil {
 
@@ -59,10 +41,6 @@ public final class ListHashUtil {
     /**
      * Compute a hash value for a list of state objects.
      *
-     * <p>The hash includes the list size and the hash code of every element, so replacing any
-     * element changes it. Its stability depends on the elements comparing by content, which
-     * {@link State} requires of implementations stored in lists.
-     *
      * @param values the list of state objects to hash
      * @return a hex string hash representing the list content
      */
@@ -71,17 +49,17 @@ public final class ListHashUtil {
             return EMPTY_HASH;
         }
 
-        int size = values.size();
-        StringBuilder sb = new StringBuilder();
-        sb.append("size:").append(size).append(";");
-
-        for (int idx = 0; idx < size; idx++) {
-            State item = values.get(idx);
-            int itemHash = item != null ? item.hashCode() : 0;
-            sb.append(idx).append(":").append(itemHash).append(",");
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            var codec = JsonUtils.getJsonCodec();
+            for (State item : values) {
+                digest.update(codec.toJson(item).getBytes(StandardCharsets.UTF_8));
+                digest.update((byte) '\n');
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is not available", e);
         }
-
-        return Integer.toHexString(sb.toString().hashCode());
     }
 
     /**
