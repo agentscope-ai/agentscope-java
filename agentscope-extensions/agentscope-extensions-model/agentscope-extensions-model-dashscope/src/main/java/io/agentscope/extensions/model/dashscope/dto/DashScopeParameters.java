@@ -68,6 +68,10 @@ public class DashScopeParameters {
     @JsonProperty("reasoning_effort")
     private String reasoningEffort;
 
+    /** Whether to feed historical assistant reasoning_content back to the model. */
+    @JsonProperty("preserve_thinking")
+    private Boolean preserveThinking;
+
     /** Enable search mode. */
     @JsonProperty("enable_search")
     private Boolean enableSearch;
@@ -206,6 +210,14 @@ public class DashScopeParameters {
 
     public void setReasoningEffort(String reasoningEffort) {
         this.reasoningEffort = reasoningEffort;
+    }
+
+    public Boolean getPreserveThinking() {
+        return preserveThinking;
+    }
+
+    public void setPreserveThinking(Boolean preserveThinking) {
+        this.preserveThinking = preserveThinking;
     }
 
     public Boolean getEnableSearch() {
@@ -368,6 +380,11 @@ public class DashScopeParameters {
 
         public Builder reasoningEffort(String reasoningEffort) {
             params.setReasoningEffort(reasoningEffort);
+            return this;
+        }
+
+        public Builder preserveThinking(Boolean preserveThinking) {
+            params.setPreserveThinking(preserveThinking);
             return this;
         }
 

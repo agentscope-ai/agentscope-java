@@ -4,15 +4,25 @@ description: "Delegate work from one conversation, take follow-up instructions a
 zh_link: /dev/zh/docs/durable/applications/super-agent
 ---
 
-A merchant opens ticket **CS-0317**. The order system shows 1,001 orders, but the exported CSV has only 1,000 rows. Support wants an investigation right away. Finance later adds a requirement to preserve the header and column order. The user wants to track one ticket, even though investigation, repair and review require different tools, context and permissions.
-
 **A Super Agent gives users one point of contact while several agents work toward the same goal.** The main agent (router) keeps the objective, constraints and acceptance criteria on the main Thread. Subagents (workers) use their own Threads and return findings, evidence and artifact references. The Harness decides how to divide the work and combine results. Durable records delegations, progress and where results belong.
 
 ![The main agent delegates to two child Threads in one Session. Durable tracks parent and child Turns and delivers results or completion notices to the main Thread.](/imgs/durable-applications/super-agent-en.svg)
 
 The diagram shows delegation within a Session. The main agent can wait for child results in the current Turn or reply first and receive a notification when background work finishes. Each Thread has its own context and Turn queue. Multiple reasoning rounds and ordinary tool calls in a Turn remain on its Thread. A worker here is a subagent that can reason independently and use [Hands](/dev/en/docs/durable/deployment/brain-and-hands) to run tools.
 
+## Choose where to run multiple agents
+
+| Environment | How to delegate | How to follow up |
+| --- | --- | --- |
+| [Local Personal Agent](/dev/en/docs/durable/applications/personal-agent/local) | Define roles in `workers`. Use `/delegate` with the offline model | Follow child Threads with `tasks` and check outstanding work across sessions with `inbox --pending` |
+| [Managed Agents](/dev/en/docs/durable/applications/managed-agents) | Publish team roles. The main agent can call role tools in parallel or launch background work with `start_job` | View the task tree in Web Chat or the CLI. The platform uses child Sessions for roles and queues a reporting Turn in the original session when a background job finishes |
+| Embedded Durable SDK | The application creates child Threads and chooses whether to wait for results or receive a notification | Use parent-child links to query, cancel and combine work as in the example below |
+
+On the platform, cancelling a parent Turn propagates to active role calls that the parent is waiting for. Cancel independent background jobs separately.
+
 ## Run the ticket example
+
+A merchant opens ticket **CS-0317**. The order system shows 1,001 orders, but the exported CSV has only 1,000 rows. Support wants an investigation right away. Finance later adds a requirement to preserve the header and column order. The user wants to track one ticket, even though investigation, repair and review require different tools, context and permissions.
 
 Run the following command from the repository root with JDK 17+ and Maven. The example uses an offline model and local SQLite.
 
@@ -104,7 +114,7 @@ Use the `jobId` from the receipt. `getJob(jobId, null)` selects the latest admit
 
 An interrupt settles the old Turn and closes its pending approvals before the child Thread advances its queue. A replacement host keeps the selected child Turn and wait deadline. Cancelling the wait or the caller's Turn leaves an accepted job running.
 
-Use `/jobs.html` in the [HTTP Server example](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/integrated/http-server) to inspect existing jobs in the same backend, select a child Turn and submit approvals. The AG-UI adapter uses `agentscope.*` custom events for delegation, approval, Turn status and remote receipts.
+Use `/jobs.html` in the [HTTP Server example](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/durable/integrated/http-server) to inspect existing jobs in the same backend, select a child Turn and submit approvals. The AG-UI adapter uses `agentscope.*` custom events for delegation, approval, Turn status and remote receipts. These events carry Durable Turn IDs and cursors and precede the AG-UI terminal event. After the Run ends, follow the Durable event stream or query the Job for later changes.
 
 </Accordion>
 

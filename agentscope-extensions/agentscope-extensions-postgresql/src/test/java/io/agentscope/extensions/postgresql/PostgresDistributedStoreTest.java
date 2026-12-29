@@ -82,7 +82,10 @@ class PostgresDistributedStoreTest {
     }
 
     @Test
-    void baseStoreReturnsPostgresBaseStore() {
+    void baseStoreReturnsPostgresBaseStore() throws SQLException {
+        when(resultSet.next()).thenReturn(true, true, false);
+        when(resultSet.getBoolean(1)).thenReturn(true);
+        when(resultSet.getBoolean(2)).thenReturn(true);
         PostgresDistributedStore store = PostgresDistributedStore.create(dataSource);
         assertInstanceOf(PostgresBaseStore.class, store.baseStore());
     }
