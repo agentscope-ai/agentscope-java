@@ -18,6 +18,7 @@ package io.agentscope.extensions.sandbox.kubernetes;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -70,6 +71,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -94,7 +96,7 @@ class KubernetesSandboxTest {
 
         state = new KubernetesSandboxState();
         state.setSessionId("session-1");
-        state.setWorkspaceSpec(new WorkspaceSpec());
+        state.setWorkspaceSpec(new io.agentscope.harness.agent.sandbox.WorkspaceSpec());
         state.setWorkspaceRoot("/workspace");
         state.setFileApiBaseDir("/workspace");
         sandbox = new KubernetesSandbox(state, sdkSandbox);
@@ -224,6 +226,8 @@ class KubernetesSandboxTest {
         when(commands.run(anyString())).thenReturn(new ExecutionResult("", "", 0));
 
         sandbox.doHydrateWorkspace(new ByteArrayInputStream("tar-one".getBytes()));
+        state.setWorkspaceRoot("/workspace/");
+        state.setFileApiBaseDir("/workspace/");
         sandbox.doHydrateWorkspace(new ByteArrayInputStream("tar-two".getBytes()));
         state.setWorkspaceRoot("/workspace-alt");
         state.setFileApiBaseDir("/workspace-alt");
@@ -231,19 +235,19 @@ class KubernetesSandboxTest {
 
         ArgumentCaptor<String> path = ArgumentCaptor.forClass(String.class);
         verify(files, times(3)).write(path.capture(), any(byte[].class));
-        assertTrue(!path.getAllValues().get(0).equals(path.getAllValues().get(1)));
+        assertNotEquals(path.getAllValues().get(0), path.getAllValues().get(1));
 
         ArgumentCaptor<String> cmd = ArgumentCaptor.forClass(String.class);
         verify(commands, atLeastOnce()).run(cmd.capture());
         List<String> extracts =
                 cmd.getAllValues().stream().filter(c -> c.contains("tar -xpf ")).toList();
         assertEquals(3, extracts.size());
-        String lock1 = extractLockPath(extracts.get(0));
-        String lock2 = extractLockPath(extracts.get(1));
-        String lock3 = extractLockPath(extracts.get(2));
+        String lock1 = parseLockPath(extracts.get(0));
+        String lock2 = parseLockPath(extracts.get(1));
+        String lock3 = parseLockPath(extracts.get(2));
         assertTrue(lock1.startsWith("/tmp/.agentscope-hydrate-"));
         assertEquals(lock1, lock2);
-        assertTrue(!lock1.equals(lock3));
+        assertNotEquals(lock1, lock3);
     }
 
     @Test
@@ -295,13 +299,6 @@ class KubernetesSandboxTest {
                             recordedCommands.add(command);
                             return runShellCommand(command);
                         });
-        when(localCommands.run(anyString(), any(Duration.class)))
-                .thenAnswer(
-                        inv -> {
-                            String command = inv.getArgument(0);
-                            recordedCommands.add(command);
-                            return runShellCommand(command);
-                        });
         Sandbox localSdk = mock(Sandbox.class, withSettings().stubOnly());
         when(localSdk.isActive()).thenReturn(true);
         when(localSdk.files()).thenReturn(localFiles);
@@ -310,8 +307,11 @@ class KubernetesSandboxTest {
         KubernetesSandbox localSandbox = new KubernetesSandbox(localState, localSdk);
 
         Assumptions.assumeTrue(
-                commandAvailable("sh") && commandAvailable("tar") && commandAvailable("flock"),
-                "Requires POSIX sh, tar, and flock");
+                !OS.WINDOWS.isCurrentOs()
+                        && commandAvailable("sh")
+                        && commandAvailable("tar")
+                        && commandAvailable("flock"),
+                "Requires POSIX OS with sh, tar, and flock");
 
         Path sourceRoot = tempDir.resolve("src");
         Path source = Files.createDirectories(sourceRoot.resolve("skills/demo"));
@@ -321,16 +321,16 @@ class KubernetesSandboxTest {
             Files.writeString(source.resolve("file-" + i + ".txt"), "payload-" + i);
         }
         Path archive = tempDir.resolve("workspace.tar");
-        Process pack =
-                new ProcessBuilder(
-                                "tar", "-cf", archive.toString(), "-C", sourceRoot.toString(), ".")
-                        .redirectErrorStream(true)
-                        .start();
-        pack.getOutputStream().close();
-        String packOutput =
-                new String(pack.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        assertTrue(pack.waitFor(20, TimeUnit.SECONDS), "tar pack timed out");
-        assertEquals(0, pack.exitValue(), packOutput);
+        ExecutionResult pack =
+                runProcess(
+                        Duration.ofSeconds(20),
+                        "tar",
+                        "-cf",
+                        archive.toString(),
+                        "-C",
+                        sourceRoot.toString(),
+                        ".");
+        assertEquals(0, pack.getExitCode(), pack.getStderr());
         byte[] tarBytes = Files.readAllBytes(archive);
 
         CyclicBarrier barrier = new CyclicBarrier(4);
@@ -352,10 +352,11 @@ class KubernetesSandboxTest {
             }
         } finally {
             pool.shutdownNow();
+            pool.awaitTermination(10, TimeUnit.SECONDS);
             for (String command : recordedCommands) {
                 if (command.contains("9>>'")) {
                     try {
-                        Files.deleteIfExists(Path.of(extractLockPath(command)));
+                        Files.deleteIfExists(Path.of(parseLockPath(command)));
                     } catch (IOException ignored) {
                         // Best-effort cleanup for container-local lock file under /tmp.
                     }
@@ -388,18 +389,40 @@ class KubernetesSandboxTest {
     }
 
     private static ExecutionResult runShellCommand(String command) throws Exception {
-        Process proc = new ProcessBuilder("sh", "-c", command).start();
-        proc.getOutputStream().close();
-        CompletableFuture<String> stdoutFuture = readStreamAsync(proc.getInputStream(), "stdout");
-        CompletableFuture<String> stderrFuture = readStreamAsync(proc.getErrorStream(), "stderr");
-        if (!proc.waitFor(20, TimeUnit.SECONDS)) {
-            proc.destroyForcibly();
-            throw new IllegalStateException("Shell command timed out: " + command);
+        return runProcess(Duration.ofSeconds(20), "sh", "-c", command);
+    }
+
+    private static ExecutionResult runProcess(Duration timeout, String... command)
+            throws Exception {
+        Process proc = new ProcessBuilder(command).start();
+        try {
+            proc.getOutputStream().close();
+            CompletableFuture<String> stdoutFuture =
+                    readStreamAsync(proc.getInputStream(), "stdout");
+            CompletableFuture<String> stderrFuture =
+                    readStreamAsync(proc.getErrorStream(), "stderr");
+            if (!proc.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
+                proc.destroyForcibly();
+                throw new IllegalStateException("Command timed out: " + String.join(" ", command));
+            }
+            return new ExecutionResult(
+                    stdoutFuture.get(5, TimeUnit.SECONDS),
+                    stderrFuture.get(5, TimeUnit.SECONDS),
+                    proc.exitValue());
+        } catch (Exception e) {
+            if (proc.isAlive()) {
+                proc.destroyForcibly();
+            }
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw e;
+        } catch (Error err) {
+            if (proc.isAlive()) {
+                proc.destroyForcibly();
+            }
+            throw err;
         }
-        return new ExecutionResult(
-                stdoutFuture.get(5, TimeUnit.SECONDS),
-                stderrFuture.get(5, TimeUnit.SECONDS),
-                proc.exitValue());
     }
 
     private static CompletableFuture<String> readStreamAsync(InputStream stream, String name) {
@@ -422,16 +445,19 @@ class KubernetesSandboxTest {
 
     private static boolean commandAvailable(String command) {
         try {
-            Process proc =
-                    new ProcessBuilder("sh", "-c", "command -v " + command + " >/dev/null 2>&1")
-                            .start();
-            return proc.waitFor(5, TimeUnit.SECONDS) && proc.exitValue() == 0;
+            return runProcess(
+                                    Duration.ofSeconds(5),
+                                    "sh",
+                                    "-c",
+                                    "command -v " + command + " >/dev/null 2>&1")
+                            .getExitCode()
+                    == 0;
         } catch (Exception ignored) {
             return false;
         }
     }
 
-    private static String extractLockPath(String command) {
+    private static String parseLockPath(String command) {
         int start = command.indexOf("9>>'") + 4;
         int end = command.indexOf("'", start);
         return command.substring(start, end);
@@ -448,6 +474,12 @@ class KubernetesSandboxTest {
         verify(files, never()).write(anyString(), any(byte[].class));
         String b64 = Base64.getEncoder().encodeToString(tar);
         verify(commands).run(contains("echo '" + b64 + "' | base64 -d > /tmp/ws-hydrate-"));
+        verify(commands)
+                .run(
+                        argThat(
+                                c ->
+                                        c.contains("flock 9 && tar -xpf '/tmp/ws-hydrate-")
+                                                && c.contains("' -C '/workspace'")));
     }
 
     @Test
