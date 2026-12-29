@@ -30,8 +30,9 @@ import java.util.Objects;
  * Permission evaluation context: mode + working directories + three rule tables.
  *
  * <p>Rule tables are keyed by tool name; each value is the ordered list of rules registered for
- * that tool. The engine evaluates {@code denyRules} first, then {@code askRules}, then tool
- * self-check, then {@code allowRules}; see the {@code PermissionEngine} javadoc for full ordering.
+ * that tool. The engine evaluates {@code denyRules} and bypass-immune tool {@code DENY} checks
+ * first, then {@code askRules}, then remaining tool self-checks and {@code allowRules}; see the
+ * {@code PermissionEngine} javadoc for full ordering.
  */
 @JsonPropertyOrder({"mode", "working_directories", "allow_rules", "deny_rules", "ask_rules"})
 public final class PermissionContextState {
