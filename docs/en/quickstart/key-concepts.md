@@ -94,7 +94,13 @@ Messages returned by Agent contain additional metadata to help understand execut
 | Method | Description |
 |--------|-------------|
 | `getGenerateReason()` | Reason for message generation, used to determine next actions |
-| `getChatUsage()` | Token usage statistics (input/output tokens, time) |
+| `getChatUsage()` | Input/output tokens, time, and optional reasoning and prompt cache counts |
+
+When usage is available, `getReasoningTokens()`, `getCachedInputTokens()` and
+`getCacheWriteInputTokens()` return the counts reported by the provider. A missing count
+returns `null` and an explicit zero returns `0`. These counts are already included in the
+input or output totals. Read them from the live `ChatUsage` object because the 1.x JSON
+format omits these details.
 
 **GenerateReason Values**:
 

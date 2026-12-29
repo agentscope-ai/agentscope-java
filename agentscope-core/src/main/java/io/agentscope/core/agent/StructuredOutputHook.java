@@ -221,6 +221,9 @@ public class StructuredOutputHook implements Hook {
         int totalInput = 0;
         int totalOutput = 0;
         double totalTime = 0;
+        Long reasoningTokens = null;
+        Long cachedInputTokens = null;
+        Long cacheWriteInputTokens = null;
         boolean hasUsage = false;
 
         for (Msg msg : messages) {
@@ -232,6 +235,11 @@ public class StructuredOutputHook implements Hook {
                     totalInput += usage.getInputTokens();
                     totalOutput += usage.getOutputTokens();
                     totalTime += usage.getTime();
+                    reasoningTokens = addReported(reasoningTokens, usage.getReasoningTokens());
+                    cachedInputTokens =
+                            addReported(cachedInputTokens, usage.getCachedInputTokens());
+                    cacheWriteInputTokens =
+                            addReported(cacheWriteInputTokens, usage.getCacheWriteInputTokens());
                 }
 
                 // Collect ThinkingBlock (keep the last one)
@@ -248,8 +256,19 @@ public class StructuredOutputHook implements Hook {
                                 .inputTokens(totalInput)
                                 .outputTokens(totalOutput)
                                 .time(totalTime)
+                                .reasoningTokens(reasoningTokens)
+                                .cachedInputTokens(cachedInputTokens)
+                                .cacheWriteInputTokens(cacheWriteInputTokens)
                                 .build()
                         : null;
+    }
+
+    // Each message represents a separate attempt. Only sum reported counts, including zero.
+    private static Long addReported(Long total, Long count) {
+        if (count == null) {
+            return total;
+        }
+        return total == null ? count : total + count;
     }
 
     /**

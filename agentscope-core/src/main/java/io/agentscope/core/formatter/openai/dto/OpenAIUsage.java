@@ -105,6 +105,10 @@ public class OpenAIUsage {
         @JsonProperty("cached_tokens")
         private Integer cachedTokens;
 
+        /** Explicit cache writes reported by some OpenAI-compatible providers. */
+        @JsonProperty("cache_write_tokens")
+        private Integer cacheWriteTokens;
+
         @JsonProperty("audio_tokens")
         private Integer audioTokens;
 
@@ -114,6 +118,14 @@ public class OpenAIUsage {
 
         public void setCachedTokens(Integer cachedTokens) {
             this.cachedTokens = cachedTokens;
+        }
+
+        public Integer getCacheWriteTokens() {
+            return cacheWriteTokens;
+        }
+
+        public void setCacheWriteTokens(Integer cacheWriteTokens) {
+            this.cacheWriteTokens = cacheWriteTokens;
         }
 
         public Integer getAudioTokens() {

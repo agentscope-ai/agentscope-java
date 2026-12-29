@@ -387,7 +387,7 @@ class ReActAgentStructuredOutputTest {
                                                                                         .toJson(
                                                                                                 toolInput))
                                                                         .build()))
-                                                .usage(new ChatUsage(100, 50, 1.5))
+                                                .usage(new ChatUsage(100, 50, 1.5, 7L, 32L, 0L))
                                                 .build());
                             } else {
                                 return List.of(
@@ -436,6 +436,9 @@ class ReActAgentStructuredOutputTest {
         assertEquals(100, usage.getInputTokens(), "Input tokens should be preserved");
         assertEquals(50, usage.getOutputTokens(), "Output tokens should be preserved");
         assertEquals(1.5, usage.getTime(), 0.01, "Time should be preserved");
+        assertEquals(7L, usage.getReasoningTokens());
+        assertEquals(32L, usage.getCachedInputTokens());
+        assertEquals(0L, usage.getCacheWriteInputTokens());
     }
 
     @Test
