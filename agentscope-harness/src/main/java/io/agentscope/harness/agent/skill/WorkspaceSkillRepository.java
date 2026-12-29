@@ -70,7 +70,9 @@ import org.yaml.snakeyaml.Yaml;
  *
  * <p>Deletes are non-destructive: skill directories are moved under
  * {@code .archive/<name>-<ts>/} rather than removed, matching the curator's never-delete
- * invariant.
+ * invariant. Independently discovered descendant skills are reparented to the deleted
+ * directory's parent first; a destination collision refuses the whole delete. The skills root
+ * itself is never moved.
  */
 @SuppressWarnings("deprecation")
 public class WorkspaceSkillRepository
@@ -109,6 +111,8 @@ public class WorkspaceSkillRepository
             this.byName = Map.copyOf(byName);
         }
     }
+
+    private record PathMove(String from, String to) {}
 
     /**
      * Creates a read-only repository scoped to the default namespace; context-less operations
@@ -229,7 +233,10 @@ public class WorkspaceSkillRepository
                 // Resources are intentionally left null here; harness skill runtime resolves
                 // them lazily via resourcesFor(name, ctx) so per-call namespace switching is
                 // honored without preloading every byte.
-                AgentSkill skill = SkillUtil.createFrom(rr.fileData().content(), null, source);
+                AgentSkill skill =
+                        SkillUtil.createFrom(rr.fileData().content(), null, source).toBuilder()
+                                .resourcesLoaded(false)
+                                .build();
                 skills.add(skill);
                 selectedRoots.put(skill.getName(), manifestDirectory(path));
             } catch (Exception e) {
@@ -266,11 +273,15 @@ public class WorkspaceSkillRepository
             if (!SKILL_FILE.equals(normalized.substring(normalized.lastIndexOf('/') + 1))) {
                 continue;
             }
+            String relative = relativePathBelowBase(path, skillsRelativeDir);
+            if (relative == null) {
+                log.warn("Skipping skill manifest outside configured skills root: {}", path);
+                continue;
+            }
             if (hasMetadataAncestor(path, skillsRelativeDir)) {
                 continue;
             }
-            String relative = relativePathBelowBase(path, skillsRelativeDir);
-            if (relative != null && skillDirectoryDepth(relative) > maxScanDepth) {
+            if (skillDirectoryDepth(relative) > maxScanDepth) {
                 continue;
             }
             matches.add(fi);
@@ -328,6 +339,39 @@ public class WorkspaceSkillRepository
         String normalized = manifestPath.replace('\\', '/');
         int slash = normalized.lastIndexOf('/');
         return slash < 0 ? "." : normalized.substring(0, slash);
+    }
+
+    private static String parentDirectory(String path) {
+        String normalized = path.replace('\\', '/');
+        while (normalized.length() > 1 && normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        int slash = normalized.lastIndexOf('/');
+        if (slash < 0) {
+            return "";
+        }
+        return slash == 0 ? "/" : normalized.substring(0, slash);
+    }
+
+    private static String joinPath(String parent, String child) {
+        if (parent.isEmpty()) {
+            return child;
+        }
+        return parent.endsWith("/") ? parent + child : parent + "/" + child;
+    }
+
+    private static String pathKey(String path) {
+        String normalized = path.replace('\\', '/').replaceAll("/{2,}", "/");
+        while (normalized.startsWith("./")) {
+            normalized = normalized.substring(2);
+        }
+        while (normalized.startsWith("/")) {
+            normalized = normalized.substring(1);
+        }
+        while (normalized.endsWith("/") && !normalized.isEmpty()) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        return ".".equals(normalized) ? "" : normalized;
     }
 
     private void invalidateDiscoveryCache(RuntimeContext ctx) {
@@ -445,24 +489,152 @@ public class WorkspaceSkillRepository
             return false;
         }
         String src = existingRoot.get();
-        String archiveDest = archiveDestRelative(skillName);
-        try {
-            WriteResult moveResult = filesystem.move(ctx, src, archiveDest);
-            if (!moveResult.isSuccess()) {
-                log.warn(
-                        "Failed to archive skill '{}' from {} to {}: {}",
-                        skillName,
-                        src,
-                        archiveDest,
-                        moveResult.error());
-                return false;
-            }
-            invalidateDiscoveryCache(ctx);
-            return true;
-        } catch (Exception e) {
-            log.warn("Exception archiving skill '{}': {}", skillName, e.getMessage());
+        if (pathKey(src).equals(pathKey(skillsRelativeDir))) {
+            log.warn("Refusing to archive repository root '{}' for skill '{}'", src, skillName);
             return false;
         }
+
+        List<PathMove> reparentMoves = planDescendantMoves(src, ctx);
+        if (reparentMoves == null) {
+            return false;
+        }
+        String archiveDest = archiveDestRelative(skillName);
+        if (filesystem.exists(ctx, archiveDest)) {
+            log.warn("Archive destination already exists: {}", archiveDest);
+            return false;
+        }
+
+        List<PathMove> completed = new ArrayList<>();
+        for (PathMove move : reparentMoves) {
+            if (!moveForDelete(ctx, move.from(), move.to(), completed)) {
+                return rollbackOrThrow(ctx, completed, skillName);
+            }
+        }
+        if (!moveForDelete(ctx, src, archiveDest, completed)) {
+            return rollbackOrThrow(ctx, completed, skillName);
+        }
+        invalidateDiscoveryCache(ctx);
+        return true;
+    }
+
+    /**
+     * Plans moves for the outermost discovered skill roots below {@code src}. Returns {@code null}
+     * when a destination already exists or another conflict prevents the whole delete.
+     */
+    private List<PathMove> planDescendantMoves(String src, RuntimeContext ctx) {
+        String srcKey = pathKey(src);
+        List<String> candidates = new ArrayList<>();
+        for (FileInfo fi : findManifestMatches(ctx)) {
+            try {
+                ReadResult rr = filesystem.read(ctx, fi.path(), 0, 0);
+                if (!rr.isSuccess() || rr.fileData() == null || rr.fileData().content() == null) {
+                    continue;
+                }
+                SkillUtil.createFrom(rr.fileData().content(), null, source);
+                String root = manifestDirectory(fi.path());
+                if (pathKey(root).startsWith(srcKey + "/")) {
+                    candidates.add(root);
+                }
+            } catch (Exception e) {
+                log.debug(
+                        "Failed to inspect descendant skill at '{}': {}",
+                        fi.path(),
+                        e.getMessage());
+            }
+        }
+        candidates.sort(Comparator.comparingInt(root -> pathKey(root).length()));
+
+        List<String> outermost = new ArrayList<>();
+        for (String candidate : candidates) {
+            String candidateKey = pathKey(candidate);
+            boolean nested = false;
+            for (String selected : outermost) {
+                if (candidateKey.startsWith(pathKey(selected) + "/")) {
+                    nested = true;
+                    break;
+                }
+            }
+            if (!nested) {
+                outermost.add(candidate);
+            }
+        }
+
+        String parent = parentDirectory(src);
+        List<PathMove> moves = new ArrayList<>();
+        for (String descendant : outermost) {
+            String relative = pathKey(descendant).substring(srcKey.length() + 1);
+            String dest = joinPath(parent, relative);
+            for (PathMove existing : moves) {
+                if (pathKey(existing.to()).equals(pathKey(dest))) {
+                    log.warn("Duplicate reparent destination for '{}'", dest);
+                    return null;
+                }
+            }
+            if (filesystem.exists(ctx, dest)) {
+                log.warn("Cannot delete skill: reparent destination already exists: {}", dest);
+                return null;
+            }
+            moves.add(new PathMove(descendant, dest));
+        }
+        return moves;
+    }
+
+    private boolean moveForDelete(
+            RuntimeContext ctx, String from, String to, List<PathMove> completed) {
+        try {
+            WriteResult result = filesystem.move(ctx, from, to);
+            if (result == null || !result.isSuccess()) {
+                log.warn(
+                        "Failed to move '{}' to '{}' while deleting a skill: {}",
+                        from,
+                        to,
+                        result == null ? "no result" : result.error());
+                return false;
+            }
+            completed.add(new PathMove(from, to));
+            return true;
+        } catch (Exception e) {
+            log.warn(
+                    "Failed to move '{}' to '{}' while deleting a skill: {}",
+                    from,
+                    to,
+                    e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean rollbackOrThrow(
+            RuntimeContext ctx, List<PathMove> completed, String skillName) {
+        boolean rollbackSucceeded = true;
+        for (int i = completed.size() - 1; i >= 0; i--) {
+            PathMove move = completed.get(i);
+            try {
+                WriteResult result = filesystem.move(ctx, move.to(), move.from());
+                if (result == null || !result.isSuccess()) {
+                    rollbackSucceeded = false;
+                    log.error(
+                            "Failed to roll back '{}' to '{}' while deleting skill '{}': {}",
+                            move.to(),
+                            move.from(),
+                            skillName,
+                            result == null ? "no result" : result.error());
+                }
+            } catch (Exception e) {
+                rollbackSucceeded = false;
+                log.error(
+                        "Failed to roll back '{}' to '{}' while deleting skill '{}': {}",
+                        move.to(),
+                        move.from(),
+                        skillName,
+                        e.getMessage());
+            }
+        }
+        if (!rollbackSucceeded) {
+            invalidateDiscoveryCache(ctx);
+            throw new IllegalStateException(
+                    "Failed to roll back workspace skill delete for '" + skillName + "'");
+        }
+        return false;
     }
 
     // =========================================================================
@@ -706,26 +878,18 @@ public class WorkspaceSkillRepository
         if (path == null || base == null) {
             return null;
         }
-        String normalized = path.replace('\\', '/');
-        String b = base.replace('\\', '/');
-
-        // base = "." or "" → treat the whole path as relative.
-        if (b.isEmpty() || ".".equals(b)) {
-            return normalized.replaceFirst("^/+", "");
-        }
-        while (b.startsWith("/")) {
-            b = b.substring(1);
-        }
-        while (b.endsWith("/")) {
-            b = b.substring(0, b.length() - 1);
+        String normalized = pathKey(path);
+        String b = pathKey(base);
+        if (b.isEmpty()) {
+            return normalized;
         }
         if (normalized.startsWith(b + "/")) {
             return normalized.substring(b.length() + 1);
         }
         String marker = "/" + b + "/";
-        int idx = normalized.indexOf(marker);
+        int idx = ("/" + normalized).indexOf(marker);
         if (idx >= 0) {
-            return normalized.substring(idx + marker.length());
+            return ("/" + normalized).substring(idx + marker.length());
         }
         return null;
     }

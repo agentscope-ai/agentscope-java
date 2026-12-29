@@ -216,15 +216,19 @@ public class FileSystemSkillRepository implements AgentSkillRepository {
     @Override
     public AgentSkill getSkill(String name) {
         // Single-skill lookup is rare on the hot path; just go through the same cache by
-        // running getAllSkills(), and pick the matching one. This keeps mtime invalidation
-        // logic in one place.
+        // running getAllSkills(), and pick the last matching one. This keeps mtime invalidation
+        // logic in one place and follows the middleware's last-entry-wins selection.
         if (name == null || name.isEmpty()) {
             return null;
         }
+        AgentSkill selected = null;
         for (AgentSkill skill : getAllSkills()) {
             if (name.equals(skill.getName())) {
-                return skill;
+                selected = skill;
             }
+        }
+        if (selected != null) {
+            return selected;
         }
         // Fallback path for cases where a skill was just written and the cache hasn't seen
         // it: read directly. Honour the lazy flag.

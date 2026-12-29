@@ -41,6 +41,7 @@ import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.AgentSkillRepositoryInfo;
+import io.agentscope.core.skill.repository.FileSystemSkillRepository;
 import io.agentscope.core.tool.SchemaOnlyTool;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.ToolMergeMode;
@@ -836,5 +837,31 @@ class DynamicSkillMiddlewareTest {
         // Per-call reload semantics are preserved: the repository is still read on every call;
         // only the box build/upload is skipped on the cache hit.
         org.mockito.Mockito.verify(repo, org.mockito.Mockito.times(2)).getAllSkills();
+    }
+
+    @Test
+    void fileSystemDuplicateSelectionMatchesLastEntryUsedByMiddleware() throws Exception {
+        Path base = workDir.resolve("duplicate-skills");
+        Path first = Files.createDirectories(base.resolve("a/demo"));
+        Path last = Files.createDirectories(base.resolve("b/demo"));
+        Files.writeString(
+                first.resolve("SKILL.md"),
+                "---\nname: demo\ndescription: A description here.\n---\nA body");
+        Files.writeString(
+                last.resolve("SKILL.md"),
+                "---\nname: demo\ndescription: B description here.\n---\nB body");
+
+        FileSystemSkillRepository repo =
+                new FileSystemSkillRepository(base, true, "test", false, true, 5);
+        DynamicSkillMiddleware mw = new DynamicSkillMiddleware(List.of(repo));
+        RuntimeContext rc = grantRc();
+
+        mw.onSystemPrompt(agent, rc, "").block();
+        SkillBox box = rc.get(SkillBox.class);
+        assertNotNull(box);
+        AgentSkill active = box.getSkill("demo_test");
+        assertNotNull(active);
+        assertEquals("B description here.", active.getDescription());
+        assertEquals("B description here.", repo.getSkill("demo").getDescription());
     }
 }

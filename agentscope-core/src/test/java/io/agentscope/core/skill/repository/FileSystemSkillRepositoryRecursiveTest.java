@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.skill.repository;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -33,6 +34,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -258,6 +260,66 @@ class FileSystemSkillRepositoryRecursiveTest {
     }
 
     @Test
+    void forcedSaveOfLazyNestedSkillPreservesUnloadedResources() throws IOException {
+        Path nested = writeSkillAt(baseDir.resolve("category/lint"), "lint", "old body");
+        Path guide = nested.resolve("guide.txt");
+        byte[] originalGuide = new byte[] {1, 2, 3, 42, -1};
+        Files.write(guide, originalGuide);
+        FileSystemSkillRepository repository =
+                new FileSystemSkillRepository(baseDir, true, null, true, true, 5);
+
+        AgentSkill loaded = repository.getSkill("lint");
+        assertNotNull(loaded);
+        assertFalse(loaded.isResourcesLoaded());
+        assertTrue(loaded.getResources().isEmpty());
+
+        AgentSkill updated = loaded.toBuilder().skillContent("updated body").build();
+        assertFalse(updated.isResourcesLoaded());
+        assertTrue(repository.save(List.of(updated), true));
+
+        assertTrue(Files.readString(nested.resolve("SKILL.md")).contains("updated body"));
+        assertArrayEquals(originalGuide, Files.readAllBytes(guide));
+    }
+
+    @Test
+    void forcedSaveOfLazyTopLevelSkillPreservesUnloadedResourcesWithScanSubdirDisabled()
+            throws IOException {
+        Path lint = writeSkillAt(baseDir.resolve("lint"), "lint", "old body");
+        Path guide = lint.resolve("guide.txt");
+        Files.writeString(guide, "guide bytes", StandardCharsets.UTF_8);
+        FileSystemSkillRepository repository =
+                new FileSystemSkillRepository(baseDir, true, null, true, false);
+
+        AgentSkill loaded = repository.getSkill("lint");
+        assertNotNull(loaded);
+        assertFalse(loaded.isResourcesLoaded());
+        assertTrue(
+                repository.save(
+                        List.of(loaded.toBuilder().skillContent("updated body").build()), true));
+
+        assertTrue(Files.readString(lint.resolve("SKILL.md")).contains("updated body"));
+        assertEquals("guide bytes", Files.readString(guide));
+    }
+
+    @Test
+    void explicitResourceReplacementOnLazySkillStillDeletesOldResources() throws IOException {
+        Path nested = writeSkillAt(baseDir.resolve("category/lint"), "lint", "old body");
+        Path guide = nested.resolve("guide.txt");
+        Files.writeString(guide, "old guide", StandardCharsets.UTF_8);
+        FileSystemSkillRepository repository =
+                new FileSystemSkillRepository(baseDir, true, null, true, true, 5);
+        AgentSkill loaded = repository.getSkill("lint");
+
+        AgentSkill replaced =
+                loaded.toBuilder().resources(Map.of("new.txt", "new resource")).build();
+        assertTrue(replaced.isResourcesLoaded());
+        assertTrue(repository.save(List.of(replaced), true));
+
+        assertFalse(Files.exists(guide));
+        assertEquals("new resource", Files.readString(nested.resolve("new.txt")));
+    }
+
+    @Test
     void forcedSaveRefusesToDeleteCategoryDirectoryThatIsNotTheMatchingSkill() throws IOException {
         Path nested = writeSkillAt(baseDir.resolve("tools/lint"), "lint", "lint body");
         Path resource = Files.createDirectories(nested.resolve("scripts")).resolve("run.sh");
@@ -281,6 +343,94 @@ class FileSystemSkillRepositoryRecursiveTest {
         assertEquals("echo lint", Files.readString(resource, StandardCharsets.UTF_8));
         assertFalse(Files.exists(baseDir.resolve("tools/SKILL.md")));
         assertEquals(List.of("lint"), skillNames(repository.getAllSkills()));
+    }
+
+    @Test
+    void recursiveDuplicateSelectionUsesLastMatchForLookupSaveAndDelete() throws IOException {
+        Path first =
+                writeSkillAt(baseDir.resolve("a/demo"), "demo", "A description here.", "A body");
+        Path last =
+                writeSkillAt(baseDir.resolve("b/demo"), "demo", "B description here.", "B body");
+        FileSystemSkillRepository repository = recursiveRepository(5);
+
+        assertEquals(
+                List.of("A description here.", "B description here."),
+                repository.getAllSkills().stream().map(AgentSkill::getDescription).toList());
+        assertEquals("B description here.", repository.getSkill("demo").getDescription());
+        assertEquals(
+                "B description here.",
+                SkillFileSystemHelper.loadSkill(baseDir, "demo", "source", false, true, 5)
+                        .getDescription());
+
+        AgentSkill updated =
+                repository.getSkill("demo").toBuilder().skillContent("B updated").build();
+        assertTrue(repository.save(List.of(updated), true));
+        assertTrue(Files.readString(last.resolve("SKILL.md")).contains("B updated"));
+        assertFalse(Files.readString(first.resolve("SKILL.md")).contains("B updated"));
+
+        assertTrue(repository.delete("demo"));
+        assertFalse(Files.exists(last));
+        assertTrue(Files.exists(first.resolve("SKILL.md")));
+        assertEquals("A description here.", repository.getSkill("demo").getDescription());
+    }
+
+    @Test
+    void invalidLastManifestIsNotSelectedAsLastValidMatch() throws IOException {
+        Path valid =
+                writeSkillAt(baseDir.resolve("a/demo"), "demo", "A description here.", "A body");
+        Path invalid = Files.createDirectories(baseDir.resolve("b/demo"));
+        String invalidMarkdown = "---\nname: demo\n---\ninvalid body";
+        Files.writeString(invalid.resolve("SKILL.md"), invalidMarkdown, StandardCharsets.UTF_8);
+        FileSystemSkillRepository repository = recursiveRepository(5);
+
+        assertEquals(List.of("demo"), skillNames(repository.getAllSkills()));
+        assertEquals("A description here.", repository.getSkill("demo").getDescription());
+        assertEquals(
+                "A description here.",
+                SkillFileSystemHelper.loadSkill(baseDir, "demo", "source", false, true, 5)
+                        .getDescription());
+
+        AgentSkill updated =
+                repository.getSkill("demo").toBuilder().skillContent("A updated").build();
+        assertTrue(repository.save(List.of(updated), true));
+        assertTrue(Files.readString(valid.resolve("SKILL.md")).contains("A updated"));
+        assertEquals(
+                invalidMarkdown,
+                Files.readString(invalid.resolve("SKILL.md"), StandardCharsets.UTF_8));
+
+        assertTrue(repository.delete("demo"));
+        assertFalse(Files.exists(valid));
+        assertTrue(Files.exists(invalid.resolve("SKILL.md")));
+    }
+
+    @Test
+    void nonRecursiveDuplicateSelectionUsesLastMatchForLookupSaveAndDelete() throws IOException {
+        Path first =
+                writeSkillAt(baseDir.resolve("a-demo"), "demo", "A description here.", "A body");
+        Path last =
+                writeSkillAt(baseDir.resolve("b-demo"), "demo", "B description here.", "B body");
+        FileSystemSkillRepository repository =
+                new FileSystemSkillRepository(baseDir, true, "source", false, false);
+
+        assertEquals(
+                List.of("A description here.", "B description here."),
+                repository.getAllSkills().stream().map(AgentSkill::getDescription).toList());
+        assertEquals("B description here.", repository.getSkill("demo").getDescription());
+        assertEquals(
+                "B description here.",
+                SkillFileSystemHelper.loadSkill(baseDir, "demo", "source", false, false, 5)
+                        .getDescription());
+
+        AgentSkill updated =
+                repository.getSkill("demo").toBuilder().skillContent("B updated").build();
+        assertTrue(repository.save(List.of(updated), true));
+        assertTrue(Files.readString(last.resolve("SKILL.md")).contains("B updated"));
+        assertFalse(Files.readString(first.resolve("SKILL.md")).contains("B updated"));
+
+        assertTrue(repository.delete("demo"));
+        assertFalse(Files.exists(last));
+        assertTrue(Files.exists(first.resolve("SKILL.md")));
+        assertEquals("A description here.", repository.getSkill("demo").getDescription());
     }
 
     @Test
@@ -309,6 +459,11 @@ class FileSystemSkillRepositoryRecursiveTest {
     }
 
     private static Path writeSkillAt(Path dir, String name, String body) throws IOException {
+        return writeSkillAt(dir, name, name + " description", body);
+    }
+
+    private static Path writeSkillAt(Path dir, String name, String description, String body)
+            throws IOException {
         Files.createDirectories(dir);
         String markdown =
                 "---\n"
@@ -316,8 +471,8 @@ class FileSystemSkillRepositoryRecursiveTest {
                         + name
                         + "\n"
                         + "description: "
-                        + name
-                        + " description\n"
+                        + description
+                        + "\n"
                         + "---\n"
                         + body;
         Files.writeString(dir.resolve("SKILL.md"), markdown, StandardCharsets.UTF_8);

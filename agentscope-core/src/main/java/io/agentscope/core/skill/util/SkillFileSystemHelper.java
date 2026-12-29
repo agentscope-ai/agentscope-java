@@ -238,7 +238,10 @@ public final class SkillFileSystemHelper {
             Map<String, String> resources =
                     includeResources ? loadResources(skillDir, skillFile) : null;
             AgentSkill base = SkillUtil.createFrom(skillMdContent, resources, source);
-            return base.toBuilder().originDir(skillDir.toAbsolutePath().normalize()).build();
+            return base.toBuilder()
+                    .originDir(skillDir.toAbsolutePath().normalize())
+                    .resourcesLoaded(includeResources)
+                    .build();
         } catch (IOException e) {
             throw new RuntimeException("Failed to load skill from: " + skillDir, e);
         }
@@ -255,7 +258,7 @@ public final class SkillFileSystemHelper {
      * @param baseDir root directory containing skill folders
      * @param scanSubdir whether to scan nested category directories
      * @param maxScanDepth maximum depth of a skill root below {@code baseDir}
-     * @return skill root directories; sorted by relative path in recursive mode
+     * @return skill root directories sorted by relative path
      */
     public static List<Path> scanSkillDirectories(
             Path baseDir, boolean scanSubdir, int maxScanDepth) {
@@ -274,21 +277,21 @@ public final class SkillFileSystemHelper {
             } catch (IOException e) {
                 throw new RuntimeException("Failed to list skill directories", e);
             }
-            return skillDirs;
-        }
-
-        boolean depthLimited;
-        try {
-            depthLimited = collectSkillDirectories(baseDir, 1, options.maxScanDepth(), skillDirs);
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to list skill directories", e);
-        }
-        if (depthLimited) {
-            logger.warn(
-                    "Skill scan reached maxScanDepth={} under '{}'; deeper directories were not"
-                            + " scanned",
-                    options.maxScanDepth(),
-                    baseDir);
+        } else {
+            boolean depthLimited;
+            try {
+                depthLimited =
+                        collectSkillDirectories(baseDir, 1, options.maxScanDepth(), skillDirs);
+            } catch (IOException e) {
+                throw new RuntimeException("Failed to list skill directories", e);
+            }
+            if (depthLimited) {
+                logger.warn(
+                        "Skill scan reached maxScanDepth={} under '{}'; deeper directories were not"
+                                + " scanned",
+                        options.maxScanDepth(),
+                        baseDir);
+            }
         }
         Path absoluteBase = baseDir.toAbsolutePath().normalize();
         skillDirs.sort(
@@ -477,9 +480,7 @@ public final class SkillFileSystemHelper {
             for (AgentSkill skill : skills) {
                 String skillName = skill.getName();
                 Optional<Path> discoveredSkillDir =
-                        options.scanSubdir()
-                                ? findSkillDirectoryByName(baseDir, skillName, options)
-                                : Optional.empty();
+                        findSkillDirectoryByName(baseDir, skillName, options);
                 Path skillDir =
                         discoveredSkillDir.orElseGet(
                                 () -> validateAndResolvePath(baseDir, skillName));
@@ -495,9 +496,13 @@ public final class SkillFileSystemHelper {
                                 skillDir,
                                 skillName);
                         continue;
-                    } else {
+                    } else if (skill.isResourcesLoaded()) {
                         logger.info("Overwriting existing skill directory: {}", skillName);
                         deleteDirectory(skillDir);
+                    } else {
+                        logger.info(
+                                "Updating lazy skill '{}' in place; preserving unloaded resources",
+                                skillName);
                     }
                 }
 
@@ -771,13 +776,19 @@ public final class SkillFileSystemHelper {
             return Optional.empty();
         }
 
+        Path selected = null;
         for (Path dir :
                 scanSkillDirectories(baseDir, options.scanSubdir(), options.maxScanDepth())) {
-            if (skillName.equals(readSkillName(dir).orElse(null))) {
-                return Optional.of(dir);
+            try {
+                AgentSkill skill = loadSkillFromDirectory(dir, null, false);
+                if (skillName.equals(skill.getName())) {
+                    selected = dir;
+                }
+            } catch (Exception e) {
+                logger.warn("Failed to load skill from '{}': {}", dir, e.getMessage());
             }
         }
-        return Optional.empty();
+        return Optional.ofNullable(selected);
     }
 
     private static Optional<String> readSkillName(Path skillDir) {

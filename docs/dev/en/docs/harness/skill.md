@@ -156,7 +156,7 @@ workspace/skills/
         └── run-checks.sh
 ```
 
-Workspace skill discovery is recursive, so skills can also live in nested category directories below `skills/`. Resources are resolved relative to the manifest's parent directory. Directories starting with `.` or `_` are treated as metadata and ignored at any depth. Pass `maxScanDepth` to the `WorkspaceSkillRepository` constructor to exclude skills deeper than that many directory levels below the skills root (a direct child skill is depth `1`); the default is unlimited, and the limit filters discovery results rather than the backend's glob traversal.
+Workspace skill discovery is recursive, so skills can also live in nested category directories below `skills/`. Resources are resolved relative to the manifest's parent directory. Directories starting with `.` or `_` are treated as metadata and ignored at any depth. Pass `maxScanDepth` to the `WorkspaceSkillRepository` constructor to exclude skills deeper than that many directory levels below the skills root (a direct child skill is depth `1`); the default is unlimited, and the limit filters discovery results rather than the backend's glob traversal. Deleting a skill archives its directory. The skills root itself cannot be archived, so a skill whose manifest lives directly in the skills root cannot be deleted. If the deleted directory contains independently discovered descendant skills, their outermost subtrees are moved to the deleted directory's parent first (preserving their relative paths); if a destination already exists, the whole delete is refused and nothing is moved.
 
 Best for project-specific rules, internal conventions.
 
