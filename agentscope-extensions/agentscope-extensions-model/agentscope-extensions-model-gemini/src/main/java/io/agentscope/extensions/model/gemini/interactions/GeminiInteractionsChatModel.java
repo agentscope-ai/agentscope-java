@@ -161,72 +161,75 @@ public class GeminiInteractionsChatModel extends ChatModelBase implements AutoCl
     private Flux<ChatResponse> doStream0(
             List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
         return Flux.defer(
-                () -> {
-                    Instant startTime = Instant.now();
-                    GenerateOptions effective =
-                            GenerateOptions.mergeOptions(options, defaultOptions);
-                    String effectiveModel =
-                            InteractionsRequestMapper.hasText(effective.getModelName())
-                                    ? effective.getModelName()
-                                    : modelName;
-                    try {
-                        CreateModelInteraction body =
-                                InteractionsRequestMapper.mapRequest(
-                                        messages,
-                                        tools,
-                                        effective,
-                                        modelName,
-                                        apiKey,
-                                        baseUrl,
-                                        streamEnabled,
-                                        multiAgentFormatter);
-                        CreateInteractionRequest request =
-                                InteractionsRequestMapper.wrapStatelessRequest(body);
-                        boolean stream =
-                                effective.getStream() != null
-                                        ? effective.getStream()
-                                        : streamEnabled;
+                        () -> {
+                            Instant startTime = Instant.now();
+                            GenerateOptions effective =
+                                    GenerateOptions.mergeOptions(options, defaultOptions);
+                            String effectiveModel =
+                                    InteractionsRequestMapper.hasText(effective.getModelName())
+                                            ? effective.getModelName()
+                                            : modelName;
+                            try {
+                                CreateModelInteraction body =
+                                        InteractionsRequestMapper.mapRequest(
+                                                messages,
+                                                tools,
+                                                effective,
+                                                modelName,
+                                                apiKey,
+                                                baseUrl,
+                                                streamEnabled,
+                                                multiAgentFormatter);
+                                CreateInteractionRequest request =
+                                        InteractionsRequestMapper.wrapStatelessRequest(body);
+                                boolean stream =
+                                        effective.getStream() != null
+                                                ? effective.getStream()
+                                                : streamEnabled;
 
-                        if (stream) {
-                            return Flux.defer(
-                                            () -> {
-                                                CreateInteractionResponse response =
-                                                        interactionExecutor.apply(request);
-                                                return InteractionsStreamingAssembler.assemble(
-                                                        response.events(),
-                                                        startTime,
-                                                        effectiveModel);
-                                            })
-                                    .onErrorMap(
-                                            err ->
-                                                    InteractionsErrorTranslator.translate(
-                                                            err, effectiveModel))
-                                    .subscribeOn(ModelSchedulers.streams())
-                                    .publishOn(ModelSchedulers.responses(), 32);
-                        } else {
-                            return Flux.defer(
-                                            () -> {
-                                                CreateInteractionResponse response =
-                                                        interactionExecutor.apply(request);
-                                                Interaction interaction =
-                                                        response.interaction().orElse(null);
-                                                return Flux.just(
-                                                        InteractionsResponseParser.parse(
-                                                                interaction,
-                                                                startTime,
-                                                                effectiveModel));
-                                            })
-                                    .onErrorMap(
-                                            err ->
-                                                    InteractionsErrorTranslator.translate(
-                                                            err, effectiveModel))
-                                    .subscribeOn(ModelSchedulers.requests())
-                                    .publishOn(ModelSchedulers.responses(), 32);
-                        }
-                    } catch (Exception e) {
-                        return Flux.error(InteractionsErrorTranslator.translate(e, effectiveModel));
-                    }
-                });
+                                if (stream) {
+                                    return Flux.defer(
+                                                    () -> {
+                                                        CreateInteractionResponse response =
+                                                                interactionExecutor.apply(request);
+                                                        return InteractionsStreamingAssembler
+                                                                .assemble(
+                                                                        response.events(),
+                                                                        startTime,
+                                                                        effectiveModel);
+                                                    })
+                                            .onErrorMap(
+                                                    err ->
+                                                            InteractionsErrorTranslator.translate(
+                                                                    err, effectiveModel))
+                                            .subscribeOn(ModelSchedulers.streams())
+                                            .publishOn(ModelSchedulers.responses(), 32);
+                                } else {
+                                    return Flux.defer(
+                                                    () -> {
+                                                        CreateInteractionResponse response =
+                                                                interactionExecutor.apply(request);
+                                                        Interaction interaction =
+                                                                response.interaction().orElse(null);
+                                                        return Flux.just(
+                                                                InteractionsResponseParser.parse(
+                                                                        interaction,
+                                                                        startTime,
+                                                                        effectiveModel));
+                                                    })
+                                            .onErrorMap(
+                                                    err ->
+                                                            InteractionsErrorTranslator.translate(
+                                                                    err, effectiveModel))
+                                            .subscribeOn(ModelSchedulers.requests())
+                                            .publishOn(ModelSchedulers.responses(), 32);
+                                }
+                            } catch (Exception e) {
+                                return Flux.error(
+                                        InteractionsErrorTranslator.translate(e, effectiveModel));
+                            }
+                        })
+                .subscribeOn(ModelSchedulers.requests());
     }
 
     /**
@@ -269,12 +272,18 @@ public class GeminiInteractionsChatModel extends ChatModelBase implements AutoCl
     }
 
     private static GenerateOptions ensureModuleDefaultOptions(GenerateOptions configuredDefaults) {
-        GenerateOptions retryFallback =
-                GenerateOptions.builder()
-                        .executionConfig(ExecutionConfig.builder().retryOn(moduleRetryOn()).build())
-                        .build();
-        GenerateOptions merged = GenerateOptions.mergeOptions(configuredDefaults, retryFallback);
-        return ModelUtils.ensureDefaultExecutionConfig(merged);
+        GenerateOptions effective = ModelUtils.ensureDefaultExecutionConfig(configuredDefaults);
+        ExecutionConfig executionConfig = effective.getExecutionConfig();
+        if (executionConfig != null && executionConfig.getRetryOn() != null) {
+            return effective;
+        }
+
+        ExecutionConfig moduleRetryConfig =
+                ExecutionConfig.builder().retryOn(moduleRetryOn()).build();
+        ExecutionConfig mergedExec =
+                ExecutionConfig.mergeConfigs(moduleRetryConfig, executionConfig);
+        return GenerateOptions.mergeOptions(
+                GenerateOptions.builder().executionConfig(mergedExec).build(), effective);
     }
 
     @Override

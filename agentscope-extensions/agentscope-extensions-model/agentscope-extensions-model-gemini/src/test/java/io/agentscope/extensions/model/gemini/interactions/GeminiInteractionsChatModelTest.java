@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -70,8 +71,11 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
 
 @Tag("unit")
@@ -212,6 +216,86 @@ class GeminiInteractionsChatModelTest {
                 streamReq.body().orElseThrow().createModelInteraction().orElseThrow();
         assertFalse(streamBody.store().orElseThrow());
         assertTrue(streamBody.stream().orElseThrow());
+    }
+
+    @Test
+    void testStreamingRequestPreparationRunsOnRequestScheduler() {
+        AtomicReference<String> formatterThread = new AtomicReference<>();
+        InteractionsMultiAgentFormatter formatter =
+                new InteractionsMultiAgentFormatter() {
+                    @Override
+                    public FormattedSteps format(List<Msg> messages) {
+                        formatterThread.set(Thread.currentThread().getName());
+                        return super.format(messages);
+                    }
+                };
+        GeminiInteractionsChatModel model =
+                new GeminiInteractionsChatModel(
+                        "key",
+                        null,
+                        MODEL,
+                        true,
+                        null,
+                        formatter,
+                        req ->
+                                streamResponse(
+                                        sseStream(
+                                                InteractionCompletedEvent.builder()
+                                                        .interaction(
+                                                                InteractionSseEventInteraction
+                                                                        .builder()
+                                                                        .id("ix_sched")
+                                                                        .status(
+                                                                                InteractionSseEventInteractionStatus
+                                                                                        .COMPLETED)
+                                                                        .build())
+                                                        .build())));
+
+        Scheduler callerScheduler = Schedulers.newSingle("gemini-interactions-caller");
+        try {
+            StepVerifier.create(
+                            model.stream(
+                                            List.of(userMsg("hi")),
+                                            List.of(),
+                                            GenerateOptions.builder().build())
+                                    .subscribeOn(callerScheduler))
+                    .expectNextCount(1)
+                    .verifyComplete();
+        } finally {
+            callerScheduler.dispose();
+        }
+        assertTrue(formatterThread.get().startsWith("agentscope-model-request"));
+    }
+
+    @Test
+    void testModuleDefaultsEnableTimeoutAndRetryWithoutReplacingCustomRetryOn() {
+        GeminiInteractionsChatModel model =
+                new GeminiInteractionsChatModel(
+                        "key", null, MODEL, false, null, null, req -> unaryResponse(null));
+
+        ExecutionConfig executionConfig = model.getDefaultOptions().getExecutionConfig();
+        assertNotNull(executionConfig);
+        assertEquals(ExecutionConfig.MODEL_DEFAULTS.getTimeout(), executionConfig.getTimeout());
+        assertEquals(
+                ExecutionConfig.MODEL_DEFAULTS.getMaxAttempts(), executionConfig.getMaxAttempts());
+        assertNotNull(executionConfig.getRetryOn());
+
+        Predicate<Throwable> customRetryOn = error -> false;
+        GenerateOptions customDefaults =
+                GenerateOptions.builder()
+                        .executionConfig(ExecutionConfig.builder().retryOn(customRetryOn).build())
+                        .build();
+        GeminiInteractionsChatModel customModel =
+                new GeminiInteractionsChatModel(
+                        "key",
+                        null,
+                        MODEL,
+                        false,
+                        customDefaults,
+                        null,
+                        req -> unaryResponse(null));
+        assertSame(
+                customRetryOn, customModel.getDefaultOptions().getExecutionConfig().getRetryOn());
     }
 
     @Test
