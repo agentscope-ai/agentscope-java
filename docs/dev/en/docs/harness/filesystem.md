@@ -433,6 +433,8 @@ Local mode actually produces an `OverlayFilesystem`:
 
 Reads check workspace first, then fall back to project (copy-on-write semantics). With namespaces enabled and the workspace nested inside the project, the project layer cannot see the workspace subtree: `ls`, `grep` and `glob` skip it, and spelling its physical path reads nothing. Shell `pwd` is the project directory, so `ls` shows project files; the shell and hard links are not bound by this boundary.
 
+A workspace directory can shadow a project file at the same path. In that case `glob` omits the project file and `ls` shows the workspace directory.
+
 #### Project-writable mode (`projectWritable`)
 
 By default all writes land in the workspace — fine for read/analyze scenarios, but if the agent's job is to **generate code** (e.g. scaffold a microservice), files end up in `.agentscope/workspace/` instead of the project directory.

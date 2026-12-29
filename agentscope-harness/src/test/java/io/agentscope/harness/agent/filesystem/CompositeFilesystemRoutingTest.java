@@ -25,7 +25,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -431,6 +433,90 @@ class CompositeFilesystemRoutingTest {
         assertFalse(fs.delete(CTX, "docs/C:/section").isSuccess());
         assertTrue(fs.exists(CTX, "docs/section/ordinary.md"));
         assertTrue(fs.exists(CTX, "docs/section/private/mounted.md"));
+    }
+
+    @Test
+    void overlayGlobDoesNotListLowerFileShadowedByLocalDirectory() throws Exception {
+        var upper = backend("local", "upper");
+        var lower = backend("remote", "lower");
+        var overlay = new OverlayFilesystem(upper, lower);
+        assertTrue(upper.write(CTX, "/guide.md/index.txt", "upper directory").isSuccess());
+        assertTrue(lower.write(CTX, "/guide.md", "lower file").isSuccess());
+        assertTrue(lower.write(CTX, "/visible.md", "visible").isSuccess());
+
+        assertFalse(overlay.read(CTX, "/guide.md", 0, 10).isSuccess());
+        assertTrue(overlay.read(CTX, "/visible.md", 0, 10).isSuccess());
+        assertEquals(
+                List.of("/visible.md"),
+                overlay.glob(CTX, "*.md", "/").matches().stream().map(FileInfo::path).toList());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/", "/docs/"})
+    void overlayGlobUsesTheUpperKeyScanForShadowing(String directory) {
+        var store = spy(new InMemoryStore());
+        var upper = new RemoteFilesystem(store);
+        var lower = new RemoteFilesystem(new InMemoryStore());
+        var overlay = new OverlayFilesystem(upper, lower);
+        String shadowed = directory + "guide.md";
+        String shared = directory + "shared.md";
+        String visible = directory + "guide.md-other.md";
+        assertTrue(upper.write(CTX, shadowed + "/index.txt", "upper directory").isSuccess());
+        assertTrue(upper.write(CTX, shared, "upper file").isSuccess());
+        assertTrue(lower.write(CTX, shadowed, "lower file").isSuccess());
+        assertTrue(lower.write(CTX, shared, "lower copy").isSuccess());
+        assertTrue(lower.write(CTX, visible, "visible").isSuccess());
+
+        upper.glob(CTX, "*.md", directory);
+        long baselineListCalls = listCalls(store);
+        var result = overlay.glob(CTX, "*.md", directory);
+        assertTrue(result.isSuccess(), result::error);
+        assertEquals(baselineListCalls, listCalls(store) - baselineListCalls);
+        assertEquals(
+                List.of(visible, shared), result.matches().stream().map(FileInfo::path).toList());
+        assertFalse(overlay.read(CTX, shadowed, 0, 10).isSuccess());
+        assertEquals("visible", overlay.read(CTX, visible, 0, 10).fileData().content());
+        assertEquals("upper file", overlay.read(CTX, shared, 0, 10).fileData().content());
+        assertTrue(
+                overlay.ls(CTX, directory).entries().stream()
+                        .anyMatch(
+                                entry ->
+                                        entry.isDirectory()
+                                                && entry.path().equals(shadowed + "/")));
+    }
+
+    private static long listCalls(InMemoryStore store) {
+        return mockingDetails(store).getInvocations().stream()
+                .filter(invocation -> invocation.getMethod().getName().equals("listKeys"))
+                .count();
+    }
+
+    @Test
+    void overlayGlobKeepsLegacyReplayReads() {
+        var upper = mock(AbstractFilesystem.class);
+        var lower = mock(AbstractFilesystem.class);
+        var olderMatch = FileInfo.ofFile("/guide.md", 1, "");
+        when(upper.requiresLegacyFilesystemReplay()).thenReturn(true);
+        when(upper.glob(CTX, "*.md", "/")).thenReturn(GlobResult.success(List.of()));
+        when(lower.glob(CTX, "*.md", "/")).thenReturn(GlobResult.success(List.of(olderMatch)));
+
+        assertEquals(
+                List.of(olderMatch),
+                new OverlayFilesystem(upper, lower).glob(CTX, "*.md", "/").matches());
+        verify(upper, never()).exists(any(), anyString());
+    }
+
+    @Test
+    void overlayGlobKeepsLowerResultsWhenUpperSearchFails() {
+        var upper = mock(AbstractFilesystem.class);
+        var lower = mock(AbstractFilesystem.class);
+        var lowerMatch = FileInfo.ofFile("/guide.md", 1, "");
+        when(upper.glob(CTX, "*.md", "/")).thenReturn(GlobResult.fail("backend unavailable"));
+        when(lower.glob(CTX, "*.md", "/")).thenReturn(GlobResult.success(List.of(lowerMatch)));
+
+        var result = new OverlayFilesystem(upper, lower).glob(CTX, "*.md", "/");
+        assertEquals(List.of(lowerMatch), result.matches());
+        verify(upper, never()).exists(any(), anyString());
     }
 
     @Test

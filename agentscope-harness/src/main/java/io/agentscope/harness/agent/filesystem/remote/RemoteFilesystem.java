@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.filesystem.remote;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.GlobListing;
 import io.agentscope.harness.agent.filesystem.model.EditResult;
 import io.agentscope.harness.agent.filesystem.model.FileData;
 import io.agentscope.harness.agent.filesystem.model.FileDownloadResponse;
@@ -48,6 +49,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
@@ -536,6 +539,16 @@ public class RemoteFilesystem implements AbstractFilesystem {
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
+        return globListing(runtimeContext, pattern, path, false).result();
+    }
+
+    /** Reuse the keys in this search when an overlay checks its upper layer for a file. */
+    public GlobListing globWithListing(RuntimeContext runtimeContext, String pattern, String path) {
+        return globListing(runtimeContext, pattern, path, true);
+    }
+
+    private GlobListing globListing(
+            RuntimeContext runtimeContext, String pattern, String path, boolean indexKeys) {
         String normalizedPath = normalizePath(path);
         String effectivePattern = pattern.startsWith("/") ? pattern.substring(1) : pattern;
 
@@ -561,7 +574,8 @@ public class RemoteFilesystem implements AbstractFilesystem {
                 FileSystems.getDefault().getPathMatcher("glob:" + directPattern);
 
         List<String> matched = new ArrayList<>();
-        for (String key : listAllKeys(runtimeContext, normalizedPath)) {
+        List<String> keys = listAllKeys(runtimeContext, normalizedPath);
+        for (String key : keys) {
             if (!matchesPathPrefix(key, normalizedPath)) {
                 continue;
             }
@@ -577,7 +591,30 @@ public class RemoteFilesystem implements AbstractFilesystem {
         List<FileInfo> results = new ArrayList<>();
         forEachFile(getNamespace(runtimeContext), matched, item -> results.add(fileInfoOf(item)));
         results.sort(Comparator.comparing(FileInfo::path));
-        return GlobResult.success(results);
+        return new GlobListing(
+                GlobResult.success(results),
+                indexKeys
+                        ? listedPaths(runtimeContext, normalizedPath, keys)
+                        : file -> exists(runtimeContext, file));
+    }
+
+    private Predicate<String> listedPaths(
+            RuntimeContext context, String directory, List<String> keys) {
+        var visible = new TreeSet<String>();
+        keys.forEach(key -> visible.add(canonicalKey(key)));
+        return file -> {
+            String key = normalizePath(file);
+            // A search below a directory cannot decide whether the directory itself is a file.
+            if (key.equals(directory) || relativeTo(key, directory) == null) {
+                return exists(context, file);
+            }
+            if (visible.contains(key)) {
+                return true;
+            }
+            String prefix = key + "/";
+            String next = visible.ceiling(prefix);
+            return next != null && next.startsWith(prefix);
+        };
     }
 
     private void forEachFile(

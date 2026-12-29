@@ -27,8 +27,10 @@ import io.agentscope.harness.agent.filesystem.model.GrepResult;
 import io.agentscope.harness.agent.filesystem.model.LsResult;
 import io.agentscope.harness.agent.filesystem.model.ReadResult;
 import io.agentscope.harness.agent.filesystem.model.WriteResult;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import java.nio.file.InvalidPathException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -53,7 +55,7 @@ import java.util.function.Supplier;
  *   <li>{@code write}/{@code edit} — always to upper (copy-on-write)
  *   <li>{@code delete} — removes from upper only; shared-layer files cannot be deleted
  *   <li>{@code grep}/{@code glob} — searches both layers; upper results override lower on path
- *       collision
+ *       collision. {@code glob} also hides lower files routed to upper directories
  *   <li>{@code exists} — true if present in either layer
  * </ul>
  *
@@ -274,25 +276,58 @@ public class OverlayFilesystem implements AbstractFilesystem {
 
     @Override
     public GlobResult glob(RuntimeContext runtimeContext, String pattern, String path) {
-        GlobResult upperResult = globOrNothing(upper, runtimeContext, pattern, path);
+        GlobListing listing = globUpper(runtimeContext, pattern, path);
+        GlobResult upperResult = listing.result();
         GlobResult lowerResult = globOrNothing(lower, runtimeContext, pattern, path);
 
         if (!upperResult.isSuccess() && !lowerResult.isSuccess()) {
             return lowerResult;
         }
 
+        Map<String, FileInfo> upperMatches = new LinkedHashMap<>();
+        if (upperResult.isSuccess() && upperResult.matches() != null) {
+            for (FileInfo fi : upperResult.matches()) {
+                upperMatches.put(FilesystemUtils.entryKey(fi.path()), fi);
+            }
+        }
         Map<String, FileInfo> merged = new LinkedHashMap<>();
         if (lowerResult.isSuccess() && lowerResult.matches() != null) {
             for (FileInfo fi : lowerResult.matches()) {
-                merged.put(FilesystemUtils.entryKey(fi.path()), fi);
+                String key = FilesystemUtils.entryKey(fi.path());
+                // A file-only search does not report directories, even though read routes to them.
+                if (!upperResult.isSuccess()
+                        || upperMatches.containsKey(key)
+                        || !isPresent(listing, fi.path())) {
+                    merged.put(key, fi);
+                }
             }
         }
-        if (upperResult.isSuccess() && upperResult.matches() != null) {
-            for (FileInfo fi : upperResult.matches()) {
-                merged.put(FilesystemUtils.entryKey(fi.path()), fi);
-            }
-        }
+        merged.putAll(upperMatches);
         return GlobResult.success(new ArrayList<>(merged.values()));
+    }
+
+    private GlobListing globUpper(RuntimeContext context, String pattern, String path) {
+        try {
+            if (requiresLegacyFilesystemReplay()) {
+                return new GlobListing(upper.glob(context, pattern, path), file -> false);
+            }
+            // A subclass can override glob or exists independently.
+            if (upper.getClass() == RemoteFilesystem.class) {
+                return ((RemoteFilesystem) upper).globWithListing(context, pattern, path);
+            }
+            return new GlobListing(
+                    upper.glob(context, pattern, path), file -> upper.exists(context, file));
+        } catch (SecurityException invisible) {
+            return new GlobListing(GlobResult.success(List.of()), file -> false);
+        }
+    }
+
+    private static boolean isPresent(GlobListing listing, String path) {
+        try {
+            return listing.exists().test(path);
+        } catch (InvalidPathException | SecurityException invisible) {
+            return false;
+        }
     }
 
     @Override
