@@ -284,6 +284,52 @@ class DockerSandboxCliTest {
         }
     }
 
+    @Test
+    void hydrateReportsNonZeroTarExitAndSuppressesArchiveReadFailure() throws Exception {
+        DockerSandbox sandbox =
+                new DockerSandbox(state("hydrate-write-failure-nonzero")) {
+                    @Override
+                    void runDockerCliBlocking(int timeoutSeconds, String... command) {
+                        // The mkdir round trip is covered by other CLI tests.
+                    }
+                };
+        Process tar = mock(Process.class);
+        when(tar.getOutputStream()).thenReturn(new ByteArrayOutputStream());
+        when(tar.getErrorStream())
+                .thenReturn(
+                        new ByteArrayInputStream("tar failed".getBytes(StandardCharsets.UTF_8)));
+        when(tar.waitFor(anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(tar.exitValue()).thenReturn(23);
+        InputStream archive =
+                new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        throw new IOException("archive read failed");
+                    }
+                };
+
+        try (var ignored =
+                mockConstruction(
+                        ProcessBuilder.class,
+                        (builder, context) -> {
+                            when(builder.start()).thenReturn(tar);
+                        })) {
+            SandboxException.SandboxRuntimeException error =
+                    assertThrows(
+                            SandboxException.SandboxRuntimeException.class,
+                            () -> sandbox.doHydrateWorkspace(archive));
+
+            assertEquals(
+                    io.agentscope.harness.agent.sandbox.SandboxErrorCode
+                            .WORKSPACE_ARCHIVE_READ_ERROR,
+                    error.getErrorCode());
+            assertTrue(error.getMessage().contains("exit=23"));
+            assertEquals(1, error.getSuppressed().length);
+            assertTrue(error.getSuppressed()[0] instanceof IOException);
+            assertEquals("archive read failed", error.getSuppressed()[0].getMessage());
+        }
+    }
+
     private static DockerSandboxState state(String sessionId) {
         DockerSandboxState state = new DockerSandboxState();
         state.setSessionId(sessionId);
