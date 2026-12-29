@@ -430,6 +430,37 @@ Run `AutoContinuationExample` in the documentation examples module to try both s
 
 ### Generating structured output
 
+#### Direct model calls
+
+For extraction or classification, call `Model.generateStructuredOutput` directly. The returned `Mono<StructuredResponse<T>>` contains the validated object and the successful model response. Omit the third argument to use the model's default execution policy.
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.model.ExecutionConfig;
+import io.agentscope.core.model.GenerateOptions;
+import java.util.List;
+
+record Contact(String name, String email) {}
+
+var options = GenerateOptions.builder()
+        .executionConfig(ExecutionConfig.builder().maxAttempts(2).build())
+        .build();
+var response = model.generateStructuredOutput(
+        List.of(new UserMessage("Extract the contact: Alex, alex@example.com")),
+        Contact.class, options).block();
+
+System.out.println(response.data().email());
+System.out.println(response.rawResponse().getUsage());
+```
+
+The model first requests the named `generate_structured_output` tool, then tries automatic tool selection. On models with per-request thinking control, it can retry the named tool with thinking disabled for that request. The final attempt sends the schema in a JSON-only prompt and omits the structured output tool. The adapter may still include server-side tools configured on the model. Unsupported named tool choices are skipped. An explicit `toolChoice` selects a single strategy. With `ToolChoice.Specific`, the supplied name becomes the output tool's name.
+
+DashScope skips the first named call when thinking is enabled because the provider would convert it to automatic selection. With thinking already disabled, the model skips the extra named retry. An unset value leaves the initial decision to the service, so explicitly disabling thinking can still change the request.
+
+Invalid output or a rejected tool choice can trigger the next strategy. Each attempt starts fresh: `maxContinuations` never resumes JSON. Truncated responses are rejected even if the JSON parses. If the final attempt is truncated, the publisher signals `StructuredOutputError`; validation failures signal `StructuredOutputException`. Transient failures use the provider's execution policy within the current strategy. Here, two attempts include the initial request.
+
+#### Agent calls
+
 The agent layer offers a convenience overload for binding the model output to a Java POJO via `ReActAgent.call(msgs, structuredOutputClass, runtimeContext)`:
 
 ```java

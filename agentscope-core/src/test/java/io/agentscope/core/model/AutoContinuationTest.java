@@ -87,6 +87,27 @@ class AutoContinuationTest {
     }
 
     @Test
+    void schemaPromptMustNotResumeAsFreeText() {
+        record Answer(String city) {}
+        var model =
+                new Fake(
+                        n ->
+                                n == 1
+                                        ? Flux.just(part("id", "{\"city\":\"Ber", "length", 2))
+                                        : Flux.just(part("other", "lin\"}", "stop", 2)));
+        var options =
+                GenerateOptions.builder().maxContinuations(1).stream(false)
+                        .toolChoice(new ToolChoice.None())
+                        .build();
+
+        StepVerifier.create(model.generateStructuredOutput(INPUT, Answer.class, options))
+                .expectError(StructuredOutputError.class)
+                .verify();
+        assertEquals(1, model.requests.size());
+        assertEquals(1, options.getMaxContinuations());
+    }
+
+    @Test
     void zeroBudgetPreservesEvenAStructuredFrame() {
         ChatResponse truncated = part("id", "{", "length", 1);
         Fake model = new Fake(n -> Flux.just(truncated));
