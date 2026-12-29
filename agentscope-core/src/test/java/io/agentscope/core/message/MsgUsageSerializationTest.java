@@ -141,9 +141,12 @@ class MsgUsageSerializationTest {
                         .textContent("reply")
                         .metadata(metadata)
                         .build();
+        int originalHashCode = msg.hashCode();
 
         ChatUsage usage = msg.getChatUsage();
 
+        assertEquals(originalHashCode, msg.hashCode());
+        assertEquals(metadata, msg.getMetadata());
         assertNotNull(usage);
         assertEquals(100, usage.getInputTokens());
         assertEquals(50, usage.getOutputTokens());

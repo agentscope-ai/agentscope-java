@@ -19,6 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,6 +28,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.Agent;
+import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
@@ -34,12 +37,14 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.core.tool.mcp.McpClientWrapperTestSupport;
 import io.agentscope.core.tool.mcp.McpTool;
+import io.agentscope.core.tool.test.GrantTestUtils;
 import io.agentscope.core.tool.test.SampleTools;
 import io.agentscope.core.tool.test.ToolTestUtils;
 import io.agentscope.core.util.JsonUtils;
 import io.modelcontextprotocol.spec.McpSchema;
 import java.lang.reflect.Type;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -96,6 +101,22 @@ class ToolkitTest {
                 .map(block -> ((TextBlock) block).getText())
                 .findFirst()
                 .orElse("");
+    }
+
+    @Test
+    void externalRoutingPreservesTheRegistrationAndIsolatesBrainFromHands() {
+        toolkit.registerTool(sampleTools);
+        var brain = toolkit.copy();
+        var tool = brain.getTool("add");
+        brain.routeExternally("add");
+        var call =
+                ToolUseBlock.builder().id("call").name("add").input(Map.of("a", 2, "b", 3)).build();
+        var param = ToolCallParam.builder().toolUseBlock(call).input(call.getInput()).build();
+
+        assertSame(tool, brain.getTool("add"));
+        assertTrue(brain.copy().callTool(param).block().isSuspended());
+        assertEquals("5", getResultText(toolkit.callTool(param).block()));
+        assertThrows(IllegalArgumentException.class, () -> brain.routeExternally("missing"));
     }
 
     @Test
@@ -286,7 +307,8 @@ class ToolkitTest {
         AgentTool first = namedAgentTool("remove_if_same_b");
         AgentTool second = namedAgentTool("remove_if_same_b");
         toolkit.registerAgentTool(first);
-        toolkit.registerAgentTool(second);
+        // Duplicate names fail fast since #3328; the replacement here is intentional.
+        toolkit.replaceAgentTool(second);
         assertFalse(
                 toolkit.removeToolIfSame("remove_if_same_b", first),
                 "stale instance after replace must return false");
@@ -328,6 +350,60 @@ class ToolkitTest {
                 tk.removeToolIfSame("remove_if_same_no_delete", tool),
                 "allowToolDeletion=false must return false");
         assertSame(tool, tk.getTool("remove_if_same_no_delete"));
+    }
+
+    @Test
+    @DisplayName("Build-time exclusions preserve deletion policy and group bindings")
+    void copyExcludingTools_preservesPolicyAndGroupsForRebinding() {
+        Toolkit source = new Toolkit(ToolkitConfig.builder().allowToolDeletion(false).build());
+        AgentTool original = new SchemaOnlyTool("original", "Original", Map.of());
+        AgentTool custom = new SchemaOnlyTool("custom", "Custom", Map.of());
+        source.createToolGroup("inactive", "Inactive tools", false);
+        source.registration().agentTool(original).group("inactive").apply();
+        source.registerAgentTool(custom);
+
+        Toolkit copy = source.copyExcludingTools(List.of(original));
+        assertNull(copy.getTool("original"));
+        assertSame(original, source.getTool("original"));
+        assertSame(custom, copy.getTool("custom"));
+        assertNotSame(source.getToolGroup("inactive"), copy.getToolGroup("inactive"));
+
+        AgentTool rebuilt = new SchemaOnlyTool("original", "Rebuilt", Map.of());
+        copy.registerAgentTool(rebuilt);
+        assertTrue(
+                copy.getToolSchemas().stream()
+                        .noneMatch(schema -> schema.getName().equals("original")));
+        copy.removeTool("custom");
+        assertSame(custom, copy.getTool("custom"));
+        assertSame(original, source.getTool("original"));
+    }
+
+    @Test
+    void copyExcludingTools_preservesNewerBindingAndItsMetadata() {
+        AgentTool original = new SchemaOnlyTool("sample", "Original", Map.of());
+        AgentTool replacement = new SchemaOnlyTool("sample", "Replacement", Map.of());
+        toolkit.registerAgentTool(original);
+        toolkit.replaceAgentTool(replacement);
+        toolkit.createToolGroup("inactive", "Inactive tools", false);
+        toolkit.addToolToGroup("inactive", "sample");
+
+        Toolkit copy = toolkit.copyExcludingTools(List.of(original));
+        assertSame(replacement, copy.getTool("sample"));
+        assertSame(replacement, toolkit.getTool("sample"));
+        assertTrue(copy.getToolSchemas().isEmpty());
+        copy.updateToolGroups(List.of("inactive"), true);
+        assertEquals("Replacement", copy.getToolSchemas().get(0).getDescription());
+        assertTrue(toolkit.getToolSchemas().isEmpty());
+    }
+
+    @Test
+    void copyExcludingTools_doesNotRecreateExcludedMetaTool() {
+        toolkit.registerMetaTool();
+        AgentTool metaTool = toolkit.getTool("reset_equipped_tools");
+        assertNotNull(metaTool);
+        assertNull(toolkit.copyExcludingTools(List.of(metaTool)).getTool("reset_equipped_tools"));
+        assertSame(metaTool, toolkit.getTool("reset_equipped_tools"));
+        assertNotSame(metaTool, toolkit.copy().getTool("reset_equipped_tools"));
     }
 
     @Test
@@ -422,12 +498,11 @@ class ToolkitTest {
         toolkit.createToolGroup("activeGroup", "Active tools", true);
         toolkit.createToolGroup("inactiveGroup", "Inactive tools", false);
 
-        // Register tools to different groups
+        // Register tools to the active group. The inactive group keeps a differently-named
+        // tool: the original test relied on a second same-named registration silently
+        // overriding the tool's group binding, which #3328 turned into a fail-fast error.
         toolkit.registration().tool(sampleTools).group("activeGroup").apply();
-
-        // Create a separate tool for inactive group
-        SampleTools inactiveTools = new SampleTools();
-        toolkit.registration().tool(inactiveTools).group("inactiveGroup").apply();
+        toolkit.registration().tool(new InactiveGroupTools()).group("inactiveGroup").apply();
 
         // Get a tool from inactive group (should exist in registry)
         AgentTool tool = toolkit.getTool("add");
@@ -447,13 +522,23 @@ class ToolkitTest {
         toolkit.updateToolGroups(List.of("activeGroup"), true);
         toolkit.updateToolGroups(List.of("inactiveGroup"), false);
         ToolResultBlock result1 =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(result1, "Should execute when group is active");
 
         // Now deactivate the group and try again
         toolkit.updateToolGroups(List.of("activeGroup"), false);
         ToolResultBlock result2 =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(result2, "Should return error response");
         assertTrue(
                 isErrorResult(result2),
@@ -484,7 +569,12 @@ class ToolkitTest {
                         .build();
 
         ToolResultBlock result =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(result, "Ungrouped tool should be callable");
         assertFalse(isErrorResult(result), "Ungrouped tool should execute successfully");
     }
@@ -509,7 +599,12 @@ class ToolkitTest {
                         .build();
 
         ToolResultBlock result =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(result, "Should execute tool from active group");
         assertFalse(isErrorResult(result), "Should succeed: " + getResultText(result));
     }
@@ -543,7 +638,12 @@ class ToolkitTest {
         toolkit.updateToolGroups(List.of("groupA"), true);
         toolkit.updateToolGroups(List.of("groupB"), false);
         ToolResultBlock resultWithGroupA =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(resultWithGroupA, "Should execute when groupA is active");
         assertFalse(
                 isErrorResult(resultWithGroupA),
@@ -552,7 +652,12 @@ class ToolkitTest {
         toolkit.updateToolGroups(List.of("groupA"), false);
         toolkit.updateToolGroups(List.of("groupB"), true);
         ToolResultBlock resultWithGroupB =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(resultWithGroupB, "Should execute when groupB is active");
         assertFalse(
                 isErrorResult(resultWithGroupB),
@@ -560,7 +665,12 @@ class ToolkitTest {
 
         toolkit.updateToolGroups(List.of("groupA", "groupB"), true);
         ToolResultBlock resultWithBoth =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(resultWithBoth, "Should execute when both groups are active");
         assertFalse(
                 isErrorResult(resultWithBoth),
@@ -568,7 +678,12 @@ class ToolkitTest {
 
         toolkit.updateToolGroups(List.of("groupA", "groupB"), false);
         ToolResultBlock resultWithNone =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(resultWithNone, "Should execute when no groups are active");
         assertTrue(
                 isErrorResult(resultWithNone),
@@ -613,7 +728,12 @@ class ToolkitTest {
 
         // First call should succeed
         ToolResultBlock result1 =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(result1, "First call should work");
         assertFalse(isErrorResult(result1), "First call should succeed");
 
@@ -622,7 +742,12 @@ class ToolkitTest {
 
         // Second call should be rejected
         ToolResultBlock result2 =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(result2, "Should return error response");
         assertTrue(isErrorResult(result2), "Second call should fail after group deactivation");
         String errorText = getResultText(result2);
@@ -689,7 +814,12 @@ class ToolkitTest {
                         .build();
 
         ToolResultBlock result =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(result, "Result should not be null");
         assertFalse(isErrorResult(result), "Execution should succeed");
 
@@ -733,7 +863,12 @@ class ToolkitTest {
                         .build();
 
         ToolResultBlock result =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         String resultText = getResultText(result);
 
         // Preset values should not be overridden by agent input
@@ -760,6 +895,9 @@ class ToolkitTest {
                 .tool(new DynamicContextTool())
                 .presetParameters(initialParams)
                 .apply();
+        assertTrue(toolkit.hasToolPresetParameter("dynamicContext", "sessionId"));
+        assertFalse(toolkit.hasToolPresetParameter("dynamicContext", "path"));
+        assertFalse(toolkit.hasToolPresetParameter("unknown", "sessionId"));
 
         // First call
         Map<String, Object> emptyInput = Map.of();
@@ -770,7 +908,12 @@ class ToolkitTest {
                         .content(JsonUtils.getJsonCodec().toJson(emptyInput))
                         .build();
         ToolResultBlock result1 =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall1).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall1)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertTrue(getResultText(result1).contains("session_001"), "Should use initial session");
 
         // Update preset parameters
@@ -785,8 +928,15 @@ class ToolkitTest {
                         .content(JsonUtils.getJsonCodec().toJson(emptyInput))
                         .build();
         ToolResultBlock result2 =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall2).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall2)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertTrue(getResultText(result2).contains("session_002"), "Should use updated session");
+        toolkit.updateToolPresetParameters("dynamicContext", null);
+        assertFalse(toolkit.hasToolPresetParameter("dynamicContext", "sessionId"));
     }
 
     @Test
@@ -1047,7 +1197,12 @@ class ToolkitTest {
         // This is the bug: callTool triggers ToolValidator.validateInput which fails
         // with "Schema validation error: Reference /$defs/Material cannot be resolved"
         ToolResultBlock result =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
 
         assertNotNull(result, "Result should not be null");
         assertFalse(
@@ -1141,7 +1296,12 @@ class ToolkitTest {
                         .build();
 
         ToolResultBlock result =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
 
         // Verify the custom converter was used
         assertNotNull(result, "Result should not be null");
@@ -1170,7 +1330,12 @@ class ToolkitTest {
                         .build();
 
         ToolResultBlock result =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
 
         // Verify the default converter was used (no custom prefix)
         assertNotNull(result, "Result should not be null");
@@ -1235,7 +1400,12 @@ class ToolkitTest {
                         .build();
 
         ToolResultBlock result =
-                toolkit.callTool(ToolCallParam.builder().toolUseBlock(toolCall).build()).block();
+                toolkit.callTool(
+                                ToolCallParam.builder()
+                                        .toolUseBlock(toolCall)
+                                        .runtimeContext(GrantTestUtils.grantRc())
+                                        .build())
+                        .block();
         assertNotNull(result, "Tool should execute successfully");
         assertFalse(isErrorResult(result), "Tool execution should not have errors");
     }
@@ -1364,6 +1534,14 @@ class ToolkitTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> toolkit.registration().propagateMeta(null, false));
+    }
+
+    /** Fixture: a tool that only lives in the inactive group of the group-gating test. */
+    static class InactiveGroupTools {
+        @Tool(name = "inactive_only", description = "Bound to the inactive group")
+        public String inactiveOnly() {
+            return "inactive";
+        }
     }
 
     @Test
@@ -1565,5 +1743,116 @@ class ToolkitTest {
                 @ToolParam(name = "delayMs", description = "Delay in milliseconds") long delayMs) {
             return Mono.delay(Duration.ofMillis(delayMs)).thenReturn("done");
         }
+    }
+
+    private static SchemaOnlyTool schemaTool(String name, String description) {
+        return new SchemaOnlyTool(
+                ToolSchema.builder()
+                        .name(name)
+                        .description(description)
+                        .parameters(Map.of("type", "object", "properties", Map.of()))
+                        .build());
+    }
+
+    @Test
+    @DisplayName(
+            "Should return ToolSchemas in deterministic lexicographical order across registration,"
+                    + " removal, and copy")
+    void testGetToolSchemasDeterministicOrderAcrossRegistrationRemovalAndCopy() {
+        Toolkit toolkitA = new Toolkit();
+        toolkitA.createToolGroup("g1", "group 1", true);
+        for (String name : List.of("zeta", "alpha", "mid")) {
+            toolkitA.registerAgentTool(schemaTool(name, "desc-" + name));
+        }
+        for (String name : List.of("grp_z", "grp_a")) {
+            toolkitA.registration().agentTool(schemaTool(name, "desc-" + name)).group("g1").apply();
+        }
+
+        Toolkit toolkitB = new Toolkit();
+        toolkitB.createToolGroup("g1", "group 1", true);
+        for (String name : List.of("mid", "zeta", "alpha")) {
+            toolkitB.registerAgentTool(schemaTool(name, "desc-" + name));
+        }
+        for (String name : List.of("grp_a", "grp_z")) {
+            toolkitB.registration().agentTool(schemaTool(name, "desc-" + name)).group("g1").apply();
+        }
+
+        List<String> expectedAll = List.of("alpha", "grp_a", "grp_z", "mid", "zeta");
+        List<String> expectedUngrouped = List.of("alpha", "mid", "zeta");
+
+        assertEquals(
+                expectedAll, toolkitA.getToolSchemas().stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedAll, toolkitB.getToolSchemas().stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedAll,
+                toolkitA.getToolSchemas(List.of("g1")).stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedAll,
+                toolkitB.getToolSchemas(List.of("g1")).stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedUngrouped,
+                toolkitA.getToolSchemas(List.of()).stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedUngrouped,
+                toolkitB.getToolSchemas(List.of()).stream().map(ToolSchema::getName).toList());
+
+        // Dynamic removal and re-registration in reverse order
+        toolkitA.removeTool("alpha");
+        toolkitA.removeTool("mid");
+        toolkitA.removeTool("zeta");
+        for (String name : List.of("mid", "zeta", "alpha")) {
+            toolkitA.registerAgentTool(schemaTool(name, "desc-" + name));
+        }
+        assertEquals(
+                expectedAll, toolkitA.getToolSchemas().stream().map(ToolSchema::getName).toList());
+
+        // Toolkit.copy() preserves deterministic order
+        Toolkit copied = toolkitA.copy();
+        assertEquals(
+                expectedAll, copied.getToolSchemas().stream().map(ToolSchema::getName).toList());
+        assertEquals(
+                expectedAll,
+                copied.getToolSchemas(List.of("g1")).stream().map(ToolSchema::getName).toList());
+    }
+
+    @Test
+    @DisplayName(
+            "Should sort backend tools and preserve external tool insertion order after backend")
+    void testGetToolSchemasWithRequestConfigPreservesExternalToolOrderAfterSortedBackend() {
+        Toolkit requestToolkit = new Toolkit();
+        for (String name : List.of("zeta", "alpha", "mid", "override_me")) {
+            requestToolkit.registerAgentTool(schemaTool(name, "backend-" + name));
+        }
+
+        LinkedHashMap<String, SchemaOnlyTool> externalTools = new LinkedHashMap<>();
+        externalTools.put("ext_z", schemaTool("ext_z", "external-ext_z"));
+        externalTools.put("override_me", schemaTool("override_me", "external-override_me"));
+        externalTools.put("ext_a", schemaTool("ext_a", "external-ext_a"));
+
+        ToolRequestConfig config =
+                new ToolRequestConfig(externalTools, ToolMergeMode.MERGE_EXTERNAL_PRIORITY);
+
+        List<String> expectedOrder =
+                List.of("alpha", "mid", "zeta", "ext_z", "override_me", "ext_a");
+
+        List<ToolSchema> withoutSurface = requestToolkit.getToolSchemas(List.of(), config, null);
+        assertEquals(expectedOrder, withoutSurface.stream().map(ToolSchema::getName).toList());
+        ToolSchema overriddenWithoutSurface =
+                withoutSurface.stream()
+                        .filter(s -> "override_me".equals(s.getName()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals("external-override_me", overriddenWithoutSurface.getDescription());
+
+        List<ToolSchema> withAllowAll =
+                requestToolkit.getToolSchemas(List.of(), config, CapabilitySurface.ALLOW_ALL);
+        assertEquals(expectedOrder, withAllowAll.stream().map(ToolSchema::getName).toList());
+        ToolSchema overriddenWithSurface =
+                withAllowAll.stream()
+                        .filter(s -> "override_me".equals(s.getName()))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals("external-override_me", overriddenWithSurface.getDescription());
     }
 }

@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.message.Msg;
@@ -69,7 +70,20 @@ class ConversationCompactorTruncateArgsTest {
         assertAll(
                 () ->
                         assertEquals(
-                                original.getMetadata(), truncated.getMetadata(), "tool metadata"),
+                                original.getMetadata().get(ToolUseBlock.METADATA_THOUGHT_SIGNATURE),
+                                truncated
+                                        .getMetadata()
+                                        .get(ToolUseBlock.METADATA_THOUGHT_SIGNATURE),
+                                "provider tool metadata"),
+                () ->
+                        assertEquals(
+                                Boolean.TRUE,
+                                truncated
+                                        .getMetadata()
+                                        .get(
+                                                ConversationCompactor
+                                                        .TOOL_ARGS_TRUNCATED_METADATA_KEY),
+                                "truncated marker metadata"),
                 () -> assertEquals(original.getState(), truncated.getState(), "tool state"),
                 () -> assertEquals(original.getId(), truncated.getId(), "tool id"),
                 () -> assertEquals(original.getName(), truncated.getName(), "tool name"));
@@ -82,12 +96,74 @@ class ConversationCompactorTruncateArgsTest {
         Msg truncatedMessage = truncate(originalMessage);
         ToolUseBlock truncated = toolBlock(truncatedMessage);
 
-        assertEquals("x".repeat(20) + config.getTruncationText(), truncated.getInput().get("code"));
+        String truncatedCode = (String) truncated.getInput().get("code");
+        assertEquals(config.formatTruncatedArg(100), truncatedCode);
+        assertTrue(
+                truncatedCode.startsWith(
+                        CompactionConfig.TruncateArgsConfig.OMITTED_ARG_SENTINEL
+                                + " original_chars=100>>"));
+        assertFalse(truncatedCode.startsWith("x".repeat(20)));
         assertEquals("short", truncated.getInput().get("label"));
         assertEquals(7, truncated.getInput().get("count"));
         assertEquals("x".repeat(100), original.getInput().get("code"));
         assertSame(originalMessage.getContent().get(1), truncatedMessage.getContent().get(1));
         assertEquals("original-message", originalMessage.getId());
+    }
+
+    @Test
+    void doesNotRetruncateAlreadyTruncatedToolUseBlockOnSubsequentPass() {
+        Msg firstPass = truncate(assistant(tool("x".repeat(100))));
+        Msg tail = Msg.builder().role(MsgRole.USER).textContent("keep").build();
+        List<Msg> secondInput = List.of(firstPass, tail);
+
+        List<Msg> secondPass = compactor.truncateArgs(secondInput, config);
+
+        assertSame(secondInput, secondPass);
+        assertSame(firstPass, secondPass.get(0));
+    }
+
+    @Test
+    void detectsSentinelAndCustomMarkerWithoutFalsePositivesOnNormalText() {
+        var customConfig =
+                CompactionConfig.TruncateArgsConfig.builder()
+                        .truncationText("…...[custom history omission marker for tests]")
+                        .build();
+        var shortCustomConfig =
+                CompactionConfig.TruncateArgsConfig.builder()
+                        .truncationText("... [truncated] ...")
+                        .build();
+        var sentinelPrefixedConfig =
+                CompactionConfig.TruncateArgsConfig.builder()
+                        .truncationText(
+                                CompactionConfig.TruncateArgsConfig.OMITTED_ARG_SENTINEL
+                                        + ">> custom history note")
+                        .build();
+
+        assertTrue(
+                CompactionConfig.TruncateArgsConfig.containsOmittedArgPlaceholder(
+                        config.formatTruncatedArg(5000), null));
+        assertTrue(
+                CompactionConfig.TruncateArgsConfig.containsOmittedArgPlaceholder(
+                        config.formatTruncatedArg(5000).toLowerCase(), null));
+        assertTrue(
+                CompactionConfig.TruncateArgsConfig.containsOmittedArgPlaceholder(
+                        CompactionConfig.TruncateArgsConfig.DEFAULT_TRUNCATION_NOTE_PREFIX
+                                + " to save context",
+                        null));
+        assertTrue(
+                CompactionConfig.TruncateArgsConfig.containsOmittedArgPlaceholder(
+                        "prefix\n[CUSTOM HISTORY OMISSION MARKER FOR TESTS]", customConfig));
+        assertFalse(
+                CompactionConfig.TruncateArgsConfig.containsOmittedArgPlaceholder(
+                        "# ordinary comment: rows omitted and [truncated] in log",
+                        shortCustomConfig));
+        assertFalse(
+                CompactionConfig.TruncateArgsConfig.containsOmittedArgPlaceholder(
+                        "# ordinary comment: rows omitted and [truncated] in log", customConfig));
+        assertEquals(
+                CompactionConfig.TruncateArgsConfig.OMITTED_ARG_SENTINEL
+                        + " original_chars=5000>> custom history note",
+                sentinelPrefixedConfig.formatTruncatedArg(5000));
     }
 
     @Test
@@ -99,6 +175,53 @@ class ConversationCompactorTruncateArgsTest {
         assertSame(recent, result.get(1));
         assertEquals("y".repeat(100), toolBlock(result.get(1)).getInput().get("code"));
         assertFalse(toolBlock(result.get(0)).getInput().equals(toolBlock(old).getInput()));
+    }
+
+    @Test
+    void usesConfiguredCounterForTruncationTriggerAndTokenKeepWindow() {
+        ConversationCompactor custom =
+                new ConversationCompactor(
+                        null, null, messages -> 1000L * messages.size(), message -> 1000L);
+        Msg old = assistant(tool("x".repeat(100)));
+        Msg recent = assistant(tool("y".repeat(100)));
+        Msg tail = Msg.builder().role(MsgRole.USER).textContent("now").build();
+        var tokenConfig =
+                CompactionConfig.TruncateArgsConfig.builder()
+                        .triggerMessages(0)
+                        .triggerTokens(2500)
+                        .keepTokens(1500)
+                        .maxArgLength(40)
+                        .build();
+
+        List<Msg> result = custom.truncateArgs(List.of(old, recent, tail), tokenConfig);
+
+        assertEquals(
+                tokenConfig.formatTruncatedArg(100),
+                toolBlock(result.get(0)).getInput().get("code"));
+        assertEquals(
+                tokenConfig.formatTruncatedArg(100),
+                toolBlock(result.get(1)).getInput().get("code"));
+        assertSame(tail, result.get(2));
+    }
+
+    @Test
+    void preservesOriginalWhenNoMessageFitsTheTokenKeepWindow() {
+        ConversationCompactor custom =
+                new ConversationCompactor(
+                        null, null, messages -> 1000L * messages.size(), message -> 1000L);
+        Msg old = assistant(tool("x".repeat(100)));
+        Msg recent = assistant(tool("y".repeat(100)));
+        var tokenConfig =
+                CompactionConfig.TruncateArgsConfig.builder()
+                        .triggerMessages(0)
+                        .triggerTokens(1500)
+                        .keepTokens(500)
+                        .maxArgLength(40)
+                        .build();
+
+        List<Msg> messages = List.of(old, recent);
+
+        assertSame(messages, custom.truncateArgs(messages, tokenConfig));
     }
 
     @Test

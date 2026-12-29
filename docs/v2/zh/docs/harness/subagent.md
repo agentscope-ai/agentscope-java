@@ -6,7 +6,7 @@ en_link: /v2/en/docs/harness/subagent
 
 ## 作用
 
-让主 agent 把"可独立处理、上下文重、可并行"的任务委派出去，避免主线程膨胀。每个子 agent 都是一个临时实例（本地的 `HarnessAgent` 或远程 stub），跑自己的会话，结果通过工具返回给父 agent。
+让主 agent 把"可独立处理、上下文重、可并行"的任务委派出去，避免主线程膨胀。每个子 agent（本地 `HarnessAgent` 或远程 stub）跑自己的会话，与父对话相互独立：每次调用——带任务的 spawn，或 `agent_send` follow-up——都完整跑完并返回本次调用的结果（同步走工具结果，后台任务经推送回传）。存活的本地子 agent 在 follow-up send 之间保留自己的历史；远端后端可能为每次 send 开启新对话。会话持久化与后续恢复取决于声明（`persistSession`）和后端——见[持久会话](#持久会话)。
 
 ## 一个最小例子
 
@@ -190,11 +190,15 @@ RuntimeContext ctx = RuntimeContext.builder()
 
 开启后：
 
-1. 若设置了 `CTX_FORCE_SYNC_TIMEOUT_SECONDS`，它会**完全覆盖** LLM 的 `timeout_seconds`（`<=0` 回退到 30s，上限 600s）。
+1. 若设置了 `CTX_FORCE_SYNC_TIMEOUT_SECONDS`，它会**完全覆盖** LLM 的 `timeout_seconds`（`<=0` 回退到 30s；应用设置的正数不受 600s 上限限制）。
 2. 未设置时，LLM 传的 `timeout_seconds=0` 会被改写成默认同步超时（30s），**不会**提交后台任务；LLM 传的正数超时仍生效。
 3. 同步等待超时后返回 `status: timeout` 并中断子 agent，**不会** promote 成后台 `task_id`。
 
 `agent_send` 同样遵守该开关。同一轮里多个强制同步的 `agent_spawn` 仍可按 Toolkit 默认并行推进。
+
+`agent_spawn` 和 `agent_send` 使用自身的等待超时，不受 `ExecutionConfig` 中普通工具超时的限制。子 agent 内部调用的工具仍遵守普通工具超时。取消父调用仍会取消同步执行的子 agent。
+
+`task_output(block=true)` 和 `wait_async_results` 同样使用自身有界等待超时，不会被普通工具超时提前截断。如需非阻塞查询，请使用 `block=false`。
 
 如果一个目标可以拆成多个互不依赖、资源不冲突的子任务，主 agent 可以在同一轮 reasoning 里发起多个同步子 agent 调用。Toolkit 默认启用工具并行（`ToolkitConfig.parallel=true`），因此在 `ReActAgent` 与 `HarnessAgent` 上这些同步调用都会并行推进；主 agent 会等这一批工具结果都返回后再进入下一轮推理，相当于一次同步 fan-out / fan-in。若需串行执行工具，可传入 `ToolkitConfig.builder().parallel(false).build()` 构建的自定义 `Toolkit`。
 
@@ -222,7 +226,8 @@ RuntimeContext ctx = RuntimeContext.builder()
 |------|------|
 | `agent_spawn` | 创建子 agent，可选地执行任务（同步或后台） |
 | `agent_send` | 向已存在的子 agent 追加消息 |
-| `agent_list` | 列出当前活跃的子 agent 实例 |
+| `agent_list` | 列出当前保留且可寻址的子 agent 实例 |
+| `agent_release` | 释放空闲的已保留子 agent，并使其运行时句柄失效 |
 | `task_output` | 通过 `task_id` 获取后台任务结果（阻塞或非阻塞） |
 | `wait_async_results` | 等待后台结果到达；可按 `task_ids` 等指定任务全部完成，或用 `wait_all=true` 等待当前 session 未完成任务快照全部完成 |
 | `task_cancel` | 取消正在运行的后台任务 |
@@ -255,7 +260,19 @@ agent_spawn agent_id="reviewer" task="review 这次 PR" label="pr-reviewer"
 agent_send label="pr-reviewer" message="顺便也看下 schema 变更"
 ```
 
-要列当前活跃的子 agent：`agent_list`。
+要列出当前保留且可寻址的子 agent：`agent_list`。
+
+## 释放已保留的子 agent
+
+spawn 完成当前调用后，子 agent 实例仍会被保留，以便后续用 `agent_send` 寻址。不再需要该实例时，应显式释放：
+
+```
+agent_release agent_key="agent:reviewer:abc-123"
+```
+
+释放操作会保护正在执行的工作。如果子 agent 忙碌，`agent_release` 会返回 busy 结果，实例仍然可寻址；请等待工作完成，或取消对应后台任务后重试。释放成功后，已保留的运行时实例会被关闭，其 `agent_key` 永久失效，并且任何通过 Gateway 暴露的 `subagentId` 也会被撤销。后续使用旧 key 调用 `agent_send` 会失败，不会悄然创建或寻址其他实例。
+
+session mode 使用外部注入的 `sessions_*` 工具，不会虚构或额外注册 `sessions_release`。
 
 ## 持久会话
 
@@ -306,6 +323,8 @@ chat.sendStream(SendOptions.userId("user-1"), "派一个研究员调查 AI 趋�
 // 直接向暴露的子 agent 发消息
 chat.sendToSubagent(subagentId, "重点关注 LLM agent").block();
 ```
+
+通过 `agent_release` 释放该子 agent 时，已暴露的 `subagentId` 也会被撤销，Gateway 不再通过旧的公开句柄路由消息。
 
 适合"分支对话"场景：父 agent spawn 一个专家，用户独立地和那个专家继续交流。完整的 Channel 侧 API 见 [Channel — 与暴露的子 Agent 对话](/v2/zh/docs/harness/channel#与暴露的子-agent-对话)。
 
@@ -455,6 +474,11 @@ ChatUiChannel chat = agent.channel(ChatUiChannel.create());  // 恢复能力自�
 
 ## 异步任务的存储位置
 
+`WorkspaceTaskRepository` 按工作空间命名空间、父会话 ID 和任务 ID 隔离本地任务句柄。
+在按用户隔离的工作空间中，即使知道其他用户的任务 ID，也不能访问或取消其本地任务。
+共享范围（`AGENT`、`GLOBAL`）保留配置的共享行为。使用自定义文件系统和命名空间工厂时，
+应确保两者采用相同的隔离边界。
+
 后台任务的状态默认写到 `workspace/agents/<parentAgentId>/tasks/<sessionId>.json`。这意味着：
 
 - 在共享存储模式（多副本）下，任意节点都能读到任务状态；
@@ -484,7 +508,7 @@ ChatUiChannel chat = agent.channel(ChatUiChannel.create());  // 恢复能力自�
 
 > 新代码请用 `streamEvents()`（返回 `Flux<AgentEvent>`）。旧 `stream()` 系列（`Flux<Event>`）在 2.0.0 起 `@Deprecated(forRemoval = true)` —— 详见 [消息与事件](/v2/zh/docs/building-blocks/message-and-event) 与 [V1 迁移指南 B.4](/v2/zh/docs/change-log)。
 
-父 agent 通过 `agent_spawn` / `agent_send` 同步调用子 agent 时，子 agent 的中间事件会**实时转发**到父的 `streamEvents()` 流中。每个子事件都带一个 `source` 字段（`/` 分隔的路径，如 `"main/researcher"`），父事件的 `source` 为 `null`。远程 Agent Protocol 子 agent 还会写入 `metadata.taskId`（`AgentEvent.METADATA_TASK_ID`，harness 侧任务 id）与 `metadata.parentSessionId`（`AgentEvent.METADATA_PARENT_SESSION_ID`，父 session），因此同一轮里对同一远程 agent 的多次调用即使 `source` 相同也能区分，并能回溯到发起方会话。
+父 agent 通过 `agent_spawn` / `agent_send` 同步调用本地子 agent 时，子 agent 的中间事件会**实时转发**到父的 `streamEvents()` 流中。每个子事件都带一个 `source` 字段，格式为 `parentSessionId/agentId/subagentSessionId`（例如 `"main/researcher/sub-1"`）。最后一段是子 agent 实例自己的 session id，因此同一父会话里多次实例化同一种子 agent 也能区分。远程 Agent Protocol 子 agent 使用 `parentSessionId/agentId/taskId`，并额外写入 `metadata.taskId`（`AgentEvent.METADATA_TASK_ID`，harness 侧任务 id）与 `metadata.parentSessionId`（`AgentEvent.METADATA_PARENT_SESSION_ID`，父 session），因此同一轮里对同一远程 agent 的多次调用也能区分。
 
 ```
 caller
@@ -495,11 +519,11 @@ caller
         ├─ TOOL_CALL_START "agent_spawn"
         │
         │  [子 agent 创建]
-        ├─ AGENT_START          (source="main/researcher")  ← 子启动
-        ├─ TEXT_BLOCK_DELTA …   (source="main/researcher")  ← 子推理
-        ├─ TOOL_CALL_START …    (source="main/researcher")
-        ├─ TOOL_RESULT_END …   (source="main/researcher")
-        ├─ AGENT_END            (source="main/researcher")  ← 子结束
+        ├─ AGENT_START          (source="main/researcher/sub-1")  ← 子启动
+        ├─ TEXT_BLOCK_DELTA …   (source="main/researcher/sub-1")  ← 子推理
+        ├─ TOOL_CALL_START …    (source="main/researcher/sub-1")
+        ├─ TOOL_RESULT_END …   (source="main/researcher/sub-1")
+        ├─ AGENT_END            (source="main/researcher/sub-1")  ← 子结束
         │  [agent_spawn 返回，子结果作为 TOOL_RESULT 传给父]
         │
         ├─ TOOL_RESULT_END                        ← 父收到工具结果

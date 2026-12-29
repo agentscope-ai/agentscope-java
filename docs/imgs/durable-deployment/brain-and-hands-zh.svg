@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="824" height="360" viewBox="0 0 824 360" role="img" aria-labelledby="title desc">
+  <title id="title">可选部署：Brain 与 Hands 分离</title>
+  <desc id="desc">Brain 中的 DurableRuntime 通过 AgentScopeAdapter 驱动 HarnessAgent。Brain 向独立的 Hands 派发带执行 ID 的工具命令。Hands 记录受理状态，执行工具并按同一 ID 回传结果。结果保存在 SessionBackend，兼容的 Brain 可以恢复原 Turn。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#36566c"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #19364a }
+    .host { font-size: 20px; font-weight: 700 }
+    .card { fill: #fff; stroke: #9aafbc; stroke-width: 1.4 }
+    .name { font-size: 20px; font-weight: 650; text-anchor: middle }
+    .detail { font-size: 15px; text-anchor: middle }
+    .edge { font-size: 16px; font-weight: 550; fill: #36566c }
+    .wire { stroke: #36566c; stroke-width: 2; fill: none; marker-end: url(#arrow) }
+  </style>
+  <rect width="824" height="360" rx="14" fill="#fbfdfe"/>
+  <rect x="6" y="6" width="272" height="236" rx="14" fill="#eef5fa" stroke="#9ab4c8"/>
+  <text x="22" y="35" class="host">Brain · 应用实例</text>
+  <rect x="23" y="50" width="238" height="64" rx="9" class="card"/>
+  <text x="142" y="77" class="name">HarnessAgent</text>
+  <text x="142" y="100" class="detail">AgentScopeAdapter</text>
+  <path d="M43 166 V117" class="wire"/>
+  <text x="55" y="145" class="edge">驱动 Agent、回填结果</text>
+  <rect x="23" y="168" width="238" height="54" rx="9" class="card"/>
+  <text x="142" y="201" class="name">DurableRuntime</text>
+
+  <rect x="546" y="6" width="272" height="236" rx="14" fill="#ecf6f2" stroke="#88b8a8"/>
+  <text x="562" y="35" class="host">Hands · 工具 Worker</text>
+  <rect x="563" y="50" width="238" height="64" rx="9" class="card"/>
+  <text x="682" y="77" class="name">专属工具环境</text>
+  <text x="682" y="100" class="detail">沙箱、私网服务</text>
+  <path d="M583 166 V117" class="wire"/>
+  <text x="595" y="145" class="edge">执行工具</text>
+  <rect x="563" y="168" width="238" height="54" rx="9" class="card"/>
+  <text x="682" y="201" class="name">WorkerRuntime</text>
+
+  <text x="412" y="109" class="name">工具执行通道</text>
+  <text x="412" y="133" class="detail">HTTP 或 RocketMQ</text>
+  <path d="M263 180 H560" class="wire"/>
+  <text x="412" y="169" text-anchor="middle" class="edge">工具命令 · executionId</text>
+  <path d="M561 208 H264" class="wire"/>
+  <text x="412" y="232" text-anchor="middle" class="edge">执行结果 · 同一 executionId</text>
+
+  <path d="M43 223 V280" class="wire"/>
+  <text x="55" y="266" class="edge">保存进度、恢复原 Turn</text>
+  <rect x="6" y="284" width="272" height="70" rx="10" class="card"/>
+  <text x="142" y="314" class="name">SessionBackend</text>
+  <text x="142" y="339" class="detail">Turn、检查点与工具结果</text>
+  <path d="M583 223 V280" class="wire"/>
+  <text x="595" y="266" class="edge">记录受理与完成状态</text>
+  <rect x="546" y="284" width="272" height="70" rx="10" class="card"/>
+  <text x="682" y="314" class="name">ExecutionStore</text>
+  <text x="682" y="339" class="detail">工具执行记录</text>
+</svg>

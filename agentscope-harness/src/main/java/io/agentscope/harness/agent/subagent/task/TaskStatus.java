@@ -15,6 +15,8 @@
  */
 package io.agentscope.harness.agent.subagent.task;
 
+import java.util.Locale;
+
 /**
  * Lifecycle status of a background subagent task. Terminal statuses ({@link #isTerminal()}) will
  * never change, so status checks can be skipped for finished tasks.
@@ -25,6 +27,28 @@ public enum TaskStatus {
     COMPLETED,
     FAILED,
     CANCELLED;
+
+    /**
+     * Parses an optional task list filter without depending on the JVM locale.
+     *
+     * @param filter the status name, or null, blank, or {@code all} for an unfiltered list
+     * @return the selected status, or null for an unfiltered list
+     * @throws IllegalArgumentException if the filter is not recognized
+     */
+    public static TaskStatus parseFilter(String filter) {
+        if (filter == null) {
+            return null;
+        }
+        String normalized = filter.strip().toUpperCase(Locale.ROOT);
+        if (normalized.isEmpty() || normalized.equals("ALL")) {
+            return null;
+        }
+        try {
+            return valueOf(normalized);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Unknown task status filter: " + filter, e);
+        }
+    }
 
     /**
      * Whether this status represents a final state that will never change. Useful for skipping

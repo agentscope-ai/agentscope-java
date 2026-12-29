@@ -1,0 +1,17 @@
+spring:
+  application:
+    name: agentscope-durable-example-mcp-tool
+  main:
+    banner-mode: "off"
+    log-startup-info: false
+logging:
+  level:
+    root: warn
+durable:
+  mcp-tool:
+    server-url: ${MCP_SERVER_URL:http://127.0.0.1:8765/mcp}
+    endpoint: localhost:8081
+    namespace: demo
+    session-id: conversation
+    request-id: request-1
+    timeout: 15s

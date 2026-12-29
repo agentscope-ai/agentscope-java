@@ -22,13 +22,22 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.rag.exception.ReaderException;
+import io.agentscope.core.rag.model.Document;
+import java.net.SocketTimeoutException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.MediaType;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.RequestBody;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -334,5 +343,189 @@ class ExternalApiReaderTest {
         assertTrue(
                 cause instanceof ReaderException,
                 "Expected ReaderException but got: " + cause.getClass());
+    }
+
+    private record ReadOutcome(List<Document> documents, Throwable error, boolean interrupted) {}
+
+    /**
+     * Runs the reader on a dedicated worker thread so interrupt-flag assertions never touch
+     * the JUnit thread. read() is synchronous today (Mono.fromCallable without subscribeOn);
+     * the latch only guards completion ordering if that ever changes.
+     */
+    private static ReadOutcome readOnWorker(
+            ExternalApiReader reader, ReaderInput input, boolean preInterrupt)
+            throws InterruptedException {
+        AtomicReference<List<Document>> documents = new AtomicReference<>();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        AtomicBoolean interrupted = new AtomicBoolean();
+        Thread worker =
+                new Thread(
+                        () -> {
+                            if (preInterrupt) {
+                                Thread.currentThread().interrupt();
+                            }
+                            CountDownLatch done = new CountDownLatch(1);
+                            reader.read(input)
+                                    .subscribe(
+                                            docs -> {
+                                                documents.set(docs);
+                                                done.countDown();
+                                            },
+                                            e -> {
+                                                error.set(e);
+                                                done.countDown();
+                                            });
+                            try {
+                                done.await();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                            interrupted.set(Thread.currentThread().isInterrupted());
+                        },
+                        "external-api-reader-test-worker");
+        worker.setDaemon(true);
+        worker.start();
+        worker.join(10_000);
+        assertFalse(worker.isAlive(), "reader worker did not finish in time");
+        return new ReadOutcome(documents.get(), error.get(), interrupted.get());
+    }
+
+    private static Response syntheticOkResponse(okhttp3.Interceptor.Chain chain) {
+        return new Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(ResponseBody.create("{}", JSON_MEDIA_TYPE))
+                .build();
+    }
+
+    private static Request mockRequest() {
+        return new Request.Builder()
+                .url("http://mock-api.example.com/parse")
+                .post(RequestBody.create("{}", JSON_MEDIA_TYPE))
+                .build();
+    }
+
+    @Test
+    @DisplayName(
+            "Should stop retrying and restore interrupt flag when response parser is interrupted")
+    void testParserInterruptionStopsRetries() throws Exception {
+        AtomicInteger parserCalls = new AtomicInteger();
+        ExternalApiReader reader =
+                ExternalApiReader.builder()
+                        .addInterceptor(ExternalApiReaderTest::syntheticOkResponse)
+                        .requestBuilder((filePath, client) -> mockRequest())
+                        .responseParser(
+                                (response, client) -> {
+                                    parserCalls.incrementAndGet();
+                                    throw new InterruptedException("simulated parser interruption");
+                                })
+                        .maxRetries(3)
+                        .retryDelay(Duration.ofMillis(50))
+                        .build();
+
+        Path tempFile = Files.createTempFile("interrupt-parser", ".txt");
+        try {
+            ReadOutcome outcome =
+                    readOnWorker(reader, ReaderInput.fromString(tempFile.toString()), false);
+            assertEquals(1, parserCalls.get(), "interrupted parser must not be resubmitted");
+            assertTrue(outcome.error() instanceof ReaderException);
+            assertTrue(outcome.error().getCause() instanceof InterruptedException);
+            assertTrue(outcome.interrupted(), "interrupt flag must be restored on the worker");
+        } finally {
+            Files.deleteIfExists(tempFile);
+        }
+    }
+
+    @Test
+    @DisplayName(
+            "Should stop retrying and restore interrupt flag when request builder is interrupted")
+    void testRequestBuilderInterruptionStopsRetries() throws Exception {
+        AtomicInteger builderCalls = new AtomicInteger();
+        ExternalApiReader reader =
+                ExternalApiReader.builder()
+                        .requestBuilder(
+                                (filePath, client) -> {
+                                    builderCalls.incrementAndGet();
+                                    throw new InterruptedException(
+                                            "simulated builder interruption");
+                                })
+                        .responseParser((response, client) -> "# Mock")
+                        .maxRetries(3)
+                        .retryDelay(Duration.ofMillis(50))
+                        .build();
+
+        Path tempFile = Files.createTempFile("interrupt-builder", ".txt");
+        try {
+            ReadOutcome outcome =
+                    readOnWorker(reader, ReaderInput.fromString(tempFile.toString()), false);
+            assertEquals(1, builderCalls.get(), "interrupted builder must not be resubmitted");
+            assertTrue(outcome.error() instanceof ReaderException);
+            assertTrue(outcome.error().getCause() instanceof InterruptedException);
+            assertTrue(outcome.interrupted(), "interrupt flag must be restored on the worker");
+        } finally {
+            Files.deleteIfExists(tempFile);
+        }
+    }
+
+    @Test
+    @DisplayName("Should not invoke request builder on an already interrupted worker")
+    void testPreInterruptedWorkerSkipsRequest() throws Exception {
+        AtomicInteger builderCalls = new AtomicInteger();
+        ExternalApiReader reader =
+                ExternalApiReader.builder()
+                        .requestBuilder(
+                                (filePath, client) -> {
+                                    builderCalls.incrementAndGet();
+                                    return mockRequest();
+                                })
+                        .responseParser((response, client) -> "# Mock")
+                        .maxRetries(3)
+                        .retryDelay(Duration.ofMillis(50))
+                        .build();
+
+        Path tempFile = Files.createTempFile("pre-interrupted", ".txt");
+        try {
+            ReadOutcome outcome =
+                    readOnWorker(reader, ReaderInput.fromString(tempFile.toString()), true);
+            assertEquals(0, builderCalls.get(), "interrupted worker must not submit a request");
+            assertTrue(outcome.error() instanceof ReaderException);
+            assertTrue(outcome.interrupted(), "interrupt flag must stay set on the worker");
+        } finally {
+            Files.deleteIfExists(tempFile);
+        }
+    }
+
+    @Test
+    @DisplayName("Should still retry normal transport timeouts and succeed")
+    void testTimeoutRetryBehaviorUnchanged() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        ExternalApiReader reader =
+                ExternalApiReader.builder()
+                        .addInterceptor(
+                                chain -> {
+                                    if (attempts.incrementAndGet() == 1) {
+                                        throw new SocketTimeoutException("simulated timeout");
+                                    }
+                                    return syntheticOkResponse(chain);
+                                })
+                        .requestBuilder((filePath, client) -> mockRequest())
+                        .responseParser((response, client) -> "# Retried Document")
+                        .maxRetries(1)
+                        .retryDelay(Duration.ofMillis(10))
+                        .build();
+
+        Path tempFile = Files.createTempFile("timeout-retry", ".txt");
+        try {
+            ReadOutcome outcome =
+                    readOnWorker(reader, ReaderInput.fromString(tempFile.toString()), false);
+            assertEquals(2, attempts.get(), "timeout should be retried exactly once");
+            assertNotNull(outcome.documents());
+            assertFalse(outcome.documents().isEmpty());
+            assertFalse(outcome.interrupted());
+        } finally {
+            Files.deleteIfExists(tempFile);
+        }
     }
 }

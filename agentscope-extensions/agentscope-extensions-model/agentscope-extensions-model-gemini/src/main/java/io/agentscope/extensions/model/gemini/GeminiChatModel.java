@@ -23,7 +23,7 @@ import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponse;
 import com.google.genai.types.HttpOptions;
-import com.google.genai.types.ProxyOptions;
+import com.google.genai.types.ThinkingConfig;
 import io.agentscope.core.formatter.Formatter;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.model.ChatModelBase;
@@ -31,6 +31,7 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelException;
+import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.ProxyConfig;
@@ -39,11 +40,11 @@ import io.agentscope.extensions.model.gemini.formatter.GeminiToolsHelper;
 import io.agentscope.extensions.model.gemini.tool.GeminiServerTool;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
-import reactor.core.scheduler.Schedulers;
 
 /**
  * Gemini Chat Model implementation using the official Google GenAI Java SDK.
@@ -82,6 +83,11 @@ public class GeminiChatModel extends ChatModelBase {
     private final Formatter<Content, GenerateContentResponse, GenerateContentConfig.Builder>
             formatter;
     private final List<GeminiServerTool> serverTools;
+
+    @Override
+    public boolean observesProviderAttempts() {
+        return true;
+    }
 
     @Override
     public boolean supportsToolChoiceSpecific() {
@@ -128,7 +134,7 @@ public class GeminiChatModel extends ChatModelBase {
         this.project = project;
         this.location = location;
         this.vertexAI = vertexAI;
-        this.httpOptions = resolveHttpOptions(baseUrl, httpOptions);
+        this.httpOptions = GeminiClientFactory.resolveHttpOptions(baseUrl, httpOptions);
         this.credentials = credentials;
         this.clientOptions = clientOptions;
         this.defaultOptions =
@@ -136,37 +142,15 @@ public class GeminiChatModel extends ChatModelBase {
         this.formatter = formatter != null ? formatter : new GeminiChatFormatter();
         this.serverTools = serverTools != null ? List.copyOf(serverTools) : List.of();
 
-        // Initialize Gemini client
-        Client.Builder clientBuilder = Client.builder();
-
-        // Configure API key (for Gemini API)
-        if (apiKey != null) {
-            clientBuilder.apiKey(apiKey);
-        }
-
-        // Configure Vertex AI parameters
-        if (project != null) {
-            clientBuilder.project(project);
-        }
-        if (location != null) {
-            clientBuilder.location(location);
-        }
-        if (vertexAI != null) {
-            clientBuilder.vertexAI(vertexAI);
-        }
-        if (credentials != null) {
-            clientBuilder.credentials(credentials);
-        }
-
-        // Configure HTTP and client options
-        if (this.httpOptions != null) {
-            clientBuilder.httpOptions(this.httpOptions);
-        }
-        if (clientOptions != null) {
-            clientBuilder.clientOptions(clientOptions);
-        }
-
-        this.client = clientBuilder.build();
+        this.client =
+                GeminiClientFactory.createClient(
+                        apiKey,
+                        project,
+                        location,
+                        vertexAI,
+                        this.httpOptions,
+                        credentials,
+                        clientOptions);
     }
 
     /**
@@ -269,16 +253,6 @@ public class GeminiChatModel extends ChatModelBase {
                 null);
     }
 
-    private static HttpOptions resolveHttpOptions(String baseUrl, HttpOptions httpOptions) {
-        if (baseUrl == null) {
-            return httpOptions;
-        }
-        if (httpOptions == null) {
-            return HttpOptions.builder().baseUrl(baseUrl).build();
-        }
-        return httpOptions.toBuilder().baseUrl(baseUrl).build();
-    }
-
     /**
      * Builds the provider request configuration.
      */
@@ -288,13 +262,44 @@ public class GeminiChatModel extends ChatModelBase {
 
         if (tools != null && !tools.isEmpty()) {
             formatter.applyTools(configBuilder, tools);
-            if (options != null && options.getToolChoice() != null) {
-                formatter.applyToolChoice(configBuilder, options.getToolChoice());
+            GenerateOptions effectiveOptions =
+                    GenerateOptions.mergeOptions(options, defaultOptions);
+            if (effectiveOptions.getToolChoice() != null) {
+                formatter.applyToolChoice(configBuilder, effectiveOptions.getToolChoice());
             }
         }
 
         formatter.applyOptions(configBuilder, options, defaultOptions);
+        applyThinkingConfig(configBuilder, GenerateOptions.mergeOptions(options, defaultOptions));
         return GeminiToolsHelper.mergeServerTools(configBuilder.build(), serverTools);
+    }
+
+    /** Maps thinking options directly to the Gemini request configuration. */
+    private void applyThinkingConfig(
+            GenerateContentConfig.Builder configBuilder, GenerateOptions options) {
+        Integer thinkingBudget = options.getThinkingBudget();
+        Boolean includeThoughts = options.getIncludeThoughts();
+        String reasoningEffort = options.getReasoningEffort();
+
+        if (thinkingBudget == null && includeThoughts == null && reasoningEffort == null) {
+            return;
+        }
+
+        ThinkingConfig.Builder builder = ThinkingConfig.builder();
+        if (includeThoughts != null) {
+            builder.includeThoughts(includeThoughts);
+        }
+        if (thinkingBudget != null) {
+            builder.thinkingBudget(thinkingBudget);
+        }
+        if (reasoningEffort != null) {
+            builder.thinkingLevel(normalizeReasoningEffort(reasoningEffort));
+        }
+        configBuilder.thinkingConfig(builder.build());
+    }
+
+    private static String normalizeReasoningEffort(String reasoningEffort) {
+        return reasoningEffort.trim().toUpperCase(Locale.ROOT);
     }
 
     /**
@@ -347,7 +352,6 @@ public class GeminiChatModel extends ChatModelBase {
 
                                     // Convert ResponseStream to Flux
                                     return Flux.fromIterable(responseStream)
-                                            .subscribeOn(Schedulers.boundedElastic())
                                             .map(
                                                     response ->
                                                             formatter.parseResponse(
@@ -386,7 +390,8 @@ public class GeminiChatModel extends ChatModelBase {
                                                 "Gemini API call failed: " + e.getMessage(), e));
                             }
                         })
-                .subscribeOn(Schedulers.boundedElastic());
+                .subscribeOn(streamEnabled ? ModelSchedulers.streams() : ModelSchedulers.requests())
+                .publishOn(ModelSchedulers.responses(), 32);
     }
 
     @Override
@@ -422,7 +427,7 @@ public class GeminiChatModel extends ChatModelBase {
     public static class Builder {
         private String apiKey;
         private String baseUrl;
-        private String modelName = "gemini-2.5-flash";
+        private String modelName = "gemini-3.8-flash";
         private boolean streamEnabled = true;
         private String project;
         private String location;
@@ -462,7 +467,7 @@ public class GeminiChatModel extends ChatModelBase {
         /**
          * Sets the model name.
          *
-         * @param modelName the model name (default: "gemini-2.5-flash")
+         * @param modelName the model name (default: "gemini-3.8-flash")
          * @return this builder
          */
         public Builder modelName(String modelName) {
@@ -637,7 +642,9 @@ public class GeminiChatModel extends ChatModelBase {
         }
 
         public GeminiChatModel build() {
-            ClientOptions resolvedClientOptions = resolveClientOptions();
+            ClientOptions resolvedClientOptions =
+                    GeminiClientFactory.resolveClientOptions(
+                            proxyConfig, clientOptions, "GeminiChatModel");
             GeminiChatModel model =
                     new GeminiChatModel(
                             apiKey,
@@ -656,69 +663,8 @@ public class GeminiChatModel extends ChatModelBase {
             model.setContextWindowSize(
                     contextWindowSize >= 0
                             ? contextWindowSize
-                            : ModelContextWindows.lookup(modelName, ModelContextWindows.GEMINI));
+                            : ModelContextWindows.resolve(modelName, ModelContextWindows.GEMINI));
             return model;
-        }
-
-        /**
-         * Resolves the final ClientOptions by merging proxy() and clientOptions().
-         *
-         * @return the resolved ClientOptions
-         */
-        private ClientOptions resolveClientOptions() {
-            if (proxyConfig == null) {
-                // No proxy set, return clientOptions as-is
-                return clientOptions;
-            }
-
-            ProxyOptions googleProxy = toGoogleProxy(proxyConfig);
-
-            if (clientOptions == null) {
-                // Only proxy() called, create new ClientOptions with proxy
-                return ClientOptions.builder().proxyOptions(googleProxy).build();
-            }
-
-            if (clientOptions.proxyOptions().isEmpty()) {
-                // clientOptions set but no proxy configured → merge proxy into it
-                return clientOptions.toBuilder().proxyOptions(googleProxy).build();
-            }
-
-            // Both have proxy settings → clientOptions takes precedence, warn user
-            log.warn(
-                    "GeminiChatModel: both proxy() and clientOptions.proxyOptions() are set. "
-                            + "clientOptions.proxyOptions() takes precedence, proxy() is ignored.");
-            return clientOptions;
-        }
-
-        /**
-         * Converts agentscope ProxyConfig to Google SDK ProxyOptions.
-         *
-         * <p><b>Note:</b> The {@code nonProxyHosts} field from ProxyConfig is not supported
-         * by the Google GenAI SDK and will be lost during conversion.
-         *
-         * @param config the agentscope proxy configuration
-         * @return the Google SDK ProxyOptions
-         */
-        private static ProxyOptions toGoogleProxy(ProxyConfig config) {
-            ProxyOptions.Builder builder =
-                    ProxyOptions.builder().host(config.getHost()).port(config.getPort());
-
-            // Map proxy type using ProxyType.Known enum
-            switch (config.getType()) {
-                case SOCKS4:
-                case SOCKS5:
-                    builder.type(com.google.genai.types.ProxyType.Known.SOCKS);
-                    break;
-                default:
-                    builder.type(com.google.genai.types.ProxyType.Known.HTTP);
-            }
-
-            // Add authentication if present
-            if (config.hasAuthentication()) {
-                builder.username(config.getUsername()).password(config.getPassword());
-            }
-
-            return builder.build();
         }
     }
 }

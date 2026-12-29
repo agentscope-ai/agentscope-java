@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.subagent;
 
+import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.subagent.protocol.RemoteStreamDetail;
 import java.nio.file.Path;
@@ -22,6 +23,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Declares a subagent: its identity, workspace resolution strategy, and optional capability
@@ -65,6 +67,18 @@ import java.util.Map;
  * }</pre>
  */
 public final class SubagentDeclaration {
+
+    /** Delegate to a fresh local Harness. The child's definition version follows its root. */
+    public static AsyncSubagent async(
+            String name, String description, Supplier<HarnessAgent.Builder> factory) {
+        return async(name, description, new AsyncSubagent.Local(factory));
+    }
+
+    /** Delegate to a target supplied by the execution host, such as an independently hosted Agent. */
+    public static AsyncSubagent async(
+            String name, String description, AsyncSubagent.Target target) {
+        return new AsyncSubagent(name, description, target, false, true);
+    }
 
     /**
      * Whether a declaration can be used as a top-level primary agent, only as a delegated
@@ -496,7 +510,8 @@ public final class SubagentDeclaration {
 
         /**
          * Optional model override resolved via {@link io.agentscope.core.model.ModelRegistry}.
-         * Falls back to the parent model when blank or unresolvable.
+         * Falls back to the parent model when blank or unresolvable. Legacy eager semantics:
+         * resolved once when the subagent agent is built, not per call.
          */
         public Builder model(String model) {
             this.model = model;

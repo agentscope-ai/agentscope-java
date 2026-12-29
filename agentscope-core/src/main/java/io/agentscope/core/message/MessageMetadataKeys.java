@@ -104,6 +104,9 @@ public final class MessageMetadataKeys {
      */
     public static final String CHAT_USAGE = "_chat_usage";
 
+    /** Metadata key marking that model generation stopped at its output token limit. */
+    public static final String OUTPUT_LIMIT_REACHED = "_output_limit_reached";
+
     /**
      * Metadata key for structured output data.
      *
@@ -124,10 +127,8 @@ public final class MessageMetadataKeys {
      *
      * <p>When set to {@code true}, the formatter adds <code>cache_control:
      * {"type": "ephemeral"}</code> to this message's final content block during formatting. When
-     * set to {@code false}, the message is explicitly excluded from caching: no
-     * <code>cache_control</code> is emitted for it,
-     * and the automatic cache control strategy configured via
-     * {@link io.agentscope.core.model.GenerateOptions#getCacheControl()} skips it.
+     * set to {@code false}, automatic placement skips this message when selecting a breakpoint.
+     * A later breakpoint can still cache a prefix containing this message.
      *
      * <p>Explicitly marked messages (either {@code true} or {@code false}) take priority over the
      * automatic strategy — they will not be overwritten.
@@ -153,4 +154,53 @@ public final class MessageMetadataKeys {
      * <p><b>Type:</b> Boolean
      */
     public static final String TOOL_RETURN_DIRECT = "_tool_return_direct";
+
+    /**
+     * Metadata key indicating how many leading {@link TextBlock}s in a {@link MsgRole#SYSTEM}
+     * message form the cacheable stable prefix when trailing volatile blocks are also present.
+     *
+     * <p>Anthropic prompt caching ({@code AnthropicBaseFormatter}) uses this boundary to place the
+     * system {@code cache_control} breakpoint on the stable prefix block and emit trailing volatile
+     * blocks without a cache breakpoint so volatile updates do not invalidate the stable
+     * instruction prefix. A value of {@code 0} indicates that the system message contains only
+     * volatile blocks and should not receive a system cache breakpoint.
+     *
+     * <p><b>Type:</b> Integer (count of leading {@link TextBlock}s, {@code 0 <= count < total text
+     * blocks})
+     */
+    public static final String SYSTEM_CACHE_PREFIX_BLOCKS = "_system_cache_prefix_blocks";
+
+    /**
+     * Metadata key recording the model provider transport that produced an assistant message
+     * (e.g. {@code "openai"}, {@code "anthropic"}, {@code "gemini"}).
+     *
+     * <p><b>Type:</b> String
+     */
+    public static final String MODEL_PROVIDER = "_model_provider";
+
+    /**
+     * Metadata key recording the requested model name that produced an assistant message.
+     *
+     * <p><b>Type:</b> String
+     */
+    public static final String MODEL_NAME = "_model_name";
+
+    /**
+     * Metadata key recording an opaque fingerprint of the normalized model endpoint URL
+     * ({@code scheme://host[:port]/path}, excluding credentials and query parameters) that
+     * produced an assistant message.
+     *
+     * <p><b>Type:</b> String
+     */
+    public static final String MODEL_ENDPOINT = "_model_endpoint";
+
+    /**
+     * Metadata key marking an assistant message produced after a one-shot request-local repair
+     * retry stripped rejected model-bound reasoning metadata. Subsequent requests strip
+     * model-bound reasoning metadata from messages before the latest marked assistant message
+     * without mutating canonical history.
+     *
+     * <p><b>Type:</b> Boolean
+     */
+    public static final String REASONING_REPLAY_RESET = "_reasoning_replay_reset";
 }
