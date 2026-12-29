@@ -85,6 +85,53 @@ class McpClientBuilderTest {
     }
 
     @Test
+    void testStdioTransport_WindowsCmdExe_Varargs() {
+        if (!System.getProperty("os.name").toLowerCase().contains("win")) {
+            return;
+        }
+        McpClientWrapper wrapper =
+                McpClientBuilder.create("stdio-client")
+                        .stdioTransport(
+                                "npx",
+                                "-y",
+                                "@modelcontextprotocol/server-filesystem",
+                                System.getProperty("java.io.tmpdir"))
+                        .initializationTimeout(Duration.ofSeconds(120))
+                        .buildSync();
+        try {
+            wrapper.initialize().block(Duration.ofSeconds(120));
+
+            assertNotNull(wrapper);
+            assertTrue(wrapper instanceof McpSyncClientWrapper);
+            assertTrue(wrapper.isInitialized());
+        } finally {
+            wrapper.close();
+        }
+    }
+
+    @Test
+    void testStdioTransport_WindowsCmdExe_List() {
+        if (!System.getProperty("os.name").toLowerCase().contains("win")) {
+            return;
+        }
+        McpClientWrapper wrapper =
+                McpClientBuilder.create("stdio-client")
+                        .stdioTransport(
+                                "uvx", List.of("mcp-server-time", "--local-timezone=UTC"), Map.of())
+                        .initializationTimeout(Duration.ofSeconds(120))
+                        .buildSync();
+        try {
+            wrapper.initialize().block(Duration.ofSeconds(120));
+
+            assertNotNull(wrapper);
+            assertTrue(wrapper instanceof McpSyncClientWrapper);
+            assertTrue(wrapper.isInitialized());
+        } finally {
+            wrapper.close();
+        }
+    }
+
+    @Test
     void testSseTransport() {
         McpClientBuilder builder =
                 McpClientBuilder.create("sse-client").sseTransport("https://mcp.example.com/sse");

@@ -738,10 +738,19 @@ public class McpClientBuilder {
 
         @Override
         public McpClientTransport createTransport() {
-            ServerParameters.Builder paramsBuilder = ServerParameters.builder(command);
+            ServerParameters.Builder paramsBuilder;
 
-            if (!args.isEmpty()) {
-                paramsBuilder.args(args);
+            // Only Windows needs to run the command through cmd.exe
+            String os = System.getProperty("os.name").toLowerCase();
+            if (os.contains("win")) {
+                List<String> cmdArgs = new ArrayList<>(args);
+                cmdArgs.addAll(0, List.of("/c", command));
+                paramsBuilder = ServerParameters.builder("cmd.exe").args(cmdArgs);
+            } else {
+                paramsBuilder = ServerParameters.builder(command);
+                if (!args.isEmpty()) {
+                    paramsBuilder.args(args);
+                }
             }
 
             if (!env.isEmpty()) {

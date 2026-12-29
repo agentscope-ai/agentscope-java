@@ -404,6 +404,8 @@ toolkit.registerMcpClient(search).block();
 </Tabs>
 
 
+For STDIO transport, `stdioTransport` launches the command through `cmd.exe /c` on Windows, so CLI wrappers such as `npx`, `node`, and `python` resolve from the system `PATH` and `PATHEXT`; other operating systems execute the command directly. The child process inherits the current system environment variables; entries passed to `stdioTransport(command, args, env)` override variables with the same name.
+
 Runnable examples: `agentscope-examples/documentation/.../mcp/McpStdioExample.java`, `mcp/McpSseExample.java`, `mcp/McpStreamableHttpExample.java`.
 
 ### Request-scoped HTTP authentication
