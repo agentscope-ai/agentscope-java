@@ -30,9 +30,11 @@ import io.agentscope.harness.agent.filesystem.model.WriteResult;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -283,8 +285,20 @@ public class OverlayFilesystem implements AbstractFilesystem {
 
         Map<String, FileInfo> merged = new LinkedHashMap<>();
         if (lowerResult.isSuccess() && lowerResult.matches() != null) {
+            // A file-only glob omits upper directories, but read still routes their paths to
+            // the upper layer. List each matching parent once, even for many sibling files.
+            Set<String> listed = new HashSet<>();
+            Set<String> upperDirectories = new HashSet<>();
             for (FileInfo fi : lowerResult.matches()) {
-                merged.put(FilesystemUtils.entryKey(fi.path()), fi);
+                String key = FilesystemUtils.entryKey(fi.path());
+                String name = fi.path().replace('\\', '/');
+                String parent = name.substring(0, name.lastIndexOf('/') + 1);
+                if (upperResult.isSuccess() && listed.add(parent)) {
+                    collectUpperDirectories(runtimeContext, parent, upperDirectories);
+                }
+                if (!upperDirectories.contains(key)) {
+                    merged.put(key, fi);
+                }
             }
         }
         if (upperResult.isSuccess() && upperResult.matches() != null) {
@@ -293,6 +307,17 @@ public class OverlayFilesystem implements AbstractFilesystem {
             }
         }
         return GlobResult.success(new ArrayList<>(merged.values()));
+    }
+
+    private void collectUpperDirectories(
+            RuntimeContext runtimeContext, String parent, Set<String> directories) {
+        LsResult listing = lsOrNothing(upper, runtimeContext, parent);
+        if (listing.isSuccess() && listing.entries() != null) {
+            listing.entries().stream()
+                    .filter(FileInfo::isDirectory)
+                    .map(entry -> FilesystemUtils.entryKey(entry.path()))
+                    .forEach(directories::add);
+        }
     }
 
     @Override
