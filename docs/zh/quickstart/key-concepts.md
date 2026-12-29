@@ -99,7 +99,7 @@ Agent 返回的消息包含额外的元信息，帮助理解执行状态：
 | `getGenerateReason()` | 消息生成原因，用于判断后续操作 |
 | `getChatUsage()` | 输入和输出 Token 数、耗时，以及可选的推理和提示缓存读写 Token 数 |
 
-当前 1.0 维护分支为 `ChatUsage` 新增了三个方法，1.0.12 尚不支持。
+1.0.13 为 `ChatUsage` 新增了三个方法。
 使用 `OpenAIChatModel` 调用兼容 OpenAI Chat Completions 协议的服务时，这些方法读取下表中的响应字段。
 
 | 方法 | `usage` 中的字段 |
