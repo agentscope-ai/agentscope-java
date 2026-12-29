@@ -27,6 +27,7 @@ import io.agentscope.core.state.AgentMetaState;
 import io.agentscope.core.state.SessionKey;
 import io.agentscope.core.state.SimpleSessionKey;
 import io.agentscope.core.state.ToolkitState;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -87,11 +88,8 @@ class JsonSessionNewApiTest {
 
         @Test
         @DisplayName("Should reject a session directory symlink that escapes the base directory")
-        void testRejectsSessionSymlinkEscape() throws Exception {
-            Path outsideDir =
-                    java.nio.file.Files.createDirectories(
-                            tempDir.resolveSibling(tempDir.getFileName() + "-outside"));
-            java.nio.file.Files.createSymbolicLink(tempDir.resolve("test_session"), outsideDir);
+        void testRejectsSessionSymlinkEscape(@TempDir Path outsideDir) throws Exception {
+            Files.createSymbolicLink(tempDir.resolve("test_session"), outsideDir);
 
             assertThrows(
                     IllegalArgumentException.class,
@@ -100,7 +98,24 @@ class JsonSessionNewApiTest {
                                     sessionKey,
                                     "payload",
                                     new AgentMetaState("id", "name", null, null)));
-            assertFalse(java.nio.file.Files.exists(outsideDir.resolve("payload.json")));
+            assertFalse(Files.exists(outsideDir.resolve("payload.json")));
+        }
+
+        @Test
+        @DisplayName("Should reject a dangling state file link before writing")
+        void testRejectsDanglingStateLink(@TempDir Path outsideDir) throws Exception {
+            Path sessionDir = Files.createDirectory(tempDir.resolve("test_session"));
+            Path target = outsideDir.resolve("payload.json");
+            Files.createSymbolicLink(sessionDir.resolve("payload.json"), target);
+
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            session.save(
+                                    sessionKey,
+                                    "payload",
+                                    new AgentMetaState("id", "name", null, null)));
+            assertFalse(Files.exists(target));
         }
 
         @Test

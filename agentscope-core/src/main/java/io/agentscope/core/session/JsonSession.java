@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.session;
 
+import io.agentscope.core.internal.ContainedPaths;
 import io.agentscope.core.state.SessionKey;
 import io.agentscope.core.state.SimpleSessionKey;
 import io.agentscope.core.state.State;
@@ -350,7 +351,7 @@ public class JsonSession implements Session {
                             .withoutPadding()
                             .encodeToString(identifier.getBytes(StandardCharsets.UTF_8));
         }
-        return resolveContainedPath(sessionDirectory, identifier);
+        return ContainedPaths.resolve(sessionDirectory, Path.of(identifier));
     }
 
     /**
@@ -361,7 +362,7 @@ public class JsonSession implements Session {
      * @return Path to the state file ({sessionDir}/{key}.json)
      */
     private Path getStatePath(SessionKey sessionKey, String key) {
-        return resolveContainedPath(getSessionDir(sessionKey), key + ".json");
+        return ContainedPaths.resolve(getSessionDir(sessionKey), Path.of(key + ".json"));
     }
 
     /**
@@ -372,7 +373,7 @@ public class JsonSession implements Session {
      * @return Path to the list file ({sessionDir}/{key}.jsonl)
      */
     private Path getListPath(SessionKey sessionKey, String key) {
-        return resolveContainedPath(getSessionDir(sessionKey), key + ".jsonl");
+        return ContainedPaths.resolve(getSessionDir(sessionKey), Path.of(key + ".jsonl"));
     }
 
     /**
@@ -383,26 +384,7 @@ public class JsonSession implements Session {
      * @return Path to the hash file ({sessionDir}/{key}.hash)
      */
     private Path getHashPath(SessionKey sessionKey, String key) {
-        return resolveContainedPath(getSessionDir(sessionKey), key + ".hash");
-    }
-
-    private static Path resolveContainedPath(Path baseDir, String untrustedPath) {
-        try {
-            Path canonicalBase = baseDir.toFile().getCanonicalFile().toPath();
-            Path candidate = Path.of(untrustedPath);
-            if (candidate.isAbsolute()) {
-                throw new IllegalArgumentException("Absolute paths are not allowed");
-            }
-            Path canonicalCandidate =
-                    canonicalBase.resolve(candidate).toFile().getCanonicalFile().toPath();
-            if (canonicalCandidate.equals(canonicalBase)
-                    || !canonicalCandidate.startsWith(canonicalBase)) {
-                throw new IllegalArgumentException("Path escapes the session directory");
-            }
-            return canonicalCandidate;
-        } catch (IOException e) {
-            throw new IllegalArgumentException("Failed to resolve session path", e);
-        }
+        return ContainedPaths.resolve(getSessionDir(sessionKey), Path.of(key + ".hash"));
     }
 
     /**

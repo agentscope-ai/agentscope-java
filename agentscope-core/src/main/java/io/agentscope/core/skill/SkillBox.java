@@ -15,6 +15,7 @@
  */
 package io.agentscope.core.skill;
 
+import io.agentscope.core.internal.ContainedPaths;
 import io.agentscope.core.skill.util.SkillFileSystemHelper;
 import io.agentscope.core.state.StateModule;
 import io.agentscope.core.tool.AgentTool;
@@ -727,7 +728,7 @@ public class SkillBox implements StateModule {
      *
      */
     public void uploadSkillFiles() {
-        Path targetDir = toCanonicalPath(ensureUploadDirExists());
+        Path targetDir = ensureUploadDirExists();
         SkillFileFilter filter = fileFilter != null ? fileFilter : SkillFileFilter.acceptAll();
         int fileCount = 0;
 
@@ -794,14 +795,6 @@ public class SkillBox implements StateModule {
         logger.info("Uploaded {} skill files to: {}", fileCount, targetDir);
     }
 
-    private static Path toCanonicalPath(Path path) {
-        try {
-            return path.toFile().getCanonicalFile().toPath();
-        } catch (IOException e) {
-            throw new IllegalArgumentException("Failed to resolve canonical path: " + path, e);
-        }
-    }
-
     private static Path resolveContainedPath(Path baseDir, String untrustedPath, boolean nested) {
         if (untrustedPath == null || untrustedPath.isBlank()) {
             throw new IllegalArgumentException("Path must not be blank");
@@ -817,13 +810,7 @@ public class SkillBox implements StateModule {
             throw new IllegalArgumentException("Absolute or multi-segment path is not allowed");
         }
 
-        Path canonicalBase = toCanonicalPath(baseDir);
-        Path canonicalCandidate = toCanonicalPath(canonicalBase.resolve(relativePath).normalize());
-        if (canonicalCandidate.equals(canonicalBase)
-                || !canonicalCandidate.startsWith(canonicalBase)) {
-            throw new IllegalArgumentException("Path escapes its configured directory");
-        }
-        return canonicalCandidate;
+        return ContainedPaths.resolve(baseDir, relativePath);
     }
 
     private static class DefaultSkillFileFilter implements SkillFileFilter {
