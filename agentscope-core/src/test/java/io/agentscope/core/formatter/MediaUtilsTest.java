@@ -51,6 +51,17 @@ class MediaUtilsTest {
     @TempDir Path tempDir;
 
     @Test
+    void mixedCaseSchemesUseUrlPathForMediaDetection() {
+        String url = "HtTpS://example.com/photo.png?download=1#preview";
+        assertEquals("image/png", MediaUtils.determineMediaType(url));
+        assertFalse(MediaUtils.isLocalFile("HTTP://example.com/photo.png"));
+        assertFalse(MediaUtils.isLocalFile("FTP://example.com/photo.png"));
+        assertFalse(MediaUtils.isLocalFile("FILE:///tmp/photo.png"));
+        assertFalse(MediaUtils.isLocalFile("OSS://bucket/photo.png"));
+        assertTrue(MediaUtils.isLocalFile("photos/HTTP/photo.png"));
+    }
+
+    @Test
     @DisplayName("Should identify local file paths")
     void testIsLocalFile() {
         assertTrue(MediaUtils.isLocalFile("image.png"));
