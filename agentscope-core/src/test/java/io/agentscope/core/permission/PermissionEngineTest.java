@@ -25,6 +25,7 @@ import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -611,6 +612,61 @@ class PermissionEngineTest {
 
             assertTrue(errors.isEmpty(), () -> "Lock was likely held during matchRule: " + errors);
             assertEquals(1, engine.getAllowRules().get("other").size());
+        }
+
+        @Test
+        @DisplayName(
+                "Decision uses a consistent snapshot when DENY and ALLOW are added during tool"
+                        + " self-check")
+        void concurrentDenyAndAllowDuringToolCheckNeverReturnsAllow() throws Exception {
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.DEFAULT));
+            CountDownLatch enteredToolCheck = new CountDownLatch(1);
+            CompletableFuture<PermissionDecision> gate = new CompletableFuture<>();
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+
+            ToolBase gatedTool =
+                    new ToolBase(
+                            "gated",
+                            "gated description",
+                            Map.of("type", "object", "properties", Map.of()),
+                            false,
+                            true,
+                            false,
+                            null,
+                            false,
+                            false) {
+                        @Override
+                        public Mono<PermissionDecision> checkPermissions(
+                                Map<String, Object> toolInput, PermissionContextState context) {
+                            enteredToolCheck.countDown();
+                            return Mono.fromFuture(gate);
+                        }
+
+                        @Override
+                        public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                            return Mono.error(new UnsupportedOperationException());
+                        }
+                    };
+
+            try {
+                Future<PermissionDecision> evaluation =
+                        executor.submit(() -> engine.checkPermission(gatedTool, Map.of()).block());
+                assertTrue(enteredToolCheck.await(5, TimeUnit.SECONDS));
+
+                // Consistent states are ASK (before either rule) or DENY (after DENY and
+                // DENY+ALLOW).
+                // Combining pre-update DENY with post-update ALLOW must never happen.
+                engine.addRule(denyAll("gated"));
+                engine.addRule(allowAll("gated"));
+                gate.complete(PermissionDecision.passthrough("defer to rules"));
+
+                PermissionDecision decision = evaluation.get(5, TimeUnit.SECONDS);
+                assertNotNull(decision);
+                assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+            } finally {
+                gate.complete(PermissionDecision.passthrough("cleanup"));
+                executor.shutdownNow();
+            }
         }
 
         private void iterateAll(Map<String, List<PermissionRule>> table) {

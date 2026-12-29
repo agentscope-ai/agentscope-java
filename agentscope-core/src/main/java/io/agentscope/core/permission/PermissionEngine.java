@@ -45,8 +45,9 @@ import reactor.core.publisher.Mono;
  * the engine's rule set at runtime.
  *
  * <p>Rule table access is guarded by an internal lock so concurrent {@link #addRule}, {@link
- * #checkPermission}, and snapshot getter calls are thread-safe. Rule evaluation iterates over
- * immutable snapshots without holding the lock.
+ * #checkPermission}, and snapshot getter calls are thread-safe. Each {@link #checkPermission}
+ * evaluation captures an immutable snapshot of the deny, ask, and allow rule lists together under
+ * the lock, and executes all rule and tool callbacks outside the lock.
  */
 public final class PermissionEngine {
 
@@ -151,15 +152,16 @@ public final class PermissionEngine {
     public Mono<PermissionDecision> checkPermission(ToolBase tool, Map<String, Object> toolInput) {
         Objects.requireNonNull(tool, "tool must not be null");
         Map<String, Object> input = toolInput == null ? Map.of() : toolInput;
+        ToolRuleSnapshot snapshot = snapshotRulesFor(tool.getName());
 
         // 1. Deny rules (highest priority)
-        PermissionDecision denyDecision = checkDenyRules(tool, input);
+        PermissionDecision denyDecision = checkDenyRules(tool, input, snapshot.deny());
         if (denyDecision != null) {
             return Mono.just(denyDecision);
         }
 
         // 2. Ask rules
-        PermissionDecision askDecision = checkAskRules(tool, input);
+        PermissionDecision askDecision = checkAskRules(tool, input, snapshot.ask());
         if (askDecision != null) {
             return Mono.just(askDecision.withSuggestedRules(tool.generateSuggestions(input)));
         }
@@ -184,15 +186,16 @@ public final class PermissionEngine {
                                         toolDecision.withSuggestedRules(
                                                 tool.generateSuggestions(input)));
                             }
-                            return continueAfterToolCheck(tool, input);
+                            return continueAfterToolCheck(tool, input, snapshot.allow());
                         })
-                .switchIfEmpty(Mono.defer(() -> continueAfterToolCheck(tool, input)));
+                .switchIfEmpty(
+                        Mono.defer(() -> continueAfterToolCheck(tool, input, snapshot.allow())));
     }
 
     private Mono<PermissionDecision> continueAfterToolCheck(
-            ToolBase tool, Map<String, Object> input) {
+            ToolBase tool, Map<String, Object> input, List<PermissionRule> allowSnapshot) {
         // 4. Allow rules
-        PermissionDecision allowDecision = checkAllowRules(tool, input);
+        PermissionDecision allowDecision = checkAllowRules(tool, input, allowSnapshot);
         if (allowDecision != null) {
             return Mono.just(allowDecision);
         }
@@ -274,8 +277,9 @@ public final class PermissionEngine {
         return null;
     }
 
-    private PermissionDecision checkDenyRules(ToolBase tool, Map<String, Object> input) {
-        for (PermissionRule rule : rulesFor(denyRules, tool.getName())) {
+    private PermissionDecision checkDenyRules(
+            ToolBase tool, Map<String, Object> input, List<PermissionRule> rules) {
+        for (PermissionRule rule : rules) {
             if (ruleMatches(tool, rule, input)) {
                 return PermissionDecision.builder()
                         .behavior(PermissionBehavior.DENY)
@@ -287,8 +291,9 @@ public final class PermissionEngine {
         return null;
     }
 
-    private PermissionDecision checkAskRules(ToolBase tool, Map<String, Object> input) {
-        for (PermissionRule rule : rulesFor(askRules, tool.getName())) {
+    private PermissionDecision checkAskRules(
+            ToolBase tool, Map<String, Object> input, List<PermissionRule> rules) {
+        for (PermissionRule rule : rules) {
             if (ruleMatches(tool, rule, input)) {
                 return PermissionDecision.builder()
                         .behavior(PermissionBehavior.ASK)
@@ -300,8 +305,9 @@ public final class PermissionEngine {
         return null;
     }
 
-    private PermissionDecision checkAllowRules(ToolBase tool, Map<String, Object> input) {
-        for (PermissionRule rule : rulesFor(allowRules, tool.getName())) {
+    private PermissionDecision checkAllowRules(
+            ToolBase tool, Map<String, Object> input, List<PermissionRule> rules) {
+        for (PermissionRule rule : rules) {
             if (ruleMatches(tool, rule, input)) {
                 return PermissionDecision.builder()
                         .behavior(PermissionBehavior.ALLOW)
@@ -313,12 +319,22 @@ public final class PermissionEngine {
         return null;
     }
 
-    private List<PermissionRule> rulesFor(
-            Map<String, List<PermissionRule>> table, String toolName) {
+    private record ToolRuleSnapshot(
+            List<PermissionRule> allow, List<PermissionRule> deny, List<PermissionRule> ask) {}
+
+    private ToolRuleSnapshot snapshotRulesFor(String toolName) {
         synchronized (rulesLock) {
-            List<PermissionRule> rules = table.get(toolName);
-            return rules == null ? List.of() : List.copyOf(rules);
+            return new ToolRuleSnapshot(
+                    copyBucket(allowRules, toolName),
+                    copyBucket(denyRules, toolName),
+                    copyBucket(askRules, toolName));
         }
+    }
+
+    private static List<PermissionRule> copyBucket(
+            Map<String, List<PermissionRule>> table, String toolName) {
+        List<PermissionRule> rules = table.get(toolName);
+        return rules == null ? List.of() : List.copyOf(rules);
     }
 
     private boolean ruleMatches(ToolBase tool, PermissionRule rule, Map<String, Object> input) {
