@@ -143,6 +143,17 @@ public class StructuredOutputHook implements Hook {
             return;
         }
 
+        // This hook is scoped to one call. Memory can still contain earlier failed attempts.
+        if (msg.getRole() == MsgRole.ASSISTANT) {
+            accumulateUsage(msg.getChatUsage());
+            if (isStructuredOutputRelated(msg)) {
+                ThinkingBlock thinking = msg.getFirstContentBlock(ThinkingBlock.class);
+                if (thinking != null) {
+                    aggregatedThinking = thinking;
+                }
+            }
+        }
+
         boolean hasCall = !msg.getContentBlocks(ToolUseBlock.class).isEmpty();
 
         if (!hasCall && retryCount < MAX_RETRIES) {
@@ -167,10 +178,6 @@ public class StructuredOutputHook implements Hook {
                     && Boolean.TRUE.equals(result.getMetadata().get("success"))) {
                 completed = true;
                 resultMsg = event.getToolResultMsg();
-
-                // Collect metadata now, before memory compression (which happens in PostCall)
-                List<Msg> messages = new ArrayList<>(memory.getMessages());
-                collectStructuredOutputMetadata(messages);
 
                 log.debug("generate_response completed successfully, stopping agent");
                 event.stopAgent();
@@ -214,53 +221,30 @@ public class StructuredOutputHook implements Hook {
                 "Memory compressed: {} -> {} messages", originalSize, memory.getMessages().size());
     }
 
-    /**
-     * Collect and aggregate metadata from assistant messages that are being removed.
-     */
-    private void collectStructuredOutputMetadata(List<Msg> messages) {
-        int totalInput = 0;
-        int totalOutput = 0;
-        double totalTime = 0;
-        Long reasoningTokens = null;
-        Long cachedInputTokens = null;
-        Long cacheWriteInputTokens = null;
-        boolean hasUsage = false;
-
-        for (Msg msg : messages) {
-            if (isStructuredOutputRelated(msg) && msg.getRole() == MsgRole.ASSISTANT) {
-                // Collect ChatUsage
-                ChatUsage usage = msg.getChatUsage();
-                if (usage != null) {
-                    hasUsage = true;
-                    totalInput += usage.getInputTokens();
-                    totalOutput += usage.getOutputTokens();
-                    totalTime += usage.getTime();
-                    reasoningTokens = addReported(reasoningTokens, usage.getReasoningTokens());
-                    cachedInputTokens =
-                            addReported(cachedInputTokens, usage.getCachedInputTokens());
-                    cacheWriteInputTokens =
-                            addReported(cacheWriteInputTokens, usage.getCacheWriteInputTokens());
-                }
-
-                // Collect ThinkingBlock (keep the last one)
-                ThinkingBlock thinking = msg.getFirstContentBlock(ThinkingBlock.class);
-                if (thinking != null) {
-                    this.aggregatedThinking = thinking;
-                }
-            }
+    private void accumulateUsage(ChatUsage usage) {
+        if (usage == null) {
+            return;
         }
-
-        this.aggregatedUsage =
-                hasUsage
-                        ? ChatUsage.builder()
-                                .inputTokens(totalInput)
-                                .outputTokens(totalOutput)
-                                .time(totalTime)
-                                .reasoningTokens(reasoningTokens)
-                                .cachedInputTokens(cachedInputTokens)
-                                .cacheWriteInputTokens(cacheWriteInputTokens)
-                                .build()
-                        : null;
+        ChatUsage total = aggregatedUsage;
+        if (total == null) {
+            aggregatedUsage = usage;
+            return;
+        }
+        aggregatedUsage =
+                ChatUsage.builder()
+                        .inputTokens(total.getInputTokens() + usage.getInputTokens())
+                        .outputTokens(total.getOutputTokens() + usage.getOutputTokens())
+                        .time(total.getTime() + usage.getTime())
+                        .reasoningTokens(
+                                addReported(total.getReasoningTokens(), usage.getReasoningTokens()))
+                        .cachedInputTokens(
+                                addReported(
+                                        total.getCachedInputTokens(), usage.getCachedInputTokens()))
+                        .cacheWriteInputTokens(
+                                addReported(
+                                        total.getCacheWriteInputTokens(),
+                                        usage.getCacheWriteInputTokens()))
+                        .build();
     }
 
     // Each message represents a separate attempt. Only sum reported counts, including zero.

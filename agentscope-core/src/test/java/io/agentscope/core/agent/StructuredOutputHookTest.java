@@ -72,12 +72,14 @@ class StructuredOutputHookTest {
                         new ChatUsage(10, 5, 0.5, 2L, null, null),
                         new ChatUsage(20, 8, 1, 3L, 0L, null));
         for (ChatUsage usage : attempts) {
-            memory.addMessage(
+            Msg attempt =
                     Msg.builder()
                             .role(MsgRole.ASSISTANT)
                             .content(call)
                             .metadata(Map.of(MessageMetadataKeys.CHAT_USAGE, usage))
-                            .build());
+                            .build();
+            hook.onEvent(new PostReasoningEvent(mockAgent, "test-model", null, attempt)).block();
+            memory.addMessage(attempt);
         }
         ToolResultBlock result =
                 ToolResultBlock.builder().metadata(Map.of("success", true)).build();

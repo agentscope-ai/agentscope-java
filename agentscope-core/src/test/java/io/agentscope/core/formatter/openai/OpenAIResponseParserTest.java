@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.agent.accumulator.ReasoningContext;
 import io.agentscope.core.formatter.openai.dto.OpenAIChoice;
 import io.agentscope.core.formatter.openai.dto.OpenAIError;
 import io.agentscope.core.formatter.openai.dto.OpenAIFunction;
@@ -62,6 +63,54 @@ class OpenAIResponseParserTest {
     void setUp() {
         parser = new OpenAIResponseParser();
         startTime = Instant.now();
+    }
+
+    @Test
+    void partialStreamUsageKeepsOmittedTotalsAndHonorsExplicitZeros() {
+        ReasoningContext context = new ReasoningContext("test");
+        String first =
+                """
+                {"object":"chat.completion.chunk","choices":[{"delta":{"content":"ok"}}],
+                 "usage":{"prompt_tokens":20,"completion_tokens":10,
+                          "prompt_tokens_details":{"cached_tokens":8}}}
+                """;
+        context.processChunk(parseChunk(first));
+        String details =
+                """
+                {"object":"chat.completion.chunk","choices":[],
+                 "usage":{"completion_tokens_details":{"reasoning_tokens":3},
+                          "prompt_tokens_details":{"cache_write_tokens":4}}}
+                """;
+        assertTrue(context.processChunk(parseChunk(details)).isEmpty());
+        ChatUsage usage = context.buildFinalMessage().getChatUsage();
+        assertEquals(20, usage.getInputTokens());
+        assertEquals(10, usage.getOutputTokens());
+        assertEquals(3L, usage.getReasoningTokens());
+        assertEquals(8L, usage.getCachedInputTokens());
+        assertEquals(4L, usage.getCacheWriteInputTokens());
+
+        context.processChunk(
+                parseChunk(
+                        """
+                        {"object":"chat.completion.chunk","choices":[],"usage":{"completion_tokens":11}}
+                        """));
+        assertEquals(20, context.getChatUsage().getInputTokens());
+        assertEquals(11, context.getChatUsage().getOutputTokens());
+
+        context.processChunk(
+                parseChunk(
+                        """
+                        {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":0,
+                         "prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}
+                        """));
+        assertEquals(0, context.getChatUsage().getInputTokens());
+        assertEquals(11, context.getChatUsage().getOutputTokens());
+        assertEquals(0L, context.getChatUsage().getCachedInputTokens());
+    }
+
+    private ChatResponse parseChunk(String json) {
+        OpenAIResponse response = JsonUtils.getJsonCodec().fromJson(json, OpenAIResponse.class);
+        return parser.parseResponse(response, startTime);
     }
 
     @Test

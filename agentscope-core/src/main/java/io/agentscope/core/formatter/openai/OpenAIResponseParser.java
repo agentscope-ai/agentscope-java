@@ -60,12 +60,13 @@ public class OpenAIResponseParser {
 
         ChatUsage.Builder builder =
                 ChatUsage.builder()
-                        .inputTokens(usage.getPromptTokens() != null ? usage.getPromptTokens() : 0)
-                        .outputTokens(
-                                usage.getCompletionTokens() != null
-                                        ? usage.getCompletionTokens()
-                                        : 0)
                         .time(Duration.between(startTime, Instant.now()).toMillis() / 1000.0);
+        if (usage.getPromptTokens() != null) {
+            builder.inputTokens(usage.getPromptTokens());
+        }
+        if (usage.getCompletionTokens() != null) {
+            builder.outputTokens(usage.getCompletionTokens());
+        }
         OpenAIUsage.PromptTokensDetails prompt = usage.getPromptTokensDetails();
         if (prompt != null) {
             builder.cachedInputTokens(toLong(prompt.getCachedTokens()))

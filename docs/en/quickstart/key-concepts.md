@@ -96,11 +96,23 @@ Messages returned by Agent contain additional metadata to help understand execut
 | `getGenerateReason()` | Reason for message generation, used to determine next actions |
 | `getChatUsage()` | Input/output tokens, time, and optional reasoning and prompt cache counts |
 
-When usage is available, `getReasoningTokens()`, `getCachedInputTokens()` and
-`getCacheWriteInputTokens()` return the counts reported by the provider. A missing count
-returns `null` and an explicit zero returns `0`. These counts are already included in the
-input or output totals. Read them from the live `ChatUsage` object because the 1.x JSON
-format omits these details.
+This 1.0 maintenance branch adds three getters to `ChatUsage`.
+They are unavailable in 1.0.12. With `OpenAIChatModel`, they read the following fields
+from OpenAI-compatible Chat Completions responses.
+
+| Method | Field in `usage` |
+|--------|------------------|
+| `getReasoningTokens()` | `completion_tokens_details.reasoning_tokens` |
+| `getCachedInputTokens()` | `prompt_tokens_details.cached_tokens` |
+| `getCacheWriteInputTokens()` | `prompt_tokens_details.cache_write_tokens` |
+
+The native `DashScopeChatModel` in 1.0 does not populate these details. An unreported
+detail returns `null` and an explicit zero returns `0`. These counts are already included
+in the input or output totals. Read them from the live `ChatUsage` object because the
+1.0 JSON format omits them.
+
+Within one stream, each count retains its latest reported value. A structured output
+call sums the reported counts across its reasoning rounds, including retries.
 
 **GenerateReason Values**:
 
