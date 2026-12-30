@@ -233,9 +233,13 @@ ReActAgent agent =
 
 传入 `appSdk` 不会替换 `GlobalOpenTelemetry`，也不会改变 `StudioManager`。`StudioManager` 在 `initialize()` 时仍会独立安装已弃用的 `TracerRegistry` 追踪。供应商插桩如果改写了 tracer 查找结果，以及 Studio 调用树缺少展开控件，都需要对照实际部署另行验证。此 middleware 决定 `onAgent`、`onModelCall`、`onActing` 的 span 记到哪一个 OpenTelemetry SDK。传入 `OpenTelemetry.noop()` 同样合法：下游链路仍会执行，且不会记录 span。
 
+每个外部工具返回结果都会在恢复时的 `invoke_agent` 下生成一个 `execute_tool` 子 span，其时长只反映接收结果的过程。可通过 `agentscope.agent.reply_id` 匹配暂停的请求，通过 `agentscope.agent.is_external_execution` 识别外部调用。开启工具内容采集后，`gen_ai.tool.call.result` 会记录返回的输出块。
+
 构造 `OtelTracingMiddleware`（无论是 `new OtelTracingMiddleware()` 还是 `new OtelTracingMiddleware(appSdk)`）时，第一次创建实例还会注册一个 JVM 范围的 Reactor hook：`ContextPropagationOperator.registerOnEachOperator()`。从注册那一刻起，该 hook 会在进程中任何代码组装 `Flux` 和 `Mono` operator 时对其进行包装，使父 span 在 `publishOn` / `subscribeOn` 跨线程之后仍然成立。它无法作用于注册之前已经组装好的链：提前构建、之后复用的 publisher 不会获得上下文传播，因此请在组装需要传播的管道之前先构造该 middleware。它与 span 记到哪一个 SDK 无关：应用自持的 SDK 只把 tracer 查找从 `GlobalOpenTelemetry` 隔离开，并不能避免这个全局插桩副作用。该 hook 在每个 JVM 中最多安装一次，关闭 middleware 或 SDK 也不会移除它。
 
 采集的 span 包含 Agent 名称、模型名、消息数和工具名。模型返回用量时，也会记录 token 数。
+
+默认不采集工具内容。可通过 `new OtelTracingMiddleware(true)` 或 `new OtelTracingMiddleware(appSdk, true)` 为单个实例开启采集。仅在允许向导出端发送敏感工具数据时启用。非文本输出块只记录类型，超过 16,384 个字符的 JSON 内容不会导出。
 
 ### TaskReminderMiddleware
 

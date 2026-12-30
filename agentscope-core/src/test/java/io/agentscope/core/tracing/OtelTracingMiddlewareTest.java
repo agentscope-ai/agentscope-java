@@ -15,8 +15,12 @@
  */
 package io.agentscope.core.tracing;
 
+import static io.opentelemetry.api.common.AttributeKey.booleanKey;
+import static io.opentelemetry.api.common.AttributeKey.stringKey;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -27,9 +31,12 @@ import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ActingInput;
@@ -125,6 +132,104 @@ class OtelTracingMiddlewareTest {
                         .get(
                                 io.opentelemetry.api.common.AttributeKey.stringKey(
                                         "agentscope.agent.reply_id")));
+    }
+
+    @Test
+    void onAgent_recordsEachExternalResultUnderItsResumeSpan() {
+        var agent = stubAgent("agent", "a");
+        var context =
+                io.agentscope.core.agent.RuntimeContext.builder().sessionId("session").build();
+        var input = new AgentInput(List.of());
+        var result =
+                ToolResultBlock.builder()
+                        .id("c1")
+                        .name("search")
+                        .output(TextBlock.builder().text("found").build())
+                        .metadata(Map.of("private", "secret"))
+                        .build();
+        var failed =
+                ToolResultBlock.builder()
+                        .id("c2")
+                        .name("fetch")
+                        .state(ToolResultState.ERROR)
+                        .build();
+        var suspended =
+                ToolResultBlock.builder()
+                        .id("c3")
+                        .name("later")
+                        .state(ToolResultState.SUSPENDED)
+                        .build();
+        var event = new ExternalExecutionResultEvent("paused", List.of(result, failed, suspended));
+        var tracing = new OtelTracingMiddleware(openTelemetrySdk, true);
+        tracing.onAgent(
+                        agent,
+                        context,
+                        input,
+                        in -> Flux.just(new AgentStartEvent("session", "paused", "agent")))
+                .blockLast();
+        tracing.onAgent(
+                        agent,
+                        context,
+                        input,
+                        in ->
+                                Flux.just(new AgentStartEvent("session", "resumed", "agent"), event)
+                                        .publishOn(Schedulers.parallel()))
+                .blockLast();
+
+        var spans = spanExporter.getFinishedSpanItems();
+        assertEquals(4, spans.size());
+        var parent = spans.get(3);
+        assertEquals("invoke_agent agent", parent.getName());
+        var search = spanNamed(spans, "execute_tool search");
+        var fetch = spanNamed(spans, "execute_tool fetch");
+        for (var child : List.of(search, fetch)) {
+            assertEquals(parent.getSpanId(), child.getParentSpanId());
+            assertEquals(parent.getTraceId(), child.getTraceId());
+            var attrs = child.getAttributes();
+            assertEquals("execute_tool", attrs.get(stringKey("gen_ai.operation.name")));
+            assertEquals("session", attrs.get(stringKey("gen_ai.conversation.id")));
+            assertEquals(
+                    spans.get(0).getAttributes().get(stringKey("agentscope.agent.reply_id")),
+                    attrs.get(stringKey("agentscope.agent.reply_id")));
+            assertEquals(
+                    Boolean.TRUE, attrs.get(booleanKey("agentscope.agent.is_external_execution")));
+        }
+        assertEquals("c1", search.getAttributes().get(stringKey("gen_ai.tool.call.id")));
+        assertEquals("c2", fetch.getAttributes().get(stringKey("gen_ai.tool.call.id")));
+        assertEquals(StatusCode.OK, search.getStatus().getStatusCode());
+        assertEquals(StatusCode.ERROR, fetch.getStatus().getStatusCode());
+        var json = search.getAttributes().get(stringKey("gen_ai.tool.call.result"));
+        assertTrue(json.contains("found"));
+        assertFalse(json.contains("secret"));
+        assertNull(fetch.getAttributes().get(stringKey("gen_ai.tool.call.result")));
+    }
+
+    @Test
+    void onAgent_omitsExternalOutputByDefaultAndIgnoresForwardedResults() {
+        var result =
+                ToolResultBlock.builder()
+                        .id("id")
+                        .name("lookup")
+                        .output(TextBlock.builder().text("secret").build())
+                        .build();
+        var event = new ExternalExecutionResultEvent("reply", List.of(result));
+        var forwarded =
+                new ExternalExecutionResultEvent("child", List.of(result)).withSource("child");
+        var events =
+                middleware
+                        .onAgent(
+                                stubAgent("parent", "id"),
+                                null,
+                                new AgentInput(List.of()),
+                                in -> Flux.just(forwarded, event))
+                        .collectList()
+                        .block();
+        assertEquals(List.of(forwarded, event), events);
+        var spans = spanExporter.getFinishedSpanItems();
+        assertEquals(2, spans.size());
+        var child = spanNamed(spans, "execute_tool lookup");
+        assertNull(child.getAttributes().get(stringKey("gen_ai.tool.call.result")));
+        assertEquals("reply", child.getAttributes().get(stringKey("agentscope.agent.reply_id")));
     }
 
     @Test

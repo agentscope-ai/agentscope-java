@@ -19,6 +19,7 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.message.ToolUseBlock;
@@ -102,11 +103,23 @@ public class OtelTracingMiddleware implements MiddlewareBase {
 
     private final Tracer tracer;
 
+    private final boolean captureToolContent;
+
     /**
      * Creates middleware that reads {@link GlobalOpenTelemetry} lazily at hook execution, so the
      * SDK may be registered after construction.
      */
     public OtelTracingMiddleware() {
+        this(false);
+    }
+
+    /**
+     * Uses the global SDK with explicit control over tool content capture.
+     *
+     * @param captureToolContent whether to export tool payloads, which can contain sensitive data
+     */
+    public OtelTracingMiddleware(boolean captureToolContent) {
+        this.captureToolContent = captureToolContent;
         this.openTelemetry = null;
         this.tracer = null;
         registerReactorHook();
@@ -123,6 +136,18 @@ public class OtelTracingMiddleware implements MiddlewareBase {
      * @throws NullPointerException if {@code openTelemetry} is null
      */
     public OtelTracingMiddleware(OpenTelemetry openTelemetry) {
+        this(openTelemetry, false);
+    }
+
+    /**
+     * Uses an application-owned SDK with explicit control over tool content capture.
+     *
+     * @param openTelemetry application-owned OpenTelemetry instance
+     * @param captureToolContent whether to export tool payloads, which can contain sensitive data
+     * @throws NullPointerException if {@code openTelemetry} is null
+     */
+    public OtelTracingMiddleware(OpenTelemetry openTelemetry, boolean captureToolContent) {
+        this.captureToolContent = captureToolContent;
         this.openTelemetry =
                 Objects.requireNonNull(openTelemetry, "openTelemetry must not be null");
         this.tracer = this.openTelemetry.getTracer(INSTRUMENTATION_NAME);
@@ -194,6 +219,21 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                                     span.setAttribute(
                                                             "agentscope.agent.reply_id",
                                                             rse.getReplyId());
+                                                }
+                                            })
+                                    .doOnNext(
+                                            event -> {
+                                                if (event
+                                                                instanceof
+                                                                ExternalExecutionResultEvent result
+                                                        && result.getSource() == null
+                                                        && span.isRecording()) {
+                                                    ExternalToolSpans.record(
+                                                            getTracer(),
+                                                            otelCtx,
+                                                            ctx,
+                                                            result,
+                                                            captureToolContent);
                                                 }
                                             })
                                     .doOnComplete(

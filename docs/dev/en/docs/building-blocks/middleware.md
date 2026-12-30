@@ -233,9 +233,13 @@ ReActAgent agent =
 
 Passing `appSdk` does not replace `GlobalOpenTelemetry` and does not change `StudioManager`. `StudioManager` still installs deprecated `TracerRegistry` tracing on its own during `initialize()`. Vendor instrumentation that rewrites tracer lookup, and a missing Studio call-tree expansion control, need separate verification against the deployment that produces them. This middleware selects which OpenTelemetry SDK records the `onAgent`, `onModelCall`, and `onActing` spans. `OpenTelemetry.noop()` is also a valid argument: the downstream chain still runs, and no spans are recorded.
 
+An external result creates an `execute_tool` child of the resuming `invoke_agent` span for each returned call. Its duration measures receipt of the result. Use `agentscope.agent.reply_id` to match the pending request and `agentscope.agent.is_external_execution` to identify external calls. With tool content capture enabled, `gen_ai.tool.call.result` contains the returned output blocks.
+
 Constructing `OtelTracingMiddleware` — either `new OtelTracingMiddleware()` or `new OtelTracingMiddleware(appSdk)` — also registers a JVM-wide Reactor hook, `ContextPropagationOperator.registerOnEachOperator()`, the first time any instance is created. From then on, the hook wraps each `Flux` and `Mono` operator as it is assembled, in any code in the process, so parent spans survive `publishOn` / `subscribeOn` hops. It cannot reach chains that were assembled before it was registered: a publisher built earlier and reused later does not gain propagation, so construct the middleware before assembling pipelines that need it. It is independent of which SDK records spans: an application-owned SDK isolates tracer lookup from `GlobalOpenTelemetry`, not this instrumentation side effect. The hook is installed at most once per JVM and is not removed when the middleware or the SDK is closed.
 
 Recorded spans include the agent and model names, message counts, tool names and token usage when the model reports it.
+
+Tool content capture is disabled by default. To opt in for one middleware instance, use `new OtelTracingMiddleware(true)` or `new OtelTracingMiddleware(appSdk, true)`. Enable this only when the exporter can receive sensitive tool data. Non-text output blocks expose only their type. JSON payloads over 16,384 characters are omitted.
 
 ### TaskReminderMiddleware
 
