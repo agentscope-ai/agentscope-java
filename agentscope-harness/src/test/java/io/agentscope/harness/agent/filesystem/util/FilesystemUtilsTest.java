@@ -35,13 +35,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.ResourceLock;
-import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.api.parallel.Isolated;
 
+@Isolated("Changes the JVM default locale")
 class FilesystemUtilsTest {
 
     @Test
-    @ResourceLock(Resources.LOCALE)
     void getFileType_uppercaseGifInTurkishLocale() {
         Locale original = Locale.getDefault();
         Locale display = Locale.getDefault(Locale.Category.DISPLAY);
