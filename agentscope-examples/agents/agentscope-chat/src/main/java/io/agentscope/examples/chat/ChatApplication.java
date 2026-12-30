@@ -20,15 +20,61 @@ import io.agentscope.extensions.model.dashscope.DashScopeChatModel;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.reactive.EnableWebFluxSecurity;
+import org.springframework.security.config.web.server.ServerHttpSecurity;
+import org.springframework.security.core.userdetails.MapReactiveUserDetailsService;
+import org.springframework.security.core.userdetails.ReactiveUserDetailsService;
+import org.springframework.security.core.userdetails.User;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.security.crypto.factory.PasswordEncoderFactories;
+import org.springframework.security.web.server.SecurityWebFilterChain;
 
 @SpringBootApplication
 public class ChatApplication {
     public static void main(String[] args) {
         SpringApplication.run(ChatApplication.class, args);
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnProperty(name = "chat.users")
+    @EnableWebFluxSecurity
+    static class Accounts {
+        @Bean
+        ReactiveUserDetailsService chatAccounts(@Value("${chat.users}") String accounts) {
+            var encoder = PasswordEncoderFactories.createDelegatingPasswordEncoder();
+            var users = new ArrayList<UserDetails>();
+            var names = new HashSet<String>();
+            for (String entry : accounts.split(",", -1)) {
+                String[] pair = entry.split(":", 2);
+                if (pair.length != 2 || pair[1].isBlank() || !names.add(ChatSessions.id(pair[0]))) {
+                    throw new IllegalArgumentException(
+                            "Expected unique chat users with nonempty passwords");
+                }
+                users.add(
+                        User.withUsername(pair[0])
+                                .password(encoder.encode(pair[1]))
+                                .roles("CHAT")
+                                .build());
+            }
+            return new MapReactiveUserDetailsService(users);
+        }
+
+        @Bean
+        SecurityWebFilterChain chatAccess(ServerHttpSecurity http) {
+            return http.authorizeExchange(routes -> routes.anyExchange().authenticated())
+                    .formLogin(Customizer.withDefaults())
+                    .httpBasic(Customizer.withDefaults())
+                    .build();
+        }
     }
 
     @Bean(destroyMethod = "close")

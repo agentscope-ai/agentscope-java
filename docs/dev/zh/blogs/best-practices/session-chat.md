@@ -30,6 +30,27 @@ CHAT_WORKSPACE=/absolute/path/to/chat-workspace CHAT_PORT=8088 \
 
 ## 按顺序体验
 
+### 同一会话在两端同步
+
+未设置 `CHAT_USERS` 时，应用沿用本机单用户模式。要体验多用户模式，启动前给
+`CHAT_USERS` 设置逗号分隔的 `用户名:密码` 列表。用户名可用英文字母、数字、下划线和短横线。
+请用不含逗号的临时密码。示例只监听本机回环地址，可以用两个独立浏览器配置文件模拟两台设备。
+
+```bash
+CHAT_USERS="alice:$ALICE_DEMO_PASSWORD,bob:$BOB_DEMO_PASSWORD" \
+  java -jar agentscope-examples/agents/agentscope-chat/target/agentscope-chat.jar
+```
+
+1. 在两个浏览器配置文件中都以 Alice 登录。在第一端新建会话，把带 `?session=...` 的链接复制到第二端。
+2. 发送一条消息。两端通过 `message-delta` 接收实时文本。只有已提交事件推进游标，最终快照会替换预览。
+3. 断开第二端，在第一端继续发送消息。第二端重连后会补齐记录，后台不会重复创建任务。
+4. 在第三个配置文件中以 Bob 登录。列表里看不到 Alice 的会话，相同的会话 ID 也对应独立的历史记录。
+
+Spring Security 验证身份，服务端按账号选择每次操作使用的 Durable 命名空间。网页通过
+`GET /api/identity` 获取写请求需要的 CSRF 请求头和令牌。示例仅供本机使用。
+多副本部署需要共享 Durable 后端、身份与登录会话管理和实时预览传输通道。各端分别按自己的游标续读已提交事件。
+本地 SQLite 工作区由单个应用实例使用。
+
 ### 聊天与历史
 
 新建会话会显式创建 Session 和主 Thread。发送“请记住我喜欢简洁的回答”，完成后刷新或重启，再选择同一会话继续聊天。浏览器只保存选择和未确认请求的幂等 ID；消息、任务与结果从公共快照读取。查询不存在的会话返回 404，不会偷偷创建会话。
@@ -96,7 +117,7 @@ java -jar agentscope-examples/agents/agentscope-chat/target/agentscope-chat.jar
 
 ## 范围与验证
 
-这是本机、单用户示例。生产应用可以使用相同 Client 和协议装配其他 Backend、独立 Brain 与 Hands，再由业务层提供鉴权和资源策略。Durable 不依赖 Managed Agents 平台。本例使用本地工具；独立队列 Worker 的完整流程见 Durable 的 Java examples。
+默认使用本机单用户模式。生产应用可以使用相同 Client 和协议装配其他 Backend、独立 Brain 与 Hands，再由业务层提供鉴权和资源策略。Durable 不依赖 Managed Agents 平台。本例使用本地工具；独立队列 Worker 的完整流程见 Durable 的 Java examples。
 
 ```bash
 mvn -B -T1 -Dagentscope.frameworkOnly=true -pl agentscope-examples/agents/agentscope-chat -am test \
