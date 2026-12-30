@@ -78,6 +78,10 @@ Previews have no replay cursor. Disconnects, full buffers, or payloads exceeding
 
 Use the same [tool declaration and route](/dev/en/docs/durable/features/tool-execution#deploy-a-sandbox-tool-on-independent-hands) on Brain and Hands. The following configuration uses the `hands` route.
 
+For a fixed set of private endpoints, use `io.agentscope.durable.http.HandsAffinity.device(tenant, user, deviceId)` instead of `"hands"` in the tool binding, Runtime executor registration and Worker builder. Use `user(tenant, user)` to share across that user's devices or `worker(tenant, workerId)` for a dedicated Worker. Each identifier is case-sensitive and must contain 1–256 characters of nonblank text.
+
+Give each route its own executor and authenticated endpoint. Bind access to the provisioned identity before opening the stream. A route name does not grant access. Keep the shared pool on its original route so offline device work waits in its own mailbox.
+
 <Accordion title="Full deployment with a public API, private SSE endpoint, and sandboxes">
 
 ![Brain discovers Turns through PostgreSQL. Hands exchanges commands and results over private HTTP. The public API sends Session events to users.](/imgs/durable-deployment/production-no-mq-en.svg)

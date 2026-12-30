@@ -77,6 +77,10 @@ PostgreSQL 在事务提交后通过 `LISTEN/NOTIFY` 通知 API。API 按 Session
 
 在 Brain 和 Hands 两侧使用相同的[工具声明和路由](/dev/zh/docs/durable/features/tool-execution#将沙箱工具部署到独立的-hands)。下面以 `hands` 路由为例。
 
+固定部署私有端点时，可在工具绑定、Runtime 执行器注册和 Worker 构造器中用 `io.agentscope.durable.http.HandsAffinity.device(tenant, user, deviceId)` 替换 `"hands"`。用 `user(tenant, user)` 在同一用户的设备间共享任务，或用 `worker(tenant, workerId)` 指定专属 Worker。标识符区分大小写，长度为 1–256 个字符，不能全为空白。
+
+每条路由使用独立的执行器和认证端点。打开事件流前须核验预先绑定的身份，路由名本身不授予权限。共享池沿用原路由，离线设备的任务留在自己的邮箱中等待。
+
 <Accordion title="查看包含公共 API、私有 SSE 入口和沙箱的完整部署图">
 
 ![Brain 通过 PostgreSQL 发现 Turn，Hands 经私有 HTTP 入口收发工具命令与结果。公共 API 单独向用户推送会话事件。](/imgs/durable-deployment/production-no-mq-zh.svg)
