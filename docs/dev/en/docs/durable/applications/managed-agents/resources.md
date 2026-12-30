@@ -50,7 +50,13 @@ tools/managed-native.sh cli agent tools
 tools/managed-native.sh cli new "Review"
 ```
 
+For a workspace draft file, keep the `revision` returned alongside the content by `GET /api/workspaces/{id}/file?path=AGENTS.md`. Pass it as `expectedRevision` in the JSON body of the next PUT or in the query of a DELETE. To create a missing file, send `createOnly: true`. A conditional PUT returns the saved revision. A stale condition returns HTTP 409. Upgrade every control-plane replica before using conditional file edits. Older servers may ignore the condition.
+
+PostgreSQL holds the committed draft. If the API reports `draft committed; local mirror update failed`, read the file through the API to check the committed content and revision before retrying.
+
 If another editor updates the agent, adoption can conflict after publication. Read the latest agent version, review the change and run `workspace adopt` with the published revision. Use `workspace apply` to publish and adopt in one step.
+
+A portable workspace revision can contain an unfinished subagent draft. When you apply it to a Managed Agent, its child definitions must match the effective parent tools before the Agent version advances.
 
 ## Reuse preferences across conversations
 

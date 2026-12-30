@@ -361,13 +361,11 @@ func (s *Server) toolsActive(c *gin.Context) {
 							if !ok {
 								continue
 							}
-							enabled, _ := cm["enabled"].(bool)
-							if en, ok := cm["enabled"].(bool); ok {
-								enabled = en
-							} else {
-								enabled = true
-							}
 							name, _ := cm["name"].(string)
+							enabled, explicit := cm["enabled"].(bool)
+							if !explicit {
+								enabled = !isWorkspaceFileTool(name)
+							}
 							if name != "" && enabled {
 								tools = append(tools, gin.H{"name": name, "source": "built-in"})
 							}

@@ -79,3 +79,28 @@ func TestTeamManifestUsesOnlyPublishedRolesAndKnowledge(t *testing.T) {
 		}
 	}
 }
+
+// A normal published snapshot carries the file definitions both at the top level
+// and inside agentSnapshot. Sibling instructions must not be repeated per child.
+func TestManagedChildSnapshotOmitsSiblingFiles(t *testing.T) {
+	files := map[string]string{"AGENTS.md": "common"}
+	for _, name := range []string{"alpha", "bravo", "charlie"} {
+		files["subagents/"+name+".md"] = "---\ndescription: " + name + "\n---\n" + strings.Repeat(name, 256)
+	}
+	root := gin.H{"session": gin.H{}, "definitionFiles": files, "agentSnapshot": gin.H{"definitionFiles": files, "files": files}}
+	if err := freezeManagedWorkspaceChildren(root); err != nil {
+		t.Fatal(err)
+	}
+	for name, child := range root["childAgents"].(map[string]any) {
+		spec := child.(map[string]any)["agentSnapshot"].(map[string]any)
+		for _, field := range []string{"definitionFiles", "files"} {
+			got := spec[field].(map[string]any)
+			if len(got) != 1 || got["AGENTS.md"] != "common" {
+				t.Fatalf("%s inherited %d %s, want only AGENTS.md", name, len(got), field)
+			}
+		}
+	}
+	if len(files) != 4 {
+		t.Fatal("parent files were modified")
+	}
+}

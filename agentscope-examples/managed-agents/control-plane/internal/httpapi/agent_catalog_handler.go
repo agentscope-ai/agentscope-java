@@ -584,6 +584,7 @@ func (s *Server) createCatalogAgentFromRequest(c *gin.Context, req createCatalog
 			if req.Definition.Name == "" {
 				req.Definition.Name = prepared.DisplayName
 			}
+			req.Definition.PortableOnly = true
 			definition, err = s.product.EnsureManagedDefinition(
 				c.Request.Context(), prepared.OwnerRef, prepared.ID.String(), *req.Definition)
 			if err != nil {
@@ -716,6 +717,18 @@ func (s *Server) patchManagedAgentDefinition(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, ErrorResponse{Error: "name and valid version are required"})
 		return
 	}
+	bindings, err := s.store.AgentCatalog().ListBindings(c.Request.Context(), agent.ID, false)
+	if err != nil {
+		s.writeControlPlaneError(c, err)
+		return
+	}
+	req.PortableOnly = true
+	for _, binding := range bindings {
+		if binding.Kind == controlmodel.DataPlaneManaged {
+			req.PortableOnly = false
+			break
+		}
+	}
 	definition, err := s.product.UpdateManagedDefinition(c.Request.Context(), agent.OwnerRef, agent.ID.String(), req.ManagedDefinitionInput, req.Version)
 	if err != nil {
 		if errors.Is(err, product.ErrManagedDefinitionConflict) {
@@ -727,7 +740,7 @@ func (s *Server) patchManagedAgentDefinition(c *gin.Context) {
 			errors.Is(err, product.ErrNoRunnableEnvironment) {
 			c.JSON(http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		} else {
-			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+			s.writeControlPlaneError(c, err)
 		}
 		return
 	}

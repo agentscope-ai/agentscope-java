@@ -202,7 +202,7 @@ func (s *Server) resolveManagedSession(ctx context.Context, sess sessionRow, fro
 		a, aerr := s.loadAgent(ctx, agentOwner, sess.AgentID)
 		if aerr == nil {
 			if snap == nil {
-				snap = a.toJSON()
+				snap = map[string]any(a.toJSON())
 			}
 			if a.WorkspacePath != nil {
 				workspace = *a.WorkspacePath
@@ -260,6 +260,10 @@ func (s *Server) resolveManagedSession(ctx context.Context, sess sessionRow, fro
 				workspaceVersion = w.HeadVersion
 			}
 		}
+	}
+
+	if snapshot, ok := snap.(map[string]any); ok {
+		normalizeWorkspaceFileTools(snapshot, nil)
 	}
 
 	out := gin.H{
