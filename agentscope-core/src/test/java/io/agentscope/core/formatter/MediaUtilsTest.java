@@ -27,10 +27,12 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
+import java.util.Locale;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 
 /**
  * Unit tests for MediaUtils.
@@ -45,6 +47,7 @@ import org.junit.jupiter.api.io.TempDir;
  * </ul>
  */
 @Tag("unit")
+@Isolated("Changes the JVM default locale")
 @DisplayName("MediaUtils Unit Tests")
 class MediaUtilsTest {
 
@@ -198,6 +201,26 @@ class MediaUtilsTest {
         assertEquals("application/octet-stream", MediaUtils.determineMediaType("file"));
         assertEquals("application/octet-stream", MediaUtils.determineMediaType(null));
         assertEquals("application/octet-stream", MediaUtils.determineMediaType(""));
+    }
+
+    @Test
+    @DisplayName("Should recognize uppercase media extensions under a Turkish default locale")
+    void testUppercaseMediaExtensionsUnderTurkishLocale() {
+        Locale original = Locale.getDefault();
+        Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+        Locale format = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            assertEquals("image/gif", MediaUtils.determineMediaType("image.GIF"));
+            assertEquals("audio/aiff", MediaUtils.determineMediaType("audio.AIFF"));
+            assertEquals("video/x-msvideo", MediaUtils.determineMediaType("video.AVI"));
+            MediaUtils.validateImageExtension("image.GIF");
+            MediaUtils.validateVideoExtension("video.AVI");
+        } finally {
+            Locale.setDefault(original);
+            Locale.setDefault(Locale.Category.DISPLAY, display);
+            Locale.setDefault(Locale.Category.FORMAT, format);
+        }
     }
 
     @Test
