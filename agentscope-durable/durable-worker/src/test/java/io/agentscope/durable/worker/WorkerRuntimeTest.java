@@ -454,7 +454,14 @@ class WorkerRuntimeTest {
                             .executor("remote", provider)
                             .parallelism(1)
                             .recoveryParallelism(1)
-                            .leaseDuration(Duration.ofSeconds(4))
+                            // The active request holds this lease while the test walks the
+                            // cancellation path. #5050 saw a windows-latest -T1C run where
+                            // delayed renewals let the 4s lease expire before the competitor
+                            // claim assertion (elapsed 17.24s), so a peer could take the
+                            // request over. The renewal interval is observationLease/3
+                            // (observationLease caps at 6s), so 12s keeps the happy-path
+                            // cadence near-unchanged while tolerating >10s renewal delays.
+                            .leaseDuration(Duration.ofSeconds(12))
                             .pollInterval(Duration.ofMillis(10))
                             .build()) {
                 worker.localExecutor().startExecution(request);

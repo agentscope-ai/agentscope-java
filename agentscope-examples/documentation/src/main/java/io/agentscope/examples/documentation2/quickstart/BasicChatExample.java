@@ -58,40 +58,40 @@ public class BasicChatExample {
         System.out.println("A simple interactive chat with streaming output.");
         System.out.println("Type 'exit' to quit.\n");
 
-        ReActAgent agent =
+        try (ReActAgent agent =
                 ReActAgent.builder()
                         .name("Assistant")
                         .sysPrompt("You are a helpful AI assistant. Be friendly and concise.")
                         .model("dashscope:qwen-plus")
                         .toolkit(new Toolkit())
-                        .build();
+                        .build()) {
+            BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
 
-        BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
+            while (true) {
+                System.out.print("You: ");
+                String input = reader.readLine();
 
-        while (true) {
-            System.out.print("You: ");
-            String input = reader.readLine();
+                if (input == null || input.trim().equalsIgnoreCase("exit")) {
+                    System.out.println("\nGoodbye!");
+                    break;
+                }
+                if (input.isBlank()) {
+                    continue;
+                }
 
-            if (input == null || input.trim().equalsIgnoreCase("exit")) {
-                System.out.println("\nGoodbye!");
-                break;
+                Msg userMsg = new UserMessage(input.trim());
+
+                System.out.print("\nAssistant: ");
+                agent.streamEvents(userMsg)
+                        .doOnNext(
+                                event -> {
+                                    if (event instanceof TextBlockDeltaEvent e) {
+                                        System.out.print(e.getDelta());
+                                    }
+                                })
+                        .blockLast();
+                System.out.println("\n");
             }
-            if (input.isBlank()) {
-                continue;
-            }
-
-            Msg userMsg = new UserMessage(input.trim());
-
-            System.out.print("\nAssistant: ");
-            agent.streamEvents(userMsg)
-                    .doOnNext(
-                            event -> {
-                                if (event instanceof TextBlockDeltaEvent e) {
-                                    System.out.print(e.getDelta());
-                                }
-                            })
-                    .blockLast();
-            System.out.println("\n");
         }
     }
 }

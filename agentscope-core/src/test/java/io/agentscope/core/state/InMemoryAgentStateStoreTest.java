@@ -111,6 +111,23 @@ class InMemoryAgentStateStoreTest {
     }
 
     @Test
+    @DisplayName("A stale saveIfVersion must not recreate a deleted session")
+    void testStaleWriteAfterSessionDeletion() {
+        TestState state = new TestState("initial", 1);
+        long version = stateStore.saveIfVersion("user", "session", "key", state, 0L);
+        assertEquals(1L, version);
+        stateStore.delete("user", "session");
+        assertFalse(stateStore.exists("user", "session"));
+
+        long result = stateStore.saveIfVersion("user", "session", "key", state, version);
+
+        assertEquals(AgentStateStore.UNVERSIONED, result);
+        assertFalse(stateStore.exists("user", "session"));
+        assertTrue(stateStore.listSessionIds("user").isEmpty());
+        assertEquals(0, stateStore.getSessionCount());
+    }
+
+    @Test
     @DisplayName("Should list all session keys")
     void testListSessionKeys() {
         String key1 = "session1";
