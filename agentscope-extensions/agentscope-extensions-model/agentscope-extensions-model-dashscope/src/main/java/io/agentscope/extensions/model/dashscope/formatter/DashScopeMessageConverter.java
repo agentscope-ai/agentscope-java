@@ -34,6 +34,7 @@ import io.agentscope.extensions.model.dashscope.dto.DashScopeContentPart;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -75,6 +76,10 @@ public class DashScopeMessageConverter {
         this.preserveThinking = preserveThinking;
     }
 
+    boolean isPreserveThinking() {
+        return preserveThinking;
+    }
+
     /**
      * Convert single Msg to DashScopeMessage.
      *
@@ -86,6 +91,11 @@ public class DashScopeMessageConverter {
      * @return The converted DashScopeMessage
      */
     public DashScopeMessage convertToMessage(Msg msg, boolean useMultimodalFormat) {
+        return convertToMessage(msg, useMultimodalFormat, false);
+    }
+
+    DashScopeMessage convertToMessage(
+            Msg msg, boolean useMultimodalFormat, boolean replayEncryptedContent) {
         DashScopeMessage result;
         if (useMultimodalFormat) {
             result = convertToMultimodalContent(msg);
@@ -97,13 +107,14 @@ public class DashScopeMessageConverter {
         applyCacheControlFromMetadata(msg, result);
 
         if (preserveThinking && msg.getRole() == MsgRole.ASSISTANT) {
-            replayReasoningContent(msg, result);
+            replayReasoningContent(msg, result, replayEncryptedContent);
         }
 
         return result;
     }
 
-    private void replayReasoningContent(Msg msg, DashScopeMessage result) {
+    private void replayReasoningContent(
+            Msg msg, DashScopeMessage result, boolean replayEncryptedContent) {
         String reasoning =
                 msg.getContentBlocks(ThinkingBlock.class).stream()
                         .map(ThinkingBlock::getThinking)
@@ -112,6 +123,27 @@ public class DashScopeMessageConverter {
         if (!reasoning.isEmpty()) {
             result.setReasoningContent(reasoning);
         }
+        if (replayEncryptedContent) {
+            String encryptedContent = extractEncryptedContent(msg);
+            if (encryptedContent != null) {
+                result.setEncryptedContent(encryptedContent);
+            }
+        }
+    }
+
+    private String extractEncryptedContent(Msg msg) {
+        String lastValid = null;
+        for (ThinkingBlock block : msg.getContentBlocks(ThinkingBlock.class)) {
+            Map<String, Object> metadata = block.getMetadata();
+            if (metadata == null) {
+                continue;
+            }
+            Object value = metadata.get(DashScopeMessage.ENCRYPTED_CONTENT_METADATA_KEY);
+            if (value instanceof String encrypted && !encrypted.isEmpty()) {
+                lastValid = encrypted;
+            }
+        }
+        return lastValid;
     }
 
     /**

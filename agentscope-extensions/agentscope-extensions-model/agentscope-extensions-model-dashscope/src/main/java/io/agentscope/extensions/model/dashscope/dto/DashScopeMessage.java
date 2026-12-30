@@ -54,6 +54,17 @@ import java.util.List;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class DashScopeMessage {
 
+    /**
+     * Metadata key on {@link io.agentscope.core.message.ThinkingBlock} storing the opaque
+     * {@code encrypted_content} string returned by DashScope summarized thinking mode.
+     *
+     * <p>Treat this metadata value as sensitive opaque state: do not log, parse, trim, or
+     * re-encode it, and only reuse it within trusted sessions on the same server.
+     *
+     * <p><b>Type:</b> String (opaque encrypted thinking content)
+     */
+    public static final String ENCRYPTED_CONTENT_METADATA_KEY = "dashscope.encrypted_content";
+
     /** Message role: "system", "user", "assistant", or "tool". */
     @JsonProperty("role")
     private String role;
@@ -81,6 +92,12 @@ public class DashScopeMessage {
     @JsonProperty("reasoning_content")
     @JsonAlias("reasoning")
     private String reasoningContent;
+
+    /**
+     * Opaque encrypted thinking content (for assistant messages in summarized thinking mode).
+     */
+    @JsonProperty("encrypted_content")
+    private String encryptedContent;
 
     public DashScopeMessage() {}
 
@@ -179,6 +196,14 @@ public class DashScopeMessage {
         this.reasoningContent = reasoningContent;
     }
 
+    public String getEncryptedContent() {
+        return encryptedContent;
+    }
+
+    public void setEncryptedContent(String encryptedContent) {
+        this.encryptedContent = encryptedContent;
+    }
+
     public static Builder builder() {
         return new Builder();
     }
@@ -218,6 +243,11 @@ public class DashScopeMessage {
 
         public Builder reasoningContent(String reasoningContent) {
             message.setReasoningContent(reasoningContent);
+            return this;
+        }
+
+        public Builder encryptedContent(String encryptedContent) {
+            message.setEncryptedContent(encryptedContent);
             return this;
         }
 

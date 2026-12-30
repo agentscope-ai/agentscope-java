@@ -1893,6 +1893,33 @@ class DashScopeHttpClientTest {
                 .fromJson(encryptionHeader, new TypeReference<Map<String, String>>() {});
     }
 
+    @Test
+    void testSummarizePayloadRedactsEncryptedContentAndOmitsRawBody() {
+        String ciphertext = "T+/secret-ciphertext==";
+        String requestPayload =
+                "{\"model\":\"qwen4-max\",\"input\":{\"messages\":[{\"role\":\"assistant\","
+                        + "\"encrypted_content\":\""
+                        + ciphertext
+                        + "\"}]}}";
+        String requestSummary = DashScopeHttpClient.summarizePayload(requestPayload);
+        assertEquals(
+                "length=" + requestPayload.length() + ", encryptedContent=redacted",
+                requestSummary);
+        assertFalse(requestSummary.contains(ciphertext), requestSummary);
+
+        String malformedSse =
+                "{\"output\":{\"choices\":[{\"message\":{\"encrypted_content\":\"" + ciphertext;
+        String sseSummary = DashScopeHttpClient.summarizePayload(malformedSse);
+        assertEquals("length=" + malformedSse.length() + ", encryptedContent=redacted", sseSummary);
+        assertFalse(sseSummary.contains(ciphertext), sseSummary);
+
+        String plainPayload = "{\"model\":\"qwen-plus\",\"input\":{\"messages\":[]}}";
+        assertEquals(
+                "length=" + plainPayload.length(),
+                DashScopeHttpClient.summarizePayload(plainPayload));
+        assertEquals("length=0", DashScopeHttpClient.summarizePayload(null));
+    }
+
     private record User(
             @JsonPropertyDescription("The user name") @JsonProperty(value = "name", required = true)
                     String name,

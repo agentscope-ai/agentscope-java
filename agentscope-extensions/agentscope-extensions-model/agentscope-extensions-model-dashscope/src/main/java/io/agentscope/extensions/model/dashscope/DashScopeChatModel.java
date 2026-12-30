@@ -34,6 +34,7 @@ import io.agentscope.core.model.transport.HttpTransportFactory;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.model.transport.ReactorNettyHttpTransport;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeMessage;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeParameters;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeRequest;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeResponse;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeSkill;
@@ -379,6 +380,18 @@ public class DashScopeChatModel extends ChatModelBase {
         // Apply thinking mode if enabled
         applyThinkingMode(request, effectiveOptions);
 
+        // Enforce final request-level eligibility for summarized thinking encrypted_content replay
+        // without mutating caller messages or interfering with custom formatters.
+        boolean replayEncryptedContent = shouldReplayEncryptedContent(request, effectiveOptions);
+        if (request.getInput() != null && request.getInput().getMessages() != null) {
+            for (DashScopeMessage message : request.getInput().getMessages()) {
+                if (message != null
+                        && (!replayEncryptedContent || !"assistant".equals(message.getRole()))) {
+                    message.setEncryptedContent(null);
+                }
+            }
+        }
+
         // DashScope rejects `skill` outside streaming mode with a dedicated error; fail fast with
         // an actionable message instead.
         validateSkillStreamRequirement(request, effectiveOptions);
@@ -525,6 +538,44 @@ public class DashScopeChatModel extends ChatModelBase {
         }
     }
 
+    private boolean shouldReplayEncryptedContent(
+            DashScopeRequest request, GenerateOptions options) {
+        if (!"qwen4-max".equals(modelName)
+                || request == null
+                || !"qwen4-max".equals(request.getModel())
+                || !Boolean.TRUE.equals(preserveThinking)
+                || Boolean.FALSE.equals(enableThinking)
+                || !(formatter instanceof DashScopeChatFormatter chatFormatter)
+                || !chatFormatter.isPreserveThinking()) {
+            return false;
+        }
+        DashScopeParameters params = request.getParameters();
+        if (params == null) {
+            return false;
+        }
+        Map<String, Object> additionalBodyParams = options.getAdditionalBodyParams();
+        return Boolean.TRUE.equals(
+                        effectiveParameter(
+                                additionalBodyParams,
+                                "enable_thinking",
+                                params.getEnableThinking()))
+                && Boolean.TRUE.equals(
+                        effectiveParameter(
+                                additionalBodyParams,
+                                "preserve_thinking",
+                                params.getPreserveThinking()))
+                && "summarized"
+                        .equals(effectiveParameter(additionalBodyParams, "thinking_display", null));
+    }
+
+    private static Object effectiveParameter(
+            Map<String, Object> additionalBodyParams, String key, Object baseValue) {
+        if (additionalBodyParams != null && additionalBodyParams.containsKey(key)) {
+            return additionalBodyParams.get(key);
+        }
+        return baseValue;
+    }
+
     /**
      * DashScope thinking mode does not support forced tool_choice values such as required/object.
      * Degrade them to auto so structured-output retries can continue without a 400 response.
@@ -633,13 +684,29 @@ public class DashScopeChatModel extends ChatModelBase {
          * Sets whether historical assistant thinking is replayed to the model.
          *
          * <p>When true, assistant {@code ThinkingBlock}s in the conversation history are sent
-         * back as {@code reasoning_content} and {@code preserve_thinking} is set on the request.
-         * Only enable for models officially documented to accept thinking history (e.g.
-         * qwen4-max, qwen3.8-max). Replay applies to the default {@link DashScopeChatFormatter};
-         * a custom formatter handles its own replay. Not compatible with
-         * {@code thinking_display=summarized} (set via additional body params): encrypted
-         * thinking content is not retained, so replaying the returned summary would violate the
-         * API contract.
+         * back as {@code reasoning_content} (concatenating non-empty blocks in order without
+         * separators) and {@code preserve_thinking} is set on the request. Only enable for models
+         * officially documented to accept thinking history (e.g. {@code qwen4-max},
+         * {@code qwen3.8-max}). Replay applies to the default {@link DashScopeChatFormatter} (or an explicit
+         * {@code new DashScopeChatFormatter(true)}). Custom formatters that do not extend
+         * {@link DashScopeChatFormatter} handle their own replay; {@link DashScopeChatFormatter}
+         * and its subclasses are subject to the model's final eligibility check.
+         *
+         * <p>For {@code qwen4-max} in summarized thinking mode
+         * ({@code additionalBodyParam("thinking_display", "summarized")}), the opaque
+         * {@code encrypted_content} string returned by DashScope is always preserved on the
+         * corresponding {@code ThinkingBlock} metadata under
+         * {@link DashScopeMessage#ENCRYPTED_CONTENT_METADATA_KEY} regardless of this flag. It is
+         * replayed verbatim as a sibling {@code encrypted_content} field on each assistant message
+         * only for single-agent requests where both the configured model name and outgoing
+         * {@code request.getModel()} are {@code "qwen4-max"}, the {@link DashScopeChatFormatter}
+         * instance itself has {@link DashScopeChatFormatter#isPreserveThinking()} enabled, this
+         * flag is explicitly {@code true}, {@code enableThinking} is not explicitly {@code false},
+         * and the final effective parameters have boolean {@code enable_thinking=true}, boolean
+         * {@code preserve_thinking=true}, and {@code thinking_display="summarized"}. Legacy
+         * messages without stored ciphertext cannot recover the original encrypted thinking.
+         * Treat the stored ciphertext as sensitive opaque state. Do not log it or reuse it outside
+         * trusted sessions against the same endpoint.
          *
          * @param preserveThinking true to replay thinking history, false to send
          *     {@code preserve_thinking=false} without replay, null (default) to neither replay

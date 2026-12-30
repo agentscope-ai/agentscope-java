@@ -1296,4 +1296,242 @@ class DashScopeChatFormatterTest {
         assertEquals(1, multiModalMsg.getContentAsList().size());
         assertEquals("Answer", multiModalMsg.getContentAsList().get(0).getText());
     }
+
+    @Test
+    void testFormatMultiModalReplaysEncryptedContentPerAssistantWithToolExpansion() {
+        DashScopeChatFormatter replayFormatter = new DashScopeChatFormatter(true);
+        GenerateOptions summarized =
+                GenerateOptions.builder()
+                        .additionalBodyParam("thinking_display", "summarized")
+                        .build();
+
+        Msg assistantWithToolResult =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder()
+                                                .thinking("S1")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                "T1"))
+                                                .build(),
+                                        ToolUseBlock.builder()
+                                                .id("call_1")
+                                                .name("lookup")
+                                                .input(Map.of("q", "a"))
+                                                .build()))
+                        .build();
+        Msg toolResult =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        ToolResultBlock.builder()
+                                                .id("call_1")
+                                                .name("lookup")
+                                                .output(TextBlock.builder().text("res1").build())
+                                                .build(),
+                                        ToolResultBlock.builder()
+                                                .id("call_2")
+                                                .name("lookup_more")
+                                                .output(TextBlock.builder().text("res2").build())
+                                                .build()))
+                        .build();
+        Msg assistantWithMultipleThinking =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder()
+                                                .thinking("part1")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                "old"))
+                                                .build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("part2")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                " T2== "))
+                                                .build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                ""))
+                                                .build(),
+                                        TextBlock.builder().text("final").build()))
+                        .build();
+
+        List<DashScopeMessage> result =
+                replayFormatter.formatMultiModal(
+                        List.of(assistantWithToolResult, toolResult, assistantWithMultipleThinking),
+                        summarized);
+
+        assertEquals(4, result.size());
+        DashScopeMessage first = result.get(0);
+        assertEquals("assistant", first.getRole());
+        assertEquals("S1", first.getReasoningContent());
+        assertEquals("T1", first.getEncryptedContent());
+        assertEquals("", first.getContentAsList().get(0).getText());
+        assertEquals("call_1", first.getToolCalls().get(0).getId());
+
+        DashScopeMessage tool1 = result.get(1);
+        assertEquals("tool", tool1.getRole());
+        assertEquals("call_1", tool1.getToolCallId());
+        assertNull(tool1.getEncryptedContent());
+        assertNull(tool1.getReasoningContent());
+
+        DashScopeMessage tool2 = result.get(2);
+        assertEquals("tool", tool2.getRole());
+        assertEquals("call_2", tool2.getToolCallId());
+        assertNull(tool2.getEncryptedContent());
+        assertNull(tool2.getReasoningContent());
+
+        DashScopeMessage second = result.get(3);
+        assertEquals("assistant", second.getRole());
+        assertEquals("part1part2", second.getReasoningContent());
+        assertEquals(" T2== ", second.getEncryptedContent());
+        assertEquals("final", second.getContentAsList().get(0).getText());
+    }
+
+    @Test
+    void testFormatTextPathWithFileIdInjectionAndDocUrlKeepsEncryptedContentAligned() {
+        DashScopeChatFormatter replayFormatter = new DashScopeChatFormatter(true);
+        GenerateOptions summarized =
+                GenerateOptions.builder()
+                        .additionalBodyParam("thinking_display", "summarized")
+                        .build();
+        Msg userWithDocs =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(
+                                List.of(
+                                        TextBlock.builder().text("compare").build(),
+                                        DocumentBlock.builder()
+                                                .source(new FileIdSource("dashscope", "file-1"))
+                                                .name("a.pdf")
+                                                .build(),
+                                        DocumentBlock.builder()
+                                                .source(
+                                                        URLSource.builder()
+                                                                .url("https://example.com/b.pdf")
+                                                                .build())
+                                                .name("b.pdf")
+                                                .build()))
+                        .build();
+        Msg assistant =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder()
+                                                .thinking("S")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                "T+/doc=="))
+                                                .build(),
+                                        TextBlock.builder().text("done").build()))
+                        .build();
+
+        List<DashScopeMessage> result =
+                replayFormatter.format(List.of(userWithDocs, assistant), summarized);
+
+        assertEquals(3, result.size());
+        assertEquals("system", result.get(0).getRole());
+        assertEquals("fileid://file-1", result.get(0).getContentAsString());
+        assertNull(result.get(0).getEncryptedContent());
+        assertEquals("user", result.get(1).getRole());
+        assertNull(result.get(1).getEncryptedContent());
+        assertEquals("assistant", result.get(2).getRole());
+        assertEquals("S", result.get(2).getReasoningContent());
+        assertEquals("T+/doc==", result.get(2).getEncryptedContent());
+        assertEquals("done", result.get(2).getContentAsString());
+    }
+
+    @Test
+    void testFormatMultiModalIgnoresInvalidEncryptedMetadataAndOtherSignatures() {
+        DashScopeChatFormatter replayFormatter = new DashScopeChatFormatter(true);
+        GenerateOptions summarized =
+                GenerateOptions.builder()
+                        .additionalBodyParam("thinking_display", "summarized")
+                        .build();
+
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder()
+                                                .thinking("plain1")
+                                                .metadata(Map.of("signature", "other-vendor"))
+                                                .build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("plain2")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                123))
+                                                .build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                ""))
+                                                .build(),
+                                        TextBlock.builder().text("answer").build()))
+                        .build();
+
+        List<DashScopeMessage> result = replayFormatter.formatMultiModal(List.of(msg), summarized);
+
+        assertEquals(1, result.size());
+        assertEquals("plain1plain2", result.get(0).getReasoningContent());
+        assertNull(result.get(0).getEncryptedContent());
+    }
+
+    @Test
+    void testFormatMultiModalDoesNotReplayEncryptedWithoutSummarizedOrReplayFlag() {
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder()
+                                                .thinking("S")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                "T1"))
+                                                .build(),
+                                        TextBlock.builder().text("A").build()))
+                        .build();
+        GenerateOptions summarized =
+                GenerateOptions.builder()
+                        .additionalBodyParam("thinking_display", "summarized")
+                        .build();
+        GenerateOptions full =
+                GenerateOptions.builder().additionalBodyParam("thinking_display", "full").build();
+
+        DashScopeChatFormatter replayFormatter = new DashScopeChatFormatter(true);
+        assertNull(replayFormatter.formatMultiModal(List.of(msg)).get(0).getEncryptedContent());
+        assertNull(
+                replayFormatter.formatMultiModal(List.of(msg), full).get(0).getEncryptedContent());
+        assertNull(
+                formatter.formatMultiModal(List.of(msg), summarized).get(0).getEncryptedContent());
+    }
 }

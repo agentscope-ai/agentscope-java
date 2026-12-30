@@ -1025,4 +1025,117 @@ class DashScopeMessageConverterTest {
             assertNull(dsMsg.getReasoningContent());
         }
     }
+
+    @Test
+    void testDefaultConvertToMessageNeverReplaysEncryptedContent() {
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder()
+                                                .thinking("S")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                "T+/1=="))
+                                                .build(),
+                                        TextBlock.builder().text("A").build()))
+                        .build();
+
+        for (boolean multimodal : new boolean[] {false, true}) {
+            DashScopeMessage dsMsg = replayConverter().convertToMessage(msg, multimodal);
+            assertEquals("S", dsMsg.getReasoningContent());
+            assertNull(dsMsg.getEncryptedContent());
+        }
+    }
+
+    @Test
+    void testConvertToMessageWithEncryptedReplayEnabled() {
+        Msg msg =
+                Msg.builder()
+                        .role(MsgRole.ASSISTANT)
+                        .content(
+                                List.of(
+                                        ThinkingBlock.builder()
+                                                .thinking("part1")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                "first"))
+                                                .build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("part2")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                " T+/last== "))
+                                                .build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                ""))
+                                                .build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("")
+                                                .metadata(Map.of("signature", "other-vendor"))
+                                                .build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                42))
+                                                .build(),
+                                        ToolUseBlock.builder()
+                                                .id("call_enc")
+                                                .name("lookup")
+                                                .input(Map.of("q", "x"))
+                                                .build()))
+                        .build();
+
+        for (boolean multimodal : new boolean[] {false, true}) {
+            DashScopeMessage replayed = replayConverter().convertToMessage(msg, multimodal, true);
+            assertEquals("part1part2", replayed.getReasoningContent());
+            assertEquals(" T+/last== ", replayed.getEncryptedContent());
+            assertNotNull(replayed.getToolCalls());
+            assertEquals("call_enc", replayed.getToolCalls().get(0).getId());
+
+            DashScopeMessage disabled = converter.convertToMessage(msg, multimodal, true);
+            assertNull(disabled.getReasoningContent());
+            assertNull(disabled.getEncryptedContent());
+        }
+
+        Msg toolMsg =
+                Msg.builder()
+                        .role(MsgRole.TOOL)
+                        .content(
+                                List.of(
+                                        ToolResultBlock.builder()
+                                                .id("call_enc")
+                                                .name("lookup")
+                                                .output(TextBlock.builder().text("ok").build())
+                                                .build(),
+                                        ThinkingBlock.builder()
+                                                .thinking("stray")
+                                                .metadata(
+                                                        Map.of(
+                                                                DashScopeMessage
+                                                                        .ENCRYPTED_CONTENT_METADATA_KEY,
+                                                                "should-not-leak"))
+                                                .build()))
+                        .build();
+        for (boolean multimodal : new boolean[] {false, true}) {
+            DashScopeMessage toolDto =
+                    replayConverter().convertToMessage(toolMsg, multimodal, true);
+            assertNull(toolDto.getEncryptedContent());
+        }
+    }
 }
