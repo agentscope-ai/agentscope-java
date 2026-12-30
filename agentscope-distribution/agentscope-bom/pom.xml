@@ -350,6 +350,11 @@
                 <artifactId>agentscope-extensions-sandbox-opensandbox</artifactId>
                 <version>${project.version}</version>
             </dependency>
+            <dependency>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-extensions-sandbox-applecontainer</artifactId>
+                <version>${project.version}</version>
+            </dependency>
 
             <!-- AgentScope Extensions Studio -->
             <dependency>

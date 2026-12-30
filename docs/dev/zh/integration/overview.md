@@ -57,6 +57,7 @@ en_link: /dev/en/integration/overview
 - [Daytona](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-daytona`（维护模式）
 - [E2B](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-e2b`
 - [OpenSandbox](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-opensandbox`
+- [Apple Container（macOS）](/dev/zh/docs/harness/sandbox) — `agentscope-extensions-sandbox-applecontainer`
 
 ## 记忆（Memory）
 

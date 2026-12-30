@@ -21,7 +21,7 @@ en_link: /dev/en/docs/harness/filesystem
 | 模式 | 配置 | 提供 shell？ | 适用场景 |
 |------|------|-------------|---------|
 | **1 · 共享存储** | `filesystem(new RemoteFilesystemSpec(store))` | ❌ | 多副本要共享 `MEMORY.md` / 对话日志 / 子任务到 KV；**不希望在宿主上跑 shell** |
-| **2 · 沙箱** | `filesystem(new DockerFilesystemSpec()...)` 或 K8s / Daytona / E2B / AgentRun | ✅（在沙箱内） | 隔离执行、跨调用恢复同一份工作区、可选快照 + 分布式 |
+| **2 · 沙箱** | `filesystem(new DockerFilesystemSpec()...)` 或 K8s / Daytona / E2B / AgentRun / Apple Container | ✅（在沙箱内） | 隔离执行、跨调用恢复同一份工作区、可选快照 + 分布式 |
 | **3 · 本机 + shell**（默认） | `filesystem(new LocalFilesystemSpec()...)` 或**不写** | ✅（宿主 `sh -c`） | 单进程 / 本机 / 信任环境 / 简单脚本与测试 |
 
 > `filesystem(...)` 与 `abstractFilesystem(...)` 互斥；后者是给完全自管文件系统的逃生口，正常用法不需要。
@@ -297,12 +297,28 @@ HarnessAgent agent = HarnessAgent.builder()
     .build();
 ```
 
+#### Apple Container 沙箱
+
+Apple Container 需要搭载 Apple 芯片的 Mac（macOS 26 及以上版本）和 ARM64 版 JDK。使用前请安装 [`container` CLI](https://github.com/apple/container)（1.8.0+）并执行 `container system start`。
+
+```java
+HarnessAgent agent = HarnessAgent.builder()
+    .name("apple-container-agent")
+    .model(model)
+    .workspace(workspace)
+    .filesystem(new AppleContainerFilesystemSpec()
+        .image("alpine:3.23")
+        .workspaceRoot("/workspace")
+        .snapshotSpec(new LocalSnapshotSpec("./sandbox-snapshots")))
+    .build();
+```
+
 #### 所有沙箱后端的公共配置（继承自 `SandboxFilesystemSpec`）
 
 | 方法 | 说明 | 默认值 |
 |------|------|-------|
 | `isolationScope(IsolationScope)` | 隔离维度 | 后端默认（默认 `USER`） |
-| `releasePolicy(SandboxReleasePolicy)` | 调用结束后的释放策略（`DELETE` 每次调用后销毁；`RETAIN` 在 Docker、Kubernetes、E2B、AgentRun 上跨调用复用运行中实例） | `DELETE` |
+| `releasePolicy(SandboxReleasePolicy)` | 调用结束后的释放策略（`DELETE` 每次调用后销毁；`RETAIN` 在 Docker、Kubernetes、E2B、AgentRun、Apple Container 上跨调用复用运行中实例） | `DELETE` |
 | `snapshotSpec(SandboxSnapshotSpec)` | 快照策略 | `NoopSnapshotSpec` |
 | `executionGuard(SandboxExecutionGuard)` | 共享隔离键的并发串行化守卫，包括同键 `RETAIN` 调用 | 无 |
 | `workspaceProjectionEnabled(boolean)` | 是否从宿主投影静态资产到沙箱 | `true` |

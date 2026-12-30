@@ -57,6 +57,7 @@ Isolated code execution stores. Docker is built-in; the rest are standalone exte
 - [Daytona](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-daytona` (maintenance mode)
 - [E2B](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-e2b`
 - [OpenSandbox](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-opensandbox`
+- [Apple Container (macOS)](/dev/en/docs/harness/sandbox) — `agentscope-extensions-sandbox-applecontainer`
 
 ## Memory
 
