@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 
@@ -328,6 +329,19 @@ class DockerSandboxCliTest {
             assertTrue(error.getSuppressed()[0] instanceof IOException);
             assertEquals("archive read failed", error.getSuppressed()[0].getMessage());
         }
+    }
+
+    @Test
+    void hydrateTimeoutRetainsPriorArchiveWriteFailure() {
+        TimeoutException timeout = new TimeoutException("stderr read timed out");
+        IOException writeFailure = new IOException("archive read failed");
+
+        SandboxException.SandboxRuntimeException error =
+                DockerSandbox.tarTimeout("container-1", timeout, writeFailure);
+
+        assertSame(timeout, error.getCause());
+        assertEquals(1, error.getSuppressed().length);
+        assertSame(writeFailure, error.getSuppressed()[0]);
     }
 
     private static DockerSandboxState state(String sessionId) {
