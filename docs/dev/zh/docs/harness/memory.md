@@ -105,6 +105,8 @@ HarnessAgent agent = HarnessAgent.builder()
 | `summaryPrompt` | 见 `DEFAULT_SUMMARY_PROMPT` | 路径 3 的摘要 prompt（必须含 `{messages}` 占位符） |
 | `model` | `null`（使用 agent 主模型） | 压缩摘要使用的独立模型 |
 
+按十进制比例计算后舍去不足一个 token 的部分。例如，预算为 100 个 token、触发比例为 0.58 时，扣除固定输入之前的阈值为 58 个 token。
+
 对于超大窗口，可用 `builder.contextPolicy(ContextPolicy.fromMap(Map.of("maxInputTokens", 128_000)))` 给整份模型输入设估算 token 硬上限。`.triggerTokens(100_000)` 则将压缩触发点设为固定的对话大小。累计工具结果裁剪默认关闭，可用 `.prune(CompactionConfig.PruneConfig.defaults())` 显式开启。
 
 **上下文溢出自动恢复**：模型返回 `context_length_exceeded` 等错误时，只要没有禁用压缩，框架就会尝试强制压缩。默认的 原生日志 执行模式会在本次执行内重试当前推理一次，无需手工调用 `.compaction(...)` 开启；如果仍然溢出，错误会返回调用方。

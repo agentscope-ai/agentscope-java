@@ -279,6 +279,7 @@ A **Chat Model** is the LLM driving conversation and tool calling, with input an
 | Anthropic | `AnthropicChatModel` | Claude models; prompt caching and thinking |
 | DashScope | `DashScopeChatModel` | Qwen models; multi-modal (vision/audio/video), reasoning |
 | Gemini | `GeminiChatModel` | Google Gemini; multi-modal |
+| Gemini Interactions | `GeminiInteractionsChatModel` | Stateless Google Interactions API |
 | Ollama | `OllamaChatModel` | Locally hosted LLMs; credential optional |
 | xAI | `OpenAIChatModel` (via `XAIModelProvider`) | Grok models; OpenAI-compatible Chat Completions REST |
 

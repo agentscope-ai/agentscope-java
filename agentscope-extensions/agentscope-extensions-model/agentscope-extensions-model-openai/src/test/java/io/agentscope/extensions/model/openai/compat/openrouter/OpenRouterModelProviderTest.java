@@ -277,6 +277,8 @@ class OpenRouterModelProviderTest {
                         .build();
         GenerateOptions userOptions =
                 GenerateOptions.builder()
+                        .additionalHeader("http-referer", "https://first.example.com")
+                        .additionalHeader("HTTP-Referer", "https://old.example.com")
                         .additionalHeader("http-referer", "https://app.example.com")
                         .additionalHeader("x-title", "My App")
                         .additionalBodyParam("provider", Map.of("only", List.of("openai")))

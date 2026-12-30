@@ -35,7 +35,7 @@ Provider 默认使用 `https://openrouter.ai/api/v1`，发送请求前只会去�
 - `HTTP-Referer: https://github.com/agentscope-ai/agentscope-java`
 - `X-Title: AgentScope Java`
 
-可以在 `ModelCreationContext` 或单次请求的 `GenerateOptions.builder().additionalHeader(...)` 中按大小写不敏感的方式覆盖。替换默认标题头时请覆盖 `X-Title` 而不是 `X-OpenRouter-Title`（否则两个头会同时发送）；当前也不支持传 `null` 来删除默认请求头（会在 `ReactorNettyHttpTransport` 设置 Netty header 时触发包装为 `OpenAIException` 的 `NullPointerException`）。
+可以在 `ModelCreationContext` 或单次请求的 `GenerateOptions.builder().additionalHeader(...)` 中按大小写不敏感的方式覆盖。同一个构造器中重复设置同名请求头时，使用最后一次设置的名称大小写和值。替换默认标题头时请覆盖 `X-Title` 而不是 `X-OpenRouter-Title`（否则两个头会同时发送）；当前也不支持传 `null` 来删除默认请求头（会在 `ReactorNettyHttpTransport` 设置 Netty header 时触发包装为 `OpenAIException` 的 `NullPointerException`）。
 
 ## 类型化路由与压缩参数
 

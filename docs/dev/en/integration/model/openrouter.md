@@ -35,7 +35,7 @@ By default, requests include:
 - `HTTP-Referer: https://github.com/agentscope-ai/agentscope-java`
 - `X-Title: AgentScope Java`
 
-Override them case-insensitively through `GenerateOptions.builder().additionalHeader(...)` either in `ModelCreationContext` or on individual calls. To replace the default title header without sending both headers, override `X-Title` rather than `X-OpenRouter-Title`. Passing `null` as a header value is not supported for removing default headers (it triggers a `NullPointerException` wrapped as `OpenAIException` when `ReactorNettyHttpTransport` sets Netty headers).
+Override them case-insensitively through `GenerateOptions.builder().additionalHeader(...)` either in `ModelCreationContext` or on individual calls. Within one builder, the last assignment wins, including the spelling of the header name. To replace the default title header without sending both headers, override `X-Title` rather than `X-OpenRouter-Title`. Passing `null` as a header value is not supported for removing default headers (it triggers a `NullPointerException` wrapped as `OpenAIException` when `ReactorNettyHttpTransport` sets Netty headers).
 
 ## Typed routing and transforms
 

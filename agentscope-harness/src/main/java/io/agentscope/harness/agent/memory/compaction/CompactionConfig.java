@@ -17,6 +17,7 @@ package io.agentscope.harness.agent.memory.compaction;
 
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelRegistry;
+import java.math.BigDecimal;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -359,9 +360,15 @@ public class CompactionConfig {
         return compactContextBuffer > 0;
     }
 
+    // Decimal settings such as 0.58 must yield 58 tokens for a budget of 100.
+    private static int ratioTokens(int budget, double ratio) {
+        if (!(ratio > 0 && ratio < 1)) return (int) (budget * ratio);
+        return BigDecimal.valueOf(ratio).multiply(BigDecimal.valueOf(budget)).intValue();
+    }
+
     int triggerTokensFor(boolean proactive) {
         if (!proactive || triggerTokens <= 0) return triggerTokens;
-        return Math.max(1, triggerTokens - (int) (triggerTokens * compactContextBuffer));
+        return Math.max(1, triggerTokens - ratioTokens(triggerTokens, compactContextBuffer));
     }
 
     /** Creates a copy with the supplied, already resolved token limits. */
@@ -389,7 +396,7 @@ public class CompactionConfig {
                                         budget,
                                         Math.max(
                                                 1,
-                                                (long) Math.floor(ratioBudget * triggerRatio)
+                                                (long) ratioTokens(ratioBudget, triggerRatio)
                                                         - fixedTokens));
         return resolveEffective(trigger, budget, ratioBudget);
     }
@@ -416,7 +423,7 @@ public class CompactionConfig {
             keep =
                     Math.min(
                             keepTokensMax,
-                            Math.max(keepTokensMin, (int) (ratioBudget * keepTokensRatio)));
+                            Math.max(keepTokensMin, ratioTokens(ratioBudget, keepTokensRatio)));
             keepCap = Math.min(budget, effectiveTrigger) / 2;
         }
         int effectiveKeep = Math.max(0, Math.min(keep, keepCap));
