@@ -59,14 +59,34 @@ final class BaseStoreSkillUsageBackend implements SkillUsageBackend {
     public Map<String, SkillUsageRecord> loadAll() {
         Map<String, SkillUsageRecord> out = new LinkedHashMap<>();
         try {
-            List<StoreItem> items = store.search(NAMESPACE, SCAN_PAGE_SIZE, 0);
-            if (items == null) {
-                return out;
-            }
-            for (StoreItem item : items) {
-                SkillUsageRecord record = recordFromItem(item);
-                if (record != null && item.key() != null) {
-                    out.put(item.key(), record);
+            // Page through the whole namespace: one 1000-item page misses every later record
+            // (#5191). A short page is still followed (a backend may cap its own page below the
+            // requested size); the walk advances by the returned size and stops on an empty
+            // page, on a page that yields no new keys (a backend that ignores the offset), or
+            // on the safety guard. Missing/malformed records are skipped as before.
+            java.util.Set<String> deliveredKeys = new java.util.HashSet<>();
+            for (int offset = 0, sweeps = 0; sweeps < 10_000; sweeps++) {
+                List<StoreItem> items = store.search(NAMESPACE, SCAN_PAGE_SIZE, offset);
+                if (items == null || items.isEmpty()) {
+                    break;
+                }
+                // Freshness is tracked by returned KEY, not by successfully parsed records: a
+                // page of undecodable entries still advances the walk so a valid record on the
+                // next page loads. Only a page whose keys were all already delivered - a
+                // backend ignoring the offset - ends it.
+                boolean freshKeys = false;
+                for (StoreItem item : items) {
+                    if (item.key() != null && deliveredKeys.add(item.key())) {
+                        freshKeys = true;
+                    }
+                    SkillUsageRecord record = recordFromItem(item);
+                    if (record != null && item.key() != null) {
+                        out.put(item.key(), record);
+                    }
+                }
+                offset += items.size();
+                if (!freshKeys) {
+                    break;
                 }
             }
         } catch (RuntimeException e) {
