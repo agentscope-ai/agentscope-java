@@ -40,7 +40,7 @@ Flux<ChatCompletionsChunk> stream = adapter.stream(agent, request);
 
 - 文本增量 → `delta.content`
 - 工具调用 → `delta.tool_calls[]`
-- 流结束 → 一个带 `finish_reason` 的 chunk，原因与 JSON 响应一样取自 Agent 的最终回复。模型达到输出上限时为 `length`，触发安全过滤时为 `content_filter`。中间模型轮次和工具结果不会结束流。
+- 流结束 → 一个带 `finish_reason` 的 chunk，原因与 JSON 响应一样取自 Agent 的最终回复。模型达到输出上限时为 `length`，触发安全过滤时为 `content_filter`。达到迭代上限时，流在结束 chunk 前仅输出一次最终摘要正文。中间模型轮次、工具结果和子代理回复不会结束流。
 
 ## 消息内容
 

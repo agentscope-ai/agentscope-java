@@ -40,7 +40,7 @@ The adapter converts AgentScope's `Event` stream (including `REASONING` and `TOO
 
 - Text deltas → `delta.content`
 - Tool calls → `delta.tool_calls[]`
-- Stream end → one chunk with `finish_reason` from the final agent reply, as in the JSON response. A provider output limit maps to `length`, a safety filter to `content_filter`. Intermediate model turns and tool results do not end the stream.
+- Stream end → one chunk with `finish_reason` from the final agent reply, as in the JSON response. A provider output limit maps to `length`, a safety filter to `content_filter`. At the iteration limit, the stream emits the final summary text once before the finish chunk. Intermediate model turns, tool results, and subagent replies do not end the stream.
 
 ## Message content
 

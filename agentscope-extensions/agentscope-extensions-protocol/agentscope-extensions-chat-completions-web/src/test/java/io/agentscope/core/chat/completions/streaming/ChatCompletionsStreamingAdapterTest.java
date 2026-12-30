@@ -17,6 +17,7 @@ package io.agentscope.core.chat.completions.streaming;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -27,20 +28,29 @@ import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.EventSource;
 import io.agentscope.core.agent.EventType;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.chat.completions.builder.ChatCompletionsResponseBuilder;
 import io.agentscope.core.chat.completions.model.ChatCompletionsChunk;
 import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
+import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.FinalAnswerDecision;
+import io.agentscope.core.middleware.FinalAnswerInput;
+import io.agentscope.core.middleware.FinishReason;
+import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.tool.Tool;
+import io.agentscope.core.tool.Toolkit;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,6 +61,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 /**
@@ -275,6 +286,46 @@ class ChatCompletionsStreamingAdapterTest {
         }
 
         @Test
+        void finalSummaryWithNoArgumentToolCallMatchesJson() {
+            Msg reply =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    ToolUseBlock.builder()
+                                            .id("id")
+                                            .name("ping")
+                                            .input(Map.of())
+                                            .build())
+                            .generateReason(GenerateReason.MAX_ITERATIONS)
+                            .build();
+            var json =
+                    new ChatCompletionsResponseBuilder()
+                            .convertMsgToChatMessage(reply)
+                            .getToolCalls()
+                            .get(0);
+            StepVerifier.create(
+                            adapter.convertEventToChunks(
+                                    new Event(EventType.AGENT_RESULT, reply, true), "req", "model"))
+                    .assertNext(
+                            chunk -> {
+                                var call =
+                                        chunk.getChoices().get(0).getDelta().getToolCalls().get(0);
+                                assertEquals(json.getId(), call.getId());
+                                assertEquals(
+                                        json.getFunction().getName(), call.getFunction().getName());
+                                assertEquals(
+                                        json.getFunction().getArguments(),
+                                        call.getFunction().getArguments());
+                            })
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "tool_calls",
+                                            chunk.getChoices().get(0).getFinishReason()))
+                    .verifyComplete();
+        }
+
+        @Test
         @DisplayName("Should return empty flux for null message")
         void shouldReturnEmptyFluxForNullMessage() {
             Event event = new Event(EventType.REASONING, null, false);
@@ -429,6 +480,125 @@ class ChatCompletionsStreamingAdapterTest {
     @DisplayName("Stream Integration Tests")
     class StreamIntegrationTests {
 
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void iterationLimitEmitsOnlyCertifiedSummaryAndRootFinish(boolean summaryEvents) {
+            Msg draft = Msg.builder().role(MsgRole.ASSISTANT).textContent("draft").build();
+            Msg reply =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    TextBlock.builder().text("final ").build(),
+                                    TextBlock.builder().text("summary").build())
+                            .generateReason(GenerateReason.MAX_ITERATIONS)
+                            .build();
+            EventSource child = EventSource.builder().path("main/child").build();
+            ReActAgent agent = mock(ReActAgent.class);
+            List<Msg> input = List.of();
+            when(agent.stream(eq(input), any(StreamOptions.class)))
+                    .thenReturn(
+                            Flux.just(
+                                            new Event(
+                                                    EventType.AGENT_RESULT,
+                                                    draft.withGenerateReason(
+                                                            GenerateReason.MAX_ITERATIONS),
+                                                    true,
+                                                    child),
+                                            new Event(EventType.SUMMARY, draft, false),
+                                            new Event(EventType.SUMMARY, draft, true),
+                                            new Event(EventType.AGENT_RESULT, reply, true))
+                                    .filter(
+                                            e ->
+                                                    summaryEvents
+                                                            || e.getType() != EventType.SUMMARY));
+            var choice =
+                    new ChatCompletionsResponseBuilder()
+                            .buildResponse(new ChatCompletionsRequest(), reply, "id")
+                            .getChoices()
+                            .get(0);
+            assertEquals("final summary", choice.getMessage().getContent());
+            assertEquals("length", choice.getFinishReason());
+            StepVerifier.create(adapter.stream(agent, input, "id", "model"))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            choice.getMessage().getContent(),
+                                            chunk.getChoices().get(0).getDelta().getContent()))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            choice.getFinishReason(),
+                                            chunk.getChoices().get(0).getFinishReason()))
+                    .verifyComplete();
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void rootSummaryPreservesRetryToolEventsButNotDraftText(boolean childTool) {
+            ReActAgent agent = mock(ReActAgent.class);
+            EventSource child = EventSource.builder().path("main/child").build();
+            EventSource source = childTool ? child : null;
+            Msg draft = Msg.builder().role(MsgRole.ASSISTANT).textContent("draft").build();
+            Msg call =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .content(
+                                    TextBlock.builder().text("retry draft").build(),
+                                    ToolUseBlock.builder().id("retry-1").name("lookup").build())
+                            .build();
+            Msg result =
+                    Msg.builder()
+                            .role(MsgRole.TOOL)
+                            .content(
+                                    ToolResultBlock.of(
+                                            "retry-1",
+                                            "lookup",
+                                            TextBlock.builder().text("found").build()))
+                            .build();
+            Msg reply = Msg.builder().role(MsgRole.ASSISTANT).textContent("certified").build();
+            List<Msg> input = List.of();
+            when(agent.stream(eq(input), any(StreamOptions.class)))
+                    .thenReturn(
+                            Flux.just(
+                                    new Event(EventType.SUMMARY, draft, true),
+                                    new Event(EventType.REASONING, draft, false, source),
+                                    new Event(EventType.REASONING, call, true, source),
+                                    new Event(EventType.TOOL_RESULT, result, true, source),
+                                    new Event(EventType.AGENT_RESULT, draft, true, child),
+                                    new Event(EventType.AGENT_RESULT, reply, true)));
+
+            StepVerifier.create(
+                            adapter.stream(agent, input, "id", "model")
+                                    .map(chunk -> chunk.getChoices().get(0)))
+                    .assertNext(
+                            choice -> {
+                                assertNull(choice.getFinishReason());
+                                assertNull(choice.getDelta().getContent());
+                                var calls = choice.getDelta().getToolCalls();
+                                assertNotNull(calls);
+                                assertEquals(1, calls.size());
+                                assertEquals("retry-1", calls.get(0).getId());
+                                assertEquals("lookup", calls.get(0).getFunction().getName());
+                            })
+                    .assertNext(
+                            choice -> {
+                                assertNull(choice.getFinishReason());
+                                assertEquals(
+                                        "[Tool: lookup] found", choice.getDelta().getContent());
+                            })
+                    .assertNext(
+                            choice -> {
+                                assertNull(choice.getFinishReason());
+                                assertEquals("certified", choice.getDelta().getContent());
+                            })
+                    .assertNext(
+                            choice -> {
+                                assertEquals("stop", choice.getFinishReason());
+                                assertNull(choice.getDelta().getContent());
+                            })
+                    .verifyComplete();
+        }
+
         @ParameterizedTest(name = "interleaved reasoning, A is root: {0}")
         @ValueSource(booleans = {false, true})
         void interleavedReasoningEmitsEachTextOnceAndOnlyRootFinishes(boolean aIsRoot) {
@@ -578,6 +748,125 @@ class ChatCompletionsStreamingAdapterTest {
                                             "content_filter",
                                             chunk.getChoices().get(0).getFinishReason()))
                     .verifyComplete();
+        }
+
+        @Test
+        void retriedSummaryStreamsOnlyCertifiedReplacementAndMatchesJson() {
+            List<Msg> input =
+                    List.of(Msg.builder().role(MsgRole.USER).textContent("look up").build());
+            Msg reply = summaryRetryAgent().call(input).block(Duration.ofSeconds(10));
+            var json =
+                    new ChatCompletionsResponseBuilder()
+                            .buildResponse(new ChatCompletionsRequest(), reply, "id")
+                            .getChoices()
+                            .get(0);
+            assertEquals("certified answer", json.getMessage().getContent());
+            assertEquals("stop", json.getFinishReason());
+
+            StepVerifier.create(
+                            adapter.stream(summaryRetryAgent(), input, "id", "test-model")
+                                    .map(chunk -> chunk.getChoices().get(0)))
+                    .thenConsumeWhile(
+                            choice ->
+                                    choice.getFinishReason() == null
+                                            && (choice.getDelta().getToolCalls() != null
+                                                    || (choice.getDelta().getContent() != null
+                                                            && choice.getDelta()
+                                                                    .getContent()
+                                                                    .startsWith(
+                                                                            "[Tool: lookup] "))))
+                    .assertNext(
+                            choice -> {
+                                assertEquals(
+                                        json.getMessage().getContent(),
+                                        choice.getDelta().getContent());
+                                assertNull(choice.getFinishReason());
+                            })
+                    .assertNext(
+                            choice ->
+                                    assertEquals(json.getFinishReason(), choice.getFinishReason()))
+                    .expectComplete()
+                    .verify(Duration.ofSeconds(10));
+        }
+
+        private ReActAgent summaryRetryAgent() {
+            Toolkit toolkit = new Toolkit();
+            toolkit.registerTool(
+                    new Object() {
+                        @Tool(description = "Look up the answer")
+                        public String lookup() {
+                            return "found";
+                        }
+                    });
+            Model model =
+                    new Model() {
+                        private int round;
+
+                        @Override
+                        public Flux<ChatResponse> stream(
+                                List<Msg> messages,
+                                List<ToolSchema> tools,
+                                GenerateOptions options) {
+                            var block =
+                                    switch (++round) {
+                                        case 1 ->
+                                                ToolUseBlock.builder()
+                                                        .id("call-1")
+                                                        .name("lookup")
+                                                        .input(Map.of())
+                                                        .build();
+                                        case 2 ->
+                                                TextBlock.builder()
+                                                        .text("rejected summary")
+                                                        .build();
+                                        case 3 -> TextBlock.builder().text("retry draft").build();
+                                        default ->
+                                                throw new AssertionError(
+                                                        "Unexpected model round: " + round);
+                                    };
+                            return Flux.just(
+                                    ChatResponse.builder().content(List.of(block)).build());
+                        }
+
+                        @Override
+                        public String getModelName() {
+                            return "test-model";
+                        }
+                    };
+            MiddlewareBase gate =
+                    new MiddlewareBase() {
+                        @Override
+                        public Mono<FinalAnswerDecision> onFinalAnswer(
+                                RuntimeContext ctx, FinalAnswerInput input) {
+                            if (input.retryCount() == 0) {
+                                assertEquals(FinishReason.MAX_ITERATIONS, input.finishReason());
+                                assertEquals(
+                                        "rejected summary", input.candidate().getTextContent());
+                                return Mono.just(
+                                        FinalAnswerDecision.retry(
+                                                Msg.builder()
+                                                        .role(MsgRole.USER)
+                                                        .textContent("try again")
+                                                        .build()));
+                            }
+                            assertEquals(1, input.retryCount());
+                            assertEquals("retry draft", input.candidate().getTextContent());
+                            return Mono.just(
+                                    FinalAnswerDecision.accept(
+                                            Msg.builder()
+                                                    .role(MsgRole.ASSISTANT)
+                                                    .textContent("certified answer")
+                                                    .build()));
+                        }
+                    };
+            return ReActAgent.builder()
+                    .name("test")
+                    .sysPrompt("Test")
+                    .model(model)
+                    .toolkit(toolkit)
+                    .maxIters(1)
+                    .middleware(gate)
+                    .build();
         }
     }
 

@@ -26,6 +26,7 @@ import io.agentscope.core.chat.completions.builder.ChatCompletionsResponseBuilde
 import io.agentscope.core.chat.completions.model.ChatCompletionsChunk;
 import io.agentscope.core.chat.completions.model.ToolCall;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
@@ -35,6 +36,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import reactor.core.publisher.Flux;
 
 /**
@@ -57,7 +59,7 @@ import reactor.core.publisher.Flux;
  * <ul>
  *   <li>{@link EventType#REASONING} - Text content and tool call decisions
  *   <li>{@link EventType#TOOL_RESULT} - Tool execution results
- *   <li>{@link EventType#AGENT_RESULT} - Terminal finish reason
+ *   <li>{@link EventType#AGENT_RESULT} - Final iteration-limit summary and terminal finish reason
  * </ul>
  *
  * <p><b>Output Chunk Types:</b>
@@ -97,7 +99,11 @@ public class ChatCompletionsStreamingAdapter {
         StreamOptions options =
                 StreamOptions.builder()
                         .eventTypes(
-                                EventType.REASONING, EventType.TOOL_RESULT, EventType.AGENT_RESULT)
+                                EventType.REASONING,
+                                EventType.TOOL_RESULT,
+                                EventType.SUMMARY,
+                                EventType.AGENT_RESULT)
+                        .includeSummaryChunk(false)
                         .incremental(true)
                         .build();
 
@@ -108,17 +114,33 @@ public class ChatCompletionsStreamingAdapter {
                             // Each child invocation tags all its events with the same source;
                             // null identifies the root. Track only unfinished reasoning turns.
                             Set<EventSource> incrementalSources = new HashSet<>();
+                            AtomicBoolean awaitingFinalSummary = new AtomicBoolean();
                             return events.concatMap(
                                     event -> {
                                         EventSource source = event.getSource();
-                                        if (event.getType() == EventType.REASONING) {
+                                        EventType type = event.getType();
+                                        // A summary candidate can be replaced or retried by a gate.
+                                        // Keep streaming tool activity, but defer the answer text
+                                        // until the root reply is authoritative.
+                                        if (source == null && type == EventType.SUMMARY) {
+                                            awaitingFinalSummary.set(true);
+                                        }
+                                        if (awaitingFinalSummary.get()) {
+                                            if (source == null && type == EventType.AGENT_RESULT) {
+                                                return resultChunks(
+                                                        event.getMessage(), requestId, model, true);
+                                            }
+                                            return convertEventToChunksWithoutText(
+                                                    event, requestId, model);
+                                        }
+                                        if (type == EventType.REASONING) {
                                             if (!event.isLast()) {
                                                 incrementalSources.add(source);
                                             } else if (incrementalSources.remove(source)) {
                                                 return convertEventToChunksWithoutText(
                                                         event, requestId, model);
                                             }
-                                        } else if (event.getType() == EventType.AGENT_RESULT) {
+                                        } else if (type == EventType.AGENT_RESULT) {
                                             incrementalSources.remove(source);
                                         }
                                         return convertEventToChunks(event, requestId, model);
@@ -169,19 +191,41 @@ public class ChatCompletionsStreamingAdapter {
     private Flux<ChatCompletionsChunk> convertEventToChunksInternal(
             Event event, String requestId, String model, boolean includeText) {
         Msg msg = event.getMessage();
-        if (msg == null) {
+        // Summary hooks see the candidate before the final answer gate can replace it.
+        // Only publish the summary from the root's authoritative AGENT_RESULT.
+        if (msg == null || event.getType() == EventType.SUMMARY) {
             return Flux.empty();
         }
         if (event.getType() == EventType.AGENT_RESULT) {
             if (event.getSource() != null) {
                 return Flux.empty();
             }
-            return Flux.just(
-                    ChatCompletionsChunk.finishChunk(
-                            requestId, model, ChatCompletionsResponseBuilder.finishReason(msg)));
+            return resultChunks(
+                    msg,
+                    requestId,
+                    model,
+                    msg.getGenerateReason() == GenerateReason.MAX_ITERATIONS);
         }
+        return contentChunks(event.getType(), msg.getContent(), requestId, model, includeText);
+    }
 
-        List<ContentBlock> contentBlocks = msg.getContent();
+    private Flux<ChatCompletionsChunk> resultChunks(
+            Msg msg, String requestId, String model, boolean includeBody) {
+        ChatCompletionsChunk finish =
+                ChatCompletionsChunk.finishChunk(
+                        requestId, model, ChatCompletionsResponseBuilder.finishReason(msg));
+        return includeBody
+                ? contentChunks(EventType.AGENT_RESULT, msg.getContent(), requestId, model, true)
+                        .concatWithValues(finish)
+                : Flux.just(finish);
+    }
+
+    private Flux<ChatCompletionsChunk> contentChunks(
+            EventType type,
+            List<ContentBlock> contentBlocks,
+            String requestId,
+            String model,
+            boolean includeText) {
         if (contentBlocks == null || contentBlocks.isEmpty()) {
             return Flux.empty();
         }
@@ -191,21 +235,17 @@ public class ChatCompletionsStreamingAdapter {
         // Extract text content
         StringBuilder textBuilder = new StringBuilder();
         for (ContentBlock block : contentBlocks) {
-            if (block instanceof TextBlock) {
-                String text = ((TextBlock) block).getText();
-                if (text != null && !text.isEmpty()) {
-                    textBuilder.append(text);
-                }
+            if (block instanceof TextBlock tb) {
+                textBuilder.append(tb.getText());
             }
         }
-
         String textContent = textBuilder.toString();
         if (!textContent.isEmpty() && includeText) {
             chunks.add(ChatCompletionsChunk.textChunk(requestId, model, textContent));
         }
 
-        // Extract tool calls (only for REASONING events from assistant)
-        if (event.getType() == EventType.REASONING) {
+        // Extract tool calls from reasoning events and final summary replies.
+        if (type == EventType.REASONING || type == EventType.AGENT_RESULT) {
             List<ToolCall> toolCalls = new ArrayList<>();
             int toolCallIndex = 0;
             for (ContentBlock block : contentBlocks) {
@@ -223,9 +263,8 @@ public class ChatCompletionsStreamingAdapter {
                         // Only serialize input if it's not empty
                         argumentsJson = serializeMapToJson(input);
                     } else {
-                        // Both content and input are empty - use empty string for streaming
-                        // This allows clients to accumulate subsequent chunks correctly
-                        argumentsJson = "";
+                        // A terminal call has no subsequent argument fragments.
+                        argumentsJson = type == EventType.AGENT_RESULT ? "{}" : "";
                     }
                     toolCalls.add(
                             new ToolCall(
@@ -243,7 +282,7 @@ public class ChatCompletionsStreamingAdapter {
         }
 
         // Extract tool results (only for TOOL_RESULT events)
-        if (event.getType() == EventType.TOOL_RESULT) {
+        if (type == EventType.TOOL_RESULT) {
             for (ContentBlock block : contentBlocks) {
                 if (block instanceof ToolResultBlock) {
                     ToolResultBlock resultBlock = (ToolResultBlock) block;
