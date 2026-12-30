@@ -771,6 +771,22 @@ public class SkillBox {
      *
      */
     public void uploadSkillFiles() {
+        // When every registered skill already lives on disk (originDir present, e.g. a pure
+        // FileSystemSkillRepository setup), nothing is ever materialised: the prompt provider
+        // references each skill's originDir as <files-root> and the code-execution fallback
+        // template is not needed. Skip creating the upload directory entirely instead of
+        // leaving an empty temp directory and an "Uploaded 0 skill files" log line (#5324).
+        boolean hasSkillWithoutOriginDir =
+                getAllSkillIds().stream()
+                        .map(this::getSkill)
+                        .anyMatch(skill -> skill.getOriginDir().isEmpty());
+        if (!hasSkillWithoutOriginDir) {
+            logger.debug(
+                    "All skills are filesystem-backed (originDir present); skipping upload"
+                            + " directory creation");
+            return;
+        }
+
         Path targetDir = ensureUploadDirExists();
         SkillFileFilter filter = fileFilter != null ? fileFilter : SkillFileFilter.acceptAll();
         int fileCount = 0;
@@ -844,7 +860,11 @@ public class SkillBox {
             }
         }
 
-        logger.info("Uploaded {} skill files to: {}", fileCount, targetDir);
+        if (fileCount > 0) {
+            logger.info("Uploaded {} skill files to: {}", fileCount, targetDir);
+        } else {
+            logger.debug("Uploaded 0 skill files to: {}", targetDir);
+        }
     }
 
     private static class DefaultSkillFileFilter implements SkillFileFilter {

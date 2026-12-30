@@ -283,6 +283,29 @@ class SkillBoxTest {
         }
 
         @Test
+        @DisplayName("Should not create the upload directory when every skill has an originDir")
+        void testSkipsUploadDirWhenAllSkillsHaveOriginDir() throws IOException {
+            // Regression test for #5324: a pure FileSystemSkillRepository setup created an
+            // empty temp upload directory and logged "Uploaded 0 skill files" even though
+            // every skill is referenced in place via its originDir.
+            Path originDir = Files.createDirectories(tempDir.resolve("skills-on-disk"));
+            skillBox.setWorkDir(tempDir.resolve("work"));
+            skillBox.registerSkill(
+                    new AgentSkill(
+                            Map.of("name", "fs-skill", "description", "Filesystem skill"),
+                            "# Content",
+                            Map.of("scripts/run.sh", "echo hi"),
+                            "filesystem",
+                            originDir));
+
+            skillBox.uploadSkillFiles();
+
+            assertFalse(
+                    Files.exists(tempDir.resolve("work")),
+                    "no upload/work directory should be created when nothing is materialised");
+        }
+
+        @Test
         @DisplayName(
                 "Should materialize valid resources under the skill id and block escaping ones")
         void testMaterializesValidResourcesUnderSkillIdAndBlocksEscapingOnes() throws IOException {
