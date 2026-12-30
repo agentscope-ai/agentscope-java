@@ -16,6 +16,7 @@
 package io.agentscope.extensions.redis.state.jedis;
 
 import io.agentscope.extensions.redis.state.RedisClientAdapter;
+import io.agentscope.extensions.redis.state.RedisStateVersionSupport;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -164,6 +165,15 @@ public class JedisClientAdapter implements RedisClientAdapter {
             return number.longValue();
         }
         throw new IllegalStateException("Unexpected Lua script result: " + result);
+    }
+
+    @Override
+    public List<String> readVersionedPair(String payloadKey, String versionKey) {
+        return RedisStateVersionSupport.toStringList(
+                unifiedJedis.eval(
+                        RedisStateVersionSupport.GET_SCRIPT,
+                        RedisStateVersionSupport.getScriptKeys(payloadKey, versionKey),
+                        List.of()));
     }
 
     @Override

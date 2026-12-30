@@ -50,6 +50,7 @@ import redis.clients.jedis.UnifiedJedis;
 UnifiedJedis jedis = new redis.clients.jedis.JedisPooled("localhost", 6379);
 AgentStateStore stateStore = RedisAgentStateStore.builder()
     .jedisClient(jedis)   // UnifiedJedis、JedisCluster、JedisSentineled 都可
+    // 用 JedisCluster 时还必须加 .keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)
     .build();
 ```
 
@@ -64,6 +65,7 @@ RedisClusterClient clusterClient = RedisClusterClient.create(
 
 AgentStateStore stateStore = RedisAgentStateStore.builder()
     .lettuceClusterClient(clusterClient)
+    .keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)
     .build();
 ```
 
@@ -82,7 +84,7 @@ AgentStateStore stateStore = RedisAgentStateStore.builder()
     .build();
 ```
 
-> Redisson 还支持 `useClusterServers()` / `useSentinelServers()` / `useMasterSlaveServers()`，配好后照样传给 `redissonClient(...)`。
+> Redisson 还支持 `useClusterServers()` / `useSentinelServers()` / `useMasterSlaveServers()`，配好后照样传给 `redissonClient(...)`。用 `useClusterServers()` 时还必须设置 `.keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)`，原因见下文「Redis Cluster 与 key 布局」。
 
 ## 自定义 key 前缀
 
@@ -107,6 +109,20 @@ AgentStateStore stateStore = RedisAgentStateStore.builder()
 | Session 索引 | `{prefix}{userSegment}/{sessionId}:_keys`（Redis Set，记录该 session 下所有 stateKey） |
 
 `_keys` 索引让 `delete(userId, sessionId)`、`exists(userId, sessionId)` 都只需要常数次 Redis 调用，避免 `KEYS *`。
+
+## Redis Cluster 与 key 布局
+
+默认 key 布局是 **V0**：key 形如 `agentscope:session:user/session:state`，没有 Redis hash tag。**在 Redis Cluster 上必须选 V1**，与用哪个客户端无关（Jedis、Lettuce、Redisson 都一样）：
+
+```java
+.keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)
+```
+
+V1 把 session 段放入 hash tag，key 变成 `agentscope:session:{user/session}:state`，使 payload、`:ver` 版本 key 和 `:_keys` 索引位于同一 cluster slot。内置适配器通过一次 Lua 脚本读取 payload 和版本，写入脚本还会访问 session 索引。V0 的这些 key 可能分属不同 slot，Redis 会以 `CROSSSLOT` 拒绝脚本。单机和 Sentinel 部署可以继续使用默认 V0。
+
+V1 会改变实际的 key 名称，切到 V1 后无法读取已有 V0 key。Store 默认不设置 TTL，也不提供自动迁移。切换布局前，停止所有共享该 key 前缀的写入，确认前缀、userId 和 sessionId 符合 V1 限制（前缀不能含花括号，ID 不能含花括号或斜杠），迁移所有相关 key 并保留 Redis 数据类型、版本号和 TTL，包括列表、列表 hash、版本 key 和 session 索引。Redis Cluster 不支持跨槽 `RENAME`。如果旧状态不再需要，也可以显式清理旧 key。共享同一前缀的 store 应统一切换布局。
+
+**脚本与 ACL 权限：** 带版本的读取现在需要 Lua 执行权限以及相关 key 的访问权限。Jedis 和 Lettuce 的读写使用 `EVAL`。Redisson 4.2.0 默认开启脚本缓存，在 Redis 7 及以上读取使用 `EVALSHA_RO`，服务端不支持只读命令时回退到 `EVALSHA`；写入使用 `EVALSHA`。缓存未命中可能需要 `SCRIPT LOAD`。关闭脚本缓存后，读写使用 `EVAL`。按客户端和服务端的实际配置放行相关命令。脚本内部的命令同样受 ACL 约束：读取使用 `GET`（默认自定义适配器的校验还使用 `EXISTS`），写入使用 `EXISTS`、`GET`、`SET` 和 `SADD`；ACL 的 key 模式也必须覆盖脚本所访问的 key。
 
 ## 挂载到 Agent
 
@@ -139,6 +155,12 @@ AgentStateStore stateStore = RedisAgentStateStore.builder()
     .build();
 ```
 
+`getVersioned` 通过 `RedisClientAdapter.readVersionedPair(...)` 把 payload 和版本号作为
+一致的一对读出来。内置的 Jedis、Lettuce、Redisson 适配器用一次 Lua 脚本调用同时读两个
+key。按旧版本写的自定义适配器无需修改：默认实现先读两个 key，再用一个只读脚本在 Redis
+内校验两个 key 仍然恰好是刚读到的值，如果中间有并发写入就重试几次。没有竞争时是
+三次请求。只有想拿到单次请求的读取时才需要覆盖 `readVersionedPair`。
+
 ## Builder 配置参数
 
 | 方法 | 说明 |
@@ -149,5 +171,6 @@ AgentStateStore stateStore = RedisAgentStateStore.builder()
 | `redissonClient(RedissonClient)` | Redisson 任意部署模式 |
 | `clientAdapter(RedisClientAdapter)` | 自定义适配器 |
 | `keyPrefix(String)` | 默认 `agentscope:session:` |
+| `keyLayoutVersion(KeyLayoutVersion)` | 默认 `V0`；**Redis Cluster 上必须用 `V1`** |
 
 > 上述客户端方法互斥，只设置一个。

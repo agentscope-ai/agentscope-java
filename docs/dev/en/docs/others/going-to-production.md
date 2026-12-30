@@ -92,8 +92,9 @@ AgentStateStore stateStore = RedisAgentStateStore.builder()
         .keyPrefix("myapp:session:")
         .build();
 
-// Lettuce Cluster (better for write-heavy)
+// Lettuce Cluster (better for write-heavy); Redis Cluster requires the V1 key layout:
 // .lettuceClusterClient(RedisClusterClient.create(...))
+// .keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)
 
 // Redisson (if you already use Redisson elsewhere)
 // .redissonClient(redisson)

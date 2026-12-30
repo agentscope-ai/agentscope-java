@@ -53,6 +53,10 @@ import redis.clients.jedis.JedisPool;
  *   <li>Type-safe state serialization using Jackson
  *   <li>Automatic session key tracking
  * </ul>
+ *
+ * <p>This deprecated store always uses the untagged (V0-style) key layout and has no V1 option,
+ * so its multi-key Lua scripts are not safe on Redis Cluster ({@code CROSSSLOT}). For Cluster,
+ * use {@link RedisAgentStateStore} with {@code keyLayoutVersion(KeyLayoutVersion.V1)}.
  */
 @Deprecated
 public class JedisAgentStateStore implements AgentStateStore {
@@ -103,11 +107,17 @@ public class JedisAgentStateStore implements AgentStateStore {
         String versionKey = RedisStateVersionSupport.versionKey(redisKey);
 
         try (Jedis jedis = jedisPool.getResource()) {
-            String json = jedis.get(redisKey);
+            List<String> result =
+                    RedisStateVersionSupport.toStringList(
+                            jedis.eval(
+                                    RedisStateVersionSupport.GET_SCRIPT,
+                                    RedisStateVersionSupport.getScriptKeys(redisKey, versionKey),
+                                    List.of()));
+            String json = result.get(0);
             if (json == null) {
                 return new VersionedState<>(null, 0L);
             }
-            long version = RedisStateVersionSupport.parseVersion(json, jedis.get(versionKey));
+            long version = RedisStateVersionSupport.parseVersion(json, result.get(1));
             return new VersionedState<>(JsonUtils.getJsonCodec().fromJson(json, type), version);
         } catch (Exception e) {
             throw new RuntimeException("Failed to get versioned state: " + key, e);

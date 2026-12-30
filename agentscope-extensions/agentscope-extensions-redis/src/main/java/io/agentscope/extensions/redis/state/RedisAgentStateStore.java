@@ -65,6 +65,23 @@ import redis.clients.jedis.UnifiedJedis;
  * <p>For all state, {@code {sessionSegment}} is either V0 {@code userId/sessionId} or V1
  * {@code {userId/sessionId}}, according to the configured key layout version.
  *
+ * <p><strong>Redis Cluster requires V1</strong> with every client (Jedis, Lettuce, Redisson).
+ * Versioned reads access the payload and {@code :ver} keys; writes also access the {@code
+ * :_keys} index. The V1 hash tag places these keys in the same slot for Lua scripts. V0 may
+ * fail with {@code CROSSSLOT}. V1 changes key names; existing V0 data is not migrated
+ * automatically, and the store does not set a TTL by default. Stop writers, validate V1
+ * identifiers, and migrate all related keys while preserving their types and TTLs.
+ * {@code RENAME} cannot move keys across slots on Redis Cluster.
+ *
+ * <p>Versioned reads require Lua execution permission as well as access to the keys and
+ * commands used by the script. Jedis and Lettuce use {@code EVAL}. With Redisson 4.2.0's
+ * default script cache, reads use {@code EVALSHA_RO} on Redis 7 or later and fall back to
+ * {@code EVALSHA} if the server does not support it. Writes use {@code EVALSHA}. Cold caches
+ * may require {@code SCRIPT LOAD}; when caching is disabled, reads and writes use {@code EVAL}.
+ * Allow {@code GET} (also {@code EXISTS} on the default custom-adapter path) for reads, and
+ * {@code EXISTS}, {@code GET}, {@code SET}, and {@code SADD} for writes, along with the required
+ * key access.
+ *
  * <p><strong>Jedis Usage Examples:</strong></p>
  *
  * <p>Jedis Standalone (using RedisClient):
@@ -163,6 +180,7 @@ import redis.clients.jedis.UnifiedJedis;
  * Config config = new Config();
  * config.useSingleServer().setAddress("redis://localhost:6379");
  * // or for cluster: config.useClusterServers().addNodeAddress("redis://localhost:7000");
+ * // (cluster also requires .keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1) below)
  * // or for sentinel: config.useSentinelServers().setMasterName("mymaster").addSentinelAddress("redis://localhost:26379");
  *
  * RedissonClient redissonClient = Redisson.create(config);
@@ -279,11 +297,12 @@ public class RedisAgentStateStore implements AgentStateStore {
         String redisKey = keyLayout.getStateKey(key);
         String versionKey = RedisStateVersionSupport.versionKey(redisKey);
         try {
-            String json = client.get(redisKey);
+            List<String> result = client.readVersionedPair(redisKey, versionKey);
+            String json = result.get(0);
             if (json == null) {
                 return new VersionedState<>(null, 0L);
             }
-            long version = RedisStateVersionSupport.parseVersion(json, client.get(versionKey));
+            long version = RedisStateVersionSupport.parseVersion(json, result.get(1));
             return new VersionedState<>(JsonUtils.getJsonCodec().fromJson(json, type), version);
         } catch (Exception e) {
             throw new RuntimeException("Failed to get versioned state: " + key, e);

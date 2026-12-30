@@ -53,9 +53,10 @@ AgentStateStore store = RedisAgentStateStore.builder()
     .keyPrefix("myapp:session:")
     .build();
 
-// Lettuce Cluster
+// Lettuce Cluster (V1 key layout is required on Redis Cluster)
 AgentStateStore store = RedisAgentStateStore.builder()
     .lettuceClusterClient(RedisClusterClient.create(RedisURI.create("localhost", 7000)))
+    .keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)
     .build();
 
 // Redisson
@@ -65,6 +66,17 @@ AgentStateStore store = RedisAgentStateStore.builder()
     .redissonClient(Redisson.create(config))
     .build();
 ```
+
+**Redis Cluster:** use V1 for the agent state store, as shown above. Built-in versioned reads access the payload and version keys in one Lua script; writes also access the session index. V0 keys can hash to different slots and cause `CROSSSLOT`. The one- and two-argument `RedisDistributedStore.fromJedis` overloads default to V0. For Cluster, select V1 for the agent state store using the three-argument overload:
+
+```java
+RedisDistributedStore store = RedisDistributedStore.fromJedis(
+    jedis, "myapp:", RedisAgentStateStore.KeyLayoutVersion.V1);
+```
+
+**Upgrades:** V1 changes key names. The store does not set a TTL by default or migrate V0 data automatically. Stop writers sharing the prefix, validate identifiers against V1's restrictions, and migrate all related keys while preserving types, versions, and TTLs. Redis Cluster does not support cross-slot `RENAME`. If the old state is disposable, remove the old keys explicitly. Switch all stores sharing the prefix together.
+
+**ACLs:** versioned reads now require scripting permission. Jedis and Lettuce use `EVAL` for reads and writes. With Redisson 4.2.0's default script cache, reads use `EVALSHA_RO` on Redis 7 or later (`EVALSHA` on servers without that command), writes use `EVALSHA`, and cache misses may require `SCRIPT LOAD`. With caching disabled, reads and writes use `EVAL`. Allow the applicable script commands, their internal commands (`GET`, and `EXISTS` for the default custom-adapter verification; `EXISTS`, `GET`, `SET`, and `SADD` for writes), and access to the keys they use.
 
 ### 2. RedisStore (BaseStore)
 

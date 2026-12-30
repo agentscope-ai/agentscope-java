@@ -15,6 +15,7 @@
  */
 package io.agentscope.extensions.redis.state;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
@@ -133,6 +134,49 @@ public interface RedisClientAdapter {
      * @return the script return value as a long
      */
     long evalScript(String script, List<String> keys, List<String> args);
+
+    /**
+     * Read a versioned payload and its version counter as one consistent pair.
+     *
+     * <p>The returned list holds the payload at index 0 and the version counter value at index
+     * 1, with null for a key that does not exist. The pair is guaranteed to have coexisted in
+     * Redis at one moment, so a concurrent save can never pair an old payload with a newer
+     * version.
+     *
+     * <p>The default implementation works on top of {@link #get(String)} and {@link
+     * #evalScript(String, List, List)}, so custom adapters written against older versions keep
+     * working without changes. It reads both keys, then asks Redis to verify in one read-only
+     * script that both keys still hold exactly those values. A failed verification retries the
+     * whole read a few times; if the pair keeps changing, it throws instead of returning an
+     * unverified pair. That path costs three requests when nothing races. The built-in Jedis,
+     * Lettuce, and Redisson adapters override this method and read both keys in a single Lua
+     * script call.
+     *
+     * @param payloadKey the payload key
+     * @param versionKey the version counter key
+     * @return two-element list of payload and version counter value, nulls for absent keys
+     */
+    default List<String> readVersionedPair(String payloadKey, String versionKey) {
+        int maxAttempts = 10;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            String payload = get(payloadKey);
+            String version = get(versionKey);
+            long verified =
+                    evalScript(
+                            RedisStateVersionSupport.VERIFY_PAIR_SCRIPT,
+                            RedisStateVersionSupport.getScriptKeys(payloadKey, versionKey),
+                            RedisStateVersionSupport.verifyPairArgs(payload, version));
+            if (verified == 1L) {
+                return Arrays.asList(payload, version);
+            }
+        }
+        throw new IllegalStateException(
+                "Could not read a consistent payload/version pair for "
+                        + payloadKey
+                        + " after "
+                        + maxAttempts
+                        + " attempts; the state kept changing under concurrent writes");
+    }
 
     /**
      * Close the adapter and release resources.

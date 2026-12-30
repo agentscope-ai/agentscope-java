@@ -16,6 +16,7 @@
 package io.agentscope.extensions.redis.state.lettuce;
 
 import io.agentscope.extensions.redis.state.RedisClientAdapter;
+import io.agentscope.extensions.redis.state.RedisStateVersionSupport;
 import io.lettuce.core.KeyScanCursor;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.ScanArgs;
@@ -296,6 +297,28 @@ public class LettuceClientAdapter implements RedisClientAdapter {
             return number.longValue();
         }
         throw new IllegalStateException("Unexpected Lua script result: " + result);
+    }
+
+    @Override
+    public List<String> readVersionedPair(String payloadKey, String versionKey) {
+        String[] keyArray = {payloadKey, versionKey};
+        Object result;
+        if (commands != null) {
+            result =
+                    commands.eval(
+                            RedisStateVersionSupport.GET_SCRIPT,
+                            ScriptOutputType.MULTI,
+                            keyArray,
+                            new String[0]);
+        } else {
+            result =
+                    clusterCommands.eval(
+                            RedisStateVersionSupport.GET_SCRIPT,
+                            ScriptOutputType.MULTI,
+                            keyArray,
+                            new String[0]);
+        }
+        return RedisStateVersionSupport.toStringList(result);
     }
 
     @Override

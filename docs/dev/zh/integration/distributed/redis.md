@@ -53,9 +53,10 @@ AgentStateStore store = RedisAgentStateStore.builder()
     .keyPrefix("myapp:session:")
     .build();
 
-// Lettuce 集群
+// Lettuce 集群（Redis Cluster 上必须用 V1 key 布局）
 AgentStateStore store = RedisAgentStateStore.builder()
     .lettuceClusterClient(RedisClusterClient.create(RedisURI.create("localhost", 7000)))
+    .keyLayoutVersion(RedisAgentStateStore.KeyLayoutVersion.V1)
     .build();
 
 // Redisson
@@ -70,6 +71,17 @@ AgentStateStore store = RedisAgentStateStore.builder()
 - 单值：`{prefix}{userId}/{sessionId}:{stateKey}` — Redis String（JSON）
 - 列表：`{prefix}{userId}/{sessionId}:{stateKey}:list` — Redis List（JSON items）
 - 增量写入：通过 hash 摘要 + 计数比较，仅 append 新增项
+
+**Redis Cluster：** Agent 状态存储在集群中需要使用 V1 布局（见上例）。内置适配器的读取脚本访问 payload 和版本 key，写入脚本还会访问 session 索引。V0 的这些 key 可能跨槽，导致 `CROSSSLOT`。单参数和双参数的 `RedisDistributedStore.fromJedis` 重载默认使用 V0，在 Cluster 上通过三参数重载为 Agent 状态存储显式选择 V1：
+
+```java
+RedisDistributedStore store = RedisDistributedStore.fromJedis(
+    jedis, "myapp:", RedisAgentStateStore.KeyLayoutVersion.V1);
+```
+
+**升级：** V1 改变实际 key 名称。Store 默认不设置 TTL，也不会自动迁移 V0 数据。切换前停止共享该前缀的写入，检查标识符是否符合 V1 限制，迁移全部相关 key 并保留类型、版本和 TTL。Redis Cluster 不支持跨槽 `RENAME`。不再需要的旧状态可显式清理。共享同一前缀的 store 应统一切换布局。
+
+**ACL：** 带版本的读取现在需要脚本权限。Jedis 和 Lettuce 的读写使用 `EVAL`。Redisson 4.2.0 默认开启脚本缓存，在 Redis 7 及以上读取使用 `EVALSHA_RO`（服务端不支持该命令时回退到 `EVALSHA`），写入使用 `EVALSHA`，缓存未命中可能需要 `SCRIPT LOAD`。关闭缓存后读写使用 `EVAL`。需放行相关脚本命令、脚本内部命令（读取使用 `GET`，默认自定义适配器校验还使用 `EXISTS`；写入使用 `EXISTS`、`GET`、`SET`、`SADD`）及脚本访问的 key。
 
 ### 2. RedisStore（BaseStore）
 

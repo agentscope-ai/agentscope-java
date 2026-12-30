@@ -18,6 +18,7 @@ package io.agentscope.extensions.redis.state.redisson;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -26,6 +27,7 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.State;
+import io.agentscope.extensions.redis.state.RedisStateVersionSupport;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -84,6 +86,41 @@ class RedissonAgentStateStoreTest {
         assertEquals(5L, version);
         // Regression: the UNVERSIONED path must not call getVersioned (which reads back as
         // State.class — a marker interface Jackson cannot instantiate).
+        verify(redissonClient, never()).getBucket(any(), any());
+    }
+
+    @Test
+    @DisplayName("getVersioned reads payload and version in one atomic script call")
+    void getVersionedReadsAtomically() {
+        RedissonAgentStateStore store =
+                RedissonAgentStateStore.builder()
+                        .redissonClient(redissonClient)
+                        .keyPrefix("test:")
+                        .build();
+        RScript rScript = mock(RScript.class);
+        when(redissonClient.getScript(any(Codec.class))).thenReturn(rScript);
+        doReturn(List.of("{\"value\":\"v\"}", "3"))
+                .when(rScript)
+                .eval(
+                        any(RScript.Mode.class),
+                        anyString(),
+                        any(RScript.ReturnType.class),
+                        any(List.class),
+                        any(Object[].class));
+
+        var result = store.getVersioned("user", "session", "agent_state", TestState.class);
+
+        assertEquals(new TestState("v"), result.value());
+        assertEquals(3L, result.version());
+        verify(rScript)
+                .eval(
+                        eq(RScript.Mode.READ_ONLY),
+                        eq(RedisStateVersionSupport.GET_SCRIPT),
+                        eq(RScript.ReturnType.LIST),
+                        eq(
+                                List.of(
+                                        "test:user/session:agent_state",
+                                        "test:user/session:agent_state:ver")));
         verify(redissonClient, never()).getBucket(any(), any());
     }
 }
