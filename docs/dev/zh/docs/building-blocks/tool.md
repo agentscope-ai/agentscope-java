@@ -414,6 +414,8 @@ toolkit.registerMcpClient(search).block();
 </Tabs>
 
 
+STDIO 传输在 Windows 上会通过 `cmd.exe /c` 启动命令，因此 `npx`、`node`、`python` 等 CLI 包装器可按系统 `PATH` 和 `PATHEXT` 解析；其他操作系统直接执行命令。子进程会继承当前系统环境变量；通过 `stdioTransport(command, args, env)` 传入的同名环境变量会覆盖继承值。
+
 完整运行示例：`agentscope-examples/documentation/.../mcp/McpStdioExample.java`、`mcp/McpSseExample.java`、`mcp/McpStreamableHttpExample.java`。
 
 ### 按请求传递 HTTP 认证

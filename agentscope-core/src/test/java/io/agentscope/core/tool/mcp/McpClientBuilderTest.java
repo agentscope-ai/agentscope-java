@@ -31,6 +31,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 
 class McpClientBuilderTest {
 
@@ -82,6 +84,54 @@ class McpClientBuilderTest {
                         .stdioTransport("python", List.of("-m", "mcp_server_time"), env);
 
         assertNotNull(builder);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void testStdioTransport_WindowsCmdExe_Varargs() {
+        McpClientWrapper wrapper =
+                McpClientBuilder.create("stdio-client")
+                        .stdioTransport(
+                                "npx",
+                                "-y",
+                                "@modelcontextprotocol/server-filesystem",
+                                System.getProperty("java.io.tmpdir"))
+                        .initializationTimeout(Duration.ofSeconds(120))
+                        .buildSync();
+        try {
+            wrapper.initialize().block(Duration.ofSeconds(120));
+
+            assertNotNull(wrapper);
+            assertTrue(wrapper instanceof McpSyncClientWrapper);
+            assertTrue(wrapper.isInitialized());
+        } finally {
+            wrapper.close();
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void testStdioTransport_WindowsCmdExe_List() {
+        McpClientWrapper wrapper =
+                McpClientBuilder.create("stdio-client")
+                        .stdioTransport(
+                                "npx",
+                                List.of(
+                                        "-y",
+                                        "@modelcontextprotocol/server-filesystem",
+                                        System.getProperty("java.io.tmpdir")),
+                                Map.of())
+                        .initializationTimeout(Duration.ofSeconds(120))
+                        .buildSync();
+        try {
+            wrapper.initialize().block(Duration.ofSeconds(120));
+
+            assertNotNull(wrapper);
+            assertTrue(wrapper instanceof McpSyncClientWrapper);
+            assertTrue(wrapper.isInitialized());
+        } finally {
+            wrapper.close();
+        }
     }
 
     @Test
