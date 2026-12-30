@@ -22,6 +22,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.test.MockModel;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.ToolProgressEvent;
@@ -31,6 +32,8 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.ToolContextState;
 import io.agentscope.core.tool.mcp.McpClientWrapper;
 import io.agentscope.core.util.JsonUtils;
 import io.modelcontextprotocol.spec.McpSchema;
@@ -692,6 +695,78 @@ class PerToolInterceptorTest {
         callTool(copy, "c1", "alpha");
 
         assertEquals(List.of("registration", "tool"), trace);
+    }
+
+    @Test
+    void copyAndAgentBuildPreserveMetaToolRegistrationInterceptorExactlyOnce() {
+        String name = "reset_equipped_tools";
+        Toolkit source = new Toolkit();
+        source.registerMetaTool();
+        List<String> calls = new ArrayList<>();
+        source.registration()
+                .agentTool(source.getTool(name))
+                .interceptor(new OrderInterceptor("meta", calls, 1))
+                .apply();
+        source.updateToolPresetParameters(name, Map.of("to_activate", List.of("local")));
+
+        assertActivatesLocalGroup(source.copy());
+        assertEquals(List.of("meta"), calls);
+
+        try (ReActAgent agent =
+                ReActAgent.builder()
+                        .name("test")
+                        .model(new MockModel("done"))
+                        .toolkit(source)
+                        .enableMetaTool(true)
+                        .build()) {
+            assertActivatesLocalGroup(agent.getToolkit());
+            assertEquals(List.of("meta", "meta"), calls);
+        }
+    }
+
+    private static void assertActivatesLocalGroup(Toolkit toolkit) {
+        toolkit.createToolGroup("local", "Group only in this copy", false);
+        ToolContextState state = ToolContextState.builder().build();
+        ToolCallParam param =
+                ToolCallParam.builder()
+                        .toolUseBlock(
+                                call(
+                                        "reset",
+                                        "reset_equipped_tools",
+                                        Map.of("to_activate", List.of())))
+                        .runtimeContext(
+                                RuntimeContext.builder()
+                                        .agentState(AgentState.builder().toolContext(state).build())
+                                        .build())
+                        .build();
+        ToolResultBlock result = toolkit.callTool(param).block(TIMEOUT);
+        assertEquals(ToolResultState.SUCCESS, result.getState(), () -> textOf(result));
+        assertEquals(List.of("local"), state.getActivatedGroups());
+    }
+
+    @Test
+    void sameNamedReplacementDoesNotInheritMetaToolRegistrationInterceptors() {
+        String name = "reset_equipped_tools";
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerMetaTool();
+        List<String> trace = new ArrayList<>();
+        toolkit.registration()
+                .agentTool(toolkit.getTool(name))
+                .interceptor(new OrderInterceptor("meta", trace, 1))
+                .apply();
+        TextTool replacement = new TextTool(name, "replacement", List.of());
+        toolkit.replaceAgentTool(replacement);
+        assertEquals("replacement", textOf(callTool(toolkit.copy(), "replacement", name)));
+        assertTrue(trace.isEmpty());
+
+        toolkit.registration()
+                .agentTool(replacement)
+                .interceptor(new OrderInterceptor("replacement", trace, 1))
+                .apply();
+        toolkit.registerMetaTool();
+        toolkit.updateToolPresetParameters(name, Map.of("to_activate", List.of("local")));
+        assertActivatesLocalGroup(toolkit);
+        assertTrue(trace.isEmpty());
     }
 
     @Test

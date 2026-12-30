@@ -327,6 +327,8 @@ public class TenantAwareTool extends ToolBase {
 
 拦截器按 `order()` 以洋葱顺序组合（值越大越靠外层）；`order()` 相同时，全局拦截器在注册级拦截器外层，注册级又在工具实例拦截器外层。
 
+调用 `Toolkit.copy()` 或构建 `ReActAgent` 时，工具的注册级拦截器会保留下来，包括内置工具 `reset_equipped_tools` 的注册级拦截器。使用 `replaceAgentTool(...)` 替换工具则是一次新的注册，不会继承之前的注册级拦截器。
+
 拦截器还可以通过 `wrapEmitter(invocation, emitter)` 包裹工具收到的 `ToolEmitter`。工具通过返回的 emitter 发出的进度分片，只有经包装器转发后才会到达 `ToolProgressEvent` 订阅者与 `onActingChunk` hook，因此可以按工具查看、改写或丢弃这些分片：
 
 ```java

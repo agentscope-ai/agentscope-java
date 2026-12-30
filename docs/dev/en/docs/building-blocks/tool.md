@@ -327,6 +327,8 @@ public class TenantAwareTool extends ToolBase {
 
 Interceptors compose as an onion ordered by `order()` (higher runs outermost). For equal orders, global interceptors run outside registration interceptors, which run outside tool-instance interceptors.
 
+`Toolkit.copy()` and `ReActAgent` builds preserve registration interceptors, including those attached to the built-in `reset_equipped_tools` tool. Replacing a tool with `replaceAgentTool(...)` starts a new registration and does not inherit the previous registration's interceptors.
+
 An interceptor can also wrap the `ToolEmitter` the tool receives through `wrapEmitter(invocation, emitter)`. Progress chunks emitted through the returned emitter reach `ToolProgressEvent` subscribers and `onActingChunk` hooks only after the wrapper forwards them, so they can be inspected, rewritten, or dropped per tool:
 
 ```java

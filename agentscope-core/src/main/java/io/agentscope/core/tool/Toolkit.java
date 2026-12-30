@@ -1260,13 +1260,24 @@ public class Toolkit {
      * allowing the agent to activate tool groups during execution.
      */
     public void registerMetaTool() {
-        AgentTool metaTool = metaToolFactory.createResetEquippedToolsAgentTool();
-        registeredMetaTool = metaTool;
+        if (registeredMetaTool != null
+                && toolRegistry.getTool(registeredMetaTool.getName()) == registeredMetaTool) {
+            return; // Already bound to this toolkit (including after an agent builder's copy).
+        }
+        registerMetaTool(null);
+    }
 
-        // Register without group (meta tool is always available). Replacement is intentional:
-        // Toolkit.copy() shares tool instances, then rebinds a fresh meta tool (bound to the
-        // copy's group manager) under this same name.
-        replaceAgentTool(metaTool);
+    private void registerMetaTool(RegisteredToolFunction copiedRegistration) {
+        AgentTool metaTool = metaToolFactory.createResetEquippedToolsAgentTool();
+        registerAgentTool(
+                metaTool,
+                null,
+                copiedRegistration == null ? null : copiedRegistration.getExtendedModel(),
+                null,
+                copiedRegistration == null ? null : copiedRegistration.getPresetParameters(),
+                copiedRegistration == null ? List.of() : copiedRegistration.getInterceptors(),
+                true);
+        registeredMetaTool = metaTool;
 
         logger.info("Registered meta tool: reset_equipped_tools");
     }
@@ -1352,14 +1363,11 @@ public class Toolkit {
         this.groupManager.copyTo(copy.groupManager);
 
         // The framework meta tool captures its owner's group manager; bind it to the copy.
-        if (registeredMetaTool != null
-                && copy.toolRegistry.getTool(registeredMetaTool.getName()) == registeredMetaTool) {
-            copy.registerMetaTool();
-            RegisteredToolFunction metadata =
-                    toolRegistry.getRegisteredTool(registeredMetaTool.getName());
-            if (metadata != null) {
-                copy.updateToolPresetParameters(
-                        registeredMetaTool.getName(), metadata.getPresetParameters());
+        if (registeredMetaTool != null) {
+            RegisteredToolFunction registration =
+                    copy.toolRegistry.getRegisteredTool(registeredMetaTool.getName());
+            if (registration != null && registration.getTool() == registeredMetaTool) {
+                copy.registerMetaTool(registration);
             }
         }
 
