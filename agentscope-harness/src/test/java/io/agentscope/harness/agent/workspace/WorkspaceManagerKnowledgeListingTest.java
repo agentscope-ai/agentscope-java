@@ -23,6 +23,8 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileInfo;
 import io.agentscope.harness.agent.filesystem.model.GlobResult;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -30,6 +32,26 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class WorkspaceManagerKnowledgeListingTest {
+
+    @Test
+    void managedReadsAndWritesUseTheExactKeysInTheRemoteCatalog() {
+        var rc = RuntimeContext.empty();
+        var fs = new RemoteFilesystem(new InMemoryStore(), List.of("files"));
+        String nested = "knowledge/team/notes.md";
+        String literal = "knowledge/team\\notes.md";
+        try (var workspace = new WorkspaceManager(null, fs)) {
+            workspace.writeUtf8WorkspaceRelative(rc, nested, "nested");
+            workspace.writeUtf8WorkspaceRelative(rc, literal, "literal");
+            assertEquals(List.of(nested, literal), workspace.listKnowledgeFileNames(rc));
+            assertEquals("literal", workspace.readManagedWorkspaceFileUtf8(rc, literal));
+            assertEquals("nested", workspace.readManagedWorkspaceFileUtf8(rc, nested));
+
+            workspace.writeUtf8WorkspaceRelative(rc, "//report.md", "two");
+            workspace.writeUtf8WorkspaceRelative(rc, "///report.md", "three");
+            assertEquals("two", fs.read(rc, "//report.md", 0, 0).fileData().content());
+            assertEquals("three", workspace.readManagedWorkspaceFileUtf8(rc, "///report.md"));
+        }
+    }
 
     @Test
     void listKnowledgeFilesReturnsLexicographicallySortedPathsAcrossNestedDirectories(

@@ -20,6 +20,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import javax.sql.DataSource;
@@ -170,6 +171,27 @@ public interface StoreDialect {
             Connection connection, String namespacePath, String keyPrefix, int limit, int offset)
             throws SQLException {
         return storeListKeys(namespacePath, keyPrefix, limit, offset);
+    }
+
+    /** Reads physical key spellings in a bounded batch, without echoing the requested keys. */
+    default BoundSql storeSelectStoredKeys(String namespacePath, List<String> keys) {
+        List<Object> params = new ArrayList<>(keys.size() + 1);
+        params.add(namespacePath);
+        params.addAll(keys);
+        return new BoundSql(
+                "SELECT "
+                        + storeKeyProjection()
+                        + " FROM "
+                        + storeTableName()
+                        + " WHERE namespace_path = ? AND item_key IN ("
+                        + String.join(", ", Collections.nCopies(keys.size(), "?"))
+                        + ")",
+                params);
+    }
+
+    /** Column expression decoded by {@link #storeListedKey}. */
+    default String storeKeyProjection() {
+        return "item_key";
     }
 
     /** Reads the key projection of the listing query. */

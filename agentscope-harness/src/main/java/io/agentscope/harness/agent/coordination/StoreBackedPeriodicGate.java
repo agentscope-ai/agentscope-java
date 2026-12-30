@@ -15,8 +15,10 @@
  */
 package io.agentscope.harness.agent.coordination;
 
+import io.agentscope.core.journal.AtomicThreadJournal;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
@@ -39,9 +41,15 @@ public final class StoreBackedPeriodicGate implements PeriodicGate {
     private static final Instant EPOCH = Instant.EPOCH;
 
     private final BaseStore store;
+    private final List<String> namespace;
 
     public StoreBackedPeriodicGate(BaseStore store) {
+        this(store, NAMESPACE);
+    }
+
+    public StoreBackedPeriodicGate(BaseStore store, List<String> namespace) {
         this.store = Objects.requireNonNull(store, "store");
+        this.namespace = List.copyOf(namespace);
     }
 
     @Override
@@ -49,11 +57,17 @@ public final class StoreBackedPeriodicGate implements PeriodicGate {
         if (name == null || name.isBlank() || minGap == null) {
             return false;
         }
+        // SQL stores limit item keys to 255 characters. Keep existing short claims addressable;
+        // a separate namespace prevents a literal short name from aliasing a hashed name.
+        boolean oversized = name.length() > 255;
+        List<String> claimNamespace = oversized ? longKeyNamespace() : namespace;
+        String key =
+                oversized ? AtomicThreadJournal.hash(name.getBytes(StandardCharsets.UTF_8)) : name;
         Instant now = Instant.now();
         for (int attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
             StoreItem item;
             try {
-                item = store.get(NAMESPACE, name);
+                item = store.get(claimNamespace, key);
             } catch (RuntimeException e) {
                 log.warn("Failed to read periodic gate {}: {}", name, e.getMessage());
                 return false;
@@ -66,7 +80,7 @@ public final class StoreBackedPeriodicGate implements PeriodicGate {
             Map<String, Object> value = new HashMap<>();
             value.put("lastClaimAt", now.toEpochMilli());
             try {
-                if (store.putIfVersion(NAMESPACE, name, value, expectedVersion)) {
+                if (store.putIfVersion(claimNamespace, key, value, expectedVersion)) {
                     return true;
                 }
             } catch (RuntimeException e) {
@@ -75,6 +89,12 @@ public final class StoreBackedPeriodicGate implements PeriodicGate {
             }
         }
         return false;
+    }
+
+    private List<String> longKeyNamespace() {
+        var result = new java.util.ArrayList<>(namespace);
+        result.add("long-keys");
+        return result;
     }
 
     private static Instant readLastClaimAt(StoreItem item) {

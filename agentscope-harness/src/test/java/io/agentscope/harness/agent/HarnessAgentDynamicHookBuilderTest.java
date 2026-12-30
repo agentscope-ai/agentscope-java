@@ -27,6 +27,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.CapabilitySurface;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
@@ -40,6 +41,8 @@ import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.AgentSkillRepositoryInfo;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.middleware.DynamicSubagentsMiddleware;
 import io.agentscope.harness.agent.middleware.SubagentsMiddleware;
 import io.agentscope.harness.agent.testing.HarnessQuiescence;
@@ -49,6 +52,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
@@ -222,6 +226,48 @@ class HarnessAgentDynamicHookBuilderTest {
         assertTrue(
                 modelInput.contains("frozen-skill"),
                 "Static skill middleware must expose repository skills in the model prompt");
+    }
+
+    @Test
+    void scopedWorkspaceSkillCannotShadowAnExactlyGrantedFrozenSkill() {
+        var frozenSkill = skill("same-name", "GRANTED_FROZEN_COPY");
+        var repository = new CountingSkillRepository(List.of(frozenSkill));
+        Model model = stubModel("ok");
+        HarnessAgent agent =
+                track(
+                        HarnessAgent.builder()
+                                .agentId("scoped-skills")
+                                .model(model)
+                                .filesystem(
+                                        new RemoteFilesystemSpec(new InMemoryStore()).remoteOnly())
+                                .skillRepository(repository)
+                                .disableDynamicSkills()
+                                .capabilityResolver(
+                                        (ctx, a) ->
+                                                new CapabilitySurface(
+                                                        Set.of(frozenSkill.getSkillId()),
+                                                        null,
+                                                        null))
+                                .build());
+        var rc = RuntimeContext.builder().userId("alice").sessionId("session").build();
+        assertTrue(
+                agent.getWorkspaceManager()
+                        .getFilesystem()
+                        .write(
+                                rc,
+                                "skills/same-name/SKILL.md",
+                                "---\n"
+                                        + "name: same-name\n"
+                                        + "description: UNGRANTED_WORKSPACE_COPY\n"
+                                        + "---\n"
+                                        + "# Copy")
+                        .isSuccess());
+
+        agent.call("hello", rc).block();
+        String prompt = capturedModelInput(model);
+        assertTrue(prompt.contains("GRANTED_FROZEN_COPY"));
+        assertFalse(prompt.contains("UNGRANTED_WORKSPACE_COPY"));
+        assertEquals(1, repository.readCount());
     }
 
     @Test

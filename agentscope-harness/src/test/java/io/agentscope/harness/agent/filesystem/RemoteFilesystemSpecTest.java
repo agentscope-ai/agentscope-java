@@ -39,6 +39,8 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class RemoteFilesystemSpecTest {
 
@@ -47,13 +49,55 @@ class RemoteFilesystemSpecTest {
     @TempDir Path workspace;
 
     @Test
+    void remoteOnlyRejectsCrossRouteMovesEvenWhenBackendIsShared() {
+        var fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .remoteOnly()
+                        .toFilesystem(null, "agent-a", null);
+        var rc = RuntimeContext.builder().userId("user-a").build();
+        assertTrue(fs.write(rc, "AGENTS.md", "instructions").isSuccess());
+        assertTrue(fs.write(rc, "MEMORY.md", "memory").isSuccess());
+
+        var move = fs.move(rc, "AGENTS.md", "/MEMORY.md");
+
+        assertFalse(move.isSuccess());
+        assertEquals("instructions", fs.read(rc, "AGENTS.md", 0, 0).fileData().content());
+        assertEquals("memory", fs.read(rc, "MEMORY.md", 0, 0).fileData().content());
+
+        var alias = fs.move(rc, "AGENTS.md", "AGENTS.md/MEMORY.md");
+
+        assertFalse(alias.isSuccess());
+        assertEquals("instructions", fs.read(rc, "AGENTS.md", 0, 0).fileData().content());
+        assertEquals("memory", fs.read(rc, "MEMORY.md", 0, 0).fileData().content());
+        assertFalse(fs.exists(rc, "AGENTS.md/MEMORY.md"));
+    }
+
+    @Test
+    void remoteOnlyRejectsCrossRouteMovesBeforeWritingDestination() {
+        var fs =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .remoteOnly()
+                        .toFilesystem(null, "agent-a", null);
+        var rc = RuntimeContext.builder().userId("user-a").build();
+        assertTrue(fs.write(rc, "notes/source.md", "notes").isSuccess());
+
+        var move = fs.move(rc, "notes/source.md", "memory/target.md");
+
+        assertFalse(move.isSuccess());
+        assertTrue(move.error().contains("across routes"), move::error);
+        assertEquals("notes", fs.read(rc, "notes/source.md", 0, 0).fileData().content());
+        assertFalse(fs.exists(rc, "memory/target.md"));
+    }
+
+    @Test
     void sharedPrefixWithoutTrailingSlashStillRoutesDirectoryChildren() {
         var store = new InMemoryStore();
         var fs =
                 (CompositeFilesystem)
                         new RemoteFilesystemSpec(store)
+                                .remoteOnly()
                                 .addSharedPrefix("scratch")
-                                .toFilesystem(workspace, "agent-a", null);
+                                .toFilesystem(null, "agent-a", null);
         var rc = RuntimeContext.builder().userId("user-a").build();
 
         assertTrue(fs.write(rc, "scratch/a.md", "scratch file").isSuccess());
@@ -65,13 +109,17 @@ class RemoteFilesystemSpecTest {
                         .get("content"));
     }
 
-    @Test
-    void customFilePrefixKeepsItsExistingKeyAndRoutesChildren() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void customFilePrefixKeepsItsExistingKeyAndRoutesChildren(boolean remoteOnly) {
         var store = new InMemoryStore();
         var namespace = List.of("agents", "agent-a", "users", "user-a", "README.md");
         store.put(namespace, "/README.md", Map.of("content", "existing readme"));
         var spec = new RemoteFilesystemSpec(store).addSharedPrefix("README.md");
-        var fs = spec.toFilesystem(workspace, "agent-a", null);
+        if (remoteOnly) {
+            spec.remoteOnly();
+        }
+        var fs = spec.toFilesystem(remoteOnly ? null : workspace, "agent-a", null);
         var rc = RuntimeContext.builder().userId("user-a").build();
 
         var read = fs.read(rc, "README.md", 0, 0);
@@ -82,8 +130,9 @@ class RemoteFilesystemSpecTest {
         assertEquals("child", store.get(namespace, "/child.md").value().get("content"));
     }
 
-    @Test
-    void extraPrefixesCannotReplaceBuiltInNamespaces() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void extraPrefixesCannotReplaceBuiltInNamespaces(boolean remoteOnly) {
         var store = new InMemoryStore();
         var spec = new RemoteFilesystemSpec(store);
         for (String prefix :
@@ -98,8 +147,11 @@ class RemoteFilesystemSpecTest {
                         "tools.json/")) {
             spec.addSharedPrefix(prefix);
         }
+        if (remoteOnly) {
+            spec.remoteOnly();
+        }
         var rc = RuntimeContext.builder().userId("user-a").build();
-        var fs = spec.toFilesystem(workspace, "agent-a", null);
+        var fs = spec.toFilesystem(remoteOnly ? null : workspace, "agent-a", null);
         for (String segment : List.of("sessions", "tasks")) {
             var namespace = List.of("agents", "agent-a", "users", "user-a", segment);
             store.put(namespace, "/existing.md", Map.of("content", segment));

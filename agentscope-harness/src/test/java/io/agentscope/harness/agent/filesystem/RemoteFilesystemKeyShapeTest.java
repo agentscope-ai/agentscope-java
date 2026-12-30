@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -330,6 +331,28 @@ class RemoteFilesystemKeyShapeTest {
         assertEquals("updated", store.get(NS, "/new").value().get("content"));
         assertNull(store.get(NS, "/legacy"));
         assertEquals(5, store.size());
+    }
+
+    @Test
+    void remoteOnlyMoveChecksEveryFinalKeyBeforeWriting() {
+        var store =
+                new InMemoryStore() {
+                    @Override
+                    public void validateAddress(List<String> ns, String key) {
+                        if (key.length() > 16)
+                            throw new IllegalArgumentException("too wide: " + key);
+                    }
+                };
+        var fs = new RemoteFilesystem(store, rc -> NS, rc -> true, true);
+        for (String key : List.of("/src/a", "/src/longer.txt", "archive/a")) {
+            store.put(NS, key, Map.of("content", key));
+        }
+        var before = store.search(NS, 10, 0);
+        assertEquals(
+                "too wide: /archive/longer.txt",
+                assertThrows(IllegalArgumentException.class, () -> fs.move(CTX, "src", "archive"))
+                        .getMessage());
+        assertEquals(before, store.search(NS, 10, 0));
     }
 
     @Test

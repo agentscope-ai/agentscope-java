@@ -15,8 +15,10 @@
  */
 package io.agentscope.harness.agent.middleware;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -29,11 +31,23 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.tool.AgentTool;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.harness.agent.DistributedStore;
 import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.IsolationScope;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
+import io.agentscope.harness.agent.skill.curator.SkillAuditLog;
+import io.agentscope.harness.agent.skill.curator.SkillCurator;
+import io.agentscope.harness.agent.skill.curator.SkillPromoter;
+import io.agentscope.harness.agent.skill.curator.SkillPromotionGate;
+import io.agentscope.harness.agent.skill.curator.SkillUsageStore;
 import io.agentscope.harness.agent.tool.SkillManageConfig;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -44,6 +58,8 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
 import reactor.core.scheduler.Schedulers;
@@ -55,6 +71,155 @@ class HarnessSkillManageNamespaceTest {
 
     private final java.util.concurrent.Semaphore modelEntered =
             new java.util.concurrent.Semaphore(0);
+
+    @ParameterizedTest
+    @EnumSource(
+            value = IsolationScope.class,
+            names = {"USER", "SESSION"})
+    void remoteManageWritesUsageAndAuditInTheSkillNamespace(IsolationScope scope) {
+        try (var agent =
+                HarnessAgent.builder()
+                        .agentId("author")
+                        .model(neverRespondingModel())
+                        .filesystem(
+                                new RemoteFilesystemSpec(new InMemoryStore())
+                                        .remoteOnly()
+                                        .isolationScope(scope))
+                        .enableSkillManageTool(false)
+                        .enableSkillPromotionGate(
+                                (candidate, rc) -> {
+                                    assertEquals("s1", candidate.usage().sourceSessionId());
+                                    return reactor.core.publisher.Mono.just(
+                                            new SkillPromotionGate.PromotionDecision.Approve(
+                                                    "reviewer",
+                                                    List.of("prod"),
+                                                    java.time.Instant.now()));
+                                },
+                                null)
+                        .build()) {
+            var alice = RuntimeContext.builder().userId("alice").sessionId("s1").build();
+            var result =
+                    agent.getToolkit()
+                            .getTool("skill_manage")
+                            .callAsync(
+                                    paramOf(
+                                            alice,
+                                            args(
+                                                    "action",
+                                                    "create",
+                                                    "name",
+                                                    "probe",
+                                                    "content",
+                                                    skillMd("probe", "Probe"))))
+                            .block();
+            assertNotNull(result);
+            assertFalse(isError(result), text(result));
+            var workspace = agent.workspaceFor("alice", "s1");
+            var reader = new SkillUsageStore(workspace.getFilesystem());
+            assertEquals("agent-draft", reader.get("probe").orElseThrow().createdBy());
+            var audit = new SkillAuditLog(workspace.getFilesystem(), workspace);
+            assertEquals(1, audit.query(null, e -> e.target().equals("probe")).size());
+            assertEquals(
+                    SkillPromoter.PromotionResult.Status.APPROVED,
+                    agent.promoteSkill("probe", "reviewer", alice).block().status());
+            assertEquals("reviewer", reader.get("probe").orElseThrow().promotedBy());
+            assertEquals(1, audit.query(null, e -> e.op().equals("promote")).size());
+            assertEquals(2, agent.queryAudit(alice, null, e -> e.target().equals("probe")).size());
+            var middleware =
+                    agent.getDelegate().getMiddlewares().stream()
+                            .filter(SkillUsageMiddleware.class::isInstance)
+                            .map(SkillUsageMiddleware.class::cast)
+                            .findFirst()
+                            .orElseThrow();
+            for (String id : List.of("probe_workspace-writable", "probe_external")) {
+                middleware
+                        .onActing(
+                                null,
+                                alice,
+                                new ActingInput(
+                                        List.of(
+                                                ToolUseBlock.builder()
+                                                        .id("tc")
+                                                        .name("load_skill_through_path")
+                                                        .input(Map.of("skillId", id))
+                                                        .build())),
+                                in -> Flux.empty())
+                        .blockLast();
+            }
+            assertEquals(1, reader.get("probe").orElseThrow().viewCount());
+            var other = agent.workspaceFor(scope == IsolationScope.USER ? "bob" : "alice", "s2");
+            assertTrue(new SkillUsageStore(other.getFilesystem()).get("probe").isEmpty());
+            assertTrue(new SkillAuditLog(other.getFilesystem(), other).query(null, null).isEmpty());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = IsolationScope.class,
+            names = {"AGENT", "GLOBAL"})
+    void remoteCuratorReadsTheSameScopeAsItsReport(IsolationScope scope) {
+        var store = new InMemoryStore();
+        var builder =
+                HarnessAgent.builder()
+                        .model(neverRespondingModel())
+                        .distributedStore(
+                                DistributedStore.builder()
+                                        .agentStateStore(mock(AgentStateStore.class))
+                                        .baseStore(store)
+                                        .build())
+                        .filesystem(new RemoteFilesystemSpec().remoteOnly().isolationScope(scope))
+                        .enableSkillManageTool(true)
+                        .enableSkillCurator(null);
+        try (var first = builder.agentId("first").build();
+                var second = builder.agentId("second").build()) {
+            var created =
+                    first.getToolkit()
+                            .getTool("skill_manage")
+                            .callAsync(
+                                    paramOf(
+                                            RuntimeContext.empty(),
+                                            args(
+                                                    "action",
+                                                    "create",
+                                                    "name",
+                                                    "probe",
+                                                    "content",
+                                                    skillMd("probe", "Probe"))))
+                            .block();
+            assertNotNull(created);
+            assertFalse(isError(created), text(created));
+            var report = second.runCuratorOnce().block();
+            assertEquals(scope == IsolationScope.GLOBAL ? 1 : 0, report.transitions().checked());
+            var fs = first.getWorkspaceManager().getFilesystem();
+            assertEquals(
+                    scope == IsolationScope.GLOBAL,
+                    fs.exists(RuntimeContext.empty(), SkillCurator.STATE_PATH));
+            assertEquals(
+                    scope == IsolationScope.GLOBAL,
+                    fs.exists(RuntimeContext.empty(), report.dryRunReportPath()));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = IsolationScope.class,
+            names = {"USER", "SESSION"})
+    void backgroundCuratorStillRejectsCallerScopedRemoteWorkspaces(IsolationScope scope) {
+        var builder =
+                HarnessAgent.builder()
+                        .agentId("curator")
+                        .model(neverRespondingModel())
+                        .filesystem(
+                                new RemoteFilesystemSpec(new InMemoryStore())
+                                        .remoteOnly()
+                                        .isolationScope(scope))
+                        .enableSkillManageTool(true)
+                        .enableSkillCurator(null);
+        assertTrue(
+                assertThrows(IllegalStateException.class, builder::build)
+                        .getMessage()
+                        .contains("curator"));
+    }
 
     @Test
     void skillManageCreateEditDeleteFollowTheActiveCallNamespace() throws Exception {

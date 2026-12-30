@@ -1015,10 +1015,10 @@ class HarnessAgentTest {
             assertEquals(req0.get(i).getTextContent(), req2.get(i).getTextContent());
         }
 
-        String apiPath = Path.of("knowledge", "a", "api.md").toString();
-        String zGuidePath = Path.of("knowledge", "z-guide.md").toString();
+        String apiPath = "knowledge/a/api.md";
+        String zGuidePath = "knowledge/z-guide.md";
         String req0Knowledge = req0.get(2).getTextContent();
-        assertTrue(req0Knowledge.indexOf(apiPath) >= 0);
+        assertTrue(req0Knowledge.contains(apiPath), req0Knowledge);
         assertTrue(req0Knowledge.indexOf(zGuidePath) > req0Knowledge.indexOf(apiPath));
 
         // Verify tool_use / tool_result adjacency with no reference message interleaved.
@@ -1038,7 +1038,7 @@ class HarnessAgentTest {
         assertEquals(req0.get(1).getTextContent(), req3.get(1).getTextContent());
         String req3Knowledge = req3.get(2).getTextContent();
         assertTrue(req3Knowledge.contains("Domain spec v2"));
-        String bExtraPath = Path.of("knowledge", "b-extra.md").toString();
+        String bExtraPath = "knowledge/b-extra.md";
         assertTrue(req3Knowledge.indexOf(apiPath) >= 0);
         assertTrue(req3Knowledge.indexOf(bExtraPath) > req3Knowledge.indexOf(apiPath));
         assertTrue(req3Knowledge.indexOf(zGuidePath) > req3Knowledge.indexOf(bExtraPath));

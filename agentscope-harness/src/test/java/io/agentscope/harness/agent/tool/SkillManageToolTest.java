@@ -20,19 +20,30 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.harness.agent.IsolationScope;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.skill.WorkspaceSkillRepository;
+import io.agentscope.harness.agent.skill.curator.SkillAuditLog;
+import io.agentscope.harness.agent.skill.curator.SkillUsageRecord.State;
+import io.agentscope.harness.agent.skill.curator.SkillUsageStore;
+import io.agentscope.harness.agent.workspace.WorkspaceManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class SkillManageToolTest {
 
@@ -60,9 +71,14 @@ class SkillManageToolTest {
     // ---- helpers ----
 
     private static ToolCallParam paramOf(Map<String, Object> input) {
+        return paramOf(null, input);
+    }
+
+    private static ToolCallParam paramOf(RuntimeContext ctx, Map<String, Object> input) {
         return ToolCallParam.builder()
                 .toolUseBlock(ToolUseBlock.builder().id("tc-1").name("skill_manage").build())
                 .input(input)
+                .runtimeContext(ctx)
                 .build();
     }
 
@@ -119,6 +135,144 @@ class SkillManageToolTest {
     }
 
     // ---- create ----
+
+    @ParameterizedTest
+    @EnumSource(
+            value = IsolationScope.class,
+            names = {"USER", "SESSION"})
+    void directlyConstructedAuditWithoutManagerFollowsTheSkillOwner(IsolationScope scope) {
+        var files =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .remoteOnly()
+                        .isolationScope(scope)
+                        .toFilesystem(null, "author", null);
+        var usage = SkillUsageStore.remoteWorkspace(files);
+        var audit = new SkillAuditLog(files, null);
+        var tool =
+                new SkillManageTool(
+                        new WorkspaceSkillRepository(files, "skills", "main"),
+                        new WorkspaceSkillRepository(files, "skills/_drafts", "drafts"),
+                        SkillManageConfig.defaults(),
+                        usage,
+                        audit);
+        var alice = RuntimeContext.builder().userId("alice").sessionId("first").build();
+        var bob = RuntimeContext.builder().userId("bob").sessionId("first").build();
+        var otherSession = RuntimeContext.builder().userId("alice").sessionId("second").build();
+
+        var names = List.of("probe", "second-probe");
+        for (var name : names) {
+            var result =
+                    tool.callAsync(
+                                    paramOf(
+                                            alice,
+                                            args(
+                                                    "action",
+                                                    "create",
+                                                    "name",
+                                                    name,
+                                                    "content",
+                                                    validSkillMd(name, "Probe"))))
+                            .block();
+            assertFalse(text(result).startsWith("Error:"), text(result));
+            assertTrue(files.exists(alice, "skills/_drafts/" + name + "/SKILL.md"));
+            assertEquals(
+                    "first", usage.forContext(alice).get(name).orElseThrow().sourceSessionId());
+        }
+
+        var reader = new SkillAuditLog(files, null);
+        assertEquals(
+                names,
+                reader.forContext(alice).query(null, e -> "create".equals(e.decision())).stream()
+                        .map(SkillAuditLog.Entry::target)
+                        .toList());
+        assertTrue(reader.forContext(bob).query(null, null).isEmpty());
+        assertEquals(
+                scope == IsolationScope.USER ? names : List.of(),
+                reader.forContext(otherSession).query(null, null).stream()
+                        .map(SkillAuditLog.Entry::target)
+                        .toList());
+    }
+
+    @Test
+    void directRemoteToolKeepsUsageAndAuditInTheCallingSession() {
+        var files =
+                new RemoteFilesystemSpec(new InMemoryStore())
+                        .remoteOnly()
+                        .isolationScope(IsolationScope.SESSION)
+                        .toFilesystem(null, "author", null);
+        var usage = SkillUsageStore.remoteWorkspace(files);
+        var audit = new SkillAuditLog(files, new WorkspaceManager(null, files));
+        var tool =
+                new SkillManageTool(
+                        new WorkspaceSkillRepository(files, "skills", "main"),
+                        new WorkspaceSkillRepository(files, "skills/_drafts", "drafts"),
+                        SkillManageConfig.defaults(),
+                        usage,
+                        audit);
+        var first = RuntimeContext.builder().userId("alice").sessionId("first").build();
+        var second = RuntimeContext.builder().userId("alice").sessionId("second").build();
+        var create =
+                args(
+                        "action",
+                        "create",
+                        "name",
+                        "probe",
+                        "content",
+                        validSkillMd("probe", "Probe"));
+        for (var ctx : List.of(first, second)) {
+            var result = tool.callAsync(paramOf(ctx, create)).block();
+            assertFalse(text(result).startsWith("Error:"), text(result));
+            assertEquals(
+                    ctx.getSessionId(),
+                    usage.forContext(ctx).get("probe").orElseThrow().sourceSessionId());
+            assertEquals(
+                    1, audit.forContext(ctx).query(null, e -> e.target().equals("probe")).size());
+        }
+        for (var action :
+                List.of(
+                        args(
+                                "action",
+                                "edit",
+                                "name",
+                                "probe",
+                                "content",
+                                validSkillMd("probe", "Edited")),
+                        args(
+                                "action",
+                                "patch",
+                                "name",
+                                "probe",
+                                "old_string",
+                                "Body.",
+                                "new_string",
+                                "New body."),
+                        args(
+                                "action",
+                                "write_file",
+                                "name",
+                                "probe",
+                                "file_path",
+                                "references/note.md",
+                                "file_content",
+                                "Note"),
+                        args(
+                                "action",
+                                "remove_file",
+                                "name",
+                                "probe",
+                                "file_path",
+                                "references/note.md"),
+                        args("action", "delete", "name", "probe"))) {
+            var result = tool.callAsync(paramOf(first, action)).block();
+            assertFalse(text(result).startsWith("Error:"), text(result));
+        }
+        var archived = usage.forContext(first).get("probe").orElseThrow();
+        var untouched = usage.forContext(second).get("probe").orElseThrow();
+        assertEquals(4, archived.patchCount());
+        assertEquals(State.ARCHIVED, archived.state());
+        assertEquals(0, untouched.patchCount());
+        assertEquals(State.DRAFT, untouched.state());
+    }
 
     @Test
     void createInDraftMode_landsInDraftsDir() {

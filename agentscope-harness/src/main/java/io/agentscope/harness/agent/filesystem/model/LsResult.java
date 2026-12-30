@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.filesystem.model;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.List;
 
 /**
@@ -22,9 +23,17 @@ import java.util.List;
  *
  * @param error error message on failure, {@code null} on success
  * @param entries list of file info entries on success, {@code null} on failure
+ * @param truncated whether the backend reported incomplete output
  */
-public record LsResult(String error, List<FileInfo> entries) {
+public record LsResult(
+        String error,
+        List<FileInfo> entries,
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean truncated) {
     private static final String NOT_FOUND = "Path does not exist: ";
+
+    public LsResult(String error, List<FileInfo> entries) {
+        this(error, entries, false);
+    }
 
     public static LsResult success(List<FileInfo> entries) {
         return new LsResult(null, entries);

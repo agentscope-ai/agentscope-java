@@ -43,12 +43,13 @@ public abstract class AbstractAgentCreatedFilter implements SkillVisibilityFilte
             return all == null ? List.of() : all;
         }
         List<AgentSkill> out = new ArrayList<>(all.size());
+        SkillUsageStore scopedUsage = usageStore != null ? usageStore.forContext(ctx) : null;
         for (AgentSkill skill : all) {
             if (skill == null || skill.getName() == null) {
                 continue;
             }
             SkillUsageRecord rec =
-                    usageStore != null ? usageStore.get(skill.getName()).orElse(null) : null;
+                    scopedUsage != null ? scopedUsage.get(skill.getName()).orElse(null) : null;
             if (rec == null || !"agent".equals(rec.createdBy())) {
                 // Pass-through: external / pre-existing skill, do not gate.
                 out.add(skill);

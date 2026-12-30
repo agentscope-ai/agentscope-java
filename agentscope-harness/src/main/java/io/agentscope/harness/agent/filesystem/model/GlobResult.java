@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.filesystem.model;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.List;
 
 /**
@@ -22,8 +23,16 @@ import java.util.List;
  *
  * @param error error message on failure, {@code null} on success
  * @param matches list of matching file info entries on success, {@code null} on failure
+ * @param truncated whether the backend reported incomplete output
  */
-public record GlobResult(String error, List<FileInfo> matches) {
+public record GlobResult(
+        String error,
+        List<FileInfo> matches,
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean truncated) {
+
+    public GlobResult(String error, List<FileInfo> matches) {
+        this(error, matches, false);
+    }
 
     public static GlobResult success(List<FileInfo> matches) {
         return new GlobResult(null, matches);

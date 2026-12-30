@@ -508,6 +508,20 @@ public class AgentSpawnTool implements AutoCloseable {
         var declOpt = manager.getDeclaration(agentId);
         boolean persist = declOpt.map(SubagentDeclaration::isPersistSession).orElse(false);
         boolean effectiveExpose = resolveExposeToUser(exposeToUser, declOpt, runtimeContext);
+        var workspace = agentManager.getWorkspaceManager();
+        if (effectiveExpose
+                && workspace != null
+                && workspace.getFilesystem()
+                        instanceof
+                        io.agentscope.harness.agent.filesystem.CompositeFilesystem composite
+                && composite.getDefaultBackend()
+                        instanceof
+                        io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem remote
+                && remote.isRemoteOnlyRoute()) {
+            return Mono.just(
+                    ToolResultBlock.error(
+                            "expose_to_user is not supported without a host workspace"));
+        }
         boolean hasTask = task != null && !task.isBlank();
         if (!reusable && (!hasTask || canonLabel != null || persist || effectiveExpose)) {
             return Mono.just(

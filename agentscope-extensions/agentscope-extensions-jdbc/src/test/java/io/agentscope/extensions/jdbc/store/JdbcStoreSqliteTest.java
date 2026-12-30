@@ -16,19 +16,24 @@
 package io.agentscope.extensions.jdbc.store;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.dialect.vendor.SqliteDialect;
+import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import javax.sql.DataSource;
@@ -36,6 +41,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.sqlite.SQLiteDataSource;
 
 /** SQLite-specific behaviour of {@link JdbcStore}, which cannot express a binary LIKE. */
@@ -55,6 +62,68 @@ class JdbcStoreSqliteTest {
                 JdbcStore.builder(dataSource)
                         .dialect(AbstractJdbcDialect.from(dataSource).build())
                         .build();
+    }
+
+    @Test
+    void directoryMoveRollsBackAllDestinationsOnCheckFailure() throws Exception {
+        try (var c = dataSource.getConnection();
+                var ddl = c.createStatement()) {
+            ddl.execute("DROP TABLE agentscope_store");
+            ddl.execute(
+                    """
+                    CREATE TABLE agentscope_store (
+                        namespace_path TEXT NOT NULL,
+                        item_key TEXT NOT NULL CHECK (length(item_key) <= 16),
+                        value_json TEXT NOT NULL, version INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (namespace_path, item_key))
+                    """);
+        }
+        var ns = List.of("ws");
+        var fs = new RemoteFilesystem(store, rc -> ns, rc -> true, true);
+        for (String key : List.of("/src/a", "/src/b", "/src/longer.txt", "/archive/a")) {
+            store.put(ns, key, Map.of("content", key));
+        }
+        var before = store.search(ns, 10, 0);
+        var failure =
+                assertThrows(
+                        IllegalStateException.class,
+                        () -> fs.move(RuntimeContext.empty(), "src", "archive"));
+        assertTrue(failure.getCause().getMessage().contains("CHECK"), failure::getMessage);
+        assertEquals(before, store.search(ns, 10, 0));
+        assertTrue(fs.move(RuntimeContext.empty(), "src", "dst").isSuccess());
+        assertEquals(
+                List.of("/dst/a", "/dst/b", "/dst/longer.txt"), store.listKeys(ns, "/dst/", 10, 0));
+        assertTrue(store.listKeys(ns, "/src/", 10, 0).isEmpty());
+    }
+
+    @Test
+    void writesCommitIndependentLeasesWithAutoCommitDisabled() throws Exception {
+        DataSource leases = mock(DataSource.class);
+        when(leases.getConnection())
+                .thenAnswer(
+                        call -> {
+                            var c = dataSource.getConnection();
+                            c.setAutoCommit(false);
+                            return c;
+                        });
+        var writer = JdbcStore.builder(leases).dialect(new SqliteDialect()).build();
+        var ns = List.of("ws");
+        writer.putMany(ns, Map.of("/src/a", Map.of("v", 1)));
+        assertTrue(writer.putIfVersion(ns, "/src/b", Map.of("v", 2), 0));
+        assertTrue(writer.putIfVersion(ns, "/src/b", Map.of("v", 3), 1));
+
+        var fs = new RemoteFilesystem(writer, ns);
+        assertTrue(fs.move(RuntimeContext.empty(), "src", "dst").isSuccess());
+        // The observer uses a separate connection for every read.
+        assertEquals(List.of("/dst/a", "/dst/b"), store.listKeys(ns, "", 10, 0));
+        assertEquals(Map.of("v", 1), store.get(ns, "/dst/a").value());
+        assertEquals(Map.of("v", 3), store.get(ns, "/dst/b").value());
+        var before = store.search(ns, 10, 0);
+        var invalid = new LinkedHashMap<String, Map<String, Object>>();
+        invalid.put("/dst/a", Map.of("v", 4));
+        invalid.put("", Map.of());
+        assertThrows(IllegalArgumentException.class, () -> writer.putMany(ns, invalid));
+        assertEquals(before, store.search(ns, 10, 0));
     }
 
     @Test
@@ -147,17 +216,95 @@ class JdbcStoreSqliteTest {
         assertEquals(List.of("/ÿ/a"), utf16Store.listKeys(ns, "/ÿ", 10, 0));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"BINARY", "NOCASE", "RTRIM"})
+    void moveUsesDatabaseKeyEquality(String collation) throws Exception {
+        if (!collation.equals("BINARY")) {
+            useKeyCollation(collation);
+        }
+        var ns = List.of("ws");
+        var fs = new RemoteFilesystem(store, ns);
+        String source = collation.equals("RTRIM") ? "/notes/draft.md " : "/notes/Draft.md";
+        String target = "/notes/draft.md";
+        var rc = RuntimeContext.empty();
+        assertTrue(fs.write(rc, source, "ordinary text").isSuccess());
+        var before = store.search(ns, 10, 0);
+
+        var move = fs.move(rc, source, target);
+        if (collation.equals("BINARY")) {
+            assertTrue(move.isSuccess(), move::error);
+            assertEquals(List.of(target), store.listKeys(ns, "", 10, 0));
+            assertEquals("ordinary text", fs.read(rc, target, 0, 0).fileData().content());
+        } else {
+            assertFalse(move.isSuccess());
+            assertEquals(before, store.search(ns, 10, 0));
+            assertTrue(fs.move(rc, source, "/notes/archived.md").isSuccess());
+            assertEquals(List.of("/notes/archived.md"), store.listKeys(ns, "", 10, 0));
+            assertEquals(
+                    "ordinary text", fs.read(rc, "/notes/archived.md", 0, 0).fileData().content());
+        }
+    }
+
     @Test
-    void getManyPreservesPointReadMatchingAndRequestOrderAcrossBatches() throws Exception {
+    void caseOnlyDirectoryMoveRespectsSqliteNocaseAndSourceAliasPrecedence() throws Exception {
+        useKeyCollation("NOCASE");
+        var ns = List.of("ws");
+        var fs = new RemoteFilesystem(store, ns);
+        store.put(ns, "/ÄDIR/a", Map.of("content", "canonical"));
+        store.put(ns, "ÄDIR/a", Map.of("content", "legacy"));
+        var before = store.search(ns, 10, 0);
+
+        assertFalse(fs.move(RuntimeContext.empty(), "ÄDIR", "Ädir").isSuccess());
+        assertEquals(before, store.search(ns, 10, 0));
+        // SQLite NOCASE folds ASCII only.
+        assertTrue(fs.move(RuntimeContext.empty(), "ÄDIR", "äDIR").isSuccess());
+        assertEquals(List.of("/äDIR/a"), store.listKeys(ns, "", 10, 0));
+        assertEquals(Map.of("content", "canonical"), store.get(ns, "/äDIR/a").value());
+    }
+
+    @Test
+    void directoryMoveRejectsAnInexactDestinationInALaterBatch() throws Exception {
+        useKeyCollation("NOCASE");
+        var ns = List.of("ws");
+        var fs = new RemoteFilesystem(store, ns);
+        var rows = new LinkedHashMap<String, Map<String, Object>>();
+        for (int i = 0; i < 500; i++) {
+            rows.put("/src/f" + i, Map.of("content", "f" + i));
+        }
+        rows.put("/src/z", Map.of("content", "canonical"));
+        rows.put("src/z", Map.of("content", "shadowed source"));
+        rows.put("dst/f0", Map.of("content", "legacy destination"));
+        rows.put("/dst/Z", Map.of("content", "other spelling"));
+        store.putMany(ns, rows);
+        var before = store.search(ns, 1000, 0);
+
+        assertFalse(fs.move(RuntimeContext.empty(), "src", "dst").isSuccess());
+        assertEquals(before, store.search(ns, 1000, 0));
+
+        store.delete(ns, "/dst/Z");
+        assertTrue(fs.move(RuntimeContext.empty(), "src", "dst").isSuccess());
+        assertEquals(501, store.listKeys(ns, "", 1000, 0).size());
+        assertEquals(Map.of("content", "canonical"), store.get(ns, "/dst/z").value());
+        assertEquals(Map.of("content", "f0"), store.get(ns, "dst/f0").value());
+    }
+
+    private void useKeyCollation(String collation) throws Exception {
         try (var connection = dataSource.getConnection();
                 var statement = connection.createStatement()) {
             statement.execute("DROP TABLE agentscope_store");
             statement.execute(
                     "CREATE TABLE agentscope_store (namespace_path TEXT NOT NULL,"
-                            + " item_key TEXT COLLATE NOCASE NOT NULL, value_json TEXT NOT NULL,"
+                            + " item_key TEXT COLLATE "
+                            + collation
+                            + " NOT NULL, value_json TEXT NOT NULL,"
                             + " version INTEGER NOT NULL, updated_at INTEGER NOT NULL,"
                             + " PRIMARY KEY (namespace_path, item_key))");
         }
+    }
+
+    @Test
+    void getManyPreservesPointReadMatchingAndRequestOrderAcrossBatches() throws Exception {
+        useKeyCollation("NOCASE");
         var namespace = List.of("ws");
         store.put(namespace, "Note", Map.of("v", 1));
         store.put(namespace, "Note", Map.of("v", 2));

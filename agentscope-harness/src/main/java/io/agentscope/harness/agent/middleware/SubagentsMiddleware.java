@@ -130,8 +130,8 @@ public class SubagentsMiddleware implements HarnessRuntimeMiddleware {
 
             When dependent work must wait, use wait_async_results(task_ids=...) for a known group,
             or wait_async_results(wait_all=true) for the snapshot of current non-terminal tasks.
-            Both return results. With neither option, legacy inbox-any mode wakes on ANY inbox
-            message; it does NOT wait for every task. task_output(block=true) waits for one task.
+            Both return results. When a legacy inbox is configured, omitting both options wakes
+            on ANY inbox message. task_output(block=true) waits for one task.
             task_list shows tracked tasks; task_cancel cancels running work.
 
             Reconcile results before declaring success. COMPLETED describes execution, not goal

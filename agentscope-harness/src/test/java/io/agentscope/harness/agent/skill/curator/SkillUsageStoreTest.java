@@ -21,11 +21,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
+import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.skill.curator.SkillUsageRecord.State;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -38,6 +42,37 @@ class SkillUsageStoreTest {
     @BeforeEach
     void setUp() {
         store = new SkillUsageStore(new LocalFilesystem(workspace));
+    }
+
+    @Test
+    void remoteUsageRetriesAgainstTheCompetingReplicasUpdatedSidecar() {
+        AtomicReference<Runnable> beforeCas = new AtomicReference<>();
+        var backing =
+                new InMemoryStore() {
+                    @Override
+                    public boolean putIfVersion(
+                            List<String> ns, String key, Map<String, Object> value, long version) {
+                        Runnable competitor = beforeCas.getAndSet(null);
+                        if (competitor != null) competitor.run();
+                        return super.putIfVersion(ns, key, value, version);
+                    }
+                };
+        var spec = new RemoteFilesystemSpec(backing).remoteOnly();
+        var alice = RuntimeContext.builder().userId("alice").build();
+        var first =
+                SkillUsageStore.remoteWorkspace(spec.toFilesystem(null, "author", null))
+                        .forContext(alice);
+        var second =
+                SkillUsageStore.remoteWorkspace(spec.toFilesystem(null, "author", null))
+                        .forContext(alice);
+        beforeCas.set(() -> second.markAgentDraft("sibling", "s2"));
+        first.markAgentDraft("probe", "s1");
+        beforeCas.set(() -> second.bumpPatch("probe"));
+        first.bumpView("probe");
+        var record = second.get("probe").orElseThrow();
+        assertEquals(1, record.patchCount());
+        assertEquals(1, record.viewCount());
+        assertEquals("s2", first.get("sibling").orElseThrow().sourceSessionId());
     }
 
     @Test

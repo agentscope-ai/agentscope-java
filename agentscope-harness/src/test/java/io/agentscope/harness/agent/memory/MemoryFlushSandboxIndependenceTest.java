@@ -274,7 +274,8 @@ class MemoryFlushSandboxIndependenceTest {
         SandboxBackedFilesystem sandboxFs = new SandboxBackedFilesystem();
         io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory nsFactory =
                 rc -> java.util.List.of("user-42");
-        try (WorkspaceManager wsm = new WorkspaceManager(workspace, sandboxFs, null, nsFactory)) {
+        try (WorkspaceManager wsm =
+                WorkspaceManager.withNamespace(workspace, sandboxFs, nsFactory)) {
             io.agentscope.harness.agent.tool.MemorySaveTool saveTool =
                     new io.agentscope.harness.agent.tool.MemorySaveTool(wsm);
             saveTool.memorySave(RuntimeContext.empty(), "root-scoped fact");

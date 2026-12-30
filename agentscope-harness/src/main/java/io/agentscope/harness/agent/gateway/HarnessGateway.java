@@ -382,6 +382,10 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
     public String exposeSubagent(
             String agentId, String sessionId, Agent agent, OutboundAddress replyTo, String userId) {
         Objects.requireNonNull(agent, "agent");
+        if (agent instanceof HarnessAgent harness && harness.isRemoteOnly()) {
+            throw new IllegalArgumentException(
+                    "Remote-only subagents cannot be exposed through the Gateway");
+        }
         String subagentId = "sub-" + UUID.randomUUID().toString().substring(0, 8);
         exposedSessions.put(
                 subagentId,
@@ -507,13 +511,17 @@ public final class HarnessGateway implements Gateway, WakeupDispatcher.WakeupTar
                     record.agentId());
             return null;
         }
+        Agent agent = agentOpt.get();
+        if (agent instanceof HarnessAgent harness && harness.isRemoteOnly()) {
+            return null;
+        }
         ExposedSession rebuilt =
                 new ExposedSession(
                         record.subagentId(),
                         record.agentId(),
                         record.sessionId(),
                         record.userId(),
-                        agentOpt.get(),
+                        agent,
                         null);
         exposedSessions.putIfAbsent(subagentId, rebuilt);
         return exposedSessions.get(subagentId);

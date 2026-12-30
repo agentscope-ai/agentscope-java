@@ -101,7 +101,7 @@ public class WorkspaceAsyncToolRegistry implements AsyncToolRegistry {
                     if (!fs.exists(RC, dir)) {
                         return List.<AsyncToolRecord>of();
                     }
-                    LsResult ls = fs.ls(RC, dir);
+                    LsResult ls = listRecordsDirectory(dir);
                     if (!ls.isSuccess() || ls.entries() == null) {
                         return List.<AsyncToolRecord>of();
                     }
@@ -169,7 +169,7 @@ public class WorkspaceAsyncToolRegistry implements AsyncToolRegistry {
     }
 
     private String findRecordPath(String id) {
-        LsResult rootLs = fs.ls(RC, registryRoot);
+        LsResult rootLs = listRecordsDirectory(registryRoot);
         if (!rootLs.isSuccess() || rootLs.entries() == null) {
             return null;
         }
@@ -183,6 +183,17 @@ public class WorkspaceAsyncToolRegistry implements AsyncToolRegistry {
             }
         }
         return null;
+    }
+
+    private LsResult listRecordsDirectory(String dir) {
+        LsResult listing = fs.ls(RC, dir);
+        if (listing.truncated()) {
+            throw new IllegalStateException(
+                    "Async tool registry listing truncated for "
+                            + dir
+                            + (listing.error() == null ? "" : ": " + listing.error()));
+        }
+        return listing;
     }
 
     private String sessionDir(String sessionId) {

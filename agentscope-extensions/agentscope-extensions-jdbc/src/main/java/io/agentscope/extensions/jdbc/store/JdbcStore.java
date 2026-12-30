@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
 import io.agentscope.extensions.jdbc.dialect.table.StoreDialect;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
+import io.agentscope.harness.agent.filesystem.remote.store.JdbcStoreAddress;
 import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import java.sql.Connection;
@@ -29,9 +30,11 @@ import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,6 +47,9 @@ import org.slf4j.LoggerFactory;
  * logic (CAS, namespace encoding, hash-based change detection, pagination) is completely
  * database-agnostic.
  *
+ * <p>Supply a DataSource that lends independent connections. Each write owns its transaction
+ * and closes its lease before returning. Caller-managed transaction handles are unsupported.
+ *
  * @author shanhongyu
  */
 public class JdbcStore implements BaseStore {
@@ -54,6 +60,7 @@ public class JdbcStore implements BaseStore {
     private static final String NS_SEPARATOR = "";
 
     private final DataSource dataSource;
+    private final JdbcStoreAddress address;
     private final StoreDialect dialect;
     private final ObjectMapper objectMapper;
     private volatile Boolean pointReadsForBatch;
@@ -61,6 +68,7 @@ public class JdbcStore implements BaseStore {
     private JdbcStore(Builder b) {
         this.dataSource = b.dataSource;
         this.dialect = b.dialect;
+        this.address = new JdbcStoreAddress(dataSource, dialect.storeTableName());
         this.objectMapper = b.objectMapper != null ? b.objectMapper : new ObjectMapper();
     }
 
@@ -95,18 +103,103 @@ public class JdbcStore implements BaseStore {
 
     @Override
     public void put(List<String> namespace, String key, Map<String, Object> value) {
-        validateKey(key);
-        String json = serialize(value);
-        BoundSql boundSql =
-                dialect.storeUpsert(
-                        namespacePath(namespace), key, json, System.currentTimeMillis());
-        try (Connection c = dataSource.getConnection();
-                PreparedStatement ps = c.prepareStatement(boundSql.sql())) {
-            bindParams(ps, boundSql.params());
-            ps.executeUpdate();
+        BoundSql sql = upsert(namespacePath(namespace), key, value);
+        try {
+            executeUpdate(sql);
         } catch (SQLException e) {
             throw new IllegalStateException("JdbcStore put failed", e);
         }
+    }
+
+    private BoundSql upsert(String nsPath, String key, Map<String, Object> value) {
+        validateKey(key);
+        return dialect.storeUpsert(nsPath, key, serialize(value), System.currentTimeMillis());
+    }
+
+    private int executeUpdate(BoundSql sql) throws SQLException {
+        return write(false, c -> executeUpdate(c, sql));
+    }
+
+    private static int executeUpdate(Connection c, BoundSql sql) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(sql.sql())) {
+            bindParams(ps, sql.params());
+            return ps.executeUpdate();
+        }
+    }
+
+    @Override
+    public void putMany(List<String> namespace, Map<String, Map<String, Object>> values) {
+        if (values.size() < 2) {
+            BaseStore.super.putMany(namespace, values);
+            return;
+        }
+        String nsPath = namespacePath(namespace);
+        try {
+            write(
+                    true,
+                    c -> {
+                        putMany(c, nsPath, values);
+                        return null;
+                    });
+        } catch (SQLException e) {
+            throw new IllegalStateException("JdbcStore putMany failed", e);
+        }
+    }
+
+    private void putMany(Connection c, String nsPath, Map<String, Map<String, Object>> values)
+            throws SQLException {
+        for (var entry : values.entrySet()) {
+            executeUpdate(c, upsert(nsPath, entry.getKey(), entry.getValue()));
+        }
+    }
+
+    @Override
+    public boolean moveMany(
+            List<String> namespace,
+            Map<String, Map<String, Object>> targets,
+            List<String> obsoleteKeys) {
+        String nsPath = namespacePath(namespace);
+        try {
+            return write(
+                    true,
+                    c -> {
+                        putMany(c, nsPath, targets);
+                        for (String key : obsoleteKeys) {
+                            validateKey(key);
+                            executeUpdate(c, dialect.storeDelete(nsPath, key));
+                        }
+                        return containsExactKeys(c, nsPath, new ArrayList<>(targets.keySet()));
+                    },
+                    moved -> moved);
+        } catch (SQLException e) {
+            throw new IllegalStateException("JdbcStore move failed", e);
+        }
+    }
+
+    // Point reads echo the request key, even if the column collation matched another spelling.
+    private boolean containsExactKeys(Connection c, String nsPath, List<String> keys)
+            throws SQLException {
+        for (var batch : KeyBatches.of(keys)) {
+            var missing = new HashSet<>(batch);
+            var sql = dialect.storeSelectStoredKeys(nsPath, batch);
+            try (var ps = c.prepareStatement(sql.sql())) {
+                bindParams(ps, sql.params());
+                try (var rows = ps.executeQuery()) {
+                    while (rows.next()) {
+                        missing.remove(dialect.storeListedKey(rows));
+                    }
+                }
+            }
+            if (!missing.isEmpty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public void validateAddress(List<String> namespace, String key) {
+        address.validate(namespacePath(namespace), key);
     }
 
     @Override
@@ -127,10 +220,8 @@ public class JdbcStore implements BaseStore {
 
         if (expectedVersion == 0L) {
             BoundSql boundSql = dialect.storeInsert(nsPath, key, json, now);
-            try (Connection c = dataSource.getConnection();
-                    PreparedStatement ps = c.prepareStatement(boundSql.sql())) {
-                bindParams(ps, boundSql.params());
-                ps.executeUpdate();
+            try {
+                executeUpdate(boundSql);
                 return true;
             } catch (SQLIntegrityConstraintViolationException dup) {
                 return false;
@@ -143,10 +234,8 @@ public class JdbcStore implements BaseStore {
         }
 
         BoundSql boundSql = dialect.storeCasUpdate(json, now, nsPath, key, expectedVersion);
-        try (Connection c = dataSource.getConnection();
-                PreparedStatement ps = c.prepareStatement(boundSql.sql())) {
-            bindParams(ps, boundSql.params());
-            return ps.executeUpdate() == 1;
+        try {
+            return executeUpdate(boundSql) == 1;
         } catch (SQLException e) {
             throw new IllegalStateException("JdbcStore putIfVersion (update) failed", e);
         }
@@ -267,10 +356,8 @@ public class JdbcStore implements BaseStore {
     public void delete(List<String> namespace, String key) {
         validateKey(key);
         BoundSql boundSql = dialect.storeDelete(namespacePath(namespace), key);
-        try (Connection c = dataSource.getConnection();
-                PreparedStatement ps = c.prepareStatement(boundSql.sql())) {
-            bindParams(ps, boundSql.params());
-            ps.executeUpdate();
+        try {
+            executeUpdate(boundSql);
         } catch (SQLException e) {
             throw new IllegalStateException("JdbcStore delete failed", e);
         }
@@ -279,6 +366,49 @@ public class JdbcStore implements BaseStore {
     // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------
+
+    @FunctionalInterface
+    private interface SqlWrite<T> {
+        T execute(Connection c) throws SQLException;
+    }
+
+    private <T> T write(boolean multipleStatements, SqlWrite<T> operation) throws SQLException {
+        return write(multipleStatements, operation, result -> true);
+    }
+
+    private <T> T write(
+            boolean multipleStatements, SqlWrite<T> operation, Predicate<T> shouldCommit)
+            throws SQLException {
+        try (Connection c = dataSource.getConnection()) {
+            boolean autoCommit = c.getAutoCommit();
+            if (autoCommit && !multipleStatements) {
+                return operation.execute(c);
+            }
+            if (autoCommit) {
+                c.setAutoCommit(false);
+            }
+            T result;
+            try {
+                result = operation.execute(c);
+                if (shouldCommit.test(result)) {
+                    c.commit();
+                } else {
+                    c.rollback();
+                }
+            } catch (SQLException | RuntimeException | Error failure) {
+                try {
+                    c.rollback();
+                    // Switching back to auto-commit can commit an open transaction.
+                    if (autoCommit) c.setAutoCommit(true);
+                } catch (SQLException cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+                throw failure;
+            }
+            if (autoCommit) c.setAutoCommit(true);
+            return result;
+        }
+    }
 
     private static void bindParams(PreparedStatement ps, List<Object> params) throws SQLException {
         for (int i = 0; i < params.size(); i++) {
