@@ -305,6 +305,90 @@ class PermissionEngineTest {
         }
 
         @Test
+        @DisplayName("Tool ASK without a safety reason is preserved and bypass-immune")
+        void toolNonSafetyAskBypassImmune() {
+            // ExitPlanModeTool returns PermissionDecision.ask(...) with no decisionReason;
+            // dropping it here would let BYPASS (e.g. a spawned child that inherited a
+            // parent DENY rule) skip the mandatory human approval gate.
+            FakePermissionTool tool =
+                    new FakePermissionTool("plan_exit", false)
+                            .withPermissionDecision(
+                                    PermissionDecision.ask("Approve to continue in BUILD mode"));
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.BYPASS));
+
+            StepVerifier.create(engine.checkPermission(tool, Map.of()))
+                    .assertNext(
+                            decision -> {
+                                assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+                                assertEquals(
+                                        "Approve to continue in BUILD mode", decision.getMessage());
+                                assertNotNull(decision.getSuggestedRules());
+                                assertEquals(1, decision.getSuggestedRules().size());
+                            })
+                    .verifyComplete();
+        }
+
+        @Test
+        @DisplayName("Remembered allow rule suppresses a non-safety tool ASK")
+        void rememberedAllowSuppressesNonSafetyAsk() {
+            FakePermissionTool tool =
+                    new FakePermissionTool("ask", false)
+                            .withPermissionDecision(PermissionDecision.ask("ask: ask"));
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.DEFAULT));
+            engine.addRule(allowAll("ask"));
+
+            StepVerifier.create(engine.checkPermission(tool, Map.of()))
+                    .assertNext(
+                            decision ->
+                                    assertEquals(PermissionBehavior.ALLOW, decision.getBehavior()))
+                    .verifyComplete();
+        }
+
+        @Test
+        @DisplayName("Remembered allow rule does not suppress a safety tool ASK")
+        void rememberedAllowDoesNotSuppressSafetyAsk() {
+            PermissionDecision safetyAsk =
+                    PermissionDecision.builder()
+                            .behavior(PermissionBehavior.ASK)
+                            .message("safety check")
+                            .decisionReason("Safety: dangerous arguments detected")
+                            .build();
+            FakePermissionTool tool =
+                    new FakePermissionTool("custom", false).withPermissionDecision(safetyAsk);
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.DEFAULT));
+            engine.addRule(allowAll("custom"));
+
+            StepVerifier.create(engine.checkPermission(tool, Map.of()))
+                    .assertNext(
+                            decision ->
+                                    assertEquals(PermissionBehavior.ASK, decision.getBehavior()))
+                    .verifyComplete();
+        }
+
+        @Test
+        @DisplayName("Remembered allow rule does not suppress a mandatory-approval tool ASK")
+        void rememberedAllowDoesNotSuppressMandatoryAsk() {
+            // Mandatory per-call approval (e.g. plan_exit) is marked explicitly on the
+            // decision, not inferred from the wording of a reason: even a matching ALLOW
+            // rule must not turn it into ALLOW.
+            FakePermissionTool tool =
+                    new FakePermissionTool("plan_exit", false)
+                            .withPermissionDecision(
+                                    PermissionDecision.askMandatory(
+                                            "Approve to continue in BUILD mode"));
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.BYPASS));
+            engine.addRule(allowAll("plan_exit"));
+
+            StepVerifier.create(engine.checkPermission(tool, Map.of()))
+                    .assertNext(
+                            decision -> {
+                                assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+                                assertTrue(decision.isMandatoryApproval());
+                            })
+                    .verifyComplete();
+        }
+
+        @Test
         @DisplayName("Tool PASSTHROUGH falls through to allow rules / mode fallback")
         void toolPassthroughFallsThrough() {
             FakePermissionTool tool = new FakePermissionTool("custom", false);

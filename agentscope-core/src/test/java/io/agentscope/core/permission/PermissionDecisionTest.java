@@ -102,8 +102,34 @@ class PermissionDecisionTest {
         assertTrue(json.contains("\"behavior\":\"allow\""), json);
         assertTrue(json.contains("\"message\":\"ok\""), json);
         assertFalse(json.contains("decision_reason"), json);
+        assertFalse(json.contains("mandatory_approval"), json);
         assertFalse(json.contains("updated_input"), json);
         assertFalse(json.contains("suggested_rules"), json);
+    }
+
+    @Test
+    void jsonOmitsMandatoryApprovalForOrdinaryAsk() throws Exception {
+        String json = mapper.writeValueAsString(PermissionDecision.ask("confirm?"));
+        assertFalse(json.contains("mandatory_approval"), json);
+    }
+
+    @Test
+    void jsonDecodesOldPayloadWithoutMandatoryApproval() throws Exception {
+        PermissionDecision decoded =
+                mapper.readValue(
+                        "{\"behavior\":\"allow\",\"message\":\"ok\"}", PermissionDecision.class);
+        assertEquals(PermissionDecision.allow("ok"), decoded);
+        assertFalse(decoded.isMandatoryApproval());
+    }
+
+    @Test
+    void jsonRoundTripPreservesMandatoryApprovalTrue() throws Exception {
+        PermissionDecision original = PermissionDecision.askMandatory("leave plan mode?");
+        String json = mapper.writeValueAsString(original);
+        assertTrue(json.contains("\"mandatory_approval\":true"), json);
+        PermissionDecision decoded = mapper.readValue(json, PermissionDecision.class);
+        assertTrue(decoded.isMandatoryApproval());
+        assertEquals(original, decoded);
     }
 
     @Test

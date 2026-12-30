@@ -28,6 +28,7 @@ import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.permission.AdditionalWorkingDirectory;
 import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionDecision;
 import io.agentscope.core.permission.PermissionEngine;
 import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.permission.PermissionRule;
@@ -47,6 +48,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import reactor.core.publisher.Mono;
 
 class AgentSpawnToolPermissionTest {
 
@@ -127,6 +129,13 @@ class AgentSpawnToolPermissionTest {
                         .block()
                         .getBehavior(),
                 "the inherited parent rule must deny the blocked tool");
+        assertEquals(
+                PermissionBehavior.ASK,
+                engine.checkPermission(new AskProbeTool("plan_exit"), Map.of())
+                        .block()
+                        .getBehavior(),
+                "inheriting a parent DENY flips the child to BYPASS, but a tool-returned ASK"
+                        + " (e.g. ExitPlanModeTool's approval gate) must still be honoured");
     }
 
     @Test
@@ -389,8 +398,21 @@ class AgentSpawnToolPermissionTest {
                 .orElseThrow();
     }
 
-    private static final class ProbeTool extends ToolBase {
-        private ProbeTool(String name) {
+    /** Probe whose self-check always asks for human approval, like ExitPlanModeTool. */
+    private static final class AskProbeTool extends ProbeTool {
+        private AskProbeTool(String name) {
+            super(name);
+        }
+
+        @Override
+        public Mono<PermissionDecision> checkPermissions(
+                Map<String, Object> toolInput, PermissionContextState context) {
+            return Mono.just(PermissionDecision.ask("Approve to continue in BUILD mode"));
+        }
+    }
+
+    private static class ProbeTool extends ToolBase {
+        ProbeTool(String name) {
             super(
                     ToolBase.builder()
                             .name(name)

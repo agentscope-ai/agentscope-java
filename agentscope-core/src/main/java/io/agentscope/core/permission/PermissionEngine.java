@@ -165,12 +165,24 @@ public final class PermissionEngine {
                             if (toolDecision.getBehavior() == PermissionBehavior.ALLOW) {
                                 return Mono.just(toolDecision);
                             }
-                            if (toolDecision.getBehavior() == PermissionBehavior.ASK
-                                    && toolDecision.getDecisionReason() != null
-                                    && toolDecision
-                                            .getDecisionReason()
-                                            .toLowerCase(Locale.ROOT)
-                                            .contains("safety")) {
+                            if (toolDecision.getBehavior() == PermissionBehavior.ASK) {
+                                // A remembered allow rule suppresses an ordinary tool ASK
+                                // (the user already confirmed this call shape), but a
+                                // mandatory per-call approval (explicitly marked on the
+                                // decision, e.g. leaving plan mode) and a safety ASK stay
+                                // bypass-immune, and with no matching allow rule the ASK
+                                // is preserved even under BYPASS.
+                                boolean safetyAsk =
+                                        toolDecision.getDecisionReason() != null
+                                                && toolDecision
+                                                        .getDecisionReason()
+                                                        .toLowerCase(Locale.ROOT)
+                                                        .contains("safety");
+                                if (!toolDecision.isMandatoryApproval()
+                                        && !safetyAsk
+                                        && checkAllowRules(tool, input) != null) {
+                                    return continueAfterToolCheck(tool, input);
+                                }
                                 return Mono.just(
                                         toolDecision.withSuggestedRules(
                                                 tool.generateSuggestions(input)));
