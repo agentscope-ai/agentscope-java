@@ -270,6 +270,7 @@ Model model = ModelRegistry.resolve("openai:gpt-4.1-mini", context);
 | Anthropic | `AnthropicChatModel` | Claude 模型，支持 prompt 缓存与 thinking |
 | DashScope | `DashScopeChatModel` | Qwen 模型，多模态（视觉/音频/视频）、推理 |
 | Gemini | `GeminiChatModel` | Google Gemini 模型，支持多模态 |
+| Gemini Interactions | `GeminiInteractionsChatModel` | 无状态 Google Interactions API |
 | Ollama | `OllamaChatModel` | 本地 LLM 托管，凭证可选 |
 | xAI | `OpenAIChatModel`（通过 `XAIModelProvider`） | Grok 模型，OpenAI 兼容 Chat Completions REST |
 
