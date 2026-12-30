@@ -208,10 +208,16 @@ class ReActAgentEmptyResponseRetryTest {
         }
     }
 
-    @Test
-    void nativeStructuredOutputPreservesFinishOnlyFilterWithoutFallback() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void nativeStructuredOutputPreservesFilterWithoutFallback(boolean withThinking) {
         when(mockModel.supportsNativeStructuredOutput()).thenReturn(true);
-        ChatResponse frame = ChatResponse.builder().id("filtered").finishReason("SAFETY").build();
+        ChatResponse frame =
+                ChatResponse.builder()
+                        .id("filtered")
+                        .content(withThinking ? blankTextMsg().getContent() : List.of())
+                        .finishReason("SAFETY")
+                        .build();
         when(mockModel.stream(anyList(), any(), any())).thenReturn(Flux.just(frame));
         try (ReActAgent agent = buildAgent(2)) {
             Msg result =
@@ -224,7 +230,8 @@ class ReActAgentEmptyResponseRetryTest {
             assertNotNull(options.getValue().getResponseFormat());
             assertNotNull(result);
             assertEquals("filtered", result.getId());
-            assertTrue(result.getContent().isEmpty());
+            assertEquals(withThinking, result.hasContentBlocks(ThinkingBlock.class));
+            assertTrue(result.getTextContent().isBlank());
             assertEquals(
                     "content_filter",
                     result.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));

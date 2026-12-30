@@ -726,7 +726,7 @@ class ReasoningContextTest {
         context.processChunk(
                 ChatResponse.builder()
                         .id("msg-1")
-                        .content(List.of(TextBlock.builder().text("partial").build()))
+                        .content(List.of(ToolUseBlock.builder().id("cut").name("lookup").build()))
                         .finishReason("length")
                         .build());
         context.markInterrupted();
@@ -735,7 +735,8 @@ class ReasoningContextTest {
         assertNotNull(msg);
         assertEquals(FinishedReason.INTERRUPTED, context.getFinishedReason());
         assertEquals("interrupted", msg.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
-        assertFalse(msg.getMetadata().containsKey(MessageMetadataKeys.OUTPUT_LIMIT_REACHED));
+        assertEquals(Boolean.TRUE, msg.getMetadata().get(MessageMetadataKeys.OUTPUT_LIMIT_REACHED));
+        assertTrue(msg.getFirstContentBlock(ToolUseBlock.class).hasMalformedArguments());
 
         ReasoningContext filtered = new ReasoningContext("TestAgent");
         filtered.processChunk(

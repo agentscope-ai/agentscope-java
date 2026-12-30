@@ -53,6 +53,7 @@ import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.tool.Tool;
+import io.agentscope.core.tool.ToolEmitter;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.model.openai.OpenAIChatModel;
 import java.time.Duration;
@@ -554,6 +555,88 @@ class ChatCompletionsStreamingAdapterTest {
             assertEquals(gated ? List.of("replacement") : List.of("first", "second"), bodies);
             assertEquals(json.getMessage().getContent(), String.join("", bodies));
             assertEquals(json.getFinishReason(), chunks.get(chunks.size() - 1).getFinishReason());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"accept", "replace", "retry", "ungated", "ordinary"})
+        void directToolOutputRespectsFinalVerdict(String mode) {
+            Toolkit toolkit = new Toolkit();
+            toolkit.registerTool(
+                    new Object() {
+                        @Tool(description = "Direct answer", returnDirect = true)
+                        public ToolResultBlock direct(ToolEmitter emitter) {
+                            emitter.emit(ToolResultBlock.text("working"));
+                            return ToolResultBlock.text("candidate");
+                        }
+
+                        @Tool(description = "Ordinary lookup")
+                        public ToolResultBlock lookup(ToolEmitter emitter) {
+                            return direct(emitter);
+                        }
+                    });
+            String toolName = mode.equals("ordinary") ? "lookup" : "direct";
+            var round = new java.util.concurrent.atomic.AtomicInteger();
+            var model =
+                    modelReturning(
+                            () ->
+                                    Flux.just(
+                                            round.getAndIncrement() == 0
+                                                    ? response(
+                                                            ToolUseBlock.builder()
+                                                                    .name(toolName)
+                                                                    .id("tool")
+                                                                    .build())
+                                                    : text("revised")));
+            var builder = ReActAgent.builder().name("test").model(model).toolkit(toolkit);
+            Msg user = Msg.builder().role(MsgRole.USER).textContent("try").build();
+            if (!mode.equals("ungated"))
+                builder.middleware(
+                        new MiddlewareBase() {
+                            @Override
+                            public Mono<FinalAnswerDecision> onFinalAnswer(
+                                    RuntimeContext ctx, FinalAnswerInput input) {
+                                if (input.finishReason() == FinishReason.RETURN_DIRECT) {
+                                    if (mode.equals("replace"))
+                                        return Mono.just(
+                                                FinalAnswerDecision.accept(
+                                                        Msg.builder()
+                                                                .role(MsgRole.ASSISTANT)
+                                                                .textContent("replacement")
+                                                                .build()));
+                                    if (mode.equals("retry"))
+                                        return Mono.just(FinalAnswerDecision.retry(user));
+                                }
+                                return Mono.just(FinalAnswerDecision.accept());
+                            }
+                        });
+            try (var agent = builder.build()) {
+                var choices =
+                        adapter.stream(agent, List.of(user), "id", "model")
+                                .map(c -> c.getChoices().get(0))
+                                .collectList()
+                                .block(Duration.ofSeconds(10));
+                assertEquals("stop", choices.get(choices.size() - 1).getFinishReason());
+                assertEquals(
+                        toolName,
+                        choices.get(0).getDelta().getToolCalls().get(0).getFunction().getName());
+                assertEquals(
+                        switch (mode) {
+                            case "ordinary" ->
+                                    List.of(
+                                            "[Tool: lookup] working",
+                                            "[Tool: lookup] candidate",
+                                            "revised");
+                            case "replace" -> List.of("replacement");
+                            case "retry" -> List.of("revised");
+                            case "ungated" ->
+                                    List.of("[Tool: direct] working", "[Tool: direct] candidate");
+                            default -> List.of("candidate");
+                        },
+                        choices.stream()
+                                .map(c -> c.getDelta().getContent())
+                                .filter(java.util.Objects::nonNull)
+                                .toList());
+            }
         }
 
         @ParameterizedTest

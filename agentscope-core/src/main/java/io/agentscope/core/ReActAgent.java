@@ -780,7 +780,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
      * untouched.
      */
     private <T> Mono<T> saveStateAfterCallFailure(CallExecution scope, Throwable callFailure) {
-        if (ExceptionUtils.containsInterruptedException(callFailure)) {
+        if (callFailure instanceof InterruptedException) {
             return Mono.error(callFailure);
         }
         // A failed call ends its turn; a host pause is a suspension and keeps it.
@@ -2333,8 +2333,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
      *     metadata
      */
     private Msg wrapStructuredResult(Msg result, JsonSchema schema) {
-        // A finish-only frame is a terminal outcome, not a structured payload to parse.
-        if (result == null || CallExecution.isFinishOnly(result)) {
+        // A terminal provider outcome is not a structured payload to parse.
+        if (result == null || CallExecution.isProviderTerminal(result)) {
             return result;
         }
         String text = result.getTextContent();
@@ -3846,7 +3846,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         }));
                             })
                     .onErrorResume(
-                            error -> ExceptionUtils.containsInterruptedException(error),
+                            InterruptedException.class,
                             error -> {
                                 context.markInterrupted();
                                 Msg msg = context.buildFinalMessage();
@@ -3923,15 +3923,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 }
 
                                 // Check finish conditions
-                                boolean finishOnly = isFinishOnly(eventMsg);
-                                if (finishOnly || isFinished(eventMsg)) {
+                                boolean providerTerminal = isProviderTerminal(eventMsg);
+                                if (providerTerminal || isFinished(eventMsg)) {
                                     // Structured output still pending: force the model to call
                                     // generate_response. Retry up to 3 times, then give up to
                                     // avoid a deadlock loop when the model refuses to call it.
                                     // The final-answer gate only fires on the attempt that is
                                     // actually returned, so an accept is never undone by a
                                     // forced retry.
-                                    if (!finishOnly && soTool != null && !soCompleted) {
+                                    if (!providerTerminal && soTool != null && !soCompleted) {
                                         if (soForceToolChoiceCount < 3) {
                                             soForceToolChoiceCount++;
                                             log.debug(
@@ -3967,7 +3967,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         return Mono.empty();
                                     }
                                     IncompleteTaskSummary incompleteSummary =
-                                            finishOnly
+                                            providerTerminal
                                                     ? null
                                                     : incompleteTaskContinuationTarget(
                                                             eventMsg, iter);
@@ -4264,13 +4264,11 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             ModelCallBlockLifecycle blockLifecycle = new ModelCallBlockLifecycle(replyId);
 
             Flux<AgentEvent> modelEvents =
-                    Flux.defer(
-                                    () ->
-                                            RecordedModels.wrap(mci.model(), rc, "REASONING")
-                                                    .stream(
-                                                            mci.messages(),
-                                                            mci.tools(),
-                                                            mci.options()))
+                    RecordedModels.stream(
+                                    RecordedModels.wrap(mci.model(), rc, "REASONING"),
+                                    mci.messages(),
+                                    mci.tools(),
+                                    mci.options())
                             .transform(this::untilInterrupted)
                             .concatMap(
                                     chunk ->
@@ -4334,7 +4332,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
 
             return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents)
                     .onErrorResume(
-                            error -> ExceptionUtils.containsInterruptedException(error),
+                            InterruptedException.class,
                             error -> closeInterruptedModelCall(context, endEvents, error));
         }
 
@@ -5425,7 +5423,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     }
                 }
                 hookDispatcher
-                        .fireActingChunk(call, progress, toolkit)
+                        .fireActingChunk(call, progress, toolkit, withholdContent)
                         .contextWrite(ctx -> ctx.putAll(parentContext))
                         .subscribe();
             }
@@ -5757,7 +5755,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                     ToolResultMessageBuilder.buildToolResultMsg(updatedResult, toolUse, getName());
 
             return hookDispatcher
-                    .firePostActing(toolUse, updatedResult, toolkit, toolMsg)
+                    .firePostActing(
+                            toolUse,
+                            updatedResult,
+                            toolkit,
+                            toolMsg,
+                            returnDirect && finalAnswerGateEngine.active())
                     .doOnNext(
                             e -> {
                                 if (e.getToolResult() != updatedResult
@@ -6176,7 +6179,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
             ModelCallBlockLifecycle blockLifecycle = new ModelCallBlockLifecycle(replyId);
 
             Flux<AgentEvent> modelEvents =
-                    Flux.defer(() -> mci.model().stream(mci.messages(), mci.tools(), mci.options()))
+                    RecordedModels.stream(mci.model(), mci.messages(), mci.tools(), mci.options())
                             .transform(this::untilInterrupted)
                             .concatMap(
                                     chunk ->
@@ -6274,7 +6277,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 // elsewhere callers get the original error.
                 return Mono.error(nativeResponseFormat != null ? gateError : gateError.getCause());
             }
-            if (ExceptionUtils.containsInterruptedException(error)) {
+            if (error instanceof InterruptedException) {
                 return Mono.error(error);
             }
             log.error("Error generating summary", error);
@@ -6336,12 +6339,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                             && inlineResultIds.contains(toolCall.getId()));
         }
 
-        // A provider can explicitly end a call without producing any blocks. This is not a
-        // thinking-only reply that needs another reasoning round.
-        private static boolean isFinishOnly(Msg msg) {
-            return msg != null
-                    && msg.getContent().isEmpty()
-                    && msg.getMetadata().containsKey(MessageMetadataKeys.FINISHED_REASON);
+        // A provider filter is terminal even when it includes thinking or whitespace.
+        private static boolean isProviderTerminal(Msg msg) {
+            if (msg == null) return false;
+            Object reason = msg.getMetadata().get(MessageMetadataKeys.FINISHED_REASON);
+            return (msg.getContent().isEmpty() && reason != null)
+                    || "content_filter".equals(reason);
         }
 
         private record IncompleteTaskSummary(
@@ -6611,15 +6614,19 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                         Flux.defer(
                                 () -> {
                                     activeModel.set(callModel);
-                                    return RecordedModels.wrap(
-                                            callModel, callContext, purpose.name())
-                                            .stream(messages, tools, options);
+                                    return RecordedModels.stream(
+                                            RecordedModels.wrap(
+                                                    callModel, callContext, purpose.name()),
+                                            messages,
+                                            tools,
+                                            options);
                                 });
                 return primaryFlux.switchOnFirst(
                         (signal, flux) -> {
                             if (signal.isOnError()) {
                                 Throwable error = signal.getThrowable();
-                                if (error instanceof AgentExecutionHost.Paused
+                                if (error instanceof InterruptedException
+                                        || error instanceof AgentExecutionHost.Paused
                                         || JournalException.causedBy(error)
                                         || (invocation != null
                                                 && !invocation.beginFallback(
@@ -6643,9 +6650,12 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         error);
                                 notifyFailover(failoverListener, callModel, error);
                                 if (modelRequestPreparer == null) {
-                                    return RecordedModels.wrap(
-                                            fallbackModel, callContext, purpose.name())
-                                            .stream(messages, tools, options);
+                                    return RecordedModels.stream(
+                                            RecordedModels.wrap(
+                                                    fallbackModel, callContext, purpose.name()),
+                                            messages,
+                                            tools,
+                                            options);
                                 }
                                 RuntimeContext rc =
                                         callContext == null ? RuntimeContext.empty() : callContext;
@@ -6680,20 +6690,16 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                                         start.withMetadataEntry(
                                                                 "contextManifest", manifest);
                                                     events.accept(start);
-                                                    return Flux.defer(
-                                                                    () ->
-                                                                            RecordedModels.wrap(
-                                                                                    prepared
-                                                                                            .model(),
-                                                                                    rc,
-                                                                                    purpose.name())
-                                                                                    .stream(
-                                                                                            prepared
-                                                                                                    .messages(),
-                                                                                            prepared
-                                                                                                    .tools(),
-                                                                                            prepared
-                                                                                                    .options()))
+                                                    Model selected =
+                                                            RecordedModels.wrap(
+                                                                    prepared.model(),
+                                                                    rc,
+                                                                    purpose.name());
+                                                    return RecordedModels.stream(
+                                                                    selected,
+                                                                    prepared.messages(),
+                                                                    prepared.tools(),
+                                                                    prepared.options())
                                                             .doFinally(
                                                                     ignored ->
                                                                             events.accept(

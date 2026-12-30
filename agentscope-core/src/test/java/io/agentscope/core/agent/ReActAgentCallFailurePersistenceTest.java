@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -48,6 +50,100 @@ class ReActAgentCallFailurePersistenceTest {
 
     private static final RuntimeContext CONTEXT =
             RuntimeContext.builder().userId("u1").sessionId("session-1").build();
+
+    @Test
+    void wrappedInterruptFromStateSaveIsNotAnAgentInterruption() {
+        RuntimeException failure =
+                new IllegalStateException("write failed", new InterruptedException());
+        InMemoryAgentStateStore store =
+                new InMemoryAgentStateStore() {
+                    private boolean failed;
+
+                    @Override
+                    public long saveIfVersion(
+                            String userId,
+                            String sessionId,
+                            String key,
+                            State value,
+                            long expectedVersion) {
+                        if (!failed) {
+                            failed = true;
+                            throw failure;
+                        }
+                        return super.saveIfVersion(userId, sessionId, key, value, expectedVersion);
+                    }
+                };
+        try (ReActAgent agent = agent(new CapturingModel(), store)) {
+            assertSame(
+                    failure,
+                    assertThrows(
+                            RuntimeException.class,
+                            () -> agent.call(List.of(userMsg("try")), CONTEXT).block()));
+        }
+    }
+
+    @Test
+    void wrappedInterruptFromHostIsNotAnAgentInterruption() {
+        RuntimeException failure =
+                new IllegalStateException("host failed", new InterruptedException());
+        AgentExecutionHost host =
+                (ctx, result, continuation) -> reactor.core.publisher.Mono.error(failure);
+        RuntimeContext context =
+                RuntimeContext.builder(CONTEXT).put(AgentExecutionHost.class, host).build();
+        try (ReActAgent agent = agent(new CapturingModel(), new InMemoryAgentStateStore())) {
+            assertSame(
+                    failure,
+                    assertThrows(
+                            RuntimeException.class,
+                            () -> agent.call(List.of(userMsg("try")), context).block()));
+        }
+    }
+
+    @Test
+    void interruptedProviderPreservesLengthAndMalformedCallInState() {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        ReActAgent agent =
+                agent(
+                        new ChatModelBase() {
+                            @Override
+                            public String getModelName() {
+                                return "interrupted";
+                            }
+
+                            @Override
+                            protected Flux<ChatResponse> doStream(
+                                    List<Msg> messages,
+                                    List<ToolSchema> tools,
+                                    GenerateOptions options) {
+                                return Flux.just(
+                                                ChatResponse.builder()
+                                                        .finishReason("length")
+                                                        .content(
+                                                                List.of(
+                                                                        ToolUseBlock.builder()
+                                                                                .name("cut")
+                                                                                .id("partial")
+                                                                                .build()))
+                                                        .build())
+                                        .concatWith(
+                                                Flux.error(
+                                                        new RuntimeException(
+                                                                "provider stopped",
+                                                                new InterruptedException())));
+                            }
+                        },
+                        store);
+        Msg result = agent.call(List.of(userMsg("try")), CONTEXT).block();
+        assertEquals(GenerateReason.INTERRUPTED, result.getGenerateReason());
+        Msg partial =
+                agent.getAgentState("u1", "session-1").getContext().stream()
+                        .filter(m -> m.hasContentBlocks(ToolUseBlock.class))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals("interrupted", partial.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
+        assertEquals(true, partial.getMetadata().get(MessageMetadataKeys.OUTPUT_LIMIT_REACHED));
+        assertTrue(partial.getFirstContentBlock(ToolUseBlock.class).hasMalformedArguments());
+    }
 
     @Test
     @DisplayName("failed model stream persists the user input but not incomplete model output")

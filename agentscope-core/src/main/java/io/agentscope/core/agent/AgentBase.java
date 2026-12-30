@@ -30,7 +30,6 @@ import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.shutdown.GracefulShutdownManager;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.tracing.TracerRegistry;
-import io.agentscope.core.util.ExceptionUtils;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -744,7 +743,7 @@ public abstract class AgentBase implements Agent {
                                 .generateReason(GenerateReason.HOST_PAUSED)
                                 .build());
             }
-            if (ExceptionUtils.containsInterruptedException(error)) {
+            if (error instanceof InterruptedException) {
                 return handleInterrupt(control.interruption().toContext(), originalArgs);
             }
             return notifyError(error).then(Mono.error(error));

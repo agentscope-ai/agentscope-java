@@ -187,7 +187,8 @@ public class ReasoningContext {
 
         // Add all tool calls, placing server tool results right after their calls
         FinishedReason reason = getFinishedReason();
-        boolean outputLimitReached = reason == FinishedReason.LENGTH;
+        boolean outputLimitReached =
+                FinishReasons.indicatesOutputLimit(finishReason, responseMetadata);
         List<ToolUseBlock> toolCalls = toolCallsAcc.buildAllToolCalls(outputLimitReached);
         blocks.addAll(serverToolResults.placeAfterToolCalls(toolCalls));
 

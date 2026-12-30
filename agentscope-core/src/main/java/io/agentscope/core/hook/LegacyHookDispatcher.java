@@ -16,6 +16,7 @@
 package io.agentscope.core.hook;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.StreamingHook;
 import io.agentscope.core.agent.accumulator.ReasoningContext;
 import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.MessageMetadataKeys;
@@ -52,8 +53,13 @@ public final class LegacyHookDispatcher {
     // ==================== Generic dispatch ====================
 
     public <T extends HookEvent> Mono<T> fire(T event) {
+        return fire(event, false);
+    }
+
+    private <T extends HookEvent> Mono<T> fire(T event, boolean withholdFromStream) {
         Mono<T> result = Mono.just(event);
         for (Hook hook : agent.getSortedHooks()) {
+            if (withholdFromStream && hook instanceof StreamingHook) continue;
             result = result.flatMap(hook::onEvent);
         }
         return result;
@@ -137,13 +143,30 @@ public final class LegacyHookDispatcher {
 
     public Mono<PostActingEvent> firePostActing(
             ToolUseBlock toolUse, ToolResultBlock result, Toolkit toolkit, Msg toolMsg) {
+        return firePostActing(toolUse, result, toolkit, toolMsg, false);
+    }
+
+    public Mono<PostActingEvent> firePostActing(
+            ToolUseBlock toolUse,
+            ToolResultBlock result,
+            Toolkit toolkit,
+            Msg toolMsg,
+            boolean withholdFromStream) {
         PostActingEvent event = new PostActingEvent(agent, toolkit, toolUse, result);
         event.setToolResultMsg(toolMsg);
-        return fire(event);
+        return fire(event, withholdFromStream);
     }
 
     public Mono<Void> fireActingChunk(
             ToolUseBlock toolUse, ToolResultBlock chunk, Toolkit toolkit) {
+        return fireActingChunk(toolUse, chunk, toolkit, false);
+    }
+
+    public Mono<Void> fireActingChunk(
+            ToolUseBlock toolUse,
+            ToolResultBlock chunk,
+            Toolkit toolkit,
+            boolean withholdFromStream) {
         if (!hasHooks()) {
             return Mono.empty();
         }
@@ -154,6 +177,7 @@ public final class LegacyHookDispatcher {
                         toolUse,
                         chunk.withIdAndName(toolUse.getId(), toolUse.getName()));
         return Flux.fromIterable(agent.getSortedHooks())
+                .filter(hook -> !(withholdFromStream && hook instanceof StreamingHook))
                 .flatMap(hook -> hook.onEvent(event))
                 .then();
     }

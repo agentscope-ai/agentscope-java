@@ -26,6 +26,7 @@ import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ModelRequestObserver;
 import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.util.ExceptionUtils;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +41,20 @@ public final class RecordedModels {
     private RecordedModels() {}
 
     public interface ManagedModel extends Model {}
+
+    /** Normalize provider-wrapped interrupts before recording, host callbacks, or middleware. */
+    public static Flux<ChatResponse> stream(
+            Model model, List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+        Flux<ChatResponse> responses = Flux.defer(() -> model.stream(messages, tools, options));
+        if (model instanceof ManagedModel) return responses;
+        return responses.onErrorMap(
+                error -> {
+                    if (error instanceof InterruptedException
+                            || JournalException.causedBy(error)
+                            || !ExceptionUtils.containsInterruptedException(error)) return error;
+                    return new InterruptedException("Model stream interrupted").initCause(error);
+                });
+    }
 
     public static Model wrap(Model model, RuntimeContext context, String purpose) {
         if (model instanceof ManagedModel || InvocationRecorder.from(context) == null) return model;
@@ -139,7 +154,8 @@ public final class RecordedModels {
                             responses =
                                     Flux.defer(
                                             () ->
-                                                    delegate.stream(
+                                                    RecordedModels.stream(
+                                                            delegate,
                                                             messages,
                                                             tools,
                                                             host == null
