@@ -116,6 +116,8 @@ ReActAgent agent =
 - `chat <model>` —— 包裹每次模型 API 调用
 - `execute_tool <name>` —— 包裹一次 acting 步骤。一步内有多个工具调用时，span 名称包含首个工具名和其余调用的数量。
 
+当 `RuntimeContext.getSessionId()` 非空且不全为空白字符时，Agent、模型和工具的 span 都会将它记录为 `gen_ai.conversation.id`。请选用适合发送到追踪后端的会话标识。缺少会话标识或值为空白时，span 不包含这个属性。
+
 使用默认的 no-op provider 时，追踪 hook 仍会运行，Agent 照常执行。需要采集 span 时，请配置 SDK 和 exporter。
 
 默认情况下，`OtelTracingMiddleware` 从进程级 `GlobalOpenTelemetry` 实例读取配置。无参构造函数在 hook 执行时才惰性查找该实例，因此可以在注册全局 SDK 之前构造 middleware。应用如果自行导出 span，除了 AgentScope 之外还需要引入 OpenTelemetry SDK 和 OTLP exporter。使用 OpenTelemetry BOM 保持二者版本一致（下列版本与 AgentScope 当前使用的版本一致）：

@@ -181,6 +181,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                             (long) input.msgs().size())
                                     .startSpan();
 
+                    setConversationId(span, ctx);
                     Context otelCtx = span.storeInContext(parentContext);
                     AtomicReference<Boolean> ended = new AtomicReference<>(false);
 
@@ -254,6 +255,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                                     : 0L)
                                     .startSpan();
 
+                    setConversationId(span, ctx);
                     Context otelCtx = span.storeInContext(parentContext);
                     AtomicReference<Boolean> ended = new AtomicReference<>(false);
 
@@ -326,6 +328,7 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                                                     : 0L)
                                     .startSpan();
 
+                    setConversationId(span, ctx);
                     Context otelCtx = span.storeInContext(parentContext);
                     AtomicReference<Boolean> ended = new AtomicReference<>(false);
                     Set<String> callIds = ConcurrentHashMap.newKeySet();
@@ -372,6 +375,15 @@ public class OtelTracingMiddleware implements MiddlewareBase {
     // ------------------------------------------------------------------
     // helpers
     // ------------------------------------------------------------------
+
+    private static void setConversationId(Span span, RuntimeContext context) {
+        if (span.isRecording() && context != null) {
+            String sessionId = context.getSessionId();
+            if (sessionId != null && !sessionId.isBlank()) {
+                span.setAttribute("gen_ai.conversation.id", sessionId);
+            }
+        }
+    }
 
     // Reads OTel Context from Reactor ContextView first; falls back to ThreadLocal
     // Context.current()
