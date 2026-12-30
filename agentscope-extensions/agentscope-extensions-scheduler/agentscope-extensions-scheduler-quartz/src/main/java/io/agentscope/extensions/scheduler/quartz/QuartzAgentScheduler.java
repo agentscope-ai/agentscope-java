@@ -220,8 +220,17 @@ public class QuartzAgentScheduler implements AgentScheduler {
         synchronized (scheduler) {
             QuartzScheduleAgentTask existing = tasks.get(jobName);
             if (existing != null) {
-                logger.warn("Task '{}' is already scheduled, returning existing task", jobName);
-                return existing;
+                try {
+                    if (isManualTask(existing)
+                            || existing.matchesJob(scheduler.getJobDetail(existing.getJobKey()))) {
+                        logger.warn(
+                                "Task '{}' is already scheduled, returning existing task", jobName);
+                        return existing;
+                    }
+                } catch (SchedulerException e) {
+                    throw new RuntimeException("Failed to check registration: " + jobName, e);
+                }
+                tasks.remove(jobName, existing);
             }
             return registerTask(jobName, runtimeConfig, scheduleConfig, input);
         }
@@ -353,14 +362,24 @@ public class QuartzAgentScheduler implements AgentScheduler {
             return false;
         }
         synchronized (scheduler) {
-            return cancelRegistration(name);
+            return cancelRegistration(name, null);
         }
     }
 
-    private boolean cancelRegistration(String name) {
+    void cancelTask(QuartzScheduleAgentTask task) {
+        synchronized (scheduler) {
+            cancelRegistration(task.getName(), task);
+        }
+    }
+
+    private boolean cancelRegistration(String name, QuartzScheduleAgentTask expected) {
         JobKey jobKey = new JobKey(name, "agentscope-quartz");
         try {
             JobDetail current = scheduler.getJobDetail(jobKey);
+            if (expected != null && !expected.matchesJob(current)) {
+                // A local manual registration can coexist with another controller's Quartz job.
+                return isManualTask(expected) && tasks.remove(name, expected);
+            }
             boolean deleted = current != null && scheduler.deleteJob(jobKey);
             QuartzScheduleAgentTask removed = tasks.remove(name);
             if (!deleted) {
@@ -399,12 +418,10 @@ public class QuartzAgentScheduler implements AgentScheduler {
             return null;
         }
         QuartzScheduleAgentTask task = tasks.get(name);
-        if (task != null) {
+        if (isManualTask(task)) {
             return task.isRegistered() ? task : null;
         }
-        // If it is not in the local cache,
-        // try to load the task information from the Quartz scheduler (this may happen in cluster
-        // mode)
+        // A different controller may have deleted or replaced even a locally cached job.
         return loadTaskFromQuartz(name);
     }
 
@@ -689,17 +706,13 @@ public class QuartzAgentScheduler implements AgentScheduler {
         }
         // Another wrapper may see the stored job while its local owner is still registering it.
         String ownerId = jobDetail.getJobDataMap().getString("schedulerId");
-        QuartzAgentScheduler owner =
-                ownerId == null ? null : QuartzAgentSchedulerRegistry.get(ownerId);
-        QuartzScheduleAgentTask local = owner == null ? null : owner.getLocalTask(name);
-        if (local != null
-                && local.getId().equals(jobDetail.getJobDataMap().getString("registrationId"))) {
-            if (!local.isRegistered()) {
-                return null;
-            }
-            if (owner == this) {
-                return local;
-            }
+        QuartzScheduleAgentTask local = tasks.get(name);
+        if ((local == null || !local.matchesJob(jobDetail)) && ownerId != null) {
+            QuartzAgentScheduler owner = QuartzAgentSchedulerRegistry.get(ownerId);
+            local = owner == null ? null : owner.getLocalTask(name);
+        }
+        if (local != null && local.matchesJob(jobDetail)) {
+            return local.isRegistered() ? local : null;
         }
         try {
             ScheduleConfig scheduleConfig = null;
@@ -753,7 +766,8 @@ public class QuartzAgentScheduler implements AgentScheduler {
                     scheduleConfig,
                     this,
                     jobKey,
-                    jobDetail.getJobDataMap().getString("fixedDelayTriggerGroup"));
+                    jobDetail.getJobDataMap().getString("fixedDelayTriggerGroup"),
+                    jobDetail.getJobDataMap());
 
         } catch (SchedulerException e) {
             logger.error("Failed to load task '{}' from Quartz", name, e);

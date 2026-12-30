@@ -210,6 +210,11 @@ public class BaseScheduleAgentTask implements ScheduleAgentTask<Msg> {
     @Override
     public void cancel() {
         cancelled.set(true);
+        cancelSchedule();
+    }
+
+    /** Remove this registration from its scheduler. */
+    protected void cancelSchedule() {
         scheduler.cancel(getName());
     }
 

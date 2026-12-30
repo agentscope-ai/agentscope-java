@@ -20,6 +20,8 @@ import io.agentscope.extensions.scheduler.BaseScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
 import java.util.Objects;
+import org.quartz.JobDataMap;
+import org.quartz.JobDetail;
 import org.quartz.JobKey;
 import reactor.core.publisher.Mono;
 
@@ -31,6 +33,8 @@ import reactor.core.publisher.Mono;
 class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     private final JobKey jobKey;
+    private final QuartzAgentScheduler scheduler;
+    private final String registrationId;
     private final String fixedDelayTriggerGroup;
     private volatile boolean registered;
 
@@ -49,7 +53,20 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
             QuartzAgentScheduler scheduler,
             JobKey jobKey,
             String fixedDelayTriggerGroup) {
+        this(agentConfig, scheduleConfig, scheduler, jobKey, fixedDelayTriggerGroup, null);
+    }
+
+    QuartzScheduleAgentTask(
+            RuntimeAgentConfig agentConfig,
+            ScheduleConfig scheduleConfig,
+            QuartzAgentScheduler scheduler,
+            JobKey jobKey,
+            String fixedDelayTriggerGroup,
+            JobDataMap storedData) {
         super(agentConfig, scheduleConfig, scheduler);
+        this.scheduler = scheduler;
+        this.registrationId =
+                storedData == null ? super.getId() : storedData.getString("registrationId");
         this.jobKey = jobKey;
         this.fixedDelayTriggerGroup = fixedDelayTriggerGroup;
     }
@@ -65,6 +82,22 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     boolean matchesRegistration(String triggerGroup) {
         return Objects.equals(fixedDelayTriggerGroup, triggerGroup);
+    }
+
+    @Override
+    public String getId() {
+        return registrationId != null ? registrationId : super.getId();
+    }
+
+    boolean matchesJob(JobDetail detail) {
+        return detail != null
+                && Objects.equals(
+                        registrationId, detail.getJobDataMap().getString("registrationId"));
+    }
+
+    @Override
+    protected void cancelSchedule() {
+        scheduler.cancelTask(this);
     }
 
     void markRegistered() {

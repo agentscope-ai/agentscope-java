@@ -343,6 +343,7 @@ class QuartzFixedDelayIntegrationTest {
                         .build();
         try {
             assertTrue(controller.cancel(TASK));
+            assertNull(scheduler.getScheduledAgent(TASK));
             var runs = new AtomicInteger();
             var replacement =
                     controller.schedule(
@@ -352,7 +353,8 @@ class QuartzFixedDelayIntegrationTest {
                                     : ScheduleConfig.builder().fixedRate(DELAY_MS).build());
             var key = quartz.getTriggersOfJob(oldTask.getJobKey()).get(0).getKey();
             assertNotEquals(oldKey.getGroup(), key.getGroup());
-            assertSame(oldTask, scheduler.getScheduledAgent(TASK));
+            assertEquals(replacement.getId(), scheduler.getScheduledAgent(TASK).getId());
+            assertEquals(List.of(replacement), scheduler.getAllScheduleAgentTasks());
             assertEquals(TriggerState.NORMAL, scheduler.getStatus(TASK));
             assertTrue(scheduler.pause(TASK));
             assertEquals(TriggerState.PAUSED, quartz.getTriggerState(key));
@@ -361,7 +363,7 @@ class QuartzFixedDelayIntegrationTest {
             assertEquals(TriggerState.NORMAL, quartz.getTriggerState(key));
             assertEquals(TriggerState.NORMAL, scheduler.getStatus(TASK));
             assertFalse(quartz.getPausedTriggerGroups().contains(oldKey.getGroup()));
-            assertSame(oldTask, scheduler.getScheduledAgent(TASK));
+            assertEquals(replacement.getId(), scheduler.getScheduledAgent(TASK).getId());
             assertSame(replacement, controller.getScheduledAgent(TASK));
             scheduler.rescheduleNextFixedDelay(oldTask, oldKey, DELAY_MS);
             assertEquals(
@@ -369,6 +371,8 @@ class QuartzFixedDelayIntegrationTest {
                     quartz.getTriggersOfJob(oldTask.getJobKey()).stream()
                             .map(trigger -> trigger.getKey())
                             .toList());
+            oldTask.cancel();
+            assertTrue(quartz.checkExists(key));
             quartz.start();
             var first = nextOutcome();
             assertEquals(key, first.trigger());
@@ -397,16 +401,66 @@ class QuartzFixedDelayIntegrationTest {
                         .build();
         try {
             assertTrue(controller.cancel(TASK));
-            assertFalse(scheduler.cancel(TASK));
             var replacement = scheduleFixedDelay(new StubModelConfig(), "replacement");
             assertNotSame(oldTask, replacement);
             assertTrue(quartz.checkExists(replacement.getJobKey()));
+            assertEquals(
+                    replacement.getId(),
+                    quartz.getJobDetail(replacement.getJobKey())
+                            .getJobDataMap()
+                            .getString("registrationId"));
             quartz.start();
             assertNull(nextOutcome().error());
         } finally {
             scheduler.cancel(TASK);
             controller.shutdown(false);
         }
+    }
+
+    @Test
+    void cancellingLocalManualHandlePreservesOtherControllersScheduledJob() throws Exception {
+        var manual =
+                scheduler.schedule(
+                        config(new StubModelConfig(), "manual"), ScheduleConfig.builder().build());
+        var controller = newController(quartz);
+        try {
+            var scheduled =
+                    controller.schedule(
+                            config(new StubModelConfig(), "scheduled"),
+                            ScheduleConfig.builder().fixedRate(DELAY_MS).build());
+            var key = JobKey.jobKey(TASK, "agentscope-quartz");
+            var trigger = quartz.getTriggersOfJob(key).get(0).getKey();
+
+            manual.cancel();
+            assertNull(scheduler.getLocalTask(TASK));
+            assertTrue(quartz.checkExists(trigger));
+            assertEquals(scheduled.getId(), scheduler.getScheduledAgent(TASK).getId());
+
+            assertTrue(scheduler.cancel(TASK));
+            assertFalse(quartz.checkExists(key));
+        } finally {
+            controller.shutdown(false);
+        }
+    }
+
+    @Test
+    void restoredHandleCancelsOnlyItsStoredRegistration() throws Exception {
+        var key = JobKey.jobKey(TASK, "agentscope-quartz");
+        quartz.addJob(
+                JobBuilder.newJob(AgentQuartzJob.class)
+                        .withIdentity(key)
+                        .storeDurably()
+                        .usingJobData("registrationId", "persisted")
+                        .build(),
+                false);
+        var restored = scheduler.getScheduledAgent(TASK);
+        assertEquals("persisted", restored.getId());
+        restored.cancel();
+        assertFalse(quartz.checkExists(key));
+
+        var replacement = scheduleFixedDelay(new StubModelConfig(), "replacement");
+        restored.cancel();
+        assertSame(replacement, scheduler.getScheduledAgent(TASK));
     }
 
     @Test
