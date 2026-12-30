@@ -15,6 +15,28 @@ The `agentscope-extensions-*` repository ships the following ready-to-use implem
 
 > Nacos also provides an `AgentSkillRepository` implementation: see [Nacos](/dev/en/integration/infrastructure/nacos).
 
+## Public Registry Discovery (ClawHub)
+
+To browse, search, and download community skills from the public ClawHub catalog (`https://clawhub.ai`), add `agentscope-extensions-hub` and use `ClawSkillHub` together with `SkillArchiveInstaller`:
+
+```java
+ClawSkillHub hub = ClawSkillHub.builder()
+    .apiToken(System.getenv("CLAWHUB_API_TOKEN")) // optional Bearer clh_... token
+    .build();
+
+SkillHub.Page page = hub.listSkills("git", null, 20).block();
+SkillArchiveInstaller installer = new SkillArchiveInstaller();
+Path skillsDir = Paths.get("workspace-skills");
+
+hub.download("alice/git-helper")
+    .flatMap(archive -> installer.installToDirectory(archive, skillsDir, true))
+    .block();
+
+AgentSkillRepository repo = new FileSystemSkillRepository(skillsDir, false, "clawhub");
+```
+
+`listSkills` supports cursor pagination (`cursor` when `q` is omitted) and relevance search (`q`). `download` streams ZIP archives in 64 KiB chunks with automatic `Retry-After` rate-limit backoff, and `SkillArchiveInstaller` unpacks them into a `FileSystemSkillRepository` directory (ready for Harness `MarketplaceStager`) or directly into any writable `AgentSkillRepository`.
+
 ## Wiring
 
 ```java

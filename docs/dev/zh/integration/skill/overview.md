@@ -15,6 +15,28 @@ en_link: /dev/en/integration/skill/overview
 
 > Nacos 也提供了一个 `AgentSkillRepository` 实现：见 [Nacos](/dev/zh/integration/infrastructure/nacos)。
 
+## 公共技能市场发现（ClawHub）
+
+如需从 ClawHub 公共技能目录（`https://clawhub.ai`）浏览、搜索并下载社区技能，可引入 `agentscope-extensions-hub`，配合使用 `ClawSkillHub` 与 `SkillArchiveInstaller`：
+
+```java
+ClawSkillHub hub = ClawSkillHub.builder()
+    .apiToken(System.getenv("CLAWHUB_API_TOKEN")) // 可选 Bearer clh_... 令牌
+    .build();
+
+SkillHub.Page page = hub.listSkills("git", null, 20).block();
+SkillArchiveInstaller installer = new SkillArchiveInstaller();
+Path skillsDir = Paths.get("workspace-skills");
+
+hub.download("alice/git-helper")
+    .flatMap(archive -> installer.installToDirectory(archive, skillsDir, true))
+    .block();
+
+AgentSkillRepository repo = new FileSystemSkillRepository(skillsDir, false, "clawhub");
+```
+
+`listSkills` 支持游标分页（未传 `q` 时使用 `cursor`）与按相关度搜索（传入 `q`）。`download` 按 64 KiB 分块流式传输 ZIP 归档并支持 `Retry-After` 限流退避，`SkillArchiveInstaller` 可将归档安全解包到 `FileSystemSkillRepository` 目录（供 Harness `MarketplaceStager` 直接物化）或写入任意可写的 `AgentSkillRepository`。
+
 ## 接入方式
 
 ```java
