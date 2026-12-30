@@ -614,6 +614,11 @@ final class NotifyingSessionBackend implements SessionBackend {
     }
 
     @Override
+    public boolean supportsJournalPrefixReuse() {
+        return delegate.supportsJournalPrefixReuse();
+    }
+
+    @Override
     public List<JsonNode> replayJournal(Lease lease, JournalHead head, long after, int limit) {
         return delegate.replayJournal(lease, head, after, limit);
     }

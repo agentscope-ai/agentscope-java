@@ -49,6 +49,8 @@ A replacement instance needs the same persistent backend and a compatible Agent 
 3. **Rebuild working state.** `JournalProjection` restores `AgentState` and the execution position from the latest baseline and checks recorded tool activity. If an `action/end` exists for a call still pending in context, the projection can supply the missing valid result. Uncertain outcomes require verification.
 4. **Supply outstanding input.** The adapter checks `input/applied`, pending interactions, and committed answers so that it does not inject the same request twice. When another Agent invocation is needed, the factory creates a fresh instance for a new Run on the same Thread and Turn.
 
+When the same runtime resumes a Turn after several approvals, the AgentScope adapter can reuse validated journal entries and their message and tool state. Each resume still checks ownership, pending inputs and tool results. The built-in transactional backend supports this optimization. Custom backends should enable `SessionBackend.supportsJournalPrefixReuse()` only if committed entries are immutable within a branch and replay needs no separate authorization. After eviction, restart or handoff to a new runtime, recovery reads the claimed range from storage.
+
 Suppose a checkpoint contains tool call `C1`. The journal later records its success, and the process exits before the next snapshot. The model can still receive that result. If the journal stops at `tool/dispatch`, only dispatch is known. Follow the [tool recovery rules](/dev/en/docs/durable/internals/tool-recovery) to establish the outcome.
 
 ## Why there are several positions

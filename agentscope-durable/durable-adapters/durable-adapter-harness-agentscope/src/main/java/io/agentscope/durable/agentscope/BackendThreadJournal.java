@@ -87,7 +87,7 @@ final class BackendThreadJournal implements ThreadJournal {
     private final Object presentation = new Object();
     private final AgentScopeMessageEvents previews;
     private final boolean thinkingPreviews;
-    private final AgentScopeToolEvents toolPreviews = new AgentScopeToolEvents();
+    private final AgentScopeToolEvents toolPreviews;
     private long previewSequence;
     private final boolean saveThinking;
     private volatile String completedRemoteStep;
@@ -115,7 +115,16 @@ final class BackendThreadJournal implements ThreadJournal {
     private final long recoveryPosition;
     private SessionResources.Version workspaceVersion;
     private AgentScopeMessageEvents messages;
-    private AgentScopeToolEvents toolEvents = new AgentScopeToolEvents();
+    private AgentScopeToolEvents toolEvents;
+
+    // The nodes are private, detached on admission and never mutated. Each invocation gets
+    // its own event array and mutable projections, including independent live previews.
+    private record ReplayPrefix(
+            boolean saveThinking,
+            List<JsonNode> entries,
+            AgentScopeMessageEvents messages,
+            AgentScopeToolEvents tools,
+            long estimatedBytes) {}
 
     BackendThreadJournal(HarnessContext context, Map<String, String> executors) {
         this(context, executors, Map.of(), AgentScopeAdapter.ThinkingPolicy.DISABLED);
@@ -140,8 +149,6 @@ final class BackendThreadJournal implements ThreadJournal {
         this.replay = replay;
         thinkingPreviews = thinking.preview();
         saveThinking = thinking.save();
-        previews = new AgentScopeMessageEvents(thinking.save());
-        messages = new AgentScopeMessageEvents(thinking.save());
         this.bindings = bindings;
         DurableEventSchemas.ensureRegistered();
         this.context = context;
@@ -177,7 +184,23 @@ final class BackendThreadJournal implements ThreadJournal {
                         ? commitId.substring("native:".length())
                         : checkpoint.path("lastCommit").asText(null));
         recoveryPosition = persistedHead.replayAfter();
-        long position = recoveryPosition;
+        var prefix =
+                context.replayPrefix(ReplayPrefix.class)
+                        .filter(p -> p.saveThinking() == saveThinking)
+                        .orElse(null);
+        var history = cached.withArray("events");
+        long estimatedBytes = 0;
+        if (prefix == null) {
+            messages = new AgentScopeMessageEvents(saveThinking);
+            toolEvents = new AgentScopeToolEvents();
+        } else {
+            history.addAll(prefix.entries());
+            messages = new AgentScopeMessageEvents(prefix.messages());
+            toolEvents = new AgentScopeToolEvents(prefix.tools());
+            estimatedBytes = prefix.estimatedBytes();
+        }
+        // The native journal still exposes the entire claimed range, including the reused part.
+        long position = recoveryPosition + history.size();
         while (position < persistedHead.position()) {
             var page =
                     context.replayJournal(
@@ -188,19 +211,40 @@ final class BackendThreadJournal implements ThreadJournal {
                 if (event.seq() != ++position)
                     throw new DurableException(
                             DurableException.Code.CONFLICT, "Native journal is discontinuous");
-                cached.withArray("events").add(entry);
+                history.add(entry.deepCopy());
+                // Budget for the envelope, projection indexes and UTF-16 payload.
+                estimatedBytes += 1024L + 2L * event.payloadJson().length();
                 messages.accept(event);
-                previews.accept(event);
-                toolPreviews.accept(event, previews);
                 toolEvents.accept(event, messages);
             }
             if (page.isEmpty())
                 throw new DurableException(
                         DurableException.Code.CONFLICT, "Native journal is truncated");
         }
+        if (position != persistedHead.position())
+            throw new DurableException(
+                    DurableException.Code.CONFLICT, "Native journal exceeds claim");
         if (checkpoint.path("position").asLong() > position)
             throw new DurableException(
                     DurableException.Code.CONFLICT, "Native checkpoint and journal disagree");
+        previews = new AgentScopeMessageEvents(messages);
+        toolPreviews = new AgentScopeToolEvents(toolEvents);
+        // Publish only after validating the full range, before accepting any new observations.
+        if (prefix == null || history.size() > prefix.entries().size()) {
+            long weight = estimatedBytes;
+            context.cacheReplayPrefix(
+                    weight,
+                    () -> {
+                        var entries = new ArrayList<JsonNode>(history.size());
+                        history.forEach(entries::add);
+                        return new ReplayPrefix(
+                                saveThinking,
+                                List.copyOf(entries),
+                                new AgentScopeMessageEvents(messages),
+                                new AgentScopeToolEvents(toolEvents),
+                                weight);
+                    });
+        }
     }
 
     synchronized SessionResources.Version workspaceVersion() {

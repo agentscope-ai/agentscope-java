@@ -475,6 +475,88 @@ class AgentScopeAdapterTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void approvalReplaysOnlyTheNewSuffixWhenTheBackendAllowsReuse(boolean reuse) throws Exception {
+        var model = new ScriptedModel(true);
+        var executions = new AtomicInteger();
+        var tool =
+                DurableTool.defineTool(
+                        ToolSchema.builder()
+                                .name("job")
+                                .description("track")
+                                .parameters(Map.of("type", "object"))
+                                .build(),
+                        "1",
+                        ctx -> {
+                            executions.incrementAndGet();
+                            return DurableTool.complete("verified");
+                        });
+        var adapter =
+                AgentScopeAdapter.forReAct(
+                                binding ->
+                                        ReActAgent.builder()
+                                                .name("tracker")
+                                                .model(model)
+                                                .permissionContext(
+                                                        PermissionContextState.builder()
+                                                                .mode(PermissionMode.DEFAULT)
+                                                                .addAskRule(
+                                                                        "job",
+                                                                        new PermissionRule(
+                                                                                "job",
+                                                                                null,
+                                                                                PermissionBehavior
+                                                                                        .ASK,
+                                                                                "confirm"))
+                                                                .build()),
+                                Map.of())
+                        .withDurableTools(tool);
+        var thread = new ThreadKey(key, "main");
+        var starts = new CopyOnWriteArrayList<Long>();
+        var ends = new CopyOnWriteArrayList<Long>();
+        try (var backend = spy(LocalBackend.open(directory.resolve("incremental")))) {
+            if (!reuse) doReturn(false).when(backend).supportsJournalPrefixReuse();
+            doAnswer(
+                            call -> {
+                                long after = call.getArgument(2);
+                                var page = (List<?>) call.callRealMethod();
+                                starts.add(after);
+                                ends.add(after + page.size());
+                                return page;
+                            })
+                    .when(backend)
+                    .replayJournal(any(), any(), anyLong(), anyInt());
+            try (var host = runtime(backend, adapter, null)) {
+                var turn = host.createSession(key, "agent").submit("ask", "track");
+                host.tick(thread);
+                var pending = turn.answerableInteractions().get(0);
+                assertEquals("confirmation", pending.kind());
+                assertEquals(0, executions.get());
+                turn.respond("approve", pending.id(), true);
+                host.start();
+                var result = turn.await(TURN_DEADLINE).toCompletableFuture().join();
+                assertEquals(TurnStatus.SUCCEEDED, result.status(), result.error());
+                assertEquals(1, executions.get());
+                assertEquals(2, model.inputs.size());
+                assertTrue(
+                        model.inputs.get(1).stream()
+                                .anyMatch(m -> "track".equals(m.getTextContent())));
+            }
+        }
+        // The tool result arrives without advancing the native journal. On a hit the
+        // continuation must see the new result without rereading that same prefix.
+        assertEquals(reuse ? 2 : 3, starts.size(), starts.toString());
+        assertEquals(0L, starts.get(0));
+        assertTrue(ends.get(0) > 0);
+        assertTrue(ends.get(1) > ends.get(0));
+        if (reuse) assertEquals(ends.get(0), starts.get(1));
+        else {
+            assertEquals(List.of(0L, 0L, 0L), starts);
+            assertEquals(ends.get(1), ends.get(2));
+        }
+    }
+
     @Test
     void replacementLoadsOneFrameAndReplaysItsCapturedJournal() {
         var model = new ScriptedModel(false);
