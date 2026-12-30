@@ -418,6 +418,7 @@ public class OpenAIClient {
         var seenChunk = new AtomicBoolean();
         var done = new AtomicBoolean();
         var choices = new HashMap<Integer, Boolean>();
+        var toolIds = new HashMap<Integer, Map<Integer, String>>();
         return transport.stream(request)
                 // Stop at [DONE] even if the gateway keeps the connection open.
                 .takeWhile(
@@ -447,6 +448,7 @@ public class OpenAIClient {
                             // event.
                             if (response.isChunk()) {
                                 seenChunk.set(true);
+                                restoreToolCallIds(response, toolIds);
                             } else if (seenChunk.get()) {
                                 OpenAIChoice summaryChoice = response.getFirstChoice();
                                 if (summaryChoice != null) {
@@ -472,6 +474,30 @@ public class OpenAIClient {
                                                     new EOFException(
                                                             "Incomplete model SSE stream")));
                                 }));
+    }
+
+    // OpenAI sends the call ID on the first delta, then only the choice and tool indexes.
+    private static void restoreToolCallIds(
+            OpenAIResponse response, Map<Integer, Map<Integer, String>> toolIds) {
+        var choices = response.getChoices();
+        if (choices == null) return;
+        for (int i = 0; i < choices.size(); i++) {
+            var choice = choices.get(i);
+            var delta = choice.getDelta();
+            if (delta == null || delta.getToolCalls() == null) continue;
+            var ids =
+                    toolIds.computeIfAbsent(
+                            choice.getIndex() == null ? i : choice.getIndex(),
+                            k -> new HashMap<>());
+            for (var call : delta.getToolCalls()) {
+                if (call.getIndex() == null) continue;
+                if (call.getId() != null && !call.getId().isEmpty()) {
+                    ids.put(call.getIndex(), call.getId());
+                } else {
+                    call.setId(ids.get(call.getIndex()));
+                }
+            }
+        }
     }
 
     private static void recordStreamFinishes(

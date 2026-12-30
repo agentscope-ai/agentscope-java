@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.openai;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -887,6 +888,32 @@ class OpenAIClientTest {
         assertTrue(
                 recordedRequest.getPath().contains("/v4/chat/completions"),
                 "Stream path should contain custom endpoint path: " + recordedRequest.getPath());
+    }
+
+    @Test
+    void toolIdsDoNotLeakAcrossSubscriptionsToTheSameStream() {
+        String event =
+                "data:"
+                    + " {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[%s]}}]}\n\n"
+                    + "data: [DONE]\n\n";
+        for (String call :
+                List.of(
+                        "{\"index\":0,\"id\":\"first\",\"function\":{\"name\":\"fetch\",\"arguments\":\"\"}}",
+                        "{\"index\":0,\"function\":{\"arguments\":\"{}\"}}")) {
+            mockServer.enqueue(
+                    new MockResponse()
+                            .setHeader("Content-Type", "text/event-stream")
+                            .setBody(event.formatted(call)));
+        }
+        var stream =
+                client.stream(
+                                TEST_API_KEY,
+                                baseUrl,
+                                OpenAIRequest.builder().model("test").build(),
+                                null)
+                        .map(chunk -> chunk.getFirstChoice().getDelta().getToolCalls().get(0));
+        assertEquals("first", stream.single().block().getId());
+        assertNull(stream.single().block().getId());
     }
 
     @Test

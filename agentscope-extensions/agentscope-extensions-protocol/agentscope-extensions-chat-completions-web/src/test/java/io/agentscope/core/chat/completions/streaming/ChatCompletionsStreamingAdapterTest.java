@@ -24,6 +24,8 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Event;
 import io.agentscope.core.agent.EventSource;
@@ -33,6 +35,7 @@ import io.agentscope.core.agent.StreamOptions;
 import io.agentscope.core.chat.completions.builder.ChatCompletionsResponseBuilder;
 import io.agentscope.core.chat.completions.model.ChatCompletionsChunk;
 import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
+import io.agentscope.core.message.ContentBlock;
 import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
@@ -48,11 +51,15 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.extensions.model.openai.OpenAIChatModel;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -62,6 +69,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.test.StepVerifier;
 
 /**
@@ -479,6 +487,234 @@ class ChatCompletionsStreamingAdapterTest {
     @Nested
     @DisplayName("Stream Integration Tests")
     class StreamIntegrationTests {
+
+        @Test
+        void ungatedDeltaArrivesBeforeTheModelFinishes() {
+            Sinks.One<ChatResponse> last = Sinks.one();
+            var model = modelReturning(() -> Flux.just(text("first")).concatWith(last.asMono()));
+            var agent = ReActAgent.builder().name("test").model(model).build();
+            var input = List.of(Msg.builder().role(MsgRole.USER).textContent("hello").build());
+            StepVerifier.create(
+                            adapter.stream(agent, input, "id", "model")
+                                    .map(c -> c.getChoices().get(0)))
+                    .assertNext(c -> assertEquals("first", c.getDelta().getContent()))
+                    .then(() -> last.tryEmitValue(text("second")))
+                    .assertNext(c -> assertEquals("second", c.getDelta().getContent()))
+                    .assertNext(c -> assertEquals("stop", c.getFinishReason()))
+                    .expectComplete()
+                    .verify(Duration.ofSeconds(10));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void ordinaryAnswerStreamsDeltasOrOnlyGatedReplacement(boolean gated) {
+            Supplier<ReActAgent> agent =
+                    () -> {
+                        Model model =
+                                modelReturning(() -> Flux.just(text("first"), text("second")));
+                        var builder = ReActAgent.builder().name("test").model(model);
+                        if (gated) {
+                            builder.middleware(
+                                    new MiddlewareBase() {
+                                        @Override
+                                        public Mono<FinalAnswerDecision> onFinalAnswer(
+                                                RuntimeContext ctx, FinalAnswerInput input) {
+                                            assertEquals(
+                                                    "firstsecond",
+                                                    input.candidate().getTextContent());
+                                            return Mono.just(
+                                                    FinalAnswerDecision.accept(
+                                                            Msg.builder()
+                                                                    .role(MsgRole.ASSISTANT)
+                                                                    .textContent("replacement")
+                                                                    .build()));
+                                        }
+                                    });
+                        }
+                        return builder.build();
+                    };
+            List<Msg> input =
+                    List.of(Msg.builder().role(MsgRole.USER).textContent("hello").build());
+            var reply = agent.get().call(input).block(Duration.ofSeconds(10));
+            var json =
+                    new ChatCompletionsResponseBuilder()
+                            .buildResponse(new ChatCompletionsRequest(), reply, "id")
+                            .getChoices()
+                            .get(0);
+            var chunks =
+                    adapter.stream(agent.get(), input, "id", "model")
+                            .map(c -> c.getChoices().get(0))
+                            .collectList()
+                            .block(Duration.ofSeconds(10));
+            var bodies =
+                    chunks.stream()
+                            .filter(c -> c.getFinishReason() == null)
+                            .map(c -> c.getDelta().getContent())
+                            .toList();
+            assertEquals(gated ? List.of("replacement") : List.of("first", "second"), bodies);
+            assertEquals(json.getMessage().getContent(), String.join("", bodies));
+            assertEquals(json.getFinishReason(), chunks.get(chunks.size() - 1).getFinishReason());
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void clientReconstructsParallelCallsByWireIndex(boolean afterSummaryRetry)
+                throws Exception {
+            Toolkit toolkit = new Toolkit();
+            toolkit.registerSchema(
+                    ToolSchema.builder()
+                            .name("fetch")
+                            .description("client lookup")
+                            .parameters(Map.of("type", "object"))
+                            .build());
+            toolkit.registerTool(
+                    new Object() {
+                        @Tool(description = "Start lookup")
+                        public String start() {
+                            return "started";
+                        }
+                    });
+            var transport = mock(HttpTransport.class);
+            var parallelCalls =
+                    Flux.just(
+                            toolDelta(0, "a", "{\"key\":\""),
+                            toolDelta(1, "b", "{\"num\":"),
+                            toolDelta(0, null, "same"),
+                            toolDelta(1, null, "4"),
+                            toolDelta(0, null, "same\"}"),
+                            toolDelta(1, null, "2}"),
+                            "[DONE]");
+            var stream = when(transport.stream(any()));
+            if (afterSummaryRetry) {
+                stream =
+                        stream.thenReturn(
+                                        Flux.just(toolDelta(0, "server", "start", "{}"), "[DONE]"))
+                                .thenReturn(
+                                        Flux.just(
+                                                chunk(Map.of("content", "draft summary")),
+                                                "[DONE]"));
+            }
+            stream.thenReturn(parallelCalls);
+            var model =
+                    OpenAIChatModel.builder().modelName("test").apiKey("test").stream(true)
+                            .httpTransport(transport)
+                            .build();
+            var builder = ReActAgent.builder().name("test").model(model).toolkit(toolkit);
+            if (afterSummaryRetry) {
+                builder.maxIters(1)
+                        .middleware(
+                                new MiddlewareBase() {
+                                    @Override
+                                    public Mono<FinalAnswerDecision> onFinalAnswer(
+                                            RuntimeContext ctx, FinalAnswerInput input) {
+                                        assertEquals(
+                                                FinishReason.MAX_ITERATIONS, input.finishReason());
+                                        return Mono.just(
+                                                FinalAnswerDecision.retry(
+                                                        Msg.builder()
+                                                                .role(MsgRole.USER)
+                                                                .textContent("use client tools")
+                                                                .build()));
+                                    }
+                                });
+            }
+            var chunks =
+                    adapter.stream(
+                                    builder.build(),
+                                    List.of(
+                                            Msg.builder()
+                                                    .role(MsgRole.USER)
+                                                    .textContent("look up")
+                                                    .build()),
+                                    "id",
+                                    "model")
+                            .collectList()
+                            .block(Duration.ofSeconds(10));
+            ObjectMapper mapper =
+                    new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+            Map<Integer, String> ids = new HashMap<>();
+            Map<Integer, StringBuilder> arguments = new HashMap<>();
+            for (var chunk : chunks) {
+                var delta =
+                        mapper.readTree(mapper.writeValueAsString(chunk)).at("/choices/0/delta");
+                for (var call : delta.path("tool_calls")) {
+                    int index = call.get("index").intValue();
+                    if (call.hasNonNull("id"))
+                        assertNull(ids.put(index, call.get("id").textValue()));
+                    arguments
+                            .computeIfAbsent(index, i -> new StringBuilder())
+                            .append(call.at("/function/arguments").asText());
+                }
+            }
+            Map<String, Map<?, ?>> reconstructed = new HashMap<>();
+            for (var entry : arguments.entrySet())
+                reconstructed.put(
+                        ids.get(entry.getKey()),
+                        mapper.readValue(entry.getValue().toString(), Map.class));
+            Map<String, Map<?, ?>> expected =
+                    new HashMap<>(Map.of("a", Map.of("key", "samesame"), "b", Map.of("num", 42)));
+            if (afterSummaryRetry) expected.put("server", Map.of());
+            assertEquals(expected, reconstructed);
+            assertEquals(expected.size(), ids.size());
+            assertEquals(
+                    "tool_calls",
+                    chunks.get(chunks.size() - 1).getChoices().get(0).getFinishReason());
+        }
+
+        private String toolDelta(int index, String id, String arguments) throws Exception {
+            return toolDelta(index, id, "fetch", arguments);
+        }
+
+        private String toolDelta(int index, String id, String name, String arguments)
+                throws Exception {
+            Map<String, Object> call = new HashMap<>();
+            call.put("index", index);
+            if (id != null) {
+                call.put("id", id);
+                call.put("type", "function");
+            }
+            call.put(
+                    "function",
+                    id == null
+                            ? Map.of("arguments", arguments)
+                            : Map.of("name", name, "arguments", arguments));
+            return chunk(Map.of("tool_calls", List.of(call)));
+        }
+
+        private String chunk(Map<String, Object> delta) throws Exception {
+            return new ObjectMapper()
+                    .writeValueAsString(
+                            Map.of(
+                                    "id",
+                                    "response",
+                                    "object",
+                                    "chat.completion.chunk",
+                                    "choices",
+                                    List.of(Map.of("index", 0, "delta", delta))));
+        }
+
+        private ChatResponse text(String value) {
+            return response(TextBlock.builder().text(value).build());
+        }
+
+        private ChatResponse response(ContentBlock block) {
+            return ChatResponse.builder().content(List.of(block)).build();
+        }
+
+        private Model modelReturning(Supplier<Flux<ChatResponse>> responses) {
+            return new Model() {
+                @Override
+                public Flux<ChatResponse> stream(
+                        List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                    return responses.get();
+                }
+
+                @Override
+                public String getModelName() {
+                    return "test";
+                }
+            };
+        }
 
         @ParameterizedTest
         @ValueSource(booleans = {false, true})

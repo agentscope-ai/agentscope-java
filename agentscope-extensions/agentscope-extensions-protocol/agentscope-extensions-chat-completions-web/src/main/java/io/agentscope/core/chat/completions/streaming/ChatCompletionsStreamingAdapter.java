@@ -31,7 +31,9 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.MiddlewareBase.ExtensionPoint;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -85,8 +87,8 @@ public class ChatCompletionsStreamingAdapter {
      *
      * <p><b>Text Deduplication:</b> In incremental mode, agents send text deltas (isLast=false)
      * followed by a final accumulated event (isLast=true). To avoid duplication, we filter text
-     * from the last REASONING event if incremental chunks were seen, while preserving tool calls.
-     * Only the root agent's final AGENT_RESULT supplies the finish reason.
+     * from the last REASONING event if text deltas were seen. With a final answer gate, the root
+     * reply text comes only from AGENT_RESULT. Tool activity remains visible in either case.
      *
      * @param agent The agent to stream from
      * @param messages The messages to send to the agent
@@ -114,6 +116,9 @@ public class ChatCompletionsStreamingAdapter {
                             // Each child invocation tags all its events with the same source;
                             // null identifies the root. Track only unfinished reasoning turns.
                             Set<EventSource> incrementalSources = new HashSet<>();
+                            StreamToolCalls toolCalls = new StreamToolCalls();
+                            boolean gated =
+                                    !agent.middlewaresAt(ExtensionPoint.ON_FINAL_ANSWER).isEmpty();
                             AtomicBoolean awaitingFinalSummary = new AtomicBoolean();
                             return events.concatMap(
                                     event -> {
@@ -122,28 +127,52 @@ public class ChatCompletionsStreamingAdapter {
                                         // A summary candidate can be replaced or retried by a gate.
                                         // Keep streaming tool activity, but defer the answer text
                                         // until the root reply is authoritative.
-                                        if (source == null && type == EventType.SUMMARY) {
-                                            awaitingFinalSummary.set(true);
+                                        if (type == EventType.SUMMARY) {
+                                            if (source == null) awaitingFinalSummary.set(true);
+                                            return Flux.empty();
                                         }
-                                        if (awaitingFinalSummary.get()) {
-                                            if (source == null && type == EventType.AGENT_RESULT) {
-                                                return resultChunks(
-                                                        event.getMessage(), requestId, model, true);
-                                            }
-                                            return convertEventToChunksWithoutText(
-                                                    event, requestId, model);
-                                        }
+                                        boolean deferText =
+                                                awaitingFinalSummary.get()
+                                                        || (gated && source == null);
+                                        boolean includeText = !deferText;
                                         if (type == EventType.REASONING) {
-                                            if (!event.isLast()) {
+                                            if (!deferText
+                                                    && !event.isLast()
+                                                    && event.getMessage()
+                                                            .hasContentBlocks(TextBlock.class)) {
                                                 incrementalSources.add(source);
-                                            } else if (incrementalSources.remove(source)) {
-                                                return convertEventToChunksWithoutText(
-                                                        event, requestId, model);
+                                            } else if (event.isLast()
+                                                    && incrementalSources.remove(source)) {
+                                                includeText = false;
                                             }
                                         } else if (type == EventType.AGENT_RESULT) {
                                             incrementalSources.remove(source);
+                                            if (source != null) return Flux.empty();
+                                            return resultChunks(
+                                                    event.getMessage(),
+                                                    requestId,
+                                                    model,
+                                                    deferText
+                                                            || event.getMessage()
+                                                                            .getGenerateReason()
+                                                                    == GenerateReason
+                                                                            .MAX_ITERATIONS,
+                                                    toolCalls);
                                         }
-                                        return convertEventToChunks(event, requestId, model);
+                                        Flux<ChatCompletionsChunk> chunks =
+                                                contentChunks(
+                                                        type,
+                                                        event.getMessage().getContent(),
+                                                        requestId,
+                                                        model,
+                                                        includeText,
+                                                        event.isLast(),
+                                                        toolCalls,
+                                                        source);
+                                        if (type == EventType.REASONING && event.isLast()) {
+                                            toolCalls.finishTurn(source);
+                                        }
+                                        return chunks;
                                     });
                         });
     }
@@ -160,36 +189,6 @@ public class ChatCompletionsStreamingAdapter {
      */
     public Flux<ChatCompletionsChunk> convertEventToChunks(
             Event event, String requestId, String model) {
-        return convertEventToChunksInternal(event, requestId, model, true);
-    }
-
-    /**
-     * Convert an agent event to chunks, excluding text content.
-     *
-     * <p>This is used for final accumulated events in incremental mode where we want to keep tool
-     * calls but filter out duplicate text.
-     *
-     * @param event The agent event
-     * @param requestId The request ID
-     * @param model The model name
-     * @return Flux of ChatCompletionsChunk objects (without text chunks)
-     */
-    private Flux<ChatCompletionsChunk> convertEventToChunksWithoutText(
-            Event event, String requestId, String model) {
-        return convertEventToChunksInternal(event, requestId, model, false);
-    }
-
-    /**
-     * Internal method to convert an agent event to chunks with optional text filtering.
-     *
-     * @param event The agent event
-     * @param requestId The request ID
-     * @param model The model name
-     * @param includeText Whether to include text content
-     * @return Flux of ChatCompletionsChunk objects
-     */
-    private Flux<ChatCompletionsChunk> convertEventToChunksInternal(
-            Event event, String requestId, String model, boolean includeText) {
         Msg msg = event.getMessage();
         // Summary hooks see the candidate before the final answer gate can replace it.
         // Only publish the summary from the root's authoritative AGENT_RESULT.
@@ -204,18 +203,39 @@ public class ChatCompletionsStreamingAdapter {
                     msg,
                     requestId,
                     model,
-                    msg.getGenerateReason() == GenerateReason.MAX_ITERATIONS);
+                    msg.getGenerateReason() == GenerateReason.MAX_ITERATIONS,
+                    null);
         }
-        return contentChunks(event.getType(), msg.getContent(), requestId, model, includeText);
+        return contentChunks(
+                event.getType(),
+                msg.getContent(),
+                requestId,
+                model,
+                true,
+                event.isLast(),
+                null,
+                event.getSource());
     }
 
     private Flux<ChatCompletionsChunk> resultChunks(
-            Msg msg, String requestId, String model, boolean includeBody) {
+            Msg msg,
+            String requestId,
+            String model,
+            boolean includeBody,
+            StreamToolCalls toolCalls) {
         ChatCompletionsChunk finish =
                 ChatCompletionsChunk.finishChunk(
                         requestId, model, ChatCompletionsResponseBuilder.finishReason(msg));
         return includeBody
-                ? contentChunks(EventType.AGENT_RESULT, msg.getContent(), requestId, model, true)
+                ? contentChunks(
+                                EventType.AGENT_RESULT,
+                                msg.getContent(),
+                                requestId,
+                                model,
+                                true,
+                                true,
+                                toolCalls,
+                                null)
                         .concatWithValues(finish)
                 : Flux.just(finish);
     }
@@ -225,7 +245,10 @@ public class ChatCompletionsStreamingAdapter {
             List<ContentBlock> contentBlocks,
             String requestId,
             String model,
-            boolean includeText) {
+            boolean includeText,
+            boolean complete,
+            StreamToolCalls streamCalls,
+            EventSource source) {
         if (contentBlocks == null || contentBlocks.isEmpty()) {
             return Flux.empty();
         }
@@ -233,15 +256,17 @@ public class ChatCompletionsStreamingAdapter {
         List<ChatCompletionsChunk> chunks = new ArrayList<>();
 
         // Extract text content
-        StringBuilder textBuilder = new StringBuilder();
-        for (ContentBlock block : contentBlocks) {
-            if (block instanceof TextBlock tb) {
-                textBuilder.append(tb.getText());
+        if (includeText) {
+            StringBuilder textBuilder = new StringBuilder();
+            for (ContentBlock block : contentBlocks) {
+                if (block instanceof TextBlock tb) {
+                    textBuilder.append(tb.getText());
+                }
             }
-        }
-        String textContent = textBuilder.toString();
-        if (!textContent.isEmpty() && includeText) {
-            chunks.add(ChatCompletionsChunk.textChunk(requestId, model, textContent));
+            if (!textBuilder.isEmpty()) {
+                chunks.add(
+                        ChatCompletionsChunk.textChunk(requestId, model, textBuilder.toString()));
+            }
         }
 
         // Extract tool calls from reasoning events and final summary replies.
@@ -251,21 +276,19 @@ public class ChatCompletionsStreamingAdapter {
             for (ContentBlock block : contentBlocks) {
                 if (block instanceof ToolUseBlock) {
                     ToolUseBlock toolUseBlock = (ToolUseBlock) block;
+                    if (streamCalls != null) {
+                        ToolCall call =
+                                streamCalls.delta(
+                                        toolUseBlock,
+                                        complete,
+                                        source,
+                                        type == EventType.AGENT_RESULT);
+                        if (call != null) toolCalls.add(call);
+                        continue;
+                    }
                     // Prioritize content field (raw JSON string) over input map
                     // DashScope and some providers store arguments in content field
-                    String argumentsJson;
-                    String content = toolUseBlock.getContent();
-                    Map<String, Object> input = toolUseBlock.getInput();
-
-                    if (content != null && !content.isEmpty()) {
-                        argumentsJson = content;
-                    } else if (input != null && !input.isEmpty()) {
-                        // Only serialize input if it's not empty
-                        argumentsJson = serializeMapToJson(input);
-                    } else {
-                        // A terminal call has no subsequent argument fragments.
-                        argumentsJson = type == EventType.AGENT_RESULT ? "{}" : "";
-                    }
+                    String argumentsJson = arguments(toolUseBlock, complete);
                     toolCalls.add(
                             new ToolCall(
                                     toolCallIndex,
@@ -299,6 +322,56 @@ public class ChatCompletionsStreamingAdapter {
         }
 
         return Flux.fromIterable(chunks);
+    }
+
+    /** Per subscription: retain indices and whether raw argument deltas were emitted, not their contents. */
+    private static class StreamToolCalls {
+        private final Map<EventSource, Map<String, Call>> turns = new HashMap<>();
+        private Set<String> lastRootCalls = Set.of();
+        private int nextIndex;
+
+        private static class Call {
+            final int index;
+            boolean sentArguments;
+
+            Call(int index) {
+                this.index = index;
+            }
+        }
+
+        void finishTurn(EventSource source) {
+            Map<String, Call> calls = turns.remove(source);
+            if (source == null) lastRootCalls = calls == null ? Set.of() : calls.keySet();
+        }
+
+        ToolCall delta(ToolUseBlock block, boolean complete, EventSource source, boolean terminal) {
+            String id = block.getId();
+            if (terminal && lastRootCalls.contains(id)) return null;
+            String arguments = block.getContent();
+            // Without an ID, wait for the accumulated block (which has a resolved ID).
+            if (!complete && (id == null || id.isEmpty())) return null;
+            var calls = turns.computeIfAbsent(source, ignored -> new HashMap<>());
+            boolean first = !calls.containsKey(id);
+            var call = calls.computeIfAbsent(id, ignored -> new Call(nextIndex++));
+            if (complete && call.sentArguments) return null;
+            // Parsed input maps can be partial: only the accumulated map is append-safe.
+            if (complete) arguments = arguments(block, true);
+            if (arguments == null || arguments.isEmpty()) {
+                if (!first) return null;
+                arguments = "";
+            } else {
+                call.sentArguments = true;
+            }
+            return new ToolCall(
+                    call.index, first ? id : null, first ? block.getName() : null, arguments);
+        }
+    }
+
+    private static String arguments(ToolUseBlock block, boolean complete) {
+        String content = block.getContent();
+        if (content != null && !content.isEmpty()) return content;
+        if (!complete && block.getInput().isEmpty()) return "";
+        return serializeMapToJson(block.getInput());
     }
 
     /**
@@ -347,7 +420,7 @@ public class ChatCompletionsStreamingAdapter {
      * @param map The map to serialize
      * @return JSON string representation, or "{}" if serialization fails
      */
-    private String serializeMapToJson(Map<String, Object> map) {
+    private static String serializeMapToJson(Map<String, Object> map) {
         if (map == null || map.isEmpty()) {
             return "{}";
         }

@@ -39,7 +39,8 @@ Flux<ChatCompletionsChunk> stream = adapter.stream(agent, request);
 适配器把 AgentScope 的 `Event` 流（含 `REASONING`、`TOOL_RESULT` 等）转成 OpenAI 兼容的 `ChatCompletionsChunk`，包括：
 
 - 文本增量 → `delta.content`
-- 工具调用 → `delta.tool_calls[]`
+- 工具调用 → `delta.tool_calls[]`。按 `index` 分组，依次拼接 `function.arguments`，调用完整后再解析 JSON。并行调用各有独立的索引。
+- 启用最终答案门控（final answer gate）时，根代理推理产生的回复正文只在审核通过后输出，候选被替换或重试时也不会提前展示。未启用门控时，普通根回复仍实时输出文本增量。两种模式都会保留工具事件。
 - 流结束 → 一个带 `finish_reason` 的 chunk，原因与 JSON 响应一样取自 Agent 的最终回复。模型达到输出上限时为 `length`，触发安全过滤时为 `content_filter`。达到迭代上限时，流在结束 chunk 前仅输出一次最终摘要正文。中间模型轮次、工具结果和子代理回复不会结束流。
 
 ## 消息内容
