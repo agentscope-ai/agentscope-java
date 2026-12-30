@@ -33,6 +33,9 @@ import io.agentscope.core.agent.AgentRun;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.ThreadKey;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.CustomEvent;
+import io.agentscope.core.event.ModelCallStartEvent;
 import io.agentscope.core.interruption.InterruptContext;
 import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.InvocationRecorder;
@@ -58,12 +61,16 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.HarnessAgent;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
+import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -72,6 +79,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -90,6 +98,8 @@ class CompactionMiddlewareTest {
         assertEquals(29, resolved.getKeepTokens());
         assertEquals(56, config.resolveForRequestBudget(100, 101, 2).getTriggerTokens());
     }
+
+    @TempDir Path workspace;
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -1686,5 +1696,379 @@ class CompactionMiddlewareTest {
         public synchronized Throwable getCause() {
             return this;
         }
+    }
+
+    /**
+     * End to end through {@link HarnessAgent#streamEvents}: a proactive compaction raised inside
+     * final request preparation reaches the subscriber as started / finished custom events, in
+     * that order and before the reasoning reply, without the application wiring any observer.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void proactiveCompactionReachesStreamEventsSubscriber(boolean withJournal) {
+        List<AgentEvent> events = Collections.synchronizedList(new ArrayList<>());
+        ChatModelBase model = summaryThenReplyModel(events);
+        HarnessAgent.Builder builder =
+                HarnessAgent.builder()
+                        .name("compaction-events")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .compaction(
+                                CompactionConfig.builder()
+                                        .triggerMessages(2)
+                                        .keepMessages(1)
+                                        .flushBeforeCompact(false)
+                                        .build());
+        if (withJournal) builder.threadJournalStore(new InMemoryThreadJournalStore());
+        try (HarnessAgent agent = builder.build()) {
+            var ctx = context("user", withJournal ? "journaled" : "plain");
+            for (String text : List.of("first " + PAD, "second", "third")) {
+                agent.streamEvents(userMessage(text), ctx)
+                        .doOnNext(events::add)
+                        .blockLast(Duration.ofSeconds(10));
+            }
+            if (withJournal) {
+                var facts = agent.threadJournal(ctx).readAfter(0, 1000);
+                assertTrue(
+                        facts.stream()
+                                .noneMatch(
+                                        e ->
+                                                e.type()
+                                                                .equals(
+                                                                        "extension/context_compaction_started")
+                                                        || e.type()
+                                                                .equals(
+                                                                        "extension/context_compaction_finished")),
+                        "reporting is stream-only: the journal carries no mirrored event records");
+                assertTrue(facts.stream().anyMatch(e -> e.type().equals("compaction/start")));
+                assertTrue(facts.stream().anyMatch(e -> e.type().equals("compaction/end")));
+            }
+        }
+
+        List<String> lifecycle =
+                events.stream()
+                        .filter(
+                                e ->
+                                        e instanceof CustomEvent custom
+                                                && custom.getName()
+                                                        .startsWith("context_compaction_"))
+                        .map(e -> ((CustomEvent) e).getName())
+                        .toList();
+        // Three turns at triggerMessages(2): the second and third each compact once. Every
+        // started must be immediately followed by its finished.
+        assertFalse(lifecycle.isEmpty());
+        for (int i = 0; i < lifecycle.size(); i += 2) {
+            assertEquals(
+                    List.of(
+                            ConversationCompactor.COMPACTION_STARTED_EVENT,
+                            ConversationCompactor.COMPACTION_FINISHED_EVENT),
+                    lifecycle.subList(i, Math.min(i + 2, lifecycle.size())));
+        }
+        CustomEvent finished =
+                (CustomEvent)
+                        events.stream()
+                                .filter(
+                                        e ->
+                                                e instanceof CustomEvent custom
+                                                        && ConversationCompactor
+                                                                .COMPACTION_FINISHED_EVENT
+                                                                .equals(custom.getName()))
+                                .findFirst()
+                                .orElseThrow();
+        assertEquals("completed", finished.getValue().get("status"));
+        assertTrue(
+                ((Number) finished.getValue().get("afterMsgCount")).intValue() > 0
+                        && ((Number) finished.getValue().get("afterTokenCount")).longValue() > 0,
+                "a completed compaction reports the metrics of the messages it produced");
+        // Each compaction runs inside request preparation: its finished event precedes the
+        // model call of the reasoning step it prepared.
+        for (int i = 0; i < events.size(); i++) {
+            if (events.get(i) instanceof CustomEvent custom
+                    && ConversationCompactor.COMPACTION_FINISHED_EVENT.equals(custom.getName())) {
+                assertTrue(
+                        events.subList(i + 1, events.size()).stream()
+                                .anyMatch(ModelCallStartEvent.class::isInstance),
+                        "a model call must follow the finished event");
+            }
+        }
+    }
+
+    /**
+     * Emergency compaction after a provider overflow reports the same lifecycle as a proactive
+     * one, so a UI can explain the retry instead of showing an unexplained second model call.
+     */
+    @Test
+    void overflowRecoveryCompactionReachesStreamEventsSubscriber() {
+        List<AgentEvent> events = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger overflowed = new AtomicInteger();
+        ChatModelBase model =
+                new ChatModelBase() {
+                    public String getModelName() {
+                        return "overflow-once-events";
+                    }
+
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        boolean summary = isSummaryRequest(messages);
+                        // The first reasoning call overflows; flush and summary calls never do.
+                        if (!summary && overflowed.compareAndSet(0, 1)) {
+                            return Flux.error(new IllegalStateException("context_length_exceeded"));
+                        }
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text(
+                                                                        summary
+                                                                                ? "SUMMARY"
+                                                                                : "answer")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        var recovery =
+                new CompactionMiddleware(
+                                null,
+                                null,
+                                CompactionConfig.builder()
+                                        .triggerMessages(Integer.MAX_VALUE)
+                                        .triggerTokens(Integer.MAX_VALUE)
+                                        .build())
+                        .overflowRecovery();
+        ReActAgent agent =
+                ReActAgent.builder()
+                        .name("overflow-compaction-events")
+                        .model(model)
+                        .middleware(recovery)
+                        .build();
+        var ctx = context("user", "overflow-events");
+        // Sent as input so the agent owns the state; the recovery compacts the padded prefix
+        // and keeps the latest user message as the tail.
+        List<Msg> history = List.of(userMessage("old " + PAD), userMessage("latest"));
+
+        agent.streamEvents(history, ctx).doOnNext(events::add).blockLast(Duration.ofSeconds(10));
+        assertEquals(1, overflowed.get());
+        assertEquals(
+                "answer",
+                events.stream()
+                        .filter(AgentResultEvent.class::isInstance)
+                        .map(e -> ((AgentResultEvent) e).getResult().getTextContent())
+                        .findFirst()
+                        .orElseThrow());
+
+        List<String> lifecycle =
+                events.stream()
+                        .filter(
+                                e ->
+                                        e instanceof CustomEvent custom
+                                                && custom.getName()
+                                                        .startsWith("context_compaction_"))
+                        .map(e -> ((CustomEvent) e).getName())
+                        .toList();
+        assertEquals(
+                List.of(
+                        ConversationCompactor.COMPACTION_STARTED_EVENT,
+                        ConversationCompactor.COMPACTION_FINISHED_EVENT),
+                lifecycle);
+        assertEquals(
+                "completed",
+                events.stream()
+                        .filter(
+                                e ->
+                                        e instanceof CustomEvent custom
+                                                && ConversationCompactor.COMPACTION_FINISHED_EVENT
+                                                        .equals(custom.getName()))
+                        .map(e -> ((CustomEvent) e).getValue().get("status"))
+                        .findFirst()
+                        .orElseThrow());
+    }
+
+    /** Minimal structured-output target for the structured call-path compaction tests. */
+    public static class WeatherReport {
+        public String location;
+    }
+
+    private static boolean hasCompactionLifecycle(List<AgentEvent> events) {
+        return events.stream()
+                .anyMatch(
+                        e ->
+                                e instanceof CustomEvent custom
+                                        && ConversationCompactor.COMPACTION_STARTED_EVENT.equals(
+                                                custom.getName()));
+    }
+
+    /**
+     * A fallback structured-output call (synthetic generate_response tool) still reports
+     * compaction progress: the structured entry points bind the same call publisher.
+     */
+    @Test
+    void fallbackStructuredOutputCallReachesStreamEventsSubscriber() {
+        List<AgentEvent> events = Collections.synchronizedList(new ArrayList<>());
+        ChatModelBase model =
+                new ChatModelBase() {
+                    public String getModelName() {
+                        return "structured-compaction";
+                    }
+
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (isSummaryRequest(messages)) {
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("SUMMARY")
+                                                                    .build()))
+                                            .build());
+                        }
+                        Msg last = messages.get(messages.size() - 1);
+                        if (last.getRole() == MsgRole.TOOL) {
+                            return Flux.just(
+                                    ChatResponse.builder()
+                                            .content(
+                                                    List.of(
+                                                            TextBlock.builder()
+                                                                    .text("Done")
+                                                                    .build()))
+                                            .build());
+                        }
+                        Map<String, Object> input = Map.of("response", Map.of("location", "Paris"));
+                        ToolUseBlock use =
+                                ToolUseBlock.builder()
+                                        .id("call-1")
+                                        .name("generate_response")
+                                        .input(input)
+                                        .content(JsonUtils.getJsonCodec().toJson(input))
+                                        .build();
+                        return Flux.just(
+                                new ChatResponse("c1", List.of(use), null, Map.of(), "tool_use"));
+                    }
+                };
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("structured-compaction-agent")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .compaction(
+                                CompactionConfig.builder()
+                                        .triggerMessages(2)
+                                        .keepMessages(1)
+                                        .flushBeforeCompact(false)
+                                        .build())
+                        .build()) {
+            var ctx = context("user", "structured-fallback");
+            for (String text : List.of("first " + PAD, "second", "third")) {
+                agent.streamEvents(List.of(userMessage(text)), WeatherReport.class, ctx)
+                        .doOnNext(events::add)
+                        .blockLast(Duration.ofSeconds(10));
+            }
+        }
+        assertTrue(hasCompactionLifecycle(events), "structured fallback call reports compaction");
+    }
+
+    /**
+     * A native structured-output call (response_format) still reports compaction progress: the
+     * structured entry points bind the same call publisher.
+     */
+    @Test
+    void nativeStructuredOutputCallReachesStreamEventsSubscriber() {
+        List<AgentEvent> events = Collections.synchronizedList(new ArrayList<>());
+        ChatModelBase model =
+                new ChatModelBase() {
+                    public String getModelName() {
+                        return "native-structured-compaction";
+                    }
+
+                    @Override
+                    public boolean supportsNativeStructuredOutput() {
+                        return true;
+                    }
+
+                    protected Flux<ChatResponse> doStream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        return Flux.just(
+                                ChatResponse.builder()
+                                        .content(
+                                                List.of(
+                                                        TextBlock.builder()
+                                                                .text(
+                                                                        isSummaryRequest(messages)
+                                                                                ? "SUMMARY"
+                                                                                : "{\"location\":\"Paris\"}")
+                                                                .build()))
+                                        .build());
+                    }
+                };
+        try (HarnessAgent agent =
+                HarnessAgent.builder()
+                        .name("native-structured-compaction-agent")
+                        .model(model)
+                        .workspace(workspace)
+                        .abstractFilesystem(new LocalFilesystem(workspace))
+                        .threadJournalStore(new InMemoryThreadJournalStore())
+                        .compaction(
+                                CompactionConfig.builder()
+                                        .triggerMessages(2)
+                                        .keepMessages(1)
+                                        .flushBeforeCompact(false)
+                                        .build())
+                        .build()) {
+            var ctx = context("user", "structured-native");
+            for (String text : List.of("first " + PAD, "second", "third")) {
+                agent.streamEvents(List.of(userMessage(text)), WeatherReport.class, ctx)
+                        .doOnNext(events::add)
+                        .blockLast(Duration.ofSeconds(10));
+            }
+        }
+        assertTrue(hasCompactionLifecycle(events), "structured native call reports compaction");
+    }
+
+    /** Serves a summary when the request is the compaction prompt, a short reply otherwise. */
+    private ChatModelBase summaryThenReplyModel(List<AgentEvent> events) {
+        return new ChatModelBase() {
+            public String getModelName() {
+                return "summary-then-reply";
+            }
+
+            protected Flux<ChatResponse> doStream(
+                    List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                boolean summary = isSummaryRequest(messages);
+                if (summary) {
+                    // The subscriber must already know the compaction started.
+                    assertTrue(
+                            events.stream()
+                                    .anyMatch(
+                                            e ->
+                                                    e instanceof CustomEvent custom
+                                                            && ConversationCompactor
+                                                                    .COMPACTION_STARTED_EVENT
+                                                                    .equals(custom.getName())),
+                            "started event must precede the summary model call");
+                }
+                return Flux.just(
+                        ChatResponse.builder()
+                                .content(
+                                        List.of(
+                                                TextBlock.builder()
+                                                        .text(summary ? "SUMMARY" : "reply")
+                                                        .build()))
+                                .build());
+            }
+        };
+    }
+
+    /** The standard summary prompt is the only request that carries its role header. */
+    private static boolean isSummaryRequest(List<Msg> messages) {
+        return messages.stream()
+                .anyMatch(
+                        msg ->
+                                msg.getTextContent() != null
+                                        && msg.getTextContent()
+                                                .contains("Context Extraction Assistant"));
     }
 }

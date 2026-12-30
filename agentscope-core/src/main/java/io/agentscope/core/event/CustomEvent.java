@@ -44,6 +44,10 @@ import java.util.Map;
  *   <li>{@code "final_answer.rejected"} — session-recording audit only, never the public
  *   stream: the rejected draft's text and retry count, observed when a candidate is
  *   discarded (retry, fuse, or gate error)</li>
+ *   <li>{@code "context_compaction_started"} / {@code "context_compaction_finished"} —
+ *   harness compaction lifecycle progress (see
+ *   {@code io.agentscope.harness.agent.memory.compaction.ConversationCompactor}); observed
+ *   as stream-only, never mirrored into the thread journal</li>
  * </ul>
  *
  * <p>Carrying boundary: the {@code CUSTOM} channel is for narrative progress and lifecycle

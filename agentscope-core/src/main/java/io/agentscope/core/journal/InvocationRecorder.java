@@ -1180,6 +1180,10 @@ public final class InvocationRecorder {
                         case "context_build" -> "context/build";
                         case "task_verification" -> "verification/result";
                         case "action_observation" -> null;
+                        // Stream-only progress emitted by the harness ConversationCompactor
+                        // (COMPACTION_STARTED_EVENT / COMPACTION_FINISHED_EVENT): it logs
+                        // compaction/start and compaction/end itself, so these are not journaled.
+                        case "context_compaction_started", "context_compaction_finished" -> null;
                         default -> "extension/" + custom.getName();
                     };
         }
