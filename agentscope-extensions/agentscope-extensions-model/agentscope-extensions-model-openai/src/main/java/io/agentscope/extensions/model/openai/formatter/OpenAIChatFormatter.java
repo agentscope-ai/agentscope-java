@@ -62,10 +62,16 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
         msgs = expandToolResults(msgs);
         List<OpenAIMessage> result = new ArrayList<>();
         List<Boolean> cacheDirectives = new ArrayList<>();
+        // Compatible providers inherit this formatter but may not accept OpenAI file parts.
+        OpenAIPdfInput pdfs = getClass() == OpenAIChatFormatter.class ? new OpenAIPdfInput() : null;
         int resetIndex = ModelProvenance.lastReasoningReplayResetIndex(msgs);
         for (int i = 0; i < msgs.size(); i++) {
             Msg msg = msgs.get(i);
-            OpenAIMessage openAIMsg = convertMessage(msg, hasMediaContent(msg));
+            boolean hasMedia = hasMediaContent(msg);
+            OpenAIMessage openAIMsg =
+                    pdfs == null
+                            ? convertMessage(msg, hasMedia)
+                            : messageConverter.convertToMessage(msg, hasMedia, pdfs);
             if (openAIMsg != null) {
                 OpenAIReasoningReplayPolicy.applyOutboundPolicy(
                         msg, openAIMsg, options, i < resetIndex);
@@ -88,7 +94,7 @@ public class OpenAIChatFormatter extends OpenAIBaseFormatter {
      * @return converted OpenAI message
      */
     protected OpenAIMessage convertMessage(Msg msg, boolean hasMedia) {
-        return messageConverter.convertToMessage(msg, hasMedia);
+        return messageConverter.convertToMessage(msg, hasMedia, null);
     }
 
     @Override
