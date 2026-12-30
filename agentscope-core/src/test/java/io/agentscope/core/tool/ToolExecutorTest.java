@@ -670,8 +670,8 @@ class ToolExecutorTest {
     }
 
     @Test
-    @DisplayName("Should execute without preset parameters when registration metadata is absent")
-    void shouldExecuteWhenRegisteredMetadataIsAbsent() {
+    @DisplayName("Should report not found when the backend registration is absent")
+    void shouldNotExecuteWhenRegisteredMetadataIsAbsent() {
         AgentTool echoTool =
                 new AgentTool() {
                     @Override
@@ -729,7 +729,10 @@ class ToolExecutorTest {
                         .block(TIMEOUT);
 
         assertNotNull(result, "Result should not be null");
-        assertEquals("value: caller_value", extractFirstText(result));
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertEquals(
+                ToolErrorMetadata.of(ToolErrorKind.NOT_FOUND, echoTool.getName()),
+                result.getMetadata());
     }
 
     @Test

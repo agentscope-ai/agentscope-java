@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -264,6 +265,49 @@ class PerToolInterceptorTest {
 
     private static ToolResultBlock callTool(Toolkit toolkit, String id, String name) {
         return callTool(toolkit, call(id, name, Map.of()));
+    }
+
+    @Test
+    void replacementDuringCallKeepsToolPresetsAndInterceptorsTogether() {
+        List<String> trace = new ArrayList<>();
+        ToolRegistry registry = new ToolRegistry();
+        String name = "label";
+        TextTool first = new TextTool(name, "first", List.of());
+        TextTool second = new TextTool(name, "second", List.of());
+        RegisteredToolFunction firstBinding =
+                new RegisteredToolFunction(
+                        first,
+                        null,
+                        null,
+                        Map.of("label", "a"),
+                        List.of(new OrderInterceptor("a", trace, 1)));
+        RegisteredToolFunction secondBinding =
+                new RegisteredToolFunction(
+                        second,
+                        null,
+                        null,
+                        Map.of("label", "b"),
+                        List.of(new OrderInterceptor("b", trace, 1)));
+        registry.registerTool(name, first, firstBinding);
+        // Replace deterministically after the executor selects its tool, before it merges presets.
+        ToolGroupManager groups =
+                new ToolGroupManager() {
+                    @Override
+                    public Set<String> getGroupsOfTool(String toolName) {
+                        registry.registerTool(toolName, second, secondBinding, true);
+                        return super.getGroupsOfTool(toolName);
+                    }
+                };
+        ToolExecutor executor =
+                new ToolExecutor(new Toolkit(), registry, groups, ToolkitConfig.defaultConfig());
+        ToolCallParam param =
+                ToolCallParam.builder().toolUseBlock(call("id", name, Map.of())).build();
+
+        assertEquals("first", textOf(executor.execute(param).block(TIMEOUT)));
+        assertEquals("second", textOf(executor.execute(param).block(TIMEOUT)));
+        assertEquals(List.of(Map.of("label", "a")), first.inputs);
+        assertEquals(List.of(Map.of("label", "b")), second.inputs);
+        assertEquals(List.of("a", "b"), trace);
     }
 
     @Test

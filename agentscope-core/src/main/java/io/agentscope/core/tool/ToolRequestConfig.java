@@ -79,6 +79,9 @@ public record ToolRequestConfig(
                 });
     }
 
+    /** A backend binding and its metadata, or a request-scoped external with no registration. */
+    record ResolvedTool(AgentTool tool, RegisteredToolFunction registration) {}
+
     /**
      * Resolves the tool visible for {@code name} under this request config: an external tool takes
      * priority, then in {@link ToolMergeMode#EXTERNAL_ONLY} the backend
@@ -86,7 +89,7 @@ public record ToolRequestConfig(
      * "external → hide-backend → registry" policy, shared by {@link
      * Toolkit#getTool(String, ToolRequestConfig)} and the executor so they cannot drift.
      */
-    AgentTool resolveTool(String name, ToolRegistry registry) {
+    ResolvedTool resolveBinding(String name, ToolRegistry registry) {
         // Models occasionally emit a tool call without a name; the immutable externalTools map
         // rejects null keys with an NPE, so resolve to "not found" instead.
         if (name == null) {
@@ -94,12 +97,18 @@ public record ToolRequestConfig(
         }
         AgentTool external = externalTools.get(name);
         if (external != null) {
-            return external;
+            return new ResolvedTool(external, null);
         }
         if (hidesBackend()) {
             return null;
         }
-        return registry.getTool(name);
+        RegisteredToolFunction registration = registry.getRegisteredTool(name);
+        return registration == null ? null : new ResolvedTool(registration.getTool(), registration);
+    }
+
+    AgentTool resolveTool(String name, ToolRegistry registry) {
+        ResolvedTool resolved = resolveBinding(name, registry);
+        return resolved == null ? null : resolved.tool();
     }
 
     /**

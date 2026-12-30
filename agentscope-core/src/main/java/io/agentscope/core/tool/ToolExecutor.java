@@ -285,13 +285,15 @@ class ToolExecutor {
                                             ToolErrorKind.INVALID_ARGUMENT, toolCall.getName())));
         }
 
-        AgentTool tool = resolveTool(toolCall.getName(), requestConfig);
-
-        if (tool == null) {
+        ToolRequestConfig.ResolvedTool resolved =
+                requestConfig.resolveBinding(toolCall.getName(), toolRegistry);
+        if (resolved == null) {
             return Mono.just(toolNotFound(toolCall.getName()));
         }
 
-        boolean fromRequestConfig = requestConfig.overrides(toolCall.getName());
+        AgentTool tool = resolved.tool();
+        RegisteredToolFunction registered = resolved.registration();
+        boolean fromRequestConfig = registered == null;
         Mono<ToolResultBlock> denial = requireToolGranted(param, tool, fromRequestConfig);
         if (denial != null) {
             return denial;
@@ -302,9 +304,7 @@ class ToolExecutor {
         // backend tool must not reject it (the model was shown the external override and the call
         // must be honoured). The activation gate is orthogonal to the grant gate above: both must
         // pass for a backend tool.
-        RegisteredToolFunction registered = toolRegistry.getRegisteredTool(toolCall.getName());
         if (!fromRequestConfig
-                && registered != null
                 && !groupManager.isActiveTool(toolCall.getName(), resolveActiveGroups(param))) {
             String errorMsg =
                     String.format(
