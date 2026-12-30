@@ -17,6 +17,8 @@ package io.agentscope.extensions.a2ui;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -30,8 +32,16 @@ import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
+import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionMode;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.tool.SchemaOnlyTool;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.ToolExecutionContext;
+import io.agentscope.core.tool.ToolMergeMode;
+import io.agentscope.core.tool.ToolRequestConfig;
 import io.agentscope.core.tool.ToolSuspendException;
 import io.agentscope.extensions.a2ui.catalog.A2uiCatalog;
 import io.agentscope.extensions.a2ui.envelope.A2uiEnvelopeValidator;
@@ -1001,5 +1011,104 @@ class A2uiPipelineTest {
         assertTrue(prompt.startsWith("CUSTOM"));
         assertTrue(prompt.contains("# A2UI Component Catalog"));
         assertFalse(prompt.contains("User UI preference"));
+    }
+
+    @Test
+    void renderSubAgentIsolatesParentRuntimeContextAndExternalTools() {
+        ScriptedModel child =
+                new ScriptedModel(
+                        List.of(
+                                toolUse(
+                                        "t1",
+                                        "a2ui_present",
+                                        Map.of("components", textSurface("## Isolated"))),
+                                textResponse("done")));
+        A2uiConfig config = A2uiConfig.builder().renderTimeout(Duration.ofSeconds(2)).build();
+        A2uiRenderTool tool = new A2uiRenderTool(renderer(config, child));
+
+        SchemaOnlyTool externalTool =
+                new SchemaOnlyTool(
+                        ToolSchema.builder()
+                                .name("frontend_action")
+                                .description("Parent external UI action")
+                                .parameters(Map.of("type", "object", "properties", Map.of()))
+                                .build());
+        ToolRequestConfig parentToolConfig =
+                new ToolRequestConfig(
+                        Map.of("frontend_action", externalTool),
+                        ToolMergeMode.MERGE_EXTERNAL_PRIORITY);
+        ToolExecutionContext parentToolCtx =
+                ToolExecutionContext.builder().register(new Object()).build();
+        AgentState parentState = AgentState.builder().build();
+        parentState.setPermissionContext(
+                PermissionContextState.builder().mode(PermissionMode.EXPLORE).build());
+
+        RuntimeContext parent =
+                RuntimeContext.builder()
+                        .userId("parent-user")
+                        .sessionId("parent-session")
+                        .agentState(parentState)
+                        .toolRequestConfig(parentToolConfig)
+                        .toolExecutionContext(parentToolCtx)
+                        .put(Model.class, new NeverModel())
+                        .build();
+
+        ToolResultBlock result =
+                tool.callAsync(
+                                ToolCallParam.builder()
+                                        .runtimeContext(parent)
+                                        .input(Map.of("description", "Show an isolated greeting"))
+                                        .build())
+                        .block();
+
+        assertEquals(ToolResultState.RUNNING, result.getState(), textOf(result));
+        assertTrue(textOf(result).contains("\"createSurface\":{"), textOf(result));
+        assertEquals(
+                List.of("a2ui_present"),
+                child.toolNames,
+                "render sub-agent must only see its private toolkit, not parent external tools");
+        assertEquals(2, child.calls.get());
+        assertSame(
+                parentState,
+                parent.getAgentState(),
+                "parent AgentState slot must not be overwritten by the render sub-agent");
+        assertEquals(
+                PermissionMode.EXPLORE,
+                parent.getAgentState().getPermissionContext().getMode(),
+                "parent permission context must remain untouched");
+        assertSame(parentToolConfig, parent.getToolRequestConfig());
+        assertSame(parentToolCtx, parent.getToolExecutionContext());
+        A2uiRunState runState = A2uiRunState.of(parent);
+        assertNotNull(runState, "A2uiRunState must be installed and shared with the parent run");
+        assertEquals(textOf(result), runState.deliveredEnvelope());
+    }
+
+    @Test
+    void renderTimeoutLeavesParentRuntimeContextUntouched() {
+        A2uiConfig config = A2uiConfig.builder().renderTimeout(Duration.ofMillis(200)).build();
+        A2uiRenderManager manager =
+                new A2uiRenderManager(config, CATALOG, new NeverModel(), renderer(config), null);
+
+        AgentState parentState = AgentState.builder().build();
+        ToolRequestConfig parentToolConfig = ToolRequestConfig.NONE;
+        ToolExecutionContext parentToolCtx =
+                ToolExecutionContext.builder().register(new Object()).build();
+        RuntimeContext parent =
+                RuntimeContext.builder()
+                        .sessionId("render-timeout-isolation")
+                        .agentState(parentState)
+                        .toolRequestConfig(parentToolConfig)
+                        .toolExecutionContext(parentToolCtx)
+                        .build();
+
+        A2uiValidationException failure =
+                assertThrows(
+                        A2uiValidationException.class,
+                        () -> manager.generate(parent, "Show a dashboard", null).block());
+
+        assertTrue(failure.getMessage().contains("timed out after PT0.2S"), failure.getMessage());
+        assertSame(parentState, parent.getAgentState());
+        assertSame(parentToolConfig, parent.getToolRequestConfig());
+        assertSame(parentToolCtx, parent.getToolExecutionContext());
     }
 }

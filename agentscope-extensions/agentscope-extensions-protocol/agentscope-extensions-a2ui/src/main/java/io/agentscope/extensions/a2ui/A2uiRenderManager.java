@@ -16,14 +16,23 @@
 package io.agentscope.extensions.a2ui;
 
 import io.agentscope.core.ReActAgent;
+import io.agentscope.core.agent.AgentExecutionHost;
+import io.agentscope.core.agent.AgentExecutionPosition;
+import io.agentscope.core.agent.ExecutionIdentity;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.journal.InvocationRecorder;
+import io.agentscope.core.journal.ModelInvocation;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.a2ui.catalog.A2uiCatalog;
 import io.agentscope.extensions.a2ui.envelope.A2uiValidationException;
+import io.agentscope.extensions.a2ui.state.A2uiRunState;
 import io.agentscope.extensions.a2ui.tool.A2uiCatalogTool;
 import io.agentscope.extensions.a2ui.tool.A2uiTreeRenderTool;
 import java.util.List;
@@ -163,6 +172,7 @@ public final class A2uiRenderManager {
                     }
                     toolkit.registerTool(
                             new A2uiTreeRenderTool(renderer, submitted::set, lastRejection::set));
+                    RuntimeContext childContext = childContext(runtimeContext);
                     ReActAgent renderAgent =
                             ReActAgent.builder()
                                     .name("a2ui_render_agent")
@@ -171,6 +181,10 @@ public final class A2uiRenderManager {
                                     .model(model)
                                     .toolkit(toolkit)
                                     .maxIters(config.renderMaxIters())
+                                    .permissionContext(
+                                            PermissionContextState.builder()
+                                                    .mode(PermissionMode.BYPASS)
+                                                    .build())
                                     .build();
                     Msg userMsg =
                             Msg.builder()
@@ -181,7 +195,7 @@ public final class A2uiRenderManager {
                                                     .build())
                                     .build();
                     return renderAgent
-                            .call(List.of(userMsg), runtimeContext)
+                            .call(List.of(userMsg), childContext)
                             .flatMap(
                                     reply -> {
                                         String envelope = submitted.get();
@@ -211,7 +225,7 @@ public final class A2uiRenderManager {
                             .doFinally(
                                     signal -> {
                                         if (signal == SignalType.CANCEL) {
-                                            renderAgent.interrupt(runtimeContext);
+                                            renderAgent.interrupt(childContext);
                                         }
                                     })
                             // Downstream of the guard on purpose: the timeout cancels upstream, so
@@ -234,6 +248,37 @@ public final class A2uiRenderManager {
                                                                     + ". Shrink the UI or raise"
                                                                     + " maxComponents.")));
                 });
+    }
+
+    /**
+     * Derives an isolated child context for the throwaway render sub-agent so parent mutable state,
+     * external tools ({@code ToolRequestConfig}), DI context, pinned model, and execution slots
+     * cannot leak into or be overwritten by the child while preserving {@code userId}, {@code
+     * sessionId}, and the shared {@link A2uiRunState} holder.
+     */
+    private static RuntimeContext childContext(RuntimeContext parent) {
+        if (parent == null) {
+            return RuntimeContext.empty();
+        }
+        A2uiRunState.install(parent);
+        RuntimeContext child =
+                RuntimeContext.builder(parent)
+                        .threadId(null)
+                        .turnId(null)
+                        .runId(null)
+                        .agentState(null)
+                        .toolExecutionContext(null)
+                        .toolRequestConfig(null)
+                        .build();
+        child.put(Model.class, null);
+        child.put(InvocationRecorder.CONTEXT_KEY, null);
+        child.put(InvocationRecorder.PARENT_KEY, null);
+        child.put(AgentExecutionHost.class, null);
+        child.put(AgentExecutionPosition.class, null);
+        child.put(ModelInvocation.class, null);
+        child.put(ExecutionIdentity.CONTEXT_KEY, null);
+        child.put(ToolUseBlock.class, null);
+        return child;
     }
 
     private static String userPrompt(String description, String context) {
