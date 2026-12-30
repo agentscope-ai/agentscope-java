@@ -18,6 +18,7 @@ package io.agentscope.extensions.jdbc.dialect.vendor;
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
 import java.io.InputStream;
+import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.util.List;
@@ -241,5 +242,64 @@ public class H2Dialect extends AbstractJdbcDialect {
     @Override
     public boolean supports(DatabaseMetaData metaData) throws SQLException {
         return metaData.getDatabaseProductName().toLowerCase(Locale.ROOT).contains("h2");
+    }
+
+    @Override
+    public String durableName() {
+        return "h2";
+    }
+
+    @Override
+    public boolean durableShared() {
+        return false;
+    }
+
+    @Override
+    public int durableIsolation(boolean writable) {
+        // REPEATABLE READ does not pin unread tables to the original snapshot.
+        return writable
+                ? Connection.TRANSACTION_READ_COMMITTED
+                : Connection.TRANSACTION_SERIALIZABLE;
+    }
+
+    @Override
+    public String durableQueueKey(String column) {
+        return durableOrderedKey(column);
+    }
+
+    @Override
+    public String durableClock() {
+        // CURRENT_TIMESTAMP is fixed at transaction start in regular mode.
+        return "DATEDIFF('MILLISECOND',TIMESTAMP WITH TIME ZONE '1970-01-01"
+                + " 00:00:00+00',(SELECT EXECUTING_STATEMENT_START FROM INFORMATION_SCHEMA.SESSIONS"
+                + " WHERE SESSION_ID=SESSION_ID()))";
+    }
+
+    @Override
+    public String durableOrderedKey(String key) {
+        return "STRINGTOUTF8(" + key + ")";
+    }
+
+    @Override
+    public String durableBound() {
+        return "STRINGTOUTF8(?)";
+    }
+
+    @Override
+    public String durablePartSql() {
+        return "MERGE INTO durable_parts(record_key,part_key,payload) KEY(record_key,part_key)"
+                + " VALUES (?,?,?)";
+    }
+
+    @Override
+    public String durableWorkSql() {
+        return "MERGE INTO durable_work(queue,record_key,work_id,ready_at,payload)"
+                + " KEY(queue,record_key,work_id) VALUES (?,?,?,?,?)";
+    }
+
+    @Override
+    public String durableInsertSql() {
+        // H2 locks an existing row and updates only the supplied column, preserving payload.
+        return "MERGE INTO durable_records(record_key) KEY(record_key) VALUES (?)";
     }
 }

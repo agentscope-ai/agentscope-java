@@ -204,4 +204,38 @@ class DialectBuilderTableGroupsTest {
             return rs.getInt(1) > 0;
         }
     }
+
+    @Test
+    void durableOnlyDoesNotInitializeHarness() throws SQLException {
+        DataSource ds = H2TestSupport.createDataSource("groups_durable");
+        var dialect =
+                AbstractJdbcDialect.from(ds)
+                        .enableBaseTables(false)
+                        .enableDurableTables(true)
+                        .build();
+        assertTrue(dialect.isDurableTablesEnabled());
+        assertFalse(tableExists(ds, dialect.storeTableName()));
+        assertFalse(tableExists(ds, dialect.skillTableName()));
+        for (String table : dialect.durableTableDdls().keySet()) assertTrue(tableExists(ds, table));
+        AbstractJdbcDialect.from(ds)
+                .enableBaseTables(false)
+                .enableDurableTables(true)
+                .autoCreateTable(false)
+                .build();
+    }
+
+    @Test
+    void durableValidationIsOptIn() throws SQLException {
+        DataSource ds = H2TestSupport.createDataSource("groups_durable_validate");
+        var dialect = AbstractJdbcDialect.from(ds).build();
+        assertFalse(dialect.isDurableTablesEnabled());
+        assertFalse(tableExists(ds, "durable_records"));
+        assertThrows(
+                IllegalStateException.class,
+                () ->
+                        AbstractJdbcDialect.from(ds)
+                                .enableDurableTables(true)
+                                .autoCreateTable(false)
+                                .build());
+    }
 }

@@ -1745,9 +1745,7 @@ public abstract class SessionBackendContract {
         assertTrue(capabilities.durable());
         assertTrue(capabilities.atomicCheckpointAndIntent());
         assertTrue(capabilities.fencedOwnership());
-        assertEquals(
-                System.getProperty("durable.test.jdbcUrl") != null,
-                capabilities.sharedAcrossHosts());
+        assertEquals(expectedSharedAcrossHosts(), capabilities.sharedAcrossHosts());
         submit();
         var lease = claim();
         backend.commit(
@@ -5352,5 +5350,10 @@ public abstract class SessionBackendContract {
                                 awaitReq.executionId(),
                                 pollReq.executionId()),
                         List.of()));
+    }
+
+    /** The original fixtures select PostgreSQL through durable.test.jdbcUrl. */
+    protected boolean expectedSharedAcrossHosts() {
+        return System.getProperty("durable.test.jdbcUrl") != null;
     }
 }
