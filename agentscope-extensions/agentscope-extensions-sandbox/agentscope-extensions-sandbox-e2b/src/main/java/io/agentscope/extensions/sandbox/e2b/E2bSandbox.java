@@ -19,6 +19,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.sandbox.AbstractBaseSandbox;
 import io.agentscope.harness.agent.sandbox.ExecResult;
+import io.agentscope.harness.agent.sandbox.PrewarmableSandbox;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxFileTransfer;
@@ -28,6 +29,8 @@ import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshot;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -46,7 +49,8 @@ import org.slf4j.LoggerFactory;
  * envd Filesystem REST API; {@link E2bPersistenceMode#NATIVE_SNAPSHOT} uses the platform
  * snapshot API and {@link E2bSnapshotRefs} marker bytes in the Harness snapshot stream.
  */
-public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransfer {
+public class E2bSandbox extends AbstractBaseSandbox
+        implements SandboxFileTransfer, PrewarmableSandbox {
 
     private static final Logger log = LoggerFactory.getLogger(E2bSandbox.class);
 
@@ -92,6 +96,26 @@ public class E2bSandbox extends AbstractBaseSandbox implements SandboxFileTransf
         workspace.setRoot(state.getWorkspaceRoot());
         state.setWorkspaceSpec(workspace);
         return state;
+    }
+
+    @Override
+    public void prewarm() throws Exception {
+        prepareAllocation();
+    }
+
+    @Override
+    public boolean isFresh() throws Exception {
+        String id = e2bState.getSandboxId();
+        if (id == null || id.isBlank() || !opt.getEnvs().isEmpty()) return false;
+        JsonNode info = platform.getSandbox(id);
+        if (!id.equals(info.path("sandboxID").asText())
+                || !"running".equals(info.path("state").asText())
+                || !info.hasNonNull("endAt")) return false;
+        // Reserve at least half the configured lifetime for the session itself.
+        Duration remaining =
+                Duration.between(Instant.now(), Instant.parse(info.get("endAt").asText()));
+        return remaining.compareTo(Duration.ofSeconds(opt.getSandboxTimeoutSeconds()).dividedBy(2))
+                >= 0;
     }
 
     @Override

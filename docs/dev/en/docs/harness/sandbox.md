@@ -35,6 +35,27 @@ agent.call(msg, RuntimeContext.builder()
 
 Same `userId` across `call()` → automatically reuses the same sandbox (or restores from snapshot). Different `userId` → separate sandbox. When `userId` is absent, falls back to `sessionId` as the isolation key.
 
+## Prewarming Docker and E2B sandboxes
+
+For a long-lived agent, pass the configured spec to `.filesystem(spec)` before building the agent. Each manager prepares its own blank sandboxes. Idle remote instances can incur charges. Close the agent to drain outstanding builds and delete unused instances.
+
+```java
+import io.agentscope.harness.agent.sandbox.SandboxPrewarmConfig;
+import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
+import java.time.Duration;
+
+var spec = new DockerFilesystemSpec().image("ubuntu:24.04");
+spec.prewarm(SandboxPrewarmConfig.builder()
+    .size(3)
+    .maxCreating(2)
+    .acquireTimeout(Duration.ofSeconds(2))
+    .build());
+```
+
+The defaults are zero slots (disabled), one background build at a time and a two-second wait. New sessions take a ready sandbox first. If only an in-flight build is available, the session waits up to `acquireTimeout` and then creates one on demand. An empty pool triggers immediate creation. A late build may return to the pool only while it is healthy, unassigned and there is room.
+
+The session restores its snapshot and applies its authorized files at checkout. Used sandboxes never return to the pool. Existing sessions still take precedence. Bind mounts, workspace environment overrides, custom Docker run arguments or published ports, and E2B native snapshots, volumes or environment suppliers bypass prewarming. E2B checks for a running instance with at least half its configured lifetime remaining at both checkout and re-entry. Other backends continue to create on demand.
+
 ## IsolationScope — who shares a sandbox
 
 All sandbox configuration lives on the `SandboxFilesystemSpec` (e.g. `DockerFilesystemSpec`). The key parameter is `isolationScope`:

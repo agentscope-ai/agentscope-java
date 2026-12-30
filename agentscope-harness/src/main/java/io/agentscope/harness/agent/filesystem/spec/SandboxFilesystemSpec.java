@@ -20,6 +20,7 @@ import io.agentscope.harness.agent.sandbox.SandboxClient;
 import io.agentscope.harness.agent.sandbox.SandboxClientOptions;
 import io.agentscope.harness.agent.sandbox.SandboxContext;
 import io.agentscope.harness.agent.sandbox.SandboxExecutionGuard;
+import io.agentscope.harness.agent.sandbox.SandboxPrewarmConfig;
 import io.agentscope.harness.agent.sandbox.SandboxReleasePolicy;
 import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceEntry;
@@ -50,11 +51,29 @@ public abstract class SandboxFilesystemSpec {
             List.of("AGENTS.md", "skills", "subagents", "knowledge", ".skills-cache");
 
     private IsolationScope isolationScope;
+    private SandboxPrewarmConfig prewarmConfig = SandboxPrewarmConfig.builder().build();
+
     private SandboxReleasePolicy releasePolicy = SandboxReleasePolicy.DELETE;
     private SandboxSnapshotSpec snapshotSpecOverride;
     private SandboxExecutionGuard executionGuard;
     private boolean workspaceProjectionEnabled = true;
     private List<String> workspaceProjectionRoots = DEFAULT_WORKSPACE_PROJECTION_ROOTS;
+
+    /**
+     * Keep blank, single-use sandboxes ready for new sessions. Disabled by default.
+     *
+     * @param config limits for the pool owned by this agent
+     * @return this specification
+     */
+    public SandboxFilesystemSpec prewarm(SandboxPrewarmConfig config) {
+        prewarmConfig = Objects.requireNonNull(config);
+        return this;
+    }
+
+    /** @return the configured pool limits, disabled by default */
+    public SandboxPrewarmConfig getPrewarmConfig() {
+        return prewarmConfig;
+    }
 
     protected abstract SandboxClient<?> createClient();
 

@@ -16,8 +16,10 @@
 package io.agentscope.extensions.sandbox.e2b;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.agentscope.harness.agent.sandbox.PrewarmableSandbox;
 import io.agentscope.harness.agent.sandbox.Sandbox;
 import io.agentscope.harness.agent.sandbox.SandboxClient;
+import io.agentscope.harness.agent.sandbox.SandboxClientOptions;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxState;
@@ -32,7 +34,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** {@link SandboxClient} for E2B. */
-public class E2bSandboxClient implements SandboxClient<E2bSandboxClientOptions> {
+public class E2bSandboxClient
+        implements SandboxClient<E2bSandboxClientOptions>, PrewarmableSandbox.Provider {
 
     private static final Logger log = LoggerFactory.getLogger(E2bSandboxClient.class);
 
@@ -53,6 +56,15 @@ public class E2bSandboxClient implements SandboxClient<E2bSandboxClientOptions> 
                                 .findAndRegisterModules()
                                 .registerModule(new HarnessSandboxJacksonModule())
                                 .registerModule(new E2bHarnessSandboxJacksonModule());
+    }
+
+    @Override
+    public boolean supportsPrewarm(SandboxClientOptions options) {
+        if (options != null && !(options instanceof E2bSandboxClientOptions)) return false;
+        E2bSandboxClientOptions effective = merge((E2bSandboxClientOptions) options);
+        return effective.getPersistenceMode() == E2bPersistenceMode.TAR
+                && effective.getVolumeMounts().isEmpty()
+                && effective.getEnvs().isEmpty();
     }
 
     @Override

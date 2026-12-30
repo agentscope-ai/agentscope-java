@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.sandbox.impl.docker;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.sandbox.AbstractBaseSandbox;
 import io.agentscope.harness.agent.sandbox.ExecResult;
+import io.agentscope.harness.agent.sandbox.PrewarmableSandbox;
 import io.agentscope.harness.agent.sandbox.SandboxErrorCode;
 import io.agentscope.harness.agent.sandbox.SandboxException;
 import io.agentscope.harness.agent.sandbox.SandboxFileTransfer;
@@ -72,7 +73,8 @@ import org.slf4j.LoggerFactory;
  *       resolved — the isolation boundary is the container, not the subtree.</li>
  * </ul>
  */
-public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTransfer {
+public class DockerSandbox extends AbstractBaseSandbox
+        implements SandboxFileTransfer, PrewarmableSandbox {
 
     private static final Logger log = LoggerFactory.getLogger(DockerSandbox.class);
 
@@ -101,6 +103,19 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
      *
      * @throws Exception if the container cannot be started
      */
+    @Override
+    public void prewarm() throws Exception {
+        prepareAllocation();
+    }
+
+    @Override
+    public boolean isFresh() throws Exception {
+        String id = dockerState.getContainerId();
+        if (id == null || id.isBlank()) return false;
+        ContainerInspection inspection = inspectContainer(id);
+        return inspection.state() == ContainerState.RUNNING && id.equals(inspection.containerId());
+    }
+
     @Override
     protected void doPrepareSandbox() throws Exception {
         containerCreatedDuringStart = null;

@@ -35,6 +35,27 @@ agent.call(msg, RuntimeContext.builder()
 
 同一 `userId` 的多次 `call()` → 自动复用同一沙箱（或从快照恢复）；不同 `userId` → 各自独立。如果 `userId` 缺失，自动降级为按 `sessionId` 隔离。
 
+## 预热 Docker 和 E2B 沙箱
+
+长期运行的 Agent 可以在构建前通过 `.filesystem(spec)` 传入下面的配置。每个管理器独立准备空白沙箱，空闲的远程实例也可能产生费用。关闭 Agent 时会等待正在创建的实例完成，并删除未分配的实例。
+
+```java
+import io.agentscope.harness.agent.sandbox.SandboxPrewarmConfig;
+import io.agentscope.harness.agent.sandbox.impl.docker.DockerFilesystemSpec;
+import java.time.Duration;
+
+var spec = new DockerFilesystemSpec().image("ubuntu:24.04");
+spec.prewarm(SandboxPrewarmConfig.builder()
+    .size(3)
+    .maxCreating(2)
+    .acquireTimeout(Duration.ofSeconds(2))
+    .build());
+```
+
+默认容量为 0（关闭），后台最多同时创建 1 个，等待上限为 2 秒。新会话优先领取就绪实例。只有正在创建的实例时，最多等待 `acquireTimeout`，超时就按需创建。池空时立即创建。超时后才建好的实例只有在健康、尚未分配且池内有空间时才会重新入池。
+
+领取后才恢复会话快照并同步本次授权的文件。使用过的实例不会回池，已有会话仍优先恢复。绑定挂载、工作区环境变量、Docker 自定义启动参数或端口映射，以及 E2B 原生快照、卷或环境变量供应器都会绕过预热。E2B 在领取和重新入池时均要求实例处于运行状态，且剩余寿命至少为配置时长的一半。其他后端继续按需创建。
+
 ## IsolationScope —— 谁和谁共享同一沙箱
 
 所有沙箱配置都集中在 `SandboxFilesystemSpec`（如 `DockerFilesystemSpec`）上。核心参数是 `isolationScope`：
