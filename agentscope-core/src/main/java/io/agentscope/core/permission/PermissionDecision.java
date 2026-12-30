@@ -101,6 +101,7 @@ public final class PermissionDecision {
      * ASK decisions may be suppressed by a matching allow rule (remembered consent).
      */
     @JsonProperty("mandatory_approval")
+    @JsonInclude(JsonInclude.Include.NON_DEFAULT)
     public boolean isMandatoryApproval() {
         return mandatoryApproval;
     }
