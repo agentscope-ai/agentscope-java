@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -106,7 +107,7 @@ public final class FilesystemUtils {
         if (dot < 0) {
             return "text";
         }
-        String ext = path.substring(dot).toLowerCase();
+        String ext = path.substring(dot).toLowerCase(Locale.ROOT);
         return BINARY_EXTENSIONS.contains(ext) ? "binary" : "text";
     }
 
