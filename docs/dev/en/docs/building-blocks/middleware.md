@@ -78,6 +78,8 @@ ReActAgent agent =
 
 `middleware(...)` (singular) adds one; `middlewares(...)` accepts `List<? extends MiddlewareBase>`. Hooks not implemented by a middleware are skipped at zero cost.
 
+For optional observation of user topic changes, see [Session Drift Meter](/dev/en/docs/building-blocks/session-drift-meter). This extension uses an explicitly supplied embedding model and exposes asynchronous snapshots without changing agent context.
+
 ## Built-in middlewares
 
 The six middleware classes in `agentscope-core` have different setup requirements when using `ReActAgent`.
