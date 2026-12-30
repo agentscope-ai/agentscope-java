@@ -36,15 +36,19 @@ import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.context.ContextBudgetExceededException;
 import io.agentscope.harness.agent.context.ContextModelCalls;
+import io.agentscope.harness.agent.context.MessageDates;
 import io.agentscope.harness.agent.memory.MemoryFlushManager;
 import io.agentscope.harness.agent.memory.compaction.CompactContextTool.Batch;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig.TruncateArgsConfig;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -616,12 +620,19 @@ public class ConversationCompactor {
                                 + JsonUtils.getJsonCodec().toJson(rc.getThreadId())
                                 + ")";
 
+        ZoneId zone = MessageDates.resolveClock(rc).getZone();
+        LocalDate turnDate = MessageDates.resolveTurnDate(rc);
+        CoveredDates coveredDates = extractCoveredDates(summaryInput, zone);
+
         // 主动请求可以提前生成摘要，但不能提前触发历史截断。
         String fallbackReference =
                 !batch.proactive || shouldCompact(messages, totalTokens, config, false)
                         ? historyReference
                         : null;
-        Mono<Optional<String>> summaryStep = summarizePrefix(summaryInput, config);
+        // Step 4: LLM summarization of prior summaries plus the newly compacted prefix. Only a
+        // complete summary whose full candidate actually shrinks the conversation may replace
+        // history; anything else keeps the lightweight reductions alone.
+        Mono<Optional<String>> summaryStep = summarizePrefix(summaryInput, config, turnDate, zone);
         if (archivedHistory != null && fallbackReference != null) {
             summaryStep =
                     summaryStep.onErrorResume(
@@ -648,6 +659,16 @@ public class ConversationCompactor {
                                     "context.covered_messages",
                                     replacedPrefix.stream().map(Msg::getId).toList());
                             summaryMetadata.put("context.summary_model", model.getModelName());
+                            if (coveredDates.start() != null) {
+                                summaryMetadata.put(
+                                        MessageDates.METADATA_COVERED_DATE_START,
+                                        coveredDates.start().toString());
+                            }
+                            if (coveredDates.end() != null) {
+                                summaryMetadata.put(
+                                        MessageDates.METADATA_COVERED_DATE_END,
+                                        coveredDates.end().toString());
+                            }
                             if (carriedLatestUser != null && carriedLatestUser.getId() != null) {
                                 summaryMetadata.put(
                                         CARRIED_LATEST_USER_ID_METADATA_KEY,
@@ -658,7 +679,8 @@ public class ConversationCompactor {
                                                     summary.get(),
                                                     historyReference,
                                                     hasUnseenTail,
-                                                    carriedLatestUser != null)
+                                                    carriedLatestUser != null,
+                                                    coveredDates.latestTimestamp())
                                             .withMetadata(Map.copyOf(summaryMetadata));
                             List<Msg> compacted = new ArrayList<>();
                             compacted.add(summaryMsg);
@@ -1030,8 +1052,9 @@ public class ConversationCompactor {
      * providers that do not report one keep working. Rejection yields {@code Optional.empty()}
      * rather than an error, so already-successful lightweight reductions still apply.
      */
-    private Mono<Optional<String>> summarizePrefix(List<Msg> prefix, CompactionConfig config) {
-        List<String> parts = renderSummaryMessages(prefix);
+    private Mono<Optional<String>> summarizePrefix(
+            List<Msg> prefix, CompactionConfig config, LocalDate turnDate, ZoneId zone) {
+        List<String> parts = renderSummaryMessages(prefix, turnDate, zone);
         if (parts.isEmpty()) {
             return Mono.just(Optional.of("No previous conversation history."));
         }
@@ -1064,17 +1087,17 @@ public class ConversationCompactor {
                         error -> {
                             if (parts.size() > 1) {
                                 int split = parts.size() / 2;
-                                return summarizeInOrder(
-                                        parts.subList(0, split),
-                                        parts.subList(split, parts.size()),
-                                        prior,
-                                        template);
+                                List<String> first = parts.subList(0, split);
+                                List<String> rest =
+                                        carryDateHeader(first, parts.subList(split, parts.size()));
+                                return summarizeInOrder(first, rest, prior, template);
                             }
                             if (parts.isEmpty() || !template.contains("{messages}")) {
                                 return Mono.error(error);
                             }
                             String part = parts.get(0);
-                            int labelEnd = part.indexOf(": ");
+                            int bodyStart = dateHeaderPrefixLength(part);
+                            int labelEnd = part.indexOf(": ", bodyStart);
                             if (labelEnd < 0) {
                                 return Mono.error(error);
                             }
@@ -1096,6 +1119,34 @@ public class ConversationCompactor {
                                     prior,
                                     template);
                         });
+    }
+
+    private static List<String> carryDateHeader(List<String> first, List<String> rest) {
+        if (rest.isEmpty() || rest.get(0).startsWith("Date: ")) {
+            return rest;
+        }
+        for (int i = first.size() - 1; i >= 0; i--) {
+            String header = extractDateHeader(first.get(i));
+            if (header != null) {
+                List<String> carried = new ArrayList<>(rest);
+                carried.set(0, header + "\n\n" + carried.get(0));
+                return carried;
+            }
+        }
+        return rest;
+    }
+
+    private static String extractDateHeader(String part) {
+        int end = dateHeaderPrefixLength(part);
+        return end == 0 ? null : part.substring(0, end - 2);
+    }
+
+    private static int dateHeaderPrefixLength(String part) {
+        if (!part.startsWith("Date: ")) {
+            return 0;
+        }
+        int sep = part.indexOf("\n\n");
+        return sep < 0 ? 0 : sep + 2;
     }
 
     private Mono<Optional<String>> summarizeInOrder(
@@ -1169,16 +1220,101 @@ public class ConversationCompactor {
      * boundary.
      */
     static String formatMessagesForSummary(List<Msg> messages) {
-        return String.join("\n\n", renderSummaryMessages(messages));
+        ZoneId zone = ZoneId.systemDefault();
+        return formatMessagesForSummary(messages, LocalDate.now(zone), zone);
     }
 
-    private static List<String> renderSummaryMessages(List<Msg> messages) {
-        return messages.stream()
-                .filter(m -> m.getRole() != null && m.getRole() != MsgRole.SYSTEM)
-                .filter(message -> !excludedFromCompactionModelInput(message))
-                .map(ConversationCompactor::renderMessageForSummary)
-                .filter(s -> !s.isBlank())
-                .toList();
+    static String formatMessagesForSummary(List<Msg> messages, LocalDate turnDate, ZoneId zone) {
+        return String.join("\n\n", renderSummaryMessages(messages, turnDate, zone));
+    }
+
+    private static List<String> renderSummaryMessages(
+            List<Msg> messages, LocalDate turnDate, ZoneId zone) {
+        ZoneId effectiveZone = zone != null ? zone : ZoneId.systemDefault();
+        List<RenderedMessage> rendered = new ArrayList<>();
+        Set<LocalDate> observedDates = new LinkedHashSet<>();
+        for (Msg m : messages) {
+            if (m.getRole() == null
+                    || m.getRole() == MsgRole.SYSTEM
+                    || excludedFromCompactionModelInput(m)) {
+                continue;
+            }
+            String text = renderMessageForSummary(m);
+            if (text.isBlank()) {
+                continue;
+            }
+            rendered.add(new RenderedMessage(m, text));
+            MessageDates.DateRange range = messageDateRange(m, effectiveZone);
+            if (range != null) {
+                observedDates.add(range.start());
+                observedDates.add(range.end());
+            }
+        }
+        boolean includeDates =
+                observedDates.size() >= 2
+                        || (turnDate != null
+                                && observedDates.stream().anyMatch(d -> d.isBefore(turnDate)));
+        if (!includeDates) {
+            return rendered.stream().map(RenderedMessage::text).toList();
+        }
+
+        List<String> chunks = new ArrayList<>(rendered.size());
+        LocalDate currentDate = null;
+        for (RenderedMessage entry : rendered) {
+            Msg m = entry.message();
+            MessageDates.DateRange range = messageDateRange(m, effectiveZone);
+            String dateHeader = null;
+            if (range != null) {
+                if (SUMMARY_MSG_NAME.equals(m.getName())) {
+                    dateHeader = "Date: " + range.format();
+                    currentDate = range.isSingleDay() ? range.end() : null;
+                } else if (!range.start().equals(currentDate)) {
+                    dateHeader = "Date: " + MessageDates.formatDate(range.start());
+                    currentDate = range.start();
+                }
+            }
+            chunks.add(dateHeader != null ? dateHeader + "\n\n" + entry.text() : entry.text());
+        }
+        return chunks;
+    }
+
+    private record RenderedMessage(Msg message, String text) {}
+
+    private record CoveredDates(LocalDate start, LocalDate end, String latestTimestamp) {}
+
+    private static CoveredDates extractCoveredDates(List<Msg> messages, ZoneId zone) {
+        LocalDate earliest = null;
+        LocalDate latest = null;
+        String latestTimestamp = null;
+        for (Msg msg : messages) {
+            if (msg.getRole() == MsgRole.SYSTEM || excludedFromCompactionModelInput(msg)) {
+                continue;
+            }
+            MessageDates.DateRange range = messageDateRange(msg, zone);
+            if (range == null) {
+                continue;
+            }
+            if (earliest == null || range.start().isBefore(earliest)) {
+                earliest = range.start();
+            }
+            if (latest == null || !range.end().isBefore(latest)) {
+                latest = range.end();
+                if (msg.getTimestamp() != null
+                        && !msg.getTimestamp().isBlank()
+                        && MessageDates.parseDate(msg.getTimestamp(), zone) != null) {
+                    latestTimestamp = msg.getTimestamp();
+                }
+            }
+        }
+        return new CoveredDates(earliest, latest, latestTimestamp);
+    }
+
+    private static MessageDates.DateRange messageDateRange(Msg msg, ZoneId zone) {
+        if (SUMMARY_MSG_NAME.equals(msg.getName())) {
+            return MessageDates.resolveSummaryDateRange(msg, zone);
+        }
+        LocalDate date = MessageDates.parseDate(msg.getTimestamp(), zone);
+        return date == null ? null : new MessageDates.DateRange(date, date);
     }
 
     private static boolean excludedFromCompactionModelInput(Msg message) {
@@ -1241,7 +1377,7 @@ public class ConversationCompactor {
 
     private static String escapeTranscriptLabels(String text) {
         return text.replaceAll(
-                "(?m)^(?!\\A)(Human|AI|Tool|PriorSummary|FrameworkMessage):", "\\\\$1:");
+                "(?m)^(?!\\A)(Human|AI|Tool|PriorSummary|FrameworkMessage|Date):", "\\\\$1:");
     }
 
     /** Keep every argument name and short value; abbreviate large values individually. */
@@ -1326,6 +1462,16 @@ public class ConversationCompactor {
             String historyReference,
             boolean hasUnseenTail,
             boolean carriedLatestUser) {
+        return buildSummaryMessage(
+                summary, historyReference, hasUnseenTail, carriedLatestUser, null);
+    }
+
+    static Msg buildSummaryMessage(
+            String summary,
+            String historyReference,
+            boolean hasUnseenTail,
+            boolean carriedLatestUser,
+            String coveredTimestamp) {
         String historyHint =
                 historyReference == null
                         ? ""
@@ -1362,12 +1508,16 @@ public class ConversationCompactor {
                             + "without seeing them — something it describes as pending may "
                             + "already be done there.";
         }
-        return Msg.builder()
-                .id(buildSummaryMessageId(content))
-                .role(MsgRole.USER)
-                .name(SUMMARY_MSG_NAME)
-                .content(TextBlock.builder().text(content).build())
-                .build();
+        Msg.Builder builder =
+                Msg.builder()
+                        .id(buildSummaryMessageId(content))
+                        .role(MsgRole.USER)
+                        .name(SUMMARY_MSG_NAME)
+                        .content(TextBlock.builder().text(content).build());
+        if (coveredTimestamp != null && !coveredTimestamp.isBlank()) {
+            builder.timestamp(coveredTimestamp);
+        }
+        return builder.build();
     }
 
     private static String buildSummaryMessageId(String content) {

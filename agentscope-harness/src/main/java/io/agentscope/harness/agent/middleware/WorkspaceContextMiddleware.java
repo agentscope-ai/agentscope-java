@@ -20,6 +20,7 @@ import io.agentscope.core.agent.AgentExecutionHost;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.harness.agent.context.ContextItem;
 import io.agentscope.harness.agent.context.HarnessContextBuilder;
+import io.agentscope.harness.agent.context.MessageDates;
 import io.agentscope.harness.agent.context.WorkspaceContextMaterials;
 import io.agentscope.harness.agent.filesystem.AbstractFilesystem;
 import io.agentscope.harness.agent.filesystem.CompositeFilesystem;
@@ -38,8 +39,6 @@ import java.nio.CharBuffer;
 import java.nio.charset.CharsetEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
@@ -299,7 +298,7 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
                                 "session_state",
                                 HarnessContextBuilder.SESSION_STATE_SOURCE_ID,
                                 false,
-                                buildTurnDateSection()),
+                                buildTurnDateSection(rc)),
                         new ContextItem("memory", "workspace:MEMORY.md", memoryContent),
                         new ContextItem(
                                 "knowledge",
@@ -602,8 +601,8 @@ public class WorkspaceContextMiddleware implements HarnessRuntimeMiddleware {
     }
 
     /** Keep the store key in RuntimeContext so it cannot split the model's shared prefix. */
-    private static String buildTurnDateSection() {
-        String today = LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE MMM d, yyyy"));
+    private static String buildTurnDateSection(RuntimeContext rc) {
+        String today = MessageDates.formatDate(MessageDates.resolveTurnDate(rc));
         return "Today's date: " + today + " (resolved at the start of this conversation turn)\n";
     }
 
