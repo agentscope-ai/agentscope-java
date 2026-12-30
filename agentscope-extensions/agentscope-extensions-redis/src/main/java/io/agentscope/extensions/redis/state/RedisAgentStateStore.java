@@ -421,16 +421,13 @@ public class RedisAgentStateStore implements AgentStateStore {
                 keysToDelete.add(keysKey);
 
                 for (String trackedKey : trackedKeys) {
+                    String stateKey = keyLayout.getStateKey(trackedKey);
+                    keysToDelete.add(stateKey);
+                    keysToDelete.add(RedisStateVersionSupport.versionKey(stateKey));
+                    // A list marker and a single state named "foo:list" share the same
+                    // physical key. Clean up both possible sidecars for existing sessions.
                     if (RedisAgentStateKeyLayout.isListTrackKey(trackedKey)) {
-                        String baseKey =
-                                RedisAgentStateKeyLayout.baseKeyFromListTrackKey(trackedKey);
-                        keysToDelete.add(keyLayout.getListKey(baseKey));
-                        keysToDelete.add(keyLayout.getListKey(baseKey) + HASH_SUFFIX);
-                    } else {
-                        keysToDelete.add(keyLayout.getStateKey(trackedKey));
-                        keysToDelete.add(
-                                RedisStateVersionSupport.versionKey(
-                                        keyLayout.getStateKey(trackedKey)));
+                        keysToDelete.add(stateKey + HASH_SUFFIX);
                     }
                 }
 
