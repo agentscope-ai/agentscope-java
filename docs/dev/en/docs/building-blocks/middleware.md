@@ -8,7 +8,7 @@ zh_link: /dev/zh/docs/building-blocks/middleware
 
 Agent middleware lets you inject custom logic (logging, tracing, input rewriting, access control, …) at key points in an agent's execution flow without modifying the agent or model code.
 
-In AgentScope Java, you can hook into 9 places — covering the full call lifecycle: state binding before the pipeline, the reply flow down to the raw model API call, event production, the final-answer boundary, and post-result completion:
+In AgentScope Java, you can hook into 10 places — covering the full call lifecycle: state binding before the pipeline, the reply flow down to the raw model API call, event production, the final-answer boundary, and post-result completion:
 
 | Position | Type | Description |
 |----------|------|-------------|
@@ -16,6 +16,7 @@ In AgentScope Java, you can hook into 9 places — covering the full call lifecy
 | `onReasoning` | Onion | Wraps one reasoning step in the ReAct loop (input assembly → model call → streaming decode) |
 | `onActing` | Onion | Wraps the execution of a single tool call |
 | `onModelCall` | Onion | Wraps a raw `ChatModel` API call — closest to the model |
+| `onPreparedModelCall` | Awaited notification | Observes the finalized request after `ModelRequestPreparer` and before provider formatting; read-only, with no `next` |
 | `onSystemPrompt` | Transformer | Triggers when the system prompt is assembled; multiple middlewares run in sequence, each transforming the previous output |
 | `onAgentStateReady` | Notification | Fires once per call as soon as this call's `AgentState` is ready — before the input enters the pipeline (pre-call hooks, memory, reasoning) |
 | `onAgentEvent` | Notification | Synchronously observes `recordEvent` events, excluding the outer lifecycle envelope and external injections; read-only and independent of consumer demand |
@@ -38,6 +39,7 @@ onAgent/
 │   ├── onReasoning/
 │   │   ├── onSystemPrompt (assemble system prompt)
 │   │   └── onModelCall (model API call)
+│   │       └── onPreparedModelCall (after request preparation, before formatting)
 │   └── onActing (per tool call)
 ├── onFinalAnswer (final-answer exits: normal finish / maxIters summary / returnDirect)
 └── onAgentFinish (successful call complete, before journal checkpoint/writer release)
@@ -58,7 +60,7 @@ recordEvent: assign executionIdentity → onAgentEvent → outer BUFFER / forwar
 
 ## Equipping middleware
 
-AgentScope packs a set of hooks into a single `MiddlewareBase` implementation — one middleware class can implement any subset of the 9 hooks (onion/transformer hooks not implemented default to `next.apply(input)`; notification hooks default to a no-op / immediate completion; the gate hook defaults to accepting the candidate). Pass the instances to the builder's `middlewares(...)`:
+AgentScope packs a set of hooks into a single `MiddlewareBase` implementation — one middleware class can implement any subset of the 10 hooks (onion/transformer hooks not implemented default to `next.apply(input)`; notification hooks default to a no-op / immediate completion; the gate hook defaults to accepting the candidate). Pass the instances to the builder's `middlewares(...)`:
 
 ```java
 import io.agentscope.core.ReActAgent;
@@ -80,7 +82,7 @@ ReActAgent agent =
 
 ## Built-in middlewares
 
-The six middleware classes in `agentscope-core` have different setup requirements when using `ReActAgent`.
+The built-in middleware classes in `agentscope-core` have different setup requirements when using `ReActAgent`.
 
 | Middleware | What it does | How to enable it |
 | --- | --- | --- |
@@ -90,6 +92,7 @@ The six middleware classes in `agentscope-core` have different setup requirement
 | `ToolSearchMiddleware` | Lets the model discover tools on demand with `tool_search` within the request's allowed tools. | Pass the same `Toolkit` to `.toolkit(toolkit)` and `.middleware(new ToolSearchMiddleware(toolkit))`. |
 | `OtelTracingMiddleware` | Records agent, model and tool spans with OpenTelemetry. | Add `.middleware(new OtelTracingMiddleware())`. |
 | `FinalAnswerFilterMiddleware` | Streams answer text only from the final reasoning round. | Add `.middleware(new FinalAnswerFilterMiddleware())`. |
+| `PromptCacheDiagnostics` | Reports provider cache usage and local request-prefix changes for diagnosis. | Add `.middleware(PromptCacheDiagnostics.builder().listener(...).build())`. |
 
 <Accordion title="Harness and integration middleware">
 
@@ -107,6 +110,40 @@ The six middleware classes in `agentscope-core` have different setup requirement
 For protocol and judge integrations, see [AG-UI input deduplication](/dev/en/integration/protocol/agui), [JEV](/dev/en/docs/harness/jev/index) and [OpenAI Decisions](/dev/en/integration/judge/openai-decisions).
 
 </Accordion>
+
+### PromptCacheDiagnostics
+
+`PromptCacheDiagnostics` is an opt-in observer for prompt-cache troubleshooting. It fingerprints the request after `ModelRequestPreparer`, reads the matching `ChatUsage` from `ModelCallEndEvent`, and compares the request with the previous successful call for the same `(userId, sessionId, threadId, purpose)`. The report keeps **Server cache usage** and **Local request diff** separate. Possible causes are only hints: an unchanged local fingerprint does not prove that the server evicted the cache.
+
+System content is fingerprinted block by block (`system[0]`, `system[1]`, …), so a change to a trailing volatile block does not erase the reusable prefix before it. Message fingerprints include request-affecting metadata such as cache-control directives, the system cache-prefix boundary, history-merge overrides, and model-replay controls. Framework-generated message IDs, timestamps, synthetic/reminder labels, and active tool-group names are excluded from the hash and never copied into diagnostics.
+
+```java
+import io.agentscope.core.diagnostics.PromptCacheDiagnostics;
+import java.time.Duration;
+
+PromptCacheDiagnostics diagnostics =
+        PromptCacheDiagnostics.builder()
+                .noiseFloorTokens(1024)
+                .ttl(Duration.ofMinutes(5))
+                .maxTrackedSessions(1024)
+                .listener(d -> System.out.println(d.format()))
+                .build();
+
+ReActAgent agent =
+        ReActAgent.builder()
+                .name("assistant")
+                .model(model)
+                .middleware(diagnostics)
+                .build();
+```
+
+The middleware is inactive unless registered: without it no fingerprinting runs. Its tracker is in-memory, bounded, and keyed per session and purpose; `REASONING` and `SUMMARY` calls have separate baselines. Only SHA-256 digests, weights, and small counters are kept — never prompt text, tool definitions, image data, or URLs. The report identifies calls by `callId`, `purpose`, and opaque session/agent correlation IDs. It is delivered only to the configured listener, off the event loop; diagnostics failures are isolated from the model call.
+
+A built-in fallback re-runs request preparation for the actual fallback model, and that prepared request is also observed before it starts. The fallback preparation retains the productive call's logical `callId`, replacing the failed primary snapshot; only the outer successful end event commits it. Failed or cancelled calls and a failed fallback therefore do not advance the baseline.
+
+For a credential-free walkthrough of tool-group invalidation, `PromptCacheToolGroupDiagnosticsExample` keeps the same session, activates a second tool group between calls, and uses a deterministic local model to report fixed cache usage.
+
+`onPreparedModelCall` is the read-only hook behind this feature. The request is already finalized, so the hook has no `next` and returns `Mono<Void>`; it cannot replace the request or short-circuit the call. The returned completion signal is awaited before the model starts. `PreparedModelCall.callId()` is the same value as the matching outer event's `replyId`, which lets middleware pair it with `ChatUsage` through `onAgentEvent`. During fallback, the fallback preparation is observed again with that same logical ID; a higher-level caller should treat the final successful end event as the outcome. To compare against a previous baseline, declare both `ON_PREPARED_MODEL_CALL` and `ON_AGENT_EVENT` in `activePoints()`.
 
 ### OtelTracingMiddleware
 
@@ -344,6 +381,7 @@ Input record types per hook (under `io.agentscope.core.middleware`):
 | `onReasoning` | `ReasoningInput` | `messages: List<Msg>`, `tools: List<ToolSchema>`, `options: GenerateOptions` |
 | `onActing` | `ActingInput` | `toolCalls: List<ToolUseBlock>` |
 | `onModelCall` | `ModelCallInput` | `messages`, `tools`, `options`, `model: Model` |
+| `onPreparedModelCall` | `PreparedModelCall` | `callId: String`, `purpose: ModelRequestPreparer.Purpose`, `input: ModelCallInput` (returns a `Mono<Void>` completion signal) |
 | `onSystemPrompt` | `String` | The current prompt |
 | `onAgentStateReady` | — (direct parameters) | `state: AgentState`, `inputMessages: List<Msg>` |
 | `onAgentEvent` | — (direct parameters) | `event: AgentEvent` (`io.agentscope.core.event`, read-only) |
@@ -352,7 +390,7 @@ Input record types per hook (under `io.agentscope.core.middleware`):
 
 To replace fields flowing into the next layer, construct a new input record, then call `next.apply(...)`.
 
-Runnable examples: `agentscope-examples/documentation/.../middleware/CustomizedMiddlewareExample.java`, `middleware/ModelCallMiddlewareExample.java`, `middleware/SystemPromptMiddlewareExample.java`.
+Runnable examples: `agentscope-examples/documentation/.../middleware/CustomizedMiddlewareExample.java`, `middleware/ModelCallMiddlewareExample.java`, `middleware/SystemPromptMiddlewareExample.java`, `middleware/PromptCacheDiagnosticsExample.java`, `middleware/PromptCacheToolGroupDiagnosticsExample.java`.
 
 ### State-ready notification
 
@@ -418,6 +456,12 @@ public class EventObservationMiddleware implements MiddlewareBase {
 The example records only the latest event type in per-call context. Keep notification handling non-blocking and read-only with respect to the event: do not perform blocking I/O, mutate the event or its metadata, or try to replace or suppress it. Register the middleware through the existing builder methods; no new configuration or terminal-result API is needed.
 
 By contrast, `next.apply(input).doOnNext(...)` inside `onAgent` observes **stream consumption**. Buffering and external consumer demand can delay that observation, so it cannot guarantee a control decision is ready before the next reasoning step. Collect observations in `onAgentEvent` and apply the policy in `onReasoning` when you need that ordering; the producer notification does not depend on external consumer demand. A child's own middleware can observe its local event before forwarding attaches a child `source` tag. Parent observers that count only the parent's work should still filter forwarded child sources.
+
+### Prepared-model-call observer (`onPreparedModelCall`)
+
+`onPreparedModelCall(Agent agent, RuntimeContext ctx, PreparedModelCall call)` runs after `ModelRequestPreparer` has finalized the request and before the provider formatter runs — after Harness layout and compaction work. It is read-only: there is no `next` parameter and no event-stream return, so an observer cannot rewrite the request or suppress the model call. The returned `Mono<Void>` is awaited before the model starts. Errors from an observer are logged and ignored, so observation cannot fail the model call. Do CPU-heavy work on `boundedElastic` and treat `call.input()` as read-only.
+
+The hook receives `PreparedModelCall`, whose `callId()`, `purpose()`, and `input()` identify the request. The call ID matches the `replyId` on the outer `ModelCallStartEvent` / `ModelCallEndEvent`; register `ON_AGENT_EVENT` as well to receive the outcome. It runs for both `REASONING` and `SUMMARY` calls that pass through the request preparer, with `purpose()` distinguishing them. A built-in model fallback that re-prepares the request is observed again before the fallback starts, using the same logical call ID.
 
 ### Final-answer gate (`onFinalAnswer`)
 

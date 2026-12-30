@@ -50,6 +50,7 @@ import reactor.core.publisher.Mono;
  *   <li>{@link #onAgentEvent} — observes an event at its production boundary</li>
  *   <li>{@link #onAgentFinish} — notified after a successful call result, before
  *       the invocation-journal checkpoint commit and writer release</li>
+ *   <li>{@link #onPreparedModelCall} — observes the finalized model request before it is sent</li>
  * </ul>
  *
  * <p><b>Gate Pattern</b> (verdict on the final answer):
@@ -116,6 +117,7 @@ public interface MiddlewareBase {
         ON_REASONING("onReasoning"),
         ON_ACTING("onActing"),
         ON_MODEL_CALL("onModelCall"),
+        ON_PREPARED_MODEL_CALL("onPreparedModelCall"),
         ON_SYSTEM_PROMPT("onSystemPrompt"),
         ON_AGENT_STATE_READY("onAgentStateReady"),
         ON_AGENT_EVENT("onAgentEvent"),
@@ -260,6 +262,36 @@ public interface MiddlewareBase {
             ModelCallInput input,
             Function<ModelCallInput, Flux<AgentEvent>> next) {
         return next.apply(input);
+    }
+
+    /**
+     * Observe a model request after {@link ModelRequestPreparer} has finalized it and before the
+     * model formats and sends it.
+     *
+     * <p>This is a read-only observation point: the hook receives no {@code next} callback and
+     * returns no event stream, so it cannot replace the request, suppress the call, or invoke
+     * downstream logic more than once. The returned {@link Mono} is awaited before the model
+     * call starts; use an asynchronous boundary such as {@code boundedElastic} for CPU-heavy
+     * work. Use {@link #onAgentEvent} with {@link io.agentscope.core.event.ModelCallEndEvent} to
+     * correlate the request with the call outcome through {@link PreparedModelCall#callId()}.
+     *
+     * <p>Errors thrown or signalled by this observer are logged and ignored, so observation
+     * cannot fail the model call. Implementations must treat the prepared input and its
+     * collections as read-only.
+     *
+     * <p>The point runs for both {@link ModelRequestPreparer.Purpose#REASONING} and
+     * {@link ModelRequestPreparer.Purpose#SUMMARY} calls that pass through the request preparer.
+     * A built-in fallback that re-prepares the request invokes this hook again with the same
+     * logical call ID before the fallback starts; the outer end event carries the final outcome.
+     *
+     * @param agent the agent instance
+     * @param ctx per-call runtime context
+     * @param call the immutable call identity and final prepared request
+     * @return completion signal for the observation, never the model call's result
+     */
+    default Mono<Void> onPreparedModelCall(
+            Agent agent, RuntimeContext ctx, PreparedModelCall call) {
+        return Mono.empty();
     }
 
     /**

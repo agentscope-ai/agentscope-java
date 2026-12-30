@@ -8,7 +8,7 @@ en_link: /dev/en/docs/building-blocks/middleware
 
 Agent middleware 是在不修改 agent 或 model 代码的前提下，向 agent 执行流程中的关键位置注入自定义逻辑（日志、追踪、输入改写、访问控制等）的机制。
 
-AgentScope Java 中，可以在 9 个位置上设置 hook，覆盖完整调用生命周期：流水线前的状态绑定、从外层 reply 流程一路下沉到底层模型 API 调用、事件产出、最终答案边界、以及结果产生后的完成通知：
+AgentScope Java 中，可以在 10 个位置上设置 hook，覆盖完整调用生命周期：流水线前的状态绑定、从外层 reply 流程一路下沉到底层模型 API 调用、事件产出、最终答案边界、以及结果产生后的完成通知：
 
 | 位置 | 类型 | 说明 |
 |------|------|------|
@@ -16,6 +16,7 @@ AgentScope Java 中，可以在 9 个位置上设置 hook，覆盖完整调用�
 | `onReasoning` | Onion | 包裹一轮 ReAct 中的推理步骤（输入组装 → 模型调用 → 流式解码） |
 | `onActing` | Onion | 包裹一次工具调用的执行 |
 | `onModelCall` | Onion | 包裹一次底层 `ChatModel` API 调用，最贴近模型 |
+| `onPreparedModelCall` | 等待完成的通知 | 在 `ModelRequestPreparer` 完成组装之后、provider 格式化之前只读观察最终请求；没有 `next` |
 | `onSystemPrompt` | Transformer | 在每次组装 system prompt 时触发；多个 middleware 串行接力，每一个把上一个的输出再做一次变换 |
 | `onAgentStateReady` | Notification | 每次调用触发一次：本次调用的 `AgentState` 就绪时——早于输入进入流水线（pre-call 钩子、记忆、推理） |
 | `onAgentEvent` | Notification | 同步观察经过 `recordEvent` 的事件，不含外层生命周期封装与外部注入；只读且不依赖消费者 demand |
@@ -38,6 +39,7 @@ onAgent/
 │   ├── onReasoning/
 │   │   ├── onSystemPrompt（组装 system prompt）
 │   │   └── onModelCall（模型 API 调用）
+│   │       └── onPreparedModelCall（请求准备完成后、格式化之前）
 │   └── onActing（每次工具调用）
 ├── onFinalAnswer（最终答案出口：正常结束 / maxIters 摘要 / returnDirect 直出）
 └── onAgentFinish（成功调用收尾，早于 journal checkpoint / writer 释放）
@@ -58,7 +60,7 @@ recordEvent：赋予 executionIdentity → onAgentEvent → 外层 BUFFER / 转�
 
 ## 装备 Middleware
 
-AgentScope 把一组 hook 装在一个 `MiddlewareBase` 实现里 —— 同一个 middleware 类可以同时实现 9 个位置中任意子集的 hook（未实现的 Onion / Transformer 位置默认 `next.apply(input)`；通知式位置默认空操作 / 立即完成；门禁式位置默认接受候选）。把实例传给 builder 的 `middlewares(...)` 即可装备：
+AgentScope 把一组 hook 装在一个 `MiddlewareBase` 实现里 —— 同一个 middleware 类可以同时实现 10 个位置中任意子集的 hook（未实现的 Onion / Transformer 位置默认 `next.apply(input)`；通知式位置默认空操作 / 立即完成；门禁式位置默认接受候选）。把实例传给 builder 的 `middlewares(...)` 即可装备：
 
 ```java
 import io.agentscope.core.ReActAgent;
@@ -80,7 +82,7 @@ ReActAgent agent =
 
 ## 内置 Middleware
 
-使用 `ReActAgent` 时，`agentscope-core` 提供以下 6 个内置中间件。
+使用 `ReActAgent` 时，`agentscope-core` 提供以下内置中间件。
 
 | 中间件 | 用途 | 启用方式 |
 | --- | --- | --- |
@@ -90,6 +92,7 @@ ReActAgent agent =
 | `ToolSearchMiddleware` | 让模型通过 `tool_search` 按需发现当前请求可用的工具。 | 给 `.toolkit(toolkit)` 和 `.middleware(new ToolSearchMiddleware(toolkit))` 传入同一个 `Toolkit`。 |
 | `OtelTracingMiddleware` | 通过 OpenTelemetry 记录 Agent、模型和工具调用的 span。 | 添加 `.middleware(new OtelTracingMiddleware())`。 |
 | `FinalAnswerFilterMiddleware` | 流式输出时只展示最终推理轮次的回答文本。 | 添加 `.middleware(new FinalAnswerFilterMiddleware())`。 |
+| `PromptCacheDiagnostics` | 报告 provider 的 cache 用量和本地请求前缀变化，用于诊断。 | 添加 `.middleware(PromptCacheDiagnostics.builder().listener(...).build())`。 |
 
 <Accordion title="Harness 和集成模块的中间件">
 
@@ -107,6 +110,40 @@ ReActAgent agent =
 协议和评审扩展的用法见 [AG-UI 输入去重](/dev/zh/integration/protocol/agui)、[JEV](/dev/zh/docs/harness/jev/index) 和 [OpenAI Decisions](/dev/zh/integration/judge/openai-decisions)。
 
 </Accordion>
+
+### PromptCacheDiagnostics
+
+`PromptCacheDiagnostics` 是用于 prompt cache 排障的按需观察器。它在 `ModelRequestPreparer` 之后对请求做指纹，从匹配的 `ModelCallEndEvent` 读取 `ChatUsage`，并与同一 `(userId, sessionId, threadId, purpose)` 的上一次成功调用比较。报告将 **Server cache usage** 和 **Local request diff** 分开显示；possible causes 只是提示，本地指纹不变并不能证明是服务端驱逐了缓存。
+
+system 内容按块分别计算指纹（`system[0]`、`system[1]`……），因此尾部易变块变化不会抹掉其之前可复用的前缀。消息指纹包含会影响请求的 metadata，例如缓存控制指令、system 缓存前缀边界、历史合并覆盖和模型重放控制。框架生成的 message ID、时间戳、synthetic/reminder 标签和 active tool group 名称不参与哈希，也不会进入诊断结果。
+
+```java
+import io.agentscope.core.diagnostics.PromptCacheDiagnostics;
+import java.time.Duration;
+
+PromptCacheDiagnostics diagnostics =
+        PromptCacheDiagnostics.builder()
+                .noiseFloorTokens(1024)
+                .ttl(Duration.ofMinutes(5))
+                .maxTrackedSessions(1024)
+                .listener(d -> System.out.println(d.format()))
+                .build();
+
+ReActAgent agent =
+        ReActAgent.builder()
+                .name("assistant")
+                .model(model)
+                .middleware(diagnostics)
+                .build();
+```
+
+未注册该 middleware 时它完全不运行，不做指纹计算。tracker 只驻留内存、有界，并以 session 和 purpose 分 key；`REASONING` 与 `SUMMARY` 使用各自的基线。它只保留 SHA-256 digest、权重和少量计数，不保留 prompt 原文、工具定义、图片数据或 URL。报告通过 `callId`、`purpose` 和不透明的 session/agent 关联 ID 标识调用，只交给配置的 listener，并在事件循环之外执行；诊断自身失败不会影响模型调用。
+
+内置 fallback 会针对实际 fallback 模型重新准备请求，该准备好的请求在启动前也会被观察。fallback 的准备结果沿用本次有效调用的逻辑 `callId` 并覆盖失败的主模型快照，只有外层成功结束事件才会提交它。因此失败、取消的调用以及失败的 fallback 都不会推进基线。
+
+如需无需凭证即可观察工具组切换，`PromptCacheToolGroupDiagnosticsExample` 会在同一 session 的两轮调用之间激活第二个工具组，并用确定性的本地模型报告固定 cache 用量。
+
+`onPreparedModelCall` 是该功能使用的只读 hook。此时请求已经定型，所以它没有 `next`，返回 `Mono<Void>`，既不能替换请求也不能短路调用；框架会等待返回的完成信号后再启动模型。`PreparedModelCall.callId()` 与匹配的外层事件 `replyId` 相同，因此 middleware 可以通过 `onAgentEvent` 取得对应的 `ChatUsage`。fallback 重新准备时，hook 会用同一逻辑 ID 再触发一次；调用方应以外层最终成功结束事件作为本次结果。要与上一次基线比较，请在 `activePoints()` 中同时声明 `ON_PREPARED_MODEL_CALL` 和 `ON_AGENT_EVENT`。
 
 ### OtelTracingMiddleware
 
@@ -344,6 +381,7 @@ public class FullObservabilityMiddleware implements MiddlewareBase {
 | `onReasoning` | `ReasoningInput` | `messages: List<Msg>`, `tools: List<ToolSchema>`, `options: GenerateOptions` |
 | `onActing` | `ActingInput` | `toolCalls: List<ToolUseBlock>` |
 | `onModelCall` | `ModelCallInput` | `messages`, `tools`, `options`, `model: Model` |
+| `onPreparedModelCall` | `PreparedModelCall` | `callId: String`, `purpose: ModelRequestPreparer.Purpose`, `input: ModelCallInput`（返回 `Mono<Void>` 完成信号） |
 | `onSystemPrompt` | `String` | 当前 prompt |
 | `onAgentStateReady` | —（直接参数） | `state: AgentState`, `inputMessages: List<Msg>` |
 | `onAgentEvent` | —（直接参数） | `event: AgentEvent`（`io.agentscope.core.event`，只读） |
@@ -352,7 +390,7 @@ public class FullObservabilityMiddleware implements MiddlewareBase {
 
 需要替换流入下一层的字段时，构造一个新的 input record 后再调用 `next.apply(...)`。
 
-完整可运行示例：`agentscope-examples/documentation/.../middleware/CustomizedMiddlewareExample.java`、`middleware/ModelCallMiddlewareExample.java`、`middleware/SystemPromptMiddlewareExample.java`。
+完整可运行示例：`agentscope-examples/documentation/.../middleware/CustomizedMiddlewareExample.java`、`middleware/ModelCallMiddlewareExample.java`、`middleware/SystemPromptMiddlewareExample.java`、`middleware/PromptCacheDiagnosticsExample.java`、`middleware/PromptCacheToolGroupDiagnosticsExample.java`。
 
 ### 状态就绪通知
 
@@ -418,6 +456,12 @@ public class EventObservationMiddleware implements MiddlewareBase {
 示例只在本次调用的上下文中记录最近的事件类型。通知处理必须非阻塞，并对事件保持只读：不要执行阻塞 I/O、修改事件或其 metadata，也不要尝试替换或丢弃事件。通过既有 builder 方法注册 middleware 即可，不需要新配置或终态结果 API。
 
 相对地，`onAgent` 中的 `next.apply(input).doOnNext(...)` 观察的是**流消费**。缓冲和外部消费者 demand 可能延迟观察，因此不能用它保证下一次 reasoning 前控制决策已就绪。需要这一时序时，在 `onAgentEvent` 收集观察结果，再在 `onReasoning` 应用策略；生产侧通知不依赖外部消费者 demand。子 agent 自身的 middleware 可在转发附加子 `source` 标签之前观察本地事件；父观察者若只统计父自身的工作，仍应过滤带子来源的转发事件。
+
+### Prepared-model-call 观察（`onPreparedModelCall`）
+
+`onPreparedModelCall(Agent agent, RuntimeContext ctx, PreparedModelCall call)` 在 `ModelRequestPreparer` 完成请求组装之后、provider formatter 执行之前触发，因此能看到 Harness 的布局重排和 compaction 结果。它是只读的：没有 `next` 参数，也不返回事件流，观察者不能改写请求或抑制模型调用。返回的 `Mono<Void>` 会在模型启动前被等待。观察者抛出的异常会记录日志并忽略，因此观察不会使模型调用失败。CPU 密集工作应放在 `boundedElastic` 上，并视 `call.input()` 为只读。
+
+hook 收到的 `PreparedModelCall` 通过 `callId()`、`purpose()` 和 `input()` 标识请求。call ID 与外层 `ModelCallStartEvent` / `ModelCallEndEvent` 的 `replyId` 一致；请同时注册 `ON_AGENT_EVENT` 来接收结果。经过请求 preparer 的 `REASONING` 和 `SUMMARY` 调用都会触发这个 hook，由 `purpose()` 区分。内置模型 fallback 重新准备请求时，会在 fallback 启动前使用同一逻辑 call ID 再触发一次。
 
 ### 最终答案门禁（`onFinalAnswer`）
 
