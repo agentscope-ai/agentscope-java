@@ -32,6 +32,7 @@ import io.agentscope.core.middleware.TaskContextProjection;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.TaskContextState;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.harness.agent.memory.MemoryRetrievalMiddleware;
 import io.agentscope.harness.agent.memory.compaction.ConversationCompactor;
 import io.agentscope.harness.agent.middleware.CompactionMiddleware;
 import io.agentscope.harness.agent.middleware.ToolResultEvictionMiddleware;
@@ -55,6 +56,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+import reactor.util.context.ContextView;
 
 /** Single final request compiler. Instance is stateless and safe to share between sessions. */
 public final class HarnessContextBuilder implements ModelRequestPreparer {
@@ -166,7 +168,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                             RuntimeContext rc = context == null ? RuntimeContext.empty() : context;
                             String key = ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + callId;
                             rc.put(key, null);
-                            return Mono.defer(() -> compile(agent, rc, input, callId, purpose))
+                            return Mono.deferContextual(
+                                            view ->
+                                                    compile(
+                                                            agent, rc, input, callId, purpose,
+                                                            view))
                                     .doOnSuccess(ignored -> observe((ContextManifest) rc.get(key)))
                                     .doOnError(
                                             error -> {
@@ -207,7 +213,12 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     private Mono<ModelCallInput> compile(
-            Agent agent, RuntimeContext rc, ModelCallInput input, String callId, Purpose purpose) {
+            Agent agent,
+            RuntimeContext rc,
+            ModelCallInput input,
+            String callId,
+            Purpose purpose,
+            ContextView view) {
         AgentState state = RuntimeContext.resolveAgentState(rc, agent);
         List<Msg> original = state == null ? List.of() : List.copyOf(state.contextMutable());
         ProjectionSnapshot snapshot =
@@ -238,6 +249,16 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     throw new IllegalArgumentException(
                                             "Duplicate context source: " + item.sourceId());
                             }
+                            ContextItem recall = null;
+                            if (purpose == Purpose.REASONING) {
+                                recall =
+                                        MemoryRetrievalMiddleware.take(agent, view)
+                                                .filter(
+                                                        item ->
+                                                                !sourceIds.contains(
+                                                                        item.sourceId()))
+                                                .orElse(null);
+                            }
                             return compileSnapshot(
                                     agent,
                                     rc,
@@ -248,6 +269,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     snapshot,
                                     original,
                                     selected,
+                                    recall,
                                     new ArrayList<>(collected.transforms()));
                         });
     }
@@ -262,8 +284,10 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
             ProjectionSnapshot snapshot,
             List<Msg> original,
             List<ContextItem> selected,
+            ContextItem recall,
             List<String> transforms) {
         List<Msg> history = original;
+        if (recall != null) selected.add(recall);
         if (purpose != Purpose.REASONING) {
             selected.removeIf(item -> item.placement() != ContextItem.Placement.SYSTEM);
         }
@@ -271,6 +295,9 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         // instruction, so it needs the same reductions as a reasoning request; without them
         // the final budget check below can only fail on exactly the sessions that ran long.
         boolean reducible = purpose == Purpose.REASONING || purpose == Purpose.SUMMARY;
+        ConversationDateProjection.Session dateProjection =
+                new ConversationDateProjection.Session(
+                        MessageDates.resolveTurnDate(rc), MessageDates.resolveClock(rc).getZone());
         ModelCallInput current = withMaterials(input, selected, history);
         if (reducible && eviction != null) {
             var candidate =
@@ -288,7 +315,11 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
         long window = modelWindow(current);
         long limit = inputLimit(current, window);
         if (purpose == Purpose.REASONING) {
-            List<String> order = List.copyOf(selectionPolicy.omissionOrder(List.copyOf(selected)));
+            var order = new ArrayList<>(selectionPolicy.omissionOrder(List.copyOf(selected)));
+            // A policy written before retrieval may only name its own sources.
+            if (recall != null && !order.contains(recall.sourceId())) {
+                order.add(0, recall.sourceId());
+            }
             Map<String, ContextItem> byId = new LinkedHashMap<>();
             selected.forEach(item -> byId.put(item.sourceId(), item));
             Set<String> seen = new HashSet<>();
@@ -301,8 +332,12 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                     throw new IllegalArgumentException("Invalid context omission candidate: " + id);
             }
             for (String id : order) {
-                if (policy.estimator().estimate(project(current, snapshot)).tokens() <= limit)
-                    break;
+                if (policy.estimator()
+                                .estimate(
+                                        withRequestProjections(
+                                                current, snapshot, purpose, dateProjection))
+                                .tokens()
+                        <= limit) break;
                 selected.remove(byId.get(id));
                 transforms.add("omitted_for_budget:" + id);
                 current = withMaterials(current, selected, history);
@@ -347,7 +382,10 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         ModelCallInput request =
                                 layout(
                                         withRequestProjections(
-                                                copy(before, assembled), snapshot, purpose),
+                                                copy(before, assembled),
+                                                snapshot,
+                                                purpose,
+                                                dateProjection),
                                         canonical);
                         return Math.max(0, prices.price(request.messages()) - fixedMessageTokens);
                     };
@@ -379,10 +417,20 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                         transforms.add("history_compaction");
                     ModelCallInput prepared =
                             layout(
-                                    withRequestProjections(result, snapshot, purpose),
+                                    withRequestProjections(
+                                            result, snapshot, purpose, dateProjection),
                                     candidate.history());
                     var estimate = policy.estimator().estimate(prepared);
                     long finalLimit = inputLimit(prepared, window);
+                    if (estimate.tokens() > finalLimit
+                            && ConversationDateProjection.hasAnnotations(prepared.messages())) {
+                        prepared =
+                                layout(
+                                        withRequestProjections(result, snapshot, purpose, null),
+                                        candidate.history());
+                        estimate = policy.estimator().estimate(prepared);
+                        transforms.add("omitted_for_budget:harness:conversation-dates");
+                    }
                     RuntimeException validationError = null;
                     String validation = "passed";
                     try {
@@ -504,6 +552,7 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                 }
             } else messages.add(msg);
         }
+        messages = new ArrayList<>(ConversationDateProjection.strip(messages));
         messages.removeIf(
                 msg ->
                         synthetic(msg)
@@ -569,13 +618,23 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
     }
 
     /**
-     * Applies task projections the way this request will actually be sent: projections ride
-     * along only on reasoning requests; summaries replay plain history. Candidate measurement
-     * and final assembly must both go through here so they cannot drift apart.
+     * Applies request-only projections the way this request will actually be sent: task and plan
+     * projections ride along only on reasoning requests, while cross-day conversation date anchors
+     * also apply to multi-day summary requests (and stay a no-op on same-day or single-message
+     * calls). Candidate measurement and final assembly must both go through here so they cannot
+     * drift apart.
      */
     private ModelCallInput withRequestProjections(
-            ModelCallInput input, ProjectionSnapshot snapshot, Purpose purpose) {
-        return purpose == Purpose.REASONING ? project(input, snapshot) : input;
+            ModelCallInput input,
+            ProjectionSnapshot snapshot,
+            Purpose purpose,
+            ConversationDateProjection.Session dateProjection) {
+        ModelCallInput projected = purpose == Purpose.REASONING ? project(input, snapshot) : input;
+        if (dateProjection == null) {
+            return projected;
+        }
+        List<Msg> anchored = dateProjection.project(projected.messages());
+        return anchored == projected.messages() ? projected : copy(projected, anchored);
     }
 
     /**
