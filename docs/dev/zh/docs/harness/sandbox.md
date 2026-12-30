@@ -35,6 +35,23 @@ agent.call(msg, RuntimeContext.builder()
 
 同一 `userId` 的多次 `call()` → 自动复用同一沙箱（或从快照恢复）；不同 `userId` → 各自独立。如果 `userId` 缺失，自动降级为按 `sessionId` 隔离。
 
+### Linux 轻量级本地隔离：Bubblewrap（`bwrap`）
+
+在无需运行 Docker 守护进程或拉取容器镜像的 Linux 开发与 CI 环境中，`BubblewrapFilesystemSpec` 通过 `bwrap` 命名空间（`--unshare-all`、私有 `/proc` 与 `/dev`、工作区与 `/tmp` 读写挂载、系统目录只读挂载）执行隔离命令：
+
+```java
+HarnessAgent agent = HarnessAgent.builder()
+    .name("code-agent")
+    .model(model)
+    .workspace(workspace)
+    .filesystem(new BubblewrapFilesystemSpec()
+        .allowNetwork(false) // 默认为 false 隔离网络；设为 true 追加 --share-net
+        .releasePolicy(SandboxReleasePolicy.RETAIN))
+    .build();
+```
+
+宿主机需为 Linux 且已安装 `bwrap`（例如 `apt install bubblewrap` 或 `dnf install bubblewrap`）；在非 Linux 系统或缺少 `bwrap` 可执行文件时，启动阶段会快速抛出带明确指引的 `SandboxConfigurationException`。
+
 ## IsolationScope —— 谁和谁共享同一沙箱
 
 所有沙箱配置都集中在 `SandboxFilesystemSpec`（如 `DockerFilesystemSpec`）上。核心参数是 `isolationScope`：

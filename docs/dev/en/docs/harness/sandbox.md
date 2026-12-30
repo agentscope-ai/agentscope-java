@@ -35,6 +35,23 @@ agent.call(msg, RuntimeContext.builder()
 
 Same `userId` across `call()` → automatically reuses the same sandbox (or restores from snapshot). Different `userId` → separate sandbox. When `userId` is absent, falls back to `sessionId` as the isolation key.
 
+### Lightweight Linux isolation with Bubblewrap (`bwrap`)
+
+On Linux hosts where running a Docker daemon or pulling container images is unnecessary overhead, `BubblewrapFilesystemSpec` executes commands inside `bwrap` namespaces (`--unshare-all`, private `/proc` and `/dev`, read-write workspace and `/tmp` bind mounts, read-only system mounts):
+
+```java
+HarnessAgent agent = HarnessAgent.builder()
+    .name("code-agent")
+    .model(model)
+    .workspace(workspace)
+    .filesystem(new BubblewrapFilesystemSpec()
+        .allowNetwork(false) // default false; set true to append --share-net
+        .releasePolicy(SandboxReleasePolicy.RETAIN))
+    .build();
+```
+
+`bwrap` must be installed on the Linux host (`apt install bubblewrap` / `dnf install bubblewrap`). Non-Linux hosts or missing `bwrap` binaries fail fast during startup with an actionable `SandboxConfigurationException`.
+
 ## IsolationScope — who shares a sandbox
 
 All sandbox configuration lives on the `SandboxFilesystemSpec` (e.g. `DockerFilesystemSpec`). The key parameter is `isolationScope`:
