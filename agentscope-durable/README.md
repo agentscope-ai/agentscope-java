@@ -509,4 +509,5 @@ operations are not promised exactly-once execution.
   configure independent Threads and diagnose recovery.
 - [Public interaction contract](protocol/public-interaction-contract.en.md): lifecycle,
   controls, messages and events.
+- [Standalone local Hands worker](design/local-hands.md) (proposal for discussion).
 - [Protocol reference](protocol/README.md): schema, transport boundaries and conformance fixtures.
