@@ -16,13 +16,16 @@ package product
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 )
 
 func (s *Server) registerWorkspace(r gin.IRouter) {
@@ -46,21 +49,53 @@ func (s *Server) resolveAgentWorkspace(ctx context.Context, owner, agentID strin
 	if err != nil {
 		return "", a, err
 	}
-	ws := ""
-	if a.WorkspacePath != nil {
-		ws = strings.TrimSpace(*a.WorkspacePath)
-	}
-	if ws == "" {
-		ws = filepath.Join(s.cfg.WorkspaceRoot, owner, agentID)
-	}
+	ws := s.agentWorkspacePath(a)
 	_ = os.MkdirAll(ws, 0o755)
 	return ws, a, nil
+}
+
+func (s *Server) agentWorkspacePath(a agentRow) string {
+	if ws := strings.TrimSpace(deref(a.WorkspacePath)); ws != "" {
+		return ws
+	}
+	return filepath.Join(s.cfg.WorkspaceRoot, a.OwnerID, a.AgentID)
+}
+
+// SetLinkedWorkspaceAccess supplies the native workspace permission for an Agent file request.
+func SetLinkedWorkspaceAccess(c *gin.Context, allowed func(string) bool) {
+	c.Set("linkedWorkspaceAccess", allowed)
+}
+
+func (s *Server) resolveAgentFileWorkspace(c *gin.Context) (string, agentRow, bool) {
+	a, err := s.loadAgent(c.Request.Context(), currentResourceOwner(c), c.Param("id"))
+	if err != nil {
+		writeErr(c, http.StatusNotFound, "agent not found")
+		return "", a, false
+	}
+	if scope, id := a.resolveDefinitionScope(); scope == scopeTypeWorkspace {
+		if check, ok := c.Get("linkedWorkspaceAccess"); ok && !check.(func(string) bool)(id) {
+			writeErr(c, http.StatusForbidden, "workspace access required")
+			return "", a, false
+		}
+	}
+	ws := s.agentWorkspacePath(a)
+	if c.Request.Method != http.MethodGet {
+		if err := os.MkdirAll(ws, 0755); err != nil {
+			workspaceFileError(c, err)
+			return "", a, false
+		}
+	}
+	return ws, a, true
 }
 
 func cleanRelPath(p string) (string, error) {
 	p = strings.TrimSpace(p)
 	p = strings.TrimPrefix(p, "/")
-	p = filepath.ToSlash(filepath.Clean(p))
+	p = filepath.Clean(p)
+	if !filepath.IsLocal(p) {
+		return "", errPathTraversal
+	}
+	p = filepath.ToSlash(p)
 	if p == "." {
 		p = ""
 	}
@@ -199,176 +234,126 @@ type fileNode struct {
 	Children []*fileNode `json:"children,omitempty"`
 }
 
+func workspaceFileError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, errPathTraversal):
+		writeErr(c, 400, "invalid path")
+	case errors.Is(err, pgx.ErrNoRows), errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.EISDIR):
+		writeErr(c, 404, "file not found")
+	case errors.Is(err, errWorkspaceFileConflict), errors.Is(err, errSubagentExists), errors.Is(err, errSubagentChanged):
+		writeErr(c, 409, err.Error())
+	default:
+		writeErr(c, 500, err.Error())
+	}
+}
+
+func (s *Server) applyWorkspaceFileEdit(c *gin.Context, agent agentRow, disk string, edit workspaceFileEdit) {
+	scope, id := agent.resolveDefinitionScope()
+	if err := s.editWorkspaceFiles(c.Request.Context(), agent.OwnerID, scope, id, disk, edit); err != nil {
+		workspaceFileError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
 func (s *Server) workspaceFiles(c *gin.Context) {
-	owner := currentResourceOwner(c)
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
+	ws, agent, ok := s.resolveAgentFileWorkspace(c)
+	if !ok {
 		return
 	}
 	recursive := c.Query("recursive") != "false"
-	nodes, err := buildFileTree(ws, "", recursive)
+	scope, id := agent.resolveDefinitionScope()
+	ctx := c.Request.Context()
+	var v workspaceFileView
+	err := s.readWorkspaceScope(ctx, agent.OwnerID, scope, id, func(tx pgx.Tx) error {
+		var err error
+		v, err = loadWorkspaceFileView(ctx, tx, agent.OwnerID, scope, id, ws, "", "", recursive)
+		return err
+	})
 	if err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+		workspaceFileError(c, err)
 		return
 	}
-	if nodes == nil {
-		nodes = []*fileNode{}
-	}
-	c.JSON(http.StatusOK, nodes)
-}
-
-func buildFileTree(root, rel string, recursive bool) ([]*fileNode, error) {
-	dir := root
-	if rel != "" {
-		dir = filepath.Join(root, filepath.FromSlash(rel))
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return []*fileNode{}, nil
-		}
-		return nil, err
-	}
-	out := []*fileNode{}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		childRel := e.Name()
-		if rel != "" {
-			childRel = rel + "/" + e.Name()
-		}
-		if e.IsDir() {
-			node := &fileNode{Name: e.Name(), Path: childRel, Type: "dir"}
-			if recursive {
-				kids, err := buildFileTree(root, childRel, true)
-				if err != nil {
-					return nil, err
-				}
-				node.Children = kids
-			}
-			out = append(out, node)
-			continue
-		}
-		info, err := e.Info()
-		var size *int64
-		if err == nil {
-			sz := info.Size()
-			size = &sz
-		}
-		out = append(out, &fileNode{Name: e.Name(), Path: childRel, Type: "file", Size: size})
-	}
-	return out, nil
+	c.JSON(http.StatusOK, v.tree(recursive))
 }
 
 func (s *Server) workspaceReadFile(c *gin.Context) {
-	owner := currentResourceOwner(c)
-	agentID := c.Param("id")
-	a, err := s.loadAgent(c.Request.Context(), owner, agentID)
+	ws, agent, ok := s.resolveAgentFileWorkspace(c)
+	if !ok {
+		return
+	}
+	path, err := workspaceFilePath(c.Query("path"))
 	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
+		workspaceFileError(c, err)
 		return
 	}
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
+	scope, id := agent.resolveDefinitionScope()
+	data, err := s.readWorkspaceFile(c.Request.Context(), agent.OwnerID, scope, id, ws, path)
 	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
+		workspaceFileError(c, err)
 		return
 	}
-	rel := c.Query("path")
-	scopeType, scopeID := a.resolveDefinitionScope()
-	if content, ok, _ := s.getWorkspaceFile(c.Request.Context(), owner, scopeType, scopeID, rel); ok {
-		c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(content))
-		return
-	}
-	full, err := joinWorkspace(ws, rel)
-	if err != nil {
-		writeTextErr(c, http.StatusBadRequest, "invalid path")
-		return
-	}
-	b, err := os.ReadFile(full)
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "file not found")
-		return
-	}
-	c.Data(http.StatusOK, "text/plain; charset=utf-8", b)
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", data)
 }
 
 func (s *Server) workspaceWriteFile(c *gin.Context) {
-	owner := currentResourceOwner(c)
-	agentID := c.Param("id")
-	a, err := s.loadAgent(c.Request.Context(), owner, agentID)
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
-		return
-	}
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
+	ws, agent, ok := s.resolveAgentFileWorkspace(c)
+	if !ok {
 		return
 	}
 	rel := c.Query("path")
-	if _, err := joinWorkspace(ws, rel); err != nil {
-		writeTextErr(c, http.StatusBadRequest, "invalid path")
-		return
-	}
 	var req struct {
-		Content string `json:"content"`
+		Content          string  `json:"content"`
+		ExpectedRevision *string `json:"expectedRevision"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, "content required")
 		return
 	}
-	scopeType, scopeID := a.resolveDefinitionScope()
-	if err := s.putWorkspaceFile(c.Request.Context(), owner, scopeType, scopeID, rel, req.Content, ws); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+	s.writeAgentFileText(c, agent, ws, rel, req.Content, req.ExpectedRevision, false)
+}
+
+func (s *Server) writeAgentFileText(c *gin.Context, agent agentRow, disk, raw, content string, bodyRevision *string, createOnly bool) {
+	path, err := workspaceFilePath(raw)
+	if err != nil {
+		workspaceFileError(c, err)
 		return
 	}
-	if scopeType == scopeTypeWorkspace {
-		_ = s.bumpWorkspaceVersion(c.Request.Context(), owner, scopeID)
-		s.rematerializeLinkedAgents(c.Request.Context(), owner, scopeID)
+	revision, conditional := c.GetQuery("expectedRevision")
+	if bodyRevision != nil {
+		if conditional && revision != *bodyRevision {
+			writeErr(c, 400, "conflicting expectedRevision")
+			return
+		}
+		revision, conditional = *bodyRevision, true
+	}
+	if conditional && revision == "" {
+		writeErr(c, 400, "expectedRevision cannot be empty")
+		return
+	}
+	scope, id := agent.resolveDefinitionScope()
+	if err := s.writeDraftFile(c.Request.Context(), agent.OwnerID, scope, id, path, content, disk, revision, createOnly); err != nil {
+		workspaceFileError(c, err)
+		return
 	}
 	c.Status(http.StatusNoContent)
 }
 
 func (s *Server) workspaceCreateFile(c *gin.Context) {
-	owner := currentResourceOwner(c)
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
+	ws, agent, ok := s.resolveAgentFileWorkspace(c)
+	if !ok {
 		return
 	}
 	if c.Query("type") != "" && c.Query("type") != "file" {
 		writeTextErr(c, http.StatusBadRequest, "only type=file is supported")
 		return
 	}
-	full, err := joinWorkspace(ws, c.Query("path"))
-	if err != nil {
-		writeTextErr(c, http.StatusBadRequest, "invalid path")
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	f, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		if os.IsExist(err) {
-			writeTextErr(c, http.StatusConflict, "file already exists")
-			return
-		}
-		writeErr(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	_ = f.Close()
-	c.Status(http.StatusNoContent)
+	s.writeAgentFileText(c, agent, ws, c.Query("path"), "", nil, true)
 }
 
 func (s *Server) workspaceMoveFile(c *gin.Context) {
-	owner := currentResourceOwner(c)
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
+	ws, agent, ok := s.resolveAgentFileWorkspace(c)
+	if !ok {
 		return
 	}
 	var req struct {
@@ -379,56 +364,40 @@ func (s *Server) workspaceMoveFile(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, "from and to required")
 		return
 	}
-	from, err := joinWorkspace(ws, req.From)
+	from, err := workspaceFilePath(req.From)
 	if err != nil {
-		writeTextErr(c, http.StatusBadRequest, "invalid from path")
+		workspaceFileError(c, err)
 		return
 	}
-	to, err := joinWorkspace(ws, req.To)
+	to, err := workspaceFilePath(req.To)
 	if err != nil {
-		writeTextErr(c, http.StatusBadRequest, "invalid to path")
+		workspaceFileError(c, err)
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := os.Rename(from, to); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	c.Status(http.StatusNoContent)
+	s.applyWorkspaceFileEdit(c, agent, ws, workspaceFileEdit{from: from, to: to})
 }
 
 func (s *Server) workspaceDeleteFile(c *gin.Context) {
-	owner := currentResourceOwner(c)
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
+	ws, agent, ok := s.resolveAgentFileWorkspace(c)
+	if !ok {
+		return
+	}
+	path, err := workspaceFilePath(c.Query("path"))
 	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
+		workspaceFileError(c, err)
 		return
 	}
-	full, err := joinWorkspace(ws, c.Query("path"))
-	if err != nil || c.Query("path") == "" || c.Query("path") == "/" {
-		writeTextErr(c, http.StatusBadRequest, "invalid path")
+	revision, conditional := c.GetQuery("expectedRevision")
+	if conditional && revision == "" {
+		writeErr(c, 400, "expectedRevision cannot be empty")
 		return
 	}
-	if err := os.RemoveAll(full); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	c.Status(http.StatusNoContent)
+	s.applyWorkspaceFileEdit(c, agent, ws, workspaceFileEdit{from: path, expected: revision})
 }
 
 func (s *Server) workspaceUpload(c *gin.Context) {
-	owner := currentResourceOwner(c)
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
-		return
-	}
-	full, err := joinWorkspace(ws, c.Query("path"))
-	if err != nil {
-		writeTextErr(c, http.StatusBadRequest, "invalid path")
+	ws, agent, ok := s.resolveAgentFileWorkspace(c)
+	if !ok {
 		return
 	}
 	file, err := c.FormFile("file")
@@ -436,67 +405,112 @@ func (s *Server) workspaceUpload(c *gin.Context) {
 		writeTextErr(c, http.StatusBadRequest, "file field required")
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+	path, err := workspaceFilePath(c.Query("path"))
+	if err != nil {
+		workspaceFileError(c, err)
 		return
 	}
 	src, err := file.Open()
 	if err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+		workspaceFileError(c, err)
 		return
 	}
 	defer src.Close()
-	dst, err := os.Create(full)
+	content, text, err := privateText(src)
 	if err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+		workspaceFileError(c, err)
 		return
 	}
-	defer dst.Close()
-	if _, err := io.Copy(dst, src); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+	if text {
+		s.writeAgentFileText(c, agent, ws, path, content, nil, false)
 		return
 	}
-	c.Status(http.StatusNoContent)
+	tmp, err := os.CreateTemp(ws, ".draft-upload-")
+	if err != nil {
+		workspaceFileError(c, err)
+		return
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = src.Seek(0, io.SeekStart); err == nil {
+		_, err = io.Copy(tmp, src)
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		workspaceFileError(c, err)
+		return
+	}
+	s.applyWorkspaceFileEdit(c, agent, ws, workspaceFileEdit{to: path, upload: tmp.Name()})
 }
 
 func (s *Server) listSubagents(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	agentID := c.Param("id")
-	a, err := s.loadAgent(c.Request.Context(), owner, agentID)
-	if err != nil {
-		writeErr(c, http.StatusNotFound, "agent not found")
-		return
-	}
-	ws, _, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
+	ws, a, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
 	}
 	scopeType, scopeID := a.resolveDefinitionScope()
-	files, err := s.listWorkspaceFileContents(c.Request.Context(), owner, scopeType, scopeID, "subagents")
+	s.listSubagentDrafts(c, owner, scopeType, scopeID, ws)
+}
+
+func (s *Server) listSubagentDrafts(c *gin.Context, owner, scopeType, scopeID, disk string) {
+	ctx := c.Request.Context()
+	files, err := s.listWorkspaceFileContents(ctx, owner, scopeType, scopeID, "subagents")
 	if err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
+		writeErr(c, 500, err.Error())
 		return
 	}
-	if len(files) == 0 {
-		// Migrate legacy agents/<name>/AGENT.md if present on disk.
-		legacyDir := filepath.Join(ws, "agents")
-		if entries, rerr := os.ReadDir(legacyDir); rerr == nil {
-			for _, e := range entries {
-				if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+	candidates := map[string]bool{}
+	for _, dir := range []string{"subagents", "agents"} {
+		entries, err := os.ReadDir(filepath.Join(disk, dir))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			writeErr(c, 500, err.Error())
+			return
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if dir == "subagents" {
+				var ok bool
+				name, ok = strings.CutSuffix(name, ".md")
+				if !ok || entry.IsDir() {
 					continue
 				}
-				mdPath := filepath.Join(legacyDir, e.Name(), "AGENT.md")
-				b, rerr := os.ReadFile(mdPath)
-				if rerr != nil {
-					continue
-				}
-				req := subagentUpsertReq{Description: e.Name(), InlineBody: string(b)}
-				md := buildSubagentMarkdown(req)
-				_ = s.putWorkspaceFile(c.Request.Context(), owner, scopeType, scopeID,
-					"subagents/"+e.Name()+".md", md, ws)
+			} else if !entry.IsDir() {
+				continue
 			}
-			files, _ = s.listWorkspaceFileContents(c.Request.Context(), owner, scopeType, scopeID, "subagents")
+			if _, live := files["subagents/"+name+".md"]; !live && validSkillDirectory(name) {
+				candidates[name] = true
+			}
+		}
+	}
+	if len(candidates) > 0 {
+		deleted, err := s.listWorkspaceFilePaths(ctx, owner, deletedDraftScope(scopeType), scopeID, "subagents")
+		if err != nil {
+			writeErr(c, 500, err.Error())
+			return
+		}
+		for _, path := range deleted {
+			if path == "subagents" {
+				clear(candidates)
+				break
+			}
+			if name, ok := subagentFileName(path); ok {
+				delete(candidates, name)
+			}
+		}
+	}
+	if len(candidates) > 0 {
+		for name := range candidates {
+			_, err = s.persistSubagent(ctx, subagentUpsertReq{CreateOnly: true}, owner, scopeType, scopeID, name, disk, true)
+			if err != nil && !errors.Is(err, errSubagentExists) && !errors.Is(err, os.ErrNotExist) {
+				writeErr(c, 500, err.Error())
+				return
+			}
+		}
+		files, err = s.listWorkspaceFileContents(ctx, owner, scopeType, scopeID, "subagents")
+		if err != nil {
+			writeErr(c, 500, err.Error())
+			return
 		}
 	}
 	list := []gin.H{}
@@ -515,7 +529,7 @@ func (s *Server) listSubagents(c *gin.Context) {
 func (s *Server) upsertSubagent(c *gin.Context) {
 	owner := currentResourceOwner(c)
 	agentID := c.Param("id")
-	a, err := s.loadAgent(c.Request.Context(), owner, agentID)
+	ws, a, err := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
@@ -529,31 +543,98 @@ func (s *Server) upsertSubagent(c *gin.Context) {
 	if req.Description == "" {
 		req.Description = name
 	}
-	md := buildSubagentMarkdown(req)
-	ws, _, _ := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
 	scopeType, scopeID := a.resolveDefinitionScope()
-	if err := s.putWorkspaceFile(c.Request.Context(), owner, scopeType, scopeID,
-		"subagents/"+name+".md", md, ws); err != nil {
-		writeErr(c, http.StatusInternalServerError, err.Error())
-		return
+	if s.saveSubagentFile(c, req, owner, scopeType, scopeID, name, ws) {
+		removeLegacySubagent(ws, name)
 	}
-	// Remove legacy path if present.
-	_ = os.RemoveAll(filepath.Join(ws, "agents", name))
-	mode := req.WorkspaceMode
-	if mode == "" {
-		mode = "isolated"
+}
+
+func removeLegacySubagent(disk, name string) {
+	dir := filepath.Join(disk, "agents", name)
+	_ = os.Remove(filepath.Join(dir, "AGENT.md"))
+	_ = os.Remove(dir) // Only if empty. Other files belong to the user.
+}
+
+var (
+	errSubagentExists  = errors.New("A subagent with this name already exists. Open it to edit or choose another name.")
+	errSubagentPath    = errors.New("Managed subagents support isolated or shared workspaces without a custom workspace path.")
+	errSubagentChanged = errors.New("Subagent changed. Go back and reopen it to edit the latest version.")
+)
+
+// New clients distinguish Add from Edit. Legacy PUTs remain upserts.
+func (s *Server) saveSubagentFile(c *gin.Context, req subagentUpsertReq, owner, scopeType, scopeID, name, disk string) bool {
+	if !validSkillDirectory(name) {
+		writeErr(c, http.StatusBadRequest, "invalid subagent name")
+		return false
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"name":          name,
-		"description":   req.Description,
-		"model":         nullStr(req.Model),
-		"maxIters":      req.MaxIters,
-		"tools":         req.Tools,
-		"workspaceMode": mode,
-		"workspacePath": nullStr(req.WorkspacePath),
-		"hasInlineBody": true,
-		"sourceAgentId": nullStr(req.SourceAgentID),
+	md, err := s.persistSubagent(c.Request.Context(), req, owner, scopeType, scopeID, name, disk, false)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, errSubagentExists), errors.Is(err, errSubagentChanged), errors.Is(err, errWorkspaceFileConflict):
+			status = http.StatusConflict
+		case errors.Is(err, pgx.ErrNoRows):
+			status = http.StatusNotFound
+		case errors.Is(err, errSubagentPath):
+			status = http.StatusBadRequest
+		}
+		writeErr(c, status, err.Error())
+		return false
+	}
+	info := parseSubagentMarkdown(md)
+	info["name"], info["sourceAgentId"] = name, nullStr(req.SourceAgentID)
+	c.JSON(http.StatusOK, info)
+	return true
+}
+
+func (s *Server) persistSubagent(ctx context.Context, req subagentUpsertReq, owner, scopeType, scopeID, name, disk string, importing bool) (string, error) {
+	path := "subagents/" + name + ".md"
+	var md string
+	err := s.mutateDraftFile(ctx, owner, scopeType, scopeID, path, disk, req.ExpectedRevision, func(tx pgx.Tx, current *string) (*string, error) {
+		legacyPath := "agents/" + name + "/AGENT.md"
+		var legacyDeleted bool
+		if req.CreateOnly {
+			if current != nil {
+				return nil, errSubagentExists
+			}
+			// Directory tombstones also hide legacy definitions known only to this replica.
+			var deleted bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workspace_files WHERE owner_id=$1
+				AND scope_type=$2 AND scope_id=$3 AND (path=$4 OR starts_with($4,path||'/'))),
+				EXISTS (SELECT 1 FROM workspace_files WHERE owner_id=$1 AND scope_type=$2
+				AND scope_id=$3 AND (path=$5 OR starts_with($5,path||'/')))`,
+				owner, deletedDraftScope(scopeType), scopeID, path, legacyPath).Scan(&deleted, &legacyDeleted); err != nil {
+				return nil, err
+			}
+			if importing && deleted {
+				return nil, errSubagentExists
+			}
+			if !importing && !deleted && (fileExists(filepath.Join(disk, path)) || !legacyDeleted && fileExists(filepath.Join(disk, legacyPath))) {
+				return nil, errSubagentExists
+			}
+		}
+		var err error
+		if importing {
+			// Read under the same lock as regular file writes. Prefer canonical markdown.
+			content, readErr := os.ReadFile(filepath.Join(disk, path))
+			if errors.Is(readErr, os.ErrNotExist) && !legacyDeleted {
+				content, readErr = os.ReadFile(filepath.Join(disk, legacyPath))
+				md = buildSubagentMarkdown(subagentUpsertReq{Description: name, InlineBody: new(string(content))})
+			} else {
+				md = string(content)
+			}
+			if readErr != nil {
+				return nil, readErr
+			}
+		} else {
+			md, err = req.draftMarkdown(current, scopeType == scopeTypeWorkspace)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return &md, saveDraftRow(ctx, tx, owner, scopeType, scopeID, path, md, req.CreateOnly)
 	})
+	return md, err
 }
 
 func (s *Server) subagentFromAgent(c *gin.Context) {
@@ -587,6 +668,7 @@ func (s *Server) subagentFromAgent(c *gin.Context) {
 		"description":   desc,
 		"inlineBody":    body,
 		"sourceAgentId": req.SourceAgentID,
+		"createOnly":    true,
 		"model":         deref(src.Model),
 		"maxIters":      src.MaxIters,
 	})))
@@ -596,20 +678,49 @@ func (s *Server) subagentFromAgent(c *gin.Context) {
 
 func (s *Server) deleteSubagent(c *gin.Context) {
 	owner := currentResourceOwner(c)
-	agentID := c.Param("id")
-	a, err := s.loadAgent(c.Request.Context(), owner, agentID)
+	ws, a, err := s.resolveAgentWorkspace(c.Request.Context(), owner, c.Param("id"))
 	if err != nil {
 		writeErr(c, http.StatusNotFound, "agent not found")
 		return
 	}
 	name := c.Param("name")
-	if name == "" || strings.Contains(name, "..") {
-		writeTextErr(c, http.StatusBadRequest, "invalid name")
-		return
-	}
-	ws, _, _ := s.resolveAgentWorkspace(c.Request.Context(), owner, agentID)
 	scopeType, scopeID := a.resolveDefinitionScope()
-	_ = s.deleteWorkspaceFile(c.Request.Context(), owner, scopeType, scopeID, "subagents/"+name+".md", ws)
-	_ = os.RemoveAll(filepath.Join(ws, "agents", name))
+	if s.removeSubagent(c, owner, scopeType, scopeID, name, ws) {
+		removeLegacySubagent(ws, name)
+	}
+}
+
+func (s *Server) removeSubagent(c *gin.Context, owner, scopeType, scopeID, name, disk string) bool {
+	if !validSkillDirectory(name) {
+		writeErr(c, http.StatusBadRequest, "invalid subagent name")
+		return false
+	}
+	return s.removeDraftFile(c, owner, scopeType, scopeID, "subagents/"+name+".md", disk)
+}
+
+func (s *Server) removeDraftFile(c *gin.Context, owner, scopeType, scopeID, path, disk string) bool {
+	expected, conditional := c.GetQuery("expectedRevision")
+	if conditional && expected == "" {
+		writeErr(c, http.StatusBadRequest, "expectedRevision cannot be empty")
+		return false
+	}
+	err := s.deleteDraftFile(c.Request.Context(), owner, scopeType, scopeID, path, disk, expected)
+	if errors.Is(err, errPathTraversal) {
+		writeErr(c, 400, err.Error())
+		return false
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeErr(c, 404, "workspace not found")
+		return false
+	}
+	if errors.Is(err, errSubagentChanged) {
+		writeErr(c, http.StatusConflict, err.Error())
+		return false
+	}
+	if err != nil {
+		writeErr(c, http.StatusInternalServerError, err.Error())
+		return false
+	}
 	c.Status(http.StatusNoContent)
+	return true
 }

@@ -39,7 +39,11 @@ tools/managed-native.sh cli workspace publish
 tools/managed-native.sh cli workspace revisions
 ```
 
+Saving a custom skill commits its Markdown and all supplied resource files together. Omitted resources keep their existing contents. If PostgreSQL rejects a file, the previous draft and published revision are still available. Deleting the skill removes it from the draft and hides its old files on other replicas, including local attachments shown through a linked Agent.
+
 The YAML header of `SKILL.md` needs `name: review` and `description`. Newly added MCP servers request approval on each call by default. Configure managed command and file access separately in the workspace sandbox permissions.
+
+Moving or deleting a private Agent’s text file or directory updates the paths used for the next publication. Existing published versions keep their files. Binary uploads stay on the replica that received them.
 
 Replace `REVISION` with the published revision. Check the agent's tools and verify the release in a new session. Return to the previous session to see that its binding is unchanged.
 
@@ -49,6 +53,10 @@ tools/managed-native.sh cli agent show
 tools/managed-native.sh cli agent tools
 tools/managed-native.sh cli new "Review"
 ```
+
+For a workspace draft file, keep the `revision` returned alongside the content by `GET /api/workspaces/{id}/file?path=AGENTS.md`. Pass it as `expectedRevision` in the JSON body of the next PUT or in the query of a DELETE. To create a missing file, send `createOnly: true`. A conditional PUT returns the saved revision. A stale condition returns HTTP 409. Upgrade every control-plane replica before using conditional file edits. Older servers may ignore the condition.
+
+PostgreSQL holds the committed draft. If the API reports `draft committed; local mirror update failed`, read the file through the API to check the committed content and revision before retrying.
 
 If another editor updates the agent, adoption can conflict after publication. Read the latest agent version, review the change and run `workspace adopt` with the published revision. Use `workspace apply` to publish and adopt in one step.
 

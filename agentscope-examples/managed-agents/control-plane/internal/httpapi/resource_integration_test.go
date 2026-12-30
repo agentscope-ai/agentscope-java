@@ -19,8 +19,11 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http/httptest"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -108,4 +111,115 @@ func TestProductResourcePolicyAcrossHTTPAndSessionCreation(t *testing.T) {
 	if response.Code != 200 || !strings.Contains(response.Body.String(), "Worker") || strings.Contains(response.Body.String(), "private instructions") {
 		t.Fatal("manager recovery catalog", response.Code, response.Body.String())
 	}
+	t.Run("linked agent files edit the workspace draft", func(t *testing.T) {
+		request := func(method, path, body string, want int) []byte {
+			t.Helper()
+			r := call(method, path, body)
+			if r.Code != want {
+				t.Fatalf("%s %s: got %d, want %d: %s", method, path, r.Code, want, r.Body.String())
+			}
+			return r.Body.Bytes()
+		}
+		var workspace struct{ ID string }
+		if err := json.Unmarshal(request("POST", "/api/workspaces", `{"name":"Bound"}`, 200), &workspace); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			for _, table := range []string{"workspace_files", "workspace_revisions", "workspaces", "agent_versions"} {
+				if _, err := db.Exec(context.Background(), "DELETE FROM cp."+table+" WHERE owner_id=$1", user); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+		native := "/api/workspaces/" + workspace.ID
+		request("PUT", native+"/file", `{"path":"old/a.md","content":"source"}`, 200)
+		request("PUT", native+"/file", `{"path":"old/only-in-workspace","content":"native"}`, 200)
+		request("PUT", native+"/file", `{"path":"trash/sub/file","content":"remove"}`, 200)
+		request("PUT", native+"/file", `{"path":"trash-extra/keep","content":"sibling"}`, 200)
+		publish := func() product.WorkspaceRevision {
+			t.Helper()
+			var revision product.WorkspaceRevision
+			if err := json.Unmarshal(request("POST", native+"/publish", "", 200), &revision); err != nil {
+				t.Fatal(err)
+			}
+			return revision
+		}
+		before := publish()
+		const agent = "linked"
+		const linked = "/api/agents/" + agent + "/workspace"
+		if _, err := p.EnsureManagedDefinition(t.Context(), user, agent, product.ManagedDefinitionInput{
+			Name: "Linked", WorkspaceID: workspace.ID, WorkspaceBinding: &product.WorkspaceBinding{Version: before.Version},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pinned, err := p.ManagedDefinitionVersion(t.Context(), user, agent, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(request("GET", linked+"/file?path=old/a.md", "", 200)); got != "source" {
+			t.Fatal(got)
+		}
+		// Give the Agent a local source and deleted directory as well. The old
+		// disk-only handlers would acknowledge both operations on this replica.
+		request("PUT", linked+"/file?path=old/a.md", `{"content":"source"}`, 204)
+		request("PUT", linked+"/file?path=trash/sub/file", `{"content":"remove"}`, 204)
+		request("POST", linked+"/file/move", `{"from":"old","to":"moved"}`, 204)
+		request("DELETE", linked+"/file?path=trash", "", 204)
+		request("PUT", linked+"/file?path=moved/a.md", `{"content":"lost","expectedRevision":"stale"}`, 409)
+		request("POST", linked+"/file?path=empty.md", "", 204)
+		request("POST", linked+"/file?path=empty.md", "", 409)
+		for _, path := range []string{"old/a.md", "old/only-in-workspace", "trash/sub/file"} {
+			request("GET", linked+"/file?path="+path, "", 404)
+			request("GET", native+"/file?path="+path, "", 404)
+		}
+		var read struct{ Content string }
+		if err := json.Unmarshal(request("GET", native+"/file?path=moved/a.md", "", 200), &read); err != nil || read.Content != "source" {
+			t.Fatal(read, err)
+		}
+		tree := string(request("GET", linked+"/files", "", 200))
+		if !strings.Contains(tree, `"path":"moved/only-in-workspace"`) || strings.Contains(tree, `"path":"old"`) || strings.Contains(tree, `"path":"trash"`) {
+			t.Fatal(tree)
+		}
+		var listing struct{ Files []string }
+		if err := json.Unmarshal(request("GET", native+"/files", "", 200), &listing); err != nil ||
+			!slices.Equal(listing.Files, []string{"AGENTS.md", "empty.md", "moved/a.md", "moved/only-in-workspace", "trash-extra/keep"}) {
+			t.Fatal(listing, err)
+		}
+		after := publish()
+		want := maps.Clone(before.Files)
+		delete(want, "old/a.md")
+		delete(want, "old/only-in-workspace")
+		want["moved/only-in-workspace"] = "native"
+		delete(want, "trash/sub/file")
+		want["moved/a.md"], want["empty.md"] = "source", ""
+		if !maps.Equal(after.Files, want) || after.Version != before.Version+1 || after.DraftVersion != before.DraftVersion+5 {
+			t.Fatal(before, after)
+		}
+		frozen, err := p.ManagedDefinitionVersion(t.Context(), user, agent, 1)
+		if err != nil || !reflect.DeepEqual(frozen, pinned) {
+			t.Fatal("immutable Agent version changed", err)
+		}
+		runtime, err := p.RuntimeDefinition(t.Context(), user, agent)
+		if err != nil || runtime["workspaceVersion"] != float64(before.Version) ||
+			runtime["files"].(map[string]any)["old/a.md"] != "source" {
+			t.Fatal("runtime did not use pinned workspace", runtime, err)
+		}
+
+		n, err := s.ensurePersonalNamespace(t.Context(), user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.Resources["workspace:"+workspace.ID] = model.ResourcePolicy{Mode: "restricted"}
+		if _, err := st.Access().PutNamespace(t.Context(), n, n.Version, user); err != nil {
+			t.Fatal(err)
+		}
+		request("DELETE", linked+"/file?path=moved", "", 403)
+		if revision, err := p.ManagedDefinition(t.Context(), user, agent); err != nil || revision["version"] != 1 {
+			t.Fatal(revision, err)
+		}
+		var head int
+		if err := db.QueryRow(t.Context(), "SELECT head_version FROM cp.workspaces WHERE owner_id=$1 AND workspace_id=$2", user, workspace.ID).Scan(&head); err != nil || head != after.DraftVersion {
+			t.Fatal(head, err)
+		}
+	})
 }
