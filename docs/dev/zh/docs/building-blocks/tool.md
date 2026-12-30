@@ -110,6 +110,8 @@ Toolkit toolkit = new Toolkit();
 toolkit.registerTool(new SimpleTools());
 ```
 
+被类代理（CGLIB）包装的 Spring Bean（例如加了 AOP 切面）可以直接注册：框架从 Bean 的原始类读取工具定义，每次调用仍经过代理，切面照常生效。这类 Bean 的 `@Tool` 方法不能是 `private`、`static` 或 `final`，否则会被跳过并输出警告日志。JDK 接口代理拿不到 Bean 的原始类，工具 Bean 请使用类代理。
+
 `@Tool` 常用属性：
 
 | 属性 | 类型 | 说明 |
