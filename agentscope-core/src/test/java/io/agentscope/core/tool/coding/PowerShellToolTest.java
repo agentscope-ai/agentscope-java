@@ -266,6 +266,38 @@ class PowerShellToolTest {
 
     @Test
     @EnabledOnOs({OS.LINUX, OS.MAC})
+    void cancellingRunningCommandTerminatesDirectChild() throws Exception {
+        Path fake =
+                posixScript("fake-pwsh", "echo $$ > pid.tmp && mv pid.tmp pid && exec sleep 60");
+        PowerShellTool tool = new PowerShellTool(tempDir, fake.toString());
+        var call = ToolCallParam.builder().input(Map.of("command", "Start-Sleep 60")).build();
+        var subscription = tool.callAsync(call).subscribe();
+        ProcessHandle child = null;
+        try {
+            Path pidFile = tempDir.resolve("pid");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (!Files.exists(pidFile) && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertTrue(Files.exists(pidFile), "Command did not publish its PID");
+            long pid = Long.parseLong(Files.readString(pidFile).trim());
+            child = ProcessHandle.of(pid).orElseThrow();
+            assertTrue(child.isAlive());
+
+            subscription.dispose();
+
+            child.onExit().get(10, TimeUnit.SECONDS);
+            assertFalse(child.isAlive());
+        } finally {
+            subscription.dispose();
+            if (child != null && child.isAlive()) {
+                child.destroyForcibly();
+            }
+        }
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
     void maxOutputCharsTruncatesOutput() throws IOException {
         Path fake = posixScript("fake-pwsh", "printf 'abcdef'");
         PowerShellTool tool = new PowerShellTool(tempDir, fake.toString(), 3);
@@ -383,6 +415,52 @@ class PowerShellToolTest {
 
         assertEquals(ToolResultState.ERROR, result.getState());
         assertTrue(text(result).startsWith("Command failed: Get-Date\nError: "), text(result));
+    }
+
+    @Test
+    void startupAndInterruptionDiagnosticsUseTheFailureBudget() {
+        String command = "\uD83D\uDE00".repeat(20);
+        int budget = "Command failed: ".length() + 1;
+        var missing = new PowerShellTool(tempDir, tempDir.resolve("missing").toString(), budget);
+        var interrupted =
+                new PowerShellTool(
+                        tempDir,
+                        null,
+                        budget,
+                        candidate -> {
+                            throw new InterruptedException();
+                        });
+
+        for (PowerShellTool tool : List.of(missing, interrupted)) {
+            ToolResultBlock result = call(tool, Map.of("command", command));
+            assertEquals(ToolResultState.ERROR, result.getState());
+            assertTrue(text(result).startsWith("[Failure message truncated: showing the first 17"));
+            assertEquals("Command failed: \uD83D\uDE00", text(result).split("\n", 2)[1]);
+        }
+    }
+
+    @Test
+    void silentTimeoutKeepsPipeNoticeOutsideTheFailureBudget() {
+        var empty = new PowerShellTool.CapturedPipe(new byte[0], false, null);
+        var incomplete = new PowerShellTool.CapturedPipe(new byte[0], false, "drain timed out");
+        var timeout = new PowerShellTool.ProcessResult(-1, empty, incomplete, true);
+        var result = new PowerShellTool(null, null, 7).formatResult(timeout, "Get-Date", 10);
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertEquals(
+                "[Incomplete stderr: drain timed out]\n"
+                        + "[Failure message truncated: showing the first 7 of 38 characters.]\n"
+                        + "Command",
+                text(result));
+    }
+
+    @Test
+    void inputDiagnosticUsesTheFailureBudget() {
+        var result = call(new PowerShellTool(tempDir, null, 1), Map.of());
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertEquals(
+                "[Failure message truncated: showing the first 1 of 31 characters.]\nE",
+                text(result));
     }
 
     @Test

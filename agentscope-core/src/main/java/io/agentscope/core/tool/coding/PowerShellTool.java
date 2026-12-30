@@ -207,8 +207,8 @@ public class PowerShellTool extends ToolBase {
      *     directory
      * @param executable PowerShell executable path or name, or {@code null} / blank to detect
      *     {@code pwsh} and then {@code powershell.exe}
-     * @param maxOutputChars characters of output returned to the agent; {@code null} returns the
-     *     captured output without character truncation. Capture retains at most 1 MiB per stream.
+     * @param maxOutputChars maximum Unicode code points in the output or diagnostic body, excluding
+     *     status notices; {@code null} disables this limit. Capture retains at most 1 MiB per stream.
      */
     public PowerShellTool(Path workingDirectory, String executable, Integer maxOutputChars) {
         this(workingDirectory, executable, maxOutputChars, null);
@@ -300,7 +300,7 @@ public class PowerShellTool extends ToolBase {
         Map<String, Object> input = param.getInput();
         Object rawCommand = input.get("command");
         if (!(rawCommand instanceof String command)) {
-            return Mono.just(ToolResultBlock.error("command must be a string"));
+            return Mono.just(diagnostic("Error: command must be a string"));
         }
         Object rawTimeout = input.get("timeout");
         int timeoutMs;
@@ -311,13 +311,12 @@ public class PowerShellTool extends ToolBase {
                     || !Double.isFinite(number.doubleValue())
                     || number.doubleValue() != Math.rint(number.doubleValue())) {
                 return Mono.just(
-                        ToolResultBlock.error("timeout must be an integer number of milliseconds"));
+                        diagnostic("Error: timeout must be an integer number of milliseconds"));
             }
             long requested = number.longValue();
             if (requested < 1) {
                 return Mono.just(
-                        ToolResultBlock.error(
-                                "timeout must be at least 1ms, got: " + requested + "."));
+                        diagnostic("Error: timeout must be at least 1ms, got: " + requested + "."));
             }
             timeoutMs = clampTimeout(requested);
         }
@@ -347,10 +346,10 @@ public class PowerShellTool extends ToolBase {
                             true);
             return formatResult(result, command, timeoutMs);
         } catch (IOException e) {
-            return errorResult("Command failed: " + command + "\nError: " + e.getMessage());
+            return diagnostic("Command failed: " + command + "\nError: " + e.getMessage());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return errorResult(
+            return diagnostic(
                     "Command failed: " + command + "\nError: Command execution was interrupted");
         }
     }
@@ -366,7 +365,7 @@ public class PowerShellTool extends ToolBase {
                             ? "Command timed out after " + timeoutMs + "ms: " + command
                             : "Command failed: " + command;
             if (result.timedOut() && stdout.isEmpty() && stderr.isEmpty()) {
-                return errorResult(notice + reason);
+                return errorResult(notice + truncateFailure(reason, maxOutputChars, false));
             }
             return errorResult(notice + formatFailure(reason, stdout, stderr, maxOutputChars));
         }
@@ -528,6 +527,10 @@ public class PowerShellTool extends ToolBase {
         }
     }
 
+    private ToolResultBlock diagnostic(String text) {
+        return errorResult(truncateFailure(text, maxOutputChars, false));
+    }
+
     private static ToolResultBlock errorResult(String text) {
         return ToolResultBlock.text(text).withState(ToolResultState.ERROR);
     }
@@ -589,7 +592,11 @@ public class PowerShellTool extends ToolBase {
         if (!stderr.isEmpty()) {
             message.append("\nStderr:\n").append(stderr);
         }
-        String formatted = message.toString();
+        return truncateFailure(
+                message.toString(), maxChars, !stdout.isEmpty() || !stderr.isEmpty());
+    }
+
+    private static String truncateFailure(String formatted, Integer maxChars, boolean hasOutput) {
         if (maxChars == null) {
             return formatted;
         }
@@ -598,7 +605,7 @@ public class PowerShellTool extends ToolBase {
             return formatted;
         }
         String hint =
-                !stdout.isEmpty() || !stderr.isEmpty()
+                hasOutput
                         ? " To see the rest of the command output, write it to a file and read the"
                                 + " part you need."
                         : "";

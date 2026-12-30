@@ -73,9 +73,13 @@ toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
 toolkit.registerTool(new io.agentscope.core.tool.coding.PowerShellTool());
 ```
 
-`PowerShellTool` runs commands in the current directory by default. Pass a working directory or an explicit PowerShell executable when the local shell is configured elsewhere; otherwise it detects `pwsh` and falls back to `powershell.exe`. The tool drains stdout and stderr concurrently and keeps the first 1 MiB of each, marking any discarded output. The three-argument constructor accepts a `maxOutputChars` display limit (`null` disables only that limit). A command timeout or an incomplete pipe read returns an error with the output captured so far.
+`PowerShellTool` runs commands in the current directory unless you pass a working directory. You can also specify the executable. Otherwise, the tool looks for `pwsh` first, then `powershell.exe`.
 
-Set `timeout` in milliseconds for each PowerShell command (default: 120,000; maximum: 600,000). Unlike ordinary tools, `PowerShellTool` enforces this timeout itself, so the Toolkit's ordinary tool timeout (five minutes by default) does not shorten it. The caller can still cancel the call earlier.
+Set `timeout` to limit how long the tool waits for the command process (default: 120,000 ms; maximum: 600,000 ms). This is not a deadline for the whole call: interceptors, shell detection and the final wait for output are outside this budget. The Toolkit's ordinary tool timeout (five minutes by default) does not shorten it, but the caller can still cancel earlier. If the command times out or cancellation interrupts the wait, the tool attempts to terminate the process and any descendants it can find. Neither a timeout result nor disposing the subscription guarantees that all processes have stopped.
+
+The tool reads stdout and stderr concurrently. It keeps the first 1 MiB of each pipe and continues reading and discarding excess bytes so that reaching the cap does not block the command. A truncation notice names the affected pipe and does not by itself indicate failure. After the process exits or times out, both readers share a five-second deadline to finish. If either pipe fails to read or misses the deadline, the result is an error: it identifies the incomplete pipe and retains the output collected so far from both. A command timeout or a nonzero exit also returns an error.
+
+The three-argument constructor sets `maxOutputChars`, a separate display limit (default: 30,000 Unicode code points). On failure, the diagnostic text, including any echoed command and captured output, shares one character budget even if the process produced no output. Truncation and incomplete-read notices appear outside that budget, and shortening the text does not change the result's success or error state. Passing `null` disables only the character limit. If you need output beyond the per-pipe byte cap, have the command write it to a file and read the part you need.
 
 <Note>
 
