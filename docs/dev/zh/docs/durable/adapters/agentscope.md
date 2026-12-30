@@ -117,11 +117,17 @@ if (result.output() != null) {
 
 ## 有条件地写入工作区
 
-原生工具可以通过本次调用的 `binding.workspace()` 更新带版本的资源。传入稳定的操作 ID、命名空间、键、值及上次读取的版本。版本为零表示仅在资源缺失时创建。
+原生工具可以通过本次调用的 `binding.workspace()` 更新带版本的资源。预期版本应取自上次在当前工作区分支上读取该键的结果。版本位置仅在所属分支内有效：从检查点恢复后，应重新读取该键，不要用恢复前的位置进行比较并写入（CAS）。相同的数值在恢复后的分支上可能代表另一次写入。版本为零表示仅在资源缺失时创建。
+
+将模型提供方的工具调用 ID 与稳定的写入槽位组合，生成定长操作 ID。一次调用中的每个逻辑写入使用不同槽位，重试同一写入时沿用原槽位。
 
 ```java
+import io.agentscope.durable.DurableJson;
+import java.util.Map;
+
+String operationId = DurableJson.hash(List.of(providerCallId, "write-draft"));
 long position = binding.workspace().putIfVersion(
-        callId, List.of("notes"), "draft", Map.of("content", text), expectedVersion);
+        operationId, List.of("notes"), "draft", Map.of("content", text), expectedVersion);
 ```
 
 返回正数表示已提交的版本。零表示条件未满足。在同一 Turn 内重试同一操作会返回原版本或原冲突结果，即使后来已有其他写入。用相同 ID 提交不同参数会产生冲突。工具若还会修改外部系统，需要为该副作用单独定义恢复方式。

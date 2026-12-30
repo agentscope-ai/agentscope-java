@@ -117,11 +117,17 @@ if (result.output() != null) {
 
 ## Conditional workspace writes
 
-A native tool can use the invocation's `binding.workspace()` to update a versioned resource. Supply a stable operation ID, the namespace and key, the value, and the version last read. Version zero means create only.
+A native tool can use the invocation's `binding.workspace()` to update a versioned resource. Use the version last read for this key on the current workspace branch. A position is local to its branch: after a checkpoint restore, read the key again instead of using a pre-restore position for compare-and-set (CAS). The same number can identify a different write on the restored branch. Version zero means create only.
+
+Derive a fixed-length operation ID from the provider's tool call ID and a stable mutation slot. Use a different slot for each logical write in the call and reuse that slot on retry.
 
 ```java
+import io.agentscope.durable.DurableJson;
+import java.util.Map;
+
+String operationId = DurableJson.hash(List.of(providerCallId, "write-draft"));
 long position = binding.workspace().putIfVersion(
-        callId, List.of("notes"), "draft", Map.of("content", text), expectedVersion);
+        operationId, List.of("notes"), "draft", Map.of("content", text), expectedVersion);
 ```
 
 A positive position is the committed version. Zero means the condition failed. Retrying the same operation in the same Turn returns the original position or conflict, even after another write. Reusing the ID with different arguments raises a conflict. A tool that performs another external effect needs its own recovery contract.

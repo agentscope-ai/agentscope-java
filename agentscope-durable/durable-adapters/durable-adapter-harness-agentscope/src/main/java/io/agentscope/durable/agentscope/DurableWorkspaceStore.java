@@ -294,8 +294,10 @@ public final class DurableWorkspaceStore implements BaseStore {
 
     /**
      * Conditionally write a caller-supplied value and return its committed version, or zero on
-     * conflict. Retrying the same logical operation within a Turn returns its original result,
-     * even after a different write. The operation ID and payload must be stable across attempts.
+     * conflict. Positions are local to the workspace branch. After restore, read the key on the
+     * restored branch instead of using a pre-restore position as the expected version. Retrying
+     * the same logical operation within a Turn returns its original result, even after a different
+     * write. The operation ID and payload must be stable across attempts.
      *
      * @param requestId nonblank operation ID of at most 256 UTF-16 code units
      */
