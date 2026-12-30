@@ -82,6 +82,12 @@ public class AgentSkill {
     private final Path originDir;
 
     /**
+     * Whether {@link #getResources()} is the complete support-resource snapshot. Lazy filesystem
+     * loads set this to {@code false} because resources are intentionally left on disk.
+     */
+    private final boolean resourcesLoaded;
+
+    /**
      * Whether this is a system capability exempt from grant-layer (per-user capability)
      * trimming. Settable only via the Builder; public constructors default to {@code false}.
      */
@@ -189,6 +195,17 @@ public class AgentSkill {
             String source,
             Path originDir,
             boolean system) {
+        this(metadata, skillContent, resources, source, originDir, system, true);
+    }
+
+    private AgentSkill(
+            Map<String, Object> metadata,
+            String skillContent,
+            Map<String, String> resources,
+            String source,
+            Path originDir,
+            boolean system,
+            boolean resourcesLoaded) {
         String name = getRequiredMetadataString(metadata, "name");
         String description = getRequiredMetadataString(metadata, "description");
         SkillUtil.requireValidSkillName(name);
@@ -205,6 +222,7 @@ public class AgentSkill {
         this.source = source != null ? source : "custom";
         this.originDir = originDir;
         this.system = system;
+        this.resourcesLoaded = resourcesLoaded;
     }
 
     /**
@@ -334,6 +352,17 @@ public class AgentSkill {
     }
 
     /**
+     * Returns whether {@link #getResources()} is the complete support-resource snapshot for this
+     * skill. A value of {@code false} means the skill was loaded lazily and its resources are still
+     * on disk; callers must not treat the empty map as an explicit request to remove them.
+     *
+     * @return {@code true} when the resource map is complete, {@code false} for lazy snapshots
+     */
+    public boolean isResourcesLoaded() {
+        return resourcesLoaded;
+    }
+
+    /**
      * Creates a builder initialized with this skill's values.
      *
      * <p>This is useful for creating modified versions of existing skills.
@@ -399,6 +428,7 @@ public class AgentSkill {
         private String source;
         private Path originDir;
         private boolean system = false;
+        private boolean resourcesLoaded = true;
 
         /**
          * Creates an empty builder.
@@ -420,6 +450,7 @@ public class AgentSkill {
             this.source = baseSkill.source;
             this.originDir = baseSkill.originDir;
             this.system = baseSkill.system;
+            this.resourcesLoaded = baseSkill.resourcesLoaded;
         }
 
         /**
@@ -498,6 +529,7 @@ public class AgentSkill {
          */
         public Builder resources(Map<String, String> resources) {
             this.resources = new HashMap<>(resources);
+            this.resourcesLoaded = true;
             return this;
         }
 
@@ -531,6 +563,7 @@ public class AgentSkill {
          */
         public Builder clearResources() {
             this.resources.clear();
+            this.resourcesLoaded = true;
             return this;
         }
 
@@ -572,13 +605,27 @@ public class AgentSkill {
         }
 
         /**
+         * Marks whether the resource map is complete. Loaders that intentionally skip loading
+         * resources should set this to {@code false}; {@link #resources(Map)} and {@link
+         * #clearResources()} mark an explicit complete replacement.
+         *
+         * @param resourcesLoaded whether {@link AgentSkill#getResources()} is complete
+         * @return This builder
+         */
+        public Builder resourcesLoaded(boolean resourcesLoaded) {
+            this.resourcesLoaded = resourcesLoaded;
+            return this;
+        }
+
+        /**
          * Builds the AgentSkill instance.
          *
          * @return A new AgentSkill instance
          * @throws IllegalArgumentException if required fields are missing
          */
         public AgentSkill build() {
-            return new AgentSkill(metadata, skillContent, resources, source, originDir, system);
+            return new AgentSkill(
+                    metadata, skillContent, resources, source, originDir, system, resourcesLoaded);
         }
     }
 

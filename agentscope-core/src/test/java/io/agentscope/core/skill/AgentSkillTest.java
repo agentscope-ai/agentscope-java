@@ -17,6 +17,7 @@
 package io.agentscope.core.skill;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -347,6 +348,34 @@ class AgentSkillTest {
                         .addResource("f4.txt", "c4")
                         .build();
         assertEquals(3, chained.getResources().size());
+    }
+
+    @Test
+    @DisplayName("Should preserve lazy resource state until resources are explicitly replaced")
+    void testResourcesLoadedState() {
+        AgentSkill lazy =
+                AgentSkill.builder()
+                        .name("name")
+                        .description("desc")
+                        .skillContent("content")
+                        .resourcesLoaded(false)
+                        .build();
+        assertFalse(lazy.isResourcesLoaded());
+
+        AgentSkill edited = lazy.toBuilder().skillContent("updated").build();
+        assertFalse(edited.isResourcesLoaded());
+
+        AgentSkill added = lazy.toBuilder().addResource("new.txt", "new content").build();
+        assertFalse(added.isResourcesLoaded());
+
+        AgentSkill replaced = lazy.toBuilder().resources(Map.of("only.txt", "replacement")).build();
+        assertTrue(replaced.isResourcesLoaded());
+
+        AgentSkill cleared = lazy.toBuilder().clearResources().build();
+        assertTrue(cleared.isResourcesLoaded());
+
+        AgentSkill eager = new AgentSkill("name", "desc", "content", Map.of("f1.txt", "c1"));
+        assertTrue(eager.isResourcesLoaded());
     }
 
     @Test
