@@ -66,6 +66,36 @@ class McpTransportContextPropagationTest {
 
     @ParameterizedTest
     @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void reusingBuilderIsolatesStaticHeadersAcrossClients(boolean async, boolean sse)
+            throws Exception {
+        try (TestServer server = new TestServer(1, sse)) {
+            McpClientBuilder builder = server.clientBuilder();
+            try (McpClientWrapper first =
+                            buildClient(builder.header("Authorization", "Bearer first"), async);
+                    McpClientWrapper second =
+                            buildClient(builder.header("Authorization", "Bearer second"), async);
+                    McpClientWrapper cleared = buildClient(builder.headers(Map.of()), async)) {
+                assertEquals(
+                        List.of("Bearer first", "Bearer second", "<missing>"),
+                        List.of(
+                                echoAuthorization(first),
+                                echoAuthorization(second),
+                                echoAuthorization(cleared)));
+            }
+        }
+    }
+
+    private static McpClientWrapper buildClient(McpClientBuilder builder, boolean async) {
+        return async ? builder.buildAsync().block(TIMEOUT) : builder.buildSync();
+    }
+
+    private static String echoAuthorization(McpClientWrapper client) {
+        client.initialize().block(TIMEOUT);
+        return text(client.callTool("echo", Map.of()).block(TIMEOUT));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
     void forwardsContextForInitializationDiscoveryAndEachSubscription(boolean async, boolean sse)
             throws Exception {
         try (TestServer server = new TestServer(1, sse);
@@ -245,13 +275,14 @@ class McpTransportContextPropagationTest {
             };
         }
 
-        private McpClientWrapper client(boolean async) {
+        private McpClientBuilder clientBuilder() {
             McpClientBuilder builder = McpClientBuilder.create("echo");
             builder = sse ? builder.sseTransport(url()) : builder.streamableHttpTransport(url());
-            builder.httpRequestCustomizer(customizer())
-                    .timeout(TIMEOUT)
-                    .initializationTimeout(TIMEOUT);
-            return async ? builder.buildAsync().block(TIMEOUT) : builder.buildSync();
+            return builder.timeout(TIMEOUT).initializationTimeout(TIMEOUT);
+        }
+
+        private McpClientWrapper client(boolean async) {
+            return buildClient(clientBuilder().httpRequestCustomizer(customizer()), async);
         }
 
         private void handle(HttpExchange exchange) throws IOException {
