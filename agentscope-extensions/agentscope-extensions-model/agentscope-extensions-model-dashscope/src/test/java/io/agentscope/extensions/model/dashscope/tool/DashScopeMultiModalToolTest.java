@@ -76,12 +76,14 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -95,6 +97,7 @@ import reactor.test.StepVerifier;
  *
  * <p>Tagged as "unit" - fast running tests without external dependencies.
  */
+@Isolated("Changes the JVM default locale")
 class DashScopeMultiModalToolTest {
 
     private static final String TEST_API_KEY = "test_api_key";
@@ -753,6 +756,22 @@ class DashScopeMultiModalToolTest {
             assertFalse(
                     invokeStatic("supportsOutputSize", "qwen-image-edit-2026-05-22"),
                     "a dated snapshot of the base model must not send a size");
+        }
+
+        @Test
+        void mixedCaseImageEditModelKeepsItsCapabilitiesUnderTurkishLocale() throws Exception {
+            Locale original = Locale.getDefault();
+            Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+            Locale format = Locale.getDefault(Locale.Category.FORMAT);
+            try {
+                Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+                assertFalse(invokeStatic("rejectsImageInput", "qwen-image-EDIT-max"));
+                assertTrue(invokeStatic("supportsOutputSize", "qwen-image-EDIT-max"));
+            } finally {
+                Locale.setDefault(original);
+                Locale.setDefault(Locale.Category.DISPLAY, display);
+                Locale.setDefault(Locale.Category.FORMAT, format);
+            }
         }
 
         @Test

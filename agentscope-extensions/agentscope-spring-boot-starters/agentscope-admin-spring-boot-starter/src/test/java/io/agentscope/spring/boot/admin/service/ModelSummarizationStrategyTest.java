@@ -28,11 +28,37 @@ import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import reactor.core.publisher.Flux;
 
+@Isolated
 class ModelSummarizationStrategyTest {
+
+    @Test
+    void summaryPromptUsesStableAssistantRoleUnderTurkishLocale() {
+        CapturingModel model = new CapturingModel();
+        Msg reply = Msg.builder().role(MsgRole.ASSISTANT).textContent("reply").build();
+        Msg missingRole = Msg.builder().role(null).textContent("unattributed").build();
+
+        Locale original = Locale.getDefault();
+        Locale display = Locale.getDefault(Locale.Category.DISPLAY);
+        Locale format = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            new ModelSummarizationStrategy()
+                    .summarize(model, null, List.of(reply, missingRole))
+                    .block();
+
+            assertThat(model.prompt.get()).contains("[assistant] reply", "[?] unattributed");
+        } finally {
+            Locale.setDefault(original);
+            Locale.setDefault(Locale.Category.DISPLAY, display);
+            Locale.setDefault(Locale.Category.FORMAT, format);
+        }
+    }
 
     @Test
     void documentOnlyMessageReachesTheSummaryPrompt() {
