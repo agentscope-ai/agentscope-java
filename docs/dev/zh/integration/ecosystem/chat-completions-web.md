@@ -48,6 +48,8 @@ Flux<ChatCompletionsChunk> stream =
 
 ## 消息内容
 
+回传工具结果时，请在同一请求中保留此前 assistant 消息中的 `tool_calls`。`tool` 消息只需提供 `tool_call_id` 和 `content`：转换器会按 ID 取出对应的函数名，即使并行调用的结果顺序不同也能匹配。
+
 `messages[].content` 支持 OpenAI 协议的两种写法：字符串，或 content part 数组。数组里的每个 part 按顺序转成一个 AgentScope 内容块：
 
 | content part | 转换结果 |

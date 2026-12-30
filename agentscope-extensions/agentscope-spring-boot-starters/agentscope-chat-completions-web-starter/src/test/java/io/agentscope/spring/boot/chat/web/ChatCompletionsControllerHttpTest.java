@@ -20,7 +20,6 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -41,6 +40,7 @@ import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.URLSource;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.Model;
@@ -351,19 +351,16 @@ class ChatCompletionsControllerHttpTest {
                         .andReturn();
         mockMvc.perform(asyncDispatch(pending))
                 .andExpect(jsonPath("$.choices[0].message.content").value("Done"));
-        verify(agent)
-                .call(
-                        argThat(
-                                (List<Msg> messages) ->
-                                        messages.stream()
-                                                .map(Msg::getRole)
-                                                .toList()
-                                                .equals(
-                                                        includeToolCall
-                                                                ? List.of(
-                                                                        MsgRole.ASSISTANT,
-                                                                        MsgRole.TOOL)
-                                                                : List.of(MsgRole.TOOL))));
+        ArgumentCaptor<List<Msg>> captor = ArgumentCaptor.captor();
+        verify(agent).call(captor.capture());
+        List<Msg> messages = captor.getValue();
+        assertEquals(
+                includeToolCall ? List.of(MsgRole.ASSISTANT, MsgRole.TOOL) : List.of(MsgRole.TOOL),
+                messages.stream().map(Msg::getRole).toList());
+        ToolResultBlock result =
+                messages.get(messages.size() - 1).getFirstContentBlock(ToolResultBlock.class);
+        assertEquals("call-1", result.getId());
+        assertEquals(includeToolCall ? "lookup" : null, result.getName());
     }
 
     @ParameterizedTest

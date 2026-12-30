@@ -18,6 +18,7 @@ package io.agentscope.core.chat.completions.converter;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -273,6 +274,33 @@ class ChatMessageConverterTest {
             long toolUseCount =
                     contentBlocks.stream().filter(ToolUseBlock.class::isInstance).count();
             assertEquals(2, toolUseCount);
+        }
+
+        @Test
+        void resolvesUnnamedToolResultsByCallIdWithinThisHistoryOnly() {
+            ChatMessage assistant =
+                    ChatMessage.assistantWithToolCalls(
+                            null,
+                            List.of(
+                                    new ToolCall("a", "weather", "{}"),
+                                    new ToolCall("b", "clock", "{}")));
+            ChatMessage clock = ChatMessage.toolResult("b", null, "noon");
+            ChatMessage weather = ChatMessage.toolResult("a", null, "sunny");
+
+            List<Msg> result = converter.convertMessages(List.of(assistant, clock, weather));
+
+            assertEquals(
+                    "clock", result.get(1).getFirstContentBlock(ToolResultBlock.class).getName());
+            assertEquals(
+                    "weather", result.get(2).getFirstContentBlock(ToolResultBlock.class).getName());
+            assertNull(clock.getName());
+            assertNull(weather.getName());
+            assertNull(
+                    converter
+                            .convertMessages(List.of(clock))
+                            .get(0)
+                            .getFirstContentBlock(ToolResultBlock.class)
+                            .getName());
         }
 
         @Test
