@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.agentscope.core.model.ChatUsage;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -243,6 +244,64 @@ class MsgTest {
     }
 
     @Test
+    void binaryMetadataOnlyEqualsCanonicalBase64AndMatchesHash() {
+        Msg binary = messageWithMetadata(new byte[] {1});
+        Msg canonical = messageWithMetadata("AQ==");
+        Msg unpadded = messageWithMetadata("AQ");
+        Msg nonCanonicalPadBits = messageWithMetadata("AR==");
+        Msg whitespacePadded = messageWithMetadata(" AQ== ");
+
+        assertEquals(binary, canonical);
+        assertEquals(canonical, binary);
+        assertEquals(binary.hashCode(), canonical.hashCode());
+
+        assertNotEquals(binary, unpadded);
+        assertNotEquals(unpadded, binary);
+        assertNotEquals(binary, nonCanonicalPadBits);
+        assertNotEquals(binary, whitespacePadded);
+        assertNotEquals(canonical, unpadded);
+    }
+
+    @Test
+    void binaryMetadataRemainsDistinctFromBoxedArraysAndLists() {
+        Msg binary = messageWithMetadata(new byte[] {1});
+        Msg boxed = messageWithMetadata(new Byte[] {1});
+        Msg ints = messageWithMetadata(new int[] {1});
+        Msg list = messageWithMetadata(List.of((byte) 1));
+
+        assertNotEquals(binary, boxed);
+        assertNotEquals(boxed, binary);
+        assertNotEquals(binary, ints);
+        assertNotEquals(binary, list);
+        assertNotEquals(list, binary);
+    }
+
+    @Test
+    void emptyBinaryMetadataMatchesEmptyBase64String() {
+        Msg emptyBytes = messageWithMetadata(new byte[0]);
+        Msg emptyString = messageWithMetadata("");
+        Msg emptyBoxed = messageWithMetadata(new Byte[0]);
+
+        assertEquals(emptyBytes, emptyString);
+        assertEquals(emptyString, emptyBytes);
+        assertEquals(emptyBytes.hashCode(), emptyString.hashCode());
+        assertNotEquals(emptyBytes, emptyBoxed);
+    }
+
+    @Test
+    void nestedBinaryArraysRemainDistinctFromBoxedArrays() {
+        Msg binary = messageWithMetadata(new byte[][] {new byte[] {1}});
+        Msg boxed = messageWithMetadata(new Byte[][] {new Byte[] {1}});
+        Msg objectArrayWithBytes = messageWithMetadata(new Object[] {new byte[] {1}});
+        Msg objectArrayWithBase64 = messageWithMetadata(new Object[] {"AQ=="});
+
+        assertNotEquals(binary, boxed);
+        assertNotEquals(boxed, binary);
+        assertEquals(objectArrayWithBytes, objectArrayWithBase64);
+        assertEquals(objectArrayWithBytes.hashCode(), objectArrayWithBase64.hashCode());
+    }
+
+    @Test
     void tokenUsageTakesPartInEquality() {
         Msg withoutUsage = message("m-assistant-1", "hello");
         Msg withUsage =
@@ -263,6 +322,16 @@ class MsgTest {
                 .timestamp("2026-05-08 14:00:00.000")
                 .role(MsgRole.USER)
                 .content(TextBlock.builder().text(text).build())
+                .build();
+    }
+
+    private static Msg messageWithMetadata(Object payload) {
+        return Msg.builder()
+                .id("m-meta-1")
+                .timestamp("2026-05-08 14:00:00.000")
+                .role(MsgRole.USER)
+                .content(TextBlock.builder().text("sample").build())
+                .metadata(Map.of("payload", payload))
                 .build();
     }
 
