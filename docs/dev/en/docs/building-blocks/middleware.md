@@ -118,6 +118,8 @@ For protocol and judge integrations, see [AG-UI input deduplication](/dev/en/int
 
 With the default no-op provider, the hooks still run and the agent proceeds normally. Configure an SDK and exporter to collect spans.
 
+When a reply pauses, `agentscope.agent.hitl_pending_tools` or `agentscope.agent.external_execution_pending_tools` holds a JSON array of tool names. On resume, the top-level result event supplies the original `agentscope.agent.reply_id`, `agentscope.agent.incoming_event_type` (`user_confirm_result` or `external_execution_result`) and `agentscope.agent.is_external_execution`. Ordinary replies omit these pause and resume attributes.
+
 By default, `OtelTracingMiddleware` reads the process-wide `GlobalOpenTelemetry` instance. The no-argument constructor looks that instance up lazily, when a hook runs, so the middleware can be constructed before the global SDK is registered. Applications that export spans themselves need the OpenTelemetry SDK and OTLP exporter in addition to AgentScope. Keep their versions aligned through the OpenTelemetry BOM (the version below matches the one currently used by AgentScope):
 
 ```xml

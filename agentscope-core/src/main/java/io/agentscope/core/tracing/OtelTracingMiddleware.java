@@ -19,14 +19,20 @@ import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
 import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.event.ExternalExecutionResultEvent;
 import io.agentscope.core.event.ModelCallEndEvent;
+import io.agentscope.core.event.RequireExternalExecutionEvent;
+import io.agentscope.core.event.RequireUserConfirmEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
+import io.agentscope.core.event.UserConfirmResultEvent;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.middleware.ActingInput;
 import io.agentscope.core.middleware.AgentInput;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.model.Model;
+import io.agentscope.core.util.JsonException;
+import io.agentscope.core.util.JsonUtils;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Span;
@@ -35,6 +41,7 @@ import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.instrumentation.reactor.v3_1.ContextPropagationOperator;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -188,12 +195,9 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                             next.apply(input)
                                     .doOnNext(
                                             event -> {
-                                                if (event instanceof AgentStartEvent rse
-                                                        && rse.getSource() == null
-                                                        && rse.getReplyId() != null) {
-                                                    span.setAttribute(
-                                                            "agentscope.agent.reply_id",
-                                                            rse.getReplyId());
+                                                if (span.isRecording()
+                                                        && event.getSource() == null) {
+                                                    recordAgentEvent(span, event);
                                                 }
                                             })
                                     .doOnComplete(
@@ -412,6 +416,46 @@ public class OtelTracingMiddleware implements MiddlewareBase {
                     GEN_AI_USAGE_REASONING_OUTPUT_TOKENS, (long) usage.getReasoningTokens());
             span.setAttribute(
                     AGENTSCOPE_USAGE_TOOL_USE_PROMPT_TOKENS, (long) usage.getToolUsePromptTokens());
+        }
+    }
+
+    private static void recordAgentEvent(Span span, AgentEvent event) {
+        if (event instanceof AgentStartEvent start) {
+            setReplyId(span, start.getReplyId());
+        } else if (event instanceof RequireUserConfirmEvent pending) {
+            recordPendingTools(span, "agentscope.agent.hitl_pending_tools", pending.getToolCalls());
+        } else if (event instanceof RequireExternalExecutionEvent pending) {
+            recordPendingTools(
+                    span,
+                    "agentscope.agent.external_execution_pending_tools",
+                    pending.getToolCalls());
+        } else if (event instanceof UserConfirmResultEvent confirmed) {
+            setReplyId(span, confirmed.getReplyId());
+            span.setAttribute("agentscope.agent.incoming_event_type", "user_confirm_result");
+            span.setAttribute("agentscope.agent.is_external_execution", false);
+        } else if (event instanceof ExternalExecutionResultEvent external) {
+            setReplyId(span, external.getReplyId());
+            span.setAttribute("agentscope.agent.incoming_event_type", "external_execution_result");
+            span.setAttribute("agentscope.agent.is_external_execution", true);
+        }
+    }
+
+    private static void setReplyId(Span span, String replyId) {
+        // A resume result carries the pending request's ID, even if this invocation started a new
+        // ID.
+        if (replyId != null && !replyId.isBlank()) {
+            span.setAttribute("agentscope.agent.reply_id", replyId);
+        }
+    }
+
+    private static void recordPendingTools(Span span, String key, List<ToolUseBlock> calls) {
+        var names = calls.stream().map(ToolUseBlock::getName).filter(Objects::nonNull).toList();
+        if (!names.isEmpty()) {
+            try {
+                span.setAttribute(key, JsonUtils.getJsonCodec().toJson(names));
+            } catch (JsonException ignored) {
+                // A custom codec must not interrupt a pending tool request.
+            }
         }
     }
 }
