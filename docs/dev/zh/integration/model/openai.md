@@ -46,6 +46,38 @@ AgentScope Core 自带 Reactor Netty 作为默认 HTTP 传输。OpenAI 通过它
 
 可从 `OpenAIChatModel.httpTransportDefaults()` 开始定制 `.httpTransportConfig(...)`。PING 间隔设为零可关闭 PING。通过 `.proxy(...)` 配置 HTTP 代理时，代理需支持 CONNECT 隧道。显式传入的 `.httpTransport(...)` 优先，应用级工厂覆盖在 builder 使用默认传输时生效。
 
+## 生成图片
+
+`OpenAIMultiModalTool.openaiTextToImage` 默认使用 `gpt-image-2.6-flare` 生成一张 `1024x1024` 的图片。使用 GPT Image 时，`quality` 可设为 `low`、`medium`、`high` 等值，也可以传入 `null`，让 [OpenAI 图片生成接口](https://developers.openai.com/api/reference/resources/images/methods/generate) 使用默认值 `auto`。
+
+如果已有代码切换到 GPT Image 后仍传入旧版画质参数，工具会将 `standard` 转换为 `medium`，将 `hd` 转换为 `high`。
+
+下面的命令行示例将默认返回的 PNG 图片保存为 `lighthouse.png`。
+
+```java
+import io.agentscope.core.message.Base64Source;
+import io.agentscope.core.message.ImageBlock;
+import io.agentscope.extensions.model.openai.tool.OpenAIMultiModalTool;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Base64;
+
+class GenerateImage {
+    public static void main(String[] args) throws java.io.IOException {
+        var tool = new OpenAIMultiModalTool(System.getenv("OPENAI_API_KEY"));
+        var result = tool.openaiTextToImage(
+            "一幅描绘夕阳下灯塔的水彩画", null, 1, "1024x1024", "high", null
+        ).block();
+        if (result.getOutput().get(0) instanceof ImageBlock image
+                && image.getSource() instanceof Base64Source source) {
+            Files.write(Path.of("lighthouse.png"), Base64.getDecoder().decode(source.getData()));
+        }
+    }
+}
+```
+
+GPT Image 返回 Base64 编码的图片数据。即使最后一个参数传入 `"url"`，工具也不会向 GPT Image 发送 `response_format`。如果兼容端点实际返回了图片链接，`ImageBlock.getSource()` 会返回 `URLSource`。
+
 ## 工具参数 Schema
 
 发送工具前，`OpenAIChatFormatter` 会检查每个工具的参数 schema：当其中含有 `$defs` / `definitions` 定义块时，把可解析的本地 `$ref` 引用内联展开并移除定义块——许多 OpenAI 兼容端点不接受带引用的 schema。不含定义块的 schema 原样发送。从 Java 类生成的 schema（如 Jackson、victools）普遍使用 `$defs`，因此无需手工预处理。

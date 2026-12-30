@@ -15,6 +15,8 @@
  */
 package io.agentscope.extensions.model.openai.tool;
 
+import static io.agentscope.core.model.ModelProviderSupport.firstNonBlank;
+
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.agentscope.core.formatter.MediaUtils;
 import io.agentscope.core.message.Base64Source;
@@ -23,6 +25,7 @@ import io.agentscope.core.message.ImageBlock;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.URLSource;
+import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.agentscope.core.util.JsonUtils;
@@ -57,6 +60,7 @@ import reactor.core.publisher.Mono;
 public class OpenAIMultiModalTool {
 
     private static final Logger log = LoggerFactory.getLogger(OpenAIMultiModalTool.class);
+    private static final String DEFAULT_IMAGE_MODEL = "gpt-image-2.6-flare";
 
     /** OpenAI API key. */
     private final String apiKey;
@@ -136,145 +140,132 @@ public class OpenAIMultiModalTool {
     }
 
     /**
-     * Generate image(s) based on the given prompt.
+     * Generate images with the <a href="https://developers.openai.com/api/reference/resources/images/methods/generate">OpenAI Images API</a>.
      *
-     * @param prompt the text prompt to generate image
-     * @param model the model to use (e.g., "dall-e-3", "dall-e-2")
-     * @param n the number of images to generate (1 for dall-e-3, 1-10 for dall-e-2)
-     * @param size the size of the image (e.g., "1024x1024", "1792x1024", "1024x1792")
-     * @param quality the quality of the image ("standard" or "hd" for dall-e-3)
-     * @param responseFormat the format of the response ("url" or "b64_json")
-     * @return a ToolResultBlock containing the generated image(s)
+     * @param prompt the text prompt for the images
+     * @param model the image model, defaulting to {@value #DEFAULT_IMAGE_MODEL}
+     * @param n number of images, defaulting to one
+     * @param size image size, defaulting to {@code 1024x1024}
+     * @param quality optional model-specific quality. For GPT Image, legacy {@code standard} and
+     *     {@code hd} map to {@code medium} and {@code high}.
+     * @param responseFormat legacy response format for compatible endpoints. GPT Image always
+     *     returns Base64 and ignores this argument.
+     * @return the generated images as Base64 or URL sources
      */
     @Tool(
             name = "openai_text_to_image",
             description =
-                    "Generate image(s) based on the given prompt using OpenAI DALL-E models. "
-                            + "Returns image URL(s) or base64 data.")
+                    "Generate images from a text prompt with OpenAI. GPT Image returns Base64"
+                            + " images.")
     public Mono<ToolResultBlock> openaiTextToImage(
             @ToolParam(name = "prompt", description = "The text prompt to generate image")
                     String prompt,
             @ToolParam(
                             name = "model",
-                            description = "The model to use, e.g., 'dall-e-3', 'dall-e-2'",
+                            description = "Image model (default " + DEFAULT_IMAGE_MODEL + ")",
                             required = false)
                     String model,
             @ToolParam(
                             name = "n",
-                            description =
-                                    "The number of images to generate (1 for dall-e-3, 1-10 for"
-                                            + " dall-e-2)",
+                            description = "Number of images to generate (1 to 10, default 1)",
                             required = false)
                     Integer n,
             @ToolParam(
                             name = "size",
                             description =
-                                    "Size of the image, e.g., '1024x1024', '1792x1024',"
-                                            + " '1024x1792'",
+                                    "Image size, e.g., '1024x1024' (default), '1536x1024',"
+                                            + " '1024x1536' or 'auto'",
                             required = false)
                     String size,
             @ToolParam(
                             name = "quality",
-                            description =
-                                    "The quality of the image ('standard' or 'hd' for dall-e-3)",
+                            description = "Image quality, e.g., 'auto', 'low', 'medium' or 'high'",
                             required = false)
                     String quality,
             @ToolParam(
                             name = "response_format",
-                            description = "The format of the response ('url' or 'b64_json')",
+                            description =
+                                    "Legacy endpoints only: 'url' or 'b64_json'. Omit for GPT"
+                                            + " Image.",
                             required = false)
                     String responseFormat) {
 
-        String finalModel =
-                Optional.ofNullable(model).filter(s -> !s.trim().isEmpty()).orElse("dall-e-3");
-        Integer finalN = Optional.ofNullable(n).orElse(1);
-        String finalSize =
-                Optional.ofNullable(size).filter(s -> !s.trim().isEmpty()).orElse("1024x1024");
-        String finalQuality =
-                Optional.ofNullable(quality).filter(s -> !s.trim().isEmpty()).orElse("standard");
-        String finalResponseFormat =
-                Optional.ofNullable(responseFormat).filter(s -> !s.trim().isEmpty()).orElse("url");
-
-        log.debug(
-                "openai_text_to_image called: prompt='{}', model='{}', n='{}', size='{}',"
-                        + " quality='{}', responseFormat='{}'",
-                prompt,
-                finalModel,
-                finalN,
-                finalSize,
-                finalQuality,
-                finalResponseFormat);
+        String imageModel = firstNonBlank(model, DEFAULT_IMAGE_MODEL);
+        boolean gptImage = imageModel.startsWith("gpt-image-");
+        String format = gptImage ? "b64_json" : firstNonBlank(responseFormat, "url");
+        Map<String, Object> request = new HashMap<>();
+        request.put("prompt", prompt);
+        request.put("model", imageModel);
+        request.put("n", n == null ? 1 : n);
+        request.put("size", firstNonBlank(size, "1024x1024"));
+        if (gptImage) {
+            // GPT Image rejects response_format and defaults to auto quality.
+            if (quality != null && !quality.isBlank()) {
+                String value =
+                        switch (quality.trim()) {
+                            case "standard" -> "medium";
+                            case "hd" -> "high";
+                            default -> quality.trim();
+                        };
+                request.put("quality", value);
+            }
+        } else {
+            if ("dall-e-3".equals(imageModel)) {
+                request.put("quality", firstNonBlank(quality, "standard"));
+            }
+            request.put("response_format", format);
+        }
 
         return Mono.fromCallable(
                         () -> {
-                            Map<String, Object> request = new HashMap<>();
-                            request.put("prompt", prompt);
-                            request.put("model", finalModel);
-                            request.put("n", finalN);
-                            request.put("size", finalSize);
-                            if ("dall-e-3".equals(finalModel)) {
-                                request.put("quality", finalQuality);
-                            }
-                            request.put("response_format", finalResponseFormat);
-
                             String responseBody =
                                     client.callApi(
                                             apiKey, baseUrl, "/v1/images/generations", request);
-                            Map<String, Object> response =
-                                    JsonUtils.getJsonCodec()
-                                            .fromJson(
-                                                    responseBody,
-                                                    new TypeReference<Map<String, Object>>() {});
-
-                            @SuppressWarnings("unchecked")
-                            List<Map<String, Object>> data =
-                                    (List<Map<String, Object>>) response.get("data");
-                            if (data == null || data.isEmpty()) {
-                                log.error("No image data returned.");
-                                return ToolResultBlock.error("Failed to generate images.");
-                            }
-
-                            List<ContentBlock> contentBlocks = new ArrayList<>();
-                            for (Map<String, Object> item : data) {
-                                if ("b64_json".equals(finalResponseFormat)) {
-                                    String base64Data = (String) item.get("b64_json");
-                                    if (base64Data != null && !base64Data.trim().isEmpty()) {
-                                        contentBlocks.add(
-                                                ImageBlock.builder()
-                                                        .source(
-                                                                Base64Source.builder()
-                                                                        .mediaType("image/png")
-                                                                        .data(base64Data)
-                                                                        .build())
-                                                        .build());
-                                    }
-                                } else {
-                                    String url = (String) item.get("url");
-                                    if (url != null && !url.trim().isEmpty()) {
-                                        contentBlocks.add(
-                                                ImageBlock.builder()
-                                                        .source(
-                                                                URLSource.builder()
-                                                                        .url(url)
-                                                                        .build())
-                                                        .build());
-                                    }
-                                }
-                            }
-
-                            if (contentBlocks.isEmpty()) {
-                                log.error("No valid image content generated.");
-                                return ToolResultBlock.error("Failed to generate images.");
-                            }
-
-                            return ToolResultBlock.builder().output(contentBlocks).build();
+                            return parseGeneratedImages(responseBody, "url".equals(format));
                         })
+                .subscribeOn(ModelSchedulers.requests())
                 .onErrorMap(
                         ex -> {
                             log.error("Failed to generate images: {}", ex.getMessage(), ex);
                             return new RuntimeException(
                                     "Failed to generate images: " + ex.getMessage(), ex);
                         });
+    }
+
+    private static ToolResultBlock parseGeneratedImages(String body, boolean preferUrl) {
+        Map<String, Object> response =
+                JsonUtils.getJsonCodec()
+                        .fromJson(body, new TypeReference<Map<String, Object>>() {});
+        if (response == null || !(response.get("data") instanceof List<?> data) || data.isEmpty()) {
+            return ToolResultBlock.error("Failed to generate images.");
+        }
+
+        String mediaType =
+                switch (String.valueOf(response.get("output_format"))) {
+                    case "jpeg", "jpg" -> "image/jpeg";
+                    case "webp" -> "image/webp";
+                    case "gif" -> "image/gif";
+                    case "svg" -> "image/svg+xml";
+                    default -> "image/png";
+                };
+        List<ContentBlock> images = new ArrayList<>();
+        for (Object entry : data) {
+            if (!(entry instanceof Map<?, ?> item)) {
+                continue;
+            }
+            // Compatible endpoints may return a different format than requested.
+            String base64 = item.get("b64_json") instanceof String value ? value : "";
+            String url = item.get("url") instanceof String value ? value : "";
+            if (!base64.isBlank() && (!preferUrl || url.isBlank())) {
+                images.add(new ImageBlock(new Base64Source(mediaType, base64)));
+            } else if (!url.isBlank()) {
+                images.add(new ImageBlock(new URLSource(url)));
+            }
+        }
+        if (images.isEmpty()) {
+            return ToolResultBlock.error("Failed to generate images.");
+        }
+        return ToolResultBlock.builder().output(images).build();
     }
 
     /**
