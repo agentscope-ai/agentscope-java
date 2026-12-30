@@ -100,6 +100,12 @@ public class KubernetesFilesystemSpec extends SandboxFilesystemSpec {
         return this;
     }
 
+    /** See {@link KubernetesSandboxClientOptions#setCommandTimeoutSeconds(Long)}. */
+    public KubernetesFilesystemSpec commandTimeoutSeconds(Long seconds) {
+        options.setCommandTimeoutSeconds(seconds);
+        return this;
+    }
+
     public KubernetesFilesystemSpec shutdownAfterSeconds(Long seconds) {
         options.setShutdownAfterSeconds(seconds);
         return this;

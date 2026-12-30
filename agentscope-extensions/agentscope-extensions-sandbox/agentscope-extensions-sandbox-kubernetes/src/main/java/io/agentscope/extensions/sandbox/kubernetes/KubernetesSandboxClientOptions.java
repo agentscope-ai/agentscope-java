@@ -56,6 +56,7 @@ public class KubernetesSandboxClientOptions extends SandboxClientOptions {
     private long requestTimeoutSeconds = 180;
     private long perAttemptTimeoutSeconds = 60;
     private long portForwardTimeoutSeconds = 30;
+    private Long commandTimeoutSeconds;
 
     private Long shutdownAfterSeconds;
 
@@ -204,6 +205,28 @@ public class KubernetesSandboxClientOptions extends SandboxClientOptions {
 
     public void setPortForwardTimeoutSeconds(long portForwardTimeoutSeconds) {
         this.portForwardTimeoutSeconds = portForwardTimeoutSeconds;
+    }
+
+    public Long getCommandTimeoutSeconds() {
+        return commandTimeoutSeconds;
+    }
+
+    /**
+     * Sets the timeout of the commands the sandbox runs for itself: creating the workspace
+     * directory, and archiving, extracting and removing workspace content. Raise it when archiving
+     * a large workspace takes longer than the 60 second default. Agent shell commands keep their
+     * own timeout.
+     *
+     * <p>The value must not exceed the execution timeout the sandbox runtime advertises as its
+     * maximum; a larger one is rejected before the command is submitted.
+     *
+     * @param commandTimeoutSeconds positive number of seconds, or null for the default
+     */
+    public void setCommandTimeoutSeconds(Long commandTimeoutSeconds) {
+        if (commandTimeoutSeconds != null && commandTimeoutSeconds <= 0) {
+            throw new IllegalArgumentException("commandTimeoutSeconds must be positive or null");
+        }
+        this.commandTimeoutSeconds = commandTimeoutSeconds;
     }
 
     public Long getShutdownAfterSeconds() {

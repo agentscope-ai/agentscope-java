@@ -115,6 +115,10 @@ class CommandExecutorTest {
     }
 
     private CommandExecutor executor(Duration networkBudget) {
+        return executor(networkBudget, null);
+    }
+
+    private CommandExecutor executor(Duration networkBudget, Duration defaultTimeout) {
         String url = "http://127.0.0.1:" + server.getAddress().getPort();
         SandboxConnector connector =
                 new SandboxConnector(
@@ -125,7 +129,30 @@ class CommandExecutorTest {
                         null,
                         networkBudget,
                         networkBudget);
-        return new CommandExecutor(connector);
+        return new CommandExecutor(connector, defaultTimeout);
+    }
+
+    @Test
+    void commandsWithoutTimeoutUseTheConfiguredDefault() {
+        Duration network = Duration.ofSeconds(2);
+
+        executor(network).run("tar");
+        assertEquals(60, payload.get().path("timeout_seconds").asInt());
+
+        CommandExecutor configured = executor(network, Duration.ofSeconds(600));
+        configured.run("tar");
+        assertEquals(600, payload.get().path("timeout_seconds").asInt());
+        configured.run("tar", null);
+        assertEquals(600, payload.get().path("timeout_seconds").asInt());
+        configured.run("ls", Duration.ofSeconds(5));
+        assertEquals(5, payload.get().path("timeout_seconds").asInt());
+    }
+
+    @Test
+    void rejectsInvalidDefaultTimeout() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> executor(Duration.ofSeconds(2), Duration.ZERO));
     }
 
     @Test
