@@ -32,6 +32,7 @@ import io.agentscope.core.model.ChatUsage;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
+import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
 import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
@@ -50,6 +51,8 @@ import reactor.core.publisher.Flux;
 
 class PromptCacheDiagnosticsHarnessTest {
 
+    private static final String PAD = " earlier conversation detail".repeat(40);
+
     @TempDir Path workspace;
 
     @Test
@@ -65,6 +68,7 @@ class PromptCacheDiagnosticsHarnessTest {
                         .model(new ReportingModel())
                         .workspace(workspace)
                         .abstractFilesystem(new LocalFilesystem(workspace))
+                        .stateStore(new InMemoryAgentStateStore())
                         .middleware(middleware);
 
         List<SubagentEntry> entries = builder.buildSubagentEntries(workspace);
@@ -140,25 +144,27 @@ class PromptCacheDiagnosticsHarnessTest {
                         .model(new OverflowOnSecondCallReportingModel())
                         .workspace(workspace)
                         .abstractFilesystem(new LocalFilesystem(workspace))
+                        .stateStore(new InMemoryAgentStateStore())
                         .threadJournalStore(new InMemoryThreadJournalStore())
                         .compaction(compaction)
                         .disableSubagents()
                         .middleware(middleware)
                         .build()) {
             List<PromptCacheDiagnostic> reports = new ArrayList<>();
-            agent.call(
-                            List.of(
-                                    user("old decision"),
-                                    Msg.builder()
-                                            .role(MsgRole.ASSISTANT)
-                                            .textContent("old answer")
-                                            .build(),
-                                    user("turn 1")),
-                            context)
-                    .block(Duration.ofSeconds(10));
+            List<Msg> initialHistory = new ArrayList<>();
+            for (int i = 0; i < 12; i++) {
+                initialHistory.add(user("prior request " + i + PAD));
+                initialHistory.add(
+                        Msg.builder()
+                                .role(MsgRole.ASSISTANT)
+                                .textContent("prior answer " + i + PAD)
+                                .build());
+            }
+            initialHistory.add(user("turn 1" + PAD));
+            agent.call(initialHistory, context).block(Duration.ofSeconds(10));
             reports.add(requireDiagnostic(diagnostics));
 
-            agent.call(List.of(user("turn 2")), context).block(Duration.ofSeconds(10));
+            agent.call(List.of(user("turn 2" + PAD)), context).block(Duration.ofSeconds(10));
             reports.add(requireDiagnostic(diagnostics));
 
             PromptCacheDiagnostic compacted = reports.get(1);
