@@ -290,7 +290,26 @@ test('retries the same approval after reopening its session without changing the
   expect(writes[2].key).toBe(writes[0].key);
 });
 
-test('a fresh decision can answer the same interaction after an accepted response is withdrawn', async ({ page }) => {
+test('reuses the approval key after a 202 while the snapshot is still pending', async ({ page }) => {
+  const { open } = await openApprovalHistory(page);
+  const writes: { key: string; body: unknown }[] = [];
+  await page.route('**/v1/sessions/export/requests', route => {
+    const request = route.request(), body = request.postDataJSON();
+    if (body.operation !== 'respond') return route.fallback();
+    writes.push({ key: request.headers()['idempotency-key'], body });
+    return route.fulfill({ status: 202, json: { runId: 'turn-export' } });
+  });
+  await open('Export summary');
+  const deny = page.getByRole('button', { name: '拒绝', exact: true });
+  await deny.click();
+  await expect(deny).toBeEnabled();
+  await deny.click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[0].key).toBeTruthy();
+  expect(writes[1]).toEqual(writes[0]);
+});
+
+test('a withdrawal retires only the matching unacknowledged approval key', async ({ page }) => {
   const { open } = await openApprovalHistory(page);
   const runId = 'turn-export', interactionId = 'confirm-export', key = 'interaction:native';
   const signals: Record<string, { turnId: string; key: string; signalId: string; status: string }> = {};
@@ -313,14 +332,18 @@ test('a fresh decision can answer the same interaction after an accepted respons
     expect(body.payload).toEqual({ runId, interactionId, response: false });
     const signalId = route.request().headers()['idempotency-key'];
     requests.push(signalId);
-    signals[signalId] = { turnId: runId, key, signalId, status: 'accepted' };
+    if (requests.length === 2)
+      return route.fulfill({ status: 503, json: { message: 'Replacement response unavailable' } });
+    signals['entry-' + requests.length] = { turnId: runId, key, signalId, status: 'accepted' };
     sequence++;
+    if (requests.length === 1)
+      return route.fulfill({ status: 503, json: { message: 'Approval acknowledgement lost' } });
     return route.fulfill({ status: 202, json: { runId } });
   });
   await open('Export summary');
   const deny = page.getByRole('button', { name: '拒绝', exact: true });
   await deny.click();
-  await expect(deny).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveText('Approval acknowledgement lost');
   await page.reload();
   await expect(page.locator('article[data-turn="turn-export"]')).toBeVisible();
   await expect(page.getByText('等待审批', { exact: true })).toHaveCount(0);
@@ -329,11 +352,16 @@ test('a fresh decision can answer the same interaction after an accepted respons
   expect(requests).toHaveLength(1);
   expect(requests[0]).toBeTruthy();
 
-  signals[requests[0]].status = 'withdrawn';
+  signals['entry-1'].status = 'withdrawn';
   sequence++;
   await page.reload();
   await expect(page.getByText('允许执行 export_summary 吗？')).toBeVisible();
   await deny.click();
-  await expect.poll(() => requests.length).toBe(2);
+  await expect(page.getByRole('alert')).toHaveText('Replacement response unavailable');
+  expect(requests[1]).toBeTruthy();
   expect(requests[1]).not.toBe(requests[0]);
+  await page.reload();
+  await deny.click();
+  await expect(deny).toHaveCount(0);
+  expect(requests).toEqual([requests[0], requests[1], requests[1]]);
 });

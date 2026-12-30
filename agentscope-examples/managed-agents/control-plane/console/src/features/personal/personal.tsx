@@ -347,15 +347,29 @@ function Chat({
     }
   }
   async function approve(turnId: string, interactionId: string, allow: boolean) {
-    // Keep an unacknowledged decision across navigation and reload in this tab.
+    // Keep the decision key across navigation and reload, even if HTTP acceptance arrives first.
     const slot = JSON.stringify([
       "managed-approval", client.space.tenant, client.space.name,
       getAccountIdentity(getToken())?.userId, id, turnId, interactionId, allow,
     ]);
-    const key = sessionStorage.getItem(slot) ?? crypto.randomUUID();
+    const previous = sessionStorage.getItem(slot);
+    let key = previous ?? crypto.randomUUID();
+    if (previous) {
+      // Only rotate the key if the snapshot confirms withdrawal of this exact response.
+      const { snapshot } = await session.view();
+      const interaction = snapshot.projection?.interactions?.[interactionId];
+      if (
+        interaction?.turnId === turnId && interaction.key &&
+        Object.values(snapshot.projection.signals ?? {}).some((signal) =>
+          signal.turnId === turnId && signal.key === interaction.key &&
+          signal.signalId === previous && signal.status === "withdrawn",
+        )
+      ) {
+        key = crypto.randomUUID();
+      }
+    }
     sessionStorage.setItem(slot, key);
     await session.approve(turnId, interactionId, allow, key);
-    sessionStorage.removeItem(slot);
   }
   async function send() {
     const input = draft.trim();

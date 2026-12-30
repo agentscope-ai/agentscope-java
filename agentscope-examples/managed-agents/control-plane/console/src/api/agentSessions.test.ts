@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AgentSessionView } from './agentSessionView';
 import { streamAgentSession, decodeSessionEvent, getAgentSessionSnapshot, mergeAgentTurns, isAgentTurnOutcome, waitForAgentTurn, listAgentCheckpoints, restoreAgentCheckpoint, forkAgentSession, setAgentBudget, type AgentSessionEvent } from './agentSessions';
 
 vi.mock('./auth', () => ({ getToken: () => null }));
@@ -124,6 +125,35 @@ describe('Durable session snapshots', () => {
     expect(await actions()).toEqual([originalAction(approval), originalAction(otherTurn), originalAction(legacy)]);
     response.status = 'applied';
     expect(await actions()).toEqual([originalAction(otherTurn), originalAction(legacy)]);
+  });
+  it('converges on the same approvals from a live event or a fresh snapshot', async () => {
+    const key = 'interaction-ref:' + '9'.repeat(64);
+    const approval = { id: 'first', turnId: 't', kind: 'confirmation', status: 'pending', key, call: { name: 'review' } };
+    const signals: Record<string, Record<string, unknown>> = {};
+    const projection = { interactions: { first: approval, other: { ...approval, id: 'other', turnId: 't2' },
+      anotherKey: { ...approval, id: 'last', key: 'interaction:other' } }, signals };
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => Response.json(init?.body ? { data: [], nextCursor: null } :
+      { ...session, snapshot: { ...session.snapshot, projection } })));
+    let live = new AgentSessionView(await getAgentSessionSnapshot('s')), sequence = 3;
+    const update = async (type: string, data: Record<string, unknown>, ids: string[]) => {
+      const event = decodeSessionEvent('s', { schemaVersion: '1', session: { namespace: 'n', sessionId: 's' },
+        turnId: 't', runId: null, eventId: 'e' + ++sequence, cursor: 'c' + sequence, sequence: String(sequence), type, data });
+      live.apply(event); live.apply(event);
+      if (type.startsWith('signal.')) signals[String(data.id)] = { ...signals[String(data.id)], turnId: 't', ...data };
+      else approval.status = 'resolved';
+      const fresh = await getAgentSessionSnapshot('s');
+      expect(live.snapshot().required_actions).toEqual(fresh.required_actions);
+      expect(fresh.required_actions.map(a => a.data.request_id)).toEqual(ids);
+      live = new AgentSessionView(fresh);
+    };
+    const first = { id: 'hash-one', signalId: 'request-1' }, second = { id: 'hash-two', signalId: 'request-2' };
+    await update('signal.accepted', { ...first, key, status: 'accepted' }, ['other', 'last']);
+    await update('signal.accepted', { ...second, key, status: 'accepted' }, ['other', 'last']);
+    await update('signal.withdrawn', { ...first, status: 'withdrawn' }, ['other', 'last']);
+    await update('signal.withdrawn', { ...second, status: 'withdrawn' }, ['first', 'other', 'last']);
+    await update('signal.accepted', { id: 'third', key, status: 'accepted' }, ['other', 'last']);
+    await update('interaction.resolved', { ...approval, status: 'resolved' }, ['other', 'last']);
+    await update('signal.withdrawn', { id: 'third', status: 'withdrawn' }, ['other', 'last']);
   });
   it('reads every nextCursor page and preserves the snapshot sequence', async () => {
     const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {

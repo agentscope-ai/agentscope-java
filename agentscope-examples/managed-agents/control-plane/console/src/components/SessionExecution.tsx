@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   getAgentTurnOutput, type FinalOutputMessage, AgentSessionEvent, AgentSessionSnapshot, AgentSubagentSnapshot, AgentTurn, getAgentSessionSnapshot, streamAgentSession, listAgentTurnPage,
-  submitAgentTurn, cancelAgentTurn, answerAgentActions,
+  submitAgentTurn, cancelAgentTurn, answerAgentConfirmation,
   steerAgentTurn, injectAgentContext, uploadAgentFile, getAgentSubagentSnapshot,
   answerAgentSignal, getAgentTurn, getAgentTurnCapabilities, mergeAgentTurns,
   AgentTurnPage, AgentTurnCapabilities, AgentSessionCapabilities, getAgentSessionCapabilities,
@@ -192,16 +192,20 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
   }, [sessionId, initialMessage, initialRequestKey]);
   function answer(event: AgentSessionEvent, allow?: boolean) {
     const id = String(event.data.request_id);
+    const turn = String(event.data.turn_id);
     const signature = JSON.stringify([id, allow, answers[id]]);
-    if (!answerKeys.current.has(signature)) {
-      if (answerKeys.current.size >= 1024) { setError('Action retry display limit reached. Refresh before answering another action.'); return; }
-      answerKeys.current.set(signature, crypto.randomUUID());
-    }
-    const key = answerKeys.current.get(signature)!;
-    void act(() => event.data.kind === 'signal'
-      ? answerAgentSignal(sessionId, String(event.data.turn_id), id, answers[id] || 'null', key)
-      : answerAgentActions(sessionId, String(event.data.turn_id), [{ request_id: id, allow,
-        ...(allow === undefined ? { output: answers[id] || '' } : {}) }], key));
+    const previous = answerKeys.current.get(signature);
+    if (!previous && answerKeys.current.size >= 1024) { setError('Action retry display limit reached. Refresh before answering another action.'); return; }
+    // HTTP acceptance can precede the observer; reuse the key unless its signal was withdrawn.
+    const withdrawn = previous && Object.values(view?.approval_signals ?? {}).some(signal =>
+      signal.turnId === turn && signal.key === event.data.key && signal.signalId === previous && signal.status === 'withdrawn');
+    const key = previous && !withdrawn ? previous : crypto.randomUUID();
+    answerKeys.current.set(signature, key);
+    void act(async () => {
+      if (event.data.kind === 'signal') await answerAgentSignal(sessionId, turn, id, answers[id] || 'null', key);
+      else if (typeof allow === 'boolean') await answerAgentConfirmation(sessionId, turn, id, allow, key);
+      else throw new Error('Only confirmation decisions are accepted');
+    });
   }
   return <section style={{ padding: 24, maxWidth: 1100 }}>
     <div style={{ display: 'flex', gap: 16, alignItems: 'center' }}>

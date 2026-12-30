@@ -20,6 +20,7 @@ type Command = { operation: string; payload: { runId?: string; input?: unknown }
 async function openExecution(page: Page, options: {
   observerUnavailable?: boolean; failFirstWrite?: boolean; finishWithoutObserver?: boolean;
   confirmation?: { key: string; callId: string };
+  liveApproval?: boolean;
 } = {}) {
   const { observerUnavailable, failFirstWrite, finishWithoutObserver, confirmation } = options;
   const writes: Array<{ path: string; event: Command; key?: string }> = [];
@@ -27,8 +28,19 @@ async function openExecution(page: Page, options: {
   let attempts = 0, cancelAttempts = 0, turnReads = 0;
   const run = { runId: 't', status: observerUnavailable && !finishWithoutObserver ? 'SUCCEEDED' : 'RUNNING', revision: 1,
     ...(confirmation && { status: 'WAITING', waiting: { key: confirmation.key } }) };
-  const projection = confirmation ? { interactions: { approval: {
-    id: 'approval', turnId: 't', kind: 'confirmation', status: 'pending', call: { name: 'read', callId: confirmation.callId },
+  let sequence = 1, wakeStream: (() => void) | undefined;
+  const frames: string[] = [], signals: Record<string, Record<string, unknown>> = {};
+  function signal(status: 'accepted' | 'withdrawn', signalId: string) {
+    const data = { id: `signal-${signalId}`, signalId, turnId: 't', status,
+      ...(status === 'accepted' && { key: confirmation!.key }) };
+    signals[data.id] = { ...signals[data.id], ...data };
+    sequence++;
+    frames.push('data: ' + JSON.stringify({ schemaVersion: '1', session: { sessionId: 's' }, turnId: 't',
+      eventId: 'e' + sequence, sequence: String(sequence), cursor: 'c' + sequence, type: 'signal.' + status, data }) + '\n\n');
+    wakeStream?.();
+  }
+  const projection = confirmation ? { signals, interactions: { approval: {
+    id: 'approval', turnId: 't', key: confirmation.key, kind: 'confirmation', status: 'pending', call: { name: 'read', callId: confirmation.callId },
   } } } : {};
   await page.route('**/api/**', route => {
     const path = new URL(route.request().url()).pathname;
@@ -55,19 +67,24 @@ async function openExecution(page: Page, options: {
       writes.push({ path: url.pathname, event, key: request.headers()['idempotency-key'] });
       if (failFirstWrite && (event.operation === 'cancel' ? ++cancelAttempts : ++attempts) === 1)
         return route.fulfill({ status: 503, json: { message: 'Temporary admission response failure' } });
-      return route.fulfill({ json: { runId: 't' } });
+      return route.fulfill({ status: event.operation === 'respond' ? 202 : 200, json: { runId: 't' } });
     }
     if (url.pathname.endsWith('/events/stream')) {
       if (observerUnavailable) return route.fulfill({status:503, json:{message:'Disconnected'}});
+      if (options.liveApproval) {
+        const after = Number(request.headers()['last-event-id'].slice(1));
+        if (after === sequence) await new Promise<void>(resolve => { wakeStream = resolve; });
+        return route.fulfill({ contentType: 'text/event-stream', body: frames.slice(after - 1).join('') });
+      }
       return route.fulfill({contentType:'text/event-stream',body:': connected\\n\\n'});
     }
     await route.fulfill({ json: { id:'s', tenant:'default', namespace:'default', agentId:'a', definitionVersion:'v1', lifecycle:'active', createdAt:1, resource:{agentVersion:1},
-      model:{alias:'default', provider:'openai',id:'fixture'},snapshot:{cursor:'c',sequence:'1',runs:[run],projection} } });
+      model:{alias:'default', provider:'openai',id:'fixture'},snapshot:{cursor:'c' + sequence,sequence:String(sequence),runs:[run],projection} } });
   });
   await page.goto('/managed/sessions/s?tab=execution');
   await expect(page.getByRole('heading', { name: 'Execution', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 't', exact: true })).toBeVisible();
-  return { writes, requests };
+  return { writes, requests, signal };
 }
 
 test('supported controls use session commands and retain the key after an uncertain response', async ({ page }) => {
@@ -121,3 +138,37 @@ test('can answer a pending confirmation with a compact wait key', async ({ page 
     { operation: 'respond', payload: { runId: 't', interactionId: 'approval', response: false } },
   ]);
 });
+
+for (const acknowledged of [true, false]) {
+  test(`withdrawal permits another decision after ${acknowledged ? 'an acknowledged' : 'an ambiguous'} response`, async ({ page }) => {
+    const fixture = await openExecution(page, { confirmation: { key: 'interaction-ref:' + 'a'.repeat(64), callId: 'call' },
+      failFirstWrite: true, liveApproval: true });
+    const deny = page.getByRole('button', { name: 'Deny', exact: true });
+    await expect.poll(() => fixture.requests.filter(path => path.endsWith('/events/stream')).length).toBe(1);
+    await deny.click();
+    await expect(page.getByRole('alert')).toBeVisible();
+    const original = fixture.writes[0].key!;
+    expect(original).toBeTruthy();
+    if (acknowledged) {
+      await deny.click();
+      await expect(deny).toBeEnabled();
+      expect(fixture.writes[1].key).toBe(original);
+      // The command returned 202, but the observer still shows the pending form.
+      await deny.click();
+      await expect(deny).toBeEnabled();
+      expect(fixture.writes[2]).toEqual(fixture.writes[1]);
+    }
+    fixture.signal('accepted', original);
+    await expect(deny).toHaveCount(0);
+    // Wait for the next live reader: the withdrawal must restore the original
+    // form from the accepted snapshot, not be picked up by another reload.
+    await expect.poll(() => fixture.requests.filter(path => path.endsWith('/events/stream')).length).toBe(2);
+    fixture.signal('withdrawn', original);
+    await deny.click();
+    await expect.poll(() => fixture.writes.length).toBe(acknowledged ? 4 : 2);
+    const last = fixture.writes.at(-1)!;
+    expect(last.key).toBeTruthy();
+    expect(last.key).not.toBe(original);
+    expect(last.event).toEqual(fixture.writes[0].event);
+  });
+}

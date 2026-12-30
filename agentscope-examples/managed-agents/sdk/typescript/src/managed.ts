@@ -210,20 +210,26 @@ function notePosition(sequence: unknown): bigint | number {
   return 0;
 }
 
-export function unansweredConfirmations(projection: ManagedView["snapshot"]["projection"]) {
+export function confirmationAnsweredBy(signals: Record<string, Data>) {
   const answeredKeysByTurn = new Map<string, Set<string>>();
-  for (const { turnId, key, status } of Object.values(projection.signals ?? {})) {
+  for (const { turnId, key, status } of Object.values(signals)) {
     if (!turnId || !key || (status !== "accepted" && status !== "applied")) continue;
     const keys = answeredKeysByTurn.get(turnId);
     if (keys) keys.add(key);
     else answeredKeysByTurn.set(turnId, new Set([key]));
   }
+  return (turnId: unknown, key: unknown) => typeof turnId === "string" && typeof key === "string" &&
+    answeredKeysByTurn.get(turnId)?.has(key) === true;
+}
+
+export function unansweredConfirmations(projection: ManagedView["snapshot"]["projection"]) {
+  const answered = confirmationAnsweredBy(projection.signals ?? {});
   return Object.values(projection.interactions ?? {}).filter(
     (i) =>
       i.kind === "confirmation" &&
       i.status === "pending" &&
       !i.automatic &&
-      !answeredKeysByTurn.get(i.turnId)?.has(i.key),
+      !answered(i.turnId, i.key),
   );
 }
 

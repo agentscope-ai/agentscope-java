@@ -1,4 +1,4 @@
-import { unansweredConfirmations } from '@agentscope-ai/managed-agents-sdk';
+import { confirmationAnsweredBy } from '@agentscope-ai/managed-agents-sdk';
 import { authHeaders, readApiError } from './http';
 import { managedRequest, managedSessionCreateBody, normalizeManagedSession, type ManagedSession, type ManagedSessionWire, type CreateManagedSessionRequest } from './managedSessions';
 
@@ -34,6 +34,9 @@ export interface AgentSessionSnapshot {
   runs: AgentSessionEvent[];
   steps?: AgentSessionEvent[];
   required_actions: AgentSessionEvent[];
+  // Pending confirmations hidden by a live answer must survive snapshot/stream handoff.
+  pending_actions?: AgentSessionEvent[];
+  approval_signals?: Record<string, Record<string, unknown>>;
   tools?: AgentSessionEvent[];
   inputs?: AgentSessionEvent[];
   action_commands?: AgentSessionEvent[];
@@ -106,6 +109,7 @@ export function decodeSessionEvent(session: string, event: DurableEvent): AgentS
     data.status = type.slice(5);
   } else if (type.startsWith('interaction.') && data.kind === 'confirmation' && !data.automatic) {
     type = type === 'interaction.requested' ? 'required_action.created' : 'required_action.resolved';
+    data.turnId = event.turnId ?? data.turnId;
     data.request_id = data.id; data.tool_call = data.call;
   } else if (type.startsWith('tool.')) {
     const call = obj(data.call), result = obj(data.result);
@@ -130,8 +134,16 @@ export const getAgentSessionSnapshot = async (session: string, signal?: AbortSig
       content: [{ type: 'text', text: message.text }], status: message.complete ? 'completed' : 'in_progress' },
   }));
   for (const run of wire.snapshot.runs) snapshot.turns.push(event('turn.' + status(run.status), { turn_id: run.runId, status: status(run.status) }));
-  for (const interaction of unansweredConfirmations(projection))
-    snapshot.required_actions.push(event('required_action.created', { ...interaction, turn_id: interaction.turnId ?? interaction.runId, request_id: interaction.id, tool_call: interaction.call }));
+  snapshot.approval_signals = projection.signals ?? {};
+  const answered = confirmationAnsweredBy(snapshot.approval_signals);
+  const pending: AgentSessionEvent[] = [];
+  for (const interaction of Object.values(projection.interactions ?? {})) {
+    if (interaction.kind !== 'confirmation' || interaction.status !== 'pending' || interaction.automatic) continue;
+    const action = event('required_action.created', { ...interaction, turn_id: interaction.turnId ?? interaction.runId, request_id: interaction.id, tool_call: interaction.call });
+    pending.push(action);
+    if (!answered(interaction.turnId, interaction.key)) snapshot.required_actions.push(action);
+  }
+  if (pending.length !== snapshot.required_actions.length) snapshot.pending_actions = pending;
   for (const value of Object.values(projection.tools ?? {})) {
     const data = obj(value.data);
     snapshot.tools!.push(decodeSessionEvent(session, { schemaVersion: '1', eventId: String(value.eventId), session: { namespace: '', sessionId: session },
@@ -226,12 +238,14 @@ export const submitAgentTurn = async (session: string, message: string | AgentIn
 };
 export const cancelAgentTurn = (session: string, turn: string, key: string = crypto.randomUUID()) =>
   managedRequest(session, 'cancel', { runId: turn }, key);
+export const answerAgentConfirmation = (session: string, turn: string, interactionId: string, response: boolean, key: string) =>
+  managedRequest(session, 'respond', { runId: turn, interactionId, response }, key);
 export const answerAgentActions = async (session: string, turn: string, answers: ActionAnswer[], key: string) => {
   for (const answer of answers) {
     if (typeof answer.allow !== 'boolean') throw new Error('Only confirmation decisions are accepted');
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([key, answer.request_id])));
     const inputKey = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    await managedRequest(session, 'respond', { runId: turn, interactionId: answer.request_id, response: answer.allow }, inputKey);
+    await answerAgentConfirmation(session, turn, answer.request_id, answer.allow, inputKey);
   }
 };
 export const answerAgentSignal = (session: string, turn: string, requestId: string, valueJson: string, key: string) =>

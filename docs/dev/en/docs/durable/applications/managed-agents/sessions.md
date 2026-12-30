@@ -75,7 +75,7 @@ The stream covers the entire session and may include other tasks. Save the curso
 
 When work needs a decision, inspect pending items in `projection.interactions` in the snapshot. Check the arguments, owning Turn and current user's approval rights, then respond with the original interaction ID. If two clients respond, refresh the snapshot to see the accepted decision. Use `steer` to adjust active work or `submit` to queue another question. Check the final state after a `cancel` request is accepted.
 
-If Personal Chat loses the response to an approval, reopen the session in the same browser tab and retry the same decision. Chat reuses the request key. A withdrawn decision can be answered again.
+An accepted response hides the matching approval in both the live view and the snapshot. Withdrawing the response makes the approval available again if the interaction is still pending and has no other active response. If Personal Chat loses the acknowledgement, reopen the session in the same tab and retry the same decision: Chat reuses the request key unless the snapshot confirms that response was withdrawn. Answering after withdrawal uses a fresh key.
 
 ## When the control plane is unavailable
 
