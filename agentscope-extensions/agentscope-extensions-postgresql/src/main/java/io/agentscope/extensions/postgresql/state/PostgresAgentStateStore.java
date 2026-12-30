@@ -673,7 +673,7 @@ public class PostgresAgentStateStore implements AgentStateStore {
 
     @Override
     public Set<String> listSessionIds(String userId) {
-        String userSegment = normalizeUser(userId);
+        String userSegment = escapeSegment(normalizeUser(userId));
         String prefix = userSegment + ":";
         String sql =
                 "SELECT DISTINCT session_id FROM "
@@ -686,7 +686,7 @@ public class PostgresAgentStateStore implements AgentStateStore {
                 Set<String> sessionIds = new HashSet<>();
                 while (rs.next()) {
                     String slot = rs.getString("session_id");
-                    sessionIds.add(slot.substring(prefix.length()));
+                    sessionIds.add(unescapeSegment(slot.substring(prefix.length())));
                 }
                 return sessionIds;
             }
@@ -719,11 +719,43 @@ public class PostgresAgentStateStore implements AgentStateStore {
         return userId == null || userId.isBlank() ? ANON_USER : userId;
     }
 
-    private static String slotId(String userId, String sessionId) {
+    static String slotId(String userId, String sessionId) {
         if (sessionId == null || sessionId.isBlank()) {
             throw new IllegalArgumentException("sessionId must not be blank");
         }
-        return normalizeUser(userId) + ":" + sessionId;
+        return escapeSegment(normalizeUser(userId)) + ":" + escapeSegment(sessionId);
+    }
+
+    /**
+     * Percent-escape the slot separator ({@code :}) and the escape character itself ({@code %})
+     * inside one segment so the {@code user:session} encoding is injective: without it
+     * {@code ("alice", "team:s1")} and {@code ("alice:team", "s1")} collide on the same row.
+     * Segments containing neither character (the common case) are stored unchanged, so existing
+     * rows keep resolving.
+     */
+    private static String escapeSegment(String segment) {
+        return segment.replace("%", "%25").replace(":", "%3A");
+    }
+
+    /** Inverse of {@link #escapeSegment(String)} for values read back from the slot column. */
+    private static String unescapeSegment(String segment) {
+        StringBuilder out = new StringBuilder(segment.length());
+        for (int i = 0; i < segment.length(); i++) {
+            if (segment.charAt(i) == '%'
+                    && i + 2 < segment.length()
+                    && segment.startsWith("3A", i + 1)) {
+                out.append(':');
+                i += 2;
+            } else if (segment.charAt(i) == '%'
+                    && i + 2 < segment.length()
+                    && segment.startsWith("25", i + 1)) {
+                out.append('%');
+                i += 2;
+            } else {
+                out.append(segment.charAt(i));
+            }
+        }
+        return out.toString();
     }
 
     @Override
