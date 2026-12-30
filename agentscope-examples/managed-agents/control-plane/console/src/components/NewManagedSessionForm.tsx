@@ -17,7 +17,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { getAgent } from '../api/agents';
 import { listEnvironments, ensureDefaultEnvironment, type Environment } from '../api/environments';
-import { createManagedSession, type CreateManagedSessionRequest, type ManagedSession } from '../api/managedSessions';
+import { createManagedSession, managedSessionCreateBody, type CreateManagedSessionRequest, type ManagedSession } from '../api/managedSessions';
 
 export interface NewManagedSessionFormProps {
   agentId: string;
@@ -43,7 +43,7 @@ export default function NewManagedSessionForm({ agentId, modal = true, initialFi
   const [title, setTitle] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const sent = useRef<{ draft: string; body: CreateManagedSessionRequest; key: ReturnType<typeof crypto.randomUUID> }>();
+  const sent = useRef<{ draft: string; body: CreateManagedSessionRequest; payload: string; key: ReturnType<typeof crypto.randomUUID> }>();
   useEffect(() => {
     let active = true;
     setSelection(undefined);
@@ -81,7 +81,10 @@ export default function NewManagedSessionForm({ agentId, modal = true, initialFi
           setSelection({ ...current, environments: values.length ? values : [fallback] });
           if (fallback.type === 'self_hosted' && (!selfHosted || selectedEnvironment?.id !== fallback.id)) return;
         }
-        request = { draft, body: { agent: agentId, environmentId: environment, title: title || undefined }, key: crypto.randomUUID() };
+        const body = { agent: agentId, environmentId: environment, title: title || undefined };
+        const payload = JSON.stringify(managedSessionCreateBody(body));
+        const key = request?.payload === payload ? request.key : crypto.randomUUID();
+        request = { draft, body, payload, key };
         sent.current = request;
       }
       const session = await createManagedSession(request.body, request.key);

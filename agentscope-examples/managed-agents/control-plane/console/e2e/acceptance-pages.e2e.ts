@@ -318,6 +318,37 @@ test('New Managed session resolves the active environment at submit but replays 
   expect(requests[2].key).not.toBe(requests[0].key);
 });
 
+test('New Managed session reuses the automatic request key only for the same explicit environment', async ({ page }) => {
+  await sessionEnvironmentFixture(page);
+  await page.route('**/api/v1/agents/managed/definition', route => route.fulfill({ json: { definition: {} } }));
+  const requests: { body: string | null; key: string }[] = [];
+  await page.route(url => url.pathname === '/v1/sessions', route => {
+    requests.push({ body: route.request().postData(), key: route.request().headers()['idempotency-key'] });
+    return route.abort('connectionreset');
+  });
+  await page.goto('/managed/sessions/new?agentId=managed');
+  const select = page.getByRole('combobox', { name: 'Session environment' });
+  const create = page.getByRole('button', { name: 'Create session' });
+  await expect(select.locator('option:checked')).toHaveText('Automatic (first active environment)');
+  await create.click();
+  await expect(page.getByRole('alert')).toBeVisible();
+  expect(JSON.parse(requests[0].body!)).toEqual({ agent: 'managed', environmentId: 'env-local' });
+  expect(requests[0].key).toBeTruthy();
+
+  await select.selectOption('env-local');
+  await create.click();
+  await expect(page.getByRole('alert')).toBeVisible();
+  expect(requests[1]).toEqual(requests[0]);
+
+  await select.selectOption('env-cloud');
+  await create.click();
+  await expect(page.getByRole('alert')).toBeVisible();
+  expect(requests).toHaveLength(3);
+  expect(JSON.parse(requests[2].body!)).toEqual({ agent: 'managed', environmentId: 'env-cloud' });
+  expect(requests[2].key).toBeTruthy();
+  expect(requests[2].key).not.toBe(requests[0].key);
+});
+
 test('New Managed session discovers an environment created after the form opened', async ({ page }) => {
   await sessionEnvironmentFixture(page);
   await page.route('**/api/v1/agents/managed/definition', route => route.fulfill({ json: { definition: {} } }));
