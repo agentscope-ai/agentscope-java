@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doAnswer;
@@ -152,7 +153,8 @@ class KubernetesSandboxColdRestoreTest {
                     verify(storage).download(snapshotId);
                     verify(files)
                             .write(startsWith(".agentscope-tmp/ws-hydrate-"), eq(previousArchive));
-                    verify(commands).run(startsWith("tar -xpf "));
+                    verify(commands)
+                            .run(argThat(c -> c.contains("flock 9") && c.contains("tar -xpf ")));
                 } else {
                     verify(storage, never()).download(anyString());
                 }
