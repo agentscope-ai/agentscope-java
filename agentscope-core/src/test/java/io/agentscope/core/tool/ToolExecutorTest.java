@@ -119,6 +119,45 @@ class ToolExecutorTest {
     }
 
     @Test
+    void parallelBatchKeepsTheRegistrationUsedForGrouping() {
+        class VersionedTool extends ToolBase {
+            private final String version;
+
+            VersionedTool(String version, boolean safe) {
+                super(
+                        ToolBase.builder()
+                                .name("version")
+                                .description("Return version")
+                                .inputSchema(Map.of("type", "object"))
+                                .concurrencySafe(safe));
+                this.version = version;
+            }
+
+            @Override
+            public Mono<ToolResultBlock> callAsync(ToolCallParam param) {
+                return Mono.just(ToolResultBlock.text(version));
+            }
+        }
+
+        toolkit.registerAgentTool(new VersionedTool("original", true));
+        var calls =
+                List.of(
+                        ToolUseBlock.builder().id("one").name("version").content("{}").build(),
+                        ToolUseBlock.builder().id("two").name("version").content("{}").build());
+        var batch = toolkit.callTools(calls, null, null, grantRc());
+        toolkit.replaceAgentTool(new VersionedTool("replacement", false));
+
+        assertEquals(
+                List.of("original", "original"),
+                batch.block(TIMEOUT).stream().map(this::extractFirstText).toList());
+        assertEquals(
+                List.of("replacement", "replacement"),
+                toolkit.callTools(calls, null, null, grantRc()).block(TIMEOUT).stream()
+                        .map(this::extractFirstText)
+                        .toList());
+    }
+
+    @Test
     @DisplayName("Should execute input-only tool call when raw content is absent")
     void shouldExecuteInputOnlyToolCallWithoutContent() {
         ToolUseBlock addCall =

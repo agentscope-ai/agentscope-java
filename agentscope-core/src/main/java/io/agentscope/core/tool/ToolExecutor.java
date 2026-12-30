@@ -28,6 +28,7 @@ import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.observation.ActionObservationException;
 import io.agentscope.core.observation.ActionObservations;
 import io.agentscope.core.shutdown.GracefulShutdownManager;
+import io.agentscope.core.tool.ToolRequestConfig.ResolvedTool;
 import io.agentscope.core.tracing.TracerRegistry;
 import io.agentscope.core.util.ExceptionUtils;
 import io.agentscope.core.util.JsonUtils;
@@ -42,6 +43,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -190,18 +192,19 @@ class ToolExecutor {
             ToolRequestConfig requestConfig,
             ToolExecutionCallback executionCallback) {
         return ActionObservations.observe(
-                param, () -> executeUnobserved(param, requestConfig, executionCallback));
+                param,
+                () ->
+                        executeUnobserved(
+                                param,
+                                resolveBinding(param.getToolUseBlock(), requestConfig),
+                                executionCallback));
     }
 
     private Mono<ToolResultBlock> executeUnobserved(
-            ToolCallParam param,
-            ToolRequestConfig requestConfig,
-            ToolExecutionCallback executionCallback) {
+            ToolCallParam param, ResolvedTool resolved, ToolExecutionCallback executionCallback) {
         return TracerRegistry.get()
                 .callTool(
-                        this.toolkit,
-                        param,
-                        () -> executeCore(param, requestConfig, executionCallback));
+                        this.toolkit, param, () -> executeCore(param, resolved, executionCallback));
     }
 
     /**
@@ -260,12 +263,7 @@ class ToolExecutor {
      * </ul>
      */
     private Mono<ToolResultBlock> executeCore(
-            ToolCallParam param,
-            ToolRequestConfig requestConfig,
-            ToolExecutionCallback executionCallback) {
-        if (requestConfig == null) {
-            requestConfig = ToolRequestConfig.NONE;
-        }
+            ToolCallParam param, ResolvedTool resolved, ToolExecutionCallback executionCallback) {
         ToolUseBlock toolCall = param.getToolUseBlock();
 
         // A malformed-arguments marker means the raw streamed arguments were truncated or
@@ -285,8 +283,6 @@ class ToolExecutor {
                                             ToolErrorKind.INVALID_ARGUMENT, toolCall.getName())));
         }
 
-        ToolRequestConfig.ResolvedTool resolved =
-                requestConfig.resolveBinding(toolCall.getName(), toolRegistry);
         if (resolved == null) {
             return Mono.just(toolNotFound(toolCall.getName()));
         }
@@ -687,16 +683,9 @@ class ToolExecutor {
                                                         + " returning a result")));
     }
 
-    /**
-     * Resolve a tool by name against the executor's own {@link #toolRegistry}. The merge policy
-     * ("external → hide-backend → registry") lives in {@link
-     * ToolRequestConfig#resolveTool(String, ToolRegistry)}; here it is applied against the
-     * executor's <em>injected</em> {@link #toolRegistry}/{@link #config} (in production the same
-     * object as the toolkit's, but injected so {@code ToolExecutor} stays testable).
-     */
-    private AgentTool resolveTool(String name, ToolRequestConfig requestConfig) {
+    private ResolvedTool resolveBinding(ToolUseBlock call, ToolRequestConfig requestConfig) {
         return (requestConfig != null ? requestConfig : ToolRequestConfig.NONE)
-                .resolveTool(name, this.toolRegistry);
+                .resolveBinding(call.getName(), toolRegistry);
     }
 
     /**
@@ -758,44 +747,33 @@ class ToolExecutor {
 
         logger.debug("Executing {} tool calls (parallel={})", toolCalls.size(), parallel);
 
-        Function<ToolUseBlock, Mono<ToolResultBlock>> execute =
-                toolCall ->
-                        executeWithInfrastructure(
-                                        toolCall,
-                                        executionConfig,
-                                        agent,
-                                        agentRuntimeContext,
-                                        requestConfig,
-                                        executionCallback)
-                                // Both hooks sit outside the retry wrapper inside
-                                // executeWithInfrastructure, so one logical invocation fires
-                                // onStart/onResult exactly once even across retries.
-                                .doOnSubscribe(
-                                        s -> {
-                                            if (executionCallback != null)
-                                                executionCallback.onStart(toolCall);
-                                        })
-                                .doOnNext(
-                                        result -> {
-                                            if (executionCallback != null)
-                                                executionCallback.onResult(toolCall, result);
-                                        });
-
-        // Sequential mode: nothing to partition, run in declared order.
-        if (!parallel) {
-            List<Mono<ToolResultBlock>> monos = toolCalls.stream().map(execute).toList();
-            return Flux.concat(monos).collectList();
-        }
-
-        // Parallel mode with concurrency-safe partitioning: contiguous runs of safe tools execute
-        // concurrently (output order preserved via mergeSequential); unsafe tools (or unknown
-        // legacy AgentTools we cannot inspect) form their own serial slots so two invocations
-        // that share state never overlap.
+        // Partition parallel calls using the exact registration that will execute, even if the
+        // registry changes before subscription. Sequential calls need no advance lookup.
         List<Flux<ToolResultBlock>> chunks = new ArrayList<>();
         List<Mono<ToolResultBlock>> safeBatch = new ArrayList<>();
         for (ToolUseBlock toolCall : toolCalls) {
-            Mono<ToolResultBlock> mono = execute.apply(toolCall);
-            if (isConcurrencySafe(toolCall, requestConfig)) {
+            ResolvedTool resolved = parallel ? resolveBinding(toolCall, requestConfig) : null;
+            ToolCallParam param =
+                    ToolCallParam.builder()
+                            .toolUseBlock(toolCall)
+                            .agent(agent)
+                            .runtimeContext(agentRuntimeContext)
+                            .build();
+            Mono<ToolResultBlock> mono =
+                    executeWithInfrastructure(
+                            param,
+                            executionConfig,
+                            parallel
+                                    ? () -> resolved
+                                    : () -> resolveBinding(toolCall, requestConfig),
+                            executionCallback);
+            // Notify once per call, outside the retry wrapper.
+            if (executionCallback != null) {
+                mono =
+                        mono.doOnSubscribe(s -> executionCallback.onStart(toolCall))
+                                .doOnNext(result -> executionCallback.onResult(toolCall, result));
+            }
+            if (parallel && isConcurrencySafe(resolved)) {
                 safeBatch.add(mono);
             } else {
                 if (!safeBatch.isEmpty()) {
@@ -811,41 +789,11 @@ class ToolExecutor {
         return Flux.concat(chunks).collectList();
     }
 
-    /**
-     * Whether the tool backing {@code toolCall} can run in parallel with itself. Resolves the tool
-     * through {@link #resolveTool} so the safety classification matches the tool that will actually
-     * execute (external tools from the request config are schema-only/suspended and therefore safe).
-     * Defaults to {@code true} for legacy {@link AgentTool} instances that do not extend {@link
-     * ToolBase}, so existing tools keep their pre-2.0 concurrent behaviour.
-     */
-    private boolean isConcurrencySafe(ToolUseBlock toolCall, ToolRequestConfig requestConfig) {
-        AgentTool tool = resolveTool(toolCall.getName(), requestConfig);
-        if (tool instanceof ToolBase tb) {
-            return tb.isConcurrencySafe();
-        }
-        return true;
-    }
-
-    /**
-     * Execute a single tool call with infrastructure (scheduling, timeout, retry, shutdown
-     * guard), and stamps the result with the tool call's id/name.
-     */
-    Mono<ToolResultBlock> executeWithInfrastructure(
-            ToolUseBlock toolCall,
-            ExecutionConfig executionConfig,
-            Agent agent,
-            RuntimeContext agentRuntimeContext,
-            ToolRequestConfig requestConfig,
-            ToolExecutionCallback executionCallback) {
-        // Build tool call parameter
-        ToolCallParam param =
-                ToolCallParam.builder()
-                        .toolUseBlock(toolCall)
-                        .agent(agent)
-                        .runtimeContext(agentRuntimeContext)
-                        .build();
-
-        return executeWithInfrastructure(param, executionConfig, requestConfig, executionCallback);
+    private static boolean isConcurrencySafe(ResolvedTool resolved) {
+        // Legacy AgentTools keep their concurrent behavior; missing tools only emit an error.
+        return resolved == null
+                || !(resolved.tool() instanceof ToolBase tb)
+                || tb.isConcurrencySafe();
     }
 
     /**
@@ -854,12 +802,14 @@ class ToolExecutor {
      */
     Mono<ToolResultBlock> executeWithInfrastructure(
             ToolCallParam param, ExecutionConfig executionConfig) {
+        ToolRequestConfig requestConfig =
+                param.getRuntimeContext() == null
+                        ? ToolRequestConfig.NONE
+                        : param.getRuntimeContext().getToolRequestConfig();
         return executeWithInfrastructure(
                 param,
                 executionConfig,
-                param.getRuntimeContext() == null
-                        ? ToolRequestConfig.NONE
-                        : param.getRuntimeContext().getToolRequestConfig(),
+                () -> resolveBinding(param.getToolUseBlock(), requestConfig),
                 null);
     }
 
@@ -874,21 +824,22 @@ class ToolExecutor {
     private Mono<ToolResultBlock> executeWithInfrastructure(
             ToolCallParam param,
             ExecutionConfig executionConfig,
-            ToolRequestConfig requestConfig,
+            Supplier<ResolvedTool> binding,
             ToolExecutionCallback executionCallback) {
         ToolUseBlock toolCall = param.getToolUseBlock();
 
         Mono<ToolResultBlock> execution =
                 ActionObservations.observe(
                         param,
-                        () ->
-                                applyTimeout(
-                                        applyScheduling(
-                                                executeUnobserved(
-                                                        param, requestConfig, executionCallback)),
-                                        executionConfig,
-                                        toolCall,
-                                        requestConfig));
+                        () -> {
+                            ResolvedTool resolved = binding.get();
+                            return applyTimeout(
+                                    applyScheduling(
+                                            executeUnobserved(param, resolved, executionCallback)),
+                                    executionConfig,
+                                    toolCall,
+                                    resolved);
+                        });
 
         // Every retry receives a separate observed attempt.
         execution = applyRetry(execution, executionConfig, toolCall);
@@ -923,12 +874,11 @@ class ToolExecutor {
             Mono<ToolResultBlock> execution,
             ExecutionConfig config,
             ToolUseBlock toolCall,
-            ToolRequestConfig requestConfig) {
+            ResolvedTool resolved) {
         if (config == null || config.getTimeout() == null) {
             return execution;
         }
-        AgentTool tool = resolveTool(toolCall.getName(), requestConfig);
-        if (tool != null && tool.isTimeoutManaged()) {
+        if (resolved != null && resolved.tool().isTimeoutManaged()) {
             return execution;
         }
 
