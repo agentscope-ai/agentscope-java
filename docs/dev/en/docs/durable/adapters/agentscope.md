@@ -114,3 +114,20 @@ if (result.output() != null) {
 ```
 
 `await` waits for a result. The runtime automatically picks up ready Turns. Turns waiting for approval or a signal still need the matching response. Submit follow-up questions with new request IDs on the same Session to keep the Thread context. Close the runtime before the backend on shutdown.
+
+## Conditional workspace writes
+
+A native tool can use the invocation's `binding.workspace()` to update a versioned resource. Use the version last read for this key on the current workspace branch. A position is local to its branch: after a checkpoint restore, read the key again instead of using a pre-restore position for compare-and-set (CAS). The same number can identify a different write on the restored branch. Version zero means create only.
+
+Use the example below only if the provider's tool call ID (`providerCallId`) stays the same on retry and is unique to one logical tool call across **all model responses in the same Turn**. An ID unique only within one response is not enough: a later call could reuse the earlier write's receipt. Within a call, give each logical write its own stable slot (such as `"write-draft"`) and reuse that slot on retry.
+
+```java
+import io.agentscope.durable.DurableJson;
+import java.util.Map;
+
+String operationId = DurableJson.hash(List.of(providerCallId, "write-draft"));
+long position = binding.workspace().putIfVersion(
+        operationId, List.of("notes"), "draft", Map.of("content", text), expectedVersion);
+```
+
+A positive position is the committed version. Zero means the condition failed. Retrying the same operation in the same Turn returns the original position or conflict, even after another write. Reusing the ID with different arguments raises a conflict. A tool that performs another external effect needs its own recovery contract.
