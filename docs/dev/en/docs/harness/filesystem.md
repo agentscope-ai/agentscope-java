@@ -415,6 +415,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `addRoot(Path)` | Extra host directory the agent may access | none |
 | `additionalRoots(Collection)` | Batch-set extra directories | none |
 | `projectWritable(boolean)` | Route non-workspace writes to the project directory instead of workspace | `false` |
+| `addSharedPrefix(String)` | Share a workspace directory with every user/session, copied on write (e.g. `"docs/"`) | none |
 
 #### Path resolution policy (`LocalFsMode`)
 
@@ -432,6 +433,24 @@ Local mode actually produces an `OverlayFilesystem`:
 - **Lower** (read-only): `LocalFilesystem`, rooted at `project`.
 
 Reads check workspace first, then fall back to project (copy-on-write semantics). With namespaces enabled and the workspace nested inside the project, the project layer cannot see the workspace subtree: `ls`, `grep` and `glob` skip it, and spelling its physical path reads nothing. Shell `pwd` is the project directory, so `ls` shows project files; the shell and hard links are not bound by this boundary.
+
+#### Shared workspace directories (`addSharedPrefix`)
+
+With `USER` or `SESSION` isolation, file tools only see the caller's own directory under the workspace (`workspace/<namespace>/`), so material placed at the workspace root is invisible to them. Name the directories every caller may read:
+
+```java
+.filesystem(new LocalFilesystemSpec()
+    .isolationScope(IsolationScope.USER)
+    .addSharedPrefix("docs/")
+    .addSharedPrefix("templates/"))
+```
+
+- **Read**: `docs/guide.md` resolves to the caller's own copy, then `workspace/docs/guide.md`, then the project's `docs/guide.md`. Other workspace directories stay invisible to `ls`, `grep` and `glob`.
+- **Write**: changes go to `workspace/<namespace>/docs/`, also with `projectWritable(true)`. File tools never modify or delete the shared originals; deleting your own copy brings the shared version back.
+- **Prefix**: must be a directory below the workspace root. Blank values, `.` and `..` are rejected.
+- **Name collisions**: a caller whose namespace overlaps a shared directory (user `docs` with prefix `docs/`, ignoring case) is refused.
+
+`AGENT` and `GLOBAL` scopes, `sharedLocalWorkspace(true)`, and calls without a user or session ID have no namespace: they work on the workspace root and write the shared originals directly. The shell is not covered: commands start in the project directory and see the physical files.
 
 #### Project-writable mode (`projectWritable`)
 

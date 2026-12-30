@@ -31,6 +31,7 @@ import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -87,6 +88,9 @@ public class ProjectAwareOverlay extends OverlayFilesystem implements AbstractSa
     private final Path workspaceReal;
     private final NamespaceFactory namespaceFactory;
 
+    /** Shared workspace directories, without the trailing slash. */
+    private final List<String> sharedPrefixes;
+
     /**
      * @param upper shell-capable workspace filesystem (read-write, workspace root)
      * @param lower read-only project filesystem (overlay fallback)
@@ -102,6 +106,28 @@ public class ProjectAwareOverlay extends OverlayFilesystem implements AbstractSa
             LocalFilesystem projectFs,
             Path workspaceRoot,
             NamespaceFactory namespaceFactory) {
+        this(upper, lower, projectFs, workspaceRoot, namespaceFactory, List.of());
+    }
+
+    /**
+     * Variant whose workspace layer also owns the given shared directories, so their writes are
+     * copied into the caller's workspace instead of the project.
+     *
+     * @param upper shell-capable workspace filesystem (read-write, workspace root)
+     * @param lower read-only filesystem holding the project and the shared directories
+     * @param projectFs writable project filesystem for non-workspace writes
+     * @param workspaceRoot absolute path of the workspace, used to classify absolute paths
+     * @param namespaceFactory namespace factory scoping the workspace and project filesystems;
+     *     {@code null} when no namespace scoping is configured
+     * @param sharedPrefixes workspace-relative directories ending in {@code /}
+     */
+    public ProjectAwareOverlay(
+            AbstractSandboxFilesystem upper,
+            AbstractFilesystem lower,
+            LocalFilesystem projectFs,
+            Path workspaceRoot,
+            NamespaceFactory namespaceFactory,
+            Collection<String> sharedPrefixes) {
         super(upper, lower);
         this.shellBackend = upper;
         this.projectFs = projectFs;
@@ -110,6 +136,10 @@ public class ProjectAwareOverlay extends OverlayFilesystem implements AbstractSa
         this.workspaceRoot = workspaceRoot.toAbsolutePath().normalize();
         this.workspaceReal = FilesystemUtils.physicalPath(this.workspaceRoot);
         this.namespaceFactory = namespaceFactory;
+        this.sharedPrefixes =
+                sharedPrefixes.stream()
+                        .map(prefix -> prefix.substring(0, prefix.length() - 1))
+                        .toList();
     }
 
     /**
@@ -404,7 +434,11 @@ public class ProjectAwareOverlay extends OverlayFilesystem implements AbstractSa
     }
 
     private boolean matchesWorkspacePrefix(String rel) {
-        for (String prefix : WORKSPACE_PREFIXES) {
+        return matchesAny(WORKSPACE_PREFIXES, rel) || matchesAny(sharedPrefixes, rel);
+    }
+
+    private static boolean matchesAny(Collection<String> prefixes, String rel) {
+        for (String prefix : prefixes) {
             if (rel.equals(prefix) || rel.startsWith(prefix + "/")) {
                 return true;
             }
