@@ -1855,4 +1855,37 @@ class ToolkitTest {
                         .orElseThrow();
         assertEquals("external-override_me", overriddenWithSurface.getDescription());
     }
+
+    @Test
+    @DisplayName("Closing a toolkit copy closes the shared MCP clients exactly once (#5133)")
+    void testCopySharesMcpClientClaimsForClosure() {
+        McpClientWrapper mcpClientWrapper = mock(McpClientWrapper.class);
+        when(mcpClientWrapper.getName()).thenReturn("shared-mcp-client");
+        when(mcpClientWrapper.initialize()).thenReturn(Mono.empty());
+
+        McpSchema.Tool mcpTool = mock(McpSchema.Tool.class);
+        when(mcpTool.name()).thenReturn("shared_mcp_tool");
+        when(mcpTool.description()).thenReturn("Shared MCP tool");
+        when(mcpTool.inputSchema()).thenReturn(Map.of("type", "object"));
+        when(mcpClientWrapper.listTools()).thenReturn(Mono.just(List.of(mcpTool)));
+
+        toolkit.registerMcpClient(mcpClientWrapper).block();
+        assertTrue(
+                toolkit.getToolNames().contains("shared_mcp_tool"),
+                "the source exposes the MCP tool");
+
+        Toolkit copy = toolkit.copy();
+        assertTrue(
+                copy.getToolNames().contains("shared_mcp_tool"),
+                "the copy shares the MCP tool instances");
+
+        // The copy is the only handle the application closes: closing it must shut the
+        // shared clients down exactly once, and a later close of the source must not
+        // double-close them (#5133).
+        copy.closeMcpClients();
+        org.mockito.Mockito.verify(mcpClientWrapper, org.mockito.Mockito.times(1)).close();
+
+        toolkit.closeMcpClients();
+        org.mockito.Mockito.verify(mcpClientWrapper, org.mockito.Mockito.times(1)).close();
+    }
 }

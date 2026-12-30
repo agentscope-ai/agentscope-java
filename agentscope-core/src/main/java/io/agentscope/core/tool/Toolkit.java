@@ -997,7 +997,12 @@ public class Toolkit {
         return mcpClientManager.removeMcpClient(mcpClientName);
     }
 
-    /** Releases clients registered by this toolkit. Copies do not own the source's clients. */
+    /**
+     * Releases the MCP clients this toolkit holds claims on. Copies share their source's claims
+     * (the copied tools reference the same clients), so closing a copy closes the shared clients
+     * exactly once and a later close of the source skips them (#5133). Do not close a copy while
+     * its source still serves requests with those clients.
+     */
     public void closeMcpClients() {
         for (String name : mcpClientManager.getMcpClientNames()) {
             try {
@@ -1329,6 +1334,11 @@ public class Toolkit {
 
         // Deep-copy tool groups and activation flags for isolated group state.
         this.groupManager.copyTo(copy.groupManager);
+
+        // The copy shares this toolkit's MCP tool instances, so it also shares their client
+        // claims: closing the copy closes those clients exactly once, and a later close of the
+        // source is a no-op for already-closed clients (#5133).
+        copy.mcpClientManager.shareClientsFrom(this.mcpClientManager);
 
         // The framework meta tool captures its owner's group manager; bind it to the copy.
         if (registeredMetaTool != null

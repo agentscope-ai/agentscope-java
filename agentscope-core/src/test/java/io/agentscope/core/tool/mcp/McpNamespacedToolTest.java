@@ -25,15 +25,18 @@ import reactor.core.publisher.Mono;
 
 class McpNamespacedToolTest {
     @Test
-    void copiedToolkitDoesNotOwnConnectionsAndOwnerClosesOnce() {
+    void copiedToolkitSharesTheConnectionsAndClosesThemExactlyOnce() {
         var toolkit = new io.agentscope.core.tool.Toolkit();
         McpClientWrapper client = Mockito.mock(McpClientWrapper.class);
         Mockito.when(client.getName()).thenReturn("crm");
         Mockito.when(client.initialize()).thenReturn(Mono.empty());
         Mockito.when(client.listTools()).thenReturn(Mono.just(java.util.List.of()));
         toolkit.registerMcpClient(client).block();
+        // The copy shares the source's client claims (#5133): closing the copy shuts the shared
+        // wrapper down exactly once, and later closers - the source, or a repeated close - only
+        // clean their own bindings instead of double-closing.
         toolkit.copy().closeMcpClients();
-        Mockito.verify(client, Mockito.never()).close();
+        Mockito.verify(client, Mockito.times(1)).close();
         toolkit.closeMcpClients();
         toolkit.closeMcpClients();
         Mockito.verify(client, Mockito.times(1)).close();
