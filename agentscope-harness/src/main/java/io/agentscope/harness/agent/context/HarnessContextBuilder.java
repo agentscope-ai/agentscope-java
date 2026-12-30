@@ -324,7 +324,8 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                                 msg.getRole() == MsgRole.SYSTEM
                                                         || msg.isRequestProjection(canonical))
                                 .toList();
-        long fixedTokens = policy.estimator().estimate(copy(current, fixed)).tokens();
+        ContextTokenEstimator estimator = policy.estimator();
+        long fixedTokens = estimator.estimate(copy(current, fixed)).tokens();
         int conversationBudget =
                 (int) Math.min(Integer.MAX_VALUE, Math.max(1, limit - fixedTokens));
         ModelCallInput before = current;
@@ -345,8 +346,9 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                     policy.maxInputTokens() > 0
                                             ? Math.min(basis, policy.maxInputTokens())
                                             : basis);
-            MessagePrices prices = new MessagePrices(policy.estimator(), before);
-            long fixedMessageTokens = prices.price(fixed);
+            MessagePrices prices = new MessagePrices(estimator, before);
+            boolean additive = estimator.supportsAdditiveMessageEstimates();
+            long fixedMessageTokens = additive ? prices.price(fixed) : 0;
             ToLongFunction<List<Msg>> conversationTokens =
                     messages -> {
                         List<Msg> assembled = new ArrayList<>(prefix);
@@ -359,9 +361,12 @@ public final class HarnessContextBuilder implements ModelRequestPreparer {
                                                 purpose,
                                                 dateProjection),
                                         canonical);
+                        if (!additive) {
+                            return Math.max(0, estimator.estimate(request).tokens() - fixedTokens);
+                        }
                         return Math.max(0, prices.price(request.messages()) - fixedMessageTokens);
                     };
-            if (policy.estimator() == ContextTokenEstimator.approximate()) {
+            if (estimator == ContextTokenEstimator.approximate()) {
                 conversationTokens =
                         ConversationCompactor.withTailLowerBound(
                                 conversationTokens,

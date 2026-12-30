@@ -39,6 +39,11 @@ final class ApproximateContextTokenEstimator implements ContextTokenEstimator {
     }
 
     @Override
+    public boolean supportsAdditiveMessageEstimates() {
+        return true;
+    }
+
+    @Override
     public long estimateMessages(ModelCallInput input) {
         long count = 0;
         for (var msg : input.messages()) count += messageTokens(msg);
