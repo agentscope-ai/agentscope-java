@@ -401,6 +401,11 @@ public final class SseHandsWorker implements AutoCloseable {
             this.resolver = Objects.requireNonNull(resolver);
         }
 
+        /** Configure HTTPS transport with a rotating bearer credential. Replaces prior transport settings. */
+        public Builder bearerTokenFile(HttpClient client, java.nio.file.Path path) {
+            return transport(client, new HandsBearerTokenFile(endpoint, client, path));
+        }
+
         public Builder transport(HttpClient client, Consumer<HttpRequest.Builder> headers) {
             this.client = Objects.requireNonNull(client);
             this.headers = Objects.requireNonNull(headers);
