@@ -72,6 +72,9 @@ class AgentQuartzJobTest {
         when(mockJobDetail.getJobDataMap()).thenReturn(mockJobDataMap);
         when(mockJobDataMap.getString("schedulerId")).thenReturn(schedulerId);
         when(mockJobDataMap.getString("taskName")).thenReturn(taskName);
+        when(mockJobDataMap.getString("registrationId")).thenReturn("registration");
+        when(mockTask.getId()).thenReturn("registration");
+        when(mockScheduler.getLocalTask(taskName)).thenReturn(mockTask);
         when(mockTask.matchesRegistration(null)).thenReturn(true);
         Trigger trigger = mock(Trigger.class);
         when(trigger.getKey()).thenReturn(triggerKey);
@@ -89,7 +92,6 @@ class AgentQuartzJobTest {
     @Test
     void testExecuteSuccess() throws JobExecutionException {
         // Setup task
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         when(mockTask.runForQuartz(any(Runnable.class)))
                 .thenReturn(
                         Mono.just(
@@ -122,7 +124,8 @@ class AgentQuartzJobTest {
         // Setup task on default scheduler
         QuartzScheduleAgentTask defaultTask = mock(QuartzScheduleAgentTask.class);
         when(defaultTask.matchesRegistration(null)).thenReturn(true);
-        when(defaultScheduler.getScheduledAgent(taskName)).thenReturn(defaultTask);
+        when(defaultTask.getId()).thenReturn("registration");
+        when(defaultScheduler.getLocalTask(taskName)).thenReturn(defaultTask);
         when(defaultTask.runForQuartz(any(Runnable.class)))
                 .thenReturn(
                         Mono.just(
@@ -156,12 +159,12 @@ class AgentQuartzJobTest {
                         JobExecutionException.class, () -> agentQuartzJob.execute(mockContext));
 
         assertUnresolvedTaskFailure(exception);
-        verify(mockScheduler, never()).getScheduledAgent(any());
+        verify(mockScheduler, never()).getLocalTask(any());
     }
 
     @Test
     void testExecuteTaskNotFound() {
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(null);
+        when(mockScheduler.getLocalTask(taskName)).thenReturn(null);
         when(mockJobDetail.getKey()).thenReturn(new JobKey(taskName, "agentscope-quartz"));
 
         JobExecutionException exception =
@@ -185,7 +188,6 @@ class AgentQuartzJobTest {
 
     @Test
     void staleFixedDelayFiringDoesNotDispatchToReplacementTask() throws JobExecutionException {
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         when(mockJobDataMap.getString("fixedDelayTriggerGroup")).thenReturn("old-registration");
 
         agentQuartzJob.execute(mockContext);
@@ -195,9 +197,17 @@ class AgentQuartzJobTest {
     }
 
     @Test
+    void staleRecurringFiringDoesNotDispatchToReplacementTask() throws JobExecutionException {
+        when(mockJobDataMap.getString("registrationId")).thenReturn("old-registration");
+
+        agentQuartzJob.execute(mockContext);
+
+        verify(mockTask, never()).runForQuartz(any(Runnable.class));
+    }
+
+    @Test
     void testExecuteWithException() {
         // Setup task to throw exception
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         when(mockTask.runForQuartz(any(Runnable.class)))
                 .thenThrow(new RuntimeException("Execution failed"));
         when(mockTask.getScheduleConfig()).thenReturn(ScheduleConfig.builder().build());
@@ -210,7 +220,6 @@ class AgentQuartzJobTest {
     void testDeferredStartupFailureDoesNotRescheduleAfterErrorIsWrapped() {
         var constructionFailure = new IllegalArgumentException("invalid configuration");
         var reportedFailure = new IllegalStateException("operator error", constructionFailure);
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         when(mockTask.getScheduleConfig())
                 .thenReturn(ScheduleConfig.builder().fixedDelay(1000L).build());
         when(mockTask.runForQuartz(any(Runnable.class))).thenReturn(Mono.error(reportedFailure));
@@ -226,7 +235,6 @@ class AgentQuartzJobTest {
     @Test
     void testExecuteFixedDelay() throws JobExecutionException {
         // Setup task
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         when(mockTask.runForQuartz(any(Runnable.class)))
                 .thenAnswer(
                         invocation -> {
@@ -288,7 +296,6 @@ class AgentQuartzJobTest {
     }
 
     private void configureFailedFixedDelay(RuntimeException failure) {
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         when(mockTask.getScheduleConfig())
                 .thenReturn(ScheduleConfig.builder().fixedDelay(1000L).build());
         when(mockTask.runForQuartz(any(Runnable.class)))
@@ -310,7 +317,6 @@ class AgentQuartzJobTest {
 
     @Test
     void testExecuteInterruptedSkipsRun() throws JobExecutionException {
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         agentQuartzJob.interrupt();
         agentQuartzJob.execute(mockContext);
         verify(mockTask, never()).runForQuartz(any(Runnable.class));
@@ -341,7 +347,6 @@ class AgentQuartzJobTest {
 
     @Test
     void testExecuteWithInputMsgSuccess() throws JobExecutionException {
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
         when(mockTask.runForQuartz(any(Runnable.class), any(Msg.class)))
                 .thenReturn(
                         Mono.just(
@@ -363,8 +368,6 @@ class AgentQuartzJobTest {
 
     @Test
     void testExecuteWithInputMsgDeserializationFailure() {
-        when(mockScheduler.getScheduledAgent(taskName)).thenReturn(mockTask);
-
         Trigger mockTrigger = mock(Trigger.class);
         when(mockContext.getTrigger()).thenReturn(mockTrigger);
         when(mockTrigger.getKey()).thenReturn(new TriggerKey("test-trigger"));

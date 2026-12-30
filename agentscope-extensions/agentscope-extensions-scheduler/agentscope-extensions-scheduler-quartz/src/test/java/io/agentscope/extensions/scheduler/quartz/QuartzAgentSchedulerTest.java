@@ -44,6 +44,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.quartz.CronScheduleBuilder;
 import org.quartz.JobBuilder;
 import org.quartz.JobDetail;
@@ -708,10 +710,21 @@ class QuartzAgentSchedulerTest {
         QuartzAgentScheduler mockAgentScheduler =
                 QuartzAgentScheduler.builder().scheduler(mockScheduler).build();
 
-        // Setup exception
-        doThrow(new SchedulerException("Schedule failed"))
-                .when(mockScheduler)
-                .scheduleJob(any(JobDetail.class), any(Trigger.class));
+        when(mockScheduler.scheduleJob(any(JobDetail.class), any(Trigger.class)))
+                .thenAnswer(
+                        call -> {
+                            JobDetail detail = call.getArgument(0);
+                            String name = detail.getKey().getName();
+                            // Quartz may already expose the job before scheduleJob returns.
+                            when(mockScheduler.getJobKeys(any()))
+                                    .thenReturn(Collections.singleton(detail.getKey()));
+                            when(mockScheduler.getJobDetail(detail.getKey())).thenReturn(detail);
+                            assertNotNull(mockAgentScheduler.getLocalTask(name));
+                            assertNull(mockAgentScheduler.getScheduledAgent(name));
+                            assertTrue(mockAgentScheduler.getAllScheduleAgentTasks().isEmpty());
+                            when(mockScheduler.getJobDetail(detail.getKey())).thenReturn(null);
+                            throw new SchedulerException("Schedule failed");
+                        });
 
         ModelConfig modelConfig = STUB_MODEL_CONFIG;
         RuntimeAgentConfig agentConfig =
@@ -722,9 +735,13 @@ class QuartzAgentSchedulerTest {
                         .build();
         ScheduleConfig scheduleConfig = ScheduleConfig.builder().cron("0 0 8 * * ?").build();
 
-        assertThrows(
-                RuntimeException.class,
-                () -> mockAgentScheduler.schedule(agentConfig, scheduleConfig));
+        var failure =
+                assertThrows(
+                        RuntimeException.class,
+                        () -> mockAgentScheduler.schedule(agentConfig, scheduleConfig));
+        assertEquals("Schedule failed", failure.getCause().getMessage());
+        assertNull(mockAgentScheduler.getLocalTask(agentConfig.getName()));
+        assertNull(mockAgentScheduler.getScheduledAgent(agentConfig.getName()));
 
         mockAgentScheduler.shutdown();
     }
@@ -901,8 +918,10 @@ class QuartzAgentSchedulerTest {
         mockAgentScheduler.shutdown();
     }
 
-    @Test
-    void statusLooksUpSuccessorWhenTriggerIsReplacedDuringQuery() throws SchedulerException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void statusLooksUpSuccessorWhenTriggerIsReplacedDuringQuery(boolean emptyEnumeration)
+            throws SchedulerException {
         Scheduler quartz = mock(Scheduler.class);
         var controller = QuartzAgentScheduler.builder().scheduler(quartz).autoStart(false).build();
         var jobKey = new JobKey("test", "agentscope-quartz");
@@ -914,7 +933,9 @@ class QuartzAgentSchedulerTest {
                                 .build());
         var first = TriggerBuilder.newTrigger().withIdentity("first", "registration").build();
         var next = TriggerBuilder.newTrigger().withIdentity("next", "registration").build();
-        doReturn(List.of(first), List.of(next)).when(quartz).getTriggersOfJob(jobKey);
+        doReturn(emptyEnumeration ? List.of() : List.of(first), List.of(next))
+                .when(quartz)
+                .getTriggersOfJob(jobKey);
         when(quartz.getTriggerState(first.getKey())).thenReturn(TriggerState.NONE);
         when(quartz.getTriggerState(next.getKey())).thenReturn(TriggerState.PAUSED);
 

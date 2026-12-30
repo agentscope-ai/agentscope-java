@@ -32,6 +32,7 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     private final JobKey jobKey;
     private final String fixedDelayTriggerGroup;
+    private volatile boolean registered;
 
     /**
      * Constructs a new QuartzScheduleAgentTask.
@@ -64,6 +65,14 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     boolean matchesRegistration(String triggerGroup) {
         return Objects.equals(fixedDelayTriggerGroup, triggerGroup);
+    }
+
+    void markRegistered() {
+        registered = true;
+    }
+
+    boolean isRegistered() {
+        return registered;
     }
 
     Mono<Msg> runForQuartz(Runnable agentCreated, Msg... msgs) {

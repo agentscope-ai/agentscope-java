@@ -61,7 +61,7 @@ public class AgentQuartzJob implements InterruptableJob {
             throw unresolvedTask(
                     context, schedulerId, taskName, "its scheduler is not registered in this JVM");
         }
-        QuartzScheduleAgentTask task = scheduler.getScheduledAgent(taskName);
+        QuartzScheduleAgentTask task = scheduler.getLocalTask(taskName);
         if (task == null) {
             throw unresolvedTask(
                     context,
@@ -71,7 +71,9 @@ public class AgentQuartzJob implements InterruptableJob {
         }
         String triggerGroup =
                 context.getJobDetail().getJobDataMap().getString("fixedDelayTriggerGroup");
-        if (!task.matchesRegistration(triggerGroup)) {
+        // A queued firing can outlive its registration, even when the trigger key is reused.
+        String registrationId = context.getJobDetail().getJobDataMap().getString("registrationId");
+        if (!task.matchesRegistration(triggerGroup) || !task.getId().equals(registrationId)) {
             return;
         }
 

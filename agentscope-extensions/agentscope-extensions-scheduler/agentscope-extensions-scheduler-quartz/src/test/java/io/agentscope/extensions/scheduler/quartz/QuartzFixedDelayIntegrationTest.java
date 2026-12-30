@@ -27,12 +27,14 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 import io.agentscope.core.hook.Hook;
 import io.agentscope.core.hook.HookEvent;
 import io.agentscope.extensions.scheduler.ScheduleAgentTask;
+import io.agentscope.extensions.scheduler.config.ModelConfig;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
 import java.lang.management.ManagementFactory;
@@ -52,6 +54,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.quartz.CronTrigger;
 import org.quartz.JobBuilder;
+import org.quartz.JobDetail;
 import org.quartz.JobExecutionContext;
 import org.quartz.JobExecutionException;
 import org.quartz.JobKey;
@@ -121,13 +124,52 @@ class QuartzFixedDelayIntegrationTest {
 
     @Test
     void testFixedDelayReschedulesAndRunsMultipleTimes() throws Exception {
-        ScheduleAgentTask task = scheduleFixedDelay(new StubModelConfig(), "test");
+        ScheduleAgentTask task = scheduleFixedDelay(new StubModelConfig(), "");
         try {
             quartz.start();
             assertNull(nextOutcome().error());
             assertNull(nextOutcome().error());
         } finally {
             task.cancel();
+        }
+    }
+
+    @Test
+    void firstFiringCanRunBeforeScheduleJobReturns() throws Exception {
+        var shared = mock(Scheduler.class, delegatesTo(quartz));
+        var owner = newController(shared);
+        doAnswer(
+                        call -> {
+                            var start =
+                                    quartz.scheduleJob(
+                                            call.<JobDetail>getArgument(0),
+                                            call.<Trigger>getArgument(1));
+                            assertNull(nextOutcome().error());
+                            return start;
+                        })
+                .when(shared)
+                .scheduleJob(any(JobDetail.class), any(Trigger.class));
+        try {
+            quartz.start();
+            var runs = new AtomicInteger();
+            var model =
+                    new StubModelConfig(
+                            () -> {
+                                if (runs.getAndIncrement() == 0) {
+                                    assertNull(owner.getScheduledAgent(TASK));
+                                    assertNull(scheduler.getScheduledAgent(TASK));
+                                }
+                            });
+            var task =
+                    owner.schedule(
+                            config(model, "test"),
+                            ScheduleConfig.builder().fixedDelay(DELAY_MS).build());
+            assertSame(task, owner.getScheduledAgent(TASK));
+            assertNull(nextOutcome().error());
+            assertTrue(runs.get() >= 2);
+        } finally {
+            owner.cancel(TASK);
+            owner.shutdown(false);
         }
     }
 
@@ -523,10 +565,16 @@ class QuartzFixedDelayIntegrationTest {
 
     @Test
     void invalidAgentConfigurationDoesNotKeepFiring() throws Exception {
-        var task = scheduleFixedDelay(new StubModelConfig(), "");
+        // A missing runtime model fails during construction; an empty prompt is valid.
+        var task = scheduleFixedDelay(mock(ModelConfig.class), "test");
         try {
             quartz.start();
-            assertInstanceOf(IllegalArgumentException.class, nextOutcome().error().getCause());
+            var failure = nextOutcome().error();
+            assertNotNull(failure);
+            assertEquals(
+                    "Model cannot be null.",
+                    assertInstanceOf(IllegalArgumentException.class, failure.getCause())
+                            .getMessage());
             assertNull(outcomes.poll(DELAY_MS * 2, TimeUnit.MILLISECONDS));
         } finally {
             task.cancel();
@@ -608,14 +656,14 @@ class QuartzFixedDelayIntegrationTest {
         }
     }
 
-    private QuartzScheduleAgentTask scheduleFixedDelay(StubModelConfig model, String prompt) {
+    private QuartzScheduleAgentTask scheduleFixedDelay(ModelConfig model, String prompt) {
         return (QuartzScheduleAgentTask)
                 scheduler.schedule(
                         config(model, prompt),
                         ScheduleConfig.builder().fixedDelay(DELAY_MS).build());
     }
 
-    private RuntimeAgentConfig config(StubModelConfig model, String prompt) {
+    private RuntimeAgentConfig config(ModelConfig model, String prompt) {
         return RuntimeAgentConfig.builder().name(TASK).modelConfig(model).sysPrompt(prompt).build();
     }
 
