@@ -433,6 +433,53 @@ class CompositeFilesystemRoutingTest {
         assertTrue(fs.exists(CTX, "docs/section/private/mounted.md"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void overlayGlobReplaysOnlyRecordedGlobsWhenEitherLayerIsLegacy(boolean replayUpper) {
+        var upper = mock(AbstractFilesystem.class);
+        var lower = mock(AbstractFilesystem.class);
+        when((replayUpper ? upper : lower).requiresLegacyFilesystemReplay()).thenReturn(true);
+        var historical = FileInfo.ofFile("/guide.md", 1, "");
+        when(upper.glob(CTX, "*.md", "/")).thenReturn(GlobResult.success(List.of()));
+        when(lower.glob(CTX, "*.md", "/")).thenReturn(GlobResult.success(List.of(historical)));
+        when(upper.ls(CTX, "/"))
+                .thenReturn(LsResult.success(List.of(FileInfo.ofDir("/guide.md/", ""))));
+
+        var result = new OverlayFilesystem(upper, lower).glob(CTX, "*.md", "/");
+
+        assertTrue(result.isSuccess());
+        assertEquals(List.of(historical), result.matches());
+        var calls = inOrder(upper, lower);
+        calls.verify(upper).glob(CTX, "*.md", "/");
+        calls.verify(lower).glob(CTX, "*.md", "/");
+        for (var layer : List.of(upper, lower)) {
+            verify(layer, never()).ls(any(), any());
+            verify(layer, never()).exists(any(), any());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/", "/docs/"})
+    void globOmitsLowerFileShadowedByUpperDirectory(String directory) {
+        var upper = new RemoteFilesystem(new InMemoryStore());
+        var lower = new RemoteFilesystem(new InMemoryStore());
+        var overlay = new OverlayFilesystem(upper, lower);
+        String hidden = directory + "guide.md";
+        String visible = directory + "visible.md";
+        assertTrue(upper.write(CTX, hidden + "/index.txt", "index").isSuccess());
+        assertTrue(lower.write(CTX, hidden, "template").isSuccess());
+        assertTrue(lower.write(CTX, visible, "sibling").isSuccess());
+
+        assertTrue(
+                overlay.ls(CTX, directory).entries().stream()
+                        .anyMatch(fi -> fi.isDirectory() && fi.path().equals(hidden + "/")));
+        assertFalse(overlay.read(CTX, hidden, 0, 10).isSuccess());
+        assertTrue(overlay.read(CTX, visible, 0, 10).isSuccess());
+        var result = overlay.glob(CTX, "*.md", "/");
+        assertTrue(result.isSuccess());
+        assertEquals(List.of(visible), result.matches().stream().map(FileInfo::path).toList());
+    }
+
     @Test
     void overlayMoveCannotCopyAShadowedTemplateThroughALocalAlias() throws Exception {
         var upper = backend("remote", "upper");
