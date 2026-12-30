@@ -24,6 +24,7 @@ import io.agentscope.harness.agent.filesystem.local.LocalFilesystemWithShell;
 import io.agentscope.harness.agent.filesystem.remote.RemoteFilesystem;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -32,6 +33,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Specification for the non-sandbox "composite" filesystem mode.
@@ -74,12 +78,17 @@ import java.util.Set;
  */
 public class RemoteFilesystemSpec {
 
+    private static final Logger log = LoggerFactory.getLogger(RemoteFilesystemSpec.class);
+    private static final AtomicBoolean UNRESTRICTED_DEFAULT_WARNED = new AtomicBoolean(false);
+
     private BaseStore store;
     private boolean autoInjectedStore;
     private final Set<String> extraSharedPrefixes = new LinkedHashSet<>();
     private String anonymousUserId = "_default";
     private IsolationScope isolationScope = IsolationScope.USER;
     private boolean sharedLocalWorkspace = false;
+    private LocalFsMode localMode = LocalFsMode.UNRESTRICTED;
+    private boolean localModeConfigured = false;
 
     private static final String ROOT_SEGMENT = "root";
     private static final String SESSION_SEGMENT = "sessions";
@@ -232,10 +241,37 @@ public class RemoteFilesystemSpec {
     }
 
     /**
+     * Sets the path-resolution mode for the default local backend.
+     *
+     * <p>Defaults to {@link LocalFsMode#UNRESTRICTED} for backward compatibility, mirroring the
+     * legacy {@code virtualMode=false} constructor. Use {@link LocalFsMode#ROOTED} to reject
+     * absolute host paths and traversal; under {@code ROOTED} the per-caller namespace boundary is
+     * also enforced, so paths inside the workspace cannot address a sibling namespace. The default
+     * will change to {@code ROOTED} in the next major release.
+     *
+     * @param mode path-resolution mode
+     * @return this spec
+     */
+    public RemoteFilesystemSpec localMode(LocalFsMode mode) {
+        if (mode == null) {
+            throw new IllegalArgumentException("mode must not be null");
+        }
+        this.localMode = mode;
+        this.localModeConfigured = true;
+        return this;
+    }
+
+    public LocalFsMode getLocalMode() {
+        return localMode;
+    }
+
+    /**
      * Builds the composite filesystem described by this spec.
      *
      * <ul>
-     *   <li>default backend: {@link LocalFilesystem} (no shell), per-user namespaced
+     *   <li>default backend: {@link LocalFilesystem} (no shell), using {@link #localMode} (default
+     *       {@link LocalFsMode#UNRESTRICTED}); {@link LocalFsMode#ROOTED} also enables the
+     *       per-caller namespace boundary
      *   <li>shared <b>prefix</b> routes ({@code memory/}, {@code skills/}, {@code subagents/},
      *       {@code knowledge/}, {@code plans/}, {@code agents/<id>/sessions/},
      *       {@code agents/<id>/tasks/}, plus
@@ -267,8 +303,8 @@ public class RemoteFilesystemSpec {
         // root, no namespace prefix, traversal blocked (#3245).
         AbstractFilesystem local =
                 sharedLocalWorkspace
-                        ? new LocalFilesystem(workspace, true, 10, null)
-                        : new LocalFilesystem(workspace, false, 10, localNamespaceFactory);
+                        ? new LocalFilesystem(workspace, LocalFsMode.SANDBOXED, null, 10, null)
+                        : createLocalBackend(workspace, localNamespaceFactory);
 
         // Read-only workspace-root template view for the exact-file overlays below. The lower
         // technically exposes the entire workspace, but CompositeFilesystem does not recurse into
@@ -296,6 +332,26 @@ public class RemoteFilesystemSpec {
             routes.put(extra, overlayRoute(workspace.resolve(segment), segment, effectiveAgentId));
         }
         return new CompositeFilesystem(local, routes, sessions, extraPrefixRoutes());
+    }
+
+    private LocalFilesystem createLocalBackend(
+            Path workspace, NamespaceFactory localNamespaceFactory) {
+        if (!localModeConfigured
+                && localMode == LocalFsMode.UNRESTRICTED
+                && UNRESTRICTED_DEFAULT_WARNED.compareAndSet(false, true)) {
+            log.warn(
+                    "RemoteFilesystemSpec local backend uses LocalFsMode.UNRESTRICTED by default:"
+                            + " absolute paths supplied to file tools can reach the host"
+                            + " filesystem. Set localMode(LocalFsMode.ROOTED) to confine paths to"
+                            + " the caller's namespace. This default will change to ROOTED in the"
+                            + " next major release.");
+        }
+        LocalFilesystem fs =
+                new LocalFilesystem(workspace, localMode, null, 10, localNamespaceFactory);
+        if (localMode == LocalFsMode.ROOTED) {
+            fs.namespaceBoundary(true);
+        }
+        return fs;
     }
 
     private Set<String> extraPrefixRoutes() {

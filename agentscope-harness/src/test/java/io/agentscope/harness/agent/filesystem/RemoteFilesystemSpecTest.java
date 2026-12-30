@@ -31,6 +31,7 @@ import io.agentscope.harness.agent.filesystem.remote.store.InMemoryStore;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.sandbox.AbstractSandboxFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
+import io.agentscope.harness.agent.workspace.LocalFsMode;
 import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -252,6 +253,48 @@ class RemoteFilesystemSpecTest {
                         .toFilesystem(workspace, "agent-a", rc -> List.of());
 
         assertThrows(SecurityException.class, () -> fs.read(RT, "../secrets.txt", 0, 0));
+    }
+
+    @Test
+    void defaultLocalModeRemainsUnrestrictedForBackwardCompatibility() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        Path workspaceRoot = Files.createDirectories(workspace.resolve("workspace"));
+        Path hostFile = Files.writeString(workspace.resolve("host.txt"), "host");
+        RemoteFilesystemSpec spec = new RemoteFilesystemSpec(store);
+        AbstractFilesystem fs =
+                spec.toFilesystem(workspaceRoot, "agent-a", rc -> List.of("local-user"));
+
+        assertEquals(LocalFsMode.UNRESTRICTED, spec.getLocalMode());
+        ReadResult read = fs.read(RT, hostFile.toString(), 0, 0);
+        assertTrue(read.isSuccess(), read::error);
+        assertEquals("host", read.fileData().content());
+    }
+
+    @Test
+    void rootedLocalModeKeepsReadWriteAndEditInsideCallerNamespace() throws Exception {
+        InMemoryStore store = new InMemoryStore();
+        Path workspaceRoot = Files.createDirectories(workspace.resolve("workspace"));
+        Path secret = Files.writeString(workspace.resolve("secret.txt"), "top secret");
+        Path sibling =
+                Files.createDirectories(workspaceRoot.resolve("other-user")).resolve("private.txt");
+        Files.writeString(sibling, "private");
+        AbstractFilesystem fs =
+                new RemoteFilesystemSpec(store)
+                        .localMode(LocalFsMode.ROOTED)
+                        .toFilesystem(workspaceRoot, "agent-a", rc -> List.of("local-user"));
+
+        assertThrows(SecurityException.class, () -> fs.read(RT, secret.toString(), 0, 0));
+        assertThrows(SecurityException.class, () -> fs.write(RT, secret.toString(), "pwned"));
+        assertThrows(
+                SecurityException.class, () -> fs.edit(RT, secret.toString(), "top", "no", false));
+        assertThrows(IllegalArgumentException.class, () -> fs.read(RT, "../secret.txt", 0, 0));
+        assertThrows(SecurityException.class, () -> fs.read(RT, sibling.toString(), 0, 0));
+
+        assertTrue(fs.write(RT, "notes.md", "inside").isSuccess());
+        ReadResult read = fs.read(RT, "notes.md", 0, 0);
+        assertTrue(read.isSuccess(), read::error);
+        assertEquals("inside", read.fileData().content());
+        assertTrue(Files.isRegularFile(workspaceRoot.resolve("local-user/notes.md")));
     }
 
     @Test
