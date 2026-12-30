@@ -109,6 +109,8 @@ Encrypted reasoning content from previous turns is automatically replayed in mul
 
 ## Compatibility notes
 
+Treat streamed text and tool arguments as provisional until the response ends. If the stream closes before a terminal event, `OpenAIResponsesChatModel` raises `OpenAIOfficialModelException`. The default retry policy does not replay the request after this error. An explicit `response.incomplete` event still returns a final chunk with `finishReason` set to `incomplete`.
+
 This module integrates via the OpenAI Java SDK and currently supports only the Responses API; Chat Completions API support may be added in the future. The following options are **not supported** and will fail-fast when set: `frequencyPenalty`, `presencePenalty`, `topK`, `seed`, `cacheControl`, `thinkingBudget`, `endpointPath`, per-request `additionalHeaders`, and per-request `additionalQueryParams`.
 
 Responses-specific parameters are available through `GenerateOptions.additionalBodyParams` with a whitelist: `reasoning.summary`, `reasoning.context`, `reasoning.mode`, `service_tier`, `prompt_cache_key`, `prompt_cache_options`, `max_tool_calls`, `safety_identifier`, `store`, and `previous_response_id`.

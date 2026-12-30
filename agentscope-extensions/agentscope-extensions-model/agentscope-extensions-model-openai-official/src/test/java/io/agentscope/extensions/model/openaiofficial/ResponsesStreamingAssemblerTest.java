@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.openai.core.ObjectMappers;
@@ -46,6 +48,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import reactor.test.StepVerifier;
 
 /**
  * Tests for {@link ResponsesStreamingAssembler}, covering text deltas, reasoning
@@ -611,12 +614,61 @@ class ResponsesStreamingAssemblerTest {
     }
 
     @Test
-    void cancelBeforeTerminalProducesNoTerminalBlock() {
-        // Empty event list (simulates cancel before any terminal event)
-        List<ResponseStreamEvent> events = List.of();
-        List<ChatResponse> results = assemble(events);
+    void emptyStreamIsPrematureEof() {
+        assertThrows(OpenAIOfficialModelException.class, () -> assemble(List.of()));
+    }
 
-        assertTrue(results.isEmpty(), "No terminal block when stream ends before terminal event");
+    @Test
+    void prematureEofAfterDeltaFailsAndClosesStream() {
+        var stream =
+                spy(
+                        TestSdkFixtures.streamOf(
+                                List.of(TestSdkFixtures.textDeltaEvent("part", "msg_1"))));
+
+        StepVerifier.create(ResponsesStreamingAssembler.assemble(stream, MODEL, Instant.now()))
+                .assertNext(
+                        chunk ->
+                                assertEquals(
+                                        "part", ((TextBlock) chunk.getContent().get(0)).getText()))
+                .expectErrorSatisfies(
+                        error -> {
+                            assertInstanceOf(OpenAIOfficialModelException.class, error);
+                            var ex = (OpenAIOfficialModelException) error;
+                            assertEquals(MODEL, ex.getModelName());
+                            assertTrue(ex.getMessage().contains("terminal event"));
+                            assertFalse(OpenAIResponsesChatModel.moduleRetryOn().test(ex));
+                        })
+                .verify();
+        verify(stream).close();
+    }
+
+    @Test
+    void completedEventEndsStreamBeforeTrailingData() {
+        var events =
+                List.of(
+                        TestSdkFixtures.completedEvent(
+                                TestSdkFixtures.completedResponse(List.of())),
+                        TestSdkFixtures.textDeltaEvent("late", "msg_1"));
+        var results = assemble(events);
+
+        assertEquals(1, results.size());
+        assertEquals("completed", results.get(0).getFinishReason());
+    }
+
+    @Test
+    void cancelBeforeTerminalClosesStreamWithoutWaitingForEof() {
+        var stream =
+                spy(
+                        TestSdkFixtures.streamOf(
+                                List.of(
+                                        TestSdkFixtures.textDeltaEvent("part", "msg_1"),
+                                        TestSdkFixtures.textDeltaEvent("more", "msg_1"))));
+
+        StepVerifier.create(ResponsesStreamingAssembler.assemble(stream, MODEL, Instant.now()))
+                .expectNextCount(1)
+                .thenCancel()
+                .verify();
+        verify(stream).close();
     }
 
     // ── Refusal ───────────────────────────────────────────────────────────

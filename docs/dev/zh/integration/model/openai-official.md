@@ -109,6 +109,8 @@ GenerateOptions options = GenerateOptions.builder()
 
 ## 兼容性说明
 
+流式响应结束前，已收到的文本和工具参数可能还不完整。如果连接在终止事件到达前关闭，`OpenAIResponsesChatModel` 会抛出 `OpenAIOfficialModelException`，默认重试策略不会重发这次请求。如果服务端明确发送 `response.incomplete`，模型仍会返回最后一个响应片段，其 `finishReason` 为 `incomplete`。
+
 本模块通过 OpenAI Java SDK 集成，暂时只支持 Responses API，未来会考虑支持 Chat Completions API。以下选项**不支持**，设置非空值时会 fail-fast：`frequencyPenalty`、`presencePenalty`、`topK`、`seed`、`cacheControl`、`thinkingBudget`、`endpointPath`、每请求级 `additionalHeaders` 和 `additionalQueryParams`。
 
 Responses 专有参数通过 `GenerateOptions.additionalBodyParams` 白名单键透传：`reasoning.summary`、`reasoning.context`、`reasoning.mode`、`service_tier`、`prompt_cache_key`、`prompt_cache_options`、`max_tool_calls`、`safety_identifier`、`store`、`previous_response_id`。
