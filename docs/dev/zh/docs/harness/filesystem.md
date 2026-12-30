@@ -415,6 +415,8 @@ HarnessAgent agent = HarnessAgent.builder()
 
 读取时先看 workspace，没有再退到 project（copy-on-write 语义）。多用户且 workspace 是 project 的子目录时，project 层看不到 workspace 子树：`ls`/`grep`/`glob` 不列出它，直接拼物理路径也读不到。shell 的 `pwd` 是 project 目录，所以 agent 执行 `ls` 看到的是项目文件；shell 与硬链接不受这层边界约束。
 
+工作区目录会遮蔽项目层同一路径的文件。此时 `glob` 会跳过项目文件，`ls` 会显示工作区目录。
+
 #### 项目可写模式（`projectWritable`）
 
 默认情况下，所有写入都落到 workspace——这对阅读/分析类场景足够，但如果 agent 的核心任务是**生成代码**（如写一个微服务），你会发现文件全写到了 `.agentscope/workspace/` 而不是项目目录。
