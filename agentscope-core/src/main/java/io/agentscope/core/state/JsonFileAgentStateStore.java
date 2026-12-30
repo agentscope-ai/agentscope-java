@@ -86,8 +86,8 @@ public class JsonFileAgentStateStore implements AgentStateStore {
     /** Pattern for file-system safe characters: alphanumeric, underscore, hyphen, dot. */
     private static final Pattern SAFE_FILENAME_PATTERN = Pattern.compile("^[a-zA-Z0-9_\\-.]+$");
 
-    // Keep locks after session deletion so queued operations and later saves use the same lock.
-    private static final ConcurrentHashMap<Path, ReentrantLock> SESSION_LOCKS =
+    // Entries are retained only while an operation is holding or waiting for the lock.
+    private static final ConcurrentHashMap<Path, SessionLock> SESSION_LOCKS =
             new ConcurrentHashMap<>();
 
     private final Path rootDirectory;
@@ -124,15 +124,14 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         Path sessionDir = getSessionDir(userId, sessionId);
         Path file = getStatePath(sessionDir, key);
         String json = JsonUtils.getJsonCodec().toPrettyJson(value);
-        ReentrantLock lock = lockFor(sessionDir);
-        lock.lock();
+        SessionLock lock = acquireSessionLock(sessionDir);
         try {
             ensureDirectoryExists(file.getParent());
             atomicWriteString(file, json);
         } catch (IOException e) {
             throw new RuntimeException("Failed to save state: " + key, e);
         } finally {
-            lock.unlock();
+            lock.release();
         }
     }
 
@@ -146,8 +145,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         // The whole read-hash-count + append/rewrite sequence must run under the session lock:
         // two concurrent list saves would otherwise append the same tail twice, or interleave
         // an append with a rewrite.
-        ReentrantLock lock = lockFor(sessionDir);
-        lock.lock();
+        SessionLock lock = acquireSessionLock(sessionDir);
         try {
             ensureDirectoryExists(file.getParent());
             String storedHash = readHashFile(hashFile);
@@ -165,7 +163,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         } catch (IOException e) {
             throw new RuntimeException("Failed to save list: " + key, e);
         } finally {
-            lock.unlock();
+            lock.release();
         }
     }
 
@@ -227,8 +225,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         // Readers take the session lock too: on Windows an open read handle blocks another
         // thread's replace of the same file (AccessDeniedException), so reads and writes must
         // be mutually exclusive.
-        ReentrantLock lock = lockFor(sessionDir);
-        lock.lock();
+        SessionLock lock = acquireSessionLock(sessionDir);
         try {
             if (!Files.exists(file)) {
                 return Optional.empty();
@@ -240,7 +237,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
                 throw new RuntimeException("Failed to load state: " + key, e);
             }
         } finally {
-            lock.unlock();
+            lock.release();
         }
     }
 
@@ -249,8 +246,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
             String userId, String sessionId, String key, Class<T> itemType) {
         Path sessionDir = getSessionDir(userId, sessionId);
         Path file = getListPath(sessionDir, key);
-        ReentrantLock lock = lockFor(sessionDir);
-        lock.lock();
+        SessionLock lock = acquireSessionLock(sessionDir);
         try {
             if (!Files.exists(file)) {
                 return List.of();
@@ -271,19 +267,18 @@ public class JsonFileAgentStateStore implements AgentStateStore {
                 throw new RuntimeException("Failed to load list: " + key, e);
             }
         } finally {
-            lock.unlock();
+            lock.release();
         }
     }
 
     @Override
     public boolean exists(String userId, String sessionId) {
         Path dir = getSessionDir(userId, sessionId);
-        ReentrantLock lock = lockFor(dir);
-        lock.lock();
+        SessionLock lock = acquireSessionLock(dir);
         try {
             return Files.exists(dir);
         } finally {
-            lock.unlock();
+            lock.release();
         }
     }
 
@@ -295,8 +290,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
     @Override
     public void delete(String userId, String sessionId, String key) {
         Path sessionDir = getSessionDir(userId, sessionId);
-        ReentrantLock lock = lockFor(sessionDir);
-        lock.lock();
+        SessionLock lock = acquireSessionLock(sessionDir);
         try {
             Files.deleteIfExists(getStatePath(sessionDir, key));
             Files.deleteIfExists(getListPath(sessionDir, key));
@@ -313,7 +307,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         } catch (IOException e) {
             throw new RuntimeException("Failed to delete state: " + key, e);
         } finally {
-            lock.unlock();
+            lock.release();
         }
     }
 
@@ -431,9 +425,39 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         }
     }
 
-    private static ReentrantLock lockFor(Path sessionDir) {
-        return SESSION_LOCKS.computeIfAbsent(
-                sessionDir.toAbsolutePath().normalize(), ignored -> new ReentrantLock());
+    private static SessionLock acquireSessionLock(Path sessionDir) {
+        Path key = sessionDir.toAbsolutePath().normalize();
+        SessionLock lock =
+                SESSION_LOCKS.compute(
+                        key,
+                        (path, existing) -> {
+                            SessionLock entry = existing == null ? new SessionLock(path) : existing;
+                            entry.users++;
+                            return entry;
+                        });
+        lock.mutex.lock();
+        return lock;
+    }
+
+    private static final class SessionLock {
+        private final Path path;
+        private final ReentrantLock mutex = new ReentrantLock();
+        // Accessed only in atomic map updates for this path. Includes queued callers.
+        private int users;
+
+        private SessionLock(Path path) {
+            this.path = path;
+        }
+
+        private void release() {
+            mutex.unlock();
+            SESSION_LOCKS.computeIfPresent(
+                    path,
+                    (key, entry) -> {
+                        entry.users--;
+                        return entry.users == 0 ? null : entry;
+                    });
+        }
     }
 
     // Unique tmp names are never overwritten by a later write, so a failed one must be
@@ -488,8 +512,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
     }
 
     private boolean deleteSession(Path sessionDir) {
-        ReentrantLock lock = lockFor(sessionDir);
-        lock.lock();
+        SessionLock lock = acquireSessionLock(sessionDir);
         try {
             if (!Files.exists(sessionDir)) {
                 return false;
@@ -497,7 +520,7 @@ public class JsonFileAgentStateStore implements AgentStateStore {
             deleteDirectory(sessionDir);
             return true;
         } finally {
-            lock.unlock();
+            lock.release();
         }
     }
 

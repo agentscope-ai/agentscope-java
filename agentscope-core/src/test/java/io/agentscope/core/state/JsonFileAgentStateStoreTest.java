@@ -26,11 +26,13 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -57,6 +59,29 @@ import org.junit.jupiter.params.provider.ValueSource;
 /** Tests for JsonFileAgentStateStore. */
 @DisplayName("JsonFileAgentStateStore Tests")
 class JsonFileAgentStateStoreTest {
+
+    @Test
+    @DisplayName("Should release locks after session operations finish")
+    void releasesIdleSessionLocks(@TempDir Path tempDir) throws Exception {
+        JsonFileAgentStateStore store = new JsonFileAgentStateStore(tempDir);
+        TestState state = new TestState("value", 1);
+        for (int i = 0; i < 32; i++) {
+            String session = "session-" + i;
+            store.save(null, session, "state", state);
+            store.delete(null, session);
+            assertFalse(store.exists(null, session));
+        }
+
+        Field field = JsonFileAgentStateStore.class.getDeclaredField("SESSION_LOCKS");
+        field.setAccessible(true);
+        Map<?, ?> locks = (Map<?, ?>) field.get(null);
+        long retained =
+                locks.keySet().stream()
+                        .map(Path.class::cast)
+                        .filter(path -> path.startsWith(store.getRootDirectory()))
+                        .count();
+        assertEquals(0, retained, "Finished operations must not retain session paths");
+    }
 
     @Test
     @DisplayName("Should create a missing root and resolve it to its real path")
