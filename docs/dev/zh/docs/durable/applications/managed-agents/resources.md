@@ -50,6 +50,10 @@ tools/managed-native.sh cli agent tools
 tools/managed-native.sh cli new "Review"
 ```
 
+通过 `GET /api/workspaces/{id}/file?path=AGENTS.md` 读取工作区草稿文件时，请保留与正文一同返回的 `revision`。编辑时在 PUT 正文中传入 `expectedRevision`。删除时将它放入 DELETE 查询参数。创建缺失文件时使用 `createOnly: true`。条件 PUT 成功后返回新版本。条件过期时返回 HTTP 409。使用条件编辑前请升级所有控制面副本，旧服务可能忽略条件。
+
+草稿以 PostgreSQL 中的提交为准。若 API 返回 `draft committed; local mirror update failed`，请先通过 API 回读已提交的正文和版本，再决定是否重试。
+
 如果其他人同时编辑了 Agent，发布工作区后可能出现绑定冲突。重新读取 Agent 版本，核对改动后用已发布的版本号执行 `workspace adopt`。如果只需一步发布并绑定，可用 `workspace apply`。
 
 ## 让新对话沿用个人偏好
