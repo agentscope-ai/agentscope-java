@@ -25,6 +25,7 @@ import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
@@ -32,16 +33,20 @@ import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.permission.PermissionRule;
+import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.DisplayName;
@@ -57,6 +62,7 @@ class ReActAgentPermissionRulesTest {
     private static final class DeployTool extends ToolBase {
 
         private final AtomicInteger calls = new AtomicInteger();
+        private volatile PermissionMode checkedMode;
 
         DeployTool() {
             super(ToolBase.builder().name(TOOL).description(TOOL).inputSchema(schema()));
@@ -69,6 +75,7 @@ class ReActAgentPermissionRulesTest {
         @Override
         public Mono<PermissionDecision> checkPermissions(
                 Map<String, Object> toolInput, PermissionContextState context) {
+            checkedMode = context.getMode();
             return Mono.just(PermissionDecision.passthrough(getName()));
         }
 
@@ -181,6 +188,47 @@ class ReActAgentPermissionRulesTest {
 
     private static RuntimeContext session(String sessionId) {
         return RuntimeContext.builder().userId("u1").sessionId(sessionId).build();
+    }
+
+    @Test
+    void lightweightToolCheckUsesTheContextThatSelectedThePermissionPath() {
+        DeployTool tool = new DeployTool();
+        Toolkit toolkit = new Toolkit();
+        toolkit.registerAgentTool(tool);
+        RuntimeContext ctx = session("tool-check-context");
+        MiddlewareBase updateSessionPolicy =
+                new MiddlewareBase() {
+                    @Override
+                    public Set<ExtensionPoint> activePoints() {
+                        return Set.of(ExtensionPoint.ON_AGENT_STATE_READY);
+                    }
+
+                    @Override
+                    public void onAgentStateReady(
+                            Agent agent,
+                            RuntimeContext context,
+                            AgentState state,
+                            List<Msg> input) {
+                        state.setPermissionContext(
+                                state.getPermissionContext().withMode(PermissionMode.BYPASS));
+                    }
+                };
+
+        try (var agent =
+                ReActAgent.builder()
+                        .name("asst")
+                        .model(model("tool-check-context"))
+                        .toolkit(toolkit)
+                        .permissionContext(PermissionContextState.builder().build())
+                        .middleware(updateSessionPolicy)
+                        .build()) {
+            agent.call(List.of(userMsg("Check the tool")), ctx).block(Duration.ofSeconds(10));
+
+            assertEquals(PermissionMode.DEFAULT, tool.checkedMode);
+            assertEquals(
+                    PermissionMode.BYPASS,
+                    agent.getAgentState(ctx).getPermissionContext().getMode());
+        }
     }
 
     @Test
