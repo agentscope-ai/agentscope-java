@@ -19,10 +19,13 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.harness.agent.filesystem.remote.store.BaseStore;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import redis.clients.jedis.Response;
 import redis.clients.jedis.UnifiedJedis;
 
 /**
@@ -40,7 +43,11 @@ import redis.clients.jedis.UnifiedJedis;
  *       {@link #search} via {@code ZRANGEBYLEX} without scanning the keyspace.
  * </ul>
  *
- * <p>{@code <ns>} is the namespace components joined with {@code "\0"}.
+ * <p>{@code <ns>} is the namespace components joined with {@code "\0"}. A segment cannot
+ * contain that separator, and keys must be non-empty and cannot contain it either; the
+ * store rejects separator-containing inputs. The historical root namespace and singleton empty
+ * segment share one address. Listing reads the sorted set only; if a hash is independently
+ * expired or evicted, batch reads skip its stale member.
  *
  * <h2>Concurrency</h2>
  *
@@ -151,6 +158,11 @@ public class RedisStore implements BaseStore {
     }
 
     @Override
+    public boolean supportsNativeKeyListing() {
+        return true;
+    }
+
+    @Override
     public boolean putIfVersion(
             List<String> namespace, String key, Map<String, Object> value, long expectedVersion) {
         validateKey(key);
@@ -170,15 +182,7 @@ public class RedisStore implements BaseStore {
 
     @Override
     public List<StoreItem> search(List<String> namespace, int limit, int offset) {
-        if (limit <= 0) {
-            return List.of();
-        }
-        int safeOffset = Math.max(offset, 0);
-        String idxKey = indexKey(namespace);
-        List<String> keys = jedis.zrangeByLex(idxKey, "-", "+", safeOffset, limit);
-        if (keys == null || keys.isEmpty()) {
-            return List.of();
-        }
+        List<String> keys = listKeys(namespace, "", limit, offset);
         List<StoreItem> items = new ArrayList<>(keys.size());
         for (String k : keys) {
             Map<String, String> hash = jedis.hgetAll(itemKey(namespace, k));
@@ -188,6 +192,67 @@ public class RedisStore implements BaseStore {
             items.add(toItem(k, hash));
         }
         return items;
+    }
+
+    @Override
+    public List<String> listKeys(List<String> namespace, String prefix, int limit, int offset) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        byte[] lower = ("[" + (prefix == null ? "" : prefix)).getBytes(StandardCharsets.UTF_8);
+        byte[] upper = {'+'};
+        if (lower.length > 1) {
+            // The last byte of a UTF-8 prefix is never 0xff, so it has a bytewise successor.
+            upper = lower.clone();
+            upper[0] = '(';
+            upper[upper.length - 1]++;
+        }
+        var page =
+                jedis.zrangeByLex(
+                        indexKey(namespace).getBytes(StandardCharsets.UTF_8),
+                        lower,
+                        upper,
+                        Math.max(0, offset),
+                        limit);
+        return page.stream().map(RedisStore::decodeIndexMember).toList();
+    }
+
+    private static String decodeIndexMember(byte[] member) {
+        String key = new String(member, StandardCharsets.UTF_8);
+        // A malformed UTF-8 sequence must not turn into a different, addressable key.
+        if (key.isEmpty()
+                || key.indexOf('\0') >= 0
+                || (key.indexOf('\uFFFD') >= 0
+                        && !Arrays.equals(member, key.getBytes(StandardCharsets.UTF_8)))) {
+            throw new IllegalStateException("Invalid key in Redis store index");
+        }
+        return key;
+    }
+
+    @Override
+    public List<StoreItem> getMany(List<String> namespace, List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return List.of();
+        }
+        for (String key : keys) {
+            validateKey(key);
+        }
+        List<Response<Map<String, String>>> responses = new ArrayList<>(keys.size());
+        try (var pipeline = jedis.pipelined()) {
+            for (String key : keys) {
+                responses.add(pipeline.hgetAll(itemKey(namespace, key)));
+            }
+            pipeline.sync();
+        }
+        List<StoreItem> result = new ArrayList<>(keys.size());
+        for (int i = 0; i < keys.size(); i++) {
+            Map<String, String> hash = responses.get(i).get();
+            if (hash == null || hash.isEmpty()) {
+                continue;
+            }
+            result.add(toItem(keys.get(i), hash));
+        }
+        return result;
     }
 
     @Override
@@ -251,6 +316,10 @@ public class RedisStore implements BaseStore {
             String segment = namespace.get(i);
             if (segment == null) {
                 throw new IllegalArgumentException("namespace segment must not be null");
+            }
+            if (segment.indexOf(NS_SEPARATOR.charAt(0)) >= 0) {
+                throw new IllegalArgumentException(
+                        "namespace segment must not contain the NUL separator");
             }
             if (i > 0) {
                 sb.append(NS_SEPARATOR);

@@ -524,7 +524,7 @@ class QueuedExecutorTest {
             var store = new TransactionalExecutionStore(records);
             store.receive(ExecutionMessages.command(Kind.EXECUTE, request));
             var key = store.keys(null, 10).get(0);
-            var work = store.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            var work = store.claim(key, "worker", Duration.ofSeconds(30)).orElseThrow();
             store.begin(work);
             store.update(work, ExecutionResult.unknown("Needs verification"));
             var pending = store.pendingEvents(key, 1).get(0);
@@ -539,7 +539,7 @@ class QueuedExecutorTest {
             assertEquals(completed, terminal.result());
             store.published(List.of(terminal));
             assertTrue(store.pendingEvents(key, 1).isEmpty());
-            assertTrue(store.claim(key, "other", Duration.ofSeconds(5)).isEmpty());
+            assertTrue(store.claim(key, "other", Duration.ofSeconds(30)).isEmpty());
         }
     }
 
@@ -564,7 +564,7 @@ class QueuedExecutorTest {
                             key -> fail("submitted slot released by writer"));
             var store = new TransactionalExecutionStore(records, "hands", key -> {}, direct);
             var key = observer.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
-            var work = store.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            var work = store.claim(key, "worker", Duration.ofSeconds(30)).orElseThrow();
             store.begin(work);
             assertTrue(store.update(work, completed));
             assertEquals(1, received.size());
@@ -573,7 +573,7 @@ class QueuedExecutorTest {
                     List.of(1L),
                     first.events().stream().map(ExecutionMessages.Event::sequence).toList());
             Thread.sleep(160);
-            var next = observer.claimPublication(key, 16, Duration.ofSeconds(5)).orElseThrow();
+            var next = observer.claimPublication(key, 16, Duration.ofSeconds(30)).orElseThrow();
             assertEquals(first.events(), next.events());
             assertFalse(store.finishPublication(first, true));
             assertEquals(next.events(), observer.pendingEvents(key, 16));
@@ -612,7 +612,7 @@ class QueuedExecutorTest {
                                     page -> fail("head already owned"),
                                     returned::addAndGet));
             var key = original.admitBatch(List.of(request, request)).get(0).received().key();
-            var work = other.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            var work = other.claim(key, "worker", Duration.ofSeconds(30)).orElseThrow();
             other.begin(work);
             original.update(work, ExecutionResult.unknown("Uncertain"));
             assertTrue(other.update(work, completed));
@@ -624,23 +624,23 @@ class QueuedExecutorTest {
                     original.finishAndContinue(
                                     List.of(new PublicationOutcome(first, true)),
                                     1,
-                                    Duration.ofSeconds(5))
+                                    Duration.ofSeconds(30))
                             .get(0)
                             .orElseThrow();
             assertEquals(2L, next.events().get(0).sequence());
             assertEquals(completed, next.events().get(0).result());
-            assertTrue(other.claimPublication(key, 1, Duration.ofSeconds(5)).isEmpty());
+            assertTrue(other.claimPublication(key, 1, Duration.ofSeconds(30)).isEmpty());
             assertEquals(
                     List.of(false, true),
                     original.renewPublications(
                             List.of(received.get(0), new ClaimedPublication(key, next)),
-                            Duration.ofSeconds(5)));
+                            Duration.ofSeconds(30)));
             assertFalse(original.finishPublication(first, true));
             assertTrue(
                     original.finishAndContinue(
                                     List.of(new PublicationOutcome(next, true)),
                                     1,
-                                    Duration.ofSeconds(5))
+                                    Duration.ofSeconds(30))
                             .get(0)
                             .isEmpty());
             assertTrue(other.pendingEvents(key, 8).isEmpty());
@@ -652,7 +652,7 @@ class QueuedExecutorTest {
         try (var records = open(directory.resolve("direct-rollback.db"))) {
             var ledger = new TransactionalExecutionStore(records, "hands");
             var key = ledger.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
-            var work = ledger.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            var work = ledger.claim(key, "worker", Duration.ofSeconds(30)).orElseThrow();
             ledger.begin(work);
             var broken = mock(RecordStore.class);
             doAnswer(
@@ -685,7 +685,7 @@ class QueuedExecutorTest {
             assertTrue(ledger.update(work, completed));
             assertEquals(
                     1,
-                    ledger.claimPublication(key, 16, Duration.ofSeconds(5))
+                    ledger.claimPublication(key, 16, Duration.ofSeconds(30))
                             .orElseThrow()
                             .events()
                             .size());
@@ -697,7 +697,12 @@ class QueuedExecutorTest {
         try (var records = open(directory.resolve("outbox-retry.db"))) {
             var ledger = new TransactionalExecutionStore(records, "hands");
             var key = ledger.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
-            var work = ledger.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            // The retry fixture below re-enters the store several times between claim and
+            // update; under -T1C contention on windows-latest that span outlived the previous
+            // 5s fixture lease and update was fenced with "Worker lease lost" (#4940, elapsed
+            // 14.71s). 30s is the established deflake tier; the lease still expires well
+            // before the test's own takeover cases, which use 100ms leases.
+            var work = ledger.claim(key, "worker", Duration.ofSeconds(30)).orElseThrow();
             ledger.begin(work);
             ledger.update(work, ExecutionResult.unknown("Uncertain"));
             var retrying = mock(RecordStore.class);
@@ -716,7 +721,7 @@ class QueuedExecutorTest {
                                                                     "serialization retry");
                                                         }));
                                 assertTrue(
-                                        ledger.claimPublication(key, 16, Duration.ofSeconds(5))
+                                        ledger.claimPublication(key, 16, Duration.ofSeconds(30))
                                                 .isPresent());
                                 return records.transaction(key, change);
                             })
@@ -744,12 +749,12 @@ class QueuedExecutorTest {
         try (var records = open(directory.resolve("takeover.db"))) {
             var store = new TransactionalExecutionStore(records);
             var key = store.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
-            var work = store.claim(key, "worker", Duration.ofSeconds(5)).orElseThrow();
+            var work = store.claim(key, "worker", Duration.ofSeconds(30)).orElseThrow();
             store.update(work, completed);
             var first = store.claimPublication(key, 16, Duration.ofMillis(100)).orElseThrow();
             Thread.sleep(160);
             var recovered = new TransactionalExecutionStore(records);
-            var next = recovered.claimPublication(key, 16, Duration.ofSeconds(5)).orElseThrow();
+            var next = recovered.claimPublication(key, 16, Duration.ofSeconds(30)).orElseThrow();
             assertEquals(first.events(), next.events());
             assertFalse(store.finishPublication(first, true));
             assertFalse(store.finishPublication(next, true));
@@ -1124,19 +1129,19 @@ class QueuedExecutorTest {
                             "sibling", request.thread(), request.turnId(), request.call());
             String oldKey = store.receive(ExecutionMessages.command(Kind.EXECUTE, request)).key();
             store.update(
-                    store.claim(oldKey, "worker", Duration.ofSeconds(5)).orElseThrow(), completed);
+                    store.claim(oldKey, "worker", Duration.ofSeconds(30)).orElseThrow(), completed);
             Thread.sleep(30);
             String newKey = store.receive(ExecutionMessages.command(Kind.EXECUTE, sibling)).key();
 
             store.update(
-                    store.claim(newKey, "worker", Duration.ofSeconds(5)).orElseThrow(), completed);
+                    store.claim(newKey, "worker", Duration.ofSeconds(30)).orElseThrow(), completed);
             assertEquals(oldKey, store.pendingPublications(1).get(0));
-            var original = store.claimPublication(oldKey, 16, Duration.ofSeconds(5)).orElseThrow();
+            var original = store.claimPublication(oldKey, 16, Duration.ofSeconds(30)).orElseThrow();
             assertFalse(store.finishPublication(original, true));
 
             assertEquals(newKey, store.pendingPublications(1).get(0));
-            assertTrue(store.claimPublication(oldKey, 16, Duration.ofSeconds(5)).isEmpty());
-            assertTrue(store.claimPublication(newKey, 16, Duration.ofSeconds(5)).isPresent());
+            assertTrue(store.claimPublication(oldKey, 16, Duration.ofSeconds(30)).isEmpty());
+            assertTrue(store.claimPublication(newKey, 16, Duration.ofSeconds(30)).isPresent());
         }
     }
 

@@ -28,6 +28,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.extensions.scheduler.ScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.AgentConfig;
 import io.agentscope.extensions.scheduler.config.ModelConfig;
@@ -388,6 +390,17 @@ class QuartzAgentSchedulerTest {
     @Test
     void testGetStatusNonExistent() {
         assertNull(scheduler.getStatus("NonExistent"));
+    }
+
+    @Test
+    void runsWithoutSystemPrompt() {
+        AgentConfig config =
+                AgentConfig.builder().name("NoPrompt").modelConfig(STUB_MODEL_CONFIG).build();
+
+        ScheduleAgentTask task = scheduler.schedule(config, ScheduleConfig.builder().build());
+        Msg reply = (Msg) task.run(new UserMessage("Hello")).block();
+
+        assertEquals("ok", reply.getTextContent());
     }
 
     @Test

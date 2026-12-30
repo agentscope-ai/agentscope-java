@@ -364,8 +364,8 @@ public class WordReader extends AbstractChunkingReader {
         }
 
         StringBuilder md = new StringBuilder();
-        // Column count follows the header row so merged/irregular data rows can be padded.
-        int numCols = tableData.get(0).size();
+        // A merged header can have fewer cells than the rows containing the data.
+        int numCols = tableData.stream().mapToInt(List::size).max().orElse(0);
 
         // Header row
         md.append(formatMarkdownTableRow(tableData.get(0), numCols));

@@ -17,9 +17,13 @@ package io.agentscope.extensions.jdbc.dialect.vendor;
 
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
 import java.io.InputStream;
+import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
 import java.util.Locale;
 
@@ -51,8 +55,8 @@ public class SqliteDialect extends AbstractJdbcDialect {
                         + "  updated_at     INTEGER NOT NULL,"
                         + "  PRIMARY KEY (namespace_path, item_key)"
                         + ")",
-                // SQLite cannot express a secondary index inside CREATE TABLE; without it,
-                // the LIKE prefix search degrades to a full table scan.
+                // SQLite defines secondary indexes separately. The primary key also supports
+                // namespace lookups and binary key ranges with the default collation.
                 "CREATE INDEX IF NOT EXISTS "
                         + storeTableName()
                         + "_namespace_idx ON "
@@ -75,6 +79,67 @@ public class SqliteDialect extends AbstractJdbcDialect {
                 key,
                 json,
                 timestamp);
+    }
+
+    /**
+     * Lists keys under a prefix without a connection. SQLite's {@code LIKE} folds ASCII case and
+     * no collation changes that, so the prefix is compared as bytes; the connection-aware overload
+     * uses the {@code BINARY} key range on UTF-8 databases when a safe upper bound exists.
+     */
+    @Override
+    public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
+        return listKeysSql(namespacePath, keyPrefix == null ? "" : keyPrefix, null, limit, offset);
+    }
+
+    /**
+     * Lists keys under a prefix on {@code connection}. Uses the {@code BINARY} key range on UTF-8
+     * databases when the prefix has a safe upper bound, and otherwise keeps the byte comparison
+     * fallback so literal prefix semantics are preserved.
+     */
+    @Override
+    public BoundSql storeListKeys(
+            Connection connection, String namespacePath, String keyPrefix, int limit, int offset) {
+        String prefix = keyPrefix == null ? "" : keyPrefix;
+        String upper = KeyPrefixes.upperBound(prefix);
+        return upper != null && isUtf8(connection)
+                ? listKeysSql(namespacePath, prefix, upper, limit, offset)
+                : storeListKeys(namespacePath, keyPrefix, limit, offset);
+    }
+
+    private BoundSql listKeysSql(
+            String namespace, String prefix, String upper, int limit, int offset) {
+        String select = "SELECT item_key FROM " + storeTableName() + " WHERE namespace_path = ?";
+        String page = " ORDER BY item_key LIMIT ? OFFSET ?";
+        if (prefix.isEmpty()) {
+            return new BoundSql(select + page, namespace, limit, offset);
+        }
+        if (upper != null) {
+            return new BoundSql(
+                    select
+                            + " AND item_key COLLATE BINARY >= ? AND item_key COLLATE BINARY < ?"
+                            + page,
+                    namespace,
+                    prefix,
+                    upper,
+                    limit,
+                    offset);
+        }
+        // SQLite LIKE folds ASCII case; the fallback compares bytes instead.
+        return new BoundSql(
+                select + " AND instr(CAST(item_key AS BLOB), CAST(? AS BLOB)) = 1" + page,
+                namespace,
+                prefix,
+                limit,
+                offset);
+    }
+
+    private static boolean isUtf8(Connection connection) {
+        try (Statement statement = connection.createStatement();
+                ResultSet row = statement.executeQuery("PRAGMA encoding")) {
+            return row.next() && "UTF-8".equals(row.getString(1));
+        } catch (SQLException e) {
+            return false;
+        }
     }
 
     // ------------------------------------------------------------------

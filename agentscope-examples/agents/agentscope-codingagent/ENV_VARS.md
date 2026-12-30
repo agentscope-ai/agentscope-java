@@ -39,6 +39,7 @@ All environment variables consumed by `agentscope-codingagent`.
 | Variable                    | Description                                                          | Example                                |
 |-----------------------------|----------------------------------------------------------------------|----------------------------------------|
 | `TAVILY_API_KEY`            | Tavily Search API key — enables the `web_search` tool                | `tvly-...`                             |
+| `CODING_MOLI_PATH`          | Absolute path to Moli for host-side `fetch_url` rendering. Leave unset or empty for plain HTTP. | `/usr/local/bin/moli` |
 
 ## Storage
 
