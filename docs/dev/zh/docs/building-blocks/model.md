@@ -645,6 +645,37 @@ class TicketRouting {
 
 适配 Jev 或 OpenAI Decisions 等客户端时，将选项和可选描述转换成对应的问题格式。指令为 `null` 或空白时使用问题名。SDK 类型和提供商特有的限制都留在扩展模块中。用 `new ClassifierResponse(request, answers)` 按问题名匹配答案，每个问题必须有一个兼容的答案，或用 `RefusalAnswer` 明确表示拒答，不依赖返回顺序。保留提供商返回的置信度和概率分布；两者都缺失时使用 `new ChoiceAnswer(choice)`。扩展模块可以为边界框或自定义评分量表等提供商特有的格式定义配套的问答类型。
 
+### 二分类、评分与图片输入
+
+处理包裹破损工单时，可以在一次请求中判断物品是否损坏，并评估破损程度。`BinaryAnswer.probability()` 表示条件为真的概率。`ScoreAnswer` 允许小数，例如三级量表的评分范围是 0 到 2。需要逐级说明评分标准时，可以用 `new ScoreQuestion.Level(label, description)` 代替单独的标签。
+
+`ScoreAnswer.legend()` 以从零开始的等级索引为键（`0` 对应 `ScoreQuestion` 的第一个等级），值为提供商返回的原始图例文本，可以是纯标签，也可以是 `label: description` 这类带说明的形式。Core 原样保留这些文本，检查标签非空白、索引非负，并通过 `ScoreQuestion.accepts()` 分别检查非空的 `legend` 和 `probabilities` 的索引覆盖范围（`ScoreAnswer` 在两个 Map 均非空时要求 key 集合一致）。适配器需要核对提供商返回的图例与请求量表语义一致，并执行提供商特定的概率总和与评分期望值校验。
+
+```java
+var input = new ClassifierRequest.Content(List.of(
+        TextBlock.builder().text("The box arrived open.").build(),
+        DataBlock.builder().source(new URLSource("https://example.com/parcel.jpg")).build()));
+var request = new ClassifierRequest(input, Map.of(
+        "broken", new BinaryQuestion("Is the item broken?",
+                new BinaryCriteria("Visible break", "Intact item")),
+        "damage", ScoreQuestion.ofLabels("Rate the damage", List.of("none", "minor", "major"))));
+```
+
+`TextBlock`、`DataBlock`、`Base64Source` 和 `URLSource` 均位于 `io.agentscope.core.message` 包。图片来源可以是 MIME 类型为裸 `image/<subtype>`（不含参数或通配符）的 `Base64Source`，或不含用户信息的 HTTP(S) `URLSource`。具体格式以提供商支持范围为准。`Content` 是密封接口 `ClassifierRequest.Input` 的新增变体；在 Java 21 及以上版本重新编译时，未写 `default` 分支的穷尽式 `switch` 需要补充分支。
+
+### 在适配器中返回用量
+
+```java
+var response = ClassifierResponse.builder(request, Map.of(
+        "broken", new BinaryAnswer(0.85), "damage", new ScoreAnswer(1.5)))
+        .model("parcel-classifier")
+        .usage(ClassifierUsage.of(120L, null, Duration.ofMillis(45)))
+        .metadata(Map.of("requestId", "abc"))
+        .build();
+```
+
+示例中提供商未报告输出 token 数，`null` 表示未知，不等于零。`ClassifierUsage` 按值比较，`ClassifierResponse` 仍按对象身份比较：即使两次调用的结果完全相同，放入 `HashSet` 后仍是两个元素。metadata 中的 `Map` 及嵌套 `Map`/`List` 会递归快照为不可修改容器并保留显式 `null` 值；其他可变对象仍按引用保留，调用方之后不要修改。
+
 ## 前端集成
 
 ### 什么是 ModelCard
