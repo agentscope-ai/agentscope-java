@@ -122,6 +122,36 @@ class OpenAIDataBlockConverterTest {
     }
 
     @Test
+    @DisplayName("Both formatters preserve DataBlock images and videos with mixed-case MIME types")
+    void testMixedCaseMediaTypes() {
+        Base64Source image =
+                Base64Source.builder().data("iVBORw0KGgo=").mediaType("Image/PNG").build();
+        String url = "https://example.com/Clip?id=AbC";
+        URLSource video = URLSource.builder().url(url).mimeType("ViDeO/MP4").build();
+        URLSource pdf = URLSource.builder().url(url).mimeType("Application/PDF").build();
+        List<ContentBlock> blocks =
+                List.of(
+                        DataBlock.builder().source(image).build(),
+                        DataBlock.builder().source(video).build(),
+                        DataBlock.builder().source(pdf).build());
+        Msg msg = Msg.builder().name("Alice").role(MsgRole.USER).content(blocks).build();
+
+        for (OpenAIChatFormatter formatter :
+                List.of(new OpenAIChatFormatter(), new OpenAIMultiAgentFormatter())) {
+            @SuppressWarnings("unchecked")
+            List<OpenAIContentPart> parts =
+                    (List<OpenAIContentPart>) formatter.format(List.of(msg)).get(0).getContent();
+            List<OpenAIContentPart> media =
+                    parts.stream().filter(part -> part.getText() == null).toList();
+            assertEquals(2, media.size(), formatter.getClass().getSimpleName());
+            assertEquals("data:Image/PNG;base64,iVBORw0KGgo=", media.get(0).getImageUrl().getUrl());
+            assertEquals(url, media.get(1).getVideoUrl().getUrl());
+            String fallback = "[Media - unsupported MIME type: Application/PDF]";
+            assertTrue(parts.get(parts.size() - 1).getText().contains(fallback));
+        }
+    }
+
+    @Test
     @DisplayName("DataBlock with base64 audio should produce inputAudio content part")
     void testDataBlockBase64Audio() {
         Base64Source source =

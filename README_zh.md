@@ -116,7 +116,7 @@ AgentScope Java 2.0 是面向企业级、分布式、生产环境的智能体框
 </dependency>
 ```
 
-其他可选：`agentscope-extensions-model-openai`、`agentscope-extensions-model-anthropic`、`agentscope-extensions-model-gemini`、`agentscope-extensions-model-ollama`。详见[模型文档](https://java.agentscope.io/dev/zh/docs/building-blocks/model.html)。
+其他可选：[`agentscope-extensions-model-openai`](docs/dev/zh/integration/model/openai.md)、`agentscope-extensions-model-anthropic`、`agentscope-extensions-model-gemini`、`agentscope-extensions-model-ollama`。详见[模型文档](https://java.agentscope.io/dev/zh/docs/building-blocks/model.html)。
 
 在开发版中使用[火山引擎 Ark（豆包）](docs/dev/zh/integration/model/volcengine.md)时，引入 OpenAI 模型扩展，设置 `VOLCENGINE_API_KEY`，再通过 `volcengine:<model>` 解析模型。
 

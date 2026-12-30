@@ -46,6 +46,10 @@ AgentScope Core includes Reactor Netty as its default HTTP transport. OpenAI use
 
 Use `OpenAIChatModel.httpTransportDefaults()` as a starting point for `.httpTransportConfig(...)`. A zero PING interval disables PING. For `.proxy(...)`, HTTP proxies must support CONNECT tunnels. An explicitly supplied `.httpTransport(...)` takes precedence, and application-wide factory overrides apply when the builder uses the default.
 
+## Images and videos in DataBlock
+
+Both `OpenAIChatFormatter` and `OpenAIMultiAgentFormatter` match the `image/` and `video/` prefixes case-insensitively. For example, a `URLSource` with `.mimeType("ViDeO/MP4")` produces a `video_url` part with the original URL, even if the URL has no file extension. A `Base64Source` with `.mediaType("Image/PNG")` produces an `image_url` part whose data URI retains `Image/PNG`.
+
 ## Tool parameter schemas
 
 Before tools are sent, `OpenAIChatFormatter` checks each tool's parameter schema: when it contains `$defs` / `definitions` blocks, resolvable local `$ref` references are inlined and the definition blocks are removed, because many OpenAI-compatible endpoints reject schemas that contain references. Schemas without definition blocks are sent unchanged. Schemas generated from Java classes (for example by Jackson or victools) commonly use `$defs`, so no manual preprocessing is needed.

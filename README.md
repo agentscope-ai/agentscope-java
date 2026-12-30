@@ -116,7 +116,7 @@ Model providers are shipped as separate extension modules in 2.0. Add the one yo
 </dependency>
 ```
 
-Other options: `agentscope-extensions-model-openai`, `agentscope-extensions-model-anthropic`, `agentscope-extensions-model-gemini`, `agentscope-extensions-model-ollama`. See the [Model docs](https://java.agentscope.io/dev/en/docs/building-blocks/model.html) for details.
+Other options: [`agentscope-extensions-model-openai`](docs/dev/en/integration/model/openai.md), `agentscope-extensions-model-anthropic`, `agentscope-extensions-model-gemini`, `agentscope-extensions-model-ollama`. See the [Model docs](https://java.agentscope.io/dev/en/docs/building-blocks/model.html) for details.
 
 To use [Volcengine Ark (Doubao)](docs/dev/en/integration/model/volcengine.md) in development builds, add the OpenAI model extension, set `VOLCENGINE_API_KEY`, and resolve `volcengine:<model>`.
 

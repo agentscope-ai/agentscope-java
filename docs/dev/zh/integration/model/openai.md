@@ -46,6 +46,10 @@ AgentScope Core 自带 Reactor Netty 作为默认 HTTP 传输。OpenAI 通过它
 
 可从 `OpenAIChatModel.httpTransportDefaults()` 开始定制 `.httpTransportConfig(...)`。PING 间隔设为零可关闭 PING。通过 `.proxy(...)` 配置 HTTP 代理时，代理需支持 CONNECT 隧道。显式传入的 `.httpTransport(...)` 优先，应用级工厂覆盖在 builder 使用默认传输时生效。
 
+## DataBlock 中的图片和视频
+
+`OpenAIChatFormatter` 和 `OpenAIMultiAgentFormatter` 匹配 `image/` 和 `video/` 前缀时都忽略大小写。例如，为 `URLSource` 设置 `.mimeType("ViDeO/MP4")` 后，即使 URL 没有文件扩展名，格式化器也会在 `video_url` 中保留原始 URL。为 `Base64Source` 设置 `.mediaType("Image/PNG")` 后，生成的 `image_url` 中的 data URI 会保留 `Image/PNG`。
+
 ## 工具参数 Schema
 
 发送工具前，`OpenAIChatFormatter` 会检查每个工具的参数 schema：当其中含有 `$defs` / `definitions` 定义块时，把可解析的本地 `$ref` 引用内联展开并移除定义块——许多 OpenAI 兼容端点不接受带引用的 schema。不含定义块的 schema 原样发送。从 Java 类生成的 schema（如 Jackson、victools）普遍使用 `$defs`，因此无需手工预处理。
