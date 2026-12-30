@@ -326,7 +326,9 @@ public class MemoryConsolidator {
             if (chunk.getMetadata() != null && !chunk.getMetadata().isEmpty()) {
                 metadata.putAll(chunk.getMetadata());
             }
-            sawIncomplete |= "incomplete".equalsIgnoreCase(chunk.getFinishReason());
+            sawIncomplete |=
+                    "incomplete".equalsIgnoreCase(chunk.getFinishReason())
+                            || "content_filter".equalsIgnoreCase(chunk.getFinishReason());
             outputLimited |=
                     FinishReasons.indicatesOutputLimit(chunk.getFinishReason(), metadata)
                             || FinishReasons.indicatesOutputLimit(

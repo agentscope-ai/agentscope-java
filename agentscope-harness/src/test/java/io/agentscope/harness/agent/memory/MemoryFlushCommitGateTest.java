@@ -111,6 +111,8 @@ class MemoryFlushCommitGateTest {
                         "incomplete without metadata then stop",
                         Flux.just(chunk("- partial", "INCOMPLETE"), chunk(" tail", "stop"))),
                 Arguments.of(
+                        "direct content_filter", Flux.just(chunk("- partial", "content_filter"))),
+                Arguments.of(
                         "content filter incomplete",
                         Flux.just(
                                 ChatResponse.builder()
