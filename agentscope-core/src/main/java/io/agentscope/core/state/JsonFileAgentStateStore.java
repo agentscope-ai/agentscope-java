@@ -149,7 +149,10 @@ public class JsonFileAgentStateStore implements AgentStateStore {
         ReentrantLock lock = lockFor(sessionDir);
         lock.lock();
         try {
-            ensureDirectoryExists(file.getParent());
+            // An initial empty list skips appendToList but still needs a hash file.
+            if (values.isEmpty()) {
+                ensureDirectoryExists(file.getParent());
+            }
             String storedHash = readHashFile(hashFile);
             long existingCount = countLines(file);
             boolean needsFullRewrite =
@@ -201,6 +204,9 @@ public class JsonFileAgentStateStore implements AgentStateStore {
             lines.append(JsonUtils.getJsonCodec().toJson(item)).append(System.lineSeparator());
         }
         ByteBuffer bytes = utf8ReplacingEncoder().encode(CharBuffer.wrap(lines));
+
+        // A failed first save must not leave an empty session directory.
+        ensureDirectoryExists(file.getParent());
         try (FileChannel channel =
                 FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
             long originalSize = channel.size();
