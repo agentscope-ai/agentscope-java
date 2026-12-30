@@ -241,6 +241,38 @@ class PermissionEngineTest {
                             })
                     .verifyComplete();
         }
+
+        @Test
+        @DisplayName("EXPLORE denies non-read-only tools even when an ask rule matches")
+        void exploreDeniesWriteEvenWithAskRule() {
+            FakePermissionTool tool = new FakePermissionTool("writer", /* readOnly */ false);
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.EXPLORE));
+            engine.addRule(askAll("writer"));
+
+            StepVerifier.create(engine.checkPermission(tool, Map.of()))
+                    .assertNext(
+                            decision -> {
+                                assertEquals(PermissionBehavior.DENY, decision.getBehavior());
+                                assertTrue(decision.getMessage().contains("explore"));
+                            })
+                    .verifyComplete();
+        }
+
+        @Test
+        @DisplayName("EXPLORE read-only ALLOW still honours explicit ask rules")
+        void exploreReadOnlyRespectsAskRule() {
+            FakePermissionTool tool = new FakePermissionTool("reader", /* readOnly */ true);
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.EXPLORE));
+            engine.addRule(askAll("reader"));
+
+            StepVerifier.create(engine.checkPermission(tool, Map.of()))
+                    .assertNext(
+                            decision -> {
+                                assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+                                assertNotNull(decision.getSuggestedRules());
+                            })
+                    .verifyComplete();
+        }
     }
 
     @Nested
@@ -277,6 +309,42 @@ class PermissionEngineTest {
                             decision -> {
                                 assertEquals(PermissionBehavior.DENY, decision.getBehavior());
                                 assertEquals("tool blocked", decision.getMessage());
+                            })
+                    .verifyComplete();
+        }
+
+        @Test
+        @DisplayName("Tool DENY beats matching ask rules")
+        void toolDenyBeatsAskRule() {
+            FakePermissionTool tool =
+                    new FakePermissionTool("custom", false)
+                            .withPermissionDecision(PermissionDecision.deny("tool blocked"));
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.DEFAULT));
+            engine.addRule(askAll("custom"));
+
+            StepVerifier.create(engine.checkPermission(tool, Map.of()))
+                    .assertNext(
+                            decision -> {
+                                assertEquals(PermissionBehavior.DENY, decision.getBehavior());
+                                assertEquals("tool blocked", decision.getMessage());
+                            })
+                    .verifyComplete();
+        }
+
+        @Test
+        @DisplayName("Explicit ask rule still overrides tool ALLOW")
+        void askRuleOverridesToolAllow() {
+            FakePermissionTool tool =
+                    new FakePermissionTool("custom", false)
+                            .withPermissionDecision(PermissionDecision.allow("tool says yes"));
+            PermissionEngine engine = new PermissionEngine(contextWithMode(PermissionMode.DEFAULT));
+            engine.addRule(askAll("custom"));
+
+            StepVerifier.create(engine.checkPermission(tool, Map.of()))
+                    .assertNext(
+                            decision -> {
+                                assertEquals(PermissionBehavior.ASK, decision.getBehavior());
+                                assertNotNull(decision.getSuggestedRules());
                             })
                     .verifyComplete();
         }

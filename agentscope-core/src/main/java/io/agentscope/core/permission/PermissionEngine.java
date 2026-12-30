@@ -32,9 +32,13 @@ import reactor.core.publisher.Mono;
  *
  * <ol>
  *   <li>Tool-level deny rules (highest priority).
+ *   <li>Bypass-immune tool-specific {@link PermissionBehavior#DENY} checks: {@link
+ *       PermissionMode#EXPLORE} non-read-only denials and {@link PermissionBehavior#DENY} returned
+ *       by {@link ToolBase#checkPermissions}.
  *   <li>Tool-level ask rules.
- *   <li>Tool-specific checks (bypass-immune): EXPLORE/ACCEPT_EDITS read-only handling, dangerous
- *       path checks, plus whatever the tool's own {@link ToolBase#checkPermissions} returns.
+ *   <li>Remaining tool-specific checks (bypass-immune): EXPLORE/ACCEPT_EDITS read-only ALLOW,
+ *       dangerous path checks, plus any non-DENY decision returned by {@link
+ *       ToolBase#checkPermissions}.
  *   <li>Tool-level allow rules.
  *   <li>{@link PermissionMode#BYPASS} fallback.
  *   <li>Default ASK (converted to DENY under {@link PermissionMode#DONT_ASK}).
@@ -149,19 +153,25 @@ public final class PermissionEngine {
             return Mono.just(denyDecision);
         }
 
-        // 2. Ask rules
-        PermissionDecision askDecision = checkAskRules(tool, input);
-        if (askDecision != null) {
-            return Mono.just(askDecision.withSuggestedRules(tool.generateSuggestions(input)));
-        }
-
-        // 3. Tool-specific check (bypass-immune)
+        // 2. Bypass-immune tool-specific DENY runs before ask rules so hard denials (e.g.
+        //    EXPLORE mode or tool.checkPermissions() DENY) cannot be downgraded to ASK.
         return toolCheckPermissions(tool, input)
                 .flatMap(
                         toolDecision -> {
                             if (toolDecision.getBehavior() == PermissionBehavior.DENY) {
                                 return Mono.just(toolDecision);
                             }
+
+                            // 3. Ask rules (evaluated before tool/mode ALLOW and allow rules)
+                            PermissionDecision askDecision = checkAskRules(tool, input);
+                            if (askDecision != null) {
+                                return Mono.just(
+                                        askDecision.withSuggestedRules(
+                                                tool.generateSuggestions(input)));
+                            }
+
+                            // 4. Remaining tool-specific decisions (ALLOW / bypass-immune safety
+                            // ASK)
                             if (toolDecision.getBehavior() == PermissionBehavior.ALLOW) {
                                 return Mono.just(toolDecision);
                             }
@@ -177,18 +187,27 @@ public final class PermissionEngine {
                             }
                             return continueAfterToolCheck(tool, input);
                         })
-                .switchIfEmpty(Mono.defer(() -> continueAfterToolCheck(tool, input)));
+                .switchIfEmpty(Mono.defer(() -> resolveAskOrContinue(tool, input)));
+    }
+
+    private Mono<PermissionDecision> resolveAskOrContinue(
+            ToolBase tool, Map<String, Object> input) {
+        PermissionDecision askDecision = checkAskRules(tool, input);
+        if (askDecision != null) {
+            return Mono.just(askDecision.withSuggestedRules(tool.generateSuggestions(input)));
+        }
+        return continueAfterToolCheck(tool, input);
     }
 
     private Mono<PermissionDecision> continueAfterToolCheck(
             ToolBase tool, Map<String, Object> input) {
-        // 4. Allow rules
+        // 5. Allow rules
         PermissionDecision allowDecision = checkAllowRules(tool, input);
         if (allowDecision != null) {
             return Mono.just(allowDecision);
         }
 
-        // 5. BYPASS fallback
+        // 6. BYPASS fallback
         if (context.getMode() == PermissionMode.BYPASS) {
             return Mono.just(
                     PermissionDecision.builder()
@@ -198,7 +217,7 @@ public final class PermissionEngine {
                             .build());
         }
 
-        // 6. Default (ASK, or DENY under DONT_ASK)
+        // 7. Default (ASK, or DENY under DONT_ASK)
         return Mono.just(
                 defaultDecisionAsk(tool.getName())
                         .withSuggestedRules(tool.generateSuggestions(input)));
