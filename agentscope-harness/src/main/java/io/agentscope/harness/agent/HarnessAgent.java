@@ -83,7 +83,6 @@ import io.agentscope.harness.agent.filesystem.sandbox.SandboxBackedFilesystem;
 import io.agentscope.harness.agent.filesystem.spec.LocalFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.spec.RemoteFilesystemSpec;
 import io.agentscope.harness.agent.filesystem.spec.SandboxFilesystemSpec;
-import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
 import io.agentscope.harness.agent.gateway.HarnessGateway;
 import io.agentscope.harness.agent.gateway.SubagentGatewayBridge;
 import io.agentscope.harness.agent.gateway.channel.Channel;
@@ -3366,7 +3365,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 agentToolkit.registerTool(new ThreadHistoryTool(effectiveThreadJournalStore));
             }
             WorkspacePathNormalizer pathNormalizer;
-            if (filesystem instanceof OverlayFilesystem ov
+            // Capability checks look through delegate-style wrappers so a user-supplied
+            // delegating filesystem keeps the shell capability of what it wraps (#3671).
+            AbstractFilesystem effectiveFilesystem =
+                    io.agentscope.harness.agent.filesystem.util.FilesystemUtils.unwrap(filesystem);
+            if (effectiveFilesystem instanceof OverlayFilesystem ov
                     && ov.getUpper() instanceof LocalFilesystemWithShell) {
                 // Local overlay mode. ShellAwareOverlay is instanceof AbstractSandboxFilesystem,
                 // so this branch must come before the sandbox check below to avoid using the
@@ -3378,7 +3381,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 pathNormalizer =
                         WorkspacePathNormalizer.of(
                                 resolvedWorkspace.toAbsolutePath().toString(), nsFactory);
-            } else if (filesystem instanceof AbstractSandboxFilesystem) {
+            } else if (effectiveFilesystem instanceof AbstractSandboxFilesystem) {
                 pathNormalizer =
                         WorkspacePathNormalizer.forSandbox(
                                 defaultSandboxContext != null
@@ -3403,8 +3406,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                                 filesystem, pathNormalizer, artifactDeliveryTarget));
             }
             if (!disableShellTool
-                    && FilesystemUtils.primaryBackend(filesystem)
-                            instanceof AbstractSandboxFilesystem sandbox) {
+                    && effectiveFilesystem instanceof AbstractSandboxFilesystem sandbox) {
                 agentToolkit.registerTool(new ShellExecuteTool(sandbox, activeTruncateArgs));
             }
             if (!disableWebTools) {
@@ -3664,7 +3666,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
     /** Shell mode the skill runtime advertises for the backend that serves the workspace. */
     static ShellPathPolicy skillShellPolicy(
             AbstractFilesystem filesystem, SandboxContext sandboxContext, Path workspace) {
-        AbstractFilesystem backend = FilesystemUtils.primaryBackend(filesystem);
+        AbstractFilesystem backend =
+                io.agentscope.harness.agent.filesystem.util.FilesystemUtils.unwrap(filesystem);
         if (runsOnHostShell(backend)) {
             return ShellPathPolicy.localWithShell(workspace);
         }
@@ -3683,7 +3686,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
      * {@link AbstractSandboxFilesystem}, so it must not be routed as a sandbox.
      */
     private static boolean runsOnHostShell(AbstractFilesystem filesystem) {
-        AbstractFilesystem backend = FilesystemUtils.primaryBackend(filesystem);
+        AbstractFilesystem backend =
+                io.agentscope.harness.agent.filesystem.util.FilesystemUtils.unwrap(filesystem);
         return backend instanceof LocalFilesystemWithShell
                 || (backend instanceof OverlayFilesystem overlay
                         && overlay.getUpper() instanceof LocalFilesystemWithShell);
