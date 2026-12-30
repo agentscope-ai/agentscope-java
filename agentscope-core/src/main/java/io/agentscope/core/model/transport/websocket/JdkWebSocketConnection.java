@@ -39,6 +39,9 @@ public class JdkWebSocketConnection<T> implements WebSocketConnection<T> {
 
     private static final Logger log = LoggerFactory.getLogger(JdkWebSocketConnection.class);
 
+    // Keep small scratch buffers between messages without pinning a large frame per connection.
+    private static final int MAX_REUSED_BINARY_BUFFER_BYTES = 64 * 1024;
+
     private final String url;
     private final Class<T> messageType;
     private volatile WebSocket webSocket;
@@ -81,25 +84,35 @@ public class JdkWebSocketConnection<T> implements WebSocketConnection<T> {
                 @Override
                 public CompletionStage<?> onBinary(
                         WebSocket webSocket, ByteBuffer data, boolean last) {
-                    if (binaryBuffer == null) {
-                        binaryBuffer = ByteBuffer.allocate(data.remaining());
-                    }
-                    // Expand buffer if needed
-                    if (binaryBuffer.remaining() < data.remaining()) {
-                        ByteBuffer newBuffer =
-                                ByteBuffer.allocate(binaryBuffer.position() + data.remaining());
-                        binaryBuffer.flip();
-                        newBuffer.put(binaryBuffer);
-                        binaryBuffer = newBuffer;
-                    }
-                    binaryBuffer.put(data);
-
+                    int buffered = binaryBuffer == null ? 0 : binaryBuffer.position();
+                    int required = Math.addExact(buffered, data.remaining());
                     if (last) {
-                        binaryBuffer.flip();
-                        byte[] bytes = new byte[binaryBuffer.remaining()];
-                        binaryBuffer.get(bytes);
-                        binaryBuffer = null;
-                        emitMessage(bytes);
+                        // The subscriber owns this array, including for a single-fragment message.
+                        byte[] message = new byte[required];
+                        if (binaryBuffer != null) {
+                            binaryBuffer.flip().get(message, 0, buffered);
+                            if (binaryBuffer.capacity() <= MAX_REUSED_BINARY_BUFFER_BYTES) {
+                                binaryBuffer.clear();
+                            } else {
+                                binaryBuffer = null;
+                            }
+                        }
+                        data.get(message, buffered, data.remaining());
+                        emitMessage(message);
+                    } else {
+                        if (binaryBuffer == null) {
+                            binaryBuffer = ByteBuffer.allocate(required);
+                        } else if (required > binaryBuffer.capacity()) {
+                            long doubled = 2L * binaryBuffer.capacity();
+                            int capacity =
+                                    doubled > Integer.MAX_VALUE
+                                            ? required
+                                            : Math.max(required, (int) doubled);
+                            ByteBuffer grown = ByteBuffer.allocate(capacity);
+                            grown.put(binaryBuffer.flip());
+                            binaryBuffer = grown;
+                        }
+                        binaryBuffer.put(data);
                     }
                     webSocket.request(1);
                     return CompletableFuture.completedFuture(null);
@@ -109,6 +122,7 @@ public class JdkWebSocketConnection<T> implements WebSocketConnection<T> {
                 public CompletionStage<?> onClose(
                         WebSocket webSocket, int statusCode, String reason) {
                     log.info("WebSocket closed: {} [code={}, reason={}]", url, statusCode, reason);
+                    binaryBuffer = null;
                     closed.set(true);
                     closeInfo = new CloseInfo(statusCode, reason);
                     messageSink.tryEmitComplete();
@@ -118,6 +132,7 @@ public class JdkWebSocketConnection<T> implements WebSocketConnection<T> {
                 @Override
                 public void onError(WebSocket webSocket, Throwable error) {
                     log.error("WebSocket error: {}", url, error);
+                    binaryBuffer = null;
                     closed.set(true);
                     closeInfo = new CloseInfo(CloseInfo.ABNORMAL_CLOSURE, error.getMessage());
                     messageSink.tryEmitError(

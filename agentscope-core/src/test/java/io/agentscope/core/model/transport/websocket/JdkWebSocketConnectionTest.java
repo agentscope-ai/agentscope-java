@@ -233,6 +233,32 @@ class JdkWebSocketConnectionTest {
         }
 
         @Test
+        void fragmentedMessagesOwnTheirBytesAcrossBufferReuse() {
+            WebSocket.Listener listener = binaryConnection.getListener();
+            List<byte[]> received = new ArrayList<>();
+            binaryConnection.receive().subscribe(received::add);
+
+            byte[] expected = new byte[257];
+            ByteBuffer fragment = ByteBuffer.allocateDirect(3);
+            for (int i = 0; i < expected.length; i++) {
+                expected[i] = (byte) i;
+                fragment.clear().put((byte) 0).put(expected[i]).flip().position(1);
+                listener.onBinary(mockWebSocket, fragment.asReadOnlyBuffer(), false);
+            }
+            assertTrue(received.isEmpty());
+            listener.onBinary(mockWebSocket, ByteBuffer.allocate(0), true);
+            listener.onBinary(mockWebSocket, ByteBuffer.wrap(new byte[] {42}), false);
+            listener.onBinary(mockWebSocket, ByteBuffer.wrap(new byte[] {43}), true);
+            listener.onBinary(mockWebSocket, ByteBuffer.allocate(0), true);
+
+            assertEquals(3, received.size());
+            assertArrayEquals(expected, received.get(0));
+            assertArrayEquals(new byte[] {42, 43}, received.get(1));
+            assertArrayEquals(new byte[0], received.get(2));
+            verify(mockWebSocket, times(expected.length + 4)).request(1);
+        }
+
+        @Test
         @DisplayName("Should handle onClose")
         void shouldHandleOnClose() {
             textConnection.setWebSocket(mockWebSocket);
