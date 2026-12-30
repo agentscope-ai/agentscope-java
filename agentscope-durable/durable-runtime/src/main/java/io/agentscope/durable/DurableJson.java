@@ -114,8 +114,8 @@ public final class DurableJson {
         }
     }
 
-    /** Native manual interaction IDs follow the JSON Schema string length in Unicode code points. */
-    static String providerCallId(String value) {
+    /** Provider tool call IDs follow the JSON Schema string length in Unicode code points. */
+    public static String providerCallId(String value) {
         if (value == null
                 || value.isBlank()
                 || value.codePointCount(0, value.length()) > MAX_TEXT_LENGTH)

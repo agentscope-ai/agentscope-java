@@ -38,7 +38,7 @@ public record NativeToolReconciliation(
             throw new IllegalArgumentException("Verified tool results are required");
         var ids = new HashSet<String>();
         for (var result : outcomes)
-            if (!ids.add(DurableJson.text(result.getId(), "callId"))
+            if (!ids.add(DurableJson.providerCallId(result.getId()))
                     || result.isSuspended()
                     || result.hasUnknownOutcome()
                     || result.getState() == ToolResultState.RUNNING)

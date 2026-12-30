@@ -76,16 +76,17 @@ class SessionStreamEventTest {
 
     @Test
     void toolArgumentDeltasUseTheToolCallAsTheirStablePreviewId() {
+        String callId = "😀".repeat(256);
         var event =
                 live(
                         "tool.arguments.delta",
-                        Map.of("toolCallId", "call-1", "name", "search", "text", "{\"q\""));
+                        Map.of("toolCallId", callId, "name", "search", "text", "{\"q\""));
 
         var delta =
                 assertInstanceOf(
                         SessionStreamEvent.EventDelta.class, SessionStreamEvent.from(event));
 
-        assertEquals("call-1", delta.eventId());
+        assertEquals(callId, delta.eventId());
         assertEquals(EventDeltaType.TOOL_ARGUMENTS, delta.deltaType());
     }
 

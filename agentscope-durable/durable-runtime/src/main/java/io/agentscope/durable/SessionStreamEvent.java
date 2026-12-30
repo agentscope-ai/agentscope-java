@@ -66,8 +66,12 @@ public sealed interface SessionStreamEvent
             JsonNode data)
             implements SessionStreamEvent {
         public EventDelta {
-            DurableJson.text(eventId, "delta eventId");
-            Objects.requireNonNull(deltaType);
+            // Tool deltas identify the original provider call; message deltas identify a message.
+            switch (deltaType) {
+                case TOOL_ARGUMENTS, TOOL_OUTPUT, TOOL_PROGRESS ->
+                        DurableJson.providerCallId(eventId);
+                case MESSAGE, THINKING -> DurableJson.text(eventId, "delta eventId");
+            }
             if (blockId != null) DurableJson.text(blockId, "blockId");
             DurableJson.text(threadId, "threadId");
             DurableJson.text(turnId, "turnId");

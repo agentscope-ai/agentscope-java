@@ -24,7 +24,8 @@ but operation scope, state conditions, identities, idempotency, events and error
 - The Java backend accepts nonblank namespace, sessionId, threadId and requestId values up to
   256 UTF-16 code units. A supplementary character takes two units. For example, 128 emoji
   fit exactly. Appending one ASCII character exceeds the Java limit even though JSON Schema's
-  `maxLength` counts Unicode code points.
+  `maxLength` counts Unicode code points. Provider tool `callId` and `parentCallId` instead
+  follow the schema: up to 256 Unicode code points, including supplementary characters.
 - Session idle is derived from queue/Turn state. QUEUED/RUNNING/WAITING/PAUSING/PAUSED/CANCELLING are nonterminal;
   SUCCEEDED/FAILED/CANCELLED/CONVERTED are terminal. TurnView.output is public JSON; AgentScope returns Message.
 - DurableRuntime is Java's sole assembly, business-operation and lifecycle entry. It creates, gets

@@ -607,7 +607,9 @@ public final class DurableTypes {
             DurableJson.text(key, "wait key");
             if (deadline < 0) throw new IllegalArgumentException("Negative deadline");
             targets = targets == null ? List.of() : List.copyOf(targets);
-            targets.forEach(target -> DurableJson.text(target, "wait target"));
+            if (NATIVE_TOOL_RECONCILIATION.equals(key))
+                targets.forEach(DurableJson::providerCallId);
+            else targets.forEach(target -> DurableJson.text(target, "wait target"));
         }
     }
 
@@ -691,13 +693,13 @@ public final class DurableTypes {
 
         public ToolCall {
             if (parentCallId != null) {
-                DurableJson.text(parentCallId, "parent call ID");
+                DurableJson.providerCallId(parentCallId);
                 if (parentCallId.equals(callId))
                     throw new IllegalArgumentException("A tool cannot own itself");
             }
             if (binding != null && !binding.matches("[a-f0-9]{64}"))
                 throw new IllegalArgumentException("Invalid tool binding digest");
-            DurableJson.text(callId, "callId");
+            DurableJson.providerCallId(callId);
             DurableJson.text(executor, "executor");
             DurableJson.text(name, "tool name");
             arguments = DurableJson.copy(arguments);
@@ -1203,7 +1205,7 @@ public final class DurableTypes {
     public record PhaseChanges(Map<String, ToolPhase> tools, List<ThreadState.Write> state) {
         public PhaseChanges {
             tools = Map.copyOf(tools);
-            tools.keySet().forEach(id -> DurableJson.text(id, "call ID"));
+            tools.keySet().forEach(DurableJson::providerCallId);
             state = List.copyOf(state);
             if (state.stream().map(ThreadState.Write::name).distinct().count() != state.size())
                 throw new IllegalArgumentException("Duplicate state write");

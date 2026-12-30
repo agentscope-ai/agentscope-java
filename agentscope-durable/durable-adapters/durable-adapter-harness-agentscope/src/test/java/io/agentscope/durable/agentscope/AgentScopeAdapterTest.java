@@ -3156,7 +3156,8 @@ class AgentScopeAdapterTest {
     @Test
     void timedOutToolCommitsChildIntentAndConsumesItsResultAcrossOwners()
             throws InterruptedException {
-        var model = new ScriptedModel(true);
+        String parentCallId = "😀".repeat(256);
+        var model = new ScriptedModel(true, Map.of("value", 7), parentCallId);
         var schema =
                 ToolSchema.builder()
                         .name("job")
@@ -3223,6 +3224,7 @@ class AgentScopeAdapterTest {
 
                     public ExecutionResult startExecution(ExecutionRequest request) {
                         lookup.verify(request);
+                        assertEquals(parentCallId, request.call().parentCallId());
                         assertEquals("R42", request.call().arguments().required("order").asText());
                         starts.incrementAndGet();
                         return new ExecutionResult(
@@ -3264,7 +3266,7 @@ class AgentScopeAdapterTest {
                 assertEquals(0, starts.get());
                 assertTrue(
                         turn.taskGraph().tools().stream()
-                                .anyMatch(child -> "call-1".equals(child.parentCallId())));
+                                .anyMatch(child -> parentCallId.equals(child.parentCallId())));
             }
             try (var replacement = runtime(backend, adapter, executor)) {
                 var turn = replacement.getSession(key).getTurn(turnId);
@@ -4144,7 +4146,7 @@ class AgentScopeAdapterTest {
 
     @Test
     void mixedApprovalAndHandsCompletionJoinInTheOriginalModelOrderAfterTakeover() {
-        String prefix = "w".repeat(255);
+        String prefix = "😀".repeat(255);
         String deniedId = prefix + "b";
         String approvedId = prefix + "c";
         // Even a literal provider ID that looks like the compact suffix has its own approval.
@@ -5205,7 +5207,8 @@ class AgentScopeAdapterTest {
 
     private void verifyNativeToolReconciliation(boolean cancel) {
         var calls = new AtomicInteger();
-        var model = new ScriptedModel(true);
+        String callId = "😀".repeat(256);
+        var model = new ScriptedModel(true, Map.of("value", 7), callId);
         var adapter =
                 AgentScopeAdapter.forReAct(
                         binding -> {
@@ -5251,7 +5254,7 @@ class AgentScopeAdapterTest {
                             "audit://verified",
                             List.of(
                                     ToolResultBlock.text("verified output")
-                                            .withIdAndName("call-1", "job")
+                                            .withIdAndName(callId, "job")
                                             .withState(ToolResultState.SUCCESS)));
             try (var first = runtime(backend, adapter, null)) {
                 var session = first.createSession(key, "agent");
@@ -5266,13 +5269,13 @@ class AgentScopeAdapterTest {
                 first.tick(thread);
                 assertNull(first.lastFailure(thread));
                 assertEquals(TurnStatus.WAITING, turn.status().status());
-                assertEquals(ToolExecutionStatus.UNKNOWN, turn.getToolCall("call-1").status());
+                assertEquals(ToolExecutionStatus.UNKNOWN, turn.getToolCall(callId).status());
                 assertEquals(
                         List.of(
                                 new TurnBlocker(
-                                        BlockerKind.NATIVE_TOOL_RECONCILIATION, "call-1", null)),
+                                        BlockerKind.NATIVE_TOOL_RECONCILIATION, callId, null)),
                         turn.progress().blockers());
-                assertFalse(turn.getToolCall("call-1").applied());
+                assertFalse(turn.getToolCall(callId).applied());
                 assertEquals(1, model.inputs.size());
                 if (cancel) turn.cancel("cancel");
             }
@@ -5298,7 +5301,7 @@ class AgentScopeAdapterTest {
                 replacement.tick(thread);
                 assertEquals(parked, original.status().status());
                 assertTrue(backend.pendingDispatch(thread).isEmpty());
-                assertEquals(ToolExecutionStatus.UNKNOWN, original.getToolCall("call-1").status());
+                assertEquals(ToolExecutionStatus.UNKNOWN, original.getToolCall(callId).status());
                 confirmed.submit(backend, thread, turnId);
                 confirmed.submit(backend, thread, turnId);
                 replacement.tick(thread);
@@ -5306,9 +5309,8 @@ class AgentScopeAdapterTest {
                 assertEquals(
                         cancel ? TurnStatus.CANCELLED : TurnStatus.SUCCEEDED,
                         original.status().status());
-                assertEquals(
-                        ToolExecutionStatus.SUCCEEDED, original.getToolCall("call-1").status());
-                assertTrue(original.getToolCall("call-1").applied());
+                assertEquals(ToolExecutionStatus.SUCCEEDED, original.getToolCall(callId).status());
+                assertTrue(original.getToolCall(callId).applied());
                 assertEquals(cancel ? 1 : 2, model.inputs.size());
                 confirmed.submit(backend, thread, turnId);
                 assertEquals(
@@ -5325,7 +5327,7 @@ class AgentScopeAdapterTest {
                                                 message
                                                         .getContentBlocks(ToolResultBlock.class)
                                                         .stream())
-                                .filter(block -> block.getId().equals("call-1"))
+                                .filter(block -> block.getId().equals(callId))
                                 .toList();
                 assertEquals(1, supplied.size());
                 assertEquals(
