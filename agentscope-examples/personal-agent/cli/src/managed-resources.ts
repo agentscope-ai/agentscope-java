@@ -56,16 +56,20 @@ export async function resources(
     return client.createWorkspace(need(a, "name"));
   if (cmd === "memory" && op === "create-store")
     return client.createStore(need(a, "name"));
-  const agent = need(
-    v.agent || setting("AGENT") || (await client.defaultAgent())?.id,
-    "--agent ID",
-  );
-  if (cmd === "versions")
+  const selectedAgent = async () =>
+    need(
+      v.agent || setting("AGENT") || (await client.defaultAgent())?.id,
+      "--agent ID",
+    );
+  if (cmd === "versions") {
+    const agent = await selectedAgent();
     return op
       ? client.agentVersion(agent, integer(op, "version"))
       : client.agentVersions(agent);
-  const def = await client.definition(agent);
+  }
   if (cmd === "agent") {
+    const agent = await selectedAgent();
+    const def = await client.definition(agent);
     if (!op || op === "show") return def;
     if (op === "tools") return client.activeTools(agent);
     if (op === "update") {
@@ -81,6 +85,8 @@ export async function resources(
     }
   }
   if (cmd === "memory") {
+    const agent = await selectedAgent();
+    const def = await client.definition(agent);
     const store = v.store || def.defaultMemoryStoreIds?.[0];
     if (op === "bind") {
       const id = need(a, "store ID");
@@ -127,10 +133,23 @@ export async function resources(
       return m.redact(path, b);
     }
   }
-  if (cmd === "mcp" && op === "catalog") return client.mcpCatalog(agent);
-  const w = client.workspace(
-    need(v.workspace || def.workspaceId, "--workspace ID"),
-  );
+  if (cmd === "mcp" && op === "catalog")
+    return client.mcpCatalog(await selectedAgent());
+  if (cmd === "workspace" && (op === "apply" || op === "adopt")) {
+    const agent = await selectedAgent();
+    const def = await client.definition(agent);
+    const workspace = need(v.workspace || def.workspaceId, "--workspace ID");
+    const revision =
+      op === "apply"
+        ? (await client.workspace(workspace).publish()).version
+        : integer(a, "revision");
+    const version =
+      op === "adopt" && v.version ? integer(v.version, "version") : def.version;
+    return client.adoptWorkspace(agent, workspace, revision, version);
+  }
+  const workspace =
+    v.workspace || (await client.definition(await selectedAgent())).workspaceId;
+  const w = client.workspace(need(workspace, "--workspace ID"));
   if (cmd === "subagent") {
     if (!op || op === "list") return w.subagents();
     const name = need(a, "subagent name");
@@ -161,20 +180,6 @@ export async function resources(
         return w.revisions();
       case "publish":
         return w.publish();
-      case "adopt":
-        return client.adoptWorkspace(
-          agent,
-          w.id,
-          integer(a, "revision"),
-          v.version ? integer(v.version, "version") : def.version,
-        );
-      case "apply":
-        return client.adoptWorkspace(
-          agent,
-          w.id,
-          (await w.publish()).version,
-          def.version,
-        );
       case "tools":
         return w.tools();
       case "set-tools":

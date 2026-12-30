@@ -19,19 +19,21 @@ export function Window({
   title,
   tabs,
   close,
+  onConflictRefresh,
   children,
 }: {
   title: string;
   initialTab?: string;
   tabs: string[];
   close: () => void;
+  onConflictRefresh?: (tab: string) => void;
   children: (tab: string, act: Action, refresh: number) => ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [tab, select] = useState(initialTab ?? tabs[0]),
     [busy, setBusy] = useState(false),
     [note, notify] = useState(""),
-    [error, fail] = useState(""),
+    [error, fail] = useState<Error>(),
     [rev, bump] = useState(0);
   useEffect(() => {
     const dialog = ref.current!;
@@ -41,7 +43,7 @@ export function Window({
   const act: Action = async (task, note) => {
     if (busy) return;
     setBusy(true);
-    fail("");
+    fail(undefined);
     notify("");
     try {
       await task();
@@ -50,17 +52,12 @@ export function Window({
         bump((n) => n + 1);
       }
     } catch (err) {
-      fail(
-        err instanceof Fault && err.status === 409
-          ? "操作冲突，请刷新后核对。" + err.message
-          : err instanceof Error
-            ? err.message
-            : String(err),
-      );
+      fail(err instanceof Error ? err : new Error(String(err)));
     } finally {
       setBusy(false);
     }
   };
+  const conflict = error instanceof Fault && error.status === 409;
   return (
     <dialog ref={ref} className="settings" aria-label={title} onCancel={close}>
       <div className="row">
@@ -69,8 +66,9 @@ export function Window({
           aria-label="刷新设置"
           disabled={busy}
           onClick={() => {
+            if (conflict) onConflictRefresh?.(tab);
             bump((n) => n + 1);
-            fail("");
+            fail(undefined);
             notify("");
           }}
         >
@@ -88,7 +86,7 @@ export function Window({
             aria-pressed={tab === t}
             onClick={() => {
               notify("");
-              fail("");
+              fail(undefined);
               select(t);
             }}
           >
@@ -96,7 +94,7 @@ export function Window({
           </button>
         ))}
       </div>
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert">{conflict && "操作冲突，请刷新后核对。"}{error.message}</p>}
       {note && (
         <div className="row success" role="status">
           <Check size={16} />
@@ -120,9 +118,12 @@ export function Load<T>({
 }) {
   const [row, put] = useState<{ value: T }>(),
     [error, fail] = useState("");
+  const pending = useRef<Promise<T>>();
   useEffect(() => {
     let alive = true;
-    read().then(
+    // StrictMode replays the effect on the same instance while its read is in flight.
+    pending.current ??= read().finally(() => { pending.current = undefined; });
+    pending.current.then(
       (value) => {
         if (alive) put({ value });
       },
