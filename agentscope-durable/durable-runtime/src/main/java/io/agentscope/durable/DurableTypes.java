@@ -473,6 +473,13 @@ public final class DurableTypes {
                     : key;
         }
 
+        /** Expose the response signal's key without rewriting the stored interaction. */
+        static JsonNode publicView(JsonNode interaction) {
+            String key = effectiveSignalKey(interaction);
+            if (key.equals(interaction.required("key").asText())) return interaction;
+            return ((ObjectNode) interaction).deepCopy().put("key", key);
+        }
+
         static boolean isSignalKey(String key) {
             return key.startsWith(SIGNAL_PREFIX) || key.startsWith(COMPACT_SIGNAL_PREFIX);
         }
@@ -991,6 +998,27 @@ public final class DurableTypes {
         public PublicEvent {
             if (occurredAt < 0) throw new IllegalArgumentException("Negative event timestamp");
         }
+
+        PublicEvent publicView() {
+            if (!"interaction.requested".equals(type) && !"interaction.resolved".equals(type))
+                return this;
+            var view = Interaction.publicView(data);
+            return view == data
+                    ? this
+                    : new PublicEvent(
+                            schemaVersion,
+                            eventId,
+                            session,
+                            threadId,
+                            turnId,
+                            runId,
+                            stepId,
+                            sequence,
+                            cursor,
+                            occurredAt,
+                            type,
+                            view);
+        }
     }
 
     /**
@@ -1048,7 +1076,11 @@ public final class DurableTypes {
             String cursor,
             String highWatermark,
             String scannedSequence,
-            String highWatermarkSequence) {}
+            String highWatermarkSequence) {
+        public EventPage {
+            events = events.stream().map(PublicEvent::publicView).toList();
+        }
+    }
 
     /** A selection within one Session's committed stream, retaining its original cursor. */
     public record EventFilter(String threadId, String turnId, String runId) {

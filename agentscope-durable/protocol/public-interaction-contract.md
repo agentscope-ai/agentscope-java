@@ -130,6 +130,9 @@ STEER_QUEUED 使用输入版本，其他控制为 0。Java 方法隐藏这些内
 除 CANCEL 及原请求重试外，终态/取消中的控制返回 CONFLICT。重复审批的新 requestId 也被拒绝，
 直到原响应被合法撤回。用户响应不能覆盖自动 Worker 结果。普通客户端无需拼接内部信号 key；
 Control.requestId 同时是 signalId，Interaction.id 是响应目标，Interaction.requestId 标识原生请求。
+在同一 Turn 内，用 `Interaction.key` 与 `signal.accepted.data.key` 匹配响应和交互。
+即使已有记录保存的是较长的字面键，快照、重放和实时事件也会提供同一个不透明键。
+撤回响应后，仍用原交互 `id` 和新的控制 `requestId` 重新作答。
 
 控制回执 status=`accepted` 表示已受理，cursor 是该事务后的所属 Thread 位置。
 公开操作 `editQueuedInput` 和 `convertQueuedToSteer` 的回执包含 `messageId` 和

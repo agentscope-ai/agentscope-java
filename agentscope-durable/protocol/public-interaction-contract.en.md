@@ -150,6 +150,10 @@ response with a different requestId also conflicts until the first is validly wi
 User responses cannot overwrite automatic Worker results. Clients do not assemble internal
 signal keys: Control.requestId is signalId; Interaction.id is the response target;
 Interaction.requestId identifies the native request.
+Within a Turn, compare `Interaction.key` with `signal.accepted.data.key` to correlate a response
+with its interaction. Snapshots, replay and live delivery expose the same opaque key, even when
+the stored interaction uses a longer literal key. After withdrawal the interaction can be answered
+again using its original `id` and a new control `requestId`.
 
 Receipt status=accepted acknowledges admission, with the owning Thread cursor after that transaction.
 The public `editQueuedInput` and `convertQueuedToSteer` operations return `messageId` and

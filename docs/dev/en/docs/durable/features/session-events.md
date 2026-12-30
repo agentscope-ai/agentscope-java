@@ -12,6 +12,11 @@ Java applications can [subscribe directly](#subscribe-with-the-java-sdk). Web an
 
 ## Choose a subscription scope
 
+To track an approval or manual tool result, compare the interaction's `key` with the accepted
+signal's `key` in the same Turn. The server supplies the same key in snapshots, replay and live
+events; don't derive it from the provider's request ID. Submit the response using the interaction's
+`id`, not its `key`. Withdrawing an unapplied response makes the same interaction answerable again.
+
 The [quickstart](/dev/en/docs/durable/quickstart) uses `turn.subscribeEvents` to follow one request. A chat page usually subscribes to the entire Session. That way it also sees follow-up requests, decisions made on other devices, and subagents working in other Threads of the same Session.
 
 | What the client displays | Subscription | Updates |

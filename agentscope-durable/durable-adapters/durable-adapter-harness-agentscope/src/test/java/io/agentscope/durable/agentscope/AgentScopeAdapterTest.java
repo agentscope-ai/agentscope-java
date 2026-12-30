@@ -100,6 +100,7 @@ import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.LiveEvent;
 import io.agentscope.durable.DurableTypes.ModelObservation;
 import io.agentscope.durable.DurableTypes.ModelStatus;
+import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RunStatus;
 import io.agentscope.durable.DurableTypes.RunView;
@@ -4815,11 +4816,13 @@ class AgentScopeAdapterTest {
     void respondsToReopenedLiteralUnicodeProjection(int count) {
         String callId = "😀".repeat(count);
         String literal = "interaction:" + callId;
+        String publicKey = "interaction-ref:" + DurableJson.hash(callId);
         var model = new ScriptedModel(true, Map.of("value", 7), callId);
         var adapter = adapter(model, PermissionMode.DEFAULT, Map.of());
         var thread = new ThreadKey(key, "main");
         var db = directory.resolve("literal-key");
         String turnId;
+        String target;
         try (var backend = LocalBackend.open(db)) {
             var oldWriter = spy(backend);
             doAnswer(
@@ -4839,16 +4842,21 @@ class AgentScopeAdapterTest {
             try (var host = runtime(oldWriter, adapter, null)) {
                 var turn = host.createSession(key, "agent").submit("start", "run");
                 turnId = turn.turnId();
-                host.tick(thread);
-                assertEquals(
-                        literal,
-                        backend.snapshot(key)
-                                .projection()
-                                .path("interactions")
-                                .elements()
-                                .next()
-                                .required("key")
-                                .asText());
+                try (var stream = turn.streamEvents(EventStreamOptions.builder().build())) {
+                    var live = new ArrayList<PublicEvent>();
+                    var poller = stream.poller(live::add, () -> {});
+                    poller.poll();
+                    host.tick(thread);
+                    poller.poll();
+                    var request =
+                            live.stream()
+                                    .filter(e -> e.type().equals("interaction.requested"))
+                                    .findFirst()
+                                    .orElseThrow();
+                    target = request.data().required("id").asText();
+                    assertEquals(callId, request.data().required("requestId").asText());
+                    assertEquals(publicKey, request.data().required("key").asText());
+                }
             }
         }
         try (var backend = LocalBackend.open(db);
@@ -4856,9 +4864,67 @@ class AgentScopeAdapterTest {
             var turn = host.getSession(key).getTurn(turnId);
             var approval = turn.answerableInteractions().get(0);
             assertEquals(callId, approval.requestId());
-            var receipt = turn.respond("answer", approval.id(), false);
+            assertEquals(target, approval.id());
+            assertEquals(publicKey, approval.key());
+            assertEquals(
+                    publicKey,
+                    turn.snapshot()
+                            .projection()
+                            .required("interactions")
+                            .required(target)
+                            .required("key")
+                            .asText());
+            turn.respond("first", target, true);
             assertTrue(turn.answerableInteractions().isEmpty());
-            assertEquals(receipt, turn.respond("answer", approval.id(), false));
+            turn.withdraw("revoke", "first");
+            assertEquals(List.of(approval), turn.answerableInteractions());
+            var receipt = turn.respond("answer", target, false);
+            assertEquals(receipt, turn.respond("answer", target, false));
+            var snapshot = backend.snapshot(key);
+            var replay = new EventProjection(key);
+            backend.events(key, null, 500).events().forEach(replay::accept);
+            assertEquals(
+                    snapshot.projection().required("interactions"),
+                    replay.value().required("interactions"));
+            var signals = snapshot.projection().required("signals");
+            assertEquals(signals, replay.value().required("signals"));
+            for (String id : List.of("first", "answer")) {
+                var signal = signals.required(DurableJson.hash(List.of(turnId, id)));
+                assertEquals(publicKey, signal.required("key").asText());
+                assertEquals(
+                        id.equals("first") ? "withdrawn" : "accepted",
+                        signal.required("status").asText());
+            }
+        }
+        // Public reads and responses do not migrate the stored projection or the committed event.
+        try (var records = JdbcRecordStore.sqlite(db.resolve("durable.db"))) {
+            records.snapshot(
+                    thread.storageKey(),
+                    tx -> {
+                        var view =
+                                tx.parts("interaction-view:", null, 1)
+                                        .get(0)
+                                        .value()
+                                        .required("value");
+                        assertEquals(literal, view.required("key").asText());
+                        var event =
+                                tx.parts("event:", null, 500).stream()
+                                        .map(part -> part.value())
+                                        .filter(
+                                                e ->
+                                                        e.path("type")
+                                                                .asText()
+                                                                .equals("interaction.requested"))
+                                        .findFirst()
+                                        .orElseThrow();
+                        assertEquals(literal, event.required("data").required("key").asText());
+                        return null;
+                    });
+        }
+        try (var backend = LocalBackend.open(db);
+                var host = runtime(backend, adapter, null)) {
+            var turn = host.getSession(key).getTurn(turnId);
+            assertTrue(turn.answerableInteractions().isEmpty());
             host.tick(thread);
             assertEquals(TurnStatus.SUCCEEDED, turn.status().status(), turn.status().error());
             var results =

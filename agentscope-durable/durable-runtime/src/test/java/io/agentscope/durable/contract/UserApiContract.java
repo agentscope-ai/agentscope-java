@@ -1335,6 +1335,37 @@ public abstract class UserApiContract {
     }
 
     @Test
+    void projectedKeyIsNotTheResponseTarget() {
+        var turn = session.submit("submit", "run");
+        String callId = "😀".repeat(128);
+        String key = "interaction-ref:" + DurableJson.hash(callId);
+        String target = "original-approval";
+        var request = interaction(turn.turnId(), target, "confirmation", false);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) request.data())
+                .put("requestId", callId)
+                .put("key", "interaction:" + callId);
+        checkpoint(
+                claim(),
+                TurnStatus.WAITING,
+                new WaitCondition(key, 0),
+                List.of(request),
+                List.of());
+
+        var approval = turn.answerableInteractions().get(0);
+        assertEquals(target, approval.id());
+        assertEquals(key, approval.key());
+        assertEquals(callId, approval.requestId());
+        turn.respond("decision", target, true);
+        var accepted =
+                turn.listEvents(null, 100).events().stream()
+                        .filter(event -> event.type().equals("signal.accepted"))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(key, accepted.data().required("key").asText());
+        assertTrue(turn.answerableInteractions().isEmpty());
+    }
+
+    @Test
     void appliedApprovalOnAnOldSharedKeyLeavesTheManualResultAnswerable() {
         var turn = session.submit("submit", "run");
         var wait = new WaitCondition("interaction:call", 0);

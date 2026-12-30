@@ -27,7 +27,12 @@ public interface SessionEventPush {
             PublicEvent threadEvent,
             String cursor,
             long through,
-            boolean repair) {}
+            boolean repair) {
+        public Update {
+            if (event != null) event = event.publicView();
+            if (threadEvent != null) threadEvent = threadEvent.publicView();
+        }
+    }
 
     AutoCloseable subscribe(SessionKey session, Consumer<Update> receiver);
 }

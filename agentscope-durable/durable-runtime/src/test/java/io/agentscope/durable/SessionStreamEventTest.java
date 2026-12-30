@@ -29,6 +29,7 @@ import static org.mockito.Mockito.when;
 import io.agentscope.durable.DurableTypes.EventFilter;
 import io.agentscope.durable.DurableTypes.EventPage;
 import io.agentscope.durable.DurableTypes.LiveEvent;
+import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.Snapshot;
 import io.agentscope.durable.DurableTypes.ThreadKey;
@@ -88,6 +89,41 @@ class SessionStreamEventTest {
 
         assertEquals(callId, delta.eventId());
         assertEquals(EventDeltaType.TOOL_ARGUMENTS, delta.deltaType());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"interaction.requested", "interaction.resolved"})
+    void pushedInteractionExposesTheSameKeyAsReplayWithoutChangingTheStoredEvent(String type) {
+        String nativeId = "😀".repeat(128);
+        String literal = "interaction:" + nativeId;
+        var data =
+                DurableJson.value(
+                        Map.of(
+                                "id",
+                                "approval",
+                                "requestId",
+                                nativeId,
+                                "key",
+                                literal,
+                                "turnId",
+                                "turn",
+                                "kind",
+                                "confirmation",
+                                "status",
+                                type.equals("interaction.requested") ? "pending" : "resolved"));
+        var raw =
+                new PublicEvent(
+                        "1", "ask", session, "main", "turn", null, null, "1", "cursor", 1, type,
+                        data);
+
+        var pushed = new SessionEventPush.Update(raw, raw, null, 0, false);
+        var replayed = new EventPage(List.of(raw), "cursor", "cursor", "1", "1").events().get(0);
+        assertEquals(
+                "interaction-ref:" + DurableJson.hash(nativeId),
+                replayed.data().required("key").asText());
+        assertEquals(replayed, pushed.event());
+        assertEquals(replayed, pushed.threadEvent());
+        assertEquals(literal, raw.data().required("key").asText());
     }
 
     @Test

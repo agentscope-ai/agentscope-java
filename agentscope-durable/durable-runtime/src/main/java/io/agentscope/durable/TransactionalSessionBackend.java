@@ -1299,6 +1299,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                                             && MANUAL_INTERACTIONS.contains(
                                                                     v.path("kind").asText())
                                                             && !answered.test(v)))
+                            .map(Interaction::publicView)
                             .map(v -> DurableJson.convert(v, Interaction.class))
                             .toList();
                 });
@@ -5558,7 +5559,8 @@ public final class TransactionalSessionBackend implements SessionBackend {
         s.messages.forEach((k, v) -> result.withObject("/messages").set(k, v));
         s.projectedTools.forEach((k, v) -> result.withObject("/tools").set(k, v));
         s.artifacts.forEach((k, v) -> result.withObject("/artifacts").set(k, v));
-        s.interactions.forEach((k, v) -> result.withObject("/interactions").set(k, v));
+        s.interactions.forEach(
+                (k, v) -> result.withObject("/interactions").set(k, Interaction.publicView(v)));
         s.projectedSignals.forEach((k, v) -> result.withObject("/signals").set(k, v));
         return result;
     }
