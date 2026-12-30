@@ -20,6 +20,10 @@ async function nativeSession(page: Page, submit: (key: string, body: unknown) =>
     } });
     const body = request.postDataJSON();
     switch (body.operation) {
+      case 'capabilities': return route.fulfill({ json: {
+        commands: ['submit', 'steer', 'convertQueuedToSteer', 'inject', 'respond', 'resume', 'signal', 'cancel', 'withdraw'],
+        files: true, artifacts: true, checkpoints: true, restore: true, fork: true, budget: true, webhooks: false,
+      } });
       case 'submit':
         return submit(request.headers()['idempotency-key'], body)
           ? route.fulfill({ json: { runId: 'turn' }, status: 202 })

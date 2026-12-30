@@ -50,10 +50,96 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpHeaders;
 
 class ManagedSessionCommandsTest extends ManagedUserApiTestBase {
     @TempDir Path directory;
+
+    @ParameterizedTest
+    @CsvSource({
+        "read,'',false",
+        "invoke,submit steer convertQueuedToSteer inject resume signal withdraw,false",
+        "approve,respond,false",
+        "cancel,cancel,false",
+        "interact,'',true"
+    })
+    void privateCapabilitiesFollowHumanAndCredentialScopes(
+            String scope, String expectedCommands, boolean canInteract) {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("private.db"))) {
+            var profiles = new ManagedProfileStore(records, ManagedDurablePlatformTest.crypto());
+            var profile = ManagedDurablePlatformTest.profile("private");
+            var policy = (ObjectNode) ManagedDurablePlatformTest.policy();
+            var scopes = scope.equals("read") ? List.of("read") : List.of("read", scope);
+            ((ObjectNode) policy.required("humans")).set("member", DurableJson.value(scopes));
+            String digest = "f".repeat(64);
+            policy.set(
+                    "credentials",
+                    DurableJson.value(List.of(Map.of("hash", digest, "scopes", scopes))));
+            profiles.admit(profile, policy);
+            var sessions =
+                    new ManagedSessions(null, records, profiles, null, null, null, null, null);
+            var actors =
+                    List.of(
+                            Map.of("user", "member", "internal", false, "key_hash", ""),
+                            Map.of("user", "owner", "internal", false, "key_hash", digest));
+            for (var actor : actors) {
+                var capabilities =
+                        DurableJson.value(
+                                sessions.request(
+                                        profile.session().key(),
+                                        DurableJson.value(actor),
+                                        "capabilities",
+                                        DurableJson.value(Map.of()),
+                                        "caps"));
+                assertEquals(
+                        DurableJson.value(
+                                expectedCommands.isEmpty()
+                                        ? List.of()
+                                        : List.of(expectedCommands.split(" "))),
+                        capabilities.required("commands"));
+                for (String flag : List.of("files", "restore", "fork", "budget"))
+                    assertEquals(canInteract, capabilities.required(flag).booleanValue(), flag);
+                for (String flag : List.of("checkpoints", "artifacts"))
+                    assertEquals(true, capabilities.required(flag).booleanValue(), flag);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void budgetCapabilityMatchesSessionAccess(boolean collaborative) {
+        try (var records = JdbcRecordStore.sqlite(directory.resolve("budget.db"))) {
+            var profiles = new ManagedProfileStore(records, ManagedDurablePlatformTest.crypto());
+            var profile = ManagedDurablePlatformTest.profile("budget", collaborative);
+            var policy = (ObjectNode) ManagedDurablePlatformTest.policy();
+            profiles.admit(profile, policy.put("collaborative", collaborative));
+            var sessions =
+                    new ManagedSessions(null, records, profiles, null, null, null, null, null);
+            var key = profile.session().key();
+            var actor = ManagedDurablePlatformTest.ACTOR;
+            var empty = DurableJson.value(Map.of());
+            var capabilities =
+                    DurableJson.value(sessions.request(key, actor, "capabilities", empty, "caps"));
+            assertEquals(DurableJson.value(!collaborative), capabilities.required("budget"));
+            var update = DurableJson.value(Map.of("expectedRevision", 0, "maxModelCalls", 12));
+            if (collaborative) {
+                assertThrows(
+                        SecurityException.class,
+                        () -> sessions.request(key, actor, "budget", empty, "read"));
+                assertThrows(
+                        SecurityException.class,
+                        () -> sessions.request(key, actor, "budget.set", update, "set"));
+            } else {
+                sessions.request(key, actor, "budget.set", update, "set");
+                var budget =
+                        DurableJson.value(sessions.request(key, actor, "budget", empty, "read"));
+                assertEquals(12, budget.required("maxModelCalls").asInt());
+            }
+        }
+    }
 
     @Test
     void publishedResourceWithoutASessionSurvivesRetriesAndRevocation() {

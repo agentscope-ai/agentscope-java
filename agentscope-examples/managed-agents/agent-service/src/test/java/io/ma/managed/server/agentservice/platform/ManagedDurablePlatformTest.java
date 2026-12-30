@@ -104,6 +104,10 @@ class ManagedDurablePlatformTest extends ManagedUserApiTestBase {
     }
 
     static ManagedProfile profile(String id) {
+        return profile(id, false);
+    }
+
+    static ManagedProfile profile(String id, boolean collaborative) {
         var resolved =
                 DurableJson.value(
                         Map.of(
@@ -119,6 +123,7 @@ class ManagedDurablePlatformTest extends ManagedUserApiTestBase {
                                         "private prompt",
                                         "maxIters",
                                         5)));
+        if (collaborative) ((ObjectNode) resolved).put("collaborative", true);
         var model =
                 DurableJson.value(
                         Map.of(

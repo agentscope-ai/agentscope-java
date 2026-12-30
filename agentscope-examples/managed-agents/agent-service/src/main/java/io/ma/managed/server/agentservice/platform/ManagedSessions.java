@@ -860,37 +860,14 @@ public final class ManagedSessions {
                                     false,
                                     "artifacts",
                                     false,
+                                    "budget",
+                                    false,
                                     "webhooks",
                                     false);
                         });
             }
         }
-        String scope =
-                switch (operation) {
-                    case "submit",
-                            "steer",
-                            "convertQueuedToSteer",
-                            "inject",
-                            "resume",
-                            "signal",
-                            "withdraw" ->
-                            "invoke";
-                    case "cancel", "cancelTask" -> "cancel";
-                    case "respondTask", "reauthorizeTask", "reconcileTask" -> "approve";
-                    case "retryTask" -> "invoke";
-                    case "steerTask", "createTrigger", "fireTrigger", "disableTrigger" -> "invoke";
-                    case "respond" -> "approve";
-                    case "restore",
-                            "fork",
-                            "metadata",
-                            "file.put",
-                            "artifact.publish",
-                            "artifact.delete",
-                            "budget.set" ->
-                            "interact";
-                    case "lifecycle" -> "lifecycle";
-                    default -> "read";
-                };
+        String scope = operationScope(operation);
         String identity = ManagedStageTiming.requestIdentity(requestId);
         if ("submit".equals(operation)) {
             if (lookup.child()) throw new SecurityException("Child controls use the root Session");
@@ -902,6 +879,7 @@ public final class ManagedSessions {
         try (var timing = ManagedStageTiming.start("service.authorization", identity)) {
             authorize(profile, actor, scope);
         }
+        if ("capabilities".equals(operation)) return privateCapabilities(profile, actor);
         boolean mutation = !"read".equals(scope);
         String part = TurnAdmissions.commandPart(requestId);
         String commandScope = ManagedProfileStore.primaryThread(key).storageKey();
@@ -958,6 +936,79 @@ public final class ManagedSessions {
         return response;
     }
 
+    private static String operationScope(String operation) {
+        return switch (operation) {
+            case "submit",
+                    "steer",
+                    "convertQueuedToSteer",
+                    "inject",
+                    "resume",
+                    "signal",
+                    "withdraw",
+                    "retryTask",
+                    "steerTask",
+                    "createTrigger",
+                    "fireTrigger",
+                    "disableTrigger" ->
+                    "invoke";
+            case "cancel", "cancelTask" -> "cancel";
+            case "respond", "respondTask", "reauthorizeTask", "reconcileTask" -> "approve";
+            case "restore",
+                    "fork",
+                    "metadata",
+                    "file.put",
+                    "artifact.publish",
+                    "artifact.delete",
+                    "budget.set" ->
+                    "interact";
+            case "lifecycle" -> "lifecycle";
+            default -> "read";
+        };
+    }
+
+    private Object privateCapabilities(ManagedProfile profile, JsonNode actor) {
+        var scopes = new LinkedHashMap<String, Boolean>();
+        for (String scope : List.of("invoke", "approve", "cancel", "interact")) {
+            try {
+                authorize(profile, actor, scope);
+                scopes.put(scope, true);
+            } catch (SecurityException denied) {
+                scopes.put(scope, false);
+            }
+        }
+        var commands =
+                List.of(
+                                "submit",
+                                "steer",
+                                "convertQueuedToSteer",
+                                "inject",
+                                "respond",
+                                "resume",
+                                "signal",
+                                "cancel",
+                                "withdraw")
+                        .stream()
+                        .filter(command -> scopes.get(operationScope(command)))
+                        .toList();
+        return Map.of(
+                "commands",
+                commands,
+                "checkpoints",
+                true,
+                "restore",
+                scopes.get("interact"),
+                "fork",
+                scopes.get("interact"),
+                "files",
+                scopes.get("interact"),
+                "artifacts",
+                true,
+                "budget",
+                scopes.get(operationScope("budget.set")),
+                "webhooks",
+                false);
+    }
+
     private Object perform(
             SessionKey key, JsonNode actor, String operation, JsonNode payload, String requestId) {
         return switch (operation) {
@@ -995,31 +1046,6 @@ public final class ManagedSessions {
             case "history" ->
                     runtime.getSession(key)
                             .history(cursor(payload), payload.path("limit").asInt(100));
-            case "capabilities" ->
-                    Map.of(
-                            "commands",
-                            List.of(
-                                    "submit",
-                                    "steer",
-                                    "convertQueuedToSteer",
-                                    "inject",
-                                    "respond",
-                                    "resume",
-                                    "signal",
-                                    "cancel",
-                                    "withdraw"),
-                            "checkpoints",
-                            true,
-                            "restore",
-                            true,
-                            "fork",
-                            true,
-                            "files",
-                            true,
-                            "artifacts",
-                            true,
-                            "webhooks",
-                            false);
             case "receipt" -> commandReceipt(key, payload.required("requestId").asText());
             case "metadata" -> {
                 if (!payload.isObject())

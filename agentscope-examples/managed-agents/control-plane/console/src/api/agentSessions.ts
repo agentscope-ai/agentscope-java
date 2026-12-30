@@ -17,6 +17,8 @@ export interface AgentTurn {
   id: string;
   sessionId: string;
   status: string;
+  waitKey?: string;
+  cancellationRequested?: boolean;
   createdAt: number;
   updatedAt?: number;
   admissionSequence?: number;
@@ -175,6 +177,7 @@ export const listAgentSessionEvents = async (session: string, after?: string, li
 };
 function normalizeTurn(session: string, run: DurableRun): AgentTurn {
   return { id: run.runId, sessionId: session, status: status(run.status), createdAt: 0, updatedAt: run.revision,
+    waitKey: run.waiting?.key, cancellationRequested: run.cancellationRequested,
     ...(run.error ? { error: { code: 'RUN_FAILED', message: run.error } } : {}) };
 }
 export const listAgentTurns = async (session: string) => (await listAgentTurnPage(session)).data;
@@ -186,37 +189,25 @@ export const listAgentTurnPage = async (session: string, after?: string, filter?
 };
 export const getAgentTurn = async (session: string, turn: string, signal?: AbortSignal) =>
   normalizeTurn(session, await managedRequest<DurableRun>(session, 'run', { runId: turn }, 'read', signal));
-export interface AgentTurnCapabilities {
-  runtime_kind: string;
-  configuration_revision: string;
-  available_commands: string[];
-  supported_commands: Record<string, boolean>;
-  checkpoint_restore: boolean;
-  action_scope: string;
-  files: boolean;
-  file_input: boolean;
-  artifacts: boolean;
-}
 export interface AgentSessionCapabilities {
   session_id: string; runtime_kind: string; configuration_revision: string;
+  commands: string[];
   capabilities: { files: boolean; file_input: boolean; artifacts: boolean; budget?: boolean;
     checkpoints?: boolean; checkpoint_restore?: boolean; fork?: boolean };
 }
 export const getAgentSessionCapabilities = async (session: string, signal?: AbortSignal): Promise<AgentSessionCapabilities> => {
-  const value = await managedRequest<{ files: boolean; artifacts: boolean; checkpoints: boolean; restore: boolean; fork: boolean }>(session, 'capabilities', {}, 'read', signal);
-  return { session_id: session, runtime_kind: 'managed', configuration_revision: '', capabilities: {
-    files: value.files, file_input: false, artifacts: value.artifacts, checkpoints: value.checkpoints, checkpoint_restore: value.restore, fork: value.fork, budget: true } };
+  const value = await managedRequest<{ commands: string[]; budget?: boolean; files: boolean; artifacts: boolean; checkpoints: boolean; restore: boolean; fork: boolean }>(session, 'capabilities', {}, 'read', signal);
+  return { session_id: session, runtime_kind: 'managed', configuration_revision: '', commands: Array.isArray(value.commands) ? value.commands : [], capabilities: {
+    files: value.files, file_input: false, artifacts: value.artifacts, checkpoints: value.checkpoints, checkpoint_restore: value.restore, fork: value.fork, budget: value.budget === true } };
 };
-export const getAgentTurnCapabilities = async (session: string, turn: string, signal?: AbortSignal): Promise<AgentTurnCapabilities> => {
-  const run = await managedRequest<DurableRun>(session, 'run', { runId: turn }, 'read', signal);
-  const active = !['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(run.status);
-  const waitKey = run.waiting?.key;
-  const interaction = waitKey?.startsWith('interaction:') || waitKey?.startsWith('interaction-ref:');
-  const commands = active ? ['cancel', 'steer', 'inject', ...(interaction ? ['actions'] : [])] : [];
-  return { runtime_kind: 'managed', configuration_revision: '', available_commands: commands,
-    supported_commands: Object.fromEntries(commands.map(name => [name, true])), checkpoint_restore: false,
-    action_scope: turn, files: false, file_input: false, artifacts: false };
-};
+export function canControlTurn(commands: string[], turn: AgentTurn | undefined, command: 'cancel' | 'respond' | 'steer' | 'inject') {
+  if (!turn || turn.cancellationRequested || !commands.includes(command)) return false;
+  const started = ['running', 'requires_action', 'pausing', 'paused'].includes(turn.status);
+  if (command === 'cancel') return started || turn.status === 'queued';
+  if (command === 'respond') return turn.status === 'requires_action' &&
+    !!(turn.waitKey?.startsWith('interaction:') || turn.waitKey?.startsWith('interaction-ref:'));
+  return started;
+}
 /** An older registry page must not replace a status already refreshed from a live event. */
 export function mergeAgentTurns(previous: AgentTurn[], incoming: AgentTurn[], fresh = false): AgentTurn[] {
   const merged = new Map(previous.map(turn => [turn.id, turn]));

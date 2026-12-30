@@ -75,6 +75,10 @@ The stream covers the entire session and may include other tasks. Save the curso
 
 When work needs a decision, inspect pending items in `projection.interactions` in the snapshot. Check the arguments, owning Turn and current user's approval rights, then respond with the original interaction ID. If two clients respond, refresh the snapshot to see the accepted decision. Use `steer` to adjust active work or `submit` to queue another question. Check the final state after a `cancel` request is accepted.
 
+The Console's Execution view uses the session's `capabilities` response and the selected Turn's state to show controls. In a private session, read-only access lets you follow progress without command or budget controls. In a shared session, contributors can submit and steer, approvers can answer confirmations, and owners can do both and cancel; viewers can follow progress. Shared sessions do not support context injection or model budget changes.
+
+If you select another Turn while a submission is in flight, acceptance clears the sent draft but keeps your selection. If you start a new draft before acceptance, the new draft stays in the editor.
+
 An accepted response hides the matching approval in both the live view and the snapshot. Withdrawing the response makes the approval available again if the interaction is still pending and has no other active response. If Personal Chat loses the acknowledgement, reopen the session in the same tab and retry the same decision: Chat reuses the request key unless the snapshot confirms that response was withdrawn. Answering after withdrawal uses a fresh key.
 
 ## When the control plane is unavailable

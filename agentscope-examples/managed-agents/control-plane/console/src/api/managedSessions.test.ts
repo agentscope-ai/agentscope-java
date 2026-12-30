@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createManagedSession, listManagedSessions, normalizeManagedSession, updateManagedSession, type ManagedSessionWire } from './managedSessions';
-import { answerAgentActions, cancelAgentTurn, getAgentTurnCapabilities, injectAgentContext, submitAgentTurn } from './agentSessions';
+import { answerAgentActions, cancelAgentTurn, canControlTurn, injectAgentContext, submitAgentTurn } from './agentSessions';
 vi.mock('./auth', () => ({ getToken: () => null }));
 afterEach(() => vi.unstubAllGlobals());
 const resource: ManagedSessionWire = { id: 's', agentId: 'a', environmentId: 'e', lifecycle: 'active', definitionVersion: 'frozen', createdAt: 1, metadata: { metadata: { purpose: 'test' } }, resource: { agentVersion: 2 }, snapshot: { runs: [{ status: 'RUNNING' }] } };
@@ -36,17 +36,27 @@ it('submits Runs, sends typed controls, and authorizes only boolean confirmation
 });
 
 it.each([
-  ['WAITING', 'interaction:call-1', true],
-  ['WAITING', 'interaction-ref:' + 'a'.repeat(64), true],
-  ['WAITING', 'interaction-other:call-1', false],
-  ['WAITING', 'custom-signal', false],
-  ['RUNNING', undefined, false],
-  ['SUCCEEDED', 'interaction:call-1', false],
-] as const)('reports action availability for %s with %s', async (status, key, actionable) => {
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
-    runId: 'r', status, waiting: key ? { key } : null,
-  }))));
-  const capabilities = await getAgentTurnCapabilities('s', 'r');
-  expect(capabilities.available_commands.includes('actions')).toBe(actionable);
-  expect(capabilities.supported_commands.actions === true).toBe(actionable);
+  ['requires_action', 'interaction:call-1', true],
+  ['requires_action', 'interaction-ref:' + 'a'.repeat(64), true],
+  ['requires_action', 'interaction-other:call-1', false],
+  ['requires_action', 'custom-signal', false],
+  ['running', undefined, false],
+  ['completed', 'interaction:call-1', false],
+] as const)('reports action availability for %s with %s', (status, waitKey, actionable) => {
+  const turn = { id: 'r', sessionId: 's', createdAt: 0, status, waitKey };
+  expect(canControlTurn(['respond'], turn, 'respond')).toBe(actionable);
+  expect(canControlTurn([], turn, 'respond')).toBe(false);
+});
+
+it.each([
+  ['queued', true, false], ['running', true, true], ['requires_action', true, true],
+  ['pausing', true, true], ['paused', true, true], ['cancelling', false, false],
+  ['completed', false, false], ['converted', false, false], ['unknown', false, false],
+])('filters cancel and supplemental input by Turn status %s', (status, cancel, adjust) => {
+  const turn = { id: 'r', sessionId: 's', createdAt: 0, status: String(status) };
+  for (const command of ['cancel', 'steer', 'inject'] as const) {
+    expect(canControlTurn([command], turn, command)).toBe(command === 'cancel' ? cancel : adjust);
+    expect(canControlTurn([], turn, command)).toBe(false);
+    expect(canControlTurn([command], { ...turn, cancellationRequested: true }, command)).toBe(false);
+  }
 });

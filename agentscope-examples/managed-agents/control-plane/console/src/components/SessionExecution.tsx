@@ -3,8 +3,8 @@ import {
   getAgentTurnOutput, type FinalOutputMessage, AgentSessionEvent, AgentSessionSnapshot, AgentSubagentSnapshot, AgentTurn, getAgentSessionSnapshot, streamAgentSession, listAgentTurnPage,
   submitAgentTurn, cancelAgentTurn, answerAgentConfirmation,
   steerAgentTurn, injectAgentContext, uploadAgentFile, getAgentSubagentSnapshot,
-  answerAgentSignal, getAgentTurn, getAgentTurnCapabilities, mergeAgentTurns,
-  AgentTurnPage, AgentTurnCapabilities, AgentSessionCapabilities, getAgentSessionCapabilities,
+  answerAgentSignal, getAgentTurn, canControlTurn, mergeAgentTurns,
+  AgentTurnPage, AgentSessionCapabilities, getAgentSessionCapabilities,
 } from '../api/agentSessions';
 import { AgentSessionView, AgentViewLimitError } from '../api/agentSessionView';
 import SessionArtifacts from './SessionArtifacts';
@@ -35,10 +35,16 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
   const [turnPage, setTurnPage] = useState<AgentTurnPage>();
   const [selectedTurnId, setSelectedTurnId] = useState<string>();
   const selection = useRef<string>();
+  // A receipt owns only the draft (and user selection) captured when Send was clicked.
+  const draftRevision = useRef(0);
+  const selectionRevision = useRef(0);
   function selectTurn(id: string | undefined) {
     selection.current = id; setSelectedTurnId(id);
   }
-  const [capabilities, setCapabilities] = useState<AgentTurnCapabilities>();
+  function chooseTurn(id: string) {
+    if (selection.current !== id) selectionRevision.current++;
+    selectTurn(id);
+  }
   const [sessionCapabilities, setSessionCapabilities] = useState<AgentSessionCapabilities>();
   const selectedTurn = turns.find(turn => turn.id === selectedTurnId);
   const selectedStatus = selectedTurn?.status;
@@ -49,7 +55,7 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const terminal = selectedStatus && ['completed', 'failed', 'cancelled'].includes(selectedStatus);
+    const terminal = selectedStatus && ['completed', 'failed', 'cancelled', 'converted'].includes(selectedStatus);
     const observe = async () => {
       try {
         if (!selectedTurnId) return;
@@ -65,11 +71,16 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
               (page.has_more ? !page.next_cursor || cursors.has(page.next_cursor) : page.next_cursor != null)) throw new Error('Invalid final output page');
             collected.push(...page.data);
             if (collected.length > 2000) throw new Error('Final output exceeds the display limit');
-            if (!page.has_more) break;
+            if (!page.has_more) {
+              if (!controller.signal.aborted) {
+                setFinalOutput(collected); setOutputError('');
+                // Completion can be visible before the output projection catches up.
+                if (selectedStatus === 'completed' && !page.output_available) timer = setTimeout(() => void observe(), 1000);
+              }
+              return;
+            }
             after = page.next_cursor!; cursors.add(after);
           }
-          if (!controller.signal.aborted) { setFinalOutput(collected); setOutputError(''); }
-          return;
         }
       } catch (reason) { if (!controller.signal.aborted) setOutputError(String(reason)); }
       if (!controller.signal.aborted) timer = setTimeout(() => void observe(), 1000);
@@ -85,7 +96,8 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
     cancelKeys.current.delete(turn);
   }
 
-  const available = (command: string) => capabilities?.action_scope === selectedTurnId && !!capabilities?.available_commands.includes(command);
+  const available = (command: 'cancel' | 'respond' | 'steer' | 'inject') => canControlTurn(sessionCapabilities?.commands ?? [], selectedTurn, command);
+  const canSubmit = !!sessionCapabilities?.commands.includes('submit');
   const [connection, setConnection] = useState('loading');
   const [error, setError] = useState('');
   const [message, setMessage] = useState(initialMessage);
@@ -94,6 +106,7 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
   const [answers, setAnswers] = useState<Record<string, string>>({});
   // Retain the key on an ambiguous submit so a retry cannot enqueue a second turn.
   const [submission, setSubmission] = useState<{ message: string; mode: string; file?: File; fileId?: string; turn?: string; key: string }>();
+  function editDraft() { draftRevision.current++; setSubmission(undefined); }
   useEffect(() => { setSessionCapabilities(undefined); }, [sessionId]);
   useEffect(() => {
     const controller = new AbortController();
@@ -102,7 +115,11 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
       const seen = new Set<string>();
       let reducer: AgentSessionView;
       const restore = async () => {
-        const sessionCapabilities = await getAgentSessionCapabilities(sessionId, controller.signal);
+        const sessionCapabilities = await getAgentSessionCapabilities(sessionId, controller.signal).catch(error => {
+          if (!controller.signal.aborted) setSessionCapabilities(undefined);
+          throw error;
+        });
+        if (!controller.signal.aborted) setSessionCapabilities(sessionCapabilities);
         const [snapshot, latest, running] = await Promise.all([
           getAgentSessionSnapshot(sessionId, controller.signal, sessionCapabilities.capabilities.artifacts),
           listAgentTurnPage(sessionId, undefined, undefined, controller.signal),
@@ -112,7 +129,6 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
         reducer = new AgentSessionView(snapshot);
         viewReducer.current = reducer;
         setView(snapshot); setActions(snapshot.required_actions);
-        setSessionCapabilities(sessionCapabilities);
         const restored = mergeAgentTurns(latest.data, running.data);
         const present = new Set([...restored.map(turn => turn.id), ...snapshot.turns.map(event => String(event.data.turn_id))]);
         // Keep loaded older pages only for records still present in the snapshot.
@@ -153,22 +169,14 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
     })().catch(e => { if (!controller.signal.aborted) { setError(e.message); setConnection(e instanceof AgentViewLimitError ? 'display paused' : 'disconnected'); } });
     return () => { controller.abort(); viewReducer.current = undefined; };
   }, [sessionId, revision]);
-  const selectedActionRevision = actions.filter(event => event.data.turn_id === selectedTurnId).map(event => `${event.data.request_id}:${event.type}`).join(',');
-  useEffect(() => {
-    const controller = new AbortController();
-    setCapabilities(undefined);
-    if (selectedTurnId) getAgentTurnCapabilities(sessionId, selectedTurnId, controller.signal)
-      .then(value => { if (!controller.signal.aborted) setCapabilities(value); })
-      .catch(e => { if (!controller.signal.aborted) setError(e.message); });
-    return () => controller.abort();
-  }, [sessionId, selectedTurnId, selectedTurn?.status, selectedTurn?.updatedAt, selectedActionRevision]);
   const [draftTurn, setDraftTurn] = useState<string>();
+  const modeAvailable = mode === 'submit' ? canSubmit : available(mode);
   useEffect(() => {
-    if (mode === 'submit' || (draftTurn === selectedTurnId &&
-      (!capabilities || capabilities.action_scope !== selectedTurnId || capabilities.available_commands.includes(mode)))) return;
+    if (mode === 'submit' || (draftTurn === selectedTurnId && modeAvailable)) return;
+    draftRevision.current++;
     setMode('submit'); setDraftTurn(undefined); setMessage(''); setFile(undefined); setSubmission(undefined);
     if (fileInput.current) fileInput.current.value = '';
-  }, [capabilities, mode, draftTurn, selectedTurnId]);
+  }, [modeAvailable, mode, draftTurn, selectedTurnId]);
   async function act(operation: () => Promise<unknown>) {
     setBusy(true); setError('');
     try { await operation(); }
@@ -176,6 +184,9 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
     finally { setBusy(false); }
   }
   async function send() {
+    if (readOnly || busy || !modeAvailable) return;
+    const sentRevision = draftRevision.current;
+    const sentSelection = selectionRevision.current;
     if (file && !sessionCapabilities?.capabilities.file_input) { setError('This Session does not support file input.'); return; }
     const turn = mode !== 'submit' && available(mode) && draftTurn === selection.current && draftTurn === selectedTurnId ? draftTurn : undefined;
     if (mode !== 'submit' && !turn) { setError('No selected turn accepts this input.'); return; }
@@ -185,24 +196,28 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
     await act(async () => {
       if (file && !current.fileId) {
         current.fileId = (await uploadAgentFile(sessionId, file, `${current.key}-file`)).file_id;
-        setSubmission({ ...current });
       }
       const content: Record<string, unknown>[] = [];
       if (message.trim()) content.push({ type: 'text', text: message });
       if (current.fileId) content.push({ type: 'file', file_id: current.fileId });
       const input = { input: [{ role: 'user' as const, content }] };
+      let accepted: AgentTurn | undefined;
       if (mode === 'steer') await steerAgentTurn(sessionId, turn!, input, current.key);
       else if (mode === 'inject') await injectAgentContext(sessionId, turn!, input, current.key);
       else {
-        const accepted = await submitAgentTurn(sessionId, input, current.key);
-        updateTurns([accepted], true); selectTurn(accepted.id);
+        accepted = await submitAgentTurn(sessionId, input, current.key);
+        updateTurns([accepted], true);
       }
-      setMessage(''); setFile(undefined); setSubmission(undefined);
+      setSubmission(previous => previous === current ? undefined : previous);
+      if (draftRevision.current !== sentRevision) return;
+      if (accepted && sentSelection === selectionRevision.current) selectTurn(accepted.id);
+      setMessage(''); setFile(undefined);
       if (fileInput.current) fileInput.current.value = '';
     });
   }
   const answerKeys = useRef(new Map<string, string>());
   useEffect(() => {
+    draftRevision.current++;
     setSubmission(initialRequestKey ? { message: initialMessage, mode: 'submit', key: initialRequestKey } : undefined);
     setFile(undefined); setMessage(initialMessage); setAnswers({}); answerKeys.current.clear();
     if (fileInput.current) fileInput.current.value = '';
@@ -230,20 +245,20 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
       <button onClick={() => setRevision(v => v + 1)}>Refresh</button>
     </div>
     {error && <p role="alert" style={{ color: '#b91c1c' }}>{error}</p>}
-    {!readOnly && <form onSubmit={e => { e.preventDefault(); void send(); }}>
-      <textarea aria-label="New turn message" value={message} onChange={e => setMessage(e.target.value)} style={{ width: '100%', minHeight: 70 }} />
+    {!readOnly && (canSubmit || available('steer') || available('inject')) && <form onSubmit={e => { e.preventDefault(); void send(); }}>
+      <textarea aria-label="New turn message" value={message} onChange={e => { editDraft(); setMessage(e.target.value); }} style={{ width: '100%', minHeight: 70 }} />
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        <select aria-label="Input operation" value={mode} onChange={e => { setDraftTurn(selectedTurnId); setMode(e.target.value as typeof mode); }}>
-          <option value="submit">New turn</option>{available('steer') && <option value="steer">Steer selected turn</option>}{available('inject') && <option value="inject">Inject context</option>}
+        <select aria-label="Input operation" value={mode} onChange={e => { editDraft(); setDraftTurn(selectedTurnId); setMode(e.target.value as typeof mode); }}>
+          {canSubmit && <option value="submit">New turn</option>}{available('steer') && <option value="steer">Steer selected turn</option>}{available('inject') && <option value="inject">Inject context</option>}
         </select>
-        {sessionCapabilities?.capabilities.file_input && <input ref={fileInput} type="file" aria-label="Attach a file" onChange={e => setFile(e.target.files?.[0])} />}
-        <button disabled={busy || (!message.trim() && !file)} type="submit">Send</button>
+        {sessionCapabilities?.capabilities.file_input && <input ref={fileInput} type="file" aria-label="Attach a file" onChange={e => { editDraft(); setFile(e.target.files?.[0]); }} />}
+        <button disabled={busy || !modeAvailable || (!message.trim() && !file)} type="submit">Send</button>
       </div>
       <small>{mode === 'inject' ? 'Context is consumed at the next execution step; this does not start a turn.' : mode === 'steer' ? 'Updates the current logical task at its next execution step.' : 'Queues a new logical task.'}</small>
     </form>}
     <h3>Turns</h3>
     {turns.map(turn => <div key={turn.id} style={{ marginBottom: 8 }}>
-      <button aria-pressed={selectedTurnId === turn.id} onClick={() => selectTurn(turn.id)}><code>{turn.id.slice(0, 12)}</code></button> · {turn.status} {(turn.error || turn.errorCode || turn.deliveryError) && `· ${turn.error?.message || turn.error?.code || turn.errorCode || turn.deliveryError}`} {' '}
+      <button aria-pressed={selectedTurnId === turn.id} onClick={() => chooseTurn(turn.id)}><code>{turn.id.slice(0, 12)}</code></button> · {turn.status} {(turn.error || turn.errorCode || turn.deliveryError) && `· ${turn.error?.message || turn.error?.code || turn.errorCode || turn.deliveryError}`} {' '}
       {!readOnly && selectedTurnId === turn.id && available('cancel') && <button disabled={busy} onClick={() => void act(() => cancel(turn.id))}>Cancel</button>}
     </div>)}
     {turnPage?.has_more && <button disabled={busy} onClick={() => void act(async () => {
@@ -253,9 +268,9 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
     {actions.length > 0 && <h3>Required actions</h3>}
     {actions.map(event => <div key={String(event.data.request_id)} style={{ border: '1px solid #cbd5e1', padding: 12, marginBottom: 8 }}>
       <pre style={{ whiteSpace: 'pre-wrap' }}>{JSON.stringify(event.data.tool_call, null, 2)}</pre>
-      {!readOnly && (selectedTurnId !== event.data.turn_id ?
-        <button onClick={() => selectTurn(String(event.data.turn_id))}>Select turn to respond</button> :
-        !available('actions') ? <small>Action response is currently unavailable.</small> : event.data.kind === 'confirmation' ? <>
+      {!readOnly && sessionCapabilities?.commands.includes('respond') && (selectedTurnId !== event.data.turn_id ?
+        <button onClick={() => chooseTurn(String(event.data.turn_id))}>Select turn to respond</button> :
+        !available('respond') ? <small>Action response is currently unavailable.</small> : event.data.kind === 'confirmation' ? <>
         <button disabled={busy} onClick={() => answer(event, true)}>Allow</button>{' '}
         <button disabled={busy} onClick={() => answer(event, false)}>Deny</button>
       </> : <>
@@ -300,7 +315,7 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
       {childView && <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(childView.items, null, 2)}</pre>}
     </details>}
     <SessionArtifacts key={`artifacts-${sessionId}`} sessionId={sessionId} artifacts={view?.artifacts ?? []}
-      filesSupported={!!sessionCapabilities?.capabilities.files} readOnly={readOnly || view?.session.status !== 'active'} />
+      filesSupported={!!sessionCapabilities?.capabilities.files} readOnly={readOnly || view?.session.status !== 'active' || !sessionCapabilities?.capabilities.files} />
     {sessionCapabilities && (sessionCapabilities.capabilities.checkpoints || sessionCapabilities.capabilities.budget)
       && <SessionMaintenance key={`maintenance-${sessionId}`} sessionId={sessionId} capabilities={sessionCapabilities}
         readOnly={readOnly || view?.session.status !== 'active'} />}
