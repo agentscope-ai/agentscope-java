@@ -24,7 +24,6 @@ import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelContextWindows;
 import io.agentscope.core.model.ModelException;
-import io.agentscope.core.model.ModelSchedulers;
 import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolChoice;
 import io.agentscope.core.model.ToolSchema;
@@ -44,6 +43,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Flux;
@@ -400,7 +400,7 @@ public class DashScopeChatModel extends ChatModelBase {
                     .map(chatResponse -> annotateSkillOutput(chatResponse, skillActive));
         } else {
             // Non-streaming mode
-            return Flux.defer(
+            return ModelUtils.fromBlockingCallable(
                             () -> {
                                 try {
                                     DashScopeResponse response =
@@ -411,16 +411,15 @@ public class DashScopeChatModel extends ChatModelBase {
                                                     effectiveOptions.getAdditionalQueryParams());
                                     ChatResponse chatResponse =
                                             formatter.parseResponse(response, start);
-                                    return Flux.just(chatResponse);
+                                    return Objects.requireNonNull(chatResponse);
                                 } catch (Exception e) {
-                                    log.error("DashScope HTTP client error: {}", e.getMessage(), e);
-                                    return Flux.error(
-                                            new ModelException(
-                                                    "DashScope API call failed: " + e.getMessage(),
-                                                    e));
+
+                                    throw new ModelException(
+                                            "DashScope API call failed: " + e.getMessage(), e);
                                 }
                             })
-                    .subscribeOn(ModelSchedulers.requests());
+                    .doOnError(e -> log.error("DashScope HTTP client error: {}", e.getMessage(), e))
+                    .flux();
         }
     }
 

@@ -21,7 +21,6 @@ import com.anthropic.core.http.StreamResponse;
 import com.anthropic.errors.AnthropicServiceException;
 import com.anthropic.models.messages.MessageCreateParams;
 import com.anthropic.models.messages.MessageParam;
-import com.anthropic.models.messages.RawMessageStreamEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.model.ChatModelBase;
@@ -353,25 +352,29 @@ public class AnthropicChatModel extends ChatModelBase {
                                 AnthropicToolsHelper.validateMessageHistory(params);
 
                                 if (streamEnabled) {
-                                    // Make streaming API call
-                                    StreamResponse<RawMessageStreamEvent> streamResponse =
-                                            client.messages().createStreaming(params);
-
-                                    // Convert the SDK's Stream to Flux
-                                    return AnthropicResponseParser.parseStreamEvents(
-                                                    Flux.fromStream(streamResponse.stream()),
-                                                    startTime)
-                                            .doFinally(
-                                                    signalType -> {
+                                    return ModelUtils.fromBlockingCallable(
+                                                    () -> client.messages().createStreaming(params),
+                                                    ModelSchedulers.streams())
+                                            .onErrorMap(this::streamFailure)
+                                            .flatMapMany(
+                                                    stream -> {
                                                         try {
-                                                            streamResponse.close();
+                                                            return AnthropicResponseParser
+                                                                    .parseStreamEvents(
+                                                                            Flux.fromStream(
+                                                                                    stream
+                                                                                            .stream()),
+                                                                            startTime)
+                                                                    .doFinally(
+                                                                            signal ->
+                                                                                    closeStream(
+                                                                                            stream));
                                                         } catch (Exception e) {
-                                                            log.debug(
-                                                                    "Error closing stream"
-                                                                            + " response",
-                                                                    e);
+                                                            closeStream(stream);
+                                                            return Flux.error(streamFailure(e));
                                                         }
-                                                    });
+                                                    })
+                                            .doOnDiscard(StreamResponse.class, this::closeStream);
                                 } else {
                                     // For non-streaming, make a single call
                                     // via CompletableFuture
@@ -383,12 +386,7 @@ public class AnthropicChatModel extends ChatModelBase {
                                             .flux();
                                 }
                             } catch (Exception e) {
-                                return Flux.error(
-                                        new ModelException(
-                                                "Failed to stream Anthropic API: " + e.getMessage(),
-                                                e,
-                                                modelName,
-                                                "anthropic"));
+                                return Flux.error(streamFailure(e));
                             }
                         });
 
@@ -622,6 +620,19 @@ public class AnthropicChatModel extends ChatModelBase {
                             : ModelContextWindows.resolve(
                                     modelName, ModelContextWindows.ANTHROPIC));
             return model;
+        }
+    }
+
+    private ModelException streamFailure(Throwable e) {
+        return new ModelException(
+                "Failed to stream Anthropic API: " + e.getMessage(), e, modelName, "anthropic");
+    }
+
+    private void closeStream(StreamResponse<?> stream) {
+        try {
+            stream.close();
+        } catch (Exception e) {
+            log.debug("Error closing stream response", e);
         }
     }
 }
