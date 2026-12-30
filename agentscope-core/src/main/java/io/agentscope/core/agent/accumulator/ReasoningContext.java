@@ -169,7 +169,8 @@ public class ReasoningContext {
      * </ol>
      *
      * @hidden
-     * @return The complete reasoning message with all blocks, or null if no content
+     * @return The complete reasoning message, or null if neither content nor an explicit finish
+     *     reason was received
      */
     public Msg buildFinalMessage() {
         List<ContentBlock> blocks = new ArrayList<>();
@@ -190,8 +191,8 @@ public class ReasoningContext {
         List<ToolUseBlock> toolCalls = toolCallsAcc.buildAllToolCalls(outputLimitReached);
         blocks.addAll(serverToolResults.placeAfterToolCalls(toolCalls));
 
-        // If no content at all, return null
-        if (blocks.isEmpty()) {
+        // A provider may terminate without emitting a single content block (e.g. a filter).
+        if (blocks.isEmpty() && (finishReason == null || finishReason.isBlank())) {
             return null;
         }
 

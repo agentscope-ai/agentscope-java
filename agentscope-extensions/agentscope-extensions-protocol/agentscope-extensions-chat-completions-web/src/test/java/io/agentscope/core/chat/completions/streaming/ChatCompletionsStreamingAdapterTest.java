@@ -18,11 +18,20 @@ package io.agentscope.core.chat.completions.streaming;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Event;
+import io.agentscope.core.agent.EventSource;
 import io.agentscope.core.agent.EventType;
+import io.agentscope.core.agent.StreamOptions;
+import io.agentscope.core.chat.completions.builder.ChatCompletionsResponseBuilder;
 import io.agentscope.core.chat.completions.model.ChatCompletionsChunk;
+import io.agentscope.core.chat.completions.model.ChatCompletionsRequest;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -38,6 +47,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
 
@@ -171,8 +183,8 @@ class ChatCompletionsStreamingAdapterTest {
         }
 
         @Test
-        @DisplayName("Should add finish chunk for last event with stop reason")
-        void shouldAddFinishChunkForLastEventWithStopReason() {
+        @DisplayName("A last reasoning event is not the end of the agent run")
+        void lastReasoningEventDoesNotFinishTheRun() {
             Msg msg =
                     Msg.builder()
                             .role(MsgRole.ASSISTANT)
@@ -191,11 +203,37 @@ class ChatCompletionsStreamingAdapterTest {
                                 assertEquals(
                                         "Done", chunk.getChoices().get(0).getDelta().getContent());
                             })
+                    .verifyComplete();
+        }
+
+        @ParameterizedTest
+        @CsvSource({
+            "length,length",
+            "content_filter,content_filter",
+            "completed,stop",
+            "interrupted,stop"
+        })
+        void emptyFinalReplyHasSameReasonInJsonAndStream(String reason, String expected) {
+            Msg reply =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .metadata(Map.of(MessageMetadataKeys.FINISHED_REASON, reason))
+                            .build();
+            String jsonReason =
+                    new ChatCompletionsResponseBuilder()
+                            .buildResponse(new ChatCompletionsRequest(), reply, "req")
+                            .getChoices()
+                            .get(0)
+                            .getFinishReason();
+            assertEquals(expected, jsonReason);
+            StepVerifier.create(
+                            adapter.convertEventToChunks(
+                                    new Event(EventType.AGENT_RESULT, reply, true), "req", "model"))
                     .assertNext(
-                            chunk -> {
-                                // Finish chunk
-                                assertEquals("stop", chunk.getChoices().get(0).getFinishReason());
-                            })
+                            chunk ->
+                                    assertEquals(
+                                            jsonReason,
+                                            chunk.getChoices().get(0).getFinishReason()))
                     .verifyComplete();
         }
 
@@ -214,7 +252,12 @@ class ChatCompletionsStreamingAdapterTest {
             Event event = new Event(EventType.REASONING, msg, true); // isLast = true
 
             Flux<ChatCompletionsChunk> result =
-                    adapter.convertEventToChunks(event, "req-123", "gpt-4");
+                    adapter.convertEventToChunks(event, "req-123", "gpt-4")
+                            .concatWith(
+                                    adapter.convertEventToChunks(
+                                            new Event(EventType.AGENT_RESULT, msg, true),
+                                            "req-123",
+                                            "gpt-4"));
 
             StepVerifier.create(result)
                     .assertNext(
@@ -386,6 +429,103 @@ class ChatCompletionsStreamingAdapterTest {
     @DisplayName("Stream Integration Tests")
     class StreamIntegrationTests {
 
+        @ParameterizedTest(name = "interleaved reasoning, A is root: {0}")
+        @ValueSource(booleans = {false, true})
+        void interleavedReasoningEmitsEachTextOnceAndOnlyRootFinishes(boolean aIsRoot) {
+            ReActAgent agent = mock(ReActAgent.class);
+            EventSource a = aIsRoot ? null : EventSource.builder().sessionId("a").build();
+            EventSource b = EventSource.builder().sessionId("b").build();
+            Msg first = Msg.builder().role(MsgRole.ASSISTANT).textContent("A").build();
+            Msg second = Msg.builder().role(MsgRole.ASSISTANT).textContent("B").build();
+            Msg nextTurn = Msg.builder().role(MsgRole.ASSISTANT).textContent("next").build();
+            List<Msg> input = List.of();
+            when(agent.stream(eq(input), any(StreamOptions.class)))
+                    .thenReturn(
+                            Flux.just(
+                                    new Event(EventType.REASONING, first, false, a),
+                                    new Event(EventType.REASONING, second, false, b),
+                                    new Event(EventType.REASONING, first, true, a),
+                                    new Event(EventType.REASONING, second, true, b),
+                                    new Event(EventType.REASONING, nextTurn, true, b),
+                                    new Event(EventType.AGENT_RESULT, nextTurn, true, b),
+                                    new Event(EventType.AGENT_RESULT, first, true)));
+
+            StepVerifier.create(adapter.stream(agent, input, "id", "model"))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "A", chunk.getChoices().get(0).getDelta().getContent()))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "B", chunk.getChoices().get(0).getDelta().getContent()))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "next",
+                                            chunk.getChoices().get(0).getDelta().getContent()))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "stop", chunk.getChoices().get(0).getFinishReason()))
+                    .verifyComplete();
+        }
+
+        @Test
+        void intermediateTurnSubagentAndToolResultDoNotFinishStream() {
+            ReActAgent agent = mock(ReActAgent.class);
+            Msg turn =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .textContent("working")
+                            .metadata(Map.of(MessageMetadataKeys.FINISHED_REASON, "length"))
+                            .build();
+            Msg tool =
+                    Msg.builder()
+                            .role(MsgRole.TOOL)
+                            .content(
+                                    ToolResultBlock.of(
+                                            "1",
+                                            "search",
+                                            TextBlock.builder().text("found").build()))
+                            .build();
+            Msg reply =
+                    Msg.builder()
+                            .role(MsgRole.ASSISTANT)
+                            .metadata(Map.of(MessageMetadataKeys.FINISHED_REASON, "content_filter"))
+                            .build();
+            List<Msg> input =
+                    List.of(Msg.builder().role(MsgRole.USER).textContent("search").build());
+            when(agent.stream(eq(input), any(StreamOptions.class)))
+                    .thenReturn(
+                            Flux.just(
+                                    new Event(EventType.REASONING, turn, true),
+                                    new Event(
+                                            EventType.AGENT_RESULT,
+                                            turn,
+                                            true,
+                                            EventSource.builder().path("main/child").build()),
+                                    new Event(EventType.TOOL_RESULT, tool, true),
+                                    new Event(EventType.AGENT_RESULT, reply, true)));
+            StepVerifier.create(adapter.stream(agent, input, "id", "model"))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "working",
+                                            chunk.getChoices().get(0).getDelta().getContent()))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "[Tool: search] found",
+                                            chunk.getChoices().get(0).getDelta().getContent()))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "content_filter",
+                                            chunk.getChoices().get(0).getFinishReason()))
+                    .verifyComplete();
+        }
+
         @Test
         @DisplayName("Should stream complete conversation")
         void shouldStreamCompleteConversation() {
@@ -404,6 +544,7 @@ class ChatCompletionsStreamingAdapterTest {
                                                             TextBlock.builder()
                                                                     .text("Hello!")
                                                                     .build()))
+                                            .finishReason("SAFETY")
                                             .build());
                         }
 
@@ -425,8 +566,18 @@ class ChatCompletionsStreamingAdapterTest {
             Flux<ChatCompletionsChunk> result =
                     adapter.stream(agent, List.of(userMsg), "req-123", "test-model");
 
-            // Verify stream produces chunks and completes
-            StepVerifier.create(result).thenConsumeWhile(chunk -> true).verifyComplete();
+            StepVerifier.create(result)
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "Hello!",
+                                            chunk.getChoices().get(0).getDelta().getContent()))
+                    .assertNext(
+                            chunk ->
+                                    assertEquals(
+                                            "content_filter",
+                                            chunk.getChoices().get(0).getFinishReason()))
+                    .verifyComplete();
         }
     }
 

@@ -687,6 +687,23 @@ class ReasoningContextTest {
     }
 
     @Test
+    void onlyAnExplicitFinishReasonCreatesAContentlessResult() {
+        assertNull(context.buildFinalMessage());
+        context.processChunk(ChatResponse.builder().content(List.of()).finishReason(" ").build());
+        assertNull(context.buildFinalMessage());
+
+        List<Msg> deltas =
+                context.processChunk(ChatResponse.builder().finishReason("length").build());
+        assertTrue(deltas.isEmpty());
+        Msg result = context.buildFinalMessage();
+        assertNotNull(result);
+        assertTrue(result.getContent().isEmpty());
+        assertEquals("length", result.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
+        assertEquals(
+                Boolean.TRUE, result.getMetadata().get(MessageMetadataKeys.OUTPUT_LIMIT_REACHED));
+    }
+
+    @Test
     @DisplayName("Should report content filters without marking the output as truncated")
     void testContentFilterFinishReason() {
         context.processChunk(

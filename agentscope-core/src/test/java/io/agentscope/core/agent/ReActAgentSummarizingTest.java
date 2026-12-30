@@ -32,6 +32,7 @@ import io.agentscope.core.hook.HookEvent;
 import io.agentscope.core.hook.PostSummaryEvent;
 import io.agentscope.core.hook.PreSummaryEvent;
 import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
@@ -48,6 +49,8 @@ import io.agentscope.core.model.Model;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.permission.PermissionContextState;
 import io.agentscope.core.permission.PermissionDecision;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.InMemoryAgentStateStore;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
@@ -915,6 +918,77 @@ class ReActAgentSummarizingTest {
                     io.agentscope.core.util.MessageUtils.extractPendingToolCalls(
                                     agent.getAgentState(ctx).getContext(), "summary-facts")
                             .isEmpty());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void nestedSummaryInterruptReturnsInterruptedResult(boolean streaming) {
+        InMemoryAgentStateStore store = new InMemoryAgentStateStore();
+        MockModel reasoning = MockModel.withToolCall("test_tool", "call_1", Map.of());
+        MockModel model =
+                new MockModel("") {
+                    @Override
+                    public Flux<ChatResponse> stream(
+                            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+                        if (!tools.isEmpty()) {
+                            return reasoning.stream(messages, tools, options);
+                        }
+                        return Flux.error(
+                                new IllegalStateException(
+                                        "summary failed",
+                                        new RuntimeException(new InterruptedException())));
+                    }
+                };
+        try (ReActAgent agent =
+                ReActAgent.builder()
+                        .name("summary-interrupt")
+                        .model(model)
+                        .stateStore(store)
+                        .toolkit(new MockToolkit())
+                        .maxIters(1)
+                        .build()) {
+            Msg input = TestUtils.createUserMessage("User", "Summarize the result");
+            Msg result;
+            if (streaming) {
+                List<AgentEvent> events =
+                        agent.streamEvents(input).collectList().block(Duration.ofSeconds(10));
+                List<ModelCallEndEvent> ends =
+                        events.stream()
+                                .filter(ModelCallEndEvent.class::isInstance)
+                                .map(ModelCallEndEvent.class::cast)
+                                .toList();
+                assertEquals(2, ends.size());
+                assertEquals(FinishedReason.INTERRUPTED, ends.get(1).getFinishedReason());
+                result =
+                        events.stream()
+                                .filter(AgentResultEvent.class::isInstance)
+                                .map(AgentResultEvent.class::cast)
+                                .findFirst()
+                                .orElseThrow()
+                                .getResult();
+            } else {
+                result = agent.call(input).block(Duration.ofSeconds(10));
+            }
+            assertEquals(GenerateReason.INTERRUPTED, result.getGenerateReason());
+            List<Msg> saved =
+                    store.get(
+                                    null,
+                                    agent.getDefaultSessionId(),
+                                    agent.threadKey(null).stateEntry("agent_state"),
+                                    AgentState.class)
+                            .orElseThrow()
+                            .getContext();
+            Msg savedResult = saved.get(saved.size() - 1);
+            assertEquals(result.getId(), savedResult.getId());
+            assertEquals(GenerateReason.INTERRUPTED, savedResult.getGenerateReason());
+            assertTrue(
+                    saved.stream()
+                            .noneMatch(
+                                    msg ->
+                                            msg.getMetadata()
+                                                    .containsKey(
+                                                            MessageMetadataKeys.SUMMARY_FAILED)));
         }
     }
 

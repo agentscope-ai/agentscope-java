@@ -50,7 +50,7 @@ public class ChatResponse {
             Map<String, Object> metadata,
             String finishReason) {
         this.id = id;
-        this.content = content;
+        this.content = content == null ? List.of() : content;
         this.usage = usage;
         this.metadata = metadata;
         this.finishReason = finishReason;
@@ -68,7 +68,7 @@ public class ChatResponse {
     /**
      * Gets the content blocks containing the response content.
      *
-     * @return the list of content blocks
+     * @return the list of content blocks, empty for a frame without content
      */
     public List<ContentBlock> getContent() {
         return content;

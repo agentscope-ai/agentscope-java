@@ -19,20 +19,22 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Event;
+import io.agentscope.core.agent.EventSource;
 import io.agentscope.core.agent.EventType;
 import io.agentscope.core.agent.StreamOptions;
+import io.agentscope.core.chat.completions.builder.ChatCompletionsResponseBuilder;
 import io.agentscope.core.chat.completions.model.ChatCompletionsChunk;
 import io.agentscope.core.chat.completions.model.ToolCall;
 import io.agentscope.core.message.ContentBlock;
-import io.agentscope.core.message.GenerateReason;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Set;
 import reactor.core.publisher.Flux;
 
 /**
@@ -55,6 +57,7 @@ import reactor.core.publisher.Flux;
  * <ul>
  *   <li>{@link EventType#REASONING} - Text content and tool call decisions
  *   <li>{@link EventType#TOOL_RESULT} - Tool execution results
+ *   <li>{@link EventType#AGENT_RESULT} - Terminal finish reason
  * </ul>
  *
  * <p><b>Output Chunk Types:</b>
@@ -80,8 +83,8 @@ public class ChatCompletionsStreamingAdapter {
      *
      * <p><b>Text Deduplication:</b> In incremental mode, agents send text deltas (isLast=false)
      * followed by a final accumulated event (isLast=true). To avoid duplication, we filter text
-     * from the last REASONING event if incremental chunks were seen, while preserving tool calls
-     * and finish reasons.
+     * from the last REASONING event if incremental chunks were seen, while preserving tool calls.
+     * Only the root agent's final AGENT_RESULT supplies the finish reason.
      *
      * @param agent The agent to stream from
      * @param messages The messages to send to the agent
@@ -93,34 +96,33 @@ public class ChatCompletionsStreamingAdapter {
             ReActAgent agent, List<Msg> messages, String requestId, String model) {
         StreamOptions options =
                 StreamOptions.builder()
-                        .eventTypes(EventType.REASONING, EventType.TOOL_RESULT)
+                        .eventTypes(
+                                EventType.REASONING, EventType.TOOL_RESULT, EventType.AGENT_RESULT)
                         .incremental(true)
                         .build();
 
-        // Track if we've seen non-last REASONING events (indicates incremental mode)
-        AtomicBoolean hasSeenIncrementalReasoning = new AtomicBoolean(false);
-
         return agent.stream(messages, options)
                 .filter(event -> event.getMessage() != null)
-                .doOnNext(
-                        event -> {
-                            // Track if we see a non-last REASONING event (incremental chunk)
-                            if (event.getType() == EventType.REASONING && !event.isLast()) {
-                                hasSeenIncrementalReasoning.set(true);
-                            }
-                        })
-                .flatMap(
-                        event -> {
-                            // Filter out text from last REASONING events if we've seen incremental
-                            // ones
-                            if (event.getType() == EventType.REASONING
-                                    && event.isLast()
-                                    && hasSeenIncrementalReasoning.get()) {
-                                // This is the final accumulated text event, filter out its text
-                                // but keep tool calls and finish reason
-                                return convertEventToChunksWithoutText(event, requestId, model);
-                            }
-                            return convertEventToChunks(event, requestId, model);
+                .transformDeferred(
+                        events -> {
+                            // Each child invocation tags all its events with the same source;
+                            // null identifies the root. Track only unfinished reasoning turns.
+                            Set<EventSource> incrementalSources = new HashSet<>();
+                            return events.concatMap(
+                                    event -> {
+                                        EventSource source = event.getSource();
+                                        if (event.getType() == EventType.REASONING) {
+                                            if (!event.isLast()) {
+                                                incrementalSources.add(source);
+                                            } else if (incrementalSources.remove(source)) {
+                                                return convertEventToChunksWithoutText(
+                                                        event, requestId, model);
+                                            }
+                                        } else if (event.getType() == EventType.AGENT_RESULT) {
+                                            incrementalSources.remove(source);
+                                        }
+                                        return convertEventToChunks(event, requestId, model);
+                                    });
                         });
     }
 
@@ -143,7 +145,7 @@ public class ChatCompletionsStreamingAdapter {
      * Convert an agent event to chunks, excluding text content.
      *
      * <p>This is used for final accumulated events in incremental mode where we want to keep tool
-     * calls and finish reason but filter out duplicate text.
+     * calls but filter out duplicate text.
      *
      * @param event The agent event
      * @param requestId The request ID
@@ -169,6 +171,14 @@ public class ChatCompletionsStreamingAdapter {
         Msg msg = event.getMessage();
         if (msg == null) {
             return Flux.empty();
+        }
+        if (event.getType() == EventType.AGENT_RESULT) {
+            if (event.getSource() != null) {
+                return Flux.empty();
+            }
+            return Flux.just(
+                    ChatCompletionsChunk.finishChunk(
+                            requestId, model, ChatCompletionsResponseBuilder.finishReason(msg)));
         }
 
         List<ContentBlock> contentBlocks = msg.getContent();
@@ -247,28 +257,6 @@ public class ChatCompletionsStreamingAdapter {
                                     resultContent));
                 }
             }
-        }
-
-        // Add finish chunk if this is the last event
-        if (event.isLast()) {
-            // Determine finish reason based on GenerateReason or tool calls
-            // This mirrors the logic in ChatCompletionsResponseBuilder
-            String finishReason;
-            GenerateReason generateReason =
-                    event.getMessage() != null ? event.getMessage().getGenerateReason() : null;
-
-            if (generateReason == GenerateReason.TOOL_SUSPENDED) {
-                finishReason = "tool_calls";
-            } else if (generateReason == GenerateReason.MAX_ITERATIONS) {
-                finishReason = "length";
-            } else {
-                // Fall back to checking for tool calls in content
-                boolean hasToolCalls =
-                        contentBlocks.stream().anyMatch(block -> block instanceof ToolUseBlock);
-                finishReason = hasToolCalls ? "tool_calls" : "stop";
-            }
-
-            chunks.add(ChatCompletionsChunk.finishChunk(requestId, model, finishReason));
         }
 
         return Flux.fromIterable(chunks);

@@ -2333,8 +2333,9 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
      *     metadata
      */
     private Msg wrapStructuredResult(Msg result, JsonSchema schema) {
-        if (result == null) {
-            return null;
+        // A finish-only frame is a terminal outcome, not a structured payload to parse.
+        if (result == null || CallExecution.isFinishOnly(result)) {
+            return result;
         }
         String text = result.getTextContent();
         if (text == null || text.isBlank()) {
@@ -3922,14 +3923,15 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 }
 
                                 // Check finish conditions
-                                if (isFinished(eventMsg)) {
+                                boolean finishOnly = isFinishOnly(eventMsg);
+                                if (finishOnly || isFinished(eventMsg)) {
                                     // Structured output still pending: force the model to call
                                     // generate_response. Retry up to 3 times, then give up to
                                     // avoid a deadlock loop when the model refuses to call it.
                                     // The final-answer gate only fires on the attempt that is
                                     // actually returned, so an accept is never undone by a
                                     // forced retry.
-                                    if (soTool != null && !soCompleted) {
+                                    if (!finishOnly && soTool != null && !soCompleted) {
                                         if (soForceToolChoiceCount < 3) {
                                             soForceToolChoiceCount++;
                                             log.debug(
@@ -3965,7 +3967,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         return Mono.empty();
                                     }
                                     IncompleteTaskSummary incompleteSummary =
-                                            incompleteTaskContinuationTarget(eventMsg, iter);
+                                            finishOnly
+                                                    ? null
+                                                    : incompleteTaskContinuationTarget(
+                                                            eventMsg, iter);
                                     if (incompleteSummary != null) {
                                         incompleteTaskContinuations++;
                                         consecutiveIncompleteTaskContinuations++;
@@ -6269,7 +6274,7 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 // elsewhere callers get the original error.
                 return Mono.error(nativeResponseFormat != null ? gateError : gateError.getCause());
             }
-            if (error instanceof InterruptedException) {
+            if (ExceptionUtils.containsInterruptedException(error)) {
                 return Mono.error(error);
             }
             log.error("Error generating summary", error);
@@ -6329,6 +6334,14 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                             toolCall ->
                                     toolCall.isServerTool()
                                             && inlineResultIds.contains(toolCall.getId()));
+        }
+
+        // A provider can explicitly end a call without producing any blocks. This is not a
+        // thinking-only reply that needs another reasoning round.
+        private static boolean isFinishOnly(Msg msg) {
+            return msg != null
+                    && msg.getContent().isEmpty()
+                    && msg.getMetadata().containsKey(MessageMetadataKeys.FINISHED_REASON);
         }
 
         private record IncompleteTaskSummary(

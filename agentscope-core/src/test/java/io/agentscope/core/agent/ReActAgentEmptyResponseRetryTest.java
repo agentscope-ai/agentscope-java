@@ -18,6 +18,7 @@ package io.agentscope.core.agent;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -28,12 +29,18 @@ import static org.mockito.Mockito.when;
 
 import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.test.TestUtils;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.ModelCallEndEvent;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.FinishedReason;
+import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.core.util.JsonUtils;
@@ -43,6 +50,8 @@ import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import reactor.core.publisher.Flux;
 
@@ -158,6 +167,69 @@ class ReActAgentEmptyResponseRetryTest {
         assertNotNull(result);
         assertTrue(result.hasContentBlocks(TextBlock.class));
         verify(mockModel, times(1)).stream(anyList(), anyList(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void finishOnlyFilterReturnsAnEmptyMessageWithoutRetry(boolean streaming) {
+        ChatResponse frame = ChatResponse.builder().id("filtered").finishReason("SAFETY").build();
+        when(mockModel.stream(anyList(), any(), any())).thenReturn(Flux.just(frame));
+        try (ReActAgent agent = buildAgent(2)) {
+            Msg input = TestUtils.createUserMessage("user", "hello");
+            Msg result;
+            if (streaming) {
+                List<AgentEvent> events =
+                        agent.streamEvents(input).collectList().block(TEST_TIMEOUT);
+                List<ModelCallEndEvent> ends =
+                        events.stream()
+                                .filter(ModelCallEndEvent.class::isInstance)
+                                .map(ModelCallEndEvent.class::cast)
+                                .toList();
+                assertEquals(1, ends.size());
+                assertEquals("SAFETY", ends.get(0).getFinishReason());
+                assertEquals(FinishedReason.CONTENT_FILTER, ends.get(0).getFinishedReason());
+                result =
+                        events.stream()
+                                .filter(AgentResultEvent.class::isInstance)
+                                .map(AgentResultEvent.class::cast)
+                                .findFirst()
+                                .orElseThrow()
+                                .getResult();
+            } else {
+                result = agent.call(input).block(TEST_TIMEOUT);
+            }
+            assertNotNull(result);
+            assertEquals("filtered", result.getId());
+            assertTrue(result.getContent().isEmpty());
+            assertEquals(
+                    "content_filter",
+                    result.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
+            verify(mockModel).stream(anyList(), any(), any());
+        }
+    }
+
+    @Test
+    void nativeStructuredOutputPreservesFinishOnlyFilterWithoutFallback() {
+        when(mockModel.supportsNativeStructuredOutput()).thenReturn(true);
+        ChatResponse frame = ChatResponse.builder().id("filtered").finishReason("SAFETY").build();
+        when(mockModel.stream(anyList(), any(), any())).thenReturn(Flux.just(frame));
+        try (ReActAgent agent = buildAgent(2)) {
+            Msg result =
+                    agent.call(TestUtils.createUserMessage("user", "hello"), Map.class)
+                            .block(TEST_TIMEOUT);
+
+            ArgumentCaptor<GenerateOptions> options =
+                    ArgumentCaptor.forClass(GenerateOptions.class);
+            verify(mockModel).stream(anyList(), any(), options.capture());
+            assertNotNull(options.getValue().getResponseFormat());
+            assertNotNull(result);
+            assertEquals("filtered", result.getId());
+            assertTrue(result.getContent().isEmpty());
+            assertEquals(
+                    "content_filter",
+                    result.getMetadata().get(MessageMetadataKeys.FINISHED_REASON));
+            assertNull(result.getMetadata().get(MessageMetadataKeys.STRUCTURED_OUTPUT));
+        }
     }
 
     private ReActAgent buildAgent(int maxIters) {
