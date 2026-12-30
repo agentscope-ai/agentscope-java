@@ -15,6 +15,7 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { workspaceFile } from './workspace-file-fixture';
 import type { McpOAuthConnection } from '../src/api/mcpOAuth';
 
 for (const scenario of ['agent', 'cancel', 'denied'] as const) {
@@ -42,6 +43,7 @@ for (const scenario of ['agent', 'cancel', 'denied'] as const) {
       const req = route.request(), path = new URL(req.url()).pathname;
       if (!path.startsWith('/api/')) return route.continue();
       const json = (body: unknown) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
+      if (path === '/api/auth/dev-session') return route.fulfill({ status: 404 });
       if (path === '/api/auth/me') return json({ userId: 'alice', username: 'alice', roles: ['admin'] });
       if (path === '/api/v1/me/scope') return json({ tenant: 'default', namespace: 'personal', mode: 'multi', selectorVisible: true, namespaces: [{ tenant: 'default', name: 'personal', kind: 'personal', roles: ['admin', 'developer'] }] });
       if (path === '/api/v1/agents/agent') return json({ agent: catalog });
@@ -52,9 +54,10 @@ for (const scenario of ['agent', 'cancel', 'denied'] as const) {
       if (path === '/api/v1/agents/agent/bindings') return json({ items: [{ id: 'binding', kind: 'managed', enabled: true }] });
       if (path === '/api/v1/agents/agent/overview') return json({ readiness: { state: 'ready', reasons: [] }, runtime: {}, activity: {}, inventory: {}, summary: {} });
       if (path === '/api/workspaces/review/revisions' || path === '/api/workspaces/review/agents') return json({ items: [] });
-    if (path === '/api/workspaces/review') return json({ id: 'review', name: 'CRM workspace', version: 1 });
-      if (path === '/api/workspaces/review/tools') return json({ mcpServers: [server], tools: [] });
-      if (path.endsWith('/file')) return json({ content: '', path: 'AGENTS.md' });
+      if (path.endsWith('/resources/workspace/review/access')) return json({ decisions: [{ action: 'edit', allowed: true }] });
+      if (path === '/api/workspaces/review') return json({ id: 'review', name: 'CRM workspace', version: 1 });
+      if (path === '/api/workspaces/review/tools') return json({ version: 1, mcpServers: [server], tools: [] });
+      if (path.endsWith('/file')) return json(workspaceFile('AGENTS.md', ''));
       if (path === '/api/vaults') return json([{ id: 'vault', displayName: 'CRM team', createdAt: 1, updatedAt: 1 }]);
       if (path === '/api/vaults/vault/oauth-connections') {
         if (req.method() === 'POST') {

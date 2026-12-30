@@ -37,15 +37,17 @@ export default function AgentToolsPage() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [browseOpen, setBrowseOpen] = useState(false);
   const linked = agent?.workspaceId;
-  const toolsEditable = canEdit && (!linked || !!agent?.workspaceBinding?.overrides.includes('tools'));
-  const mcpEditable = toolsEditable && (!linked || !!agent?.workspaceBinding?.overrides.includes('mcpServers'));
+  const overrides = agent?.workspaceBinding?.overrides ?? [];
+  const hasToolsOverride = overrides.includes('tools');
+  const toolsEditable = canEdit && (!linked || hasToolsOverride);
+  const mcpEditable = toolsEditable && (!linked || overrides.includes('mcpServers'));
 
   const bumpRefresh = () => { setRefreshKey(k => k + 1); void refreshAgent?.(); };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
       {linked ? (
-        <LinkedWorkspaceBanner workspaceId={linked} resource="tools" hasOverrides={!!agent?.workspaceBinding?.overrides.includes('tools')} />
+        <LinkedWorkspaceBanner workspaceId={linked} resource="tools" hasOverrides={hasToolsOverride} />
       ) : (
         <div style={helpStyle}>
           Choose the tools this Agent can use in new sessions, and select <b>Ask</b> when
@@ -58,7 +60,7 @@ export default function AgentToolsPage() {
         Use its Runtime Profile for sandbox and approval settings. MCP connections can be configured below.
       </div>}
       <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
-        {agent && <McpConnectionsEditor servers={agent.mcpServers ?? []} tools={agent.tools ?? []} readOnly={!mcpEditable} canConnect={canEdit} onOAuthConnected={async vaultId => {
+        {agent && <McpConnectionsEditor key={agentId} version={agent.version} servers={agent.mcpServers ?? []} tools={agent.tools ?? []} readOnly={!mcpEditable} canConnect={canEdit} onOAuthConnected={async vaultId => {
           const latest = await getAgent(agentId);
           if (!(latest.defaultVaultIds ?? []).includes(vaultId)) {
             await updateAgent(agentId, { name: latest.name, version: latest.version, defaultVaultIds: [...(latest.defaultVaultIds ?? []), vaultId] });
@@ -69,6 +71,7 @@ export default function AgentToolsPage() {
           bumpRefresh();
         }} />}
         <ToolsActivePanel
+          key={agentId}
           agentId={agentId}
           refreshKey={refreshKey}
           onChange={bumpRefresh}
@@ -84,7 +87,7 @@ export default function AgentToolsPage() {
             <DialogDescription>Choose built-in tools and add MCP connections for this Agent.</DialogDescription>
           </DialogHeader>
           <div className="relative min-h-0 flex-1 overflow-hidden">
-            <ToolsCatalogPanel agentId={agentId} onSaved={bumpRefresh} allowMcp={mcpEditable} />
+            <ToolsCatalogPanel key={agentId} agentId={agentId} onSaved={bumpRefresh} allowMcp={mcpEditable} />
           </div>
         </DialogContent>
       </Dialog>

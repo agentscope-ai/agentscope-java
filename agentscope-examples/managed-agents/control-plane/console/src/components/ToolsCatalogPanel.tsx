@@ -14,20 +14,22 @@
  * limitations under the License.
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
-import { getAgent } from '../api/agents';
+import React, { useEffect, useId, useMemo, useState } from 'react';
+import { builtinToolsetIssue, getAgent, type AgentDefinition, type AgentToolset } from '../api/agents';
 import {
   BuiltinToolInfo,
+  type BuiltinConfigChange,
   McpCatalogEntry,
   McpServerConfig,
   ToolPermissionType,
+  builtinConfigChanges,
+  managedFileStatus,
   computeEnabledBuiltins,
   computeToolPolicies,
   fetchBuiltinCatalog,
   fetchMcpCatalog,
   installMcpServer,
-  listInstalledMcpNames,
-  saveBuiltinToolConfig,
+  saveBuiltinChanges,
 } from '../api/tools';
 
 interface Props {
@@ -65,7 +67,7 @@ const S: Record<string, React.CSSProperties> = {
     background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: 10,
     padding: '12px 14px', marginBottom: 8,
   },
-  cb: { marginTop: 4 },
+  cb: { marginTop: 4, width: 'auto', flexShrink: 0, alignSelf: 'flex-start' },
   rowName: { fontWeight: 600, color: '#0f172a', fontSize: '0.9rem' },
   rowDesc: { color: '#64748b', fontSize: '0.82rem', marginTop: 2, lineHeight: 1.45 },
   addBtn: {
@@ -137,13 +139,9 @@ export default function ToolsCatalogPanel({ agentId, onSaved, allowMcp = true }:
 
 function BuiltinTab({ agentId, onSaved }: { agentId: string; onSaved: () => void }) {
   const [catalog, setCatalog] = useState<BuiltinToolInfo[]>([]);
+  const [snapshot, setSnapshot] = useState<AgentDefinition>();
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const [enabled, setEnabled] = useState<Set<string>>(new Set());
-  const [policies, setPolicies] = useState<Map<string, ToolPermissionType>>(new Map());
-  const [dirty, setDirty] = useState(false);
-
   useEffect(() => {
     let cancelled = false;
     setLoading(true); setErr(null);
@@ -151,45 +149,49 @@ function BuiltinTab({ agentId, onSaved }: { agentId: string; onSaved: () => void
       .then(([cat, agent]) => {
         if (cancelled) return;
         setCatalog(cat);
-        setEnabled(computeEnabledBuiltins(cat, agent.tools));
-        const loaded = computeToolPolicies(agent.tools);
-        const next = new Map<string, ToolPermissionType>();
-        for (const b of cat) {
-          next.set(b.id, loaded.get(b.id) ?? 'always_allow');
-        }
-        setPolicies(next);
-        setDirty(false);
+        setSnapshot(agent);
       })
       .catch(e => { if (!cancelled) setErr(e instanceof Error ? e.message : 'Failed'); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [agentId]);
 
-  function toggle(id: string) {
-    setEnabled(prev => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-    setDirty(true);
-  }
+  if (err) return <div role="alert" style={S.err}>{err}</div>;
+  if (loading || snapshot?.id !== agentId) return <div style={S.body}>Loading…</div>;
+  return <BuiltinToolForm key={snapshot.version} catalog={catalog} tools={snapshot.tools}
+    onSave={async updates => {
+      setSnapshot(await saveBuiltinChanges(snapshot, updates));
+      onSaved();
+    }} />;
+}
 
-  function setPolicy(id: string, type: ToolPermissionType) {
-    setPolicies(prev => {
-      const next = new Map(prev);
-      next.set(id, type);
-      return next;
-    });
-    setDirty(true);
+export function BuiltinToolForm({ catalog, tools, onSave, workspaceDraft = false }: {
+  catalog: BuiltinToolInfo[];
+  tools?: AgentToolset[];
+  onSave: (updates: BuiltinConfigChange[]) => void | Promise<void>;
+  workspaceDraft?: boolean;
+}) {
+  const descriptionPrefix = useId();
+  const [enabled, setEnabled] = useState(() => computeEnabledBuiltins(catalog, tools));
+  const [policies, setPolicies] = useState(() => computeToolPolicies(catalog, tools));
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+  const updates = builtinConfigChanges(catalog, tools, enabled, policies);
+  const dirty = updates.length > 0;
+
+  function toggle(id: string) {
+    const next = new Set(enabled);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setEnabled(next);
   }
 
   async function save() {
-    setSaving(true); setErr(null);
+    if (!dirty || saving) return;
+    setSaving(true);
+    setErr('');
     try {
-      await saveBuiltinToolConfig(agentId, catalog, enabled, policies);
-      setDirty(false);
-      onSaved();
+      await onSave(updates);
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : 'Save failed');
     } finally {
@@ -214,55 +216,69 @@ function BuiltinTab({ agentId, onSaved }: { agentId: string; onSaved: () => void
     padding: '4px 8px',
     color: '#475569',
     background: '#ffffff',
+    width: 'auto',
     flexShrink: 0,
   };
+
+  const issue = builtinToolsetIssue(tools);
+  if (issue) return <p role="alert">{workspaceDraft ? '检测到重复的 agent_toolset。请修复重复组后再编辑工具。' : issue}</p>;
 
   return (
     <>
       <div style={S.body}>
-        {loading && <div style={{ color: '#64748b' }}>Loading…</div>}
         {err && <div style={S.err}>{err}</div>}
-        {!loading && Array.from(groups.entries()).map(([group, items]) => (
+        {Array.from(groups.entries()).map(([group, items]) => (
           <div key={group}>
             <div style={S.groupHeader}>{group}</div>
             {items.map(b => (
-              <label key={b.id} style={S.row}>
-                <input
-                  type="checkbox"
-                  checked={enabled.has(b.id)}
-                  onChange={() => toggle(b.id)}
-                  style={S.cb}
-                />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={S.rowName}>{b.id}</div>
-                  {b.description && <div style={S.rowDesc}>{b.description}</div>}
-                </div>
+              <div key={b.id} style={S.row}>
+                <label style={{ display: 'flex', gap: 12, flex: 1, minWidth: 0 }}>
+                  <input
+                    type="checkbox"
+                    aria-label={b.requiresExplicitEnable ? b.id : undefined}
+                    aria-describedby={b.requiresExplicitEnable ? `${descriptionPrefix}-${b.id}` : undefined}
+                    disabled={saving}
+                    checked={enabled.has(b.id)}
+                    onChange={() => toggle(b.id)}
+                    style={S.cb}
+                  />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={S.rowName}>{b.id}</div>
+                    <div id={b.requiresExplicitEnable ? `${descriptionPrefix}-${b.id}` : undefined}>
+                      {b.requiresExplicitEnable && <div style={S.rowDesc}>{workspaceDraft ? 'Managed（已保存）' : 'Managed (saved)'} · {managedFileStatus(b, tools, workspaceDraft ? 'zh' : 'en')}</div>}
+                      {b.description && <div style={S.rowDesc}>{b.description}</div>}
+                    </div>
+                  </div>
+                </label>
                 <select
+                  aria-label={workspaceDraft ? b.id + ' 权限' : `Permission for ${b.id}`}
                   style={policySelectStyle}
                   value={policies.get(b.id) ?? 'always_allow'}
-                  disabled={!enabled.has(b.id)}
-                  onClick={e => e.stopPropagation()}
-                  onChange={e => setPolicy(b.id, e.target.value as ToolPermissionType)}
-                  title="Auto runs without asking; Ask pauses for confirmation"
+                  disabled={saving || !enabled.has(b.id)}
+                  onChange={e => setPolicies(new Map(policies).set(b.id, e.target.value as ToolPermissionType))}
+                  title={workspaceDraft ? '拒绝会阻止工具执行' : 'Auto runs immediately. Ask requires approval. Deny blocks execution.'}
                 >
-                  <option value="always_allow">Auto</option>
-                  <option value="always_ask">Ask</option>
+                  <option value="always_allow">{workspaceDraft ? '允许调用' : 'Auto'}</option>
+                  <option value="always_ask">{workspaceDraft ? '每次询问' : 'Ask'}</option>
+                  <option value="deny">{workspaceDraft ? '拒绝调用' : 'Deny'}</option>
                 </select>
-              </label>
+              </div>
             ))}
           </div>
         ))}
       </div>
       <div style={S.footer}>
         <span style={S.status}>
-          {dirty ? `${enabled.size} of ${catalog.length} enabled — unsaved` : `${enabled.size} of ${catalog.length} enabled`}
+          {workspaceDraft ? `已配置启用 ${enabled.size} / ${catalog.length}` : `${enabled.size} of ${catalog.length} configured on`}
+          {dirty && (workspaceDraft ? ' · 待保存' : ' — unsaved')}
         </span>
         <button
           style={{ ...S.saveBtn, ...((!dirty || saving) ? S.saveBtnDisabled : {}) }}
+          type="button"
           onClick={save}
           disabled={!dirty || saving}
         >
-          {saving ? 'Saving…' : 'Save'}
+          {workspaceDraft ? '保存工具权限' : saving ? 'Saving…' : 'Save'}
         </button>
       </div>
     </>
@@ -271,7 +287,7 @@ function BuiltinTab({ agentId, onSaved }: { agentId: string; onSaved: () => void
 
 function McpTab({ agentId, onSaved }: { agentId: string; onSaved: () => void }) {
   const [catalog, setCatalog] = useState<McpCatalogEntry[]>([]);
-  const [installed, setInstalled] = useState<Set<string>>(new Set());
+  const [snapshot, setSnapshot] = useState<AgentDefinition>();
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [adding, setAdding] = useState<McpCatalogEntry | null>(null);
@@ -279,11 +295,11 @@ function McpTab({ agentId, onSaved }: { agentId: string; onSaved: () => void }) 
   useEffect(() => {
     let cancelled = false;
     setLoading(true); setErr(null);
-    Promise.all([fetchMcpCatalog(agentId), listInstalledMcpNames(agentId)])
-      .then(([cat, inst]) => {
+    Promise.all([fetchMcpCatalog(agentId), getAgent(agentId)])
+      .then(([cat, agent]) => {
         if (cancelled) return;
         setCatalog(cat);
-        setInstalled(inst.names);
+        setSnapshot(agent);
       })
       .catch(e => { if (!cancelled) setErr(e instanceof Error ? e.message : 'Failed'); })
       .finally(() => { if (!cancelled) setLoading(false); });
@@ -291,12 +307,13 @@ function McpTab({ agentId, onSaved }: { agentId: string; onSaved: () => void }) 
   }, [agentId]);
 
   async function install(name: string, server: McpServerConfig) {
-    await installMcpServer(agentId, name, server);
-    setInstalled(prev => new Set([...prev, name]));
+    if (!snapshot) throw new Error('Reload the Agent definition before adding a server.');
+    setSnapshot(await installMcpServer(agentId, name, server, snapshot));
     setAdding(null);
     onSaved();
   }
 
+  const installed = new Set(snapshot?.mcpServers?.map(s => s.name));
   return (
     <>
       <div style={S.body}>

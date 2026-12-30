@@ -269,23 +269,135 @@ test("workspace MCP editing preserves other tools and defaults to explicit appro
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (init.method === "GET")
       return Response.json({
+        version: 7,
         tools,
         mcpServers: [{ name: "old", url: "https://old.test/mcp" }],
       });
     assert.equal(init.method, "PUT");
     const value = JSON.parse(init.body);
+    assert.equal(value.expectedVersion, 7);
     assert.deepEqual(value.tools[0], tools[0]);
     assert.equal(value.mcpServers.length, 2);
     assert.equal(
       value.tools[1].defaultConfig.permissionPolicy.type,
       "always_ask",
     );
-    return Response.json(value);
+    return Response.json({ ...value, version: 8 });
   });
   const updated = await client
     .workspace("w")
     .setMcp({ name: "new", url: "https://new.test/mcp", transport: "http" });
   assert.equal(updated.mcpServers[1].name, "new");
+  assert.equal(updated.version, 8);
+});
+
+test("workspace MCP edits reject incomplete snapshots before writing", async (t) => {
+  const w = client.workspace("w");
+  const fetch = t.mock.method(globalThis, "fetch");
+  for (const draft of [
+    { tools: [], mcpServers: [] },
+    { version: 1, tools: [] },
+    { version: 2, tools: {}, mcpServers: [] },
+  ]) {
+    fetch.mock.mockImplementation(async (_, init) => {
+      assert.equal(init.method, "GET");
+      return Response.json(draft);
+    });
+    await assert.rejects(w.removeMcp("docs"), (err) => err.code === "PROTOCOL");
+    assert.throws(() => w.setTools({ ...draft, version: draft.version }), (err) => err.code === "VERSION");
+  }
+  fetch.mock.mockImplementation(async () => Response.json({ version: 4, tools: null, mcpServers: null }));
+  assert.deepEqual(await w.tools(), { version: 4, tools: [], mcpServers: [] });
+});
+
+test("workspace file conditions use the revision returned with the exact content", async (t) => {
+  const w = client.workspace("w");
+  const path = "AGENTS.md";
+  const route = base + "/api/workspaces/w/file";
+  const fetch = t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(url, route + "?path=AGENTS.md");
+    return Response.json({ path, content: "draft\r\n", revision: "r1" });
+  });
+  const opened = await w.read(path);
+  fetch.mock.mockImplementation(async (url, init) => {
+    assert.equal(url, route);
+    assert.deepEqual(JSON.parse(init.body), { path, content: "", expectedRevision: "r1" });
+    return Response.json({ path, revision: "r2" });
+  });
+  const saved = await w.write(path, "", { expectedRevision: opened.revision });
+  assert.equal(saved.revision, "r2");
+  fetch.mock.mockImplementation(async (url, init) => {
+    assert.equal(init.method, "DELETE");
+    assert.equal(url, route + "?path=AGENTS.md&expectedRevision=r2");
+    return Response.json({ error: "changed" }, { status: 409 });
+  });
+  await assert.rejects(w.remove(path, { expectedRevision: saved.revision }), (err) => err.status === 409);
+  fetch.mock.mockImplementation(async (_, init) => {
+    assert.deepEqual(JSON.parse(init.body), { path, content: "new", createOnly: true });
+    return Response.json({ path });
+  });
+  await assert.rejects(w.write(path, "new", { createOnly: true }), (err) => err.code === "PROTOCOL");
+  assert.throws(() => w.write(path, "", { createOnly: true, expectedRevision: "r2" }), (err) => err.code === "VERSION");
+});
+
+test("workspace child files use raw Markdown and the opened child revision", async (t) => {
+  const w = client.workspace("w");
+  const markdown = "---\r\n# keep this comment\r\nx-vendor: true\r\n---\r\n\r\nReview.\r\n";
+  const child = { name: "review", markdown, revision: "r1" };
+  const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, base + "/api/workspaces/w/subagents");
+    assert.equal(init.method, "GET");
+    return Response.json([child]);
+  });
+  assert.deepEqual(await w.subagentDrafts(), [child]);
+  const writes = [];
+  fetch.mock.mockImplementation(async (url, init) => {
+    writes.push([init.method, url, init.body && JSON.parse(init.body)]);
+    return Response.json({ error: "changed" }, { status: 409 });
+  });
+  await assert.rejects(w.putSubagent("review", markdown, { expectedRevision: "r1" }), (err) => err.status === 409);
+  await assert.rejects(w.putSubagent("review", markdown, { createOnly: true }), (err) => err.status === 409);
+  await assert.rejects(w.removeSubagent("review", { expectedRevision: "r1" }), (err) => err.status === 409);
+  assert.throws(() => w.putSubagent("review", markdown, { expectedRevision: "" }), (err) => err.code === "VERSION");
+  assert.throws(() => w.putSubagent("review", markdown, {}), (err) => err.code === "VERSION");
+  assert.throws(() => w.removeSubagent("review", { expectedRevision: undefined }), (err) => err.code === "VERSION");
+  const url = base + "/api/workspaces/w/subagents/review";
+  assert.deepEqual(writes, [
+    ["PUT", url, { markdown, expectedRevision: "r1" }],
+    ["PUT", url, { markdown, createOnly: true }],
+    ["DELETE", url + "?expectedRevision=r1", undefined],
+  ]);
+  for (const draft of [{ markdown }, { revision: "r1" }]) {
+    fetch.mock.mockImplementation(async () => Response.json([{ name: "review", ...draft }]));
+    await assert.rejects(w.subagentDrafts(), (err) => err.code === "PROTOCOL");
+    fetch.mock.mockImplementation(async () => Response.json({ name: "review", ...draft }));
+    await assert.rejects(w.putSubagent("review", markdown, { createOnly: true }), (err) => err.code === "PROTOCOL");
+  }
+  fetch.mock.mockImplementation(async () => Response.json(child));
+  assert.deepEqual(await w.putSubagent("review", markdown, { createOnly: true }), {
+    ...child, path: "subagents/review.md",
+  });
+});
+
+test("unversioned SDK callers can still upsert and delete a child or replace tools", async (t) => {
+  const w = client.workspace("w");
+  const path = "subagents/review.md";
+  const resources = { tools: [], mcpServers: [] };
+  const writes = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    writes.push([init.method, url.slice(base.length), init.body && JSON.parse(init.body)]);
+    return init.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ path });
+  });
+  await w.putSubagent("review", "new");
+  assert.deepEqual(await w.putSubagent("review", "replacement"), { path });
+  await w.removeSubagent("review");
+  await w.setTools(resources);
+  assert.deepEqual(writes, [
+    ["PUT", "/api/workspaces/w/file", { path, content: "new" }],
+    ["PUT", "/api/workspaces/w/file", { path, content: "replacement" }],
+    ["DELETE", "/api/workspaces/w/file?path=" + path, undefined],
+    ["PUT", "/api/workspaces/w/tools", resources],
+  ]);
 });
 
 test("inbox follows empty pages and batches read receipts across sessions", async (t) => {

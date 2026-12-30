@@ -26,10 +26,16 @@ export interface SubagentInfo {
   workspaceMode: 'isolated' | 'shared';
   workspacePath?: string;
   hasInlineBody: boolean;
+  revision?: string;
+  inlineBody?: string;
+  parseError?: string;
+  diagnostics?: { path: string; field: string; message: string }[];
   sourceAgentId?: string;
 }
 
 export interface SubagentUpsertRequest {
+  createOnly?: boolean;
+  expectedRevision?: string;
   description: string;
   model?: string;
   maxIters?: number;
@@ -93,10 +99,10 @@ export async function createFromAgent(
   return res.json();
 }
 
-export async function deleteSubagent(agentId: string, name: string): Promise<void> {
-  const res = await fetch(`${base(agentId)}/${encodeURIComponent(name)}`, {
+export async function deleteSubagent(agentId: string, name: string, expectedRevision: string): Promise<void> {
+  const res = await fetch(`${base(agentId)}/${encodeURIComponent(name)}?expectedRevision=${encodeURIComponent(expectedRevision)}`, {
     method: 'DELETE',
     headers: authHeaders(),
   });
-  if (!res.ok && res.status !== 204) throw new Error('Failed to delete subagent');
+  if (!res.ok) throw new Error(await res.text() || 'Failed to delete subagent');
 }

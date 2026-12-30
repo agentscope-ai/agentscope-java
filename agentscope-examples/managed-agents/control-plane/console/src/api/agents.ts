@@ -94,6 +94,7 @@ export interface AgentDefinition {
   tools?: AgentToolset[];
   mcpServers?: McpServerSpec[];
   skills?: SkillRef[];
+  multiagent?: Record<string, unknown> | null;
   scope: 'global' | 'user';
   ownerId?: string;
   createdAt: number;
@@ -123,6 +124,11 @@ export interface AgentDefinition {
   catalogMetadata?: Record<string, unknown>;
 }
 
+// Older definition responses encode an empty list of local overrides as null.
+export type AgentDefinitionPayload = Omit<AgentDefinition, 'workspaceBinding'> & {
+  workspaceBinding?: (Omit<WorkspaceBinding, 'overrides'> & { overrides?: string[] | null }) | null;
+};
+
 export interface AgentVersionEntry {
   version: number;
   snapshot?: Record<string, unknown>;
@@ -147,6 +153,7 @@ export interface AgentCreateRequest {
   tools?: AgentToolset[];
   mcpServers?: McpServerSpec[];
   skills?: SkillRef[];
+  multiagent?: Record<string, unknown> | null;
   workspacePath?: string;
   /** First-class Workspace to link (skills/tools/AGENTS.md source). */
   workspaceId?: string;
@@ -196,7 +203,7 @@ export async function getAgent(id: string): Promise<AgentDefinition> {
     }
     throw await readApiError(definitionRes, 'Failed to load Agent definition');
   }
-  const definitionBody = await definitionRes.json() as { definition: AgentDefinition };
+  const definitionBody = await definitionRes.json() as { definition: AgentDefinitionPayload };
   return mergeCatalogDefinition(catalogBody.agent, definitionBody.definition, bindings);
 }
 
@@ -225,37 +232,53 @@ export async function createAgent(req: AgentCreateRequest): Promise<AgentDefinit
     }),
   });
   if (!res.ok) throw await readApiError(res, 'Failed to create agent');
-  const body = await res.json() as { agent: CatalogAgent; definition?: AgentDefinition; binding?: CatalogBinding };
+  const body = await res.json() as { agent: CatalogAgent; definition?: AgentDefinitionPayload; binding?: CatalogBinding };
   const bindings = body.binding ? [body.binding] : [];
   return body.definition
     ? mergeCatalogDefinition(body.agent, body.definition, bindings)
     : catalogToDefinition(body.agent, body.binding?.kind ?? runtimeKind);
 }
 
+/** The definition API keys each built-in toolset by type and mcpServerName. */
+export function builtinToolsetIssue(tools?: AgentToolset[]): string | undefined {
+  const names = new Set<string>();
+  for (const group of tools ?? []) {
+    if (group.type !== 'agent_toolset') continue;
+    const name = group.mcpServerName ?? '';
+    if (names.has(name)) return 'Duplicate agent_toolset groups. Repair the duplicate groups in the definition before editing tools.';
+    names.add(name);
+  }
+}
+
 export async function updateAgent(
   id: string,
   req: AgentCreateRequest,
+  snapshot?: AgentDefinition,
 ): Promise<AgentDefinition> {
   // Definition editors update different slices independently. Materialize a
   // complete definition before PATCH so an omitted tools/skills/workspace
   // field cannot erase configuration owned by another editor.
-  const current = await getAgent(id);
+  const current = snapshot ?? await getAgent(id);
+  const tools = req.tools ?? current.tools;
+  const issue = builtinToolsetIssue(tools);
+  if (issue) throw new Error(issue);
   const complete = {
     name: req.name || current.name,
     description: req.description ?? current.description,
     system: req.system ?? current.system,
     model: req.model ?? current.model,
     maxIters: req.maxIters ?? current.maxIters,
-    tools: req.tools ?? current.tools,
+    tools,
     mcpServers: req.mcpServers ?? current.mcpServers,
     skills: req.skills ?? current.skills,
+    multiagent: req.multiagent === undefined ? current.multiagent : req.multiagent,
     workspacePath: req.workspacePath ?? current.workspacePath,
     workspaceId: req.workspaceId ?? current.workspaceId,
     workspaceBinding: req.workspaceBinding !== undefined ? req.workspaceBinding : req.workspaceId !== undefined && req.workspaceId !== current.workspaceId ? (req.workspaceId ? { version: 0, overrides: [], instructions: current.workspaceBinding?.instructions ?? current.system ?? '' } : null) : current.workspaceBinding ? {
       ...current.workspaceBinding,
       instructions: req.system !== undefined ? req.system : current.workspaceBinding.instructions,
-      overrides: [...new Set([...current.workspaceBinding.overrides, ...(req.tools !== undefined ? ['tools'] : []), ...(req.mcpServers !== undefined ? ['mcpServers'] : []), ...(req.skills !== undefined ? ['skills'] : [])])],
-    } : undefined,
+      overrides: [...new Set([...(current.workspaceBinding.overrides ?? []), ...(req.tools !== undefined ? ['tools'] : []), ...(req.mcpServers !== undefined ? ['mcpServers'] : []), ...(req.skills !== undefined ? ['skills'] : [])])],
+    } : current.workspaceBinding,
     defaultEnvironmentId: req.defaultEnvironmentId ?? current.defaultEnvironmentId,
     defaultVaultIds: req.defaultVaultIds ?? current.defaultVaultIds,
     defaultMemoryStoreIds: req.defaultMemoryStoreIds ?? current.defaultMemoryStoreIds,
@@ -267,7 +290,7 @@ export async function updateAgent(
     body: JSON.stringify(complete),
   });
   if (!res.ok) throw await readApiError(res, 'Failed to update agent');
-  const body = await res.json() as { agent: CatalogAgent; definition: AgentDefinition };
+  const body = await res.json() as { agent: CatalogAgent; definition: AgentDefinitionPayload };
   const bindings = await listCatalogBindings(id);
   return mergeCatalogDefinition(body.agent, body.definition, bindings);
 }
@@ -562,10 +585,12 @@ function catalogToDefinition(agent: CatalogAgent, runtimeKind: string): AgentDef
   };
 }
 
-function mergeCatalogDefinition(agent: CatalogAgent, definition: AgentDefinition, bindings: CatalogBinding[]): AgentDefinition {
+function mergeCatalogDefinition(agent: CatalogAgent, definition: AgentDefinitionPayload, bindings: CatalogBinding[]): AgentDefinition {
+  const binding = definition.workspaceBinding;
   return {
     ...catalogToDefinition(agent, bindings.find(binding => binding.enabled)?.kind ?? bindings[0]?.kind ?? 'managed'),
     ...definition,
+    workspaceBinding: binding && { ...binding, overrides: binding.overrides ?? [] },
     id: agent.id,
     name: definition.name || agent.displayName || agent.agentKey,
     description: definition.description ?? agent.description,

@@ -6,6 +6,8 @@ en_link: /dev/en/docs/durable/applications/managed-agents/sessions
 
 业务应用接入 [Managed Agents](/dev/zh/docs/durable/applications/managed-agents) 时，保存业务记录和平台会话 ID 的对应关系。同一笔业务换人处理、刷新页面或切换客户端时，先重新校验当前用户的权限，再打开已有会话。只有需要独立的消息历史或不同配置时，才新建会话。
 
+若需让 Agent 使用跨轮工作文件，在控制台的 Agent 定义中打开 **Tools** 页签，再选 **+ Add / configure**。读写开关可以分别设置。工作区草稿的 **Builtin toolset** 也提供这两个工具。先发布草稿，再让 Agent 绑定对应版本。
+
 ## 选择 API
 
 把平台 Gateway 地址配置为 `BASE_URL`。管理 Agent、模型和发布版本使用 `/api/**`。实时会话请求走下面的接口，由 Agent Service 处理。

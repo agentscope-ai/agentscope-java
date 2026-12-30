@@ -21,17 +21,20 @@ import {
   AgentDefinition,
   AgentToolset,
   McpServerSpec,
-  PermissionPolicy,
+  ToolConfigEntry,
+  builtinToolsetIssue,
   getAgent,
   updateAgent,
 } from './agents';
 
-export type ToolPermissionType = 'always_allow' | 'always_ask';
+export type ToolPermissionType = 'always_allow' | 'always_ask' | 'deny';
 
 export interface ActiveTool {
   name: string;
   description?: string;
   source: 'built-in' | 'mcp' | string;
+  managedFileStatus?: string;
+  policy?: ToolPermissionType;
 }
 
 export interface ActiveToolsResponse {
@@ -41,6 +44,8 @@ export interface ActiveToolsResponse {
 
 export interface BuiltinToolInfo {
   id: string;
+  harnessName?: string;
+  requiresExplicitEnable?: boolean;
   description?: string;
   group?: string;
 }
@@ -97,86 +102,193 @@ export async function fetchMcpCatalog(agentId: string): Promise<McpCatalogEntry[
   return res.json();
 }
 
-/** Enabled built-in tool ids from Agent body `tools[]` (agent_toolset). */
-export function computeEnabledBuiltins(
-  catalog: BuiltinToolInfo[],
-  tools: AgentToolset[] | undefined,
-): Set<string> {
-  const agentTs = (tools ?? []).find(t => t.type === 'agent_toolset');
-  if (!agentTs || !agentTs.configs || agentTs.configs.length === 0) {
-    return new Set(catalog.map(b => b.id));
+const executeAliases = new Set(['bash', 'shell', 'execute']);
+
+function matchesBuiltin(tool: BuiltinToolInfo, name: string) {
+  return name === tool.id || name === tool.harnessName
+    || (executeAliases.has(name) && executeAliases.has(tool.harnessName ?? tool.id));
+}
+
+type ConfigLocation = { group: number; entry?: number };
+export type BuiltinConfigChange = ToolConfigEntry & { location?: ConfigLocation };
+
+interface NamedBuiltin {
+  config: ToolConfigEntry;
+  location: ConfigLocation;
+  enabled: boolean;
+  groupEnabled: boolean;
+  policy: string;
+}
+
+// Earlier workspace drafts can contain Jackson-compatible string flags.
+function enabledFlag(value: unknown, fallback: boolean): boolean {
+  if (value == null) return fallback;
+  if (typeof value === 'string') {
+    const flag = value.trim();
+    return flag === '' || flag === 'null' ? fallback : flag.toLowerCase() === 'true';
   }
-  const defaultEnabled = agentTs.defaultConfig?.enabled !== false;
-  const named = new Map<string, boolean>();
-  for (const c of agentTs.configs) {
-    if (!c?.name) continue;
-    named.set(c.name, c.enabled != null ? !!c.enabled : defaultEnabled);
-  }
-  const out = new Set<string>();
-  for (const b of catalog) {
-    if (named.has(b.id)) {
-      if (named.get(b.id)) out.add(b.id);
-    } else if (defaultEnabled) {
-      out.add(b.id);
+  return typeof value === 'number' ? value !== 0 : value === true;
+}
+
+function resolveBuiltin(tool: BuiltinToolInfo, tools?: AgentToolset[] | AgentToolset | null) {
+  const groups = Array.isArray(tools) ? tools : tools ? [tools] : [];
+  const matches: NamedBuiltin[] = [];
+  let defaultEnabled = true;
+  let fallbackPolicy = 'always_allow';
+  let groupPolicy = 'always_allow';
+  let lastGroup = -1;
+  for (const [index, group] of groups.entries()) {
+    if (group.type !== 'agent_toolset') continue;
+    lastGroup = index;
+    defaultEnabled = enabledFlag(group.defaultConfig?.enabled, true);
+    const policy = group.defaultConfig?.permissionPolicy?.type;
+    // AgentSpecCodec carries the fallback forward, but named policies inherit their own group.
+    fallbackPolicy = defaultEnabled ? policy ?? fallbackPolicy : 'deny';
+    groupPolicy = policy ?? 'always_allow';
+    for (const [entry, config] of (group.configs ?? []).entries()) {
+      if (config?.name && matchesBuiltin(tool, config.name)) {
+        matches.push({
+          config, location: { group: index, entry },
+          enabled: enabledFlag(config.enabled, defaultEnabled), groupEnabled: defaultEnabled,
+          policy: config.permissionPolicy?.type ?? groupPolicy,
+        });
+      }
     }
   }
-  return out;
+  const owner = matches.at(-1);
+  // AgentSpecCodec accumulates ordinary allow/deny lists. A deny beats an allow.
+  const enabled = tool.requiresExplicitEnable
+    ? owner?.config.enabled === true
+    : matches.every(m => m.enabled) && (defaultEnabled || matches.some(m => !m.groupEnabled));
+  const type = owner?.policy ?? (enabled ? fallbackPolicy : groupPolicy);
+  const policy: ToolPermissionType = type === 'always_ask' || type === 'deny' ? type : 'always_allow';
+  return { name: owner?.config.name ?? tool.id, enabled, policy, matches, owner, lastGroup, defaultEnabled, groupPolicy };
+}
+
+// Single-group callers also use the configured value and original spelling.
+export function builtinSetting(tool: BuiltinToolInfo, tools?: AgentToolset | AgentToolset[]) {
+  const { name, enabled, policy } = resolveBuiltin(tool, tools);
+  return { name, enabled, policy };
+}
+
+/** Availability under the saved parent toolset, before any child grant. */
+export function managedFileStatus(tool: BuiltinToolInfo, tools?: AgentToolset[], language: 'en' | 'zh' = 'en'): string | undefined {
+  if (!tool.requiresExplicitEnable) return undefined;
+  const { matches, owner } = resolveBuiltin(tool, tools);
+  if (matches.length > 1) return language === 'zh' ? '不可用（同名工具配置重复）' : 'Unavailable (duplicate named entries)';
+  if (tools?.some(group => group.type === 'agent_toolset' && group.configs?.some(
+    e => e?.name === '*' && !enabledFlag(e.enabled, enabledFlag(group.defaultConfig?.enabled, true)),
+  ))) return language === 'zh' ? '不可用（通配规则已禁用）' : 'Unavailable (disabled by *)';
+  if (owner?.config.enabled !== true) return language === 'zh' ? '不可用（需要显式启用）' : 'Unavailable (requires explicit enable)';
+  if (owner.policy === 'always_ask') return language === 'zh' ? '可用（需审批）' : 'Available with approval';
+  if (owner.policy !== 'always_allow') return language === 'zh' ? '不可用（受权限策略限制）' : 'Unavailable (permission policy)';
+  return language === 'zh' ? '可用' : 'Available';
+}
+
+/** Apply each edit to its displayed snapshot, retaining group order and opaque fields. */
+export function patchBuiltinConfigs(tools: AgentToolset[], updates: BuiltinConfigChange[]): AgentToolset[] {
+  if (!updates.length) return tools;
+  const issue = builtinToolsetIssue(tools);
+  if (issue) throw new Error(issue);
+  const next = [...tools];
+  let lastGroup = next.findLastIndex(t => t.type === 'agent_toolset');
+  if (lastGroup < 0) lastGroup = next.push({ type: 'agent_toolset' }) - 1;
+  for (const { location, ...update } of updates) {
+    const owner = location?.group ?? next.findLastIndex(t =>
+      t.type === 'agent_toolset' && t.configs?.some(c => c?.name === update.name));
+    const index = owner < 0 ? lastGroup : owner;
+    const group = next[index];
+    const configs = [...(group.configs ?? [])];
+    const position = location?.entry !== undefined && configs[location.entry]?.name === update.name
+      ? location.entry : configs.findLastIndex(c => c?.name === update.name);
+    if (position < 0) configs.push(update);
+    else {
+      const previous = configs[position];
+      configs[position] = { ...previous, ...update };
+      if (update.permissionPolicy) {
+        configs[position].permissionPolicy = { ...previous.permissionPolicy, ...update.permissionPolicy };
+      }
+    }
+    next[index] = { ...group, configs };
+  }
+  return next;
+}
+
+export function computeEnabledBuiltins(catalog: BuiltinToolInfo[], tools?: AgentToolset[]): Set<string> {
+  return new Set(catalog.filter(b => builtinSetting(b, tools).enabled).map(b => b.id));
 }
 
 function requireVersion(agent: AgentDefinition): number {
-  if (agent.version == null) {
-    throw new Error('Agent version missing; cannot update (optimistic lock)');
+  if (agent.version == null || !Number.isSafeInteger(agent.version) || agent.version < 1) {
+    throw new Error('A valid Agent definition version is required. Reload before editing tools.');
   }
   return agent.version;
 }
 
 /** Per-tool permission policy from Agent body `tools[].configs`. */
-export function computeToolPolicies(
-  tools: AgentToolset[] | undefined,
-): Map<string, ToolPermissionType> {
-  const out = new Map<string, ToolPermissionType>();
-  const agentTs = (tools ?? []).find(t => t.type === 'agent_toolset');
-  const defaultType: ToolPermissionType =
-    agentTs?.defaultConfig?.permissionPolicy?.type === 'always_ask'
-      ? 'always_ask'
-      : 'always_allow';
-  for (const c of agentTs?.configs ?? []) {
-    if (!c?.name) continue;
-    const t = c.permissionPolicy?.type;
-    out.set(c.name, t === 'always_ask' ? 'always_ask' : defaultType);
-  }
-  return out;
+export function computeToolPolicies(catalog: BuiltinToolInfo[], tools?: AgentToolset[]): Map<string, ToolPermissionType> {
+  return new Map(catalog.map(b => [b.id, builtinSetting(b, tools).policy]));
 }
 
-/** Persist built-in enablement + per-tool permission policy through the v5 Managed definition. */
+/** Diff the two controls independently so changing one keeps the other's inheritance. */
+export function builtinConfigChanges(
+  catalog: BuiltinToolInfo[],
+  tools: AgentToolset[] | undefined,
+  enabled: Set<string> | undefined,
+  policies: Map<string, ToolPermissionType>,
+): BuiltinConfigChange[] {
+  const updates: BuiltinConfigChange[] = [];
+  for (const tool of catalog) {
+    const current = resolveBuiltin(tool, tools);
+    const on = enabled?.has(tool.id);
+    const policy = policies.get(tool.id);
+    let target = current.owner;
+    const update: BuiltinConfigChange = { name: current.name };
+    if (on !== undefined && on !== current.enabled) {
+      if (on && !tool.requiresExplicitEnable) {
+        // A default-off group must explicitly allow the tool. Clear only named denies that block it.
+        if (!current.defaultEnabled && current.matches.every(m => m.groupEnabled)) target = undefined;
+        for (const match of current.matches) {
+          if (!match.enabled && match !== target) {
+            updates.push({ location: match.location, name: match.config.name, enabled: true });
+          }
+        }
+        if (!target?.enabled) update.enabled = true;
+      } else {
+        update.enabled = on;
+      }
+    }
+    if (policy !== undefined && policy !== current.policy) update.permissionPolicy = { type: policy };
+    else if (!target && update.enabled !== undefined && current.groupPolicy !== current.policy) {
+      // Materializing an inherited setting must not silently change its policy.
+      update.permissionPolicy = { type: current.policy };
+    }
+    if (update.enabled !== undefined || update.permissionPolicy) {
+      update.location = target?.location ?? { group: current.lastGroup };
+      updates.push(update);
+    }
+  }
+  return updates;
+}
+
+export async function saveBuiltinChanges(agent: AgentDefinition, updates: BuiltinConfigChange[]): Promise<AgentDefinition> {
+  if (!updates.length) return agent;
+  return updateAgent(agent.id, {
+    name: agent.name,
+    version: requireVersion(agent),
+    tools: patchBuiltinConfigs(agent.tools ?? [], updates),
+  }, agent);
+}
+
 export async function saveBuiltinToolConfig(
   agentId: string,
   catalog: BuiltinToolInfo[],
-  enabled: Set<string>,
+  enabled: Set<string> | undefined,
   policies: Map<string, ToolPermissionType>,
+  snapshot?: AgentDefinition,
 ): Promise<AgentDefinition> {
-  const agent = await getAgent(agentId);
-  const other = (agent.tools ?? []).filter(t => t.type !== 'agent_toolset');
-  const existing = (agent.tools ?? []).find(t => t.type === 'agent_toolset');
-  const defaultPolicy: PermissionPolicy =
-    existing?.defaultConfig?.permissionPolicy ?? { type: 'always_allow' };
-  const agentToolset: AgentToolset = {
-    type: 'agent_toolset',
-    defaultConfig: {
-      enabled: existing?.defaultConfig?.enabled !== false,
-      permissionPolicy: defaultPolicy,
-    },
-    configs: catalog.map(b => ({
-      name: b.id,
-      enabled: enabled.has(b.id),
-      permissionPolicy: { type: policies.get(b.id) ?? 'always_allow' },
-    })),
-  };
-  return updateAgent(agentId, {
-    name: agent.name,
-    version: requireVersion(agent),
-    tools: [agentToolset, ...other],
-  });
+  const agent = snapshot ?? await getAgent(agentId);
+  return saveBuiltinChanges(agent, builtinConfigChanges(catalog, agent.tools, enabled, policies));
 }
 
 /** Persist built-in enablement; preserves existing per-tool permission policies. */
@@ -185,13 +297,7 @@ export async function saveBuiltinEnabled(
   catalog: BuiltinToolInfo[],
   enabled: Set<string>,
 ): Promise<AgentDefinition> {
-  const agent = await getAgent(agentId);
-  return saveBuiltinToolConfig(
-    agentId,
-    catalog,
-    enabled,
-    computeToolPolicies(agent.tools),
-  );
+  return saveBuiltinToolConfig(agentId, catalog, enabled, new Map());
 }
 
 /** Add/replace an MCP server on Agent body `mcpServers` + `mcp_toolset`. */
@@ -199,8 +305,9 @@ export async function installMcpServer(
   agentId: string,
   name: string,
   server: McpServerConfig,
+  snapshot?: AgentDefinition,
 ): Promise<AgentDefinition> {
-  const agent = await getAgent(agentId);
+  const agent = snapshot ?? await getAgent(agentId);
   const mcpServers: McpServerSpec[] = [
     ...(agent.mcpServers ?? []).filter(s => s.name !== name),
     {
@@ -232,55 +339,36 @@ export async function installMcpServer(
     version: requireVersion(agent),
     tools,
     mcpServers,
-  });
+  }, agent);
 }
 
 /** Disable a built-in or remove an MCP server via Agent body. */
 export async function disableConfiguredTool(
   agentId: string,
   tool: ActiveTool,
+  snapshot?: AgentDefinition,
+  catalog?: BuiltinToolInfo[],
 ): Promise<AgentDefinition> {
-  const agent = await getAgent(agentId);
+  const agent = snapshot ?? await getAgent(agentId);
   if (tool.source === 'built-in') {
-    const agentTs = (agent.tools ?? []).find(t => t.type === 'agent_toolset');
-    const configs = [...(agentTs?.configs ?? [])];
-    const idx = configs.findIndex(c => c.name === tool.name);
-    if (idx >= 0) {
-      configs[idx] = { ...configs[idx], enabled: false };
-    } else {
-      configs.push({
-        name: tool.name,
-        enabled: false,
-        permissionPolicy: agentTs?.defaultConfig?.permissionPolicy ?? {
-          type: 'always_allow',
-        },
-      });
-    }
-    const other = (agent.tools ?? []).filter(t => t.type !== 'agent_toolset');
-    const next: AgentToolset = {
-      type: 'agent_toolset',
-      defaultConfig: agentTs?.defaultConfig ?? {
-        enabled: true,
-        permissionPolicy: { type: 'always_allow' },
-      },
-      configs,
-    };
-    return updateAgent(agentId, {
-      name: agent.name,
-      version: requireVersion(agent),
-      tools: [next, ...other],
-    });
+    const builtins = catalog ?? await fetchBuiltinCatalog(agentId);
+    const entry = builtins.find(b => matchesBuiltin(b, tool.name));
+    if (!entry) throw new Error('Tool is missing from the built-in catalog: ' + tool.name);
+    return saveBuiltinToolConfig(agentId, [entry], new Set(), new Map(), agent);
   }
 
   const mcpName = tool.source.startsWith('mcp:') ? tool.source.slice(4) : tool.name;
+  const tools = agent.tools?.filter(t => !(t.type === 'mcp_toolset' && t.mcpServerName === mcpName));
+  const mcpServers = agent.mcpServers?.filter(s => s.name !== mcpName);
+  const toolsChanged = tools?.length !== agent.tools?.length;
+  const serversChanged = mcpServers?.length !== agent.mcpServers?.length;
+  if (!toolsChanged && !serversChanged) return agent;
   return updateAgent(agentId, {
     name: agent.name,
     version: requireVersion(agent),
-    tools: (agent.tools ?? []).filter(
-      t => !(t.type === 'mcp_toolset' && t.mcpServerName === mcpName),
-    ),
-    mcpServers: (agent.mcpServers ?? []).filter(s => s.name !== mcpName),
-  });
+    ...(toolsChanged && { tools }),
+    ...(serversChanged && { mcpServers }),
+  }, agent);
 }
 
 /**
@@ -295,14 +383,18 @@ export async function fetchConfiguredActive(
     getAgent(agentId),
     catalog ? Promise.resolve(catalog) : fetchBuiltinCatalog(agentId),
   ]);
-  const enabled = computeEnabledBuiltins(builtins, agent.tools);
-  const tools: ActiveTool[] = builtins
-    .filter(b => enabled.has(b.id))
-    .map(b => ({
-      name: b.id,
-      description: b.description,
-      source: 'built-in',
-    }));
+  return configuredActive(agent, builtins);
+}
+
+export function configuredActive(agent: AgentDefinition, builtins: BuiltinToolInfo[]): ActiveToolsResponse {
+  const issue = builtinToolsetIssue(agent.tools);
+  const tools: ActiveTool[] = [];
+  if (!issue) {
+    for (const tool of builtins) {
+      const { enabled, policy } = builtinSetting(tool, agent.tools);
+      if (enabled) tools.push({ name: tool.id, description: tool.description, source: 'built-in', policy, managedFileStatus: managedFileStatus(tool, agent.tools) });
+    }
+  }
 
   for (const s of agent.mcpServers ?? []) {
     tools.push({
@@ -312,19 +404,5 @@ export async function fetchConfiguredActive(
     });
   }
 
-  return {
-    tools,
-  };
-}
-
-/** MCP server names currently installed on the agent. */
-export async function listInstalledMcpNames(agentId: string): Promise<{
-  agent: AgentDefinition;
-  names: Set<string>;
-}> {
-  const agent = await getAgent(agentId);
-  return {
-    agent,
-    names: new Set((agent.mcpServers ?? []).map(s => s.name)),
-  };
+  return { tools, warnings: issue ? [issue] : undefined };
 }

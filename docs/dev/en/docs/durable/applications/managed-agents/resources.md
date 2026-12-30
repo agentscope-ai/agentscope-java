@@ -25,11 +25,19 @@ tools/managed-native.sh cli agent show
 tools/managed-native.sh cli agent tools
 ```
 
-A personal namespace controls resource access. A workspace holds files and tool configuration for an agent. In managed mode `--workspace` selects a platform workspace ID. In local mode it selects a project path.
+A personal namespace controls resource access. A workspace holds files and tool configuration for an agent. In managed mode `--workspace` selects a platform workspace ID. In local mode it selects a project path. With `--workspace ID`, you can edit, list and publish a workspace before creating an Agent. Select the target Agent when you apply a published revision.
+
+## Edit a subagent definition
+
+For a custom subagent definition, read `GET /api/workspaces/{id}/subagents` and keep its `markdown` and `revision`. Save the edited Markdown with `PUT /api/workspaces/{id}/subagents/{name}` and a JSON body containing `markdown` and `expectedRevision`. Use `createOnly: true` for a new definition. The response contains the saved Markdown and its revision. To delete the version you reviewed, pass `?expectedRevision=...` to `DELETE` on the same route. If either edit conflicts, reload the definition and review the other change before retrying.
+
+The subagent editor keeps the original Markdown, including an unfinished draft. A diagnostic identifies the file and field that needs attention for Managed execution.
 
 ## Publish reusable tools
 
 After editing the workspace in the console, select **Publish and apply** to create a snapshot and update the binding. To review the revision before adoption, use the CLI instead. Choose any of the first three commands, provide the corresponding files and replace the sample URL with an MCP server the platform can reach.
+
+The console saves tool and MCP connection edits against the workspace or Agent definition version shown when you opened the editor. If the configuration changes before you save, reopen the connection and review the latest settings.
 
 ```bash
 tools/managed-native.sh cli workspace write AGENTS.md ./AGENTS.md

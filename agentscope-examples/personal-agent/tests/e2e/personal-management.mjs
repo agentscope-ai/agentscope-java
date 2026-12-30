@@ -188,6 +188,14 @@ try {
 }
 
 async function verifyManagement(c, token) {
+  const draft = cli("workspace", "create", "Standalone draft");
+  try {
+    const selected = ["--workspace", draft.id];
+    assert.ok(cli("workspace", "files", ...selected).files.includes("AGENTS.md"));
+    assert.equal(cli("workspace", "publish", ...selected).version, 1);
+  } finally {
+    await c.call("/api/workspaces/" + draft.id, undefined, undefined, undefined, "DELETE");
+  }
   await Promise.all([
     button("创建 Agent").click(),
     c.ensurePersonalAgent(),

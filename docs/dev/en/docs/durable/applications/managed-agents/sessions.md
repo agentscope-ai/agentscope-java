@@ -6,6 +6,8 @@ zh_link: /dev/zh/docs/durable/applications/managed-agents/sessions
 
 When integrating [Managed Agents](/dev/en/docs/durable/applications/managed-agents), store the platform session ID with the business record. When a teammate takes over, the page refreshes or a user switches clients, check the current user's access and reopen that session. Create a session when you need separate history or different bindings.
 
+To give the agent persistent working files, open the agent definition’s **Tools** tab and select **+ Add / configure**. Enable reading and writing separately. The settings also appear under **Builtin toolset** in a workspace draft. Publish the draft before binding an agent to its revision.
+
 ## Choose an API
 
 Set `BASE_URL` to the platform Gateway address. Use `/api/**` to manage agents, models and releases. Agent Service handles live session operations through the following routes.
