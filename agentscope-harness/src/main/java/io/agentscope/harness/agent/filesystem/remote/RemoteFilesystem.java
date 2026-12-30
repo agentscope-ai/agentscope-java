@@ -33,6 +33,7 @@ import io.agentscope.harness.agent.filesystem.remote.store.KeyBatches;
 import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
 import io.agentscope.harness.agent.filesystem.remote.store.StoreItem;
 import io.agentscope.harness.agent.filesystem.util.FilesystemUtils;
+import io.agentscope.harness.agent.filesystem.util.UnifiedDiff;
 import io.agentscope.harness.agent.workspace.WorkspaceIndex;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
@@ -464,7 +465,10 @@ public class RemoteFilesystem implements AbstractFilesystem {
                             fileDataToStoreValue(updated),
                             item.version());
             if (ok) {
-                return EditResult.ok(filePath, occurrences);
+                return EditResult.ok(
+                        filePath,
+                        occurrences,
+                        UnifiedDiff.hunks(content, newContent, oldString, newString));
             }
             // Version mismatch — another writer raced us. Re-read and retry.
         }

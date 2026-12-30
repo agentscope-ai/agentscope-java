@@ -117,6 +117,43 @@ class SessionSearchToolCeilingTest {
     }
 
     @Test
+    void filePreviewsStayOutOfSearchAndBothHistoryViews() {
+        var filesystem = new RemoteFilesystem(new InMemoryStore());
+        filesystem.write(rc, "/settings", "flag=false\nprivateNeighbor\n");
+        var tools = new FilesystemTool(filesystem);
+        var edit =
+                tools.editFile(rc, "/settings", "false", "true", false)
+                        .withIdAndName("edit", "edit_file");
+        var write =
+                tools.writeFile(rc, "/new", "privateDraft").withIdAndName("write", "write_file");
+        var message = Msg.builder().role(MsgRole.TOOL).content(List.of(edit, write)).build();
+        var history = seedMessages(List.of(message));
+
+        for (String marker : List.of("privateNeighbor", "privateDraft")) {
+            assertEquals(
+                    "[]",
+                    assertText(
+                            history.threadSearch(rc, marker, "agent-a", 10),
+                            ToolResultState.SUCCESS));
+        }
+        for (var result :
+                List.of(
+                        history.threadSearch(rc, "Edited", "agent-a", 10),
+                        history.threadHistory(rc, "agent-a", "session-1", "main", 10),
+                        history.threadHistory(
+                                rc, "agent-a", "session-1", "main", 10, message.getId()))) {
+            String text = assertText(result, ToolResultState.SUCCESS);
+            assertTrue(text.contains("Edited /settings"));
+            assertTrue(text.contains("Written to /new"));
+            assertTrue(text.contains("occurrences"));
+            assertFalse(text.contains("privateNeighbor"));
+            assertFalse(text.contains("privateDraft"));
+        }
+        assertTrue(edit.getMetadata().get("diff").toString().contains("privateNeighbor"));
+        assertTrue(write.getMetadata().get("diff").toString().contains("privateDraft"));
+    }
+
+    @Test
     void threadSearchClampsModelSuppliedMaxResults() {
         var tool = seedMessages(150);
         var out =

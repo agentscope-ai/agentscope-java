@@ -680,7 +680,7 @@ public class CompositeFilesystem implements AbstractFilesystem {
                                 newString,
                                 replaceAll);
         if (result.isSuccess() && route.routePrefix() != null) {
-            return EditResult.ok(filePath, result.occurrences());
+            return EditResult.ok(filePath, result.occurrences(), result.diffHunks());
         }
         return result;
     }

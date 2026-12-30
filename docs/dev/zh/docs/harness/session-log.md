@@ -66,7 +66,7 @@ thread_history agentId="change-assistant" sessionId="conversation-001" lastN=20
 thread_history agentId="change-assistant" sessionId="conversation-001" lastN=20 beforeMessageId="oldest-returned-id"
 ```
 
-分页结果仍遵守既有输出预算和预览规则。需要恢复一条完整原始消息时，应向 `thread_history` 传入精确的 `messageId`；这一原文读取方式不变，不能与 `beforeMessageId` 同时使用。每页的 `asOfSeq` 描述该页读取时的当前视图，不是整个分页过程共用的固定快照。续页应使用返回的 ID，不要把 `asOfSeq` 当作分页游标。
+分页结果仍遵守既有输出预算和预览规则。要跳过分页预览并读取指定消息，可向 `thread_history` 传入精确的 `messageId`，不能同时传入 `beforeMessageId`。`thread_search` 和 `thread_history` 会在匹配和返回结果前排除文件差异预览，按 ID 读取也一样。原始工具结果仍保留预览，供界面展示。每页的 `asOfSeq` 描述该页读取时的当前视图，不是整个分页过程共用的固定快照。续页应使用返回的 ID，不要把 `asOfSeq` 当作分页游标。
 
 ## 事件结构与读取
 

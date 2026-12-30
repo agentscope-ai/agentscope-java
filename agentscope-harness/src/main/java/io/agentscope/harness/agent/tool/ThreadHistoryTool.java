@@ -178,7 +178,8 @@ public class ThreadHistoryTool {
             var view =
                     ThreadHistory.transcript(
                             WorkspaceThreadJournalStore.openForHistory(store, key, rc));
-            for (var message : view.messages()) {
+            for (Msg original : view.messages()) {
+                Msg message = withoutFilePreviews(original);
                 String text = JsonUtils.getJsonCodec().toJson(message.getContent());
                 if (!matcher.test(text.toLowerCase(Locale.ROOT))) {
                     continue;
@@ -406,6 +407,7 @@ public class ThreadHistoryTool {
                     messages.stream()
                             .filter(message -> messageId.equals(message.getId()))
                             .findFirst()
+                            .map(ThreadHistoryTool::withoutFilePreviews)
                             .orElse(null);
             if (found == null) {
                 return ToolResultBlock.error(
@@ -447,7 +449,7 @@ public class ThreadHistoryTool {
         int totalChars = 2;
         int budget = MAX_RESULT_CHARS - TRAILER_RESERVE;
         for (int i = end - 1; i >= windowStart; i--) {
-            Msg message = bounded(messages.get(i), key);
+            Msg message = bounded(withoutFilePreviews(messages.get(i)), key);
             int size = JsonUtils.getJsonCodec().toJson(message).length();
             selected.add(0, message);
             // Include the actual escaped anchor and trailer in the serialized budget, not
@@ -494,6 +496,33 @@ public class ThreadHistoryTool {
                             + " Pages read the latest projection, not a snapshot.");
         }
         return result;
+    }
+
+    // Diff context may include lines the model cannot read. Keep it on the original result for
+    // UI consumers, but exclude it before matching or serializing model-visible history.
+    private static Msg withoutFilePreviews(Msg message) {
+        List<ContentBlock> content = message.getContent();
+        List<ContentBlock> filtered = null;
+        for (int i = 0; i < content.size(); i++) {
+            if (content.get(i) instanceof ToolResultBlock result
+                    && ("edit_file".equals(result.getName())
+                            || "write_file".equals(result.getName()))
+                    && result.getMetadata().containsKey("diff")) {
+                if (filtered == null) filtered = new ArrayList<>(content);
+                var metadata = new LinkedHashMap<>(result.getMetadata());
+                metadata.remove("diff");
+                filtered.set(
+                        i,
+                        new ToolResultBlock(
+                                result.getId(),
+                                result.getName(),
+                                result.getOutput(),
+                                metadata,
+                                result.getState(),
+                                result.getExecutionDetails()));
+            }
+        }
+        return filtered == null ? message : message.withContent(filtered);
     }
 
     /**

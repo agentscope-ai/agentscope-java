@@ -15,6 +15,7 @@
  */
 package io.agentscope.harness.agent.filesystem.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.util.List;
 
 /**
@@ -24,6 +25,10 @@ import java.util.List;
  * @param matches list of matching file info entries on success, {@code null} on failure
  */
 public record GlobResult(String error, List<FileInfo> matches) {
+
+    /** A partial listing cannot be merged or paged in a reliable order. */
+    public static final GlobResult TRUNCATED =
+            fail("File listing truncated. Narrow the path or pattern.");
 
     public static GlobResult success(List<FileInfo> matches) {
         return new GlobResult(null, matches);
@@ -35,5 +40,11 @@ public record GlobResult(String error, List<FileInfo> matches) {
 
     public boolean isSuccess() {
         return error == null;
+    }
+
+    /** Whether the backend returned an incomplete listing that cannot be paged reliably. */
+    @JsonIgnore
+    public boolean isTruncated() {
+        return TRUNCATED.equals(this);
     }
 }
