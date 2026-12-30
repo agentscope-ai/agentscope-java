@@ -119,7 +119,7 @@ if (result.output() != null) {
 
 A native tool can use the invocation's `binding.workspace()` to update a versioned resource. Use the version last read for this key on the current workspace branch. A position is local to its branch: after a checkpoint restore, read the key again instead of using a pre-restore position for compare-and-set (CAS). The same number can identify a different write on the restored branch. Version zero means create only.
 
-Derive a fixed-length operation ID from the provider's tool call ID and a stable mutation slot. Use a different slot for each logical write in the call and reuse that slot on retry.
+Use the example below only if the provider's tool call ID (`providerCallId`) stays the same on retry and is unique to one logical tool call across **all model responses in the same Turn**. An ID unique only within one response is not enough: a later call could reuse the earlier write's receipt. Within a call, give each logical write its own stable slot (such as `"write-draft"`) and reuse that slot on retry.
 
 ```java
 import io.agentscope.durable.DurableJson;
