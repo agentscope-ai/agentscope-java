@@ -169,6 +169,21 @@ class ShellCommandToolTest {
         assertFalse(Files.exists(tempDir.resolve("marker.txt")));
     }
 
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void timeoutDestroysDescendantProcesses() throws Exception {
+        ShellCommandTool tool = new ShellCommandTool(tempDir.toString(), Set.of(), command -> true);
+        String command = "(sleep 3; touch survived.txt) & sleep 30";
+
+        ToolResultBlock result = tool.executeShellCommand(command, 1).block(Duration.ofSeconds(15));
+        String text = ((TextBlock) result.getOutput().get(0)).getText();
+        assertTrue(text.contains("TimeoutError"), text);
+
+        // The background descendant would create the marker ~3s after start if it survived.
+        Thread.sleep(4000);
+        assertFalse(Files.exists(tempDir.resolve("survived.txt")));
+    }
+
     private static String execute(ShellCommandTool tool, String command) {
         ToolResultBlock result = tool.executeShellCommand(command, 5).block(Duration.ofSeconds(10));
         return ((TextBlock) result.getOutput().get(0)).getText();
