@@ -624,6 +624,24 @@ class McpClientBuilderTest {
     }
 
     @Test
+    void testExtractEndpoint_PreservesEncodedQueryDelimiters() throws Exception {
+        String endpoint = invokeExtractEndpoint("https://example.com/sse?x%3Dy=a%26b%2Bc");
+        assertEquals("/sse?x%3Dy=a%26b%2Bc", endpoint);
+    }
+
+    @Test
+    void testExtractEndpoint_DecodesPercentEscapesOnlyOnce() throws Exception {
+        String endpoint = invokeExtractEndpoint("https://example.com/sse?label=%252F%25");
+        assertEquals("/sse?label=%252F%25", endpoint);
+    }
+
+    @Test
+    void testExtractEndpoint_PreservesEncodedPath() throws Exception {
+        String endpoint = invokeExtractEndpoint("https://example.com/mcp/a%2Fb%20c%23d");
+        assertEquals("/mcp/a%2Fb%20c%23d", endpoint);
+    }
+
+    @Test
     void testExtractEndpoint_WithEncodedQueryParameters() throws Exception {
         // The new implementation URL-encodes the query parameters
         String url = "https://mcp.example.com/api?name=John%20Doe&email=test%40example.com";
