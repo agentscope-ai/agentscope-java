@@ -21,14 +21,22 @@ async function openExecution(page: Page, options: {
   observerUnavailable?: boolean; failFirstWrite?: boolean; finishWithoutObserver?: boolean;
   confirmation?: { key: string; callId: string };
   liveApproval?: boolean;
+  resync?: boolean; secondTurn?: 'keep' | 'remove'; sharedMember?: boolean;
 } = {}) {
   const { observerUnavailable, failFirstWrite, finishWithoutObserver, confirmation } = options;
   const writes: Array<{ path: string; event: Command; key?: string }> = [];
   const requests: string[] = [];
+  const streamHeaders: Record<string, string>[] = [];
+  const user = options.sharedMember ? { userId: 'member', username: 'member', roles: ['user'], isAdmin: false }
+    : { userId: 'u', username: 'local-test', roles: ['admin'], isAdmin: true };
+  const namespace = options.sharedMember ? 'engineering' : 'default';
   let attempts = 0, cancelAttempts = 0, turnReads = 0;
   const run = { runId: 't', status: observerUnavailable && !finishWithoutObserver ? 'SUCCEEDED' : 'RUNNING', revision: 1,
     ...(confirmation && { status: 'WAITING', waiting: { key: confirmation.key } }) };
   let sequence = 1, wakeStream: (() => void) | undefined;
+  let releaseResync!: () => void;
+  const resyncGate = new Promise<void>(resolve => { releaseResync = resolve; });
+  const runs = () => options.secondTurn && !(sequence === 8 && options.secondTurn === 'remove') ? [run, { ...run, runId: 'other' }] : [run];
   const frames: string[] = [], signals: Record<string, Record<string, unknown>> = {};
   function signal(status: 'accepted' | 'withdrawn', signalId: string) {
     const data = { id: `signal-${signalId}`, signalId, turnId: 't', status,
@@ -45,9 +53,9 @@ async function openExecution(page: Page, options: {
   await page.route('**/api/**', route => {
     const path = new URL(route.request().url()).pathname;
     if (!path.startsWith('/api/')) return route.continue();
-    if (path === '/api/auth/dev-session') return route.fulfill({ json: { token: 'local-test', userId: 'u', username: 'local-test', roles: ['admin'] } });
-    if (path === '/api/auth/me') return route.fulfill({ json: { userId: 'u', username: 'local-test', roles: ['admin'], isAdmin: true } });
-    if (path === '/api/v1/me/scope') return route.fulfill({ json: { tenant: 'default', namespace: 'default', mode: 'single', selectorVisible: false, namespaces: [{ tenant: 'default', name: 'default', roles: ['admin'] }] } });
+    if (path === '/api/auth/dev-session') return route.fulfill({ json: { token: 'local-test', ...user } });
+    if (path === '/api/auth/me') return route.fulfill({ json: user });
+    if (path === '/api/v1/me/scope') return route.fulfill({ json: { tenant: 'default', namespace, mode: 'single', selectorVisible: false, namespaces: [{ tenant: 'default', name: namespace, ...(options.sharedMember && { kind: 'shared' }), roles: [options.sharedMember ? 'member' : 'admin'] }] } });
     return route.fulfill({ json: { items: [], summary: { attentionTotal: 0 }, preferences: {} } });
   });
   await page.route('**/v1/sessions/s**', async route => {
@@ -55,14 +63,18 @@ async function openExecution(page: Page, options: {
     if (request.method() === 'POST') {
       const event = request.postDataJSON() as Command;
       requests.push(event.operation);
-      if (event.operation === 'artifacts') return route.fulfill({ json: {data:[], nextCursor:null} });
+      if (event.operation === 'artifacts') return options.sharedMember
+        ? route.fulfill({ status: 403, json: { message: 'Artifact access is unavailable' } })
+        : route.fulfill({ json: {data:[], nextCursor:null} });
       if (event.operation === 'capabilities') return route.fulfill({ json: {files:false, artifacts:false, checkpoints:false, restore:false, fork:false} });
-      if (event.operation === 'runs') return route.fulfill({ json: {items:[run], cursor:null} });
+      if (event.operation === 'runs') return route.fulfill({ json: {items:runs(), cursor:null} });
       if (event.operation === 'run') {
         turnReads++;
         if (finishWithoutObserver && turnReads >= 2) run.status = 'SUCCEEDED';
         const output = !finishWithoutObserver || turnReads >= 4 ? 'Independent final result' : undefined;
-        return route.fulfill({ json: { ...run, output: run.status === 'SUCCEEDED' ? output : undefined } });
+        const requested = runs().find(value => value.runId === event.payload.runId);
+        if (!requested) return route.fulfill({status:404, json:{message:'Run not found'}});
+        return route.fulfill({ json: { ...requested, output: requested.status === 'SUCCEEDED' ? output : undefined } });
       }
       writes.push({ path: url.pathname, event, key: request.headers()['idempotency-key'] });
       if (failFirstWrite && (event.operation === 'cancel' ? ++cancelAttempts : ++attempts) === 1)
@@ -70,6 +82,19 @@ async function openExecution(page: Page, options: {
       return route.fulfill({ status: event.operation === 'respond' ? 202 : 200, json: { runId: 't' } });
     }
     if (url.pathname.endsWith('/events/stream')) {
+      streamHeaders.push(request.headers());
+      if (options.resync) {
+        if (streamHeaders.length === 1) {
+          if (options.secondTurn) await resyncGate;
+          sequence = 8;
+          // Rotate the browser credential before recovery to catch reuse of stale stream headers.
+          await page.evaluate(() => localStorage.setItem('managed_agents_token', 'renewed-test'));
+          return route.fulfill({ contentType: 'text/event-stream', body: 'event: resync\ndata: {}\n\n' });
+        }
+        const event = { schemaVersion: '1', session: { namespace, sessionId: 's' }, runId: 't', turnId: 't',
+          eventId: 'e9', sequence: '9', cursor: 'c9', type: 'message.completed', data: { messageId: 'live', text: 'Message after reattach' } };
+        return route.fulfill({ contentType: 'text/event-stream', body: `id: c9\nevent: message.completed\ndata: ${JSON.stringify(event)}\n\n` });
+      }
       if (observerUnavailable) return route.fulfill({status:503, json:{message:'Disconnected'}});
       if (options.liveApproval) {
         const after = Number(request.headers()['last-event-id'].slice(1));
@@ -78,14 +103,81 @@ async function openExecution(page: Page, options: {
       }
       return route.fulfill({contentType:'text/event-stream',body:': connected\\n\\n'});
     }
-    await route.fulfill({ json: { id:'s', tenant:'default', namespace:'default', agentId:'a', definitionVersion:'v1', lifecycle:'active', createdAt:1, resource:{agentVersion:1},
-      model:{alias:'default', provider:'openai',id:'fixture'},snapshot:{cursor:'c' + sequence,sequence:String(sequence),runs:[run],projection} } });
+    if (!['/v1/sessions/s', '/v1/sessions/s2'].includes(url.pathname)) return route.fulfill({ status: 404 });
+    const messages = options.resync && sequence === 8 ? { restored: { messageId: 'restored', turnId: 't', text: 'Recovered from snapshot', complete: true } } : {};
+    await route.fulfill({ json: { id:url.pathname.split('/').pop(), tenant:'default', namespace, agentId:'a', definitionVersion:'v1', lifecycle:'active', createdAt:1, resource:{agentVersion:1},
+      model:{alias:'default', provider:'openai',id:'fixture'},snapshot:{cursor:'c' + sequence,sequence:String(sequence),runs:runs(),projection: { ...projection, messages }} } });
   });
   await page.goto('/managed/sessions/s?tab=execution');
   await expect(page.getByRole('heading', { name: 'Execution', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 't', exact: true })).toBeVisible();
-  return { writes, requests, signal };
+  return { writes, requests, signal, streamHeaders, releaseResync };
 }
+
+test('Execution restores a snapshot after resync and consumes events on the authenticated reattach', async ({ page }) => {
+  const fixture = await openExecution(page, { resync: true });
+  await expect(page.getByText('Recovered from snapshot', { exact: true })).toBeVisible();
+  await expect(page.getByText('Message after reattach', { exact: true })).toBeVisible();
+  expect(fixture.streamHeaders.slice(0, 2)).toMatchObject([
+    { 'last-event-id': 'c1', authorization: 'Bearer local-test' },
+    { 'last-event-id': 'c8', authorization: 'Bearer renewed-test' },
+  ]);
+});
+
+for (const secondTurn of ['keep', 'remove'] as const) {
+  test(`resync: ${secondTurn} a selected second turn with a steering draft`, async ({ page }) => {
+    const fixture = await openExecution(page, { resync: true, secondTurn });
+    const first = page.getByRole('button', { name: 't', exact: true });
+    const second = page.getByRole('button', { name: 'other', exact: true });
+    const operation = page.getByLabel('Input operation'), message = page.getByLabel('New turn message');
+    const send = page.getByRole('button', { name: 'Send', exact: true });
+    await expect(first).toHaveAttribute('aria-pressed', 'true');
+    await second.click();
+    await operation.selectOption('steer');
+    await message.fill('Only for the second turn');
+    fixture.releaseResync();
+    await expect(page.getByText('Message after reattach', { exact: true })).toBeVisible();
+    if (secondTurn === 'keep') {
+      await expect(second).toHaveAttribute('aria-pressed', 'true');
+      await expect(operation).toHaveValue('steer');
+      await expect(message).toHaveValue('Only for the second turn');
+      await send.click();
+      await expect.poll(() => fixture.writes.map(write => write.event)).toEqual([
+        { operation:'steer', payload:{runId:'other', input:{schemaVersion:'1', content:[{type:'text',text:'Only for the second turn'}]}} },
+      ]);
+    } else {
+      await expect(second).toHaveCount(0);
+      await expect(first).toHaveAttribute('aria-pressed', 'true');
+      await expect(message).toHaveValue('');
+      await expect(send).toBeDisabled();
+      expect(fixture.writes).toHaveLength(0);
+    }
+  });
+}
+
+test('switching sessions starts with the default turn and no previous turn draft', async ({ page }) => {
+  const fixture = await openExecution(page, { secondTurn: 'keep' });
+  await page.getByRole('button', { name: 'other', exact: true }).click();
+  await page.getByLabel('Input operation').selectOption('inject');
+  await page.getByLabel('New turn message').fill('Only in the first session');
+  await page.evaluate(() => {
+    history.pushState(null, '', '/managed/sessions/s2?tab=execution');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await expect.poll(() => fixture.requests).toContain('/v1/sessions/s2/events/stream');
+  await expect(page.getByRole('button', { name: 't', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByLabel('Input operation')).toHaveValue('submit');
+  await expect(page.getByLabel('New turn message')).toHaveValue('');
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+});
+
+test('a shared namespace member sees pending approvals without requesting unsupported artifacts', async ({ page }) => {
+  const fixture = await openExecution(page, { sharedMember: true, confirmation: { key: 'interaction:read', callId: 'shared-read-approval' } });
+  await expect(page.getByRole('heading', { name: 'Required actions' })).toBeVisible();
+  await expect(page.getByText('shared-read-approval', { exact: false })).toBeVisible();
+  expect(fixture.requests).toContain('capabilities');
+  expect(fixture.requests).not.toContain('artifacts');
+});
 
 test('supported controls use session commands and retain the key after an uncertain response', async ({ page }) => {
   const fixture = await openExecution(page, { failFirstWrite: true });

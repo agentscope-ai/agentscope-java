@@ -121,7 +121,7 @@ export function decodeSessionEvent(session: string, event: DurableEvent): AgentS
   }
   return { schema_version: 1, id: event.eventId, session_id: session, cursor: event.cursor, type, data };
 }
-export const getAgentSessionSnapshot = async (session: string, signal?: AbortSignal): Promise<AgentSessionSnapshot> => {
+export const getAgentSessionSnapshot = async (session: string, signal?: AbortSignal, artifactsSupported?: boolean): Promise<AgentSessionSnapshot> => {
   const wire = await request<ManagedSessionWire & { snapshot: DurableSnapshot }>(path(session), { signal });
   const snapshot: AgentSessionSnapshot = { session: normalizeManagedSession(wire), as_of: wire.snapshot.cursor, sequence: wire.snapshot.sequence,
     items: [], turns: [], runs: [], tools: [], inputs: [], required_actions: [], usage: {} };
@@ -148,6 +148,10 @@ export const getAgentSessionSnapshot = async (session: string, signal?: AbortSig
     const data = obj(value.data);
     snapshot.tools!.push(decodeSessionEvent(session, { schemaVersion: '1', eventId: String(value.eventId), session: { namespace: '', sessionId: session },
       runId: String(value.turnId ?? value.runId ?? data.runId ?? ''), sequence: String(value.sequence ?? '1'), cursor: wire.snapshot.cursor, type: String(value.type), data }));
+  }
+  if (!(artifactsSupported ?? (await getAgentSessionCapabilities(session, signal)).capabilities.artifacts)) {
+    snapshot.artifacts = [];
+    return snapshot;
   }
   const artifacts: DurableFile[] = [];
   let after: string | null = null;
@@ -305,6 +309,9 @@ export const setAgentBudget = (session: string, maxModelCalls: number, expectedR
 export class AgentStreamError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
 }
+class ExpiredStreamCursor extends AgentStreamError {
+  constructor(message: string) { super(message, 410); }
+}
 function pause(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise(resolve => {
     const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); resolve(); };
@@ -345,10 +352,13 @@ export async function streamAgentSession(session: string, options: {
   let cursor = options.after ?? '';
   let sequence: bigint | undefined;
   let delay = 500;
+  let resyncError: ExpiredStreamCursor | undefined;
   while (!options.signal.aborted) {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
       const restored = await options.onReady?.();
+      if (options.signal.aborted) return;
+      if (!restored && resyncError) throw resyncError;
       if (restored) {
         if (!/^(0|[1-9][0-9]*)$/.test(restored.sequence) || /[\r\n]/.test(restored.cursor)) throw new AgentStreamError('Invalid snapshot cursor', 400);
         cursor = restored.cursor; sequence = BigInt(restored.sequence);
@@ -356,7 +366,11 @@ export async function streamAgentSession(session: string, options: {
       const res = await fetch(`${path(session)}/events/stream${options.preview === false ? '' : '?deltas=MESSAGE,THINKING'}`, {
         headers: { ...authHeaders(), Accept: 'text/event-stream', ...(cursor ? { 'Last-Event-ID': cursor } : {}) }, signal: options.signal,
       });
-      if (!res.ok) throw new AgentStreamError((await readApiError(res, 'Event stream failed')).message, res.status);
+      if (!res.ok) {
+        const { message } = await readApiError(res, 'Event stream failed');
+        if (res.status === 410) throw new ExpiredStreamCursor(message);
+        throw new AgentStreamError(message, res.status);
+      }
       if (!res.body) throw new Error('Event stream has no body');
       options.onConnection?.('connected');
       reader = res.body.getReader();
@@ -364,7 +378,7 @@ export async function streamAgentSession(session: string, options: {
       let buffer = '', data: string[] = [], eventType = '';
       const emit = async () => {
         if (data.length) {
-          if (eventType === 'resync') throw new AgentStreamError('Event cursor expired; reload the snapshot', 410);
+          if (eventType === 'resync') throw new ExpiredStreamCursor('Event cursor expired; reload the snapshot');
           const wire = JSON.parse(data.join('\n')) as DurableEvent;
           const preview = !wire.cursor && !wire.sequence ? decodePreview(session, eventType, wire) : undefined;
           if (preview) {
@@ -377,7 +391,7 @@ export async function streamAgentSession(session: string, options: {
             throw new AgentStreamError('Unsupported event schema or session scope', 400);
           const next = BigInt(wire.sequence);
           if (sequence !== undefined && next > sequence + 1n) throw new AgentStreamError('Event gap requires a fresh snapshot', 409);
-          if (sequence === undefined || next > sequence) { await options.onEvent(event); sequence = next; cursor = wire.cursor; }
+          if (sequence === undefined || next > sequence) { await options.onEvent(event); sequence = next; cursor = wire.cursor; resyncError = undefined; }
         }
         data = []; eventType = '';
       };
@@ -387,7 +401,7 @@ export async function streamAgentSession(session: string, options: {
         buffer += decoder.decode(chunk.value, { stream: true });
         if (buffer.length > 16 * 1024 * 1024) throw new AgentStreamError('SSE frame exceeds client limit', 413);
         let newline: number;
-        while ((newline = buffer.indexOf('\n')) >= 0) {
+        while (!options.signal.aborted && (newline = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, newline).replace(/\r$/, ''); buffer = buffer.slice(newline + 1);
           if (!line) { await emit(); delay = 500; }
           else if (line.startsWith('event:')) eventType = line.slice(6).trim();
@@ -397,10 +411,13 @@ export async function streamAgentSession(session: string, options: {
       }
     } catch (error) {
       if (options.signal.aborted) return;
-      // Auth, bad/expired cursors and incompatible schemas need caller intervention (usually a fresh snapshot).
-      if (error instanceof AgentStreamError && error.status >= 400 && error.status < 500 && error.status !== 429) throw error;
-      if (!(error instanceof TypeError) && !(error instanceof AgentStreamError)) throw error;
-      await options.onUnavailable?.();
+      // Refresh once per loss of continuity, not once per successful HTTP connection or preview.
+      if (error instanceof ExpiredStreamCursor && options.onReady && !resyncError) resyncError = error;
+      else {
+        if (error instanceof AgentStreamError && error.status >= 400 && error.status < 500 && error.status !== 429) throw error;
+        if (!(error instanceof TypeError) && !(error instanceof AgentStreamError)) throw error;
+        await options.onUnavailable?.();
+      }
     } finally { await reader?.cancel().catch(() => {}); reader?.releaseLock(); }
     if (!options.signal.aborted) {
       options.onConnection?.('reconnecting'); await pause(delay, options.signal); delay = Math.min(delay * 2, 10000);

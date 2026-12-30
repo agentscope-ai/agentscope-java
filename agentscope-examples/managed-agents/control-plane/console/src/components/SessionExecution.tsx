@@ -12,7 +12,12 @@ import SessionMaintenance from './SessionMaintenance';
 import SessionEventExport from './SessionEventExport';
 
 /** Restores committed message/tool prefixes and follows the shared session event cursor. */
-export default function SessionExecution({ sessionId, readOnly = false, initialMessage = '', initialRequestKey }: { sessionId: string; readOnly?: boolean; initialMessage?: string; initialRequestKey?: string }) {
+type ExecutionProps = { sessionId: string; readOnly?: boolean; initialMessage?: string; initialRequestKey?: string };
+export default function SessionExecution(props: ExecutionProps) {
+  return <SessionExecutionView key={props.sessionId} {...props} />;
+}
+
+function SessionExecutionView({ sessionId, readOnly = false, initialMessage = '', initialRequestKey }: ExecutionProps) {
   const [view, setView] = useState<AgentSessionSnapshot>();
   const [mode, setMode] = useState<'submit' | 'steer' | 'inject'>('submit');
   const fileInput = useRef<HTMLInputElement>(null);
@@ -29,6 +34,10 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
   }
   const [turnPage, setTurnPage] = useState<AgentTurnPage>();
   const [selectedTurnId, setSelectedTurnId] = useState<string>();
+  const selection = useRef<string>();
+  function selectTurn(id: string | undefined) {
+    selection.current = id; setSelectedTurnId(id);
+  }
   const [capabilities, setCapabilities] = useState<AgentTurnCapabilities>();
   const [sessionCapabilities, setSessionCapabilities] = useState<AgentSessionCapabilities>();
   const selectedTurn = turns.find(turn => turn.id === selectedTurnId);
@@ -76,7 +85,7 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
     cancelKeys.current.delete(turn);
   }
 
-  const available = (command: string) => !!capabilities?.available_commands.includes(command);
+  const available = (command: string) => capabilities?.action_scope === selectedTurnId && !!capabilities?.available_commands.includes(command);
   const [connection, setConnection] = useState('loading');
   const [error, setError] = useState('');
   const [message, setMessage] = useState(initialMessage);
@@ -88,24 +97,28 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
   useEffect(() => { setSessionCapabilities(undefined); }, [sessionId]);
   useEffect(() => {
     const controller = new AbortController();
-    setError(''); setConnection('loading'); setEvents([]); setActions([]); setView(undefined); setChildView(undefined); setTurns([]); turnRecords.current = []; setTurnPage(undefined); setCapabilities(undefined); setSelectedTurnId(undefined);
+    setError(''); setConnection('loading'); setEvents([]); setActions([]); setView(undefined); setChildView(undefined);
     (async () => {
       const seen = new Set<string>();
       let reducer: AgentSessionView;
       const restore = async () => {
-      const [snapshot, latest, running, sessionCapabilities] = await Promise.all([
-        getAgentSessionSnapshot(sessionId, controller.signal),
-        listAgentTurnPage(sessionId, undefined, undefined, controller.signal),
-        listAgentTurnPage(sessionId, undefined, 'running', controller.signal),
-        getAgentSessionCapabilities(sessionId, controller.signal),
-      ]);
-      if (controller.signal.aborted) return;
-      reducer = new AgentSessionView(snapshot);
-      viewReducer.current = reducer;
-      setView(snapshot); setActions(snapshot.required_actions);
-      setSessionCapabilities(sessionCapabilities);
-      updateTurns(mergeAgentTurns(latest.data, running.data)); setTurnPage(latest);
-      setSelectedTurnId(running.data[0]?.id ?? latest.data[0]?.id);
+        const sessionCapabilities = await getAgentSessionCapabilities(sessionId, controller.signal);
+        const [snapshot, latest, running] = await Promise.all([
+          getAgentSessionSnapshot(sessionId, controller.signal, sessionCapabilities.capabilities.artifacts),
+          listAgentTurnPage(sessionId, undefined, undefined, controller.signal),
+          listAgentTurnPage(sessionId, undefined, 'running', controller.signal),
+        ]);
+        if (controller.signal.aborted) return;
+        reducer = new AgentSessionView(snapshot);
+        viewReducer.current = reducer;
+        setView(snapshot); setActions(snapshot.required_actions);
+        setSessionCapabilities(sessionCapabilities);
+        const restored = mergeAgentTurns(latest.data, running.data);
+        const present = new Set([...restored.map(turn => turn.id), ...snapshot.turns.map(event => String(event.data.turn_id))]);
+        // Keep loaded older pages only for records still present in the snapshot.
+        turnRecords.current = turnRecords.current.filter(turn => present.has(turn.id));
+        updateTurns(restored); setTurnPage(latest);
+        if (!selection.current || !present.has(selection.current)) selectTurn(running.data[0]?.id ?? latest.data[0]?.id);
         seen.clear();
         return { cursor: snapshot.as_of, sequence: snapshot.sequence ?? '0' };
       };
@@ -131,7 +144,7 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
               const turn = await getAgentTurn(sessionId, String(event.data.turn_id), controller.signal);
               if (!controller.signal.aborted) {
                 updateTurns([turn], true);
-                setSelectedTurnId(previous => previous ?? turn.id);
+                if (!selection.current) selectTurn(turn.id);
               }
             } catch (e) { if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e)); }
           }
@@ -149,9 +162,13 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
       .catch(e => { if (!controller.signal.aborted) setError(e.message); });
     return () => controller.abort();
   }, [sessionId, selectedTurnId, selectedTurn?.status, selectedTurn?.updatedAt, selectedActionRevision]);
+  const [draftTurn, setDraftTurn] = useState<string>();
   useEffect(() => {
-    if (mode !== 'submit' && !capabilities?.available_commands.includes(mode)) setMode('submit');
-  }, [capabilities, mode]);
+    if (mode === 'submit' || (draftTurn === selectedTurnId &&
+      (!capabilities || capabilities.action_scope !== selectedTurnId || capabilities.available_commands.includes(mode)))) return;
+    setMode('submit'); setDraftTurn(undefined); setMessage(''); setFile(undefined); setSubmission(undefined);
+    if (fileInput.current) fileInput.current.value = '';
+  }, [capabilities, mode, draftTurn, selectedTurnId]);
   async function act(operation: () => Promise<unknown>) {
     setBusy(true); setError('');
     try { await operation(); }
@@ -160,7 +177,7 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
   }
   async function send() {
     if (file && !sessionCapabilities?.capabilities.file_input) { setError('This Session does not support file input.'); return; }
-    const turn = mode !== 'submit' && available(mode) ? selectedTurnId : undefined;
+    const turn = mode !== 'submit' && available(mode) && draftTurn === selection.current && draftTurn === selectedTurnId ? draftTurn : undefined;
     if (mode !== 'submit' && !turn) { setError('No selected turn accepts this input.'); return; }
     const current = submission?.message === message && submission.mode === mode && submission.file === file && submission.turn === turn
       ? submission : { message, mode, file, turn, key: crypto.randomUUID(), fileId: undefined as string | undefined };
@@ -178,7 +195,7 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
       else if (mode === 'inject') await injectAgentContext(sessionId, turn!, input, current.key);
       else {
         const accepted = await submitAgentTurn(sessionId, input, current.key);
-        updateTurns([accepted], true); setSelectedTurnId(accepted.id);
+        updateTurns([accepted], true); selectTurn(accepted.id);
       }
       setMessage(''); setFile(undefined); setSubmission(undefined);
       if (fileInput.current) fileInput.current.value = '';
@@ -216,7 +233,7 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
     {!readOnly && <form onSubmit={e => { e.preventDefault(); void send(); }}>
       <textarea aria-label="New turn message" value={message} onChange={e => setMessage(e.target.value)} style={{ width: '100%', minHeight: 70 }} />
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        <select aria-label="Input operation" value={mode} onChange={e => setMode(e.target.value as typeof mode)}>
+        <select aria-label="Input operation" value={mode} onChange={e => { setDraftTurn(selectedTurnId); setMode(e.target.value as typeof mode); }}>
           <option value="submit">New turn</option>{available('steer') && <option value="steer">Steer selected turn</option>}{available('inject') && <option value="inject">Inject context</option>}
         </select>
         {sessionCapabilities?.capabilities.file_input && <input ref={fileInput} type="file" aria-label="Attach a file" onChange={e => setFile(e.target.files?.[0])} />}
@@ -226,7 +243,7 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
     </form>}
     <h3>Turns</h3>
     {turns.map(turn => <div key={turn.id} style={{ marginBottom: 8 }}>
-      <button aria-pressed={selectedTurnId === turn.id} onClick={() => setSelectedTurnId(turn.id)}><code>{turn.id.slice(0, 12)}</code></button> · {turn.status} {(turn.error || turn.errorCode || turn.deliveryError) && `· ${turn.error?.message || turn.error?.code || turn.errorCode || turn.deliveryError}`} {' '}
+      <button aria-pressed={selectedTurnId === turn.id} onClick={() => selectTurn(turn.id)}><code>{turn.id.slice(0, 12)}</code></button> · {turn.status} {(turn.error || turn.errorCode || turn.deliveryError) && `· ${turn.error?.message || turn.error?.code || turn.errorCode || turn.deliveryError}`} {' '}
       {!readOnly && selectedTurnId === turn.id && available('cancel') && <button disabled={busy} onClick={() => void act(() => cancel(turn.id))}>Cancel</button>}
     </div>)}
     {turnPage?.has_more && <button disabled={busy} onClick={() => void act(async () => {
@@ -237,7 +254,7 @@ export default function SessionExecution({ sessionId, readOnly = false, initialM
     {actions.map(event => <div key={String(event.data.request_id)} style={{ border: '1px solid #cbd5e1', padding: 12, marginBottom: 8 }}>
       <pre style={{ whiteSpace: 'pre-wrap' }}>{JSON.stringify(event.data.tool_call, null, 2)}</pre>
       {!readOnly && (selectedTurnId !== event.data.turn_id ?
-        <button onClick={() => setSelectedTurnId(String(event.data.turn_id))}>Select turn to respond</button> :
+        <button onClick={() => selectTurn(String(event.data.turn_id))}>Select turn to respond</button> :
         !available('actions') ? <small>Action response is currently unavailable.</small> : event.data.kind === 'confirmation' ? <>
         <button disabled={busy} onClick={() => answer(event, true)}>Allow</button>{' '}
         <button disabled={busy} onClick={() => answer(event, false)}>Deny</button>
