@@ -53,6 +53,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `isolationScope(IsolationScope)` | 命名空间隔离维度（详见下文 [IsolationScope](#isolationscope--多用户与多副本怎么分桶)） | `USER` |
 | `anonymousUserId(String)` | `userId` 为空时使用的兜底标识 | `"_default"` |
 | `addSharedPrefix(String)` | 额外的工作区相对路径前缀也路由到 KV（例如 `"prompts/"` / `"configs/"`） | 无 |
+| `localMode(LocalFsMode)` | 本地默认后端的路径解析模式。使用 `ROOTED` 可拒绝宿主机绝对路径与越界穿越，并同时启用按调用方隔离的 namespace 边界 | `UNRESTRICTED`（下个大版本将改为 `ROOTED`） |
 
 #### 内置路由规则
 
@@ -68,7 +69,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `agents/<agentId>/sessions/` | `sessions` |
 | `agents/<agentId>/tasks/` | `tasks` |
 
-其余不在上表的路径落到本地 `LocalFilesystem`（无 shell）。
+其余不在上表的路径落到本地 `LocalFilesystem`（无 shell）。其默认模式为 `UNRESTRICTED` 以保持向后兼容：文件工具传入的绝对路径可以访问宿主机文件系统。设置 `.localMode(LocalFsMode.ROOTED)` 可将路径限制在工作区及调用方自己的 namespace 内；下个大版本会把默认值改为 `ROOTED`。
 
 #### 示例场景：多副本客服 agent
 

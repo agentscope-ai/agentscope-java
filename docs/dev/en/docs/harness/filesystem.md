@@ -54,6 +54,7 @@ HarnessAgent agent = HarnessAgent.builder()
 | `isolationScope(IsolationScope)` | Namespace isolation dimension (see [IsolationScope](#isolationscope--bucketing-across-users-and-replicas) below) | `USER` |
 | `anonymousUserId(String)` | Fallback identifier when `userId` is absent | `"_default"` |
 | `addSharedPrefix(String)` | Route additional workspace-relative prefixes to the KV (e.g. `"prompts/"`, `"configs/"`) | none |
+| `localMode(LocalFsMode)` | Path-resolution mode for the local default backend. Use `ROOTED` to reject absolute host paths and traversal; `ROOTED` also enforces the per-caller namespace boundary | `UNRESTRICTED` (will change to `ROOTED` in the next major release) |
 
 #### Built-in routing rules
 
@@ -69,7 +70,7 @@ The framework automatically routes the following paths to the shared KV, each in
 | `agents/<agentId>/sessions/` | `sessions` |
 | `agents/<agentId>/tasks/` | `tasks` |
 
-Paths not in the table above fall through to a local `LocalFilesystem` (no shell).
+Paths not in the table above fall through to a local `LocalFilesystem` (no shell). Its default mode is `UNRESTRICTED` for backward compatibility: absolute paths supplied to file tools can reach the host filesystem. Set `.localMode(LocalFsMode.ROOTED)` to keep paths inside the workspace and the caller's namespace; the default will change to `ROOTED` in the next major release.
 
 #### Example: multi-replica customer-service agent
 
