@@ -47,6 +47,12 @@ DashScopeChatModel model = DashScopeChatModel.builder()
     .build();
 ```
 
+## Remote images without a file extension
+
+For an OSS object key without a file extension, use `new ImageBlock(new URLSource(signedUrl))` with a vision-capable model.
+Without a MIME hint, the DashScope formatter passes the HTTP(S) image URL through unchanged, including its signature. Keep the link valid until the model fetches it.
+For a generic `DataBlock`, supply a MIME type so the formatter can identify the media kind.
+
 ## Spring Boot
 
 Spring Boot applications can use the DashScope starter:

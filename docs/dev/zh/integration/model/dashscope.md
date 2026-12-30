@@ -47,6 +47,12 @@ DashScopeChatModel model = DashScopeChatModel.builder()
     .build();
 ```
 
+## 无扩展名的远程图片
+
+如果 OSS 对象名没有扩展名，可以用 `new ImageBlock(new URLSource(signedUrl))` 将图片传给支持视觉输入的模型。
+在没有 MIME 类型提示时，DashScope 格式化器会原样传递 HTTP(S) 图片链接，保留签名参数。请确保链接在模型读取时仍然有效。
+如果使用通用的 `DataBlock`，请提供 MIME 类型，以便格式化器识别媒体类别。
+
 ## Spring Boot
 
 Spring Boot 应用可以使用 DashScope starter：

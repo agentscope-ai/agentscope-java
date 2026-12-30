@@ -45,7 +45,7 @@ public class DashScopeMediaConverter {
      * <p>Handles:
      * <ul>
      *   <li>Local files → Base64 data URL with the image media type
-     *   <li>Remote URLs → Direct URL (e.g., https://example.com/image.png)
+     *   <li>Remote URLs → Direct URL, including extensionless HTTP(S) image links
      *   <li>Base64 sources → Data URL (e.g., data:image/png;base64,...)
      * </ul>
      *
@@ -57,6 +57,9 @@ public class DashScopeMediaConverter {
         Source source = imageBlock.getSource();
 
         if (source instanceof URLSource urlSource) {
+            if (isExtensionlessRemoteImage(urlSource)) {
+                return urlSource.getUrl();
+            }
             String url = urlSource.getUrl();
             MediaUtils.validateImageExtension(url);
             if (url.startsWith("file:")) {
@@ -77,6 +80,23 @@ public class DashScopeMediaConverter {
         } else {
             throw new IllegalArgumentException("Unsupported source type: " + source.getClass());
         }
+    }
+
+    // ImageBlock already selects the image slot. A signed object key may have no suffix,
+    // and DashScope can fetch the original URL without the formatter guessing a MIME type.
+    private static boolean isExtensionlessRemoteImage(URLSource source) {
+        String url = source.getUrl();
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            return false;
+        }
+        String hint = source.getMimeType();
+        if (hint != null && !hint.isBlank()) {
+            return false;
+        }
+        var uri = java.net.URI.create(url);
+        String path = uri.getPath();
+        String name = path.substring(path.lastIndexOf('/') + 1);
+        return uri.getHost() != null && !name.isBlank() && !name.contains(".");
     }
 
     /**

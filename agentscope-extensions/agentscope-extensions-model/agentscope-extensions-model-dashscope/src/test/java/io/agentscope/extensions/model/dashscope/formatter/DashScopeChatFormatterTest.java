@@ -56,6 +56,8 @@ import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class DashScopeChatFormatterTest {
 
@@ -1113,30 +1115,30 @@ class DashScopeChatFormatterTest {
         assertEquals(1, result.get(0).getToolCalls().size());
     }
 
-    @Test
-    void testFormatMultiModal_MessageWithImage() {
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "https://example.com/image.jpg",
+                "http://example.com/photos/1234",
+                "https://bucket.example.com/v1.2/photos/abc?Expires=123&Signature=a%2Fb%3D&v=1.2"
+            })
+    void testFormatMultiModal_MessageWithImage(String url) {
         Msg msg =
                 Msg.builder()
                         .role(MsgRole.USER)
                         .content(
                                 List.of(
                                         TextBlock.builder().text("Look at this").build(),
-                                        ImageBlock.builder()
-                                                .source(
-                                                        URLSource.builder()
-                                                                .url(
-                                                                        "https://example.com/image.jpg")
-                                                                .build())
-                                                .build()))
+                                        new ImageBlock(new URLSource(url))))
                         .build();
 
         var result = formatter.formatMultiModal(List.of(msg));
 
         assertEquals(1, result.size());
-        var multiModalMsg = result.get(0);
-        assertEquals(2, multiModalMsg.getContentAsList().size());
-        assertNotNull(multiModalMsg.getContentAsList().get(0).getText());
-        assertNotNull(multiModalMsg.getContentAsList().get(1).getImage());
+        var parts = result.get(0).getContentAsList();
+        assertEquals(2, parts.size());
+        assertEquals("Look at this", parts.get(0).getText());
+        assertEquals(url, parts.get(1).getImage());
     }
 
     @Test
