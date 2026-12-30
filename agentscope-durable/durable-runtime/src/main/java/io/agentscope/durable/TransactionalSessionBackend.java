@@ -152,6 +152,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
     private static final int BACKGROUND_SUMMARY_LIMIT = 1024;
     private final RecordStore store;
     private final ObjectStore objects;
+    private final JournalContent journalContent;
     private static final CommitPolicy NO_POLICY = (tx, definition, lease, commit) -> {};
     private final CommitPolicy policy;
 
@@ -186,6 +187,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
             RecordStore store, ObjectStore objects, CommitPolicy policy) {
         this.store = Objects.requireNonNull(store);
         this.objects = Objects.requireNonNull(objects);
+        this.journalContent = new JournalContent(store);
         this.policy = Objects.requireNonNull(policy);
     }
 
@@ -197,14 +199,16 @@ public final class TransactionalSessionBackend implements SessionBackend {
     }
 
     private JsonNode storeContent(SessionKey session, JsonNode value) {
-        return storeContent(session, value, false);
+        return storeContent(session, value, null, false);
     }
 
-    private JsonNode storeContent(SessionKey session, JsonNode value, boolean journalEntry) {
+    private JsonNode storeContent(
+            SessionKey session, JsonNode value, JournalContent.Batch chunks, boolean journalEntry) {
         byte[] bytes = DurableJson.value(value).toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > ObjectStore.MAX_BYTES)
             throw error(DurableException.Code.INVALID, "Stored content exceeds object limit");
-        // Database-backed content is already protected by the owning Thread transaction.
+        if (chunks != null && bytes.length > 8192)
+            return DurableJson.value(Map.of("chunked", chunks.stage(bytes)));
         return !(objects instanceof RecordObjectStore)
                         && (bytes.length > 16384
                                 || journalEntry && externallyStoredHandoffChunk(value))
@@ -220,8 +224,60 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 && DurableJson.parse(payload.textValue()).path("modelHandoff").booleanValue();
     }
 
+    private JournalContent.Batch journalBatch(SessionKey session) {
+        return objects instanceof RecordObjectStore
+                ? journalContent.new Batch(objectScope(session))
+                : null;
+    }
+
+    private List<JsonNode> readJournalPage(SessionKey session, List<JsonNode> entries) {
+        var page = new ArrayList<JsonNode>(entries.size());
+        var roots = new ArrayList<JournalContent.Root>();
+        var positions = new ArrayList<Integer>();
+        long bytes = 0;
+        for (var entry : entries) {
+            if (!entry.hasNonNull("chunked")) {
+                page.add(readContent(session, entry));
+                continue;
+            }
+            var root = DurableJson.convert(entry.get("chunked"), JournalContent.Root.class);
+            // Bound intermediate buffers independently of the caller's entry count.
+            if (!roots.isEmpty() && bytes + root.size() > ObjectStore.MAX_BYTES) {
+                decodeRoots(session, page, roots, positions);
+                roots.clear();
+                positions.clear();
+                bytes = 0;
+            }
+            positions.add(page.size());
+            page.add(null);
+            roots.add(root);
+            bytes += root.size();
+        }
+        if (!roots.isEmpty()) decodeRoots(session, page, roots, positions);
+        return List.copyOf(page);
+    }
+
+    private void decodeRoots(
+            SessionKey session,
+            List<JsonNode> page,
+            List<JournalContent.Root> roots,
+            List<Integer> positions) {
+        var payloads = journalContent.readPage(objectScope(session), roots);
+        for (int i = 0; i < payloads.size(); i++)
+            page.set(
+                    positions.get(i),
+                    DurableJson.parse(new String(payloads.get(i), StandardCharsets.UTF_8)));
+    }
+
     private JsonNode readContent(SessionKey session, JsonNode stored) {
         if (stored == null || stored.isNull()) return DurableJson.value(null);
+        if (stored.hasNonNull("chunked")) {
+            var root = DurableJson.convert(stored.get("chunked"), JournalContent.Root.class);
+            return DurableJson.parse(
+                    new String(
+                            journalContent.read(objectScope(session), root),
+                            StandardCharsets.UTF_8));
+        }
         var value = DurableJson.convert(stored, StoredContent.class);
         return value.reference() == null
                 ? DurableJson.copy(value.inline())
@@ -658,23 +714,27 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     private <T, R> R commitTransaction(
             ThreadKey key,
+            JournalContent.Batch chunks,
             String operation,
             String identity,
             BiFunction<State, Long, T> action,
             BiFunction<State, T, R> result) {
+        R committed;
         try {
-            return writeCommit(key, operation, identity, action, result);
+            committed = writeCommit(key, operation, identity, action, result);
         } catch (CommitPrerequisite prerequisite) {
             // The store has returned the connection and released its locks. The replay still
             // checks the receipt, ownership, position, and policy inside the write transaction.
             prerequisite.refresh.run();
             try {
-                return writeCommit(key, operation, identity, action, result);
+                committed = writeCommit(key, operation, identity, action, result);
             } catch (CommitPrerequisite unresolved) {
                 throw error(
                         DurableException.Code.UNAVAILABLE, "Commit prerequisite is still pending");
             }
         }
+        if (chunks != null) chunks.committed();
+        return committed;
     }
 
     private <T, R> R writeCommit(
@@ -2273,8 +2333,11 @@ public final class TransactionalSessionBackend implements SessionBackend {
         boolean preserveCheckpoint = append != null && append.preserveCheckpoint();
         if (preserveCheckpoint && !command.checkpoint().isNull())
             throw error(DurableException.Code.INVALID, "Cannot preserve and replace a checkpoint");
+        var chunks = journalBatch(lease.session());
         JsonNode checkpoint =
-                preserveCheckpoint ? null : storeContent(lease.session(), command.checkpoint());
+                preserveCheckpoint
+                        ? null
+                        : storeContent(lease.session(), command.checkpoint(), chunks, false);
         String checkpointDigest =
                 preserveCheckpoint || command.checkpoint().isNull()
                         ? null
@@ -2283,7 +2346,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                 append == null
                         ? List.of()
                         : append.entries().stream()
-                                .map(entry -> storeContent(lease.session(), entry, true))
+                                .map(entry -> storeContent(lease.session(), entry, chunks, true))
                                 .toList();
         boolean startsModel =
                 command.events().stream()
@@ -2322,6 +2385,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
             parts.add(TransactionMap.partKey(detailPrefix + "signal:", signal));
         return commitTransaction(
                 lease.thread(),
+                chunks,
                 "commit." + command.status().name(),
                 lease.turnId(),
                 (s, now) -> {
@@ -2365,6 +2429,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     if (checkPolicy) policy.check(s.tx, s.thread.definition, lease, command);
                     validatePhaseOperations(s, r, command);
                     var applications = checkpointApplications(r, command);
+                    if (chunks != null) chunks.flush(s.tx);
                     if (append != null) {
                         for (var entry : journal)
                             s.threadTx.put(
@@ -2859,7 +2924,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                         "Native journal is discontinuous");
                             return entries.stream().map(RecordStore.Part::value).toList();
                         });
-        return stored.stream().map(entry -> readContent(lease.session(), entry)).toList();
+        return readJournalPage(lease.session(), stored);
     }
 
     @Override
@@ -2875,7 +2940,8 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         lease.thread().storageKey(), prefix, prefix + positionKey(after), expected);
         if (entries.size() != expected)
             throw error(DurableException.Code.CONFLICT, "Native journal is discontinuous");
-        return entries.stream().map(entry -> readContent(lease.session(), entry.value())).toList();
+        return readJournalPage(
+                lease.session(), entries.stream().map(RecordStore.Part::value).toList());
     }
 
     @Override
@@ -5211,7 +5277,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                                         + positionKey(i)));
                             return List.copyOf(page);
                         });
-        return stored.stream().map(value -> readContent(session.session(), value)).toList();
+        return readJournalPage(session.session(), stored);
     }
 
     @Override
@@ -5220,10 +5286,11 @@ public final class TransactionalSessionBackend implements SessionBackend {
         var thread = restore.target().key();
         var session = thread.session();
         String digest = DurableJson.hash(restore);
-        var content = storeContent(session, restore.checkpoint());
+        var chunks = journalBatch(session);
+        var content = storeContent(session, restore.checkpoint(), chunks, false);
         var journal =
                 restore.journal().stream()
-                        .map(entry -> storeContent(session, entry, true))
+                        .map(entry -> storeContent(session, entry, chunks, true))
                         .toList();
         var resources =
                 restore.resources().stream()
@@ -5236,8 +5303,9 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                                 value.version()))
                         .toList();
         String receiptKey = "restore:" + DurableJson.hash(restore.requestId());
-        return store.transaction(
+        return restoreTransaction(
                 session.storageKey(),
+                chunks,
                 tx -> {
                     State existing = decode(tx.get(""));
                     State catalogue;
@@ -5277,6 +5345,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         throw error(
                                 DurableException.Code.CONFLICT,
                                 "Restoration requires the expected idle target");
+                    if (chunks != null) chunks.flush(tx);
                     s.thread.epoch++;
                     s.thread.journalBranch = DurableJson.hash(List.of(restore.requestId(), digest));
                     s.thread.journalPosition = 0;
@@ -5364,6 +5433,15 @@ public final class TransactionalSessionBackend implements SessionBackend {
                     save(catalogue);
                     return receipt;
                 });
+    }
+
+    private CommitReceipt restoreTransaction(
+            String scope,
+            JournalContent.Batch chunks,
+            Function<RecordStore.Transaction, CommitReceipt> action) {
+        var receipt = store.transaction(scope, action);
+        if (chunks != null) chunks.committed();
+        return receipt;
     }
 
     private static EventInput withRunInterrupts(State state, TurnData turn, EventInput end) {

@@ -103,6 +103,7 @@ import io.agentscope.durable.TransactionalSessionBackend;
 import io.agentscope.durable.TransactionalSessionBackend.CommitPrerequisite;
 import io.agentscope.durable.Wakeups;
 import io.agentscope.durable.store.ModelOutputStore;
+import io.agentscope.durable.store.ObjectStore;
 import io.agentscope.durable.store.RecordObjectStore;
 import io.agentscope.durable.store.RecordStore;
 import io.agentscope.durable.store.TransactionMap;
@@ -488,7 +489,7 @@ public abstract class SessionBackendContract {
         var target = new SessionKey("tenant", "fork-recovery");
         var thread = new ThreadKey(target, "main");
         var definition = new ThreadSpec(thread, new ThreadBinding("test", "v1", "1"));
-        var checkpoint = DurableJson.value(Map.of("state", "at-source-checkpoint"));
+        var checkpoint = DurableJson.value(Map.of("state", "at-source-checkpoint".repeat(600)));
         var resource =
                 new SessionResources.Value(
                         List.of("workspace"), "note", DurableJson.value(Map.of("text", "copy")), 1);
@@ -502,6 +503,11 @@ public abstract class SessionBackendContract {
         code(DurableException.Code.NOT_FOUND, () -> backend.session(target));
         assertTrue(store.transaction(target.storageKey(), tx -> tx.keys("", null, 100)).isEmpty());
 
+        assertTrue(
+                store.snapshot(
+                                "journal-chunks:" + DurableJson.hash(target),
+                                tx -> tx.keys("", null, 1))
+                        .isEmpty());
         lostReply.set(true);
         code(DurableException.Code.UNAVAILABLE, () -> faulty.restore(fork));
         var committed = backend.snapshot(target);
@@ -2411,6 +2417,56 @@ public abstract class SessionBackendContract {
     }
 
     @Test
+    void externalStoresReceiveWholeReplayObjects() {
+        var big = DurableJson.value("external-".repeat(5000));
+        byte[] expected = big.toString().getBytes(StandardCharsets.UTF_8);
+        var writes = new AtomicInteger();
+        var external =
+                new ObjectStore() {
+                    public String id() {
+                        return "external";
+                    }
+
+                    public Reference put(String scope, byte[] bytes) {
+                        org.junit.jupiter.api.Assertions.assertArrayEquals(expected, bytes);
+                        writes.incrementAndGet();
+                        return ObjectStore.reference(id(), scope, bytes);
+                    }
+
+                    public byte[] read(Reference ref) {
+                        return ObjectStore.verify(id(), ref, expected);
+                    }
+                };
+        var host = new TransactionalSessionBackend(store, external);
+        var thread = new ThreadKey(key, "main");
+        host.submit(thread, "external", DurableJson.value("hello"));
+        var lease = host.claim(thread, "brain", Duration.ofSeconds(30)).orElseThrow();
+        host.commit(
+                lease,
+                new Commit(
+                        "large",
+                        host.frame(lease).turn().revision(),
+                        big,
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        List.of(),
+                        TurnStatus.RUNNING,
+                        null,
+                        null,
+                        null,
+                        new JournalAppend(0, List.of(big))));
+        assertEquals(2, writes.get());
+        assertEquals(big, host.frame(lease).checkpoint());
+        assertEquals(List.of(big), host.journal(lease, 0, 5));
+        assertTrue(
+                store.snapshot(
+                                "journal-chunks:" + DurableJson.hash(key),
+                                tx -> tx.keys("", null, 1))
+                        .isEmpty());
+    }
+
+    @Test
     protected void databaseCheckpointAndJournalCommitInTheOwningThread() {
         submit();
         var lease = claim();
@@ -2431,20 +2487,24 @@ public abstract class SessionBackendContract {
                         null,
                         null,
                         new JournalAppend(0, List.of(big))));
+        assertFalse(
+                store.snapshot(
+                                "journal-chunks:" + DurableJson.hash(key),
+                                tx -> tx.keys("", null, 1))
+                        .isEmpty());
         assertEquals(big, backend.frame(lease).checkpoint());
         assertEquals(List.of(big), backend.journal(lease, 0, 5));
         store.snapshot(
                 lease.thread().storageKey(),
                 tx -> {
                     String prefix = "thread-data:" + DurableJson.hash("main") + ":";
-                    assertEquals(big, tx.get(prefix + "checkpoint").required("inline"));
+                    var checkpoint = tx.get(prefix + "checkpoint");
+                    assertTrue(checkpoint.hasNonNull("chunked"));
+                    assertTrue(checkpoint.toString().length() < 1024);
                     assertEquals(
-                            big,
-                            tx.get(prefix + "journal:initial:00000000000000000001")
-                                    .required("inline"));
+                            checkpoint, tx.get(prefix + "journal:initial:00000000000000000001"));
                     return null;
                 });
-        assertTrue(store.keys("object:", null, 10).isEmpty());
         byte[] bytes = "private artifact".getBytes(StandardCharsets.UTF_8);
         var ref = backend.putObject(key, bytes);
         assertEquals(ref, backend.putObject(key, bytes));
