@@ -40,6 +40,15 @@ import java.util.List;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class DashScopeOutput {
 
+    /**
+     * Metadata key set on {@code ChatResponse.metadata} when {@code output.search_info} is a JSON
+     * object.
+     *
+     * <p><b>Type:</b> {@code Map<String, Object>} preserving JSON structure, field names, scalar
+     * types, result order, nested nulls, and unknown fields.
+     */
+    public static final String SEARCH_INFO_METADATA_KEY = "dashscope.search_info";
+
     /** List of choices (typically one for chat completions). */
     @JsonProperty("choices")
     private List<DashScopeChoice> choices;
@@ -51,6 +60,10 @@ public class DashScopeOutput {
     /** Legacy text field (for result_format="text"). */
     @JsonProperty("text")
     private String text;
+
+    /** Raw {@code search_info} value returned by DashScope when web search is enabled. */
+    @JsonProperty("search_info")
+    private Object searchInfo;
 
     public DashScopeOutput() {}
 
@@ -76,6 +89,14 @@ public class DashScopeOutput {
 
     public void setText(String text) {
         this.text = text;
+    }
+
+    public Object getSearchInfo() {
+        return searchInfo;
+    }
+
+    public void setSearchInfo(Object searchInfo) {
+        this.searchInfo = searchInfo;
     }
 
     /**

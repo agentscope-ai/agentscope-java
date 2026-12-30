@@ -1258,4 +1258,9 @@ class DashScopeMultiAgentFormatterTest {
         }
         assertTrue(hasImage);
     }
+
+    @Test
+    void testParseResponsePreservesSearchInfoObjectAndSkipsMalformedValues() {
+        DashScopeResponseParserTest.assertSearchInfoDelegated(formatter::parseResponse);
+    }
 }

@@ -24,18 +24,28 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.agentscope.core.agent.accumulator.ReasoningContext;
+import io.agentscope.core.message.MessageMetadataKeys;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ThinkingBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.model.ModelException;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.test.ModelTestUtils;
+import io.agentscope.core.model.transport.HttpRequest;
+import io.agentscope.core.model.transport.HttpResponse;
+import io.agentscope.core.model.transport.HttpTransport;
 import io.agentscope.core.model.transport.OkHttpTransport;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.core.util.JsonUtils;
+import io.agentscope.extensions.model.dashscope.dto.DashScopeOutput;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeParameters;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeRequest;
 import io.agentscope.extensions.model.dashscope.dto.DashScopeSearchOptions;
@@ -50,6 +60,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
@@ -60,7 +72,9 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import reactor.core.Exceptions;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 /**
@@ -545,6 +559,713 @@ class DashScopeChatModelTest {
                                 .containsKey(DashScopeSkill.RESPONSE_METADATA_KEY));
 
         server.shutdown();
+    }
+
+    @Test
+    @DisplayName("Skill annotation preserves dashscope.search_info metadata on text chunks")
+    void testStreamingSearchInfoPreservesSkillMetadata() throws Exception {
+        String searchInfoJson =
+                "{\"search_results\":[{\"index\":7,\"title\":\"A\",\"url\":\"https://example.org/a\"}]}";
+        enqueueSse(
+                "{\"request_id\":\"r-skill\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"https://example.com/out.pptx\"},"
+                        + "\"finish_reason\":\"stop\"}],\"search_info\":"
+                        + searchInfoJson
+                        + "}}");
+
+        DashScopeChatModel chatModel =
+                DashScopeChatModel.builder()
+                        .apiKey(mockApiKey)
+                        .modelName("qwen-doc-turbo")
+                        .baseUrl(mockBaseUrl())
+                        .httpTransport(OkHttpTransport.builder().build())
+                        .build();
+        GenerateOptions options =
+                GenerateOptions.builder()
+                        .additionalBodyParam(
+                                "skill", List.of(DashScopeSkill.pptTemplate("news_01")))
+                        .build();
+
+        List<ChatResponse> responses =
+                chatModel.doStream(testMessages(), List.of(), options).collectList().block();
+
+        assertNotNull(responses);
+        assertEquals(1, responses.size());
+        Map<String, Object> metadata = responses.get(0).getMetadata();
+        assertNotNull(metadata);
+        assertEquals(DashScopeSkill.TYPE_PPT, metadata.get(DashScopeSkill.RESPONSE_METADATA_KEY));
+        assertJsonEquals(searchInfoJson, metadata.get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("Streaming source-only first packet propagates to final ReasoningContext message")
+    void testStreamingSourceOnlyFirstPacketMatchesNonStreaming(boolean includeEmptyChoices)
+            throws Exception {
+        String searchInfoJson =
+                "{\"search_results\":[{\"index\":7,\"title\":\"A\","
+                        + "\"url\":\"https://example.org/a\",\"site_name\":\"Example\","
+                        + "\"icon\":\"\"},{\"index\":2,\"title\":\"B\","
+                        + "\"url\":\"https://example.org/b\"}],"
+                        + "\"extra_tool_info\":[{\"tool\":\"sample\",\"result\":\"ok\"}],"
+                        + "\"extension\":null}";
+        String firstFrameOutput =
+                includeEmptyChoices
+                        ? "{\"choices\":[],\"search_info\":" + searchInfoJson + "}"
+                        : "{\"search_info\":" + searchInfoJson + "}";
+
+        enqueueSse(
+                "{\"request_id\":\"r1\",\"output\":" + firstFrameOutput + "}",
+                "{\"request_id\":\"r1\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"见[ref_7]\"}}]}}",
+                "{\"request_id\":\"r1\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}]},"
+                        + "\"usage\":{\"input_tokens\":12,\"output_tokens\":6}}");
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "application/json")
+                        .setBody(
+                                "{\"request_id\":\"r1\",\"output\":{\"choices\":[{\"message\":"
+                                        + "{\"role\":\"assistant\",\"content\":\"见[ref_7]\"},"
+                                        + "\"finish_reason\":\"stop\"}],\"search_info\":"
+                                        + searchInfoJson
+                                        + "},\"usage\":{\"input_tokens\":12,\"output_tokens\":6}}"));
+
+        List<ChatResponse> chunks =
+                newModel(true)
+                        .doStream(testMessages(), List.of(), GenerateOptions.builder().build())
+                        .collectList()
+                        .block();
+        ChatResponse nonStreaming =
+                newModel(false)
+                        .doStream(testMessages(), List.of(), GenerateOptions.builder().build())
+                        .blockLast();
+
+        assertNotNull(chunks);
+        assertEquals(3, chunks.size());
+        assertTrue(chunks.get(0).getContent().isEmpty());
+        assertNotNull(chunks.get(0).getMetadata());
+        assertNull(chunks.get(1).getMetadata());
+        assertNull(chunks.get(2).getMetadata());
+
+        assertNotNull(nonStreaming);
+        String expectedJson =
+                JsonUtils.getJsonCodec()
+                        .toJson(
+                                nonStreaming
+                                        .getMetadata()
+                                        .get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertJsonEquals(
+                expectedJson,
+                chunks.get(0).getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+
+        Msg finalMessage = accumulate(chunks);
+        assertNotNull(finalMessage);
+        assertEquals("见[ref_7]", finalMessage.getTextContent());
+        assertEquals(12, finalMessage.getUsage().getInputTokens());
+        assertEquals(6, finalMessage.getUsage().getOutputTokens());
+        assertTrue(finalMessage.getMetadata().containsKey(MessageMetadataKeys.CHAT_USAGE));
+        assertJsonEquals(
+                expectedJson,
+                finalMessage.getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertEquals("https://example.org/a", findSourceUrlByIndex(chunks.get(0).getMetadata(), 7));
+        assertEquals("https://example.org/a", findSourceUrlByIndex(finalMessage.getMetadata(), 7));
+    }
+
+    @Test
+    @DisplayName("Official SSE sequence preserves early search_results and later extra_tool_info")
+    void testStreamingOfficialSequencePreservesSourcesAndExtraToolInfo() throws Exception {
+        String initialResults = "[{\"index\":1,\"title\":\"A\",\"url\":\"https://example.org/a\"}]";
+        String extraToolInfo = "[{\"tool\":\"weather\",\"result\":\"sunny\"}]";
+        String expectedMerged =
+                "{\"search_results\":"
+                        + initialResults
+                        + ",\"extra_tool_info\":"
+                        + extraToolInfo
+                        + "}";
+
+        enqueueSse(
+                "{\"request_id\":\"r-official\",\"output\":{\"search_info\":"
+                        + "{\"search_results\":"
+                        + initialResults
+                        + "}}}",
+                "{\"request_id\":\"r-official\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"见[ref_1]\"}}],\"search_info\":"
+                        + "{\"search_results\":[],\"extra_tool_info\":"
+                        + extraToolInfo
+                        + "}}}",
+                "{\"request_id\":\"r-official\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}],"
+                        + "\"search_info\":{\"search_results\":[],\"extra_tool_info\":"
+                        + extraToolInfo
+                        + "}},\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}");
+
+        List<ChatResponse> chunks =
+                newModel(true)
+                        .doStream(testMessages(), List.of(), GenerateOptions.builder().build())
+                        .collectList()
+                        .block();
+
+        assertNotNull(chunks);
+        assertEquals(3, chunks.size());
+        assertJsonEquals(
+                "{\"search_results\":" + initialResults + "}",
+                chunks.get(0).getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertJsonEquals(
+                expectedMerged,
+                chunks.get(1).getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertJsonEquals(
+                expectedMerged,
+                chunks.get(2).getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+
+        Msg finalMessage = accumulate(chunks);
+        assertNotNull(finalMessage);
+        assertEquals("见[ref_1]", finalMessage.getTextContent());
+        assertEquals(10, finalMessage.getUsage().getInputTokens());
+        assertEquals(5, finalMessage.getUsage().getOutputTokens());
+        assertJsonEquals(
+                expectedMerged,
+                finalMessage.getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+    }
+
+    @Test
+    @DisplayName(
+            "Streaming search_info snapshots replace non-empty results without merging arrays or"
+                    + " keeping stale keys")
+    void testStreamingSearchInfoUsesLatestSnapshotAcrossToolCall() throws Exception {
+        String snapshotA =
+                "{\"search_results\":[{\"index\":7,\"title\":\"A\","
+                        + "\"url\":\"https://example.org/a\"}],\"stale_key\":\"old\"}";
+        String snapshotB =
+                "{\"search_results\":[{\"index\":2,\"title\":\"B\","
+                        + "\"url\":\"https://example.org/b\"}],"
+                        + "\"extra_tool_info\":[{\"tool\":\"sample\",\"result\":\"ok\"}]}";
+
+        enqueueSse(
+                "{\"request_id\":\"r-snap\",\"output\":{\"search_info\":" + snapshotA + "}}",
+                "{\"request_id\":\"r-snap\",\"output\":{\"search_info\":" + snapshotA + "}}",
+                "{\"request_id\":\"r-snap\",\"output\":{\"search_info\":" + snapshotB + "}}",
+                "{\"request_id\":\"r-snap\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+                        + "\"function\":{\"name\":\"get_weather\",\"arguments\":"
+                        + "\"{\\\"city\\\":\\\"Beijing\\\"}\"}}]},\"finish_reason\":"
+                        + "\"tool_calls\"}]}}");
+
+        List<ChatResponse> chunks =
+                newModel(true)
+                        .doStream(testMessages(), List.of(), GenerateOptions.builder().build())
+                        .collectList()
+                        .block();
+
+        assertNotNull(chunks);
+        assertEquals(4, chunks.size());
+        assertNull(chunks.get(3).getMetadata());
+
+        Msg finalMessage = accumulate(chunks);
+        assertNotNull(finalMessage);
+        List<ToolUseBlock> toolCalls = finalMessage.getContentBlocks(ToolUseBlock.class);
+        assertEquals(1, toolCalls.size());
+        assertEquals("call_1", toolCalls.get(0).getId());
+        assertEquals("get_weather", toolCalls.get(0).getName());
+        assertEquals(Map.of("city", "Beijing"), toolCalls.get(0).getInput());
+        assertJsonEquals(
+                snapshotB,
+                finalMessage.getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+    }
+
+    @Test
+    @DisplayName("Source-only stream exposes chunk metadata without fabricating assistant message")
+    void testStreamingSourceOnlyResponseDoesNotFabricateAssistantMessage() throws Exception {
+        String searchInfoJson =
+                "{\"search_results\":[{\"index\":7,\"title\":\"A\","
+                        + "\"url\":\"https://example.org/a\"}]}";
+        enqueueSse(
+                "{\"request_id\":\"r-only\",\"output\":{\"search_info\":"
+                        + searchInfoJson
+                        + ",\"finish_reason\":\"stop\"}}");
+
+        List<ChatResponse> chunks =
+                newModel(true)
+                        .doStream(testMessages(), List.of(), GenerateOptions.builder().build())
+                        .collectList()
+                        .block();
+
+        assertNotNull(chunks);
+        assertEquals(1, chunks.size());
+        assertTrue(chunks.get(0).getContent().isEmpty());
+        assertEquals("stop", chunks.get(0).getFinishReason());
+        assertJsonEquals(
+                searchInfoJson,
+                chunks.get(0).getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertNull(accumulate(chunks));
+    }
+
+    @Test
+    @DisplayName(
+            "Search info does not leak into subsequent request parameters, prompt, or response")
+    void testSearchInfoDoesNotLeakIntoSubsequentRequestOrResponse() throws Exception {
+        String searchInfoJson =
+                "{\"search_results\":[{\"index\":7,\"title\":\"A\","
+                        + "\"url\":\"https://example.org/a\"}],"
+                        + "\"extra_tool_info\":[{\"tool\":\"sample\",\"result\":\"ok\"}]}";
+        enqueueSse(
+                "{\"request_id\":\"r-turn1\",\"output\":{\"search_info\":" + searchInfoJson + "}}",
+                "{\"request_id\":\"r-turn1\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"见[ref_7]\"},\"finish_reason\":\"stop\"}]}}");
+        enqueueSse(
+                "{\"request_id\":\"r-turn2\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"second\"},\"finish_reason\":\"stop\"}]}}");
+
+        DashScopeChatModel streamingModel = newModel(true);
+        Msg userTurn1 = testMessages().get(0);
+        DashScopeSearchOptions searchOptions =
+                DashScopeSearchOptions.builder()
+                        .enableSource(true)
+                        .prependSearchResult(true)
+                        .build();
+        Msg assistantTurn1 =
+                accumulate(
+                        streamingModel
+                                .doStream(
+                                        List.of(userTurn1),
+                                        List.of(),
+                                        GenerateOptions.builder()
+                                                .additionalBodyParam(
+                                                        "search_options", searchOptions)
+                                                .build())
+                                .collectList()
+                                .block());
+        assertNotNull(assistantTurn1);
+        assertJsonEquals(
+                searchInfoJson,
+                assistantTurn1.getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+
+        Msg userTurn2 =
+                Msg.builder()
+                        .role(MsgRole.USER)
+                        .content(TextBlock.builder().text("follow up").build())
+                        .build();
+        List<ChatResponse> turn2Chunks =
+                streamingModel
+                        .doStream(
+                                List.of(userTurn1, assistantTurn1, userTurn2),
+                                List.of(),
+                                GenerateOptions.builder().build())
+                        .collectList()
+                        .block();
+        assertNotNull(turn2Chunks);
+        assertEquals(1, turn2Chunks.size());
+        assertNull(turn2Chunks.get(0).getMetadata());
+        assertFalse(
+                accumulate(turn2Chunks)
+                        .getMetadata()
+                        .containsKey(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+
+        String req1Body = mockServer.takeRequest().getBody().readUtf8();
+        String req2Body = mockServer.takeRequest().getBody().readUtf8();
+        assertTrue(req1Body.contains("\"search_options\""), req1Body);
+        assertTrue(req1Body.contains("\"enable_source\":true"), req1Body);
+        assertTrue(req1Body.contains("\"prepend_search_result\":true"), req1Body);
+        assertFalse(req2Body.contains("search_options"), req2Body);
+        assertFalse(req2Body.contains("enable_source"), req2Body);
+        assertFalse(req2Body.contains("enable_search"), req2Body);
+        assertFalse(req2Body.contains("dashscope.search_info"), req2Body);
+        assertFalse(req2Body.contains("https://example.org/a"), req2Body);
+        assertFalse(req2Body.contains("extra_tool_info"), req2Body);
+    }
+
+    @Test
+    @DisplayName("Empty search_results on a new call does not inherit sources from an earlier call")
+    void testStreamingEmptySearchInfoOnNewCallDoesNotInheritPreviousCall() throws Exception {
+        String nonEmpty =
+                "{\"search_results\":[{\"index\":1,\"title\":\"A\","
+                        + "\"url\":\"https://example.org/a\"}]}";
+        String empty = "{\"search_results\":[]}";
+        enqueueSse(
+                "{\"request_id\":\"r-c1\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"first\"},\"finish_reason\":\"stop\"}],"
+                        + "\"search_info\":"
+                        + nonEmpty
+                        + "}}");
+        enqueueSse(
+                "{\"request_id\":\"r-c2\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"second\"},\"finish_reason\":\"stop\"}],"
+                        + "\"search_info\":"
+                        + empty
+                        + "}}");
+
+        DashScopeChatModel streamingModel = newModel(true);
+        Msg first =
+                accumulate(
+                        streamingModel
+                                .doStream(
+                                        testMessages(),
+                                        List.of(),
+                                        GenerateOptions.builder().build())
+                                .collectList()
+                                .block());
+        Msg second =
+                accumulate(
+                        streamingModel
+                                .doStream(
+                                        testMessages(),
+                                        List.of(),
+                                        GenerateOptions.builder().build())
+                                .collectList()
+                                .block());
+        assertJsonEquals(
+                nonEmpty, first.getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertJsonEquals(empty, second.getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+    }
+
+    @Test
+    @DisplayName("Failed attempt's source-only frame does not leak into retried response")
+    void testRetryAfterSourceOnlyFailureDoesNotLeakFailedSearchInfo() throws Exception {
+        String sourceA =
+                "{\"search_results\":[{\"index\":7,\"title\":\"A\","
+                        + "\"url\":\"https://example.org/a\"}]}";
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(
+                                "data: {\"request_id\":\"r-fail\",\"output\":{\"search_info\":"
+                                        + sourceA
+                                        + "}}\n\n"
+                                        + "data:"
+                                        + " {\"request_id\":\"r-fail\",\"code\":\"InternalError\",\"message\":\"injected"
+                                        + " failure\"}\n\n"));
+        enqueueSse(
+                "{\"request_id\":\"r-ok\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"正文B\"}}]}}",
+                "{\"request_id\":\"r-ok\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}]},"
+                        + "\"usage\":{\"input_tokens\":20,\"output_tokens\":5}}");
+
+        GenerateOptions options =
+                GenerateOptions.builder().executionConfig(retryExecutionConfig()).build();
+        ReasoningContext context = new ReasoningContext("assistant");
+        List<ChatResponse> chunks =
+                newModel(true)
+                        .doStream(testMessages(), List.of(), options)
+                        .doOnNext(context::processChunk)
+                        .collectList()
+                        .block();
+
+        assertNotNull(chunks);
+        assertEquals(2, mockServer.getRequestCount());
+        for (ChatResponse chunk : chunks) {
+            assertFalse(containsUrl(chunk.getMetadata(), "https://example.org/a"));
+        }
+        Msg finalMessage = context.buildFinalMessage();
+        assertNotNull(finalMessage);
+        assertEquals("正文B", finalMessage.getTextContent());
+        assertFalse(
+                finalMessage.getMetadata().containsKey(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertEquals(20, finalMessage.getUsage().getInputTokens());
+        assertEquals(5, finalMessage.getUsage().getOutputTokens());
+    }
+
+    @Test
+    @DisplayName("Retried response's own search_info wins and failed attempt's sources are dropped")
+    void testRetryAfterSourceOnlyFailureUsesOnlyRetriedSearchInfo() throws Exception {
+        String sourceA =
+                "{\"search_results\":[{\"index\":7,\"title\":\"A\","
+                        + "\"url\":\"https://example.org/a\"}]}";
+        String sourceC =
+                "{\"search_results\":[{\"index\":3,\"title\":\"C\","
+                        + "\"url\":\"https://example.org/c\"}]}";
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(
+                                "data: {\"request_id\":\"r-fail\",\"output\":{\"search_info\":"
+                                        + sourceA
+                                        + "}}\n\n"
+                                        + "data:"
+                                        + " {\"request_id\":\"r-fail\",\"code\":\"InternalError\",\"message\":\"injected"
+                                        + " failure\"}\n\n"));
+        enqueueSse(
+                "{\"request_id\":\"r-ok\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"正文B\"}}],\"search_info\":"
+                        + sourceC
+                        + "}}");
+
+        GenerateOptions options =
+                GenerateOptions.builder().executionConfig(retryExecutionConfig()).build();
+        ReasoningContext context = new ReasoningContext("assistant");
+        List<ChatResponse> chunks =
+                newModel(true)
+                        .doStream(testMessages(), List.of(), options)
+                        .doOnNext(context::processChunk)
+                        .collectList()
+                        .block();
+
+        assertNotNull(chunks);
+        assertEquals(2, mockServer.getRequestCount());
+        for (ChatResponse chunk : chunks) {
+            assertFalse(containsUrl(chunk.getMetadata(), "https://example.org/a"));
+        }
+        Msg finalMessage = context.buildFinalMessage();
+        assertNotNull(finalMessage);
+        assertEquals("正文B", finalMessage.getTextContent());
+        assertJsonEquals(
+                sourceC, finalMessage.getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+    }
+
+    @Test
+    @DisplayName("Source-only normal completion with retry enabled releases buffered chunks")
+    void testRetryEnabledSourceOnlyNormalCompletionReleasesSources() throws Exception {
+        String sourceA =
+                "{\"search_results\":[{\"index\":7,\"title\":\"A\","
+                        + "\"url\":\"https://example.org/a\"}]}";
+        enqueueSse(
+                "{\"request_id\":\"r-only-retry\",\"output\":{\"search_info\":" + sourceA + "}}",
+                "{\"request_id\":\"r-only-retry\",\"output\":{\"search_info\":{\"search_results\":[]},"
+                    + "\"finish_reason\":\"stop\"}}");
+
+        GenerateOptions options =
+                GenerateOptions.builder().executionConfig(retryExecutionConfig()).build();
+        ReasoningContext context = new ReasoningContext("assistant");
+        List<ChatResponse> chunks =
+                newModel(true)
+                        .doStream(testMessages(), List.of(), options)
+                        .doOnNext(context::processChunk)
+                        .collectList()
+                        .block();
+
+        assertNotNull(chunks);
+        assertEquals(2, chunks.size());
+        assertEquals(1, mockServer.getRequestCount());
+        assertJsonEquals(
+                sourceA, chunks.get(0).getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertEquals("stop", chunks.get(1).getFinishReason());
+        assertJsonEquals(
+                sourceA, chunks.get(1).getMetadata().get(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertNull(context.buildFinalMessage());
+    }
+
+    @Test
+    @DisplayName("Source-only frames reset timeout when retry is enabled")
+    void testRetryEnabledTimeoutResetsOnSourceOnlyFrames() {
+        String sourceA =
+                "{\"request_id\":\"r-slow\",\"output\":{\"search_info\":{\"search_results\":"
+                        + "[{\"index\":7,\"title\":\"A\",\"url\":\"https://example.org/a\"}]}}}";
+        String textB =
+                "{\"request_id\":\"r-slow\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"正文B\"},\"finish_reason\":\"stop\"}]}}";
+        AtomicInteger attempts = new AtomicInteger();
+        HttpTransport transport =
+                scriptedTransport(
+                        attempts,
+                        List.of(
+                                Flux.defer(
+                                        () ->
+                                                Flux.concat(
+                                                        Mono.delay(Duration.ofSeconds(6))
+                                                                .thenReturn(sourceA),
+                                                        Mono.delay(Duration.ofSeconds(6))
+                                                                .thenReturn(textB)))));
+        DashScopeChatModel model = newModelWithTransport(transport);
+        GenerateOptions options =
+                GenerateOptions.builder()
+                        .executionConfig(
+                                ExecutionConfig.builder()
+                                        .timeout(Duration.ofSeconds(10))
+                                        .maxAttempts(2)
+                                        .initialBackoff(Duration.ofMillis(10))
+                                        .maxBackoff(Duration.ofMillis(50))
+                                        .retryOn(ExecutionConfig.RETRYABLE_ERRORS)
+                                        .build())
+                        .build();
+
+        ReasoningContext context = new ReasoningContext("assistant");
+        StepVerifier.withVirtualTime(
+                        () ->
+                                model.doStream(testMessages(), List.of(), options)
+                                        .doOnNext(context::processChunk))
+                .thenAwait(Duration.ofSeconds(20))
+                .expectNextCount(2)
+                .verifyComplete();
+
+        assertEquals(1, attempts.get());
+        Msg finalMessage = context.buildFinalMessage();
+        assertNotNull(finalMessage);
+        assertEquals("正文B", finalMessage.getTextContent());
+        assertTrue(
+                finalMessage.getMetadata().containsKey(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+        assertTrue(containsUrl(finalMessage.getMetadata(), "https://example.org/a"));
+    }
+
+    @Test
+    @DisplayName("Real silence still times out and retries without leaking failed attempt sources")
+    void testRetryEnabledRealSilenceTimesOutAndRetriesWithoutSourceLeak() {
+        String sourceA =
+                "{\"request_id\":\"r-stall\",\"output\":{\"search_info\":{\"search_results\":"
+                        + "[{\"index\":7,\"title\":\"A\",\"url\":\"https://example.org/a\"}]}}}";
+        String textB =
+                "{\"request_id\":\"r-stall-retry\",\"output\":{\"choices\":[{\"message\":{\"role\":"
+                        + "\"assistant\",\"content\":\"正文B\"},\"finish_reason\":\"stop\"}]}}";
+        AtomicInteger attempts = new AtomicInteger();
+        HttpTransport transport =
+                scriptedTransport(
+                        attempts,
+                        List.of(
+                                Flux.defer(
+                                        () ->
+                                                Flux.concat(
+                                                        Mono.delay(Duration.ofSeconds(2))
+                                                                .thenReturn(sourceA),
+                                                        Flux.never())),
+                                Flux.just(textB)));
+        DashScopeChatModel model = newModelWithTransport(transport);
+        GenerateOptions options =
+                GenerateOptions.builder()
+                        .executionConfig(
+                                ExecutionConfig.builder()
+                                        .timeout(Duration.ofSeconds(10))
+                                        .maxAttempts(2)
+                                        .initialBackoff(Duration.ofMillis(10))
+                                        .maxBackoff(Duration.ofMillis(50))
+                                        .retryOn(ExecutionConfig.RETRYABLE_ERRORS)
+                                        .build())
+                        .build();
+
+        ReasoningContext context = new ReasoningContext("assistant");
+        StepVerifier.withVirtualTime(
+                        () ->
+                                model.doStream(testMessages(), List.of(), options)
+                                        .doOnNext(context::processChunk))
+                .thenAwait(Duration.ofSeconds(20))
+                .expectNextCount(1)
+                .verifyComplete();
+
+        assertEquals(2, attempts.get());
+        Msg finalMessage = context.buildFinalMessage();
+        assertNotNull(finalMessage);
+        assertEquals("正文B", finalMessage.getTextContent());
+        assertFalse(
+                finalMessage.getMetadata().containsKey(DashScopeOutput.SEARCH_INFO_METADATA_KEY));
+
+        AtomicInteger stalledAttempts = new AtomicInteger();
+        DashScopeChatModel alwaysSilentModel =
+                newModelWithTransport(
+                        scriptedTransport(stalledAttempts, List.of(Flux.never(), Flux.never())));
+        StepVerifier.withVirtualTime(
+                        () -> alwaysSilentModel.doStream(testMessages(), List.of(), options))
+                .thenAwait(Duration.ofSeconds(30))
+                .expectErrorMatches(
+                        error -> {
+                            Throwable cause =
+                                    Exceptions.isRetryExhausted(error) ? error.getCause() : error;
+                            return cause instanceof ModelException
+                                    && cause.getCause() instanceof TimeoutException;
+                        })
+                .verify();
+        assertEquals(2, stalledAttempts.get());
+    }
+
+    private DashScopeChatModel newModelWithTransport(HttpTransport transport) {
+        return DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .baseUrl(mockBaseUrl())
+                .modelName("qwen-plus")
+                .stream(true)
+                .httpTransport(transport)
+                .build();
+    }
+
+    private static HttpTransport scriptedTransport(
+            AtomicInteger attempts, List<Flux<String>> scripts) {
+        return new HttpTransport() {
+            @Override
+            public HttpResponse execute(HttpRequest request) {
+                throw new UnsupportedOperationException("non-streaming not used in test");
+            }
+
+            @Override
+            public Flux<String> stream(HttpRequest request) {
+                int index = attempts.getAndIncrement();
+                if (index >= scripts.size()) {
+                    return Flux.error(
+                            new AssertionError("Unexpected extra attempt " + (index + 1)));
+                }
+                return scripts.get(index);
+            }
+
+            @Override
+            public void close() {}
+        };
+    }
+
+    private static ExecutionConfig retryExecutionConfig() {
+        return ExecutionConfig.builder()
+                .maxAttempts(2)
+                .initialBackoff(Duration.ofMillis(10))
+                .maxBackoff(Duration.ofMillis(50))
+                .retryOn(error -> true)
+                .build();
+    }
+
+    private static boolean containsUrl(Map<String, Object> metadata, String url) {
+        return metadata != null && JsonUtils.getJsonCodec().toJson(metadata).contains(url);
+    }
+
+    private String mockBaseUrl() {
+        return mockServer.url("/").toString().replaceAll("/$", "");
+    }
+
+    private DashScopeChatModel newModel(boolean stream) {
+        return DashScopeChatModel.builder()
+                .apiKey(mockApiKey)
+                .baseUrl(mockBaseUrl())
+                .modelName("qwen-plus")
+                .stream(stream)
+                .httpTransport(OkHttpTransport.builder().build())
+                .build();
+    }
+
+    private void enqueueSse(String... frames) {
+        StringBuilder body = new StringBuilder();
+        for (String frame : frames) {
+            body.append("data: ").append(frame).append("\n\n");
+        }
+        mockServer.enqueue(
+                new MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/event-stream")
+                        .setBody(body.toString()));
+    }
+
+    private static Msg accumulate(List<ChatResponse> chunks) {
+        ReasoningContext context = new ReasoningContext("assistant");
+        for (ChatResponse chunk : chunks) {
+            context.processChunk(chunk);
+        }
+        return context.buildFinalMessage();
+    }
+
+    private static void assertJsonEquals(String expectedJson, Object actual) throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode expectedTree = mapper.readTree(expectedJson);
+        JsonNode actualTree = mapper.readTree(JsonUtils.getJsonCodec().toJson(actual));
+        assertEquals(expectedTree, actualTree);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String findSourceUrlByIndex(Map<String, Object> metadata, int targetIndex) {
+        Map<String, Object> searchInfo =
+                (Map<String, Object>) metadata.get(DashScopeOutput.SEARCH_INFO_METADATA_KEY);
+        List<Map<String, Object>> results =
+                (List<Map<String, Object>>) searchInfo.get("search_results");
+        for (Map<String, Object> item : results) {
+            if (item.get("index") instanceof Number num && num.intValue() == targetIndex) {
+                return (String) item.get("url");
+            }
+        }
+        return null;
     }
 
     private static List<Msg> testMessages() {
