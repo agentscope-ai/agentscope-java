@@ -111,6 +111,7 @@ import io.agentscope.core.middleware.MiddlewareBase;
 import io.agentscope.core.middleware.MiddlewareChain;
 import io.agentscope.core.middleware.ModelCallInput;
 import io.agentscope.core.middleware.ModelRequestPreparer;
+import io.agentscope.core.middleware.PreparedModelCall;
 import io.agentscope.core.middleware.ReasoningInput;
 import io.agentscope.core.middleware.TaskReminderMiddleware;
 import io.agentscope.core.model.ChatResponse;
@@ -404,6 +405,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
      * field, no race).
      */
     private static final String EVENT_SINK_KEY = "io.agentscope.core.ReActAgent.eventSink";
+
+    /** Call-scoped logical ID shared by fallback preparations of one finalized model call. */
+    private static final String PREPARED_MODEL_CALL_ID_KEY =
+            "io.agentscope.core.ReActAgent.preparedModelCallId";
 
     /**
      * Call-scoped mutable latch shared between a {@link CallExecution}'s {@code rc} and any
@@ -4115,8 +4120,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         ModelRequestPreparer.Purpose.REASONING)
                                 .flatMapMany(
                                         prepared ->
-                                                preparedModelCallStream(
-                                                        context, prepared, withToolEvents, callId));
+                                                observePreparedModelCall(
+                                                                rc,
+                                                                prepared,
+                                                                callId,
+                                                                ModelRequestPreparer.Purpose
+                                                                        .REASONING)
+                                                        .thenMany(
+                                                                Flux.defer(
+                                                                        () ->
+                                                                                preparedModelCallStream(
+                                                                                        context,
+                                                                                        prepared,
+                                                                                        withToolEvents,
+                                                                                        callId))));
                     });
         }
 
@@ -4243,6 +4260,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 boolean withToolEvents,
                 String replyId) {
 
+            if (rc != null) {
+                rc.put(PREPARED_MODEL_CALL_ID_KEY, replyId);
+            }
+
             if (withToolEvents) {
                 toolsAllowedInRound =
                         mci.tools() != null
@@ -4309,7 +4330,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 return Flux.fromIterable(events);
                             });
 
-            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents);
+            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents)
+                    .doFinally(ignored -> clearPreparedModelCallId(rc, replyId));
         }
 
         private void emitBlockEvents(
@@ -6124,8 +6146,20 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         ModelRequestPreparer.Purpose.SUMMARY)
                                 .flatMapMany(
                                         prepared ->
-                                                preparedSummaryModelCallStream(
-                                                        context, prepared, hookOptions, callId));
+                                                observePreparedModelCall(
+                                                                rc,
+                                                                prepared,
+                                                                callId,
+                                                                ModelRequestPreparer.Purpose
+                                                                        .SUMMARY)
+                                                        .thenMany(
+                                                                Flux.defer(
+                                                                        () ->
+                                                                                preparedSummaryModelCallStream(
+                                                                                        context,
+                                                                                        prepared,
+                                                                                        hookOptions,
+                                                                                        callId))));
                     });
         }
 
@@ -6134,6 +6168,10 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 ModelCallInput mci,
                 GenerateOptions hookOptions,
                 String replyId) {
+
+            if (rc != null) {
+                rc.put(PREPARED_MODEL_CALL_ID_KEY, replyId);
+            }
 
             ModelCallBlockLifecycle blockLifecycle = new ModelCallBlockLifecycle(replyId);
 
@@ -6209,7 +6247,8 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                 return Flux.fromIterable(events);
                             });
 
-            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents);
+            return Flux.concat(Flux.just(modelCallStart(replyId)), modelEvents, endEvents)
+                    .doFinally(ignored -> clearPreparedModelCallId(rc, replyId));
         }
 
         private List<Msg> prepareSummaryMessages() {
@@ -6545,6 +6584,62 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
         return baseOptions != null ? baseOptions : GenerateOptions.builder().build();
     }
 
+    private Mono<ModelCallInput> observePreparedModelCall(
+            RuntimeContext context,
+            ModelCallInput prepared,
+            String callId,
+            ModelRequestPreparer.Purpose purpose) {
+        List<MiddlewareBase> observers =
+                middlewaresAt(MiddlewareBase.ExtensionPoint.ON_PREPARED_MODEL_CALL);
+        if (observers.isEmpty()) {
+            return Mono.just(prepared);
+        }
+        PreparedModelCall call = new PreparedModelCall(callId, purpose, prepared);
+        Mono<Void> observation = Mono.empty();
+        for (MiddlewareBase observer : observers) {
+            observation =
+                    observation.then(invokePreparedModelCallObserver(context, observer, call));
+        }
+        return observation.thenReturn(prepared);
+    }
+
+    private Mono<Void> invokePreparedModelCallObserver(
+            RuntimeContext context, MiddlewareBase observer, PreparedModelCall call) {
+        return Mono.defer(
+                        () -> {
+                            try {
+                                Mono<Void> result =
+                                        observer.onPreparedModelCall(this, context, call);
+                                return result != null
+                                        ? result
+                                        : Mono.error(
+                                                new IllegalStateException(
+                                                        "observer returned null"));
+                            } catch (Exception error) {
+                                log.warn(
+                                        "Prepared-model-call observer threw an exception,"
+                                                + " ignoring",
+                                        error);
+                                return Mono.empty();
+                            }
+                        })
+                .onErrorResume(
+                        error -> {
+                            log.warn("Prepared-model-call observer failed, ignoring", error);
+                            return Mono.empty();
+                        });
+    }
+
+    private static String activePreparedModelCallId(RuntimeContext context) {
+        return context == null ? null : context.get(PREPARED_MODEL_CALL_ID_KEY);
+    }
+
+    private static void clearPreparedModelCallId(RuntimeContext context, String callId) {
+        if (context != null && callId.equals(context.get(PREPARED_MODEL_CALL_ID_KEY))) {
+            context.put(PREPARED_MODEL_CALL_ID_KEY, null);
+        }
+    }
+
     private Model modelForCall(
             RuntimeContext callContext,
             ModelRequestPreparer.Purpose purpose,
@@ -6605,65 +6700,22 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                                         error);
                                 notifyFailover(failoverListener, callModel, error);
                                 if (modelRequestPreparer == null) {
-                                    return RecordedModels.wrap(
-                                            fallbackModel, callContext, purpose.name())
-                                            .stream(messages, tools, options);
+                                    return streamFallbackWithoutPreparation(
+                                            callContext,
+                                            messages,
+                                            tools,
+                                            options,
+                                            fallbackModel,
+                                            purpose);
                                 }
-                                RuntimeContext rc =
-                                        callContext == null ? RuntimeContext.empty() : callContext;
-                                String callId = UUID.randomUUID().toString().replace("-", "");
-                                String key =
-                                        ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + callId;
-                                return Mono.defer(
-                                                () ->
-                                                        modelRequestPreparer.prepareObserved(
-                                                                ReActAgent.this,
-                                                                rc,
-                                                                new ModelCallInput(
-                                                                        messages,
-                                                                        tools,
-                                                                        options,
-                                                                        fallbackModel),
-                                                                callId,
-                                                                purpose,
-                                                                events))
-                                        .switchIfEmpty(
-                                                Mono.error(
-                                                        new IllegalStateException(
-                                                                "Fallback preparation returned no"
-                                                                        + " request")))
-                                        .flatMapMany(
-                                                prepared -> {
-                                                    ModelCallStartEvent start =
-                                                            new ModelCallStartEvent(callId);
-                                                    Object manifest = rc.get(key);
-                                                    rc.put(key, null);
-                                                    if (manifest != null)
-                                                        start.withMetadataEntry(
-                                                                "contextManifest", manifest);
-                                                    events.accept(start);
-                                                    return Flux.defer(
-                                                                    () ->
-                                                                            RecordedModels.wrap(
-                                                                                    prepared
-                                                                                            .model(),
-                                                                                    rc,
-                                                                                    purpose.name())
-                                                                                    .stream(
-                                                                                            prepared
-                                                                                                    .messages(),
-                                                                                            prepared
-                                                                                                    .tools(),
-                                                                                            prepared
-                                                                                                    .options()))
-                                                            .doFinally(
-                                                                    ignored ->
-                                                                            events.accept(
-                                                                                    new ModelCallEndEvent(
-                                                                                            callId,
-                                                                                            null)));
-                                                })
-                                        .doFinally(ignored -> rc.put(key, null));
+                                return prepareAndStreamFallback(
+                                        callContext,
+                                        messages,
+                                        tools,
+                                        options,
+                                        fallbackModel,
+                                        purpose,
+                                        events);
                             }
                             return flux;
                         });
@@ -6684,6 +6736,87 @@ public class ReActAgent extends AgentBase implements AutoCloseable {
                 return activeModel.get().getContextWindowSize();
             }
         };
+    }
+
+    private Flux<ChatResponse> streamFallbackWithoutPreparation(
+            RuntimeContext callContext,
+            List<Msg> messages,
+            List<ToolSchema> tools,
+            GenerateOptions options,
+            Model fallbackModel,
+            ModelRequestPreparer.Purpose purpose) {
+        String activeCallId = activePreparedModelCallId(callContext);
+        String observedCallId =
+                activeCallId == null ? UUID.randomUUID().toString().replace("-", "") : activeCallId;
+        ModelCallInput fallbackInput = new ModelCallInput(messages, tools, options, fallbackModel);
+        return observePreparedModelCall(callContext, fallbackInput, observedCallId, purpose)
+                .thenMany(
+                        Flux.defer(
+                                () ->
+                                        RecordedModels.wrap(
+                                                fallbackModel, callContext, purpose.name())
+                                                .stream(messages, tools, options)));
+    }
+
+    private Flux<ChatResponse> prepareAndStreamFallback(
+            RuntimeContext callContext,
+            List<Msg> messages,
+            List<ToolSchema> tools,
+            GenerateOptions options,
+            Model fallbackModel,
+            ModelRequestPreparer.Purpose purpose,
+            Consumer<AgentEvent> events) {
+        RuntimeContext rc = callContext == null ? RuntimeContext.empty() : callContext;
+        String callId = UUID.randomUUID().toString().replace("-", "");
+        String activeCallId = activePreparedModelCallId(callContext);
+        String observedCallId = activeCallId == null ? callId : activeCallId;
+        String manifestKey = ModelRequestPreparer.MANIFEST_ATTRIBUTE_PREFIX + callId;
+        return Mono.defer(
+                        () ->
+                                modelRequestPreparer.prepareObserved(
+                                        this,
+                                        rc,
+                                        new ModelCallInput(messages, tools, options, fallbackModel),
+                                        callId,
+                                        purpose,
+                                        events))
+                .switchIfEmpty(
+                        Mono.error(
+                                new IllegalStateException(
+                                        "Fallback preparation returned no request")))
+                .flatMapMany(
+                        prepared ->
+                                observePreparedModelCall(rc, prepared, observedCallId, purpose)
+                                        .thenMany(
+                                                Flux.defer(
+                                                        () ->
+                                                                streamPreparedFallback(
+                                                                        rc,
+                                                                        prepared,
+                                                                        callId,
+                                                                        manifestKey,
+                                                                        purpose,
+                                                                        events))))
+                .doFinally(ignored -> rc.put(manifestKey, null));
+    }
+
+    private Flux<ChatResponse> streamPreparedFallback(
+            RuntimeContext rc,
+            ModelCallInput prepared,
+            String callId,
+            String manifestKey,
+            ModelRequestPreparer.Purpose purpose,
+            Consumer<AgentEvent> events) {
+        ModelCallStartEvent start = new ModelCallStartEvent(callId);
+        Object manifest = rc.get(manifestKey);
+        rc.put(manifestKey, null);
+        if (manifest != null) {
+            start.withMetadataEntry("contextManifest", manifest);
+        }
+        events.accept(start);
+        return RecordedModels.wrap(prepared.model(), rc, purpose.name()).stream(
+                        prepared.messages(), prepared.tools(), prepared.options())
+                .doFinally(ignored -> events.accept(new ModelCallEndEvent(callId, null)));
     }
 
     /**
