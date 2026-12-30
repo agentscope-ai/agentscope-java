@@ -30,6 +30,20 @@ import org.junit.jupiter.api.Test;
  */
 @DisplayName("GenerateOptions Tests")
 class GenerateOptionsTest {
+    @Test
+    void headerOrderTracksLastAssignmentWithoutHidingConflictingValues() {
+        var headers = new java.util.LinkedHashMap<String, String>();
+        headers.put("X-Title", "first");
+        headers.put("x-title", "second");
+        var options =
+                GenerateOptions.builder()
+                        .additionalHeaders(headers)
+                        .additionalHeader("X-Title", "third")
+                        .build();
+        assertEquals(
+                java.util.List.of("second", "third"),
+                java.util.List.copyOf(options.getAdditionalHeaders().values()));
+    }
 
     @Test
     @DisplayName("A request maxTokens replaces either inherited output limit")

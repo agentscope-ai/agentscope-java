@@ -82,6 +82,15 @@ import reactor.test.StepVerifier;
 
 /** Verifies that compaction fallback does not swallow interrupts or rerun downstream reasoning. */
 class CompactionMiddlewareTest {
+    @Test
+    void decimalRatiosFloorOnlyFractionalTokens() {
+        var config = CompactionConfig.builder().triggerRatio(0.58).keepTokensRatio(0.29).build();
+        var resolved = config.resolveForRequestBudget(100, 100, 0);
+        assertEquals(58, resolved.getTriggerTokens());
+        assertEquals(29, resolved.getKeepTokens());
+        assertEquals(56, config.resolveForRequestBudget(100, 101, 2).getTriggerTokens());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void overflowDoesNotRestoreNotificationAlreadyRemovedByFinalPreparation(boolean copiedInput) {
