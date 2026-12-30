@@ -54,7 +54,7 @@ var turnId = receipt.required("runId").asText();
 
 在个人 Chat 中，如果创建回执丢失，可在原表单保持设置不变并再次点击「创建会话」。页面会复用原请求键。主动点击「新建会话」会使用新键，即使标题相同也会另建会话。刷新页面后请先查看最近会话。
 
-在新建托管会话表单中，如果 Agent 或环境列表加载失败，请点击「Retry loading」。在确认 Agent 是否配置了默认环境前，不能创建会话。
+在新建托管会话表单中，「Agent default environment」使用 Agent 配置的默认环境。如果 Agent 没有配置默认环境，「Automatic (first active environment)」会在提交时重新查询列表，使用第一个未归档的环境；如果没有可用环境，则新建本地环境。如果发现新的自托管环境，请先阅读提示，再次点击「Create session」即可继续。如果创建回执丢失，请在原表单保持设置不变并重试：表单会重发原请求体和幂等键，不会重新选择环境。如果打开表单时 Agent 或环境列表加载失败，请点击「Retry loading」。
 
 ## 追踪和干预
 

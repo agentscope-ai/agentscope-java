@@ -54,7 +54,7 @@ Creation and submission are separate writes. The two keys identify the order ses
 
 In personal Chat, if the create response is lost, click the create button again on the same form with the same settings. It reuses the original request key. Starting a new session explicitly uses a fresh key, even for the same title. After a page reload, check recent sessions before creating another one.
 
-In the New managed session form, if the Agent or its environments cannot be loaded, choose **Retry loading**. Creation stays disabled until the form can determine the Agent’s default environment.
+In the New managed session form, **Agent default environment** uses the Agent’s configured environment. If none is configured, **Automatic (first active environment)** checks the list when you submit and uses the first active environment, or creates a local one if none are active. If a different self-hosted environment is discovered, review the guidance and click **Create session** again to continue. If the create response is lost, retry on the same form with the same settings: the form resends the original request body and key without selecting another environment. If the Agent or its environments fail to load when you open the form, choose **Retry loading**.
 
 ## Track and control work
 

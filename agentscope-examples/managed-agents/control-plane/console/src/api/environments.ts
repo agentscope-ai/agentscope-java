@@ -94,9 +94,8 @@ export async function deleteEnvironment(id: string): Promise<void> {
 }
 
 /** Returns the first active environment, or creates a default local one. */
-export async function ensureDefaultEnvironment(): Promise<Environment> {
-  const list = await listEnvironments();
-  const active = list.find(e => !e.archivedAt);
+export async function ensureDefaultEnvironment(list?: Environment[]): Promise<Environment> {
+  const active = (list ?? await listEnvironments()).find(e => !e.archivedAt);
   if (active) return active;
   return createEnvironment({ name: 'default-local', type: 'local' });
 }
