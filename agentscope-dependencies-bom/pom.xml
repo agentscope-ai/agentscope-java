@@ -92,6 +92,7 @@
         <postgresql.version>42.7.11</postgresql.version>
         <pgvector.version>0.1.6</pgvector.version>
         <pdfbox.version>3.0.7</pdfbox.version>
+        <twelvemonkeys.version>3.15.3</twelvemonkeys.version>
         <poi.version>5.5.1</poi.version>
         <tika.version>3.3.0</tika.version>
         <socket.io-client.version>2.1.2</socket.io-client.version>
@@ -358,6 +359,13 @@
                 <groupId>org.apache.pdfbox</groupId>
                 <artifactId>pdfbox</artifactId>
                 <version>${pdfbox.version}</version>
+            </dependency>
+
+            <!-- WebP thumbnails in DeepSeek image search -->
+            <dependency>
+                <groupId>com.twelvemonkeys.imageio</groupId>
+                <artifactId>imageio-webp</artifactId>
+                <version>${twelvemonkeys.version}</version>
             </dependency>
 
             <!-- Apache POI for Word document processing -->

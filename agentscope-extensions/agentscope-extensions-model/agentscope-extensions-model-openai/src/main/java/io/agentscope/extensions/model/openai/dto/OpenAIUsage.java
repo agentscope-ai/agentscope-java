@@ -17,6 +17,7 @@ package io.agentscope.extensions.model.openai.dto;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import java.util.Map;
 
 /**
  * OpenAI usage statistics DTO.
@@ -51,6 +52,10 @@ public class OpenAIUsage {
     @JsonProperty("prompt_cache_hit_tokens")
     private Integer promptCacheHitTokens;
 
+    /** Per-tool counts reported by the provider for server-side operations. */
+    @JsonProperty("server_tool_use")
+    private Map<String, Object> serverToolUse;
+
     /** Detailed breakdown of prompt tokens (optional). */
     @JsonProperty("prompt_tokens_details")
     private PromptTokensDetails promptTokensDetails;
@@ -60,6 +65,10 @@ public class OpenAIUsage {
     private CompletionTokensDetails completionTokensDetails;
 
     public OpenAIUsage() {}
+
+    public Map<String, Object> getServerToolUse() {
+        return serverToolUse;
+    }
 
     public Integer getPromptTokens() {
         return promptTokens;

@@ -37,8 +37,8 @@ import java.util.Set;
  * chat completions.
  *
  * <p>{@code reasoning_content} is portable plain-text thinking across OpenAI-compatible reasoning
- * models, whereas {@code reasoning_details} and {@code tool_calls[].function.thought_signature}
- * are model- and endpoint-bound replay metadata. This policy strips model-bound metadata on
+ * models, whereas {@code reasoning_details}, {@code tool_calls[].function.thought_signature}
+ * and server-side tool steps are model- and endpoint-bound. This policy strips bound metadata on
  * request-local DTO copies whenever provenance does not match the target model/endpoint or a prior
  * reset marker covers the message, leaving canonical {@link Msg} history unchanged.
  */
@@ -156,6 +156,7 @@ public final class OpenAIReasoningReplayPolicy {
             return;
         }
         message.setReasoningDetails(null);
+        message.setServerToolCalls(null);
         List<OpenAIToolCall> toolCalls = message.getToolCalls();
         if (toolCalls != null) {
             for (OpenAIToolCall toolCall : toolCalls) {
@@ -172,7 +173,7 @@ public final class OpenAIReasoningReplayPolicy {
 
     /**
      * Returns whether any outbound message carries model-bound reasoning metadata ({@code
-     * reasoning_details} or tool call {@code thought_signature}).
+     * reasoning_details}, server-side tool steps or tool call {@code thought_signature}).
      *
      * @param messages formatted outbound messages
      * @return {@code true} if stripping model-bound metadata would change at least one message
@@ -308,6 +309,9 @@ public final class OpenAIReasoningReplayPolicy {
             return false;
         }
         if (message.getReasoningDetails() != null && !message.getReasoningDetails().isEmpty()) {
+            return true;
+        }
+        if (message.getServerToolCalls() != null && !message.getServerToolCalls().isEmpty()) {
             return true;
         }
         List<OpenAIToolCall> toolCalls = message.getToolCalls();

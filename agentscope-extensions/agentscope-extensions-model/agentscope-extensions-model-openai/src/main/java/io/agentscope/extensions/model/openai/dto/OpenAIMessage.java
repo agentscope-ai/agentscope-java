@@ -75,6 +75,14 @@ public class OpenAIMessage {
     @JsonProperty("tool_calls")
     private List<OpenAIToolCall> toolCalls;
 
+    /** Provider-executed steps, including opaque fields needed when replaying a turn. */
+    @JsonProperty("server_tool_calls")
+    private List<?> serverToolCalls;
+
+    /** Citation ranges are for display only. */
+    @JsonProperty(value = "annotations", access = JsonProperty.Access.WRITE_ONLY)
+    private List<?> annotations;
+
     /**
      * Reasoning/thinking content from the model.
      * Accepts both {@code reasoning_content} (commercial APIs like DeepSeek, DashScope) and
@@ -138,6 +146,18 @@ public class OpenAIMessage {
         this.toolCalls = toolCalls;
     }
 
+    public List<?> getServerToolCalls() {
+        return serverToolCalls;
+    }
+
+    public void setServerToolCalls(List<?> serverToolCalls) {
+        this.serverToolCalls = serverToolCalls;
+    }
+
+    public List<?> getAnnotations() {
+        return annotations;
+    }
+
     public String getReasoningContent() {
         return reasoningContent;
     }
@@ -174,6 +194,8 @@ public class OpenAIMessage {
         copy.setContent(content);
         copy.setName(name);
         copy.setToolCallId(toolCallId);
+        copy.setServerToolCalls(serverToolCalls);
+        copy.annotations = annotations;
         copy.setReasoningContent(reasoningContent);
         copy.setReasoningDetails(reasoningDetails);
         copy.setRefusal(refusal);

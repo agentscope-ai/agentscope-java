@@ -489,6 +489,13 @@
             <artifactId>minio</artifactId>
         </dependency>
 
+        <!-- WebP thumbnail decoding for DeepSeek image deduplication -->
+        <dependency>
+            <groupId>com.twelvemonkeys.imageio</groupId>
+            <artifactId>imageio-webp</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
         <!-- Model Context Protocol (MCP) SDK: core + Jackson 2 binding -->
         <dependency>
             <groupId>io.modelcontextprotocol.sdk</groupId>
