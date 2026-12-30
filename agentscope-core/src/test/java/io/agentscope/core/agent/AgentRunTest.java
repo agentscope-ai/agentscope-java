@@ -49,6 +49,15 @@ class AgentRunTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(5);
 
     @Test
+    void cancellationFromSourceWithoutUserInterruptRemainsAFailure() {
+        AgentRun<String> run =
+                AgentRun.create("a", () -> Mono.error(new CancellationException("upstream")));
+        StepVerifier.create(run.stream()).expectError(CancellationException.class).verify(TIMEOUT);
+        assertEquals(AgentRun.Status.FAILED, run.status());
+        assertEquals(RunOutcome.Status.FAILED, run.outcome().block(TIMEOUT).status());
+    }
+
+    @Test
     void cancelledBeforeSubscriptionDoesNotInvokeSourceAndCannotBeRestarted() {
         AtomicInteger subscriptions = new AtomicInteger();
         AgentRun<String> run =

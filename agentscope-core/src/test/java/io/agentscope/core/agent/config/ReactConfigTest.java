@@ -32,6 +32,10 @@ class ReactConfigTest {
         ReactConfig cfg = ReactConfig.defaults();
         assertEquals(20, cfg.maxIters());
         assertFalse(cfg.stopOnReject());
+        assertEquals(
+                "I noticed that you have interrupted me. What can I do for you?",
+                cfg.interruptionMessage());
+        assertFalse(cfg.interruptionRaiseCancelledError());
     }
 
     @Test
@@ -42,18 +46,42 @@ class ReactConfigTest {
 
     @Test
     void jsonRoundTripPreservesFields() throws Exception {
-        ReactConfig original = new ReactConfig(50, true);
+        ReactConfig original = new ReactConfig(50, true, "Paused", true);
         String json = mapper.writeValueAsString(original);
         ReactConfig decoded = mapper.readValue(json, ReactConfig.class);
         assertEquals(original, decoded);
+        assertTrue(json.contains("\"interruption_message\":\"Paused\""));
+        assertTrue(json.contains("\"interruption_raise_cancelled_error\":true"));
         assertTrue(json.contains("\"max_iters\":50"));
         assertTrue(json.contains("\"stop_on_reject\":true"));
     }
 
     @Test
+    void explicitNullMessageRestoresDefaultAndKeepsCancellationEnabled() throws Exception {
+        ReactConfig config =
+                mapper.readValue(
+                        """
+                        {"interruption_message": null, "interruption_raise_cancelled_error": true}
+                        """,
+                        ReactConfig.class);
+        assertEquals(ReactConfig.DEFAULT_INTERRUPTION_MESSAGE, config.interruptionMessage());
+        assertTrue(config.interruptionRaiseCancelledError());
+    }
+
+    @Test
+    void blankJsonMessageRestoresDefaultText() throws Exception {
+        ReactConfig config =
+                mapper.readValue("{\"interruption_message\":\" \"}", ReactConfig.class);
+        assertEquals(ReactConfig.defaults(), config);
+    }
+
+    @Test
     void jsonDeserializationOmittingFieldsUsesDefaults() throws Exception {
         ReactConfig decoded = mapper.readValue("{}", ReactConfig.class);
-        assertEquals(20, decoded.maxIters());
+        assertEquals(ReactConfig.defaults(), decoded);
+        assertEquals(
+                new ReactConfig(12, true),
+                mapper.readValue("{\"max_iters\":12,\"stop_on_reject\":true}", ReactConfig.class));
         assertFalse(decoded.stopOnReject());
     }
 }

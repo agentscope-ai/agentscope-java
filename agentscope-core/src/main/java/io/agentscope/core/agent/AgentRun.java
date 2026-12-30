@@ -86,7 +86,7 @@ public final class AgentRun<T> {
                         })
                 .onErrorMap(
                         error -> {
-                            control.finish(Status.FAILED);
+                            control.finishError(error);
                             return control.status() == Status.CANCELLED
                                     ? new CancellationException("Agent run cancelled")
                                     : error;

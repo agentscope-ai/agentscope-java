@@ -24,11 +24,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.agent.test.TestConstants;
 import io.agentscope.core.agent.test.TestUtils;
 import io.agentscope.core.interruption.InterruptContext;
+import io.agentscope.core.interruption.InterruptSource;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,6 +39,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
+import reactor.test.StepVerifier;
 
 /**
  * Unit tests for AgentBase class.
@@ -387,5 +390,36 @@ class AgentBaseTest {
         assertNotNull(firstResponse.get(), "First call should complete successfully");
         assertNotNull(secondResponse.get(), "Second call should complete successfully");
         assertTrue(error.get() == null, "No error should occur during concurrent calls");
+    }
+
+    @Test
+    void recoveryBackendCancellationRemainsAFailure() {
+        var failure = new CancellationException("recovery backend");
+        var observed = new AtomicReference<RunControl>();
+        TestAgent agent =
+                new TestAgent("test") {
+                    @Override
+                    protected Object beforeAgentExecution(
+                            List<Msg> msgs, RuntimeContext rc, RunControl control) {
+                        observed.set(control);
+                        return null;
+                    }
+
+                    @Override
+                    protected Mono<Msg> doCall(List<Msg> msgs) {
+                        observed.get().interrupt(InterruptSource.USER, null);
+                        return Mono.error(new InterruptedException());
+                    }
+
+                    @Override
+                    protected Mono<Msg> handleInterrupt(
+                            InterruptContext context, Msg... originalArgs) {
+                        return Mono.error(failure);
+                    }
+                };
+        StepVerifier.create(agent.call(TestUtils.createUserMessage("User", "test")))
+                .expectErrorMatches(error -> error == failure)
+                .verify(Duration.ofSeconds(5));
+        assertEquals(AgentRun.Status.FAILED, observed.get().status());
     }
 }

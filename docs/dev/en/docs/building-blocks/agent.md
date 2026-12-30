@@ -296,7 +296,7 @@ run.cancel();
 ```
 
 - `cancel()` cancels the reactive execution immediately, including before subscription and while waiting for the session gate. Subscribers receive `CancellationException`. Cancelling queued B never interrupts running A or allows C to overtake A.
-- `interrupt()` / `interrupt(message)` asks an admitted execution to stop at a cooperative checkpoint. ReActAgent returns its interrupted recovery reply; the handle then completes normally. Before admission, interruption cancels only that queued execution.
+- `interrupt()` / `interrupt(message)` asks an admitted execution to stop at a cooperative checkpoint. By default, ReActAgent returns its interrupted recovery reply; the handle then completes normally. With `interruptionRaiseCancelledError(true)`, both reply and event streams signal `CancellationException` after recovery. The handle’s `status()`, `termination()` and `outcome()` result status all report `CANCELLED`. Before admission, interruption cancels only that queued execution.
 - `status()` returns `CREATED`, `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, or `CANCELLED`. `QUEUED` includes setup before admission to the core lifecycle. `termination()` observes the terminal status without starting execution. Downstream subscription disposal also cancels the handle.
 - `outcome()` observes a replayable `RunOutcome`. Normal completion and errors wait for state commits and cleanup; explicit cancellation immediately reports `CANCELLED` without confirming that external operations have settled. Outcome statuses are `COMPLETED`, `SUSPENDED`, `INTERRUPTED`, `FAILED`, and `CANCELLED`, with reasons such as `TOOL_SUSPENDED` or `MAX_ITERATIONS`. A normally completed publisher may still be suspended or semantically unsuccessful; a failed state commit produces a failed outcome. Observing the outcome does not start or cancel execution. Durable separately decides the Turn state, including pending inputs and external operations.
 - A handle permits one subscription. Create a new handle for a new execution; repeated subscriptions are rejected. Terminal handles cannot interrupt later calls.
@@ -306,6 +306,21 @@ Run managers own lookup, authorization and terminal cleanup. The Agent does not 
 </Accordion>
 
 ## Interrupt
+
+By default, a user interrupt returns an assistant message with `GenerateReason.INTERRUPTED`. Set `interruptionMessage` to customize the text. Null or blank text restores the default. With `interruptionRaiseCancelledError(true)`, the agent reconciles pending tool calls, records the recovery message and waits for the state save attempt to finish before signaling `CancellationException` to the caller. System shutdown still signals `AgentShuttingDownException`.
+
+When cancellation propagation is enabled, `streamEvents()` ends with an error signal. An `onAgent` middleware can observe it with `doOnError`. The user interrupt does not trigger the agent’s `ErrorEvent` hook.
+
+The corresponding `ReactConfig` JSON fields are `interruption_message` and `interruption_raise_cancelled_error`. Omitting both keeps the default message and returns it to the caller.
+
+```java
+ReActAgent agent = ReActAgent.builder()
+        .name("assistant")
+        .model(model)
+        .interruptionMessage("Paused.")
+        .interruptionRaiseCancelledError(true)
+        .build();
+```
 
 The following applies to `call` / `streamEvents`. Locate the running Agent instance or AgentRun to interrupt that invocation, and release owned resources after it ends. Durable task cancellation targets `DurableTurn.cancel(requestId)`; interrupting one native invocation does not cancel the persistent task.
 
@@ -329,8 +344,8 @@ This convenience API selects the call currently running in `(userId, sessionId)`
 
 **What happens after interrupt:**
 - The current reasoning/tool execution is stopped at the next checkpoint (start of reasoning, start of acting, each streaming chunk)
-- The agent returns a Msg tagged with `GenerateReason.INTERRUPTED`
-- State is saved through the configured backend, and the next call reads the saved context. Pending tool interactions still require the corresponding answers; a tool’s internal execution progress is not restored
+- After attempting to save state, the agent returns the recovery message by default or signals `CancellationException` when `interruptionRaiseCancelledError(true)` is set. This applies even if the save fails.
+- The next call reads the saved context. Pending tool interactions still require the corresponding answers. A tool’s internal execution progress is not restored.
 
 You can also use raw `(userId, sessionId)` strings:
 
