@@ -81,7 +81,8 @@ public final class MiniMaxModelProvider implements ModelProvider {
                         .endpointPath(endpointPath)
                         .formatter(new MiniMaxFormatter())
                         .nativeStructuredOutput(false)
-                        .supportsToolChoiceSpecific(false);
+                        .supportsToolChoiceSpecific(false)
+                        .providerName("minimax");
 
         GenerateOptions userOptions = context.component(GenerateOptions.class);
         GenerateOptions miniMaxDefaults = miniMaxDefaultOptions(context);

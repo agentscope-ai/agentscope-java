@@ -235,7 +235,20 @@ Passing `appSdk` does not replace `GlobalOpenTelemetry` and does not change `Stu
 
 Constructing `OtelTracingMiddleware` — either `new OtelTracingMiddleware()` or `new OtelTracingMiddleware(appSdk)` — also registers a JVM-wide Reactor hook, `ContextPropagationOperator.registerOnEachOperator()`, the first time any instance is created. From then on, the hook wraps each `Flux` and `Mono` operator as it is assembled, in any code in the process, so parent spans survive `publishOn` / `subscribeOn` hops. It cannot reach chains that were assembled before it was registered: a publisher built earlier and reused later does not gain propagation, so construct the middleware before assembling pipelines that need it. It is independent of which SDK records spans: an application-owned SDK isolates tracer lookup from `GlobalOpenTelemetry`, not this instrumentation side effect. The hook is installed at most once per JVM and is not removed when the middleware or the SDK is closed.
 
-Recorded spans include the agent and model names, message counts, tool names and token usage when the model reports it.
+Recorded spans include the agent and model names, message counts, tool names and token usage when the model reports it. Chat spans also record `gen_ai.provider.name` when the model reports a tracing provider name (`DashScopeChatModel` → `dashscope`, `OpenAIChatModel` → `openai`). Custom gateways can override that value with the model builder `providerName(...)` method, or for every span from one middleware instance with `OtelTracingMiddleware.builder().providerName(...)`.
+
+Conversation content is not recorded by default, because message bodies may contain sensitive data. Enable it explicitly when a backend needs the GenAI message events:
+
+```java
+.middleware(
+        OtelTracingMiddleware.builder()
+                .captureMessageContent(true)
+                .build())
+```
+
+When enabled, each `chat` span emits `gen_ai.system.message`, `gen_ai.user.message`, and `gen_ai.assistant.message` events. Multimodal blocks are recorded as short placeholders such as `[image]` rather than raw payloads.
+
+Pass an application-owned tracer with `OtelTracingMiddleware.builder().tracer(tracer)` when the SDK is assembled outside `OpenTelemetry`.
 
 ### TaskReminderMiddleware
 

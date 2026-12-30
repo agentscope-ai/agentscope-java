@@ -42,6 +42,20 @@ public interface Model {
     String getModelName();
 
     /**
+     * Returns the provider identifier recorded as {@code gen_ai.provider.name} on tracing spans,
+     * or {@code null} when the provider is unknown.
+     *
+     * <p>This value is independent of response provenance tagging. Custom gateways can override
+     * it on the model builder when the transport class would otherwise report a different
+     * provider.
+     *
+     * @return tracing provider name, or {@code null} when unknown
+     */
+    default String getTracingProviderName() {
+        return null;
+    }
+
+    /**
      * Whether every provider attempt uses the call-scoped {@link ModelRequestObserver}.
      * Implementations opting in must defer all provider effects until the observed publisher is
      * subscribed, including retries and the first invocation of {@link #stream}.

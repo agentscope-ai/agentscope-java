@@ -37,6 +37,8 @@ public abstract class ChatModelBase implements Model {
 
     private Boolean supportsToolChoiceSpecific;
 
+    private String tracingProviderName;
+
     @Override
     public int getContextWindowSize() {
         return contextWindowSize;
@@ -73,6 +75,36 @@ public abstract class ChatModelBase implements Model {
 
     protected void setSupportsToolChoiceSpecific(boolean supportsToolChoiceSpecific) {
         this.supportsToolChoiceSpecific = supportsToolChoiceSpecific;
+    }
+
+    /**
+     * Overrides the provider identifier recorded as {@code gen_ai.provider.name}.
+     *
+     * @param tracingProviderName provider name, or {@code null} to use the model default
+     */
+    protected void setTracingProviderName(String tracingProviderName) {
+        this.tracingProviderName = tracingProviderName;
+    }
+
+    @Override
+    public String getTracingProviderName() {
+        if (tracingProviderName != null && !tracingProviderName.isBlank()) {
+            return tracingProviderName;
+        }
+        String provenanceProvider = getProviderName();
+        if (provenanceProvider != null && !provenanceProvider.isBlank()) {
+            return provenanceProvider;
+        }
+        return defaultTracingProviderName();
+    }
+
+    /**
+     * Default tracing provider name for this model type, or {@code null} when unknown.
+     *
+     * @return provider name or {@code null}
+     */
+    protected String defaultTracingProviderName() {
+        return null;
     }
 
     /**

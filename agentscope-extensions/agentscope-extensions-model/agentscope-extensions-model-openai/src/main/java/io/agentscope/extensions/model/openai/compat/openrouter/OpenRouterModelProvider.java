@@ -107,7 +107,8 @@ public final class OpenRouterModelProvider implements ModelProvider {
                         .endpointPath(endpointPath)
                         .formatter(new OpenAIChatFormatter())
                         .nativeStructuredOutput(false)
-                        .supportsToolChoiceSpecific(false);
+                        .supportsToolChoiceSpecific(false)
+                        .providerName("openrouter");
 
         GenerateOptions userOptions = context.component(GenerateOptions.class);
         GenerateOptions defaults = openRouterDefaultOptions(context);

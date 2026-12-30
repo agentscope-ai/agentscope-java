@@ -235,7 +235,20 @@ ReActAgent agent =
 
 构造 `OtelTracingMiddleware`（无论是 `new OtelTracingMiddleware()` 还是 `new OtelTracingMiddleware(appSdk)`）时，第一次创建实例还会注册一个 JVM 范围的 Reactor hook：`ContextPropagationOperator.registerOnEachOperator()`。从注册那一刻起，该 hook 会在进程中任何代码组装 `Flux` 和 `Mono` operator 时对其进行包装，使父 span 在 `publishOn` / `subscribeOn` 跨线程之后仍然成立。它无法作用于注册之前已经组装好的链：提前构建、之后复用的 publisher 不会获得上下文传播，因此请在组装需要传播的管道之前先构造该 middleware。它与 span 记到哪一个 SDK 无关：应用自持的 SDK 只把 tracer 查找从 `GlobalOpenTelemetry` 隔离开，并不能避免这个全局插桩副作用。该 hook 在每个 JVM 中最多安装一次，关闭 middleware 或 SDK 也不会移除它。
 
-采集的 span 包含 Agent 名称、模型名、消息数和工具名。模型返回用量时，也会记录 token 数。
+采集的 span 包含 Agent 名称、模型名、消息数和工具名。模型返回用量时，也会记录 token 数。当模型报告 tracing provider 名称时，chat span 还会记录 `gen_ai.provider.name`（`DashScopeChatModel` → `dashscope`，`OpenAIChatModel` → `openai`）。自定义网关可以用模型 builder 的 `providerName(...)` 覆盖该值，也可以用 `OtelTracingMiddleware.builder().providerName(...)` 覆盖该 middleware 实例产生的全部 span。
+
+默认不记录对话内容，因为消息正文可能包含敏感数据。后端需要 GenAI message event 时再显式打开：
+
+```java
+.middleware(
+        OtelTracingMiddleware.builder()
+                .captureMessageContent(true)
+                .build())
+```
+
+打开后，每个 `chat` span 会发出 `gen_ai.system.message`、`gen_ai.user.message` 和 `gen_ai.assistant.message` 事件。多模态块会记成 `[image]` 这类短占位符，而不会写入原始载荷。
+
+如果 SDK 不是通过 `OpenTelemetry` 组装的，可以用 `OtelTracingMiddleware.builder().tracer(tracer)` 传入应用自己持有的 tracer。
 
 ### TaskReminderMiddleware
 

@@ -445,6 +445,11 @@ public class AnthropicChatModel extends ChatModelBase {
     }
 
     @Override
+    protected String defaultTracingProviderName() {
+        return "anthropic";
+    }
+
+    @Override
     public ToolSearchMode getToolSearchMode() {
         return ToolSearchMode.DEFERRED;
     }
@@ -471,6 +476,7 @@ public class AnthropicChatModel extends ChatModelBase {
         private int contextWindowSize = -1;
         private final List<AnthropicServerTool> serverTools = new ArrayList<>();
         private String cacheTtl;
+        private String providerName;
 
         /**
          * Sets the base URL for the Anthropic API.
@@ -516,6 +522,18 @@ public class AnthropicChatModel extends ChatModelBase {
          */
         public Builder modelName(String modelName) {
             this.modelName = modelName;
+            return this;
+        }
+
+        /**
+         * Overrides the provider name recorded as {@code gen_ai.provider.name}.
+         *
+         * @param providerName provider name for custom gateways, or {@code null} to use {@code
+         *     anthropic}
+         * @return this builder
+         */
+        public Builder providerName(String providerName) {
+            this.providerName = providerName;
             return this;
         }
 
@@ -621,6 +639,7 @@ public class AnthropicChatModel extends ChatModelBase {
                             ? contextWindowSize
                             : ModelContextWindows.resolve(
                                     modelName, ModelContextWindows.ANTHROPIC));
+            model.setTracingProviderName(providerName);
             return model;
         }
     }

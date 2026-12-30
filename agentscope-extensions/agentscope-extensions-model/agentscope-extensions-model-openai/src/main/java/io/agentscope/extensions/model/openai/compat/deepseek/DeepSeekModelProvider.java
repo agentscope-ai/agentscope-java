@@ -73,7 +73,8 @@ public final class DeepSeekModelProvider implements ModelProvider {
                         .endpointPath(endpointPath)
                         .formatter(new DeepSeekFormatter())
                         .nativeStructuredOutput(false)
-                        .supportsToolChoiceSpecific(officialEndpoint);
+                        .supportsToolChoiceSpecific(officialEndpoint)
+                        .providerName("deepseek");
 
         GenerateOptions userOptions = context.component(GenerateOptions.class);
         GenerateOptions deepSeekDefaults = deepSeekDefaultOptions(context);
