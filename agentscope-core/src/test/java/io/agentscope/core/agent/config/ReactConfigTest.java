@@ -31,6 +31,8 @@ class ReactConfigTest {
     void defaultsMatchDocumentedValues() {
         ReactConfig cfg = ReactConfig.defaults();
         assertEquals(20, cfg.maxIters());
+        assertEquals(5, cfg.structuredOutputGraceIters());
+        assertEquals(5, new ReactConfig(1, true).structuredOutputGraceIters());
         assertFalse(cfg.stopOnReject());
     }
 
@@ -42,11 +44,12 @@ class ReactConfigTest {
 
     @Test
     void jsonRoundTripPreservesFields() throws Exception {
-        ReactConfig original = new ReactConfig(50, true);
+        ReactConfig original = new ReactConfig(50, true, 2);
         String json = mapper.writeValueAsString(original);
         ReactConfig decoded = mapper.readValue(json, ReactConfig.class);
         assertEquals(original, decoded);
         assertTrue(json.contains("\"max_iters\":50"));
+        assertTrue(json.contains("\"structured_output_grace_iters\":2"));
         assertTrue(json.contains("\"stop_on_reject\":true"));
     }
 
@@ -55,5 +58,21 @@ class ReactConfigTest {
         ReactConfig decoded = mapper.readValue("{}", ReactConfig.class);
         assertEquals(20, decoded.maxIters());
         assertFalse(decoded.stopOnReject());
+        assertEquals(5, decoded.structuredOutputGraceIters());
+        assertEquals(
+                new ReactConfig(2, true),
+                mapper.readValue(
+                        "{\"max_iters\":2,\"stop_on_reject\":true,"
+                                + "\"structured_output_grace_iters\":null,\"unknown\":17}",
+                        ReactConfig.class));
+    }
+
+    @Test
+    void rejectsNonPositiveRecoveryBudget() {
+        assertThrows(IllegalArgumentException.class, () -> new ReactConfig(1, false, 0));
+        assertThrows(IllegalArgumentException.class, () -> new ReactConfig(1, true, -1));
+        assertThrows(
+                com.fasterxml.jackson.databind.JsonMappingException.class,
+                () -> mapper.readValue("{\"structured_output_grace_iters\":0}", ReactConfig.class));
     }
 }

@@ -2022,12 +2022,13 @@ class HarnessAgentTest {
     }
 
     @Test
-    void fromAgent_inheritsSourceConflictPolicy() {
+    void fromAgent_inheritsSourceConflictPolicyAndStructuredOutputBudget() {
         ReActAgent source =
                 ReActAgent.builder()
                         .name("source")
                         .model(stubModel("done"))
                         .toolkit(new Toolkit())
+                        .structuredOutputGraceIters(2)
                         .conflictPolicy(ConflictPolicy.APPEND_MERGE)
                         .build();
 
@@ -2037,6 +2038,7 @@ class HarnessAgentTest {
                         .abstractFilesystem(new LocalFilesystem(workspace))
                         .build();
 
+        assertEquals(2, wrapped.getDelegate().getReactConfig().structuredOutputGraceIters());
         assertEquals(
                 ConflictPolicy.APPEND_MERGE,
                 wrapped.getDelegate().getConflictPolicy(),

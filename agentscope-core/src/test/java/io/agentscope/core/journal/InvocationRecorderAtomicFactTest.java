@@ -44,6 +44,33 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class InvocationRecorderAtomicFactTest {
+    @Test
+    void structuredRetrySurvivesCheckpointButIsNotChargedTwice() {
+        var log = new InMemoryThreadJournalStore().open(new ThreadKey("u", "a", "s", "main"), null);
+        var state = AgentState.builder().sessionId("s").build();
+        var first = new InvocationRecorder(log, null, "first", null);
+        first.start(List.of(), state).block();
+        first.step(0);
+        first.reasoningCompleted(0, null, 1, true);
+        first.checkpointNow(state, "retry");
+        first.close();
+        var resumed = new InvocationRecorder(log, null, "resumed", null);
+        try {
+            assertEquals(new AgentExecutionPosition(1, 0, 1, true), resumed.executionPosition());
+            resumed.start(List.of(), state).block();
+            resumed.step(1);
+            assertEquals(new AgentExecutionPosition(1, 0, 1, true), resumed.executionPosition());
+            resumed.reasoningCompleted(1);
+            resumed.resumeStep(1);
+            resumed.checkpointNow(state, "done");
+            assertEquals(
+                    new AgentExecutionPosition(2, 1, 1, false),
+                    JournalProjection.read(log).executionPosition());
+        } finally {
+            resumed.close();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"completed", "cancelled", "MAX_ITERATIONS", "ALL_TOOLS_DENIED"})
     void terminalNativeCallsNeverLendTheirBudgetToTheNextCall(String terminal) {

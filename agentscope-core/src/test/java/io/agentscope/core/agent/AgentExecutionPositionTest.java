@@ -97,6 +97,15 @@ class AgentExecutionPositionTest {
     }
 
     @Test
+    void legacyPositionWithoutStructuredFieldsRoundTrips() throws Exception {
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        var legacy = json.readTree("{\"reasoningIteration\":3,\"actingIteration\":2}");
+        var position = json.treeToValue(legacy, AgentExecutionPosition.class);
+        assertEquals(new AgentExecutionPosition(3, 2), position);
+        assertEquals(legacy, json.valueToTree(position));
+    }
+
+    @Test
     void negativePositionsAreRejected() {
         assertThrows(IllegalArgumentException.class, () -> new AgentExecutionPosition(-1, 0));
         assertThrows(IllegalArgumentException.class, () -> new AgentExecutionPosition(0, -1));

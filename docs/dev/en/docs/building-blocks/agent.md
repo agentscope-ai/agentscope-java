@@ -187,6 +187,7 @@ The `ModelRegistry` string form (`<provider>:<model>`) requires the matching mod
 | `defaultSessionId` | `String` | agent `name` | Fallback `sessionId` used when a call's `RuntimeContext` carries none |
 | `permissionContext` | `PermissionContextState` | `DEFAULT` mode | Fine-grained tool execution rules, see [Permission System](/dev/en/docs/building-blocks/permission-system) |
 | `maxIters` | `int` | `10` | Max iterations of the ReAct main loop |
+| `structuredOutputGraceIters` | `int` | `5` | Shared retry budget for tool-based structured output. Must be positive. |
 
 ## Running an agent
 
@@ -605,6 +606,10 @@ The framework automatically selects the implementation path based on model capab
 |------|-----------|----------|
 | **Native** | Model supports `response_format` with tools (OpenAI, DashScope, etc.) | JSON Schema is passed directly to the model API via `response_format`; the model guarantees valid JSON output, and the loop terminates naturally |
 | **Fallback** | Model lacks native structured output (Anthropic, Ollama, etc.) | A synthetic `generate_response` tool is injected with an instruction hint; the model calls this tool to emit its structured result |
+
+On the fallback path, `.structuredOutputGraceIters(2)` gives `call` and `streamEvents` a shared budget of two recovery attempts per reply (JSON: `structured_output_grace_iters`). Before `maxIters`, a plain-text answer can trigger up to three forced retries, each using one attempt. If one was used early, only one remains when the main loop reaches its limit.
+
+After the limit, only `generate_response` is offered. The model receives a reminder and, where supported, a specific tool choice. A business tool requested during recovery is not run. If recovery runs out at the limit, the agent produces a tool-free summary with `GenerateReason.MAX_ITERATIONS`. Resuming pending tools preserves the budget. Once exhausted, a final-answer veto can retry only the tool-free summary. Check `result.hasStructuredData()` before reading the typed result. This setting does not change ordinary replies or native structured output.
 
 Either way, the caller's code is identical — path selection is transparent.
 
