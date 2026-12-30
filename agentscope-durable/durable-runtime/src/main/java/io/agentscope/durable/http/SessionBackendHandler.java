@@ -33,6 +33,7 @@ import io.agentscope.durable.DurableTypes.Lease;
 import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.Restoration;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.SessionQuery;
 import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.Signal;
 import io.agentscope.durable.DurableTypes.ThreadKey;
@@ -98,13 +99,16 @@ public final class SessionBackendHandler {
             case "capabilities" -> result = backend.capabilities();
             case "session" -> result = backend.session(key);
             case "listSessions" ->
-                    result =
-                            backend.listSessions(
-                                    text(p, "namespace"),
-                                    text(p, "cursor"),
-                                    p.path("limit").asInt());
+                    result = backend.listSessions(DurableJson.convert(p, SessionQuery.class));
             case "turns" ->
                     result = backend.turns(thread, text(p, "cursor"), p.path("limit").asInt());
+            case "turnsBefore" ->
+                    result =
+                            thread == null
+                                    ? backend.turnsBefore(
+                                            key, text(p, "cursor"), p.path("limit").asInt())
+                                    : backend.turnsBefore(
+                                            thread, text(p, "cursor"), p.path("limit").asInt());
             case "history" ->
                     result = backend.history(thread, text(p, "cursor"), p.path("limit").asInt());
             case "interactions" ->

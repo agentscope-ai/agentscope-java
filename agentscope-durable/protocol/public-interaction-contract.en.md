@@ -6,6 +6,8 @@ Executable formats are in [schema.json](schema.json); the
 [Java usage guide](../../docs/dev/en/docs/durable/index.md) covers application integration.
 Only the current contract is supported: no old entry points, conversion, dual protocol or
 compatibility paths. Reject version mismatches while preserving idempotency, fencing and recovery.
+HTTP clients and servers must use the same `durable.v1` schema. Even when Java method
+signatures stay the same, a strict client rejects unknown fields in a SessionView.
 
 ## 1. Shared concepts and lifecycle
 
@@ -49,13 +51,14 @@ entries can appear on subsequent pages.
 | operation | payload (required unless schema says otherwise) | result |
 | --- | --- | --- |
 | capabilities | `{}` | protocolVersion, operations, registered definitions, checkpointHarnesses |
-| createSession | session, definition (registered name), metadata (nullable) | SessionView; atomically creates the primary Thread and pins its binding |
+| createSession | session, definition (registered name), metadata (nullable), optional userId | SessionView. Atomically creates the primary Thread and pins its binding |
 | getSession / closeSession | session | SessionView; missing lookup is NOT_FOUND, never implicit creation |
-| listSessions | namespace, cursor, limit | SessionPage(items, cursor), namespace-scoped |
+| listSessions | namespace, cursor, limit, optional userId | SessionPage(items, cursor) within the namespace, filtered by userId when supplied |
 | createThread | session, threadId, definition | ThreadView with pinned definition versions |
 | getThread / closeThread | session, threadId | ThreadView |
 | listThreads | session, cursor, limit | ThreadPage(items, cursor) |
 | listTurns / history | session, threadId, cursor, limit | TurnPage / HistoryPage, Thread admission order / first-message order |
+| listTurnsBefore | session, cursor, limit, optional threadId | TurnPage newest first across the Session or within the selected Thread |
 | submit | session, threadId, requestId, input | TurnReceipt(thread, requestId, turnId) |
 | getTurn | session, threadId, turnId | TurnView |
 | getThreadState | session, threadId, name | Latest Thread-owned business value, definition version and revision, or null before its first write |
@@ -81,7 +84,22 @@ entries can appear on subsequent pages.
 | fork | session, threadId, position, target (ThreadKey), requestId | ThreadView; another Thread in the same namespace, inheriting the source binding |
 | forkSession | session, threadId, position, target (SessionKey), requestId | SessionView; a new Session in the same namespace whose main Thread inherits the source binding and selected checkpoint |
 
-Creation with identical identity/parameters is idempotent; changed definitions or Session metadata conflict.
+`userId` is an optional, nonblank string of at most 256 characters. Omit it when absent.
+It does not change the SessionKey. A SessionView can include `userId` and backend-assigned
+`createdAt` and `updatedAt` timestamps in milliseconds since the Unix epoch.
+The transactional backend sets both on creation and updates `updatedAt` on closure.
+Turn activity leaves these timestamps unchanged. A Session created by `forkSession`
+starts without a `userId`, even when the source Session has one.
+HTTP hosts can use `Authorizer.scoped` to check the requested `userId` against the caller's
+permissions on creation and listing. Omitting the filter requests namespace-wide access.
+
+For `listTurnsBefore`, a null cursor starts at the latest Turn. Each subsequent page contains
+Turns strictly before the returned cursor. Keep the same Session and Thread selection.
+Backends that cannot filter by user or page backwards reject the respective query with
+`INCOMPATIBLE` to avoid returning a broader scope or the wrong order.
+
+Creating the same Session with identical parameters is idempotent. Changing the definition,
+metadata or `userId` on retry returns CONFLICT.
 Retrying creation after closure does not reopen the object. Admission and the `control` operation share
 `ThreadKey + requestId` for deduplication. Within a Thread, retrying the same request returns the original
 receipt. A change to the operation, target Turn or content returns CONFLICT. Different Threads in one
@@ -89,8 +107,8 @@ Session can use the same requestId independently. The `cancelActiveTurns` receip
 SessionKey/threadId/turnId suffice for lookup from another process. Reads never claim/execute.
 Session submit/call are primary Thread conveniences, normalized to the same operation.
 Session getTurn/listTurns/history also target the primary Thread by default. Callers obtain a
-specific Thread handle before addressing any other Thread. Protocol requests always carry an
-explicit threadId; Session conveniences do not change the storage scope.
+specific Thread handle before addressing any other Thread. These operations always carry an
+explicit threadId on the wire.
 Session/Thread creation needs registered definition/definitionResolver; existing lookup needs no local Agent.
 Fork can create a target Thread in an existing Session, but never implicitly creates a Session;
 use `forkSession` for a new destination. It commits the Session and its baseline together.

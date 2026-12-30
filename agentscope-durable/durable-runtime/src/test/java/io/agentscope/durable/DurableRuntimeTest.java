@@ -23,11 +23,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import io.agentscope.durable.DurableTypes.Lifecycle;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.SessionPage;
+import io.agentscope.durable.DurableTypes.SessionQuery;
 import io.agentscope.durable.DurableTypes.SessionView;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
@@ -36,6 +39,7 @@ import io.agentscope.durable.DurableTypes.TurnReceipt;
 import io.agentscope.durable.DurableTypes.TurnStatus;
 import io.agentscope.durable.DurableTypes.TurnView;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -48,6 +52,26 @@ class DurableRuntimeTest {
     private final ThreadKey thread = new ThreadKey(key, "main");
     private final ThreadSpec definition =
             new ThreadSpec(thread, new DurableTypes.ThreadBinding("agent", "v1", "1"));
+
+    @Test
+    void backendDefaultsNeverWidenAQueryOrChangeItsDirection() {
+        var backend = mock(SessionBackend.class, CALLS_REAL_METHODS);
+        var page = new SessionPage(List.of(), "next");
+        when(backend.listSessions("tenant", "after", 10)).thenReturn(page);
+        assertEquals(page, backend.listSessions(new SessionQuery("tenant", null, "after", 10)));
+        var scoped = new SessionQuery("tenant", "alice", "after", 10);
+        assertEquals(
+                DurableException.Code.INCOMPATIBLE,
+                assertThrows(DurableException.class, () -> backend.listSessions(scoped)).code());
+        assertEquals(
+                DurableException.Code.INCOMPATIBLE,
+                assertThrows(DurableException.class, () -> backend.turnsBefore(key, null, 10))
+                        .code());
+        assertEquals(
+                DurableException.Code.INCOMPATIBLE,
+                assertThrows(DurableException.class, () -> backend.turnsBefore(thread, null, 10))
+                        .code());
+    }
 
     @Test
     void awaitSurvivesATransientPollFailureAndCompletesWhenTheTurnSucceeds() throws Exception {

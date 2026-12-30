@@ -96,6 +96,12 @@ public final class DurableThread {
                 call("listTurns", "cursor", cursor, "limit", limit), TurnPage.class);
     }
 
+    /** Page Turns newest first in this Thread, strictly before the supplied cursor. */
+    public TurnPage listTurnsBefore(String cursor, int limit) {
+        return DurableJson.convert(
+                call("listTurnsBefore", "cursor", cursor, "limit", limit), TurnPage.class);
+    }
+
     public HistoryPage history(String cursor, int limit) {
         return DurableJson.convert(
                 call("history", "cursor", cursor, "limit", limit), HistoryPage.class);

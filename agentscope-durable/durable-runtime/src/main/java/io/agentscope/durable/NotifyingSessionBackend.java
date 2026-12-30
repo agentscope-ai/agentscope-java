@@ -51,6 +51,7 @@ import io.agentscope.durable.DurableTypes.RunPage;
 import io.agentscope.durable.DurableTypes.RunView;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionPage;
+import io.agentscope.durable.DurableTypes.SessionQuery;
 import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.SessionView;
 import io.agentscope.durable.DurableTypes.Signal;
@@ -264,6 +265,21 @@ final class NotifyingSessionBackend implements SessionBackend {
     @Override
     public SessionPage listSessions(String namespace, String cursor, int limit) {
         return delegate.listSessions(namespace, cursor, limit);
+    }
+
+    @Override
+    public SessionPage listSessions(SessionQuery query) {
+        return delegate.listSessions(query);
+    }
+
+    @Override
+    public TurnPage turnsBefore(SessionKey session, String cursor, int limit) {
+        return delegate.turnsBefore(session, cursor, limit);
+    }
+
+    @Override
+    public TurnPage turnsBefore(ThreadKey thread, String cursor, int limit) {
+        return delegate.turnsBefore(thread, cursor, limit);
     }
 
     @Override

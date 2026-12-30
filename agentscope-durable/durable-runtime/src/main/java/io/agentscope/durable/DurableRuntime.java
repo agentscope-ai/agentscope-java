@@ -32,6 +32,7 @@ import io.agentscope.durable.DurableTypes.RecoveryPolicy;
 import io.agentscope.durable.DurableTypes.RunStepRef;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionPage;
+import io.agentscope.durable.DurableTypes.SessionQuery;
 import io.agentscope.durable.DurableTypes.SessionView;
 import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
@@ -478,6 +479,10 @@ public final class DurableRuntime implements AutoCloseable {
     JsonNode call(String operation, Object... fields) {
         var payload = new LinkedHashMap<String, Object>();
         for (int i = 0; i < fields.length; i += 2) payload.put((String) fields[i], fields[i + 1]);
+        return invoke(operation, payload);
+    }
+
+    private JsonNode invoke(String operation, Object payload) {
         return invoke(
                 new DurableProtocol.Request(
                         DurableProtocol.VERSION, operation, DurableJson.value(payload)));
@@ -493,17 +498,18 @@ public final class DurableRuntime implements AutoCloseable {
     }
 
     public DurableSession createSession(SessionKey key, String definition, JsonNode metadata) {
-        var created =
-                DurableJson.convert(
-                        call(
-                                "createSession",
-                                "session",
-                                key,
-                                "definition",
-                                definition,
-                                "metadata",
-                                metadata),
-                        SessionView.class);
+        return createSession(key, definition, metadata, null);
+    }
+
+    /** Create a Session with an optional user identifier within the key's namespace. */
+    public DurableSession createSession(
+            SessionKey key, String definition, JsonNode metadata, String userId) {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("session", key);
+        payload.put("definition", definition);
+        payload.put("metadata", metadata);
+        if (userId != null) payload.put("userId", userId);
+        var created = DurableJson.convert(invoke("createSession", payload), SessionView.class);
         return new DurableSession(this, created.key());
     }
 
@@ -513,9 +519,12 @@ public final class DurableRuntime implements AutoCloseable {
     }
 
     public SessionPage listSessions(String namespace, String cursor, int limit) {
-        return DurableJson.convert(
-                call("listSessions", "namespace", namespace, "cursor", cursor, "limit", limit),
-                SessionPage.class);
+        return listSessions(new SessionQuery(namespace, null, cursor, limit));
+    }
+
+    /** List a page of Sessions in a namespace, optionally restricted to one user. */
+    public SessionPage listSessions(SessionQuery query) {
+        return DurableJson.convert(invoke("listSessions", query), SessionPage.class);
     }
 
     /** Restricted, schema-validated public operation binding for transport adapters. */

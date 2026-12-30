@@ -30,6 +30,9 @@ import io.agentscope.durable.DurableTypes.EventInput;
 import io.agentscope.durable.DurableTypes.ExecutionRequest;
 import io.agentscope.durable.DurableTypes.PublicEvent;
 import io.agentscope.durable.DurableTypes.SessionKey;
+import io.agentscope.durable.DurableTypes.SessionQuery;
+import io.agentscope.durable.DurableTypes.SessionSpec;
+import io.agentscope.durable.DurableTypes.SessionView;
 import io.agentscope.durable.DurableTypes.ThreadBinding;
 import io.agentscope.durable.DurableTypes.ThreadKey;
 import io.agentscope.durable.DurableTypes.ThreadSpec;
@@ -41,6 +44,127 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class DurableProtocolTest {
+    @Test
+    void sessionUserIsOptionalAndTimestampsBelongToTheView() {
+        var key = new SessionKey("tenant", "session");
+        var spec =
+                (ObjectNode)
+                        DurableJson.value(
+                                new SessionSpec(
+                                        key,
+                                        new ThreadBinding("harness", "v1", "1"),
+                                        DurableJson.value(null)));
+        assertFalse(spec.has("userId"));
+        DurableProtocol.validate("sessionSpec", spec);
+        spec.put("userId", "alice");
+        DurableProtocol.validate("sessionSpec", spec);
+        assertEquals(spec, DurableJson.value(DurableJson.convert(spec, SessionSpec.class)));
+        spec.put("createdAt", 1L);
+        assertThrows(DurableException.class, () -> DurableProtocol.validate("sessionSpec", spec));
+
+        var view =
+                (ObjectNode)
+                        DurableJson.value(
+                                new SessionView(
+                                        key,
+                                        "main",
+                                        DurableTypes.Lifecycle.OPEN,
+                                        DurableJson.value(null)));
+        var response =
+                DurableJson.value(new DurableProtocol.Response(DurableProtocol.VERSION, view));
+        for (var operation : List.of("createSession", "getSession")) {
+            assertEquals(
+                    view,
+                    DurableProtocol.response(DurableProtocol.Endpoint.USER, operation, response));
+        }
+        var page = DurableJson.value(Map.of("items", List.of(view), "cursor", "next"));
+        var listed = DurableJson.value(new DurableProtocol.Response(DurableProtocol.VERSION, page));
+        assertEquals(
+                page,
+                DurableProtocol.response(DurableProtocol.Endpoint.USER, "listSessions", listed));
+        view.put("userId", "alice").put("createdAt", 1L).put("updatedAt", 2L);
+        DurableProtocol.validate("sessionView", view);
+        assertEquals(view, DurableJson.value(DurableJson.convert(view, SessionView.class)));
+        view.put("updatedAt", -1L);
+        assertThrows(DurableException.class, () -> DurableProtocol.validate("sessionView", view));
+    }
+
+    @Test
+    void sessionUserIdLengthCountsUnicodeCodePoints() {
+        var key = new SessionKey("tenant", "session");
+        var binding = new ThreadBinding("harness", "v1", "1");
+        String userId = "𠮷".repeat(256);
+        DurableProtocol.validate("sessionUserId", userId);
+        assertEquals(userId, new SessionSpec(key, binding, null, userId).userId());
+        assertEquals(userId, new SessionQuery("tenant", userId, null, 1).userId());
+        for (var invalid : List.of("   ", userId + "a")) {
+            assertThrows(
+                    DurableException.class,
+                    () -> DurableProtocol.validate("sessionUserId", invalid));
+            assertThrows(
+                    DurableException.class, () -> new SessionSpec(key, binding, null, invalid));
+            assertThrows(
+                    DurableException.class, () -> new SessionQuery("tenant", invalid, null, 1));
+        }
+    }
+
+    @Test
+    void sessionQueriesCanNarrowButNotReplaceTheNamespace() {
+        var query = (ObjectNode) DurableJson.value(Map.of("namespace", "tenant", "limit", 10));
+        query.putNull("cursor");
+        var scoped = query.deepCopy().put("userId", "alice");
+        for (var endpoint :
+                List.of(DurableProtocol.Endpoint.USER, DurableProtocol.Endpoint.BACKEND)) {
+            DurableProtocol.request(endpoint, "listSessions", query);
+            DurableProtocol.request(endpoint, "listSessions", scoped);
+            var missing = scoped.deepCopy();
+            missing.remove("namespace");
+            assertThrows(
+                    DurableException.class,
+                    () -> DurableProtocol.request(endpoint, "listSessions", missing));
+            for (String invalid : List.of("", "   ", "a".repeat(257))) {
+                var bad = query.deepCopy().put("userId", invalid);
+                assertThrows(
+                        DurableException.class,
+                        () -> DurableProtocol.request(endpoint, "listSessions", bad));
+            }
+        }
+    }
+
+    @Test
+    void reverseTurnsUseAnExclusiveSessionOrThreadScope() {
+        var user = DurableProtocol.Endpoint.USER;
+        var backend = DurableProtocol.Endpoint.BACKEND;
+        var session = new SessionKey("tenant", "session");
+        var page = (ObjectNode) DurableJson.value(Map.of("session", session, "limit", 2));
+        page.putNull("cursor");
+        DurableProtocol.request(user, "listTurnsBefore", page);
+        DurableProtocol.request(backend, "turnsBefore", page);
+        assertThrows(
+                DurableException.class, () -> DurableProtocol.request(user, "listTurns", page));
+        var selected = page.deepCopy().put("threadId", "child").put("cursor", "before");
+        DurableProtocol.request(user, "listTurnsBefore", selected);
+        selected.put("limit", 0);
+        assertThrows(
+                DurableException.class,
+                () -> DurableProtocol.request(user, "listTurnsBefore", selected));
+        page.set("thread", DurableJson.value(new ThreadKey(session, "child")));
+        assertThrows(
+                DurableException.class,
+                () -> DurableProtocol.request(backend, "turnsBefore", page));
+        page.remove("session");
+        DurableProtocol.request(backend, "turnsBefore", page);
+        page.remove("thread");
+        assertThrows(
+                DurableException.class,
+                () -> DurableProtocol.request(backend, "turnsBefore", page));
+        var result = DurableJson.value(Map.of("items", List.of(), "cursor", "older"));
+        var response =
+                DurableJson.value(new DurableProtocol.Response(DurableProtocol.VERSION, result));
+        assertEquals(result, DurableProtocol.response(user, "listTurnsBefore", response));
+        assertEquals(result, DurableProtocol.response(backend, "turnsBefore", response));
+    }
+
     @Test
     void detachedJobCompletionPolicyIsPartOfTheTargetContract() {
         var thread = new ThreadKey(new SessionKey("tenant", "session"), "child");

@@ -63,16 +63,55 @@ public final class DurableTypes {
         }
     }
 
-    public record SessionSpec(SessionKey key, ThreadBinding primaryBinding, JsonNode metadata) {
+    public record SessionSpec(
+            SessionKey key,
+            ThreadBinding primaryBinding,
+            JsonNode metadata,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String userId) {
+        public SessionSpec(SessionKey key, ThreadBinding primaryBinding, JsonNode metadata) {
+            this(key, primaryBinding, metadata, null);
+        }
+
         public SessionSpec {
             Objects.requireNonNull(key);
             Objects.requireNonNull(primaryBinding);
             metadata = DurableJson.copy(metadata);
+            validateSessionUserId(userId);
         }
     }
 
+    /** Optional timestamps use the backend clock in epoch milliseconds. */
     public record SessionView(
-            SessionKey key, String primaryThreadId, Lifecycle status, JsonNode metadata) {}
+            SessionKey key,
+            String primaryThreadId,
+            Lifecycle status,
+            JsonNode metadata,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String userId,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Long createdAt,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Long updatedAt) {
+        public SessionView(
+                SessionKey key, String primaryThreadId, Lifecycle status, JsonNode metadata) {
+            this(key, primaryThreadId, status, metadata, null, null, null);
+        }
+    }
+
+    /** Page within one namespace, optionally restricted to a single user. */
+    public record SessionQuery(
+            String namespace,
+            @JsonInclude(JsonInclude.Include.NON_NULL) String userId,
+            String cursor,
+            int limit) {
+        public SessionQuery {
+            DurableJson.text(namespace, "namespace");
+            validateSessionUserId(userId);
+        }
+    }
+
+    private static void validateSessionUserId(String userId) {
+        if (userId != null && (userId.isBlank() || userId.codePointCount(0, userId.length()) > 256))
+            throw new DurableException(
+                    DurableException.Code.INVALID, "userId must contain 1..256 characters");
+    }
 
     public record ThreadSpec(ThreadKey key, ThreadBinding binding) {
         public ThreadSpec {

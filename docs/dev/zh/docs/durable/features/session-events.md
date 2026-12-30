@@ -25,6 +25,9 @@ Java 应用可以[直接订阅会话](#用-java-sdk-订阅会话)。网页和移
 <Accordion title="如何管理会话、选择 Run 或分页读取历史？">
 
 - 调用 `runtime.createSession(key, definition)` 创建会话和主 Thread。用 `runtime.listSessions(namespace, cursor, limit)` 列出会话，`runtime.getSession(key)` 重新打开。调用 `session.close()` 会关闭会话，离开页面时只需关闭订阅。
+- 要列出某个用户的会话，先用 `runtime.createSession(key, definition, metadata, userId)` 指定会话所属用户，再调用 `runtime.listSessions(new DurableTypes.SessionQuery(namespace, userId, null, 20))`。通过 `thread.forkSession(...)` 创建的新会话不继承源会话的 `userId`。HTTP 宿主必须验证调用者能否访问该用户的会话。若未指定用户，则需验证调用者对整个 namespace 的访问权限。
+- 事务后端在创建会话时设置 `createdAt` 和 `updatedAt`，之后仅在关闭会话时更新 `updatedAt`。因此，按最近一次 Turn 的时间排列会话时，请勿使用 `updatedAt` 排序。
+- 用 `session.listTurnsBefore(null, 20)` 读取整个会话中最新的 Turn，或用 `thread.listTurnsBefore(null, 20)` 只读一个分支。将返回的 `page.cursor()` 传给同一方法，继续读取更早的 Turn，直到游标为 null。按用户筛选和倒序分页都需要后端支持。如果收到 `INCOMPATIBLE`，请选用支持该查询的后端。
 - `session.mainThread()` 返回主 Thread。通过 `session.createThread(id, definition)` 创建独立分支，或用 `session.getThread(id)` 找回原分支。若需从某个历史位置分叉，参阅[检查点](/dev/zh/docs/durable/internals/checkpoints)。
 - 用 `new EventFilter(threadId, turnId, runId)` 选择一次 Run。将同一过滤器传给 `session.snapshot(filter)`、`session.subscribeEvents(filter, options, listener)` 和 `new EventProjection(key, filter)`。指定 Run 必须同时指定所属 Turn 和 Thread。接管后新建的 Run 不在原 Run 的订阅范围内。
 - 每个 Thread 有独立的事件序号和保留范围。Session 订阅合并各条流，保持每个 Thread 内的顺序。Turn 和 Run 的筛选沿用所属 Thread 的游标，匹配结果为空时扫描位置也可能前进。
@@ -161,6 +164,8 @@ var resumed = session.subscribeEvents(resumeOptions, listener);
 ## 业务系统如何提供 HTTP API
 
 业务系统可以将租户和业务会话 ID 映射为 `SessionKey(namespace, sessionId)`，通过 HTTP 接收操作，通过 SSE（Server-Sent Events）向网页或移动端推送进度。客户端只需连接业务服务。Agent 可以在同一应用内执行，也可以由独立的执行实例处理。
+
+请确保 HTTP 客户端和服务端使用同一份 `durable.v1` schema。使用旧版 schema 的客户端可能会拒绝包含 `createdAt` 等新增字段的会话响应。
 
 | 示例路由 | 业务客户端如何使用 |
 | --- | --- |

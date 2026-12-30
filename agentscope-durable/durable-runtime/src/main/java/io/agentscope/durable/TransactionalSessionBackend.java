@@ -935,7 +935,10 @@ public final class TransactionalSessionBackend implements SessionBackend {
                         specification.key(),
                         "main",
                         Lifecycle.OPEN,
-                        DurableJson.copy(specification.metadata()));
+                        DurableJson.copy(specification.metadata()),
+                        specification.userId(),
+                        tx.now(),
+                        tx.now());
         state.creationDigest = digest;
         appendSessionLifecycle(state, "created");
         var primary = new ThreadKey(specification.key(), "main");
@@ -1015,7 +1018,10 @@ public final class TransactionalSessionBackend implements SessionBackend {
                                     key,
                                     s.session.primaryThreadId(),
                                     Lifecycle.CLOSED,
-                                    s.session.metadata());
+                                    s.session.metadata(),
+                                    s.session.userId(),
+                                    s.session.createdAt(),
+                                    n);
                     appendSessionLifecycle(s, "closed");
                     return s.session;
                 });
@@ -5398,7 +5404,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     private static void appendSessionLifecycle(State state, String action) {
         String type = "session." + action;
-        append(state, null, new EventInput(type, type, DurableJson.value(state.session)));
+        append(state, null, new EventInput(type, type, EventProjection.sessionData(state.session)));
     }
 
     private static void appendThreadLifecycle(State state, String action) {
@@ -5486,7 +5492,7 @@ public final class TransactionalSessionBackend implements SessionBackend {
 
     private static ObjectNode projection(State s) {
         var result = EventProjection.empty();
-        result.set("session", DurableJson.value(s.session));
+        result.set("session", EventProjection.sessionData(s.session));
         if (s.thread != null)
             result.withObject("/threads")
                     .set(s.thread.definition.key().threadId(), DurableJson.value(s.thread.view()));

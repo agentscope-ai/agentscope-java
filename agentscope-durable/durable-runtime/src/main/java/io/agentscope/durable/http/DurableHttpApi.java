@@ -43,6 +43,8 @@ public final class DurableHttpApi {
      * Validated public request scope. Null fields denote absent selectors. For RESPOND the
      * target is the interaction ID, for STEER_QUEUED it is the source Turn, and for a job
      * command it is the job ID. A session-wide operation has no Thread selector.
+     * The optional userId on createSession and listSessions is a client-supplied selector.
+     * Policies enforcing user isolation must check it against the authenticated caller.
      */
     public record Scope(
             String operation,
@@ -53,7 +55,31 @@ public final class DurableHttpApi {
             String runId,
             ControlKind controlKind,
             String target,
-            JobAction jobAction) {}
+            JobAction jobAction,
+            String userId) {
+        public Scope(
+                String operation,
+                String namespace,
+                SessionKey session,
+                String threadId,
+                String turnId,
+                String runId,
+                ControlKind controlKind,
+                String target,
+                JobAction jobAction) {
+            this(
+                    operation,
+                    namespace,
+                    session,
+                    threadId,
+                    turnId,
+                    runId,
+                    controlKind,
+                    target,
+                    jobAction,
+                    null);
+        }
+    }
 
     @FunctionalInterface
     public interface Authorizer<R> {
@@ -143,7 +169,8 @@ public final class DurableHttpApi {
                         selector.path("runId").asText(null),
                         kind,
                         target,
-                        action));
+                        action,
+                        payload.path("userId").asText(null)));
         if ("fork".equals(request.operation()) || "forkSession".equals(request.operation())) {
             boolean createSession = "forkSession".equals(request.operation());
             var destinationKey =

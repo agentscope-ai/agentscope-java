@@ -53,6 +53,7 @@ import io.agentscope.durable.DurableTypes.RunPage;
 import io.agentscope.durable.DurableTypes.RunView;
 import io.agentscope.durable.DurableTypes.SessionKey;
 import io.agentscope.durable.DurableTypes.SessionPage;
+import io.agentscope.durable.DurableTypes.SessionQuery;
 import io.agentscope.durable.DurableTypes.SessionSpec;
 import io.agentscope.durable.DurableTypes.SessionView;
 import io.agentscope.durable.DurableTypes.Signal;
@@ -186,9 +187,26 @@ public final class HttpSessionBackend implements SessionBackend {
 
     @Override
     public SessionPage listSessions(String namespace, String cursor, int limit) {
+        return listSessions(new SessionQuery(namespace, null, cursor, limit));
+    }
+
+    @Override
+    public SessionPage listSessions(SessionQuery query) {
+        return as(transport.call(Endpoint.BACKEND, "listSessions", query), SessionPage.class);
+    }
+
+    @Override
+    public TurnPage turnsBefore(SessionKey session, String cursor, int limit) {
         return as(
-                call("listSessions", "namespace", namespace, "cursor", cursor, "limit", limit),
-                SessionPage.class);
+                call("turnsBefore", "session", session, "cursor", cursor, "limit", limit),
+                TurnPage.class);
+    }
+
+    @Override
+    public TurnPage turnsBefore(ThreadKey thread, String cursor, int limit) {
+        return as(
+                call("turnsBefore", "thread", thread, "cursor", cursor, "limit", limit),
+                TurnPage.class);
     }
 
     @Override
