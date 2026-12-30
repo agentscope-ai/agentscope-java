@@ -407,7 +407,60 @@ A `ChatResponse` carries a list of content blocks (`TextBlock`, `ThinkingBlock`,
 
 In practice you usually call models indirectly via `ReActAgent`. For lightweight direct invocation, see `agentscope-examples/documentation/.../model/ModelRegistryExample.java`.
 
+### Continuing truncated text
+
+For a model extending `ChatModelBase`, set `maxContinuations` on the call to allow extra requests when the provider reports an output token limit. The default is `0`. A value of `1` allows at most two requests in total. Each request can incur charges.
+
+```java
+var options = GenerateOptions.builder().maxContinuations(1).build();
+model.stream(List.of(new UserMessage("List two cities.")), List.of(), options)
+        .flatMapIterable(ChatResponse::getContent)
+        .ofType(TextBlock.class)
+        .map(TextBlock::getText)
+        .doOnNext(System.out::print)
+        .blockLast();
+```
+
+The next request adds the partial answer and a user message asking the model to continue. The model may repeat text. A LENGTH stop with non-empty text (including whitespace) and no tool calls qualifies. Only text contributes to the prefix; thinking blocks are not replayed. Context-window exhaustion follows the shared LENGTH mapping, so a follow-up may still fail. Explicit `input`, `messages` or `contents` overrides do not trigger another request.
+
+With continuation enabled, consume text as it arrives. The final stream frame carries the finish reason and summed usage when available. With `stream(false)`, the call returns one merged response. If a follow-up model or transport request fails during text generation, check the truncated finish reason and `continuation_failed` metadata before using the partial answer. Structured output is buffered and raises `StructuredOutputError` on truncation.
+
+Override `ChatModelBase.nativePrefix` to route only follow-ups to a different endpoint or set provider-specific flags. Given the original history and all text so far, return only new deltas. Call `super.nativePrefix(...)` for the generic prompt when unsupported. Do not re-enter `stream`.
+
+Run `AutoContinuationExample` in the documentation examples module to try both segments offline.
+
 ### Generating structured output
+
+#### Direct model calls
+
+For extraction or classification, call `Model.generateStructuredOutput` directly. The returned `Mono<StructuredResponse<T>>` contains the validated object and the successful model response. Omit the third argument to use the model's default execution policy.
+
+```java
+import io.agentscope.core.message.UserMessage;
+import io.agentscope.core.model.ExecutionConfig;
+import io.agentscope.core.model.GenerateOptions;
+import java.util.List;
+
+record Contact(String name, String email) {}
+
+var options = GenerateOptions.builder()
+        .executionConfig(ExecutionConfig.builder().maxAttempts(2).build())
+        .build();
+var response = model.generateStructuredOutput(
+        List.of(new UserMessage("Extract the contact: Alex, alex@example.com")),
+        Contact.class, options).block();
+
+System.out.println(response.data().email());
+System.out.println(response.rawResponse().getUsage());
+```
+
+The model first requests the named `generate_structured_output` tool, then tries automatic tool selection. On models with per-request thinking control, it can retry the named tool with thinking disabled for that request. The final attempt sends the schema in a JSON-only prompt and omits the structured output tool. The adapter may still include server-side tools configured on the model. Unsupported named tool choices are skipped. An explicit `toolChoice` selects a single strategy. With `ToolChoice.Specific`, the supplied name becomes the output tool's name.
+
+DashScope skips the first named call when thinking is enabled because the provider would convert it to automatic selection. With thinking already disabled, the model skips the extra named retry. An unset value leaves the initial decision to the service, so explicitly disabling thinking can still change the request.
+
+Invalid output or a rejected tool choice can trigger the next strategy. Each attempt starts fresh: `maxContinuations` never resumes JSON. Truncated responses are rejected even if the JSON parses. If the final attempt is truncated, the publisher signals `StructuredOutputError`; validation failures signal `StructuredOutputException`. Transient failures use the provider's execution policy within the current strategy. Here, two attempts include the initial request.
+
+#### Agent calls
 
 The agent layer offers a convenience overload for binding the model output to a Java POJO via `ReActAgent.call(msgs, structuredOutputClass, runtimeContext)`:
 

@@ -16,6 +16,7 @@
 
 package io.agentscope.core.model;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
 import io.agentscope.core.formatter.ResponseFormat;
@@ -40,6 +41,7 @@ public class GenerateOptions {
     private final String endpointPath;
     private final String modelName;
     private final Boolean stream;
+    private final Integer maxContinuations;
 
     // Generation parameters
     private final Double temperature;
@@ -48,11 +50,13 @@ public class GenerateOptions {
     private final Integer maxCompletionTokens;
     private final Double frequencyPenalty;
     private final Double presencePenalty;
+    private final Boolean enableThinking;
     private final Integer thinkingBudget;
     private final String reasoningEffort;
     private final Boolean includeThoughts;
     private final ExecutionConfig executionConfig;
     private final ToolChoice toolChoice;
+    private final boolean omitToolChoice;
     private final Integer topK;
     private final Long seed;
     private final Boolean cacheControl;
@@ -73,17 +77,20 @@ public class GenerateOptions {
         this.endpointPath = builder.endpointPath;
         this.modelName = builder.modelName;
         this.stream = builder.stream;
+        this.maxContinuations = builder.maxContinuations;
         this.temperature = builder.temperature;
         this.topP = builder.topP;
         this.maxTokens = builder.maxTokens;
         this.maxCompletionTokens = builder.maxCompletionTokens;
         this.frequencyPenalty = builder.frequencyPenalty;
         this.presencePenalty = builder.presencePenalty;
+        this.enableThinking = builder.enableThinking;
         this.thinkingBudget = builder.thinkingBudget;
         this.reasoningEffort = builder.reasoningEffort;
         this.includeThoughts = builder.includeThoughts;
         this.executionConfig = builder.executionConfig;
         this.toolChoice = builder.toolChoice;
+        this.omitToolChoice = builder.omitToolChoice;
         this.topK = builder.topK;
         this.seed = builder.seed;
         this.cacheControl = builder.cacheControl;
@@ -169,6 +176,16 @@ public class GenerateOptions {
     }
 
     /**
+     * Returns the maximum number of additional requests after an output limit.
+     *
+     * @return the continuation limit, or zero when disabled
+     */
+    @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+    public int getMaxContinuations() {
+        return maxContinuations == null ? 0 : maxContinuations;
+    }
+
+    /**
      * Gets the temperature for text generation.
      *
      * <p>Higher values (e.g., 0.8) make output more random, while lower values
@@ -237,6 +254,11 @@ public class GenerateOptions {
      */
     public Double getPresencePenalty() {
         return presencePenalty;
+    }
+
+    /** Per-request thinking override for supporting providers, or null to keep the model default. */
+    public Boolean getEnableThinking() {
+        return enableThinking;
     }
 
     /**
@@ -473,6 +495,10 @@ public class GenerateOptions {
                 primary.endpointPath != null ? primary.endpointPath : fallback.endpointPath);
         builder.modelName(primary.modelName != null ? primary.modelName : fallback.modelName);
         builder.stream(primary.stream != null ? primary.stream : fallback.stream);
+        builder.maxContinuations =
+                primary.maxContinuations != null
+                        ? primary.maxContinuations
+                        : fallback.maxContinuations;
         builder.temperature(
                 primary.temperature != null ? primary.temperature : fallback.temperature);
         builder.topP(primary.topP != null ? primary.topP : fallback.topP);
@@ -488,6 +514,8 @@ public class GenerateOptions {
                 primary.presencePenalty != null
                         ? primary.presencePenalty
                         : fallback.presencePenalty);
+        builder.enableThinking(
+                primary.enableThinking != null ? primary.enableThinking : fallback.enableThinking);
         builder.thinkingBudget(
                 primary.thinkingBudget != null ? primary.thinkingBudget : fallback.thinkingBudget);
         builder.reasoningEffort(
@@ -500,7 +528,10 @@ public class GenerateOptions {
                         : fallback.includeThoughts);
         builder.executionConfig(
                 ExecutionConfig.mergeConfigs(primary.executionConfig, fallback.executionConfig));
-        builder.toolChoice(primary.toolChoice != null ? primary.toolChoice : fallback.toolChoice);
+        GenerateOptions choice =
+                primary.toolChoice != null || primary.omitToolChoice ? primary : fallback;
+        builder.toolChoice(choice.toolChoice);
+        builder.omitToolChoice = choice.omitToolChoice;
         builder.topK(primary.topK != null ? primary.topK : fallback.topK);
         builder.seed(primary.seed != null ? primary.seed : fallback.seed);
         builder.cacheControl(
@@ -524,6 +555,13 @@ public class GenerateOptions {
                 builder::additionalQueryParam);
 
         return builder.build();
+    }
+
+    /** For a prompt-only attempt null clears, rather than inherits, the default choice. */
+    GenerateOptions withToolChoice(ToolChoice choice) {
+        Builder override = builder().toolChoice(choice);
+        override.omitToolChoice = choice == null;
+        return mergeOptions(override.build(), this);
     }
 
     private static void mergeHeaders(
@@ -569,6 +607,7 @@ public class GenerateOptions {
         private String endpointPath;
         private String modelName;
         private Boolean stream;
+        private Integer maxContinuations;
 
         // Generation parameters
         private Double temperature;
@@ -577,11 +616,13 @@ public class GenerateOptions {
         private Integer maxCompletionTokens;
         private Double frequencyPenalty;
         private Double presencePenalty;
+        private Boolean enableThinking;
         private Integer thinkingBudget;
         private String reasoningEffort;
         private Boolean includeThoughts;
         private ExecutionConfig executionConfig;
         private ToolChoice toolChoice;
+        private boolean omitToolChoice;
         private Integer topK;
         private Long seed;
         private Boolean cacheControl;
@@ -647,6 +688,22 @@ public class GenerateOptions {
          */
         public Builder stream(Boolean stream) {
             this.stream = stream;
+            return this;
+        }
+
+        /**
+         * Opt into extra provider requests after text reaches an output-token limit.
+         * Set this on the options passed to ChatModelBase.stream, not provider defaults.
+         *
+         * @param maxContinuations maximum number of follow-ups, zero by default
+         * @return this builder
+         * @throws IllegalArgumentException if the limit is negative
+         */
+        public Builder maxContinuations(int maxContinuations) {
+            if (maxContinuations < 0) {
+                throw new IllegalArgumentException("maxContinuations must be non-negative");
+            }
+            this.maxContinuations = maxContinuations;
             return this;
         }
 
@@ -730,6 +787,12 @@ public class GenerateOptions {
          */
         public Builder presencePenalty(Double presencePenalty) {
             this.presencePenalty = presencePenalty;
+            return this;
+        }
+
+        /** Override thinking for this request on models supporting per-call thinking control. */
+        public Builder enableThinking(Boolean enableThinking) {
+            this.enableThinking = enableThinking;
             return this;
         }
 

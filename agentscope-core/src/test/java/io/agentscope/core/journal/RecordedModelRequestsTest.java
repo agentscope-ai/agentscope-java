@@ -27,7 +27,9 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.when;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.agent.ThreadKey;
@@ -68,6 +70,23 @@ class RecordedModelRequestsTest {
                                     .maxBackoff(Duration.ofMillis(1))
                                     .build())
                     .build();
+
+    @Test
+    void recordedModelPreservesStructuredOutputCapabilities() {
+        try (var fixture = new Fixture(false)) {
+            var delegate = mock(Model.class);
+            var rejection = new IllegalArgumentException("unsupported tool choice");
+            when(delegate.supportsToolChoiceSpecific()).thenReturn(true);
+            when(delegate.supportsToolChoiceSpecific(OPTIONS)).thenReturn(false);
+            when(delegate.canDisableThinking(OPTIONS)).thenReturn(true);
+            when(delegate.isToolChoiceRejected(rejection)).thenReturn(true);
+            var recorded = RecordedModels.wrap(delegate, fixture.context, "SUMMARY");
+            assertTrue(recorded.supportsToolChoiceSpecific());
+            assertFalse(recorded.supportsToolChoiceSpecific(OPTIONS));
+            assertTrue(recorded.canDisableThinking(OPTIONS));
+            assertTrue(recorded.isToolChoiceRejected(rejection));
+        }
+    }
 
     private static ChatResponse usage(int input, int output) {
         return ChatResponse.builder()
