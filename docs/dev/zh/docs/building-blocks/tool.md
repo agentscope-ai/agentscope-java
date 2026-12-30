@@ -73,7 +73,7 @@ toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
 toolkit.registerTool(new io.agentscope.core.tool.coding.PowerShellTool());
 ```
 
-`PowerShellTool` 默认在当前目录执行命令。若本地 shell 已在别处配置，可传入工作目录或显式指定 PowerShell 可执行文件；否则自动探测 `pwsh` 并回退到 `powershell.exe`。三参数构造器还接受 `maxOutputChars` 上限（`null` 表示保留完整输出）。
+`PowerShellTool` 默认在当前目录执行命令。若本地 shell 已在别处配置，可传入工作目录或显式指定 PowerShell 可执行文件；否则自动探测 `pwsh` 并回退到 `powershell.exe`。工具并发读取标准输出和标准错误，各保留前 1 MiB，超出时会提示输出已截断。三参数构造器还接受 `maxOutputChars` 显示上限（`null` 仅取消显示上限）。命令超时或管道读取不完整时，工具会返回错误，并附上已捕获的输出。
 
 
 <Note>

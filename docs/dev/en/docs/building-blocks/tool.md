@@ -73,7 +73,7 @@ toolkit.registerTool(new io.agentscope.core.tool.builtin.TodoTools());
 toolkit.registerTool(new io.agentscope.core.tool.coding.PowerShellTool());
 ```
 
-`PowerShellTool` runs commands in the current directory by default. Pass a working directory or an explicit PowerShell executable when the local shell is configured elsewhere; otherwise it detects `pwsh` and falls back to `powershell.exe`. The three-argument constructor also accepts a `maxOutputChars` cap (`null` keeps the full output).
+`PowerShellTool` runs commands in the current directory by default. Pass a working directory or an explicit PowerShell executable when the local shell is configured elsewhere; otherwise it detects `pwsh` and falls back to `powershell.exe`. The tool drains stdout and stderr concurrently and keeps the first 1 MiB of each, marking any discarded output. The three-argument constructor accepts a `maxOutputChars` display limit (`null` disables only that limit). A command timeout or an incomplete pipe read returns an error with the output captured so far.
 
 
 <Note>

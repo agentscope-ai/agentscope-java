@@ -28,7 +28,10 @@ import io.agentscope.core.message.ToolResultState;
 import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionDecision;
 import io.agentscope.core.tool.ToolCallParam;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -38,6 +41,9 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -242,6 +248,101 @@ class PowerShellToolTest {
                 "[Output truncated: showing the first 3 of 6 characters. To see the rest, write the"
                         + " output to a file and read the part you need.]\nabc",
                 text(result));
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void drainsBothPipesPastCaptureLimitEvenWithoutCharacterLimit() throws IOException {
+        Path fake =
+                posixScript(
+                        "fake-pwsh",
+                        "printf out; dd if=/dev/zero bs=1024 count=2048 2>/dev/null\n"
+                            + "printf err >&2; dd if=/dev/zero bs=1024 count=2048 >&2 2>/dev/null");
+        ToolResultBlock result =
+                call(
+                        new PowerShellTool(tempDir, fake.toString(), null),
+                        Map.of("command", "Get-Date", "timeout", 10000));
+
+        assertEquals(ToolResultState.SUCCESS, result.getState());
+        String headers = "[stdout truncated at 1 MiB]\n[stderr truncated at 1 MiB]\n";
+        int limit = 1024 * 1024;
+        assertTrue(text(result).startsWith(headers + "out"));
+        assertTrue(text(result).startsWith("\nerr", headers.length() + limit));
+        assertEquals(headers.length() + limit * 2 + 1, text(result).length());
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void timeoutPreservesBothPrefixes() throws IOException {
+        Path fake = posixScript("fake-pwsh", "printf first; printf second >&2; exec sleep 10");
+        ToolResultBlock result =
+                call(
+                        new PowerShellTool(tempDir, fake.toString()),
+                        Map.of("command", "Get-Date", "timeout", 500));
+
+        assertEquals(ToolResultState.ERROR, result.getState());
+        assertEquals(
+                "Command timed out after 500ms: Get-Date\n\nStdout:\nfirst\nStderr:\nsecond",
+                text(result));
+    }
+
+    @Test
+    void failedDrainRetainsBytesAndReportsFailure() throws Exception {
+        InputStream closed = InputStream.nullInputStream();
+        closed.close();
+        PowerShellTool.PipeReader reader = prefixedReader(closed);
+        FutureTask<Void> task = new FutureTask<>(reader::drain);
+        task.run();
+
+        var result = reader.snapshot(task, System.nanoTime());
+        assertArrayEquals(new byte[] {'p'}, result.bytes());
+        assertEquals("read failed", result.failure());
+
+        var complete = new PowerShellTool.CapturedPipe(new byte[] {'o'}, false, null);
+        var exited = new PowerShellTool.ProcessResult(0, complete, result, false);
+        ToolResultBlock formatted = new PowerShellTool().formatResult(exited, "Get-Date", 1000);
+        assertEquals(ToolResultState.ERROR, formatted.getState());
+        assertEquals(
+                "[Incomplete stderr: read failed]\n"
+                        + "Command failed: Get-Date\n\nStdout:\no\nStderr:\np",
+                text(formatted));
+    }
+
+    private static PowerShellTool.PipeReader prefixedReader(InputStream remaining) {
+        return new PowerShellTool.PipeReader(
+                new SequenceInputStream(new ByteArrayInputStream(new byte[] {'p'}), remaining));
+    }
+
+    @Test
+    void expiredDrainDeadlineReturnsAlreadyCapturedBytes() throws Exception {
+        CountDownLatch waiting = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        InputStream stream =
+                new InputStream() {
+                    @Override
+                    public int read() {
+                        waiting.countDown();
+                        try {
+                            release.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return -1;
+                    }
+                };
+        PowerShellTool.PipeReader reader = prefixedReader(stream);
+        FutureTask<Void> task = new FutureTask<>(reader::drain);
+        Thread worker = new Thread(task);
+        worker.start();
+        try {
+            assertTrue(waiting.await(5, TimeUnit.SECONDS));
+            var result = reader.snapshot(task, System.nanoTime());
+            assertEquals("drain timed out", result.failure());
+            assertArrayEquals(new byte[] {'p'}, result.bytes());
+        } finally {
+            release.countDown();
+            worker.join(5000);
+        }
     }
 
     @Test

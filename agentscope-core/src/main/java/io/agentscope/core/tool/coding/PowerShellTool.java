@@ -23,6 +23,7 @@ import io.agentscope.core.permission.PermissionDecision;
 import io.agentscope.core.permission.PermissionRule;
 import io.agentscope.core.tool.ToolBase;
 import io.agentscope.core.tool.ToolCallParam;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -71,6 +72,7 @@ public class PowerShellTool extends ToolBase {
     private static final List<String> SHELL_CANDIDATES = List.of("pwsh", "powershell.exe");
     private static final String SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b";
     private static final long STREAM_DRAIN_TIMEOUT_SECONDS = 5;
+    private static final int MAX_CAPTURE_BYTES_PER_STREAM = 1024 * 1024;
 
     private static final Logger logger = LoggerFactory.getLogger(PowerShellTool.class);
 
@@ -206,7 +208,7 @@ public class PowerShellTool extends ToolBase {
      * @param executable PowerShell executable path or name, or {@code null} / blank to detect
      *     {@code pwsh} and then {@code powershell.exe}
      * @param maxOutputChars characters of output returned to the agent; {@code null} returns the
-     *     whole output
+     *     captured output without character truncation. Capture retains at most 1 MiB per stream.
      */
     public PowerShellTool(Path workingDirectory, String executable, Integer maxOutputChars) {
         this(workingDirectory, executable, maxOutputChars, null);
@@ -338,22 +340,7 @@ public class PowerShellTool extends ToolBase {
                                     encodedCommand),
                             timeoutMs,
                             true);
-            if (result.timedOut()) {
-                return errorResult("Command timed out after " + timeoutMs + "ms: " + command);
-            }
-            String stdout = normalizeNewlines(new String(result.stdout(), StandardCharsets.UTF_8));
-            String stderr = normalizeNewlines(ClixmlDecoder.decode(result.stderr()));
-            if (result.exitCode() != 0) {
-                return errorResult(formatCommandFailure(command, stdout, stderr, maxOutputChars));
-            }
-            String output = stdout;
-            if (!stderr.isEmpty()) {
-                if (!output.isEmpty()) {
-                    output += "\n";
-                }
-                output += stderr;
-            }
-            return ToolResultBlock.success(truncateOutput(output, maxOutputChars));
+            return formatResult(result, command, timeoutMs);
         } catch (IOException e) {
             return errorResult("Command failed: " + command + "\nError: " + e.getMessage());
         } catch (InterruptedException e) {
@@ -361,6 +348,26 @@ public class PowerShellTool extends ToolBase {
             return errorResult(
                     "Command failed: " + command + "\nError: Command execution was interrupted");
         }
+    }
+
+    ToolResultBlock formatResult(ProcessResult result, String command, int timeoutMs) {
+        String stdout =
+                normalizeNewlines(new String(result.stdout().bytes(), StandardCharsets.UTF_8));
+        String stderr = normalizeNewlines(ClixmlDecoder.decode(result.stderr().bytes()));
+        String notice = result.stdout().notice("stdout") + result.stderr().notice("stderr");
+        if (result.timedOut() || !result.drained() || result.exitCode() != 0) {
+            String reason =
+                    result.timedOut()
+                            ? "Command timed out after " + timeoutMs + "ms: " + command
+                            : "Command failed: " + command;
+            if (result.timedOut() && stdout.isEmpty() && stderr.isEmpty()) {
+                return errorResult(notice + reason);
+            }
+            return errorResult(notice + formatFailure(reason, stdout, stderr, maxOutputChars));
+        }
+        String separator = stdout.isEmpty() || stderr.isEmpty() ? "" : "\n";
+        return ToolResultBlock.success(
+                notice + truncateOutput(stdout + separator + stderr, maxOutputChars));
     }
 
     String resolveExecutable() throws IOException, InterruptedException {
@@ -403,7 +410,7 @@ public class PowerShellTool extends ToolBase {
                             PROBE_TIMEOUT_MS,
                             false);
             // A timed-out probe falls through to the next shell.
-            return !probeResult.timedOut() && probeResult.exitCode() == 0;
+            return !probeResult.timedOut() && probeResult.drained() && probeResult.exitCode() == 0;
         } catch (IOException e) {
             return false;
         }
@@ -422,65 +429,90 @@ public class PowerShellTool extends ToolBase {
         } catch (IOException ignored) {
             // The process already exited; stdin is irrelevant.
         }
-        Future<byte[]> stdout = STREAM_READER_POOL.submit(() -> readAll(process.getInputStream()));
-        Future<byte[]> stderr = STREAM_READER_POOL.submit(() -> readAll(process.getErrorStream()));
+        PipeReader stdout = new PipeReader(process.getInputStream());
+        PipeReader stderr = new PipeReader(process.getErrorStream());
+        Future<?> out = STREAM_READER_POOL.submit(stdout::drain);
+        Future<?> err = STREAM_READER_POOL.submit(stderr::drain);
         try {
-            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
-                terminateProcess(process, stdout, stderr);
-                return new ProcessResult(-1, new byte[0], new byte[0], true);
+            boolean timedOut = !process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+            if (timedOut) {
+                terminateProcess(process);
             }
+            long deadline =
+                    System.nanoTime() + TimeUnit.SECONDS.toNanos(STREAM_DRAIN_TIMEOUT_SECONDS);
             return new ProcessResult(
-                    process.exitValue(),
-                    getBytes(stdout, process.getInputStream()),
-                    getBytes(stderr, process.getErrorStream()),
-                    false);
+                    timedOut ? -1 : process.exitValue(),
+                    stdout.snapshot(out, deadline),
+                    stderr.snapshot(err, deadline),
+                    timedOut);
         } catch (InterruptedException e) {
-            terminateProcess(process, stdout, stderr);
+            terminateProcess(process);
+            stdout.stop(out);
+            stderr.stop(err);
             throw e;
         }
     }
 
-    private static void terminateProcess(
-            Process process, Future<byte[]> stdout, Future<byte[]> stderr) {
+    private static void terminateProcess(Process process) {
         try (var descendants = process.descendants()) {
             descendants.forEach(ProcessHandle::destroyForcibly);
         }
-        process.destroyForcibly();
-        cancelQuietly(stdout);
-        cancelQuietly(stderr);
-        try {
-            process.waitFor(1, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        closeQuietly(process.getInputStream());
-        closeQuietly(process.getErrorStream());
+        // Process.destroyForcibly() can close the pipes before readers collect pending output.
+        process.toHandle().destroyForcibly();
     }
 
-    private static byte[] readAll(InputStream stream) throws IOException {
-        try (stream) {
-            return stream.readAllBytes();
-        }
-    }
+    static final class PipeReader {
+        private final InputStream stream;
+        private final ByteArrayOutputStream prefix = new ByteArrayOutputStream();
+        private boolean truncated;
 
-    private static byte[] getBytes(Future<byte[]> future, InputStream stream)
-            throws InterruptedException {
-        try {
-            return future.get(STREAM_DRAIN_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        } catch (TimeoutException e) {
-            logger.warn("Timed out draining PowerShell output stream");
+        PipeReader(InputStream stream) {
+            this.stream = stream;
+        }
+
+        Void drain() throws IOException {
+            byte[] chunk = new byte[8192];
+            try (stream) {
+                int n;
+                while ((n = stream.read(chunk)) != -1) {
+                    synchronized (this) {
+                        int keep = Math.min(n, MAX_CAPTURE_BYTES_PER_STREAM - prefix.size());
+                        prefix.write(chunk, 0, keep);
+                        truncated |= keep < n;
+                    }
+                }
+            }
+            return null;
+        }
+
+        CapturedPipe snapshot(Future<?> future, long deadline) throws InterruptedException {
+            String failure = null;
+            try {
+                future.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                failure = "drain timed out";
+                stop(future);
+            } catch (ExecutionException e) {
+                failure = "read failed";
+                logger.warn("Failed to drain PowerShell output stream", e.getCause());
+            }
+            synchronized (this) {
+                return new CapturedPipe(prefix.toByteArray(), truncated, failure);
+            }
+        }
+
+        void stop(Future<?> future) {
             future.cancel(true);
-            closeQuietly(stream);
-            return new byte[0];
-        } catch (ExecutionException e) {
-            logger.warn("Failed to read PowerShell output stream: {}", e.getMessage());
-            future.cancel(true);
-            return new byte[0];
+            // A process stream close can contend with a blocked read. Don't block the caller.
+            STREAM_READER_POOL.execute(() -> closeQuietly(stream));
         }
     }
 
-    private static void cancelQuietly(Future<?> future) {
-        future.cancel(true);
+    record CapturedPipe(byte[] bytes, boolean truncated, String failure) {
+        String notice(String name) {
+            String cap = truncated ? "[" + name + " truncated at 1 MiB]\n" : "";
+            return failure == null ? cap : cap + "[Incomplete " + name + ": " + failure + "]\n";
+        }
     }
 
     private static void closeQuietly(AutoCloseable closeable) {
@@ -540,7 +572,12 @@ public class PowerShellTool extends ToolBase {
 
     static String formatCommandFailure(
             String command, String stdout, String stderr, Integer maxChars) {
-        StringBuilder message = new StringBuilder("Command failed: ").append(command).append("\n");
+        return formatFailure("Command failed: " + command, stdout, stderr, maxChars);
+    }
+
+    private static String formatFailure(
+            String reason, String stdout, String stderr, Integer maxChars) {
+        StringBuilder message = new StringBuilder(reason).append("\n");
         if (!stdout.isEmpty()) {
             message.append("\nStdout:\n").append(stdout);
         }
@@ -576,5 +613,9 @@ public class PowerShellTool extends ToolBase {
         boolean canRun(String executable) throws InterruptedException;
     }
 
-    private record ProcessResult(int exitCode, byte[] stdout, byte[] stderr, boolean timedOut) {}
+    record ProcessResult(int exitCode, CapturedPipe stdout, CapturedPipe stderr, boolean timedOut) {
+        boolean drained() {
+            return stdout.failure() == null && stderr.failure() == null;
+        }
+    }
 }
