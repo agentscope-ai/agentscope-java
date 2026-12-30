@@ -128,6 +128,8 @@ src/main/resources/skills/
 
 Works with both standard JARs and Spring Boot fat JARs.
 
+For skills whose resources are materialized by `SkillBox`, the upload directory uses a stable, filesystem-safe name derived from the full skill ID. The registry ID remains unchanged, including its source. When code execution is enabled, use the skill's `<files-root>` from the prompt to locate scripts and other resource files; do not construct a filesystem path from `<skill-id>`. Filesystem-backed skills continue to use their original directory.
+
 ### Multiple stores
 
 Call `skillRepository(...)` multiple times; later ones win:

@@ -126,6 +126,8 @@ src/main/resources/skills/
 .skillRepository(new ClasspathSkillRepository("skills"))
 ```
 
+对于由 `SkillBox` 写入资源文件的技能，上传目录使用基于完整技能 ID 生成的稳定、安全目录名，注册 ID（包括来源）保持不变。启用代码执行后，应使用提示词中该技能的 `<files-root>` 定位脚本和其他资源文件，不要直接用 `<skill-id>` 拼接文件路径。基于文件系统加载的技能继续使用原始目录。
+
 兼容标准 JAR 和 Spring Boot Fat JAR。
 
 ### 接多个

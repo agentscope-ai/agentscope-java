@@ -667,7 +667,7 @@ public class SkillBox {
      * lifetime so {@code uploadSkillFiles} no longer mints a fresh {@code agentscope-code-execution-*}
      * tempdir each round).
      *
-     * @param workDir the directory under which {@code skills/<skillId>/} subtrees are written;
+     * @param workDir the directory under which skill resource subtrees are written;
      *                {@code null} (the default) preserves the legacy per-instance tempdir behavior
      */
     public void setWorkDir(Path workDir) {
@@ -761,11 +761,9 @@ public class SkillBox {
      *   <li>Otherwise, use workDir/skills (workDir may be a temporary directory).</li>
      * </ul>
      *
-     * <p>Security gate: the skill directory (derived from the skill id, whose source part is
-     * free-form) and every resource path must pass {@link SkillUtil#resolveContainedPath(Path,
-     * String)} — an absolute or traversal-shaped segment would otherwise resolve outside the
-     * upload directory and is skipped with a warning. Skill names themselves are already
-     * validated at construction.
+     * <p>Skill identifiers are mapped to portable directory names without changing registry
+     * identity. Traversal-shaped identifiers are rejected. Every resource path must pass
+     * {@link SkillUtil#resolveContainedPath(Path, String)} before writing.
      *
      * <p>If a file already exists, it will be overwritten.
      *
@@ -791,7 +789,7 @@ public class SkillBox {
                 continue;
             }
 
-            Optional<Path> skillDir = SkillUtil.resolveContainedPath(targetDir, skillId);
+            Optional<Path> skillDir = SkillResourcePaths.resolveDirectory(targetDir, skillId);
             if (skillDir.isEmpty()) {
                 logger.warn(
                         "Refusing to materialize skill '{}': resolved directory escapes the"
