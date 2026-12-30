@@ -106,14 +106,17 @@ public final class RunControl {
 
     /** Running calls interrupt cooperatively; calls not yet admitted are cancelled. */
     public boolean interrupt(InterruptSource source, Msg message) {
+        boolean running;
         synchronized (this) {
             if (status.isTerminal()) {
                 return false;
             }
-            if (status == AgentRun.Status.RUNNING) {
-                interruption.trigger(source, message);
-                return true;
-            }
+            running = status == AgentRun.Status.RUNNING;
+        }
+        if (running) {
+            // Interruption can synchronously resume model-event observers.
+            interruption.trigger(source, message);
+            return true;
         }
         return cancel();
     }
