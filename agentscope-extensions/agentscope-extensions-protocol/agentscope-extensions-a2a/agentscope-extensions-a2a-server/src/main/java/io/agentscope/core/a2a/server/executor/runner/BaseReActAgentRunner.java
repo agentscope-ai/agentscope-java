@@ -69,7 +69,7 @@ public abstract class BaseReActAgentRunner implements AgentRunner {
                                     + " no AgentStateStore to restore that run from. Configure"
                                     + " stateStore(...) on the agent."));
         }
-        RunningTask task = new RunningTask(agent, buildRuntimeContext(options));
+        RunningTask task = new RunningTask(agent, options.toRuntimeContext());
         if (agentCache.putIfAbsent(taskId, task) != null) {
             throw new IllegalStateException("Agent already exists for taskId: " + taskId);
         }
@@ -97,22 +97,6 @@ public abstract class BaseReActAgentRunner implements AgentRunner {
                                                                 .get(Msg.METADATA_CONFIRM_RESULTS)
                                                         instanceof List<?> results
                                                 && !results.isEmpty());
-    }
-
-    /**
-     * Builds the per-call {@link RuntimeContext} from the request options. Blank ids mean "not
-     * found" and are left unset, so an anonymous call keeps the null session fields the agent sees
-     * without a context.
-     */
-    private static RuntimeContext buildRuntimeContext(AgentRequestOptions options) {
-        RuntimeContext.Builder builder = RuntimeContext.builder();
-        if (null != options.getUserId() && !options.getUserId().isBlank()) {
-            builder.userId(options.getUserId());
-        }
-        if (null != options.getSessionId() && !options.getSessionId().isBlank()) {
-            builder.sessionId(options.getSessionId());
-        }
-        return builder.build();
     }
 
     @Override
