@@ -75,6 +75,7 @@ toolkit.registerTool(new io.agentscope.core.tool.coding.PowerShellTool());
 
 `PowerShellTool` runs commands in the current directory by default. Pass a working directory or an explicit PowerShell executable when the local shell is configured elsewhere; otherwise it detects `pwsh` and falls back to `powershell.exe`. The tool drains stdout and stderr concurrently and keeps the first 1 MiB of each, marking any discarded output. The three-argument constructor accepts a `maxOutputChars` display limit (`null` disables only that limit). A command timeout or an incomplete pipe read returns an error with the output captured so far.
 
+Set `timeout` in milliseconds for each PowerShell command (default: 120,000; maximum: 600,000). Unlike ordinary tools, `PowerShellTool` enforces this timeout itself, so the Toolkit's ordinary tool timeout (five minutes by default) does not shorten it. The caller can still cancel the call earlier.
 
 <Note>
 

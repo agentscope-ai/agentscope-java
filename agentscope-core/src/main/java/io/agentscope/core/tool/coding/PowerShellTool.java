@@ -275,6 +275,11 @@ public class PowerShellTool extends ToolBase {
     }
 
     @Override
+    public boolean isTimeoutManaged() {
+        return true;
+    }
+
+    @Override
     public Mono<PermissionDecision> checkPermissions(
             Map<String, Object> toolInput, PermissionContextState context) {
         return Mono.just(

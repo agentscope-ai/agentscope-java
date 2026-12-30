@@ -75,6 +75,7 @@ toolkit.registerTool(new io.agentscope.core.tool.coding.PowerShellTool());
 
 `PowerShellTool` 默认在当前目录执行命令。若本地 shell 已在别处配置，可传入工作目录或显式指定 PowerShell 可执行文件；否则自动探测 `pwsh` 并回退到 `powershell.exe`。工具并发读取标准输出和标准错误，各保留前 1 MiB，超出时会提示输出已截断。三参数构造器还接受 `maxOutputChars` 显示上限（`null` 仅取消显示上限）。命令超时或管道读取不完整时，工具会返回错误，并附上已捕获的输出。
 
+每次执行 PowerShell 命令时，可用 `timeout` 设置超时，单位为毫秒（默认 120,000，最大 600,000）。与普通工具不同，`PowerShellTool` 自行管理命令超时，不受 Toolkit 普通工具超时（默认 5 分钟）的限制。调用方仍可提前取消调用。
 
 <Note>
 

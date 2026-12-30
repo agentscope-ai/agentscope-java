@@ -25,9 +25,13 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ExecutionConfig;
 import io.agentscope.core.permission.PermissionBehavior;
 import io.agentscope.core.permission.PermissionDecision;
 import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tool.ToolkitConfig;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -36,6 +40,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -221,6 +226,30 @@ class PowerShellToolTest {
         assertEquals(
                 "Command failed: " + command + "\n\nStdout:\npartial\n\nStderr:\nboom\n",
                 text(result));
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void commandCanFinishAfterOrdinaryToolkitTimeout() throws IOException {
+        Path fake = posixScript("fake-pwsh", "sleep 0.2\nprintf done");
+        Toolkit toolkit =
+                new Toolkit(
+                        ToolkitConfig.builder()
+                                .executionConfig(
+                                        ExecutionConfig.builder()
+                                                .timeout(Duration.ofMillis(50))
+                                                .build())
+                                .build());
+        toolkit.registerTool(new PowerShellTool(tempDir, fake.toString()));
+        Map<String, Object> input = Map.of("command", "Write-Output done", "timeout", 600_000);
+        ToolUseBlock call = ToolUseBlock.builder().id("ps").name("PowerShell").input(input).build();
+
+        ToolResultBlock result =
+                toolkit.callTool(ToolCallParam.builder().toolUseBlock(call).input(input).build())
+                        .block(Duration.ofSeconds(5));
+
+        assertEquals(ToolResultState.SUCCESS, result.getState());
+        assertEquals("done", text(result));
     }
 
     @Test
