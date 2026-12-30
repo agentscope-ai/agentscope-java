@@ -22,7 +22,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -710,8 +712,7 @@ class QuartzAgentSchedulerTest {
         QuartzAgentScheduler mockAgentScheduler =
                 QuartzAgentScheduler.builder().scheduler(mockScheduler).build();
 
-        when(mockScheduler.scheduleJob(any(JobDetail.class), any(Trigger.class)))
-                .thenAnswer(
+        doAnswer(
                         call -> {
                             JobDetail detail = call.getArgument(0);
                             String name = detail.getKey().getName();
@@ -724,7 +725,9 @@ class QuartzAgentSchedulerTest {
                             assertTrue(mockAgentScheduler.getAllScheduleAgentTasks().isEmpty());
                             when(mockScheduler.getJobDetail(detail.getKey())).thenReturn(null);
                             throw new SchedulerException("Schedule failed");
-                        });
+                        })
+                .when(mockScheduler)
+                .scheduleJob(any(JobDetail.class), anySet(), eq(false));
 
         ModelConfig modelConfig = STUB_MODEL_CONFIG;
         RuntimeAgentConfig agentConfig =
@@ -747,7 +750,7 @@ class QuartzAgentSchedulerTest {
     }
 
     @Test
-    void cancelEvictsTaskPublishedDuringJobLookup() throws SchedulerException {
+    void cancelRejectsNestedRegistrationDuringJobLookup() throws SchedulerException {
         Scheduler quartz = mock(Scheduler.class);
         var controller =
                 QuartzAgentScheduler.builder()
@@ -764,8 +767,14 @@ class QuartzAgentSchedulerTest {
         when(quartz.getJobDetail(key))
                 .thenAnswer(
                         ignored -> {
-                            controller.schedule(
-                                    config, ScheduleConfig.builder().fixedDelay(1000L).build());
+                            assertThrows(
+                                    IllegalStateException.class,
+                                    () ->
+                                            controller.schedule(
+                                                    config,
+                                                    ScheduleConfig.builder()
+                                                            .fixedDelay(1000L)
+                                                            .build()));
                             return JobBuilder.newJob(AgentQuartzJob.class)
                                     .withIdentity(key)
                                     .build();

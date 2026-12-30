@@ -67,6 +67,10 @@ scheduler.schedule(agent, schedule);
 
 With `fixedDelay(...)`, a failure during Agent execution is recorded by Quartz and the next run is still scheduled after the configured delay. Pausing suspends the periodic runs until resume. Calling Quartz's `Scheduler.triggerJob` explicitly runs the task once without starting another period. Failures before the Agent starts, such as an invalid Agent configuration, do not schedule another run.
 
+A start-now trigger can fire before `schedule(...)` returns. The task is available for that firing, but not for lookup or management until registration succeeds. Wrappers of the same Quartz `Scheduler` object reserve only the name being changed: a conflicting `schedule(...)` throws `IllegalStateException` instead of waiting inside a listener, and a conflicting named control returns `false`. Retry after the operation finishes. A job or trigger key collision does not replace the existing entry or leave a new durable job behind.
+
+Cancelling a stored task by handle checks its registration ID, whereas `cancel(name)` targets the current task. A restored handle cannot delete a legacy job without a registration ID; use `cancel(name)` if you intend to delete whichever job currently has that name. Quartz offers `deleteJob(JobKey)`, not an atomic compare-and-delete. If separate `Scheduler` objects, cluster nodes, or direct Quartz callers share a store, one can replace the job between the ID check and deletion. Serialize cancellation and reuse of the same name across those writers, or use a new name for each generation.
+
 Runtime control:
 
 ```java

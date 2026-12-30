@@ -19,6 +19,7 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.extensions.scheduler.BaseScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
+import io.agentscope.extensions.scheduler.config.ScheduleMode;
 import java.util.Objects;
 import org.quartz.JobDataMap;
 import org.quartz.JobDetail;
@@ -91,13 +92,24 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     boolean matchesJob(JobDetail detail) {
         return detail != null
-                && Objects.equals(
-                        registrationId, detail.getJobDataMap().getString("registrationId"));
+                && registrationId != null
+                && registrationId.equals(detail.getJobDataMap().getString("registrationId"));
+    }
+
+    @Override
+    public void cancel() {
+        if (!scheduler.reserve(getName()))
+            throw new IllegalStateException("Task name is busy: " + getName());
+        try {
+            super.cancel();
+        } finally {
+            scheduler.release(getName());
+        }
     }
 
     @Override
     protected void cancelSchedule() {
-        scheduler.cancelTask(this);
+        scheduler.cancelRegistration(getName(), this);
     }
 
     void markRegistered() {
@@ -106,6 +118,11 @@ class QuartzScheduleAgentTask extends BaseScheduleAgentTask {
 
     boolean isRegistered() {
         return registered;
+    }
+
+    boolean isManualRegistration() {
+        // A management-only handle can also have NONE mode when a stored job has no trigger.
+        return registered && getScheduleConfig().getScheduleMode() == ScheduleMode.NONE;
     }
 
     Mono<Msg> runForQuartz(Runnable agentCreated, Msg... msgs) {

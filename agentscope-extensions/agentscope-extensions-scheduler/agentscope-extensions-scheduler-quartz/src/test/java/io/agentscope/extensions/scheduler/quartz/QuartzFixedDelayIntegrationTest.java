@@ -28,6 +28,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
@@ -37,9 +39,9 @@ import io.agentscope.extensions.scheduler.ScheduleAgentTask;
 import io.agentscope.extensions.scheduler.config.ModelConfig;
 import io.agentscope.extensions.scheduler.config.RuntimeAgentConfig;
 import io.agentscope.extensions.scheduler.config.ScheduleConfig;
-import java.lang.management.ManagementFactory;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
@@ -140,15 +142,15 @@ class QuartzFixedDelayIntegrationTest {
         var owner = newController(shared);
         doAnswer(
                         call -> {
-                            var start =
-                                    quartz.scheduleJob(
-                                            call.<JobDetail>getArgument(0),
-                                            call.<Trigger>getArgument(1));
+                            quartz.scheduleJob(
+                                    call.<JobDetail>getArgument(0),
+                                    call.<Set<Trigger>>getArgument(1),
+                                    false);
                             assertNull(nextOutcome().error());
-                            return start;
+                            return null;
                         })
                 .when(shared)
-                .scheduleJob(any(JobDetail.class), any(Trigger.class));
+                .scheduleJob(any(JobDetail.class), anySet(), eq(false));
         try {
             quartz.start();
             var runs = new AtomicInteger();
@@ -372,6 +374,7 @@ class QuartzFixedDelayIntegrationTest {
                             .map(trigger -> trigger.getKey())
                             .toList());
             oldTask.cancel();
+            assertNull(scheduler.getLocalTask(TASK));
             assertTrue(quartz.checkExists(key));
             quartz.start();
             var first = nextOutcome();
@@ -444,6 +447,78 @@ class QuartzFixedDelayIntegrationTest {
     }
 
     @Test
+    void triggerCollisionLeavesNoDurableJobAndAllowsRetry() throws Exception {
+        var key = JobKey.jobKey(TASK, "agentscope-quartz");
+        var other = JobBuilder.newJob(AgentQuartzJob.class).storeDurably().build();
+        var trigger = TriggerBuilder.newTrigger().withIdentity(TASK, key.getGroup()).build();
+        quartz.scheduleJob(other, trigger);
+        var recurring = ScheduleConfig.builder().fixedRate(DELAY_MS).build();
+        assertThrows(
+                RuntimeException.class,
+                () -> scheduler.schedule(config(new StubModelConfig(), "collision"), recurring));
+        assertFalse(quartz.checkExists(key), "rejected trigger must not leave a durable job");
+        assertNull(scheduler.getLocalTask(TASK));
+        assertEquals(other.getKey(), quartz.getTrigger(trigger.getKey()).getJobKey());
+        assertTrue(quartz.unscheduleJob(trigger.getKey()));
+        var retry = scheduler.schedule(config(new StubModelConfig(), "retry"), recurring);
+        assertSame(retry, scheduler.getScheduledAgent(TASK));
+    }
+
+    @Test
+    void restoredHandleDoesNotEvictUnrelatedManualRegistration() throws Exception {
+        var key = JobKey.jobKey(TASK, "agentscope-quartz");
+        quartz.addJob(
+                JobBuilder.newJob(AgentQuartzJob.class)
+                        .withIdentity(key)
+                        .storeDurably()
+                        .usingJobData("registrationId", "restored")
+                        .build(),
+                false);
+        var restored = scheduler.getScheduledAgent(TASK);
+        var manual =
+                scheduler.schedule(
+                        config(new StubModelConfig(), "manual"), ScheduleConfig.builder().build());
+        restored.cancel();
+        assertFalse(quartz.checkExists(key));
+        assertSame(manual, scheduler.getScheduledAgent(TASK));
+    }
+
+    @Test
+    void oldHandleClearsOnlyItsStaleRuntimeAfterExternalReplacement() throws Exception {
+        var old = scheduleFixedDelay(new StubModelConfig(), "old");
+        assertTrue(quartz.deleteJob(old.getJobKey()));
+        var peer = newController(quartz);
+        try {
+            var next =
+                    peer.schedule(
+                            config(new StubModelConfig(), "new"),
+                            ScheduleConfig.builder().fixedDelay(DELAY_MS).build());
+            assertSame(old, scheduler.getLocalTask(TASK));
+            old.cancel();
+            assertNull(scheduler.getLocalTask(TASK));
+            assertSame(next, scheduler.getScheduledAgent(TASK));
+        } finally {
+            peer.shutdown(false);
+        }
+    }
+
+    @Test
+    void legacyHandleCannotAuthorizeDeletingAnUnidentifiedGeneration() throws Exception {
+        var key = JobKey.jobKey(TASK, "agentscope-quartz");
+        quartz.addJob(
+                JobBuilder.newJob(AgentQuartzJob.class).withIdentity(key).storeDurably().build(),
+                false);
+        var handle = scheduler.getScheduledAgent(TASK);
+        assertTrue(quartz.deleteJob(key));
+        quartz.addJob(
+                JobBuilder.newJob(AgentQuartzJob.class).withIdentity(key).storeDurably().build(),
+                false);
+        handle.cancel();
+        assertTrue(quartz.checkExists(key));
+        assertTrue(scheduler.cancel(TASK));
+    }
+
+    @Test
     void restoredHandleCancelsOnlyItsStoredRegistration() throws Exception {
         var key = JobKey.jobKey(TASK, "agentscope-quartz");
         quartz.addJob(
@@ -464,7 +539,7 @@ class QuartzFixedDelayIntegrationTest {
     }
 
     @Test
-    void concurrentReplacementDoesNotOrphanItsPausedGroup() throws Exception {
+    void overlappingMutationIsRejectedUntilPausedGroupCleanupFinishes() throws Exception {
         var oldTask = scheduleFixedDelay(new StubModelConfig(), "old");
         var jobKey = oldTask.getJobKey();
         assertTrue(scheduler.pause(TASK));
@@ -475,30 +550,19 @@ class QuartzFixedDelayIntegrationTest {
         var canceller = newController(shared);
         var replacer = newController(shared);
         var cancel = new FutureTask<>(() -> canceller.cancel(TASK));
-        var replace =
-                new FutureTask<>(
-                        () -> {
-                            replacer.cancel(TASK);
-                            replacer.schedule(
-                                    config(new StubModelConfig(), "replacement"),
-                                    ScheduleConfig.builder().fixedDelay(DELAY_MS).build());
-                            var key = quartz.getTriggersOfJob(jobKey).get(0).getKey();
-                            assertTrue(replacer.pause(TASK));
-                            assertTrue(quartz.unscheduleJob(key));
-                            assertTrue(quartz.getJobDetail(jobKey).isDurable());
-                            assertTrue(quartz.getPausedTriggerGroups().contains(key.getGroup()));
-                            return key.getGroup();
-                        });
         try {
-            overlapCancellation(cancel, replace, detailRead, allowDelete);
+            new Thread(cancel).start();
+            assertTrue(detailRead.await(5, TimeUnit.SECONDS));
+            assertFalse(replacer.cancel(TASK));
+            var config = config(new StubModelConfig(), "replacement");
+            var schedule = ScheduleConfig.builder().fixedDelay(DELAY_MS).build();
+            assertThrows(IllegalStateException.class, () -> replacer.schedule(config, schedule));
+            allowDelete.countDown();
             assertTrue(cancel.get(5, TimeUnit.SECONDS));
-            String group = replace.get(5, TimeUnit.SECONDS);
             assertFalse(quartz.getPausedTriggerGroups().contains(oldTask.fixedDelayGroup()));
-            assertEquals(
-                    quartz.checkExists(jobKey),
-                    quartz.getPausedTriggerGroups().contains(group),
-                    "replacement pause marker must not outlive its registration");
+            assertSame(replacer.schedule(config, schedule), replacer.getScheduledAgent(TASK));
         } finally {
+            allowDelete.countDown();
             replacer.cancel(TASK);
             replacer.shutdown(false);
             canceller.shutdown(false);
@@ -506,28 +570,60 @@ class QuartzFixedDelayIntegrationTest {
     }
 
     @Test
-    void cancelOfMissingJobDoesNotEvictConcurrentSchedule() throws Exception {
+    void missingJobCancelReleasesNameForRetry() throws Exception {
+        var key = JobKey.jobKey(TASK, "agentscope-quartz");
+        var read = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var controller = newController(blockFirstDetailRead(key, read, release));
+        var cancel = new FutureTask<>(() -> controller.cancel(TASK));
+        try {
+            new Thread(cancel).start();
+            assertTrue(read.await(5, TimeUnit.SECONDS));
+            var config = config(new StubModelConfig(), "retry");
+            var schedule = ScheduleConfig.builder().fixedDelay(DELAY_MS).build();
+            assertThrows(IllegalStateException.class, () -> controller.schedule(config, schedule));
+            release.countDown();
+            assertFalse(cancel.get(5, TimeUnit.SECONDS));
+            var task = controller.schedule(config, schedule);
+            quartz.start();
+            assertNull(nextOutcome().error());
+            assertSame(task, controller.getScheduledAgent(TASK));
+        } finally {
+            release.countDown();
+            controller.shutdown(false);
+        }
+    }
+
+    @Test
+    void separateFacadesCannotCompareAndDeleteAtomically() throws Exception {
         var jobKey = JobKey.jobKey(TASK, "agentscope-quartz");
         var detailRead = new CountDownLatch(1);
         var allowDelete = new CountDownLatch(1);
-        var controller = newController(blockFirstDetailRead(jobKey, detailRead, allowDelete));
-        var cancel = new FutureTask<>(() -> controller.cancel(TASK));
-        var schedule =
-                new FutureTask<>(
-                        () ->
-                                controller.schedule(
-                                        config(new StubModelConfig(), "new registration"),
-                                        ScheduleConfig.builder().fixedDelay(DELAY_MS).build()));
+        quartz.addJob(
+                JobBuilder.newJob(AgentQuartzJob.class)
+                        .withIdentity(jobKey)
+                        .storeDurably()
+                        .usingJobData("registrationId", "persisted")
+                        .build(),
+                false);
+        var facade = mock(Scheduler.class, delegatesTo(quartz));
+        var controller = newController(facade);
+        var handle = controller.getScheduledAgent(TASK);
+        blockFirstDetailRead(facade, jobKey, detailRead, allowDelete);
+        var cancel = new FutureTask<>(handle::cancel, null);
         try {
-            overlapCancellation(cancel, schedule, detailRead, allowDelete);
-            assertFalse(cancel.get(5, TimeUnit.SECONDS));
-            var task = schedule.get(5, TimeUnit.SECONDS);
+            new Thread(cancel).start();
+            assertTrue(detailRead.await(5, TimeUnit.SECONDS));
+            assertTrue(scheduler.cancel(TASK));
+            scheduleFixedDelay(new StubModelConfig(), "new registration");
             assertTrue(quartz.checkExists(jobKey));
-            quartz.start();
-            assertNull(nextOutcome().error(), "new registration must run with its runtime config");
-            assertSame(task, controller.getScheduledAgent(TASK));
+            allowDelete.countDown();
+            cancel.get(5, TimeUnit.SECONDS);
+            assertFalse(
+                    quartz.checkExists(jobKey),
+                    "Quartz deleteJob accepts a key, not an expected generation");
         } finally {
-            controller.cancel(TASK);
+            allowDelete.countDown();
             controller.shutdown(false);
         }
     }
@@ -536,6 +632,13 @@ class QuartzFixedDelayIntegrationTest {
             JobKey jobKey, CountDownLatch detailRead, CountDownLatch allowDelete) throws Exception {
         // Coordinate just the interleaving; all JobDetail, trigger and pause state is real Quartz.
         var shared = mock(Scheduler.class, delegatesTo(quartz));
+        blockFirstDetailRead(shared, jobKey, detailRead, allowDelete);
+        return shared;
+    }
+
+    private void blockFirstDetailRead(
+            Scheduler shared, JobKey jobKey, CountDownLatch detailRead, CountDownLatch allowDelete)
+            throws Exception {
         doAnswer(
                         call -> {
                             var detail = quartz.getJobDetail(jobKey);
@@ -547,37 +650,6 @@ class QuartzFixedDelayIntegrationTest {
                         })
                 .when(shared)
                 .getJobDetail(jobKey);
-        return shared;
-    }
-
-    private static void overlapCancellation(
-            FutureTask<Boolean> cancel,
-            FutureTask<?> registration,
-            CountDownLatch detailRead,
-            CountDownLatch allowDelete)
-            throws InterruptedException {
-        var cancelThread = new Thread(cancel, "cancel-original");
-        var registrationThread = new Thread(registration, "register-task");
-        try {
-            cancelThread.start();
-            assertTrue(detailRead.await(5, TimeUnit.SECONDS));
-            registrationThread.start();
-            // Let the competing operation run unless it is waiting on the cancellation monitor.
-            var threads = ManagementFactory.getThreadMXBean();
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (!registration.isDone()) {
-                var info = threads.getThreadInfo(registrationThread.getId());
-                if (info != null && info.getLockOwnerId() == cancelThread.getId()) {
-                    break;
-                }
-                assertTrue(System.nanoTime() < deadline, "registration neither ran nor blocked");
-                Thread.sleep(1);
-            }
-        } finally {
-            allowDelete.countDown();
-            cancelThread.join(5000);
-            registrationThread.join(5000);
-        }
     }
 
     private QuartzAgentScheduler newController(Scheduler shared) {
