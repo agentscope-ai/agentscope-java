@@ -51,7 +51,11 @@ public abstract class AnthropicBaseFormatter
     protected final AnthropicMessageConverter messageConverter;
 
     /** Thread-local storage for generation options (passed from applyOptions to applyTools). */
-    private final ThreadLocal<GenerateOptions> currentOptions = new ThreadLocal<>();
+    private final ThreadLocal<RequestOptions> currentOptions = new ThreadLocal<>();
+
+    // Keep the two sources separate: a per-call thinking object replaces a default budget,
+    // and a per-call budget replaces a default thinking object as a whole.
+    private record RequestOptions(GenerateOptions options, GenerateOptions defaults) {}
 
     /**
      * Thread-local storage for non-message cache markers already reserved on the request (e.g.,
@@ -75,9 +79,9 @@ public abstract class AnthropicBaseFormatter
             MessageCreateParams.Builder paramsBuilder,
             GenerateOptions options,
             GenerateOptions defaultOptions) {
+        currentOptions.remove();
         AnthropicToolsHelper.applyOptions(paramsBuilder, options, defaultOptions);
-        // Save effective options for applyTools only after request option validation succeeds.
-        currentOptions.set(GenerateOptions.mergeOptions(options, defaultOptions));
+        currentOptions.set(new RequestOptions(options, defaultOptions));
     }
 
     /**
@@ -103,11 +107,16 @@ public abstract class AnthropicBaseFormatter
             MessageCreateParams.Builder paramsBuilder,
             List<ToolSchema> tools,
             List<AnthropicServerTool> serverTools) {
-        GenerateOptions options = currentOptions.get();
+        RequestOptions options = currentOptions.get();
 
         try {
             AnthropicToolsHelper.applyToolsWithCacheMarker(
-                    paramsBuilder, tools, serverTools, options, automaticPrefixCacheControl);
+                    paramsBuilder,
+                    tools,
+                    serverTools,
+                    options != null ? options.options() : null,
+                    options != null ? options.defaults() : null,
+                    automaticPrefixCacheControl);
         } finally {
             // Clean up thread-local storage even when tool validation fails.
             currentOptions.remove();

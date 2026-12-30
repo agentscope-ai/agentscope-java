@@ -24,6 +24,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -108,6 +111,12 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
 
         ToolUseBlock build() {
             return build(false);
+        }
+
+        ToolUseBlock finish(boolean truncated) {
+            ToolUseBlock block = build(truncated);
+            warnIfMalformedOnce(block, truncated);
+            return block;
         }
 
         ToolUseBlock build(boolean truncated) {
@@ -240,6 +249,14 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
      */
     @Override
     public void add(ToolUseBlock block) {
+        add(block, ignored -> {}, () -> false);
+    }
+
+    /** Records a supplier once per tool call, so later fragments update its original position. */
+    void add(
+            ToolUseBlock block,
+            Consumer<Supplier<ContentBlock>> onNewBlock,
+            BooleanSupplier truncated) {
         if (block == null) {
             return;
         }
@@ -248,7 +265,13 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
         String key = determineKey(block);
 
         // Get or create the corresponding builder
-        ToolCallBuilder builder = builders.computeIfAbsent(key, k -> new ToolCallBuilder());
+        ToolCallBuilder builder = builders.get(key);
+        if (builder == null) {
+            builder = new ToolCallBuilder();
+            builders.put(key, builder);
+            ToolCallBuilder call = builder;
+            onNewBlock.accept(() -> call.finish(truncated.getAsBoolean()));
+        }
 
         // Merge the block
         builder.merge(block);
@@ -346,12 +369,7 @@ public class ToolCallsAccumulator implements ContentAccumulator<ToolUseBlock> {
      */
     public List<ToolUseBlock> buildAllToolCalls(boolean truncated) {
         return builders.values().stream()
-                .map(
-                        builder -> {
-                            ToolUseBlock block = builder.build(truncated);
-                            builder.warnIfMalformedOnce(block, truncated);
-                            return block;
-                        })
+                .map(builder -> builder.finish(truncated))
                 .collect(Collectors.toList());
     }
 
