@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 
@@ -239,6 +240,108 @@ class DockerSandboxCliTest {
                     error.getErrorCode());
             verify(tar).destroyForcibly();
         }
+    }
+
+    @Test
+    void hydratePropagatesArchiveReadFailureWhenTarExitsSuccessfully() throws Exception {
+        DockerSandbox sandbox =
+                new DockerSandbox(state("hydrate-write-failure")) {
+                    @Override
+                    void runDockerCliBlocking(int timeoutSeconds, String... command) {
+                        // The mkdir round trip is covered by other CLI tests.
+                    }
+                };
+        Process tar = mock(Process.class);
+        when(tar.getOutputStream()).thenReturn(new ByteArrayOutputStream());
+        when(tar.getErrorStream()).thenReturn(new ByteArrayInputStream(new byte[0]));
+        when(tar.waitFor(anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(tar.exitValue()).thenReturn(0);
+        InputStream archive =
+                new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        throw new IOException("archive read failed");
+                    }
+                };
+
+        try (var ignored =
+                mockConstruction(
+                        ProcessBuilder.class,
+                        (builder, context) -> {
+                            when(builder.start()).thenReturn(tar);
+                        })) {
+            SandboxException.SandboxRuntimeException error =
+                    assertThrows(
+                            SandboxException.SandboxRuntimeException.class,
+                            () -> sandbox.doHydrateWorkspace(archive));
+
+            assertEquals(
+                    io.agentscope.harness.agent.sandbox.SandboxErrorCode
+                            .WORKSPACE_ARCHIVE_WRITE_ERROR,
+                    error.getErrorCode());
+            assertTrue(error.getCause() instanceof IOException);
+            assertEquals("archive read failed", error.getCause().getMessage());
+            verify(tar).waitFor(anyLong(), any(TimeUnit.class));
+        }
+    }
+
+    @Test
+    void hydrateReportsNonZeroTarExitAndSuppressesArchiveReadFailure() throws Exception {
+        DockerSandbox sandbox =
+                new DockerSandbox(state("hydrate-write-failure-nonzero")) {
+                    @Override
+                    void runDockerCliBlocking(int timeoutSeconds, String... command) {
+                        // The mkdir round trip is covered by other CLI tests.
+                    }
+                };
+        Process tar = mock(Process.class);
+        when(tar.getOutputStream()).thenReturn(new ByteArrayOutputStream());
+        when(tar.getErrorStream())
+                .thenReturn(
+                        new ByteArrayInputStream("tar failed".getBytes(StandardCharsets.UTF_8)));
+        when(tar.waitFor(anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(tar.exitValue()).thenReturn(23);
+        InputStream archive =
+                new InputStream() {
+                    @Override
+                    public int read() throws IOException {
+                        throw new IOException("archive read failed");
+                    }
+                };
+
+        try (var ignored =
+                mockConstruction(
+                        ProcessBuilder.class,
+                        (builder, context) -> {
+                            when(builder.start()).thenReturn(tar);
+                        })) {
+            SandboxException.SandboxRuntimeException error =
+                    assertThrows(
+                            SandboxException.SandboxRuntimeException.class,
+                            () -> sandbox.doHydrateWorkspace(archive));
+
+            assertEquals(
+                    io.agentscope.harness.agent.sandbox.SandboxErrorCode
+                            .WORKSPACE_ARCHIVE_READ_ERROR,
+                    error.getErrorCode());
+            assertTrue(error.getMessage().contains("exit=23"));
+            assertEquals(1, error.getSuppressed().length);
+            assertTrue(error.getSuppressed()[0] instanceof IOException);
+            assertEquals("archive read failed", error.getSuppressed()[0].getMessage());
+        }
+    }
+
+    @Test
+    void hydrateTimeoutRetainsPriorArchiveWriteFailure() {
+        TimeoutException timeout = new TimeoutException("stderr read timed out");
+        IOException writeFailure = new IOException("archive read failed");
+
+        SandboxException.SandboxRuntimeException error =
+                DockerSandbox.tarTimeout("container-1", timeout, writeFailure);
+
+        assertSame(timeout, error.getCause());
+        assertEquals(1, error.getSuppressed().length);
+        assertSame(writeFailure, error.getSuppressed()[0]);
     }
 
     private static DockerSandboxState state(String sessionId) {

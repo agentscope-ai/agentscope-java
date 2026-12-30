@@ -36,10 +36,12 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -384,10 +386,6 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
                         () -> {
                             try (OutputStream stdin = process.getOutputStream()) {
                                 archive.transferTo(stdin);
-                            } catch (IOException e) {
-                                log.warn(
-                                        "[sandbox-docker] Error writing archive to container stdin",
-                                        e);
                             }
                             return null;
                         });
@@ -398,21 +396,48 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
         ioExecutor.shutdown();
 
         boolean exited = false;
+        // Both pipes are drained in the background, so one deadline can bound the whole exchange.
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(TAR_TIMEOUT_SECONDS);
         try {
-            writeFuture.get(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            exited = process.waitFor(TAR_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            exited = process.waitFor(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS);
             if (!exited) {
                 throw new SandboxException.SandboxRuntimeException(
                         SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
                         "docker tar extract timed out for container: " + containerId);
             }
 
+            Throwable writeFailure = null;
+            try {
+                writeFuture.get(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS);
+            } catch (ExecutionException e) {
+                writeFailure = e.getCause() != null ? e.getCause() : e;
+            } catch (TimeoutException e) {
+                throw tarTimeout(containerId, e, null);
+            }
+
+            String stderr;
+            try {
+                stderr = stderrFuture.get(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS);
+            } catch (TimeoutException e) {
+                throw tarTimeout(containerId, e, writeFailure);
+            }
             int exitCode = process.exitValue();
             if (exitCode != 0) {
-                String stderr = stderrFuture.get();
+                SandboxException.SandboxRuntimeException failure =
+                        new SandboxException.SandboxRuntimeException(
+                                SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
+                                "docker tar extract failed (exit=" + exitCode + "): " + stderr);
+                if (writeFailure != null) {
+                    failure.addSuppressed(writeFailure);
+                }
+                throw failure;
+            }
+            if (writeFailure != null) {
                 throw new SandboxException.SandboxRuntimeException(
-                        SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
-                        "docker tar extract failed (exit=" + exitCode + "): " + stderr);
+                        SandboxErrorCode.WORKSPACE_ARCHIVE_WRITE_ERROR,
+                        "Failed to write workspace archive to docker tar stdin for container: "
+                                + containerId,
+                        writeFailure);
             }
         } finally {
             if (!exited) {
@@ -420,6 +445,23 @@ public class DockerSandbox extends AbstractBaseSandbox implements SandboxFileTra
             }
             ioExecutor.shutdownNow();
         }
+    }
+
+    private static long remainingNanos(long deadlineNanos) {
+        return Math.max(0L, deadlineNanos - System.nanoTime());
+    }
+
+    static SandboxException.SandboxRuntimeException tarTimeout(
+            String containerId, Throwable cause, Throwable suppressed) {
+        SandboxException.SandboxRuntimeException failure =
+                new SandboxException.SandboxRuntimeException(
+                        SandboxErrorCode.WORKSPACE_ARCHIVE_READ_ERROR,
+                        "docker tar extract timed out for container: " + containerId,
+                        cause);
+        if (suppressed != null) {
+            failure.addSuppressed(suppressed);
+        }
+        return failure;
     }
 
     List<String> buildHydrateCommand() {
