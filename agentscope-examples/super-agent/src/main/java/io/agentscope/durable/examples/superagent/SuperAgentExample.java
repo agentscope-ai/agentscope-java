@@ -59,6 +59,7 @@ public class SuperAgentExample {
     private static final SessionKey TICKET = new SessionKey("customer-service", TICKET_NO);
     static final String FINANCE =
             "Keep the CSV column names and order. Month-end reads columns by position.";
+    static final String DRAFT = "Row count restored. Waiting for finance before review.";
     static final String READY = "Customer service ticket " + TICKET_NO + ": candidate verified. ";
     private static final Duration TIMEOUT = Duration.ofSeconds(60);
 
@@ -73,11 +74,20 @@ public class SuperAgentExample {
                             env.getProperty(
                                     "durable.super-agent.data-directory", "./super-agent-data"));
             var phase = env.getProperty("durable.super-agent.phase", "dispatch");
-            System.out.println(run(directory, phase));
+            System.out.println(
+                    run(
+                            directory,
+                            phase,
+                            env.getProperty("durable.super-agent.job-id"),
+                            env.getProperty("durable.super-agent.turn-id")));
         }
     }
 
     static String run(Path directory, String phase) throws Exception {
+        return run(directory, phase, null, null);
+    }
+
+    static String run(Path directory, String phase, String jobId, String turnId) throws Exception {
         var router = definition(directory);
         try (var backend = LocalBackend.open(directory.resolve("backend"));
                 var runtime =
@@ -86,9 +96,25 @@ public class SuperAgentExample {
                                 .harness(AgentScopeAdapter.forHarness(router))
                                 .build()) {
             return switch (phase) {
-                case "dispatch" -> dispatch(runtime);
-                case "resume" -> resume(runtime);
-                default -> throw new IllegalArgumentException("Use dispatch or resume");
+                case "dispatch", "steer" -> dispatch(runtime, phase.equals("steer"));
+                case "resume" -> observeUntil(runtime, READY);
+                case "draft" -> {
+                    openTicket(runtime);
+                    yield observeUntil(runtime, DRAFT);
+                }
+                case "finance" -> {
+                    runtime.getSession(TICKET).submit("finance:msg-1755", FINANCE);
+                    yield observeUntil(runtime, READY);
+                }
+                case "jobs" -> TicketJobs.list(runtime.getSession(TICKET).mainThread());
+                case "revise" -> {
+                    var receipt =
+                            TicketJobs.revise(
+                                    runtime.getSession(TICKET).mainThread(), jobId, turnId);
+                    System.out.println("Revision accepted: " + receipt.child().turnId());
+                    yield observeUntil(runtime, READY);
+                }
+                default -> throw new IllegalArgumentException("Unknown ticket phase " + phase);
             };
         }
     }
@@ -99,7 +125,7 @@ public class SuperAgentExample {
                         "orders-router",
                         "v1",
                         () ->
-                                harness(directory, "router", "start_job", "get_job")
+                                harness(directory, "router", "start_job", "get_job", "update_job")
                                         .sysPrompt(
                                                 "Investigate the merchant's order export and report"
                                                         + " the reviewed candidate on ticket "
@@ -194,16 +220,31 @@ public class SuperAgentExample {
                 .permissionContext(permissions.build());
     }
 
-    private static String dispatch(DurableRuntime runtime) throws Exception {
+    private static DurableTurn openTicket(DurableRuntime runtime) {
         var ticket = runtime.createSession(TICKET, "orders-router");
-        var opened =
-                ticket.submit(
-                        "support:ticket-created:" + TICKET_NO,
-                        "A merchant exported 1001 orders but the CSV contains only 1000."
-                                + " Investigate.");
-        finishRouterTurn(runtime, opened);
-        var finance = ticket.submit("finance:msg-1755", FINANCE);
+        return ticket.submit(
+                "support:ticket-created:" + TICKET_NO,
+                "A merchant exported 1001 orders but the CSV contains only 1000."
+                        + " Investigate.");
+    }
+
+    private static String dispatch(DurableRuntime runtime, boolean steer) throws Exception {
+        var opened = openTicket(runtime);
+        var ticket = runtime.getSession(TICKET);
+        DurableTurn finance;
+        if (steer) {
+            // Advance the Router to its first tool calls, keeping the first Turn active.
+            runtime.tick(opened.threadKey());
+            opened.steer("finance:msg-1755", FINANCE);
+            finance = opened;
+        } else {
+            finishRouterTurn(runtime, opened);
+            finance = ticket.submit("finance:msg-1755", FINANCE);
+        }
         finishRouterTurn(runtime, finance);
+        System.out.printf(
+                "Ticket Turn %s, finance via %s on Turn %s%n",
+                opened.turnId(), steer ? "steer" : "submit", finance.turnId());
         return "Customer service ticket "
                 + TICKET_NO
                 + ": "
@@ -227,7 +268,7 @@ public class SuperAgentExample {
             throw new IllegalStateException("Router did not finish: " + turn.status());
     }
 
-    private static String resume(DurableRuntime runtime) throws Exception {
+    private static String observeUntil(DurableRuntime runtime, String expected) throws Exception {
         var ticket = runtime.getSession(TICKET);
         var result = new CompletableFuture<String>();
         // The CLI subscribes to durable facts. The completion delivery itself wakes the Router.
@@ -236,7 +277,9 @@ public class SuperAgentExample {
                         EventStreamOptions.defaults(),
                         event -> {
                             if (event instanceof SessionStreamEvent.SnapshotReset reset) {
-                                reset.snapshot().turns().forEach(turn -> observe(turn, result));
+                                reset.snapshot()
+                                        .turns()
+                                        .forEach(turn -> observe(turn, expected, result));
                             } else if (event instanceof SessionStreamEvent.Committed committed) {
                                 var change = committed.event();
                                 if (change.type().equals("turn.succeeded")
@@ -245,6 +288,7 @@ public class SuperAgentExample {
                                             ticket.getThread(change.threadId())
                                                     .getTurn(change.turnId())
                                                     .status(),
+                                            expected,
                                             result);
                             }
                         })) {
@@ -253,7 +297,7 @@ public class SuperAgentExample {
         }
     }
 
-    private static void observe(TurnView turn, CompletableFuture<String> result) {
+    private static void observe(TurnView turn, String expected, CompletableFuture<String> result) {
         if (turn.status() == TurnStatus.FAILED) {
             result.completeExceptionally(new IllegalStateException(turn.error()));
             return;
@@ -263,12 +307,14 @@ public class SuperAgentExample {
         if (turn.parent() != null) {
             var report = DurableJson.parse(text);
             System.out.printf(
-                    "[%s] Worker %s [%s] returned %s%n",
+                    "[%s] Worker %s [%s] Job %s Turn %s returned %s%n",
                     turn.thread().session().sessionId(),
                     report.required("worker").asText(),
                     turn.thread().threadId(),
+                    turn.parent().executionId(),
+                    turn.turnId(),
                     report.required("value").asText());
-        } else if (text.startsWith(READY)) {
+        } else if (text.startsWith(expected)) {
             result.complete(text);
         }
     }

@@ -16,7 +16,7 @@ en_link: /dev/en/docs/durable/applications/super-agent
 | --- | --- | --- |
 | [Personal Agent 本机模式](/dev/zh/docs/durable/applications/personal-agent/local) | 在助手配置的 `workers` 中定义角色。离线模型可用 `/delegate` 委派 | `tasks` 查看子 Thread 进度，`inbox --pending` 汇总各会话待办 |
 | [Managed Agents](/dev/zh/docs/durable/applications/managed-agents) | 发布团队角色。主 Agent 可以并行调用角色工具，或用 `start_job` 启动后台任务 | 在 Web Chat 或 CLI 查看任务树。平台用子 Session 承载角色工作，后台任务完成后在原会话排入汇报 Turn |
-| 直接使用 Durable SDK | 由应用创建子 Thread，选择等待结果或接收通知 | 根据父子关系查询、取消和汇总，下面的示例展示这种方式 |
+| 直接使用 Durable SDK | 声明可用的子 Agent，由 Router 决定何时派工，Durable 创建子 Thread | 根据父子关系查询、取消和汇总，下面的示例展示这种方式 |
 
 取消时需要区分两类工作。托管平台上，取消父 Turn 会向正在等待的角色调用传播。已经独立启动的后台任务需要单独取消。
 
@@ -43,6 +43,22 @@ bash agentscope-examples/super-agent/run.sh
 | `review` | 校验文件摘要、重跑导出并逐行检查 | 确认 `1001/1001`、金额和表头均正确 |
 
 最后的 `Awaiting maintainer approval` 是 Router 给出的业务结论。示例到此结束。接入真实工单系统时，由应用把结论发回原渠道，并对接审批、发布和关单。见[完整示例和源码](https://github.com/agentscope-ai/agentscope-java/tree/main/agentscope-examples/super-agent)。
+
+### 财务要求何时到达
+
+默认运行中，两条消息用不同的请求号调用 `submit`。第二次调用返回新的 Turn。示例特意等第一轮答复后才提交财务消息。如果第二条消息到得更早，新 Turn 会在主 Thread 上排队，等第一轮结束。两个异步 Job 可以独立运行。
+
+下面两条命令各使用一个临时目录。观察终端输出中的 Turn ID 和 Job ID。
+
+```sh
+bash agentscope-examples/super-agent/run.sh --steer
+bash agentscope-examples/super-agent/run.sh --late
+```
+
+- **第一轮还在执行。** `--steer` 用 `opened.steer(requestId, text)` 补充当前要求。两条消息对应同一个主 Turn。Router 在下一次可接收输入的推理步骤读取要求，已派出的子任务仍按原说明执行。
+- **第一版修复已完成。** `--late` 先生成 `draft.sql`。财务消息到达后，Router 取得修复任务的 `jobId`，调用 `update_job` 并选择 `ENQUEUE`。修复子 Agent 在原 Thread 上生成 `candidate.sql`。两版共用 Job ID，各有一个子 Turn ID。Router 根据通知里的两个编号分别调用 `get_job`，只把第二版交给评审。
+
+[离线模型](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/super-agent/src/main/java/io/agentscope/durable/examples/superagent/TicketModel.java) 根据对话、完成通知和工具结果选择下一步。应用声明角色和权限。实际的 Job、子 Thread 和子 Turn 在委派被受理后才产生。
 
 ## 选择父任务何时继续
 
@@ -89,17 +105,37 @@ ticket.submit("support:msg-17", "Fix the missing order in the CSV export.");
 
 ### 跟进、修订和审批
 
-用户补充要求时，Router 可以用 `update_job` 指导正在运行的子 Turn，或在原来的子 Thread 中追加一轮工作。`jobId` 保持不变，每一轮有自己的 `turnId` 和完成通知。工单页面也可以直接通过父 `DurableThread` 查询任务。
+Router 可以用 `update_job` 指导正在执行的子 Turn，或者在同一个 Job 里追加一轮。给主 Turn 发送 `steer` 后，由 Router 决定是否需要把要求转给子 Agent。
+
+### 外围应用怎样查看和干预 Job
+
+工单服务可以在用户打开任务列表时，检查用户的访问权限，再用工单对应的 `SessionKey key` 读取 Router 实际派出的任务。
 
 ```java
-var session = runtime.getSession(new SessionKey("customer-service", "CS-0317"));
-var job = session.mainThread().getJob(jobId, null);
-var child = job.child();
-var childTurn = session.getThread(child.thread().threadId()).getTurn(child.turnId());
+var owner = runtime.getSession(key).mainThread();
+var page = owner.listJobs(null, null, 20);
+```
+
+每一行的 `job.jobId()` 和 `job.child().turnId()` 标识该任务最近受理的一轮。用 `page.cursor()` 获取下一页。用户选中某一版时，把当时的两个编号传给后端。
+
+```java
+var selected = owner.getJob(jobId, turnId);
+var child = selected.child();
+var childTurn = owner.session().getThread(child.thread().threadId()).getTurn(child.turnId());
 var progress = childTurn.progress();
 ```
 
-`jobId` 取自派工回执。`getJob(jobId, null)` 查询最近受理的子 Turn。如果用户点击的是一条较早的审批，传入该待办关联的子 `turnId`，核对 `job.interactionIds()`、参数和操作权限，在相应的 `childTurn` 上调用 `respond(...)`。父 Thread 的 `listJobs` 和 `commandJob` 可用于列举和控制 Job。
+`getJob(jobId, null)` 读取最近受理的一轮。处理历史审批时应按待办记录的 `turnId` 核对 `selected.interactionIds()`、参数和权限，再对相应的 `childTurn` 调用 `respond(...)`。
+
+用户明确要求追加修订时，后端校验所选版本和操作权限后，可以直接发出命令。`actionId` 标识本次用户操作，重试时沿用原编号和内容。`ENQUEUE` 的目标是 Job，目标 Turn 参数为 `null`，回执给出新一轮的编号。
+
+```java
+var receipt = owner.commandJob(new JobCommand(
+        actionId, jobId, JobAction.ENQUEUE, null, Input.text(instruction)));
+var revisionTurnId = receipt.child().turnId();
+```
+
+[运行手动修订示例](https://github.com/agentscope-ai/agentscope-java/blob/main/agentscope-examples/super-agent/README.md) 时，`--manual` 会在生成第一版后列出任务。选择 `fix (draft)` 行再调用 `revise`。这次操作由应用发起，避免再把同一条要求提交给 Router 追加一次。修订完成仍由 Router 跟进评审。
 
 <Accordion title="Router 可以调用的六个 Job 工具">
 

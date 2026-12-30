@@ -17,9 +17,11 @@ package io.agentscope.durable.examples.superagent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.agentscope.durable.DurableJson;
 import io.agentscope.durable.DurableRuntime;
 import io.agentscope.durable.DurableTypes.JobView;
@@ -34,6 +36,8 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SuperAgentExampleTest {
     @TempDir Path directory;
@@ -43,6 +47,7 @@ class SuperAgentExampleTest {
         var dispatch = SuperAgentExample.run(directory, "dispatch");
         assertTrue(dispatch.startsWith("Customer service ticket CS-0317: 2 jobs recorded."));
         assertTrue(dispatch.contains("Finance's column constraint is recorded"));
+        assertEquals(2, routerTurnCount());
         var queued = jobs();
         assertEquals(2, queued.size());
         assertTrue(queued.stream().allMatch(job -> job.status() == TurnStatus.QUEUED));
@@ -86,6 +91,95 @@ class SuperAgentExampleTest {
         assertEquals(
                 finished.stream().map(JobView::jobId).toList(),
                 jobs().stream().map(JobView::jobId).toList());
+    }
+
+    @Test
+    void steeringKeepsTheFirstTurnAndTheTwoOutstandingJobs() throws Exception {
+        var dispatch = SuperAgentExample.run(directory, "steer");
+        assertTrue(dispatch.contains("Finance's column constraint is recorded"));
+        assertEquals(1, routerTurnCount());
+        assertEquals(2, jobs().size());
+        assertTrue(SuperAgentExample.run(directory, "resume").contains("1001/1001"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"finance", "revise"})
+    void followUpUsesTheSameJobAndReviewsOnlyTheSecondTurn(String action) throws Exception {
+        assertEquals(SuperAgentExample.DRAFT, SuperAgentExample.run(directory, "draft"));
+        var first = jobs();
+        assertEquals(3, first.size());
+        var draft =
+                first.stream()
+                        .filter(job -> report(job).path("draft").asBoolean())
+                        .findFirst()
+                        .orElseThrow();
+        var jobId = draft.jobId();
+        var firstId = draft.child().turnId();
+        assertTrue(
+                SuperAgentExample.run(directory, "jobs")
+                        .contains("fix (draft) jobId=" + jobId + " turnId=" + firstId));
+        var other =
+                first.stream().filter(job -> !job.jobId().equals(jobId)).findFirst().orElseThrow();
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        SuperAgentExample.run(
+                                directory, "revise", other.jobId(), other.child().turnId()));
+
+        String result = SuperAgentExample.run(directory, action, jobId, firstId);
+        assertTrue(result.contains("1001/1001"));
+        var finished = jobs();
+        assertEquals(4, finished.size());
+        var revision =
+                finished.stream()
+                        .filter(job -> job.jobId().equals(jobId))
+                        .findFirst()
+                        .orElseThrow();
+        assertEquals(draft.child().thread(), revision.child().thread());
+        assertNotEquals(firstId, revision.child().turnId());
+        assertFalse(report(revision).path("draft").asBoolean());
+        assertTrue(result.contains(report(revision).required("value").asText()));
+        assertFalse(result.contains(report(draft).required("value").asText()));
+        assertEquals(result, SuperAgentExample.run(directory, action, jobId, firstId));
+
+        try (var backend = LocalBackend.open(directory.resolve("backend"));
+                var reader = DurableRuntime.builder().backend(backend).build()) {
+            var ticket = reader.getSession(new SessionKey("customer-service", "CS-0317"));
+            assertEquals(
+                    2,
+                    ticket.getThread(revision.child().thread().threadId())
+                            .listTurns(null, 10)
+                            .items()
+                            .size());
+            assertEquals(draft.output(), ticket.mainThread().getJob(jobId, firstId).output());
+            var updates =
+                    ticket.mainThread().listEvents(null, 500).events().stream()
+                            .filter(event -> event.type().equals("tool.requested"))
+                            .map(event -> event.data().required("call"))
+                            .filter(call -> call.path("name").asText().equals("update_job"))
+                            .toList();
+            if (action.equals("finance")) {
+                assertEquals(1, updates.size());
+                assertEquals(
+                        jobId, updates.get(0).required("arguments").required("jobId").asText());
+            } else assertTrue(updates.isEmpty());
+        }
+    }
+
+    private static JsonNode report(JobView job) {
+        return DurableJson.parse(
+                job.output().required("content").required(0).required("text").asText());
+    }
+
+    private long routerTurnCount() {
+        try (var backend = LocalBackend.open(directory.resolve("backend"));
+                var reader = DurableRuntime.builder().backend(backend).build()) {
+            return reader.getSession(new SessionKey("customer-service", "CS-0317"))
+                    .mainThread()
+                    .listTurns(null, 10)
+                    .items()
+                    .size();
+        }
     }
 
     private List<JobView> jobs() {

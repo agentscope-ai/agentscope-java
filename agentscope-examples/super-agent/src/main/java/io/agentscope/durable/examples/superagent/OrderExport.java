@@ -45,20 +45,28 @@ final class OrderExport {
 
     String fix(String task) throws Exception {
         var evidence = DurableJson.parse(task);
+        String constraint = evidence.required("constraint").asText();
+        boolean draft = constraint.isEmpty();
         if (evidence.required("rows").asInt() != 1000
                 || !financeHeader().equals(evidence.required("header").asText())
-                || !SuperAgentExample.FINANCE.equals(evidence.required("constraint").asText())) {
+                || (!draft && !SuperAgentExample.FINANCE.equals(constraint))) {
             throw new IllegalStateException(
                     "Missing reproduction or finance evidence for " + SuperAgentExample.TICKET_NO);
         }
         String sql = resource("export.sql").replace(" LIMIT 1000;", ";");
+        // A row-only draft is never eligible for review. The final query pins the CSV columns.
+        if (draft) sql = sql.replace("order_id, total_cents", "*");
+        var check = runQuery(sql);
+        if (check.rows() != 1001 || (!draft && !financeHeader().equals(check.header())))
+            throw new IllegalStateException("Candidate failed export checks");
+        var target = draft ? candidate.resolveSibling("draft.sql") : candidate;
         Files.createDirectories(candidate.getParent());
         var pending = Files.createTempFile(candidate.getParent(), "export-", ".sql");
         try {
             Files.writeString(pending, sql);
             Files.move(
                     pending,
-                    candidate,
+                    target,
                     StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING);
         } finally {
