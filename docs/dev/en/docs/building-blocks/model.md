@@ -525,6 +525,8 @@ Per-provider formatters now live with their provider extension modules:
 | Gemini | `GeminiChatFormatter` | `GeminiMultiAgentFormatter` |
 | Ollama | `OllamaChatFormatter` | `OllamaMultiAgentFormatter` |
 
+With the built-in Gemini formatters, `GeminiChatModel` sends the text blocks of consecutive leading `SYSTEM` messages, in order, in the GenerateContent request’s `systemInstruction` field. If there is no following conversation content, the formatter keeps the system messages in `contents` instead. Later system messages stay in the conversation. A custom formatter (including a subclass of a built-in formatter) receives the full message list in `format(...)`, so it can use message metadata to render or omit a system prompt. The model does not also send the original prompt as an instruction.
+
 A `ToolResultMessage` can contain several `ToolResultBlock` instances. The built-in OpenAI Chat Completions, DashScope, and Ollama formatters send each result separately and associate it with the original call. The conversation history and checkpoints retain the original message structure. For OpenAI Chat Completions, pass the full message list to `OpenAIChatFormatter.format(...)`. Calling `OpenAIMessageConverter.convertToMessage(...)` directly with multiple results throws `IllegalArgumentException` because it can return only one message.
 
 If your provider's payload doesn't fit any of these, implement the `Formatter<TReq, TResp, TParams>` interface (`io.agentscope.core.formatter`) and pass it through the same `formatter(...)` builder.

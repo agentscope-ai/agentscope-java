@@ -515,6 +515,8 @@ DashScopeChatModel model =
 | Gemini | `GeminiChatFormatter` | `GeminiMultiAgentFormatter` |
 | Ollama | `OllamaChatFormatter` | `OllamaMultiAgentFormatter` |
 
+使用内置 Gemini 格式化器时，`GeminiChatModel` 会按顺序将开头连续的 `SYSTEM` 消息的文本块放入 GenerateContent 请求的 `systemInstruction` 字段。若没有后续对话内容，格式化器会将系统消息保留在 `contents` 中，不再提取为系统指令。对话开始后出现的系统消息仍保留在对话中。自定义格式化器（包括内置格式化器的子类）的 `format(...)` 会收到完整消息列表，可以根据消息元数据渲染或省略系统提示词；模型不会再把原始提示词作为系统指令发送。
+
 一条 `ToolResultMessage` 可以包含多个 `ToolResultBlock`。OpenAI Chat Completions、DashScope 和 Ollama 的内置格式化器会在构造请求时逐项发送工具结果，保留每个结果与原调用的对应关系。上下文和检查点仍保留原来的消息结构。使用 OpenAI Chat Completions 时，请把完整消息列表传给 `OpenAIChatFormatter.format(...)`。直接调用 `OpenAIMessageConverter.convertToMessage(...)` 只能生成一条消息，传入多个结果时会抛出 `IllegalArgumentException`。
 
 如果提供商的载荷格式不属于以上几种，开发者可以实现 `Formatter<TReq, TResp, TParams>` 接口（位于 `io.agentscope.core.formatter`），并通过同一个 `formatter(...)` 字段传入。

@@ -23,9 +23,12 @@ import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponse;
 import com.google.genai.types.HttpOptions;
+import com.google.genai.types.Part;
 import com.google.genai.types.ThinkingConfig;
 import io.agentscope.core.formatter.Formatter;
 import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.model.ChatModelBase;
 import io.agentscope.core.model.ChatResponse;
 import io.agentscope.core.model.GenerateOptions;
@@ -36,9 +39,11 @@ import io.agentscope.core.model.ModelUtils;
 import io.agentscope.core.model.ToolSchema;
 import io.agentscope.core.model.transport.ProxyConfig;
 import io.agentscope.extensions.model.gemini.formatter.GeminiChatFormatter;
+import io.agentscope.extensions.model.gemini.formatter.GeminiMultiAgentFormatter;
 import io.agentscope.extensions.model.gemini.formatter.GeminiToolsHelper;
 import io.agentscope.extensions.model.gemini.tool.GeminiServerTool;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -274,6 +279,42 @@ public class GeminiChatModel extends ChatModelBase {
         return GeminiToolsHelper.mergeServerTools(configBuilder.build(), serverTools);
     }
 
+    record GenerateContentRequest(List<Content> contents, GenerateContentConfig config) {}
+
+    GenerateContentRequest buildRequest(
+            List<Msg> messages, List<ToolSchema> tools, GenerateOptions options) {
+        // Subclasses may use system-message metadata or rewrite the prompt in format().
+        // Only the unmodified built-ins opt into native instruction extraction.
+        if (formatter.getClass() != GeminiChatFormatter.class
+                && formatter.getClass() != GeminiMultiAgentFormatter.class) {
+            return new GenerateContentRequest(
+                    formatter.format(messages), buildGenerateContentConfig(tools, options));
+        }
+        List<Part> instructions = new ArrayList<>();
+        int index = 0;
+        while (index < messages.size() && messages.get(index).getRole() == MsgRole.SYSTEM) {
+            for (TextBlock block : messages.get(index).getContentBlocks(TextBlock.class)) {
+                if (!block.getText().isBlank()) {
+                    instructions.add(Part.fromText(block.getText()));
+                }
+            }
+            index++;
+        }
+        List<Content> contents = formatter.format(messages.subList(index, messages.size()));
+        GenerateContentConfig config = buildGenerateContentConfig(tools, options);
+        if (index > 0 && contents.isEmpty()) {
+            // Keep the original turns rather than sending an instruction without any contents.
+            return new GenerateContentRequest(formatter.format(messages), config);
+        }
+        if (!instructions.isEmpty()) {
+            config =
+                    config.toBuilder()
+                            .systemInstruction(Content.builder().parts(instructions))
+                            .build();
+        }
+        return new GenerateContentRequest(contents, config);
+    }
+
     /** Maps thinking options directly to the Gemini request configuration. */
     private void applyThinkingConfig(
             GenerateContentConfig.Builder configBuilder, GenerateOptions options) {
@@ -336,19 +377,17 @@ public class GeminiChatModel extends ChatModelBase {
         return Flux.defer(
                         () -> {
                             try {
-                                // Use formatter to convert Msg to Gemini
-                                // Content
-                                List<Content> formattedMessages = formatter.format(messages);
-
-                                GenerateContentConfig config =
-                                        buildGenerateContentConfig(tools, options);
+                                GenerateContentRequest request =
+                                        buildRequest(messages, tools, options);
 
                                 // Choose API based on streaming flag
                                 if (streamEnabled) {
                                     // Use streaming API
                                     ResponseStream<GenerateContentResponse> responseStream =
                                             client.models.generateContentStream(
-                                                    modelName, formattedMessages, config);
+                                                    modelName,
+                                                    request.contents(),
+                                                    request.config());
 
                                     // Convert ResponseStream to Flux
                                     return Flux.fromIterable(responseStream)
@@ -374,7 +413,9 @@ public class GeminiChatModel extends ChatModelBase {
                                     // Use non-streaming API
                                     GenerateContentResponse response =
                                             client.models.generateContent(
-                                                    modelName, formattedMessages, config);
+                                                    modelName,
+                                                    request.contents(),
+                                                    request.config());
 
                                     // Parse response using formatter
                                     ChatResponse chatResponse =
