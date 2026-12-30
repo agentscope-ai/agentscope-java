@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.journal.InMemoryThreadJournalStore;
 import io.agentscope.core.journal.ThreadCheckpoints;
 import io.agentscope.core.journal.ThreadHistory;
 import io.agentscope.core.message.Base64Source;
@@ -566,6 +567,7 @@ public class HarnessCompactContextTest {
         try (var agent =
                 builder(model)
                         .toolkit(toolkit)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .disableMemoryHooks()
                         .compaction(
                                 config.model(auxiliary)
@@ -601,6 +603,7 @@ public class HarnessCompactContextTest {
         try (var agent =
                 builder(model)
                         .toolkit(toolkit)
+                        .threadJournalStore(new InMemoryThreadJournalStore())
                         .journalEnabled(true)
                         .memory(
                                 MemoryConfig.builder()
