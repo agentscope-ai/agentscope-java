@@ -520,6 +520,7 @@ function Tree({
 }) {
   const { scopedPath } = useControlPlaneScope();
   const [decisions, setDecisions] = useState<TeamDecision[]>([]);
+  const [canRespondTask, setCanRespondTask] = useState(false);
   const [data, show] = useState<TaskTree>(),
     [error, fail] = useState("");
   useEffect(() => {
@@ -527,12 +528,15 @@ function Tree({
       timer: number;
     const poll = async () => {
       try {
-        const t = await session.taskTree(focus || undefined);
+        const [t, capabilities] = await Promise.all([
+          session.taskTree(focus || undefined), session.capabilities(),
+        ]);
         if (teamwork && (role === "owner" || role === "approver")) {
           const entries = await session.teamAudit();
           if (!disposed) setDecisions(entries);
         }
         if (!disposed) {
+          setCanRespondTask(capabilities.commands?.includes("respondTask") === true);
           show(t);
           fail("");
         }
@@ -598,7 +602,7 @@ function Tree({
                 )}
               </pre>
               {i.kind === "confirmation" &&
-                (!role || role === "owner" || role === "approver") && (
+                canRespondTask && (
                   <div className="row">
                     <button
                       className="primary"

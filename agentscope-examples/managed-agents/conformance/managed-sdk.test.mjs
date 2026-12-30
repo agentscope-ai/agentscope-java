@@ -111,6 +111,7 @@ test("personal namespace selection and tenant-qualified catalog", async (t) => {
 test("only pending human confirmations address the logical turn", async (t) => {
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (init.method === "GET") return Response.json(view());
+    if (JSON.parse(init.body).operation === "capabilities") return Response.json({ commands: ["respond"] });
     assert.equal(init.headers["Idempotency-Key"], "decision1");
     assert.deepEqual(JSON.parse(init.body), {
       operation: "respond",
@@ -137,6 +138,7 @@ test("a pending confirmation is answered only by a live response for its turn an
     unrelated: { ...signal, turnId: "another-turn", key: interactions.second.key },
   };
   t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.endsWith("/requests")) return Response.json({ commands: ["respond"] });
     assert.equal(url, base + "/v1/sessions/session1");
     assert.equal(init.method, "GET");
     return Response.json(wire);
@@ -187,23 +189,37 @@ test("incomplete legacy signal data leaves a pending confirmation available", as
   assert.deepEqual(await pending(), ["decision"]);
 });
 
-test("session snapshots expose approval actions for the caller's role", async (t) => {
+test("only effective respond grants make a paused confirmation answerable", async (t) => {
   const wire = view();
-  t.mock.method(globalThis, "fetch", async () => Response.json(wire));
-  for (const [collaborative, role, expected] of [
-    [true, "viewer", false],
-    [true, "contributor", false],
-    [true, "approver", true],
-    [true, "owner", true],
-    [true, undefined, false],
-    [undefined, undefined, true],
-    [undefined, "viewer", false],
-  ]) {
-    Object.assign(wire, { collaborative, role });
-    const { interactions } = await session.snapshot();
-    assert.deepEqual(interactions.map(i => [i.interactionId, i.canRespond]),
-      [["decision", expected]], `collaborative=${collaborative} role=${role}`);
+  const run = wire.snapshot.runs[0];
+  run.status = "PAUSED";
+  let commands, queries = 0;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init.method === "GET") return Response.json(wire);
+    assert.equal(JSON.parse(init.body).operation, "capabilities");
+    queries++;
+    return Response.json({ commands });
+  });
+  for (const role of [undefined, "owner", "approver"]) {
+    Object.assign(wire, { collaborative: !!role, role });
+    for (commands of [undefined, [], ["respondTask"], ["respond"]]) {
+      queries = 0;
+      for (const snapshot of [await session.snapshot(), (await session.bootstrap()).snapshot]) {
+        assert.deepEqual(snapshot.interactions.map(i => [i.interactionId, i.canRespond]),
+          [["decision", commands?.includes("respond") === true]]);
+      }
+      assert.equal(queries, 2);
+    }
   }
+  run.cancellationRequested = true;
+  assert.equal((await session.snapshot()).interactions[0].canRespond, false);
+  run.cancellationRequested = false;
+  run.status = "SUCCEEDED";
+  assert.equal((await session.snapshot()).interactions[0].canRespond, false);
+  wire.snapshot.projection.interactions.prompt.status = "resolved";
+  queries = 0;
+  assert.deepEqual((await session.snapshot()).interactions, []);
+  assert.equal(queries, 0);
 });
 
 async function snapshotNoteIds(t, positions) {
@@ -238,6 +254,7 @@ test("split SSE frames, duplicate suppression, preview and cursor continuity", a
   let attempt = 0;
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (init.method === "GET") return Response.json(view());
+    if (url.endsWith("/requests")) return Response.json({ commands: [] });
     assert.equal(init.headers["Last-Event-ID"], attempt === 0 ? "at1" : "at2");
     if (attempt++ === 0)
       return stream(
@@ -268,6 +285,7 @@ test("an event gap requires a new snapshot before later events", async (t) => {
   let attempts = 0;
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (init.method === "GET") return Response.json(view("5"));
+    if (url.endsWith("/requests")) return Response.json({ commands: [] });
     if (!attempts++) return stream(event("4"));
     assert.equal(init.headers["Last-Event-ID"], "at5");
     return stream(event("6"));

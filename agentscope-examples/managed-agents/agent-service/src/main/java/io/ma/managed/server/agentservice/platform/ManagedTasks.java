@@ -233,13 +233,7 @@ final class ManagedTasks {
         List<Interaction> pending =
                 turn.status().terminal()
                         ? List.of()
-                        : runtime
-                                .getSession(key)
-                                .getTurn(turn.turnId())
-                                .pendingInteractions()
-                                .stream()
-                                .filter(i -> !i.automatic())
-                                .toList();
+                        : runtime.getSession(key).getTurn(turn.turnId()).answerableInteractions();
         var report =
                 edge == null || !edge.detached()
                         ? null

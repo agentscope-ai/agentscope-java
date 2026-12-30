@@ -185,6 +185,7 @@ async function openApprovalHistory(page: Page, exportResponse?: Promise<void>) {
   const sessions = [
     { id: 'review', title: 'Review report', tool: 'read_report' },
     { id: 'export', title: 'Export summary', tool: 'export_summary' },
+    { id: 'readonly', title: 'Read-only review', tool: 'review_only' },
     { id: 'waiting', title: 'Await delivery', tool: '' },
   ];
   const decisions = new Map<string, boolean>();
@@ -212,7 +213,11 @@ async function openApprovalHistory(page: Page, exportResponse?: Promise<void>) {
     if (resource === 'events') return route.fulfill({ contentType: 'text/event-stream', body: ': heartbeat\n\n' });
     if (resource === 'requests') {
       const body = request.postDataJSON();
-      if (body.operation === 'capabilities') return route.fulfill({ json: {} });
+      if (body.operation === 'capabilities') return route.fulfill({ json: { commands: id === 'readonly' ? [] : ['respond', 'respondTask'] } });
+      if (body.operation === 'taskTree') return route.fulfill({ json: { active: 1, succeeded: 0, failed: 0, cancelled: 0, pending: 1,
+        tasks: [{ sessionId: id, runId, rootRunId: runId, worker: 'router', status: 'WAITING', pending: [] },
+          { sessionId: 'child', runId: 'child-turn', rootRunId: runId, parentId: id, parentRunId: runId, worker: 'worker', status: 'PAUSED',
+            pending: [{ id: 'child-confirm', kind: 'confirmation', call: { name: 'review_child' } }] }] } });
       expect(body.operation).toBe('respond');
       writes.push({ session: id, body, key: request.headers()['idempotency-key'] });
       if (id === 'review' && writes.length === 1)
@@ -250,6 +255,30 @@ test('distinguishes a pending approval from a turn waiting for an external resul
   await expect(page.getByText('等待外部结果', { exact: true })).toHaveCount(0);
   expect(writes).toEqual([]);
 });
+
+test('a private read-only user sees the pending approval without reply controls', async ({ page }) => {
+  const { open, writes } = await openApprovalHistory(page);
+  await open('Export summary');
+  await expect(page.getByRole('button', { name: '允许一次' })).toBeVisible();
+  await open('Read-only review');
+  await expect(page.getByText('允许执行 review_only 吗？')).toBeVisible();
+  await expect(page.getByText('等待有权限的成员审批')).toBeVisible();
+  await expect(page.getByRole('button', { name: '允许一次' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '拒绝', exact: true })).toHaveCount(0);
+  expect(writes).toEqual([]);
+});
+
+for (const [name, grant] of [['Export summary', true], ['Read-only review', false]] as const) {
+  test(`child approvals in ${name} respect the root respondTask grant`, async ({ page }) => {
+    const { open, writes } = await openApprovalHistory(page);
+    await open(name);
+    await page.getByRole('button', { name: '任务中心', exact: true }).click();
+    await expect(page.getByText('review_child', { exact: true })).toBeVisible();
+    for (const name of ['同意子任务', '拒绝子任务'])
+      await expect(page.getByRole('button', { name, exact: true })).toHaveCount(grant ? 1 : 0);
+    expect(writes).toEqual([]);
+  });
+}
 
 test('retries the same approval after reopening its session without changing the other decision', async ({ page }) => {
   let releaseExport!: () => void;

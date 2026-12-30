@@ -549,10 +549,7 @@ public final class ManagedSessions {
                                 tx.get("platform:lifecycle") == null
                                         ? "active"
                                         : tx.get("platform:lifecycle").asText());
-        if ("deleted".equals(lifecycle) && !"lifecycle".equals(scope))
-            throw new DurableException(DurableException.Code.NOT_FOUND, "Session deleted");
-        if (!List.of("read", "cancel", "lifecycle").contains(scope) && !"active".equals(lifecycle))
-            throw new SecurityException("Session is archived");
+        checkLifecycle(lifecycle, scope);
         if (profile.collaborative()) {
             records.snapshot(
                     SessionSharing.scope(profile),
@@ -571,6 +568,27 @@ public final class ManagedSessions {
                 "lifecycle".equals(scope) ? "interact" : scope,
                 System.currentTimeMillis());
         return policy;
+    }
+
+    private static void checkLifecycle(String lifecycle, String scope) {
+        if ("deleted".equals(lifecycle) && !"lifecycle".equals(scope))
+            throw new DurableException(DurableException.Code.NOT_FOUND, "Session deleted");
+        if (!List.of("read", "cancel", "lifecycle").contains(scope) && !"active".equals(lifecycle))
+            throw new SecurityException("Session is archived");
+    }
+
+    static boolean canRespond(
+            RecordStore.Transaction tx, SessionKey key, String owner, JsonNode actor) {
+        if (tx.scope(key.storageKey()).get("platform:parent") != null) return false;
+        var lifecycle = tx.get("platform:lifecycle");
+        String scope = operationScope("respond");
+        try {
+            checkLifecycle(lifecycle == null ? "active" : lifecycle.asText(), scope);
+            ManagedAccess.authorize(tx, owner, actor, ManagedProfileStore.currentPolicy(tx), scope);
+            return true;
+        } catch (SecurityException denied) {
+            return false;
+        }
     }
 
     // One authoritative read per equivalent scope. A fork or delegated child always
@@ -826,21 +844,21 @@ public final class ManagedSessions {
                         SessionSharing.scope(profile),
                         tx -> {
                             String role = SessionSharing.role(tx, profile, actor, "read");
+                            boolean canRespond = canRespond(tx, key, profile.owner(), actor);
                             List<String> commands = new ArrayList<>();
                             if (role.equals("owner") || role.equals("contributor"))
                                 commands.addAll(List.of("submit", "steer"));
-                            if (role.equals("owner") || role.equals("approver"))
-                                commands.add("respond");
+                            if (canRespond) commands.add("respond");
                             if (role.equals("owner") && !actor.has("connection"))
                                 commands.add("cancel");
                             if (profile.resolved().path("teamwork").asBoolean()
                                     && !actor.has("connection")) {
                                 if (role.equals("owner") || role.equals("contributor"))
                                     commands.add("steerTask");
+                                if (canRespond) commands.add("respondTask");
                                 if (role.equals("owner") || role.equals("approver"))
                                     commands.addAll(
                                             List.of(
-                                                    "respondTask",
                                                     "teamAudit",
                                                     "reauthorizeTask",
                                                     "reconcileTask"));
@@ -983,6 +1001,7 @@ public final class ManagedSessions {
                                 "convertQueuedToSteer",
                                 "inject",
                                 "respond",
+                                "respondTask",
                                 "resume",
                                 "signal",
                                 "cancel",

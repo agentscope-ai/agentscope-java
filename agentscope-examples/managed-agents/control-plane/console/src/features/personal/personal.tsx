@@ -312,11 +312,6 @@ function Chat({
     (!state.collaborative ||
       state.role === "owner" ||
       state.role === "contributor");
-  const canApprove =
-    !readOnly && state &&
-    (!state.collaborative ||
-      state.role === "owner" ||
-      state.role === "approver");
   const approvalTurns = new Set(state?.interactions.map((i) => i.turnId));
   const devices = useDevices(client, !!state?.deviceId);
   const device = devices.list?.find((d) => d.id === state?.deviceId);
@@ -605,7 +600,7 @@ function Chat({
                       </p>
                     )}
                     <pre>{JSON.stringify(i.args, null, 2)}</pre>
-                    {canApprove ? (
+                    {!readOnly && i.canRespond ? (
                       <div className="row">
                         <button
                           disabled={working}
@@ -706,7 +701,7 @@ function Chat({
           {readOnly ? "当前会话只读，恢复后可继续对话" : state?.role && !canSubmit
             ? roleNames[state.role] +
               " · " +
-              (canApprove ? "可以查看对话并处理审批" : "可以查看对话和任务进展")
+              "可以查看对话和任务进展"
             : state?.lifecycle === "archived"
               ? "已归档 · 在会话管理中恢复后可继续"
               : "Enter 发送 · Shift + Enter 换行"}

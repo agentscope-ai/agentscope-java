@@ -24,7 +24,7 @@ const commands: Record<'private' | 'privateReader' | 'owner' | 'contributor' | '
 async function openExecution(page: Page, options: {
   observerUnavailable?: boolean; failFirstWrite?: boolean; finishWithoutObserver?: boolean;
   confirmation?: { key: string; callId: string };
-  liveApproval?: boolean;
+  liveApproval?: boolean; pausedApproval?: boolean;
   resync?: boolean; secondTurn?: 'keep' | 'remove'; role?: keyof typeof commands;
   delayFirstInput?: boolean; failSecondWrite?: boolean;
 } = {}) {
@@ -41,7 +41,7 @@ async function openExecution(page: Page, options: {
   const inputGate = new Promise<void>(resolve => { releaseInput = resolve; });
   let attempts = 0, cancelAttempts = 0, turnReads = 0;
   const run = { runId: 't', status: observerUnavailable && !finishWithoutObserver ? 'SUCCEEDED' : 'RUNNING', revision: 1,
-    ...(confirmation && { status: 'WAITING', waiting: { key: confirmation.key } }) };
+    ...(confirmation && (options.pausedApproval ? { status: 'PAUSED' } : { status: 'WAITING', waiting: { key: confirmation.key } })) };
   const admitted = new Map<string, typeof run[]>();
   let sequence = 1, wakeStream: (() => void) | undefined;
   let releaseResync!: () => void;
@@ -407,7 +407,7 @@ test('can answer a pending confirmation with a compact wait key', async ({ page 
 for (const acknowledged of [true, false]) {
   test(`withdrawal permits another decision after ${acknowledged ? 'an acknowledged' : 'an ambiguous'} response`, async ({ page }) => {
     const fixture = await openExecution(page, { confirmation: { key: 'interaction-ref:' + 'a'.repeat(64), callId: 'call' },
-      failFirstWrite: true, liveApproval: true });
+      failFirstWrite: true, liveApproval: true, pausedApproval: true });
     const deny = page.getByRole('button', { name: 'Deny', exact: true });
     await expect.poll(() => fixture.requests.filter(path => path.endsWith('/events/stream')).length).toBe(1);
     await deny.click();

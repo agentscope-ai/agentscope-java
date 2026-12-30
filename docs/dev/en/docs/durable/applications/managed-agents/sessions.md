@@ -79,6 +79,8 @@ The Console's Execution view uses the session's `capabilities` response and the 
 
 If you select another Turn while a submission is in flight, acceptance clears the sent draft but keeps your selection. If you start a new draft before acceptance, the new draft stays in the editor.
 
+A paused Turn can still accept a decision for its pending human confirmation; pausing does not resolve it. Read-only users can inspect the confirmation in Personal Chat but cannot answer it. In TypeScript, check the projected interaction's `canRespond` rather than inferring permission from the session role or Turn status.
+
 An accepted response hides the matching approval in both the live view and the snapshot. Withdrawing the response makes the approval available again if the interaction is still pending and has no other active response. If Personal Chat loses the acknowledgement, reopen the session in the same tab and retry the same decision: Chat reuses the request key unless the snapshot confirms that response was withdrawn. Answering after withdrawal uses a fresh key.
 
 ## When the control plane is unavailable

@@ -424,18 +424,23 @@ final class ManagedInbox {
         }
     }
 
-    private String access(JsonNode card, String user, HttpHeaders headers, String lifecycle) {
+    private record Access(String role, String lifecycle, boolean canRespond) {}
+
+    private static final Access HIDDEN = new Access("", "", false);
+
+    private Access access(
+            JsonNode card, String user, HttpHeaders headers, String lifecycle, boolean tasksView) {
         var key = DurableJson.convert(card.required("key"), SessionKey.class);
         var tenant = headers.getFirst("X-Managed-Agents-Tenant");
         var ns = headers.getFirst("X-Managed-Agents-Namespace");
-        if (tenant != null && !tenant.equals(card.path("tenant").asText())) return "";
+        if (tenant != null && !tenant.equals(card.path("tenant").asText())) return HIDDEN;
         String expected =
                 card.path("collaborative").asBoolean()
                         ? "personal-"
                                 + ObjectStore.digest(user.getBytes(StandardCharsets.UTF_8))
                                         .substring(0, 20)
                         : card.path("namespace").asText();
-        if (ns != null && !ns.equals(expected)) return "";
+        if (ns != null && !ns.equals(expected)) return HIDDEN;
         try {
             sessions.freshPolicy(key);
             return records.snapshot(
@@ -443,7 +448,8 @@ final class ManagedInbox {
                     tx -> {
                         String state = state(tx);
                         if (state.equals("deleted")
-                                || !lifecycle.equals("all") && !state.equals(lifecycle)) return "";
+                                || !lifecycle.equals("all") && !state.equals(lifecycle))
+                            return HIDDEN;
                         var actor =
                                 (ObjectNode)
                                         DurableJson.value(
@@ -457,23 +463,21 @@ final class ManagedInbox {
                         String owner = card.path("owner").asText();
                         if (card.path("collaborative").asBoolean() && !owner.equals(user)) {
                             var members = tx.get(ManagedAccess.MEMBERS);
-                            if (members == null || !members.has(user)) return "";
+                            if (members == null || !members.has(user)) return HIDDEN;
                             actor.set("grant", members.path(user).path("grant"));
                         }
-                        String role =
-                                ManagedAccess.authorize(
-                                        tx,
-                                        owner,
-                                        actor,
-                                        ManagedProfileStore.currentPolicy(tx),
-                                        "read");
-                        return role + "/" + state;
+                        var policy = ManagedProfileStore.currentPolicy(tx);
+                        String role = ManagedAccess.authorize(tx, owner, actor, policy, "read");
+                        return new Access(
+                                role,
+                                state,
+                                tasksView && ManagedSessions.canRespond(tx, key, owner, actor));
                     });
         } catch (SecurityException denied) {
-            return "";
+            return HIDDEN;
         } catch (DurableException missing) {
             if (missing.code() != DurableException.Code.NOT_FOUND) throw missing;
-            return "";
+            return HIDDEN;
         }
     }
 
@@ -527,7 +531,7 @@ final class ManagedInbox {
         if (!after.isEmpty() && !after.startsWith(prefix))
             throw new IllegalArgumentException("Invalid cursor");
         var result = new ArrayList<ObjectNode>();
-        var grants = new HashMap<String, String>();
+        var grants = new HashMap<String, Access>();
         String next = null;
         for (int batch = 0; batch < 8; batch++) {
             int size = q.isEmpty() ? Math.min(100, Math.max(20, limit + 1)) : 100;
@@ -623,26 +627,30 @@ final class ManagedInbox {
                 var row = candidates.get(entry.key());
                 if (row != null) {
                     var card = row.remove("_card");
-                    String permission =
+                    Access permission =
                             grants.computeIfAbsent(
                                     row.path("sessionId").asText(),
-                                    ignored -> access(card, user, headers, lifecycle));
-                    if (!permission.isEmpty()) {
-                        String[] split = permission.split("/");
-                        if (!payload.path("sharedOnly").asBoolean() || !"owner".equals(split[0])) {
-                            if (result.size() == limit) return page(bucket, result, after);
-                            if (recent) {
-                                row.remove(List.of("owner", "key", "tenant", "namespace", "order"));
-                                row.put("lifecycle", split[1]);
-                                if (card.path("collaborative").asBoolean())
-                                    row.put("role", split[0]);
-                            } else
-                                row.put(
-                                        "canRespond",
-                                        pending(row)
-                                                && List.of("owner", "approver").contains(split[0]));
-                            result.add(row);
+                                    ignored -> access(card, user, headers, lifecycle, !recent));
+                    if (permission != HIDDEN
+                            && (!payload.path("sharedOnly").asBoolean()
+                                    || !"owner".equals(permission.role()))) {
+                        if (result.size() == limit) return page(bucket, result, after);
+                        if (recent) {
+                            row.remove(List.of("owner", "key", "tenant", "namespace", "order"));
+                            row.put("lifecycle", permission.lifecycle());
+                            if (card.path("collaborative").asBoolean())
+                                row.put("role", permission.role());
+                        } else {
+                            // Shared child controls are available only on teamwork sessions.
+                            boolean taskSupported =
+                                    !card.path("collaborative").asBoolean()
+                                            || card.path("teamwork").asBoolean()
+                                            || row.path("sessionId").equals(row.path("taskId"));
+                            row.put(
+                                    "canRespond",
+                                    pending(row) && permission.canRespond() && taskSupported);
                         }
+                        result.add(row);
                     }
                 }
                 after = entry.key();

@@ -17,7 +17,6 @@ export interface AgentTurn {
   id: string;
   sessionId: string;
   status: string;
-  waitKey?: string;
   cancellationRequested?: boolean;
   createdAt: number;
   updatedAt?: number;
@@ -177,7 +176,7 @@ export const listAgentSessionEvents = async (session: string, after?: string, li
 };
 function normalizeTurn(session: string, run: DurableRun): AgentTurn {
   return { id: run.runId, sessionId: session, status: status(run.status), createdAt: 0, updatedAt: run.revision,
-    waitKey: run.waiting?.key, cancellationRequested: run.cancellationRequested,
+    cancellationRequested: run.cancellationRequested,
     ...(run.error ? { error: { code: 'RUN_FAILED', message: run.error } } : {}) };
 }
 export const listAgentTurns = async (session: string) => (await listAgentTurnPage(session)).data;
@@ -200,13 +199,18 @@ export const getAgentSessionCapabilities = async (session: string, signal?: Abor
   return { session_id: session, runtime_kind: 'managed', configuration_revision: '', commands: Array.isArray(value.commands) ? value.commands : [], capabilities: {
     files: value.files, file_input: false, artifacts: value.artifacts, checkpoints: value.checkpoints, checkpoint_restore: value.restore, fork: value.fork, budget: value.budget === true } };
 };
-export function canControlTurn(commands: string[], turn: AgentTurn | undefined, command: 'cancel' | 'respond' | 'steer' | 'inject') {
+export function canControlTurn(commands: string[], turn: AgentTurn | undefined, command: 'cancel' | 'steer' | 'inject') {
   if (!turn || turn.cancellationRequested || !commands.includes(command)) return false;
   const started = ['running', 'requires_action', 'pausing', 'paused'].includes(turn.status);
   if (command === 'cancel') return started || turn.status === 'queued';
-  if (command === 'respond') return turn.status === 'requires_action' &&
-    !!(turn.waitKey?.startsWith('interaction:') || turn.waitKey?.startsWith('interaction-ref:'));
   return started;
+}
+/** The required-actions projection has already reconciled accepted and withdrawn responses. */
+export function canAnswerConfirmation(commands: string[], turn: AgentTurn | undefined, action: AgentSessionEvent) {
+  return commands.includes('respond') && !!turn && !turn.cancellationRequested &&
+    ['queued', 'running', 'requires_action', 'pausing', 'paused'].includes(turn.status) &&
+    action.data.turn_id === turn.id && action.data.kind === 'confirmation' && !action.data.automatic &&
+    action.type === 'required_action.created' && typeof action.data.request_id === 'string' && !!action.data.request_id;
 }
 /** An older registry page must not replace a status already refreshed from a live event. */
 export function mergeAgentTurns(previous: AgentTurn[], incoming: AgentTurn[], fresh = false): AgentTurn[] {

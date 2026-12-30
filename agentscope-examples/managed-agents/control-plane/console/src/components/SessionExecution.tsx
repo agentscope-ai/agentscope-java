@@ -3,7 +3,7 @@ import {
   getAgentTurnOutput, type FinalOutputMessage, AgentSessionEvent, AgentSessionSnapshot, AgentSubagentSnapshot, AgentTurn, getAgentSessionSnapshot, streamAgentSession, listAgentTurnPage,
   submitAgentTurn, cancelAgentTurn, answerAgentConfirmation,
   steerAgentTurn, injectAgentContext, uploadAgentFile, getAgentSubagentSnapshot,
-  answerAgentSignal, getAgentTurn, canControlTurn, mergeAgentTurns,
+  getAgentTurn, canAnswerConfirmation, canControlTurn, mergeAgentTurns,
   AgentTurnPage, AgentSessionCapabilities, getAgentSessionCapabilities,
 } from '../api/agentSessions';
 import { AgentSessionView, AgentViewLimitError } from '../api/agentSessionView';
@@ -96,14 +96,13 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
     cancelKeys.current.delete(turn);
   }
 
-  const available = (command: 'cancel' | 'respond' | 'steer' | 'inject') => canControlTurn(sessionCapabilities?.commands ?? [], selectedTurn, command);
+  const available = (command: 'cancel' | 'steer' | 'inject') => canControlTurn(sessionCapabilities?.commands ?? [], selectedTurn, command);
   const canSubmit = !!sessionCapabilities?.commands.includes('submit');
   const [connection, setConnection] = useState('loading');
   const [error, setError] = useState('');
   const [message, setMessage] = useState(initialMessage);
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
-  const [answers, setAnswers] = useState<Record<string, string>>({});
   // Retain the key on an ambiguous submit so a retry cannot enqueue a second turn.
   const [submission, setSubmission] = useState<{ message: string; mode: string; file?: File; fileId?: string; turn?: string; key: string }>();
   function editDraft() { draftRevision.current++; setSubmission(undefined); }
@@ -146,7 +145,6 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
           if (event.type === 'required_action.resolved') {
             const id = String(event.data.request_id);
             for (const signature of answerKeys.current.keys()) if (JSON.parse(signature)[0] === id) answerKeys.current.delete(signature);
-            setAnswers(previous => { const next = { ...previous }; delete next[id]; return next; });
           }
           if (event.type === 'required_action.rejected')
             for (const signature of answerKeys.current.keys()) if (JSON.parse(signature)[0] === event.data.request_id) answerKeys.current.delete(signature);
@@ -219,13 +217,13 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
   useEffect(() => {
     draftRevision.current++;
     setSubmission(initialRequestKey ? { message: initialMessage, mode: 'submit', key: initialRequestKey } : undefined);
-    setFile(undefined); setMessage(initialMessage); setAnswers({}); answerKeys.current.clear();
+    setFile(undefined); setMessage(initialMessage); answerKeys.current.clear();
     if (fileInput.current) fileInput.current.value = '';
   }, [sessionId, initialMessage, initialRequestKey]);
-  function answer(event: AgentSessionEvent, allow?: boolean) {
+  function answer(event: AgentSessionEvent, allow: boolean) {
     const id = String(event.data.request_id);
     const turn = String(event.data.turn_id);
-    const signature = JSON.stringify([id, allow, answers[id]]);
+    const signature = JSON.stringify([id, allow]);
     const previous = answerKeys.current.get(signature);
     if (!previous && answerKeys.current.size >= 1024) { setError('Action retry display limit reached. Refresh before answering another action.'); return; }
     // HTTP acceptance can precede the observer; reuse the key unless its signal was withdrawn.
@@ -233,11 +231,7 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
       signal.turnId === turn && signal.key === event.data.key && signal.signalId === previous && signal.status === 'withdrawn');
     const key = previous && !withdrawn ? previous : crypto.randomUUID();
     answerKeys.current.set(signature, key);
-    void act(async () => {
-      if (event.data.kind === 'signal') await answerAgentSignal(sessionId, turn, id, answers[id] || 'null', key);
-      else if (typeof allow === 'boolean') await answerAgentConfirmation(sessionId, turn, id, allow, key);
-      else throw new Error('Only confirmation decisions are accepted');
-    });
+    void act(() => answerAgentConfirmation(sessionId, turn, id, allow, key));
   }
   return <section style={{ padding: 24, maxWidth: 1100 }}>
     <div style={{ display: 'flex', gap: 16, alignItems: 'center' }}>
@@ -270,12 +264,9 @@ function SessionExecutionView({ sessionId, readOnly = false, initialMessage = ''
       <pre style={{ whiteSpace: 'pre-wrap' }}>{JSON.stringify(event.data.tool_call, null, 2)}</pre>
       {!readOnly && sessionCapabilities?.commands.includes('respond') && (selectedTurnId !== event.data.turn_id ?
         <button onClick={() => chooseTurn(String(event.data.turn_id))}>Select turn to respond</button> :
-        !available('respond') ? <small>Action response is currently unavailable.</small> : event.data.kind === 'confirmation' ? <>
+        !canAnswerConfirmation(sessionCapabilities.commands, selectedTurn, event) ? <small>Action response is currently unavailable.</small> : <>
         <button disabled={busy} onClick={() => answer(event, true)}>Allow</button>{' '}
         <button disabled={busy} onClick={() => answer(event, false)}>Deny</button>
-      </> : <>
-        <textarea aria-label={event.data.kind === 'signal' ? 'Signal value as JSON' : 'Tool result'} placeholder={event.data.kind === 'signal' ? 'JSON value' : undefined} value={answers[String(event.data.request_id)] || ''} onChange={e => setAnswers(prev => ({ ...prev, [String(event.data.request_id)]: e.target.value }))} />
-        <button disabled={busy} onClick={() => answer(event)}>Submit result</button>
       </>)}
     </div>)}
     <h3>Messages</h3>

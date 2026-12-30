@@ -235,13 +235,15 @@ export function unansweredConfirmations(projection: ManagedView["snapshot"]["pro
 
 export function projectSession(
   view: Omit<ManagedView, "tenant" | "namespace">,
+  capabilities?: Pick<ManagedCapabilities, "commands">,
 ) {
   const { cursor, sequence } = view.snapshot;
   const p = view.snapshot.projection ?? {};
   const runs = view.snapshot.runs ?? [];
-  const canRespond = view.role == null
-    ? !view.collaborative
-    : view.role === "owner" || view.role === "approver";
+  const accepting = new Set(runs.filter(r => !r.cancellationRequested &&
+    ["QUEUED", "RUNNING", "WAITING", "PAUSING", "PAUSED"].includes(r.status)).map(r => r.runId));
+  const canRespond = view.lifecycle === "active" && Array.isArray(capabilities?.commands) &&
+    capabilities.commands.includes("respond");
   const interactions = unansweredConfirmations(p).map((i) => ({
     interactionId: String(i.id),
     turnId: String(i.turnId ?? i.runId),
@@ -249,7 +251,7 @@ export function projectSession(
     name: String(i.call?.name ?? "tool"),
     args: i.call?.arguments ?? {},
     status: "approval",
-    canRespond,
+    canRespond: canRespond && typeof i.id === "string" && !!i.id && accepting.has(i.turnId ?? i.runId),
   }));
   const tools = Object.values(p.tools ?? {}).map((t) => ({
     turnId: String(t.turnId ?? t.runId),
@@ -1053,7 +1055,7 @@ export class ManagedSession {
       signal,
     );
   }
-  async snapshot(signal?: AbortSignal) {
+  private async scopedView(signal?: AbortSignal) {
     const view = await this.view(signal);
     if (
       view.id !== this.sessionId ||
@@ -1063,7 +1065,13 @@ export class ManagedSession {
       view.snapshot.session.sessionId !== this.sessionId
     )
       throw new Fault("SCOPE", "Unexpected session scope", 403);
-    return projectSession(view);
+    return view;
+  }
+  async snapshot(signal?: AbortSignal) {
+    const view = await this.scopedView(signal);
+    const capabilities = unansweredConfirmations(view.snapshot.projection ?? {}).length
+      ? await this.capabilities(signal) : undefined;
+    return projectSession(view, capabilities);
   }
   request<T = Data>(operation: string, payload: Data = {}, requestId?: string) {
     return this.client.call<T>(
@@ -1228,11 +1236,11 @@ export class ManagedSession {
     );
   }
   async bootstrap(signal?: AbortSignal) {
-    const [snapshot, capabilities] = await Promise.all([
-      this.snapshot(signal),
+    const [view, capabilities] = await Promise.all([
+      this.scopedView(signal),
       this.capabilities(signal),
     ]);
-    return { snapshot, capabilities };
+    return { snapshot: projectSession(view, capabilities), capabilities };
   }
   receipt(requestId: string) {
     return this.request<{
