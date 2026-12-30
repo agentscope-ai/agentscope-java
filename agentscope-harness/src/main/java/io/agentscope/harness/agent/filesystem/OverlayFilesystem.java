@@ -287,18 +287,23 @@ public class OverlayFilesystem implements AbstractFilesystem {
         if (lowerResult.isSuccess() && lowerResult.matches() != null) {
             // A file-only glob omits upper directories, but read still routes their paths to
             // the upper layer. List each matching parent once, even for many sibling files.
+            // Legacy histories recorded only the two glob calls.
+            boolean checkDirectories = upperResult.isSuccess() && !requiresLegacyFilesystemReplay();
             Set<String> listed = new HashSet<>();
             Set<String> upperDirectories = new HashSet<>();
             for (FileInfo fi : lowerResult.matches()) {
                 String key = FilesystemUtils.entryKey(fi.path());
-                String name = fi.path().replace('\\', '/');
-                String parent = name.substring(0, name.lastIndexOf('/') + 1);
-                if (upperResult.isSuccess() && listed.add(parent)) {
-                    collectUpperDirectories(runtimeContext, parent, upperDirectories);
+                if (checkDirectories) {
+                    String name = fi.path().replace('\\', '/');
+                    String parent = name.substring(0, name.lastIndexOf('/') + 1);
+                    if (listed.add(parent)) {
+                        collectUpperDirectories(runtimeContext, parent, upperDirectories);
+                    }
+                    if (upperDirectories.contains(key)) {
+                        continue;
+                    }
                 }
-                if (!upperDirectories.contains(key)) {
-                    merged.put(key, fi);
-                }
+                merged.put(key, fi);
             }
         }
         if (upperResult.isSuccess() && upperResult.matches() != null) {

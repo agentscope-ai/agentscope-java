@@ -434,6 +434,31 @@ class CompositeFilesystemRoutingTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void overlayGlobReplaysOnlyRecordedGlobsWhenEitherLayerIsLegacy(boolean replayUpper) {
+        var upper = mock(AbstractFilesystem.class);
+        var lower = mock(AbstractFilesystem.class);
+        when((replayUpper ? upper : lower).requiresLegacyFilesystemReplay()).thenReturn(true);
+        var historical = FileInfo.ofFile("/guide.md", 1, "");
+        when(upper.glob(CTX, "*.md", "/")).thenReturn(GlobResult.success(List.of()));
+        when(lower.glob(CTX, "*.md", "/")).thenReturn(GlobResult.success(List.of(historical)));
+        when(upper.ls(CTX, "/"))
+                .thenReturn(LsResult.success(List.of(FileInfo.ofDir("/guide.md/", ""))));
+
+        var result = new OverlayFilesystem(upper, lower).glob(CTX, "*.md", "/");
+
+        assertTrue(result.isSuccess());
+        assertEquals(List.of(historical), result.matches());
+        var calls = inOrder(upper, lower);
+        calls.verify(upper).glob(CTX, "*.md", "/");
+        calls.verify(lower).glob(CTX, "*.md", "/");
+        for (var layer : List.of(upper, lower)) {
+            verify(layer, never()).ls(any(), any());
+            verify(layer, never()).exists(any(), any());
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"/", "/docs/"})
     void globOmitsLowerFileShadowedByUpperDirectory(String directory) {
         var upper = new RemoteFilesystem(new InMemoryStore());
