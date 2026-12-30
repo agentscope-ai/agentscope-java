@@ -78,6 +78,11 @@ public class AnthropicMultiAgentFormatter extends AnthropicBaseFormatter {
     }
 
     @Override
+    public boolean supportsToolResultMedia(String mimeType) {
+        return AnthropicMediaConverter.supportsToolResultMedia(mimeType);
+    }
+
+    @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
         return formatWithCacheControl(
                 msgs, null, 0, AnthropicFormatterCacheHooks.usesRequestScopedCacheControl(this));

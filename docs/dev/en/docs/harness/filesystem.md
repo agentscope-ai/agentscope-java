@@ -575,6 +575,17 @@ All file tools call through the `AbstractFilesystem` interface, passing the curr
 
 Within one JVM, `edit_file` calls sharing the same sandbox object and path run one at a time, including during transfer fallback. Different paths can proceed in parallel. Each edit matches the latest content. Native Python edits also take an advisory file lock across processes. If the lock is unavailable, the edit fails without uploading. Transfer fallback and shell commands do not share that cross-process lock.
 
+#### Multimodal reading (images and PDFs)
+
+`read_file` returns native media only when both the selected model's input MIME declaration and its request formatter allow that media in tool results. Text-file pagination (`offset`, `limit`, `char_offset`, `max_chars`) is unchanged.
+
+- **Images**: `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.tiff`, `.tif`, and `.ico` are recognized. Deliverable images return a `DataBlock` with a `Base64Source`; other recognized images return an error. The built-in Anthropic and OpenAI Responses formatters support native tool-result images.
+- **PDFs**: `.pdf` files accept a `pages` parameter (`"1-5"`, `"3"`, `"10-20"`). PDFs over 10 pages require `pages`, and at most 20 pages can be read per call. With `application/pdf` declared and a formatter that can deliver PDFs in tool results (such as Anthropic's), the selected pages are returned as a `DocumentBlock`. OpenAI Responses, OpenAI Chat and Gemini receive extracted text per page (`--- Page N/total ---`) even if PDF input is declared.
+- **Model input types**: use `HarnessAgent.builder().modelInputTypes(List.of("image/png", "application/pdf"))` to declare MIME types or globs such as `image/*`. Defaults are PNG, JPEG, GIF and WebP; an empty list disables native media. Automatically constructed subagents inherit the declaration only for the same model instance. A different model instance (including one selected by middleware) uses the default declaration and its own formatter capability. An override to a different wire model name, or an unverified route or formatter, disables native media. The request schema reflects the selected route; the tool-search catalog does not promise native delivery.
+- **Standalone use**: when constructing `FilesystemTool` without a model, declare only the media types the consuming application can handle.
+- **Failover and history**: new `read_file` calls only return native media if any configured failover can also deliver it. A different fallback model uses the default MIME declaration. Changing models does not re-read files or convert previously stored tool results to extracted text; the receiving formatter decides how to render those earlier results.
+- **PDF dependency**: PDF handling uses Apache PDFBox (`org.apache.pdfbox:pdfbox`), declared as an optional dependency of `agentscope-harness` so consumers that do not read PDFs do not inherit it. Add it explicitly to the application classpath to enable PDF reads; without it, PDF calls return a clear error.
+
 ### Shell execution (execute)
 
 | Mode | Shell available? | Where it runs |

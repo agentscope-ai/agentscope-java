@@ -40,6 +40,11 @@ import java.util.List;
 public class AnthropicChatFormatter extends AnthropicBaseFormatter {
 
     @Override
+    public boolean supportsToolResultMedia(String mimeType) {
+        return AnthropicMediaConverter.supportsToolResultMedia(mimeType);
+    }
+
+    @Override
     public List<MessageParam> doFormat(List<Msg> msgs) {
         if (!AnthropicFormatterCacheHooks.usesRequestScopedCacheControl(this)) {
             return messageConverter.convert(msgs);

@@ -83,6 +83,11 @@ public class ResponsesMultiAgentFormatter {
         this.conversationHistoryPrompt = conversationHistoryPrompt;
     }
 
+    /** Whether this formatter preserves the given MIME type in client tool results. */
+    public boolean supportsToolResultMedia(String mimeType) {
+        return ResponsesRequestMapper.supportsToolResultMedia(mimeType);
+    }
+
     /**
      * Formats AgentScope messages into Responses API input items with multi-agent merging.
      *

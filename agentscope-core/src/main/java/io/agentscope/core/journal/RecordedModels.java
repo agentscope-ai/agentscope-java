@@ -39,7 +39,17 @@ import reactor.core.publisher.Mono;
 public final class RecordedModels {
     private RecordedModels() {}
 
-    public interface ManagedModel extends Model {}
+    public interface ManagedModel extends Model {
+        /** The model selected before any provider failover. */
+        default Model requestTarget() {
+            return this;
+        }
+    }
+
+    /** Unwraps framework routing and recording wrappers for request capability checks. */
+    public static Model requestTarget(Model model) {
+        return model instanceof ManagedModel managed ? managed.requestTarget() : model;
+    }
 
     public static Model wrap(Model model, RuntimeContext context, String purpose) {
         if (model instanceof ManagedModel || InvocationRecorder.from(context) == null) return model;
@@ -48,6 +58,11 @@ public final class RecordedModels {
 
     private record Recorded(Model delegate, RuntimeContext context, String purpose)
             implements ManagedModel {
+        @Override
+        public Model requestTarget() {
+            return delegate;
+        }
+
         public String getModelName() {
             return delegate.getModelName();
         }

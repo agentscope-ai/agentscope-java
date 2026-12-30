@@ -71,5 +71,16 @@
             <artifactId>sqlite-jdbc</artifactId>
             <version>3.47.1.0</version>
         </dependency>
+
+        <!--
+            Apache PDFBox for read_file PDF support (page validation, page-range trimming and
+            text fallback). Optional so harness consumers that do not read PDFs do not inherit
+            the extra classpath; add it explicitly to enable PDF reads at runtime.
+        -->
+        <dependency>
+            <groupId>org.apache.pdfbox</groupId>
+            <artifactId>pdfbox</artifactId>
+            <optional>true</optional>
+        </dependency>
     </dependencies>
 </project>

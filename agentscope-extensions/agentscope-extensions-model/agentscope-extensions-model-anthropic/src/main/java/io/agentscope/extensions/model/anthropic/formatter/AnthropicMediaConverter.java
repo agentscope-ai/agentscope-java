@@ -41,6 +41,13 @@ public class AnthropicMediaConverter {
 
     private static final String PDF_MEDIA_TYPE = "application/pdf";
 
+    static boolean supportsToolResultMedia(String mimeType) {
+        return switch (mimeType) {
+            case PDF_MEDIA_TYPE, "image/png", "image/jpeg", "image/gif", "image/webp" -> true;
+            default -> false;
+        };
+    }
+
     /**
      * Convert ImageBlock to Anthropic ImageBlockParam. For local files, converts to base64. For
      * remote URLs, uses URL source directly.
