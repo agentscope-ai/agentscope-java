@@ -71,6 +71,12 @@ import reactor.core.publisher.Mono;
 class ChatCompletionsControllerHttpTest {
 
     private static final String ENDPOINT = "/v1/chat/completions";
+    private static final String LOOKUP_CALL =
+            """
+            {"role":"assistant","tool_calls":[
+              {"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}
+            ]}
+            """;
     private static final String REMOTE_IMAGE_PART =
             "{\"type\": \"image_url\", \"image_url\": {\"url\": \"https://example.com/cat.png\"}}";
 
@@ -321,16 +327,40 @@ class ChatCompletionsControllerHttpTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void shouldForwardAnEmptyToolResultWithItsCallId(boolean includeToolCall) throws Exception {
-        String toolCall =
-                includeToolCall
-                        ? """
-                        {"role":"assistant","tool_calls":[
-                          {"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}
-                        ]},
-                        """
-                        : "";
+    @CsvSource({
+        "false,false,unknown,",
+        "false,false,unknown,lookup",
+        "true,true,unknown,lookup",
+        "true,false,unknown,lookup",
+        "false,false,call-1,other",
+        "true,true,call-1,other",
+        "true,false,call-1,other"
+    })
+    void shouldRejectUnmatchedOrConflictingToolResult(
+            boolean streaming, boolean acceptSse, String id, String name) throws Exception {
+        String explicitName = name == null ? "" : "\"name\":\"" + name + "\",";
+        mockMvc.perform(
+                        post(ENDPOINT)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .accept(
+                                        acceptSse
+                                                ? MediaType.TEXT_EVENT_STREAM
+                                                : MediaType.APPLICATION_JSON)
+                                .content(
+                                        """
+                                        {"model":"test-model","stream":%s,"messages":[%s,
+                                          {"role":"tool","tool_call_id":"%s",%s"content":""}
+                                        ]}
+                                        """
+                                                .formatted(
+                                                        streaming, LOOKUP_CALL, id, explicitName)))
+                .andExpect(status().isBadRequest())
+                .andExpect(request().asyncNotStarted());
+        verifyNoInteractions(agent);
+    }
+
+    @Test
+    void shouldForwardAnEmptyToolResultWithItsCallId() throws Exception {
         when(agent.call(anyList()))
                 .thenReturn(
                         Mono.just(
@@ -343,10 +373,10 @@ class ChatCompletionsControllerHttpTest {
                                                 """
                                                 {"model":"test-model","messages":[
                                                   {"role":"developer","content":"Continue"},
-                                                  %s{"role":"tool","tool_call_id":"call-1","content":""}
+                                                  %s,{"role":"tool","tool_call_id":"call-1","content":""}
                                                 ]}
                                                 """
-                                                        .formatted(toolCall)))
+                                                        .formatted(LOOKUP_CALL)))
                         .andExpect(request().asyncStarted())
                         .andReturn();
         mockMvc.perform(asyncDispatch(pending))
@@ -355,12 +385,12 @@ class ChatCompletionsControllerHttpTest {
         verify(agent).call(captor.capture());
         List<Msg> messages = captor.getValue();
         assertEquals(
-                includeToolCall ? List.of(MsgRole.ASSISTANT, MsgRole.TOOL) : List.of(MsgRole.TOOL),
+                List.of(MsgRole.ASSISTANT, MsgRole.TOOL),
                 messages.stream().map(Msg::getRole).toList());
-        ToolResultBlock result =
-                messages.get(messages.size() - 1).getFirstContentBlock(ToolResultBlock.class);
+        ToolResultBlock result = messages.get(1).getFirstContentBlock(ToolResultBlock.class);
         assertEquals("call-1", result.getId());
-        assertEquals(includeToolCall ? "lookup" : null, result.getName());
+        assertEquals("lookup", result.getName());
+        assertEquals("", assertInstanceOf(TextBlock.class, result.getOutput().get(0)).getText());
     }
 
     @ParameterizedTest

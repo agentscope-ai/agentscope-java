@@ -137,6 +137,23 @@ class GeminiChatModelTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void preservesSystemInContentsWhenFormattedUserTurnIsEmpty(boolean multiAgent) {
+        var formatter = multiAgent ? new GeminiMultiAgentFormatter() : new GeminiChatFormatter();
+        Msg emptyUser = multiAgent ? new UserMessage() : new UserMessage("");
+        List<Msg> messages = List.of(new SystemMessage("Server prompt"), emptyUser);
+        GeminiChatModel model =
+                GeminiChatModel.builder().apiKey(mockApiKey).formatter(formatter).build();
+        try {
+            var request = model.buildRequest(messages, List.of(), null);
+            assertTrue(request.config().systemInstruction().isEmpty());
+            assertEquals(formatter.format(messages), request.contents());
+        } finally {
+            model.close();
+        }
+    }
+
     @Test
     void customFormatterCanRenderSystemTemplateFromMetadata() {
         Content configured = Content.fromParts(Part.fromText("Configured rule"));

@@ -26,10 +26,14 @@ import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.SystemMessage;
 import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
 import io.agentscope.spring.boot.chat.service.ChatCompletionsStreamingService;
 import jakarta.validation.Valid;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -290,11 +294,31 @@ public class ChatCompletionsController {
             firstConversation++;
         }
         List<Msg> conversation = messages.subList(firstConversation, messages.size());
+        Map<String, String> pendingCalls = new HashMap<>();
         boolean hasConversationContent = false;
         for (Msg message : conversation) {
             if (message.getRole() == MsgRole.SYSTEM) {
                 throw new IllegalArgumentException(
                         "system and developer messages must precede conversation messages");
+            }
+            if (message.getRole() == MsgRole.ASSISTANT) {
+                for (ToolUseBlock call : message.getContentBlocks(ToolUseBlock.class)) {
+                    pendingCalls.put(call.getId(), call.getName());
+                }
+            } else if (message.getRole() == MsgRole.TOOL) {
+                for (ToolResultBlock result : message.getContentBlocks(ToolResultBlock.class)) {
+                    String name = pendingCalls.remove(result.getId());
+                    if (name == null) {
+                        throw new IllegalArgumentException(
+                                "No pending assistant tool call for tool_call_id: "
+                                        + result.getId());
+                    }
+                    if (!name.equals(result.getName())) {
+                        throw new IllegalArgumentException(
+                                "Tool result name does not match assistant tool call: "
+                                        + result.getId());
+                    }
+                }
             }
             if (firstConversation > 0 && !hasConversationContent) {
                 hasConversationContent =

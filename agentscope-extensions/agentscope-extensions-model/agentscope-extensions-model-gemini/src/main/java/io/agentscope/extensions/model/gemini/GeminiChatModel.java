@@ -302,8 +302,11 @@ public class GeminiChatModel extends ChatModelBase {
         }
         List<Content> contents = formatter.format(messages.subList(index, messages.size()));
         GenerateContentConfig config = buildGenerateContentConfig(tools, options);
-        if (index > 0 && contents.isEmpty()) {
-            // Keep the original turns rather than sending an instruction without any contents.
+        if (index > 0
+                && contents.stream()
+                        .flatMap(content -> content.parts().orElse(List.of()).stream())
+                        .allMatch(part -> part.text().map(String::isBlank).orElse(false))) {
+            // Preserve the original turns when formatting produces no parts or only blank text.
             return new GenerateContentRequest(formatter.format(messages), config);
         }
         if (!instructions.isEmpty()) {
