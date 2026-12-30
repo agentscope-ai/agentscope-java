@@ -54,6 +54,8 @@ Creation and submission are separate writes. The two keys identify the order ses
 
 In personal Chat, if the create response is lost, click the create button again on the same form with the same settings. It reuses the original request key. Starting a new session explicitly uses a fresh key, even for the same title. After a page reload, check recent sessions before creating another one.
 
+In the New managed session form, if the Agent or its environments cannot be loaded, choose **Retry loading**. Creation stays disabled until the form can determine the Agent’s default environment.
+
 ## Track and control work
 
 Start from the cursor in the pre-submission snapshot to include events committed between submission and connection. The example prints session events and checks the task after it reaches a terminal state.

@@ -216,7 +216,11 @@ test('New Managed session can create a default environment without manual select
   });
   await page.goto('/managed/sessions/new?agentId=managed');
   await expect(page.getByRole('alert')).toContainText('Environments temporarily unavailable');
+  await expect(page.getByRole('button', { name: 'Create session', exact: true })).toBeDisabled();
+  expect(environmentCreated).toBe(false);
+  expect(submitted).toBeUndefined();
   loadUnavailable = false;
+  await page.getByRole('button', { name: 'Retry loading' }).click();
   await page.getByRole('button', { name: 'Create session', exact: true }).click();
   await expect.poll(() => submitted?.environmentId).toBe('auto-env');
   expect(environmentCreated).toBe(true);
@@ -246,6 +250,10 @@ async function sessionEnvironmentFixture(page: Page, preset?: Promise<void>) {
 test('New Managed session scopes Durable guidance and API errors to the selected environment', async ({ page }) => {
   const preset = Promise.withResolvers<void>();
   await sessionEnvironmentFixture(page, preset.promise);
+  let agentUnavailable = true;
+  await page.route('**/api/v1/agents/managed/definition', route => agentUnavailable
+    ? route.fulfill({ status: 503, json: { error: 'Agent definition temporarily unavailable' } })
+    : route.fallback());
   const delayedError = Promise.withResolvers<void>();
   const keys: string[] = [];
   const compatible = sessionResource('compatible', 'managed', 'env-self_hosted');
@@ -257,7 +265,8 @@ test('New Managed session scopes Durable guidance and API errors to the selected
     expect(request.postDataJSON()).toEqual({ agent: 'managed', environmentId: 'env-self_hosted' });
     keys.push(request.headers()['idempotency-key']);
     if (keys.length === 2) await delayedError.promise;
-    if (keys.length < 3) await route.fulfill({ status: 400, json: { error: 'invalid_request' } });
+    if (keys.length === 2) await route.abort('connectionreset');
+    else if (keys.length === 1) await route.fulfill({ status: 400, json: { error: 'invalid_request' } });
     else await route.fulfill({ json: compatible });
   });
 
@@ -265,6 +274,11 @@ test('New Managed session scopes Durable guidance and API errors to the selected
   const select = page.getByRole('combobox', { name: 'Session environment' });
   const create = page.getByRole('button', { name: 'Create session' });
   const hint = /cloud or local environment for Managed Durable/i;
+  await expect(page.getByRole('alert')).toContainText('Agent definition temporarily unavailable');
+  await expect(create).toBeDisabled();
+  expect(keys).toHaveLength(0);
+  agentUnavailable = false;
+  await page.getByRole('button', { name: 'Retry loading' }).click();
   await expect(create).toBeDisabled();
   preset.resolve();
   await expect(select).toHaveValue('env-self_hosted');

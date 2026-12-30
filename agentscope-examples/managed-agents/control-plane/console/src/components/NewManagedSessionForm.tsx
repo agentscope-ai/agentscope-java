@@ -30,6 +30,7 @@ export interface NewManagedSessionFormProps {
 
 export default function NewManagedSessionForm({ agentId, modal = true, initialFileIds = [], onCreated, onCancel }: NewManagedSessionFormProps) {
   const [selection, setSelection] = useState<{ agentId: string; environments: Environment[]; id: string }>();
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const current = selection?.agentId === agentId ? selection : undefined;
   const environments = current?.environments ?? [];
   const environmentId = current?.id ?? '';
@@ -54,10 +55,9 @@ export default function NewManagedSessionForm({ agentId, modal = true, initialFi
     }).catch(reason => {
       if (!active) return;
       setError(String(reason));
-      setSelection({ agentId, environments: [], id: '' });
     });
     return () => { active = false; selectionVersion.current++; };
-  }, [agentId]);
+  }, [agentId, loadAttempt]);
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!current || busy) return;
@@ -86,11 +86,12 @@ export default function NewManagedSessionForm({ agentId, modal = true, initialFi
         setError('');
         setSelection({ ...current, id: event.target.value });
       }}>
-      <option value="">{current ? 'Agent default environment' : 'Loading environments…'}</option>
+      <option value="">{current ? 'Agent default environment' : error ? 'Environments unavailable' : 'Loading environments…'}</option>
       {environments.map(value => <option key={value.id} value={value.id}>{value.name}</option>)}
     </select></label></p>
     <div id={hintId} role="status">{selfHosted && <p>Choose a cloud or local environment for Managed Durable. You can use a self-hosted environment if your service supports it.</p>}</div>
     {error && <p role="alert">{error}</p>}
+    {!current && error && <button type="button" onClick={() => setLoadAttempt(attempt => attempt + 1)}>Retry loading</button>}
     <button type="submit" disabled={busy || !current}>{busy ? 'Creating…' : 'Create session'}</button>{' '}
     <button type="button" onClick={onCancel} disabled={busy}>Cancel</button>
   </form>;
