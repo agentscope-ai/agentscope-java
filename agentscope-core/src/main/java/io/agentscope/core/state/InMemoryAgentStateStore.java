@@ -96,7 +96,15 @@ public class InMemoryAgentStateStore implements AgentStateStore {
             SessionData data = lookupOrCreate(userId, sessionId);
             return data.setSingleStateReturningVersion(key, value);
         }
-        SessionData data = lookupOrCreate(userId, sessionId);
+        SessionData data =
+                expectedVersion == 0L
+                        ? lookupOrCreate(userId, sessionId)
+                        : lookup(userId, sessionId);
+        if (data == null) {
+            // lookup skips session ID validation when the user has no bucket.
+            requireSessionId(sessionId);
+            return UNVERSIONED;
+        }
         return data.casSingleState(key, value, expectedVersion);
     }
 

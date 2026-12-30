@@ -17,6 +17,7 @@ package io.agentscope.extensions.jdbc.dialect.vendor;
 
 import io.agentscope.extensions.jdbc.dialect.AbstractJdbcDialect;
 import io.agentscope.extensions.jdbc.dialect.BoundSql;
+import io.agentscope.harness.agent.filesystem.remote.store.KeyPrefixes;
 import io.agentscope.harness.agent.sandbox.SandboxLease;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -27,10 +28,12 @@ import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -52,24 +55,228 @@ public class PostgresDialect extends AbstractJdbcDialect {
     // ------------------------------------------------------------------
 
     @Override
+    public boolean storeRequiresPointReadsForBatch(DataSource dataSource) {
+        // A projected parameter can select a different equality operator than a point parameter.
+        // Only batch built-in text types, regardless of the connection's search path.
+        try (var conn = dataSource.getConnection();
+                var query =
+                        conn.prepareStatement(
+                                """
+                                SELECT a.atttypid NOT IN ('pg_catalog.varchar'::pg_catalog.regtype,
+                                                         'pg_catalog.text'::pg_catalog.regtype)
+                                FROM pg_catalog.pg_attribute a
+                                WHERE a.attrelid = pg_catalog.to_regclass(?)
+                                    AND a.attname = 'item_key' AND NOT a.attisdropped
+                                """)) {
+            query.setString(1, storeTableName());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) {
+                    throw new SQLException(
+                            "Store table or key column does not exist: " + storeTableName());
+                }
+                return rows.getBoolean(1);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read key type for " + storeTableName(), e);
+        }
+    }
+
+    private static final String PREFIX_KEY = "item_key::text COLLATE pg_catalog.\"C\"";
+
+    /**
+     * Lists keys under a prefix without a connection. Uses the key range when the prefix has an
+     * ASCII successor; otherwise falls back to {@code LIKE} because a non-ASCII upper bound may
+     * not exist or may not be representable in the server encoding. The connection-aware overload
+     * can use the range for Unicode prefixes when both server and client encodings are UTF-8.
+     */
+    @Override
+    public BoundSql storeListKeys(String namespacePath, String keyPrefix, int limit, int offset) {
+        String prefix = keyPrefix == null ? "" : keyPrefix;
+        String upper = KeyPrefixes.upperBound(prefix);
+        return listKeysSql(
+                namespacePath, prefix, hasAsciiSuccessor(prefix) ? upper : null, limit, offset);
+    }
+
+    /**
+     * Lists keys under a prefix, probing the connection's server and client encodings before
+     * using the key range for Unicode prefixes. The range predicate compares text in {@code "C"}
+     * order, while pagination keeps the key column's original collation.
+     */
+    @Override
+    public BoundSql storeListKeys(
+            Connection connection, String namespacePath, String keyPrefix, int limit, int offset)
+            throws SQLException {
+        String prefix = keyPrefix == null ? "" : keyPrefix;
+        String upper = KeyPrefixes.upperBound(prefix);
+        // Unicode ranges need a UTF-8 server and a client that can send the upper bound losslessly.
+        if (upper != null && !hasAsciiSuccessor(prefix)) {
+            try (var statement = connection.createStatement();
+                    var row =
+                            statement.executeQuery(
+                                    "SELECT current_setting('server_encoding') = 'UTF8'"
+                                            + " AND current_setting('client_encoding') = 'UTF8'")) {
+                if (!row.next() || !row.getBoolean(1)) {
+                    upper = null;
+                }
+            }
+        }
+        return listKeysSql(namespacePath, prefix, upper, limit, offset);
+    }
+
+    private static boolean hasAsciiSuccessor(String prefix) {
+        return !prefix.isEmpty() && prefix.charAt(prefix.length() - 1) < 0x7f;
+    }
+
+    private BoundSql listKeysSql(
+            String namespace, String prefix, String upper, int limit, int offset) {
+        String select = "SELECT item_key FROM " + storeTableName() + " WHERE namespace_path = ?";
+        String page = " ORDER BY item_key LIMIT ? OFFSET ?";
+        if (prefix.isEmpty()) {
+            return new BoundSql(select + page, namespace, limit, offset);
+        }
+        if (upper != null) {
+            // The range compares keys bytewise; pagination keeps the key column's collation.
+            return new BoundSql(
+                    select + " AND " + PREFIX_KEY + " >= ? AND " + PREFIX_KEY + " < ?" + page,
+                    namespace,
+                    prefix,
+                    upper,
+                    limit,
+                    offset);
+        }
+        return new BoundSql(
+                select
+                        + " AND "
+                        + PREFIX_KEY
+                        + " LIKE ? ESCAPE '"
+                        + storeLikeEscapeChar()
+                        + "'"
+                        + page,
+                namespace,
+                likePattern(prefix),
+                limit,
+                offset);
+    }
+
+    @Override
     public List<String> storeCreateTableDdls() {
+        return standardStoreDdls();
+    }
+
+    private List<String> standardStoreDdls() {
         return List.of(
-                "CREATE TABLE IF NOT EXISTS "
-                        + storeTableName()
-                        + " ("
-                        + "  namespace_path VARCHAR(2048) NOT NULL,"
-                        + "  item_key       VARCHAR(2048) NOT NULL,"
-                        + "  value_json     TEXT          NOT NULL,"
-                        + "  version        BIGINT        NOT NULL,"
-                        + "  updated_at     BIGINT        NOT NULL,"
-                        + "  PRIMARY KEY (namespace_path, item_key)"
-                        + ")",
-                // PostgreSQL cannot express a secondary index inside CREATE TABLE.
-                "CREATE INDEX IF NOT EXISTS "
-                        + storeTableName()
-                        + "_namespace_idx ON "
-                        + storeTableName()
-                        + " (namespace_path)");
+                "CREATE TABLE IF NOT EXISTS " + storeTableName() + STORE_COLUMNS,
+                namespaceIndexDdl(storeTableName(), storeTableName()));
+    }
+
+    private static String namespaceIndexDdl(String tableName, String tableTarget) {
+        return "CREATE INDEX IF NOT EXISTS "
+                + tableName
+                + "_namespace_idx ON "
+                + tableTarget
+                + " (namespace_path)";
+    }
+
+    private static final String STORE_COLUMNS =
+            " ("
+                    + "  namespace_path VARCHAR(2048) NOT NULL,"
+                    + "  item_key       VARCHAR(2048) NOT NULL,"
+                    + "  value_json     TEXT          NOT NULL,"
+                    + "  version        BIGINT        NOT NULL,"
+                    + "  updated_at     BIGINT        NOT NULL,"
+                    + "  PRIMARY KEY (namespace_path, item_key)"
+                    + ")";
+
+    @Override
+    protected void executeTableDdls(Statement statement, String tableName, List<String> ddls)
+            throws SQLException {
+        if (!tableName.equals(storeTableName()) || !ddls.equals(standardStoreDdls())) {
+            super.executeTableDdls(statement, tableName, ddls);
+            return;
+        }
+        bootstrapStore(statement, tableName);
+    }
+
+    private static void bootstrapStore(Statement statement, String tableName) throws SQLException {
+        Connection connection = statement.getConnection();
+        for (int attempt = 0; ; attempt++) {
+            boolean autoCommit = connection.getAutoCommit();
+            var savepoint = autoCommit ? null : connection.setSavepoint();
+            if (autoCommit) {
+                connection.setAutoCommit(false);
+            }
+            boolean creating = false;
+            try {
+                StoreTable table = findStoreTable(connection, tableName);
+                if (!table.exists()) {
+                    // Plain CREATE ensures only the creator adds the prefix index.
+                    creating = true;
+                    statement.execute("CREATE TABLE " + table.name() + STORE_COLUMNS);
+                    creating = false;
+                    statement.execute(
+                            "CREATE INDEX ON "
+                                    + table.name()
+                                    + " (namespace_path, ("
+                                    + PREFIX_KEY
+                                    + "))");
+                }
+                statement.execute(namespaceIndexDdl(tableName, table.name()));
+                if (autoCommit) {
+                    connection.commit();
+                } else {
+                    connection.releaseSavepoint(savepoint);
+                }
+            } catch (SQLException failure) {
+                try {
+                    if (autoCommit) {
+                        connection.rollback();
+                        connection.setAutoCommit(true);
+                    } else {
+                        connection.rollback(savepoint);
+                        connection.releaseSavepoint(savepoint);
+                    }
+                } catch (SQLException rollbackFailure) {
+                    failure.addSuppressed(rollbackFailure);
+                    throw failure;
+                }
+                String state = failure.getSQLState();
+                if (attempt == 0 && creating && ("42P07".equals(state) || "23505".equals(state))) {
+                    // Retry after rollback so the winner's committed table is visible.
+                    continue;
+                }
+                throw failure;
+            }
+            if (autoCommit) {
+                connection.setAutoCommit(true);
+            }
+            return;
+        }
+    }
+
+    private record StoreTable(String name, boolean exists) {}
+
+    private static StoreTable findStoreTable(Connection connection, String tableName)
+            throws SQLException {
+        // Read the catalog directly so a retry does not reuse a cached relation-name miss.
+        try (var statement =
+                connection.prepareStatement(
+                        """
+                                SELECT pg_catalog.quote_ident(n.nspname) || '.'
+                                        || pg_catalog.quote_ident(t.relname),
+                                    EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+                                        WHERE c.relnamespace = n.oid AND c.relname = t.relname)
+                                FROM pg_catalog.pg_namespace n
+                                CROSS JOIN (SELECT CAST(? AS pg_catalog.name) AS relname) t
+                                WHERE n.nspname = pg_catalog.current_schema()
+                        """)) {
+            statement.setString(1, tableName.toLowerCase(Locale.ROOT));
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) {
+                    throw new SQLException("No schema selected to create " + tableName);
+                }
+                return new StoreTable(row.getString(1), row.getBoolean(2));
+            }
+        }
     }
 
     @Override

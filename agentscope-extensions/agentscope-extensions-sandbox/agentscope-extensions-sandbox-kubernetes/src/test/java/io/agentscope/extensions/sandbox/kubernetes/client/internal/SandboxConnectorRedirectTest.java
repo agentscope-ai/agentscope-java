@@ -307,10 +307,15 @@ class SandboxConnectorRedirectTest {
         connectDirect();
 
         // First retry has 0ms backoff (attempt 1 -> 2), second retry needs ~500ms backoff which
-        // exceeds the 150ms exchange budget, so retries must stop after attempt 2.
+        // exceeds the exchange budget, so retries must stop after attempt 2. The budget must
+        // stay below the jitter floor of that backoff (500ms +/-12.5%, floor 437.5ms) — the
+        // mechanical 3x tier (447ms) would be UNSAFE here, since a low jitter draw could fit
+        // and add a third attempt. Main-run 2026-12-21 (dba58d730, windows-latest) saw a single
+        // localhost attempt exceed the previous 150ms budget under -T1C contention, so 300ms
+        // keeps the semantics while leaving room for a contended loopback round trip.
         HttpResponse<byte[]> resp =
                 connector.sendRequestForBytes(
-                        "GET", "download/flaky.bin", null, null, Duration.ofMillis(150));
+                        "GET", "download/flaky.bin", null, null, Duration.ofMillis(300));
 
         assertEquals(503, resp.statusCode());
         assertEquals(2, flakyDownloadAttempts.get());

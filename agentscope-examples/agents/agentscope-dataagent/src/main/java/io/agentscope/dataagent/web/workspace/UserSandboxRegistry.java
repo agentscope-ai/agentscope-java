@@ -21,12 +21,18 @@ import io.agentscope.harness.agent.sandbox.WorkspaceSpec;
 import io.agentscope.harness.agent.sandbox.impl.docker.DockerSandboxClientOptions;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceEntry;
 import io.agentscope.harness.agent.sandbox.layout.WorkspaceProjectionEntry;
+import io.agentscope.harness.agent.sandbox.snapshot.LocalSnapshotSpec;
 import io.agentscope.harness.agent.sandbox.snapshot.NoopSnapshotSpec;
+import io.agentscope.harness.agent.sandbox.snapshot.SandboxSnapshotSpec;
 import jakarta.annotation.PreDestroy;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -74,6 +80,7 @@ public final class UserSandboxRegistry {
     private final SandboxClient<DockerSandboxClientOptions> client;
     private final Path hostWorkspaceRoot;
     private final Duration idleTtl;
+    private final LocalSnapshotSpec snapshots;
     private final ConcurrentHashMap<Key, Entry> entries = new ConcurrentHashMap<>();
     private final ScheduledExecutorService evictor;
 
@@ -92,6 +99,16 @@ public final class UserSandboxRegistry {
             Path hostWorkspaceRoot,
             Duration idleTtl,
             Duration evictionPollInterval) {
+        this(client, hostWorkspaceRoot, idleTtl, evictionPollInterval, null);
+    }
+
+    UserSandboxRegistry(
+            SandboxClient<DockerSandboxClientOptions> client,
+            Path hostWorkspaceRoot,
+            Duration idleTtl,
+            Duration evictionPollInterval,
+            Path snapshotDir) {
+        this.snapshots = snapshotDir == null ? null : new LocalSnapshotSpec(snapshotDir);
         this.client = Objects.requireNonNull(client, "client");
         this.hostWorkspaceRoot = hostWorkspaceRoot;
         this.idleTtl = Objects.requireNonNull(idleTtl, "idleTtl");
@@ -147,12 +164,14 @@ public final class UserSandboxRegistry {
     public Optional<Sandbox> peek(String userId, String agentId) {
         validateSegment("userId", userId);
         validateSegment("agentId", agentId);
-        Entry e = entries.get(new Key(userId, agentId));
-        if (e == null) {
-            return Optional.empty();
-        }
-        e.touch();
-        return Optional.of(e.sandbox);
+        Entry entry =
+                entries.computeIfPresent(
+                        new Key(userId, agentId),
+                        (key, current) -> {
+                            current.touch();
+                            return current;
+                        });
+        return Optional.ofNullable(entry).map(e -> e.sandbox);
     }
 
     /**
@@ -171,18 +190,14 @@ public final class UserSandboxRegistry {
     public void invalidate(String userId, String agentId) {
         validateSegment("agentId", agentId);
         int removed = 0;
-        var it = entries.entrySet().iterator();
-        while (it.hasNext()) {
-            var e = it.next();
-            Key k = e.getKey();
+        for (Key k : entries.keySet()) {
             if (!k.agentId().equals(agentId)) {
                 continue;
             }
             if (userId != null && !userId.isBlank() && !k.userId().equals(userId)) {
                 continue;
             }
-            it.remove();
-            closeQuietly(k, e.getValue().sandbox, "invalidate");
+            closeAndRemove(k, "invalidate");
             removed++;
         }
         if (removed > 0) {
@@ -200,15 +215,17 @@ public final class UserSandboxRegistry {
      */
     void evictIdle() {
         long cutoff = System.currentTimeMillis() - idleTtl.toMillis();
-        entries.entrySet()
-                .removeIf(
-                        e -> {
-                            if (e.getValue().lastAccessMs >= cutoff) {
-                                return false;
-                            }
-                            closeQuietly(e.getKey(), e.getValue().sandbox, "idle");
-                            return true;
-                        });
+        for (Key key : entries.keySet()) {
+            entries.computeIfPresent(
+                    key,
+                    (k, entry) -> {
+                        if (entry.lastAccessMs >= cutoff) {
+                            return entry;
+                        }
+                        closeQuietly(k, entry.sandbox, "idle");
+                        return null;
+                    });
+        }
     }
 
     private void evictIdleQuietly() {
@@ -221,17 +238,32 @@ public final class UserSandboxRegistry {
 
     @PreDestroy
     public void shutdownAll() {
-        evictor.shutdownNow();
-        for (Map.Entry<Key, Entry> e : entries.entrySet()) {
-            closeQuietly(e.getKey(), e.getValue().sandbox, "shutdown");
+        // Let an in-progress idle eviction finish writing its snapshot.
+        evictor.shutdown();
+        for (Key key : entries.keySet()) {
+            closeAndRemove(key, "shutdown");
         }
-        entries.clear();
+    }
+
+    // Serialize the final snapshot write with the next borrow for this key.
+    private void closeAndRemove(Key key, String reason) {
+        entries.computeIfPresent(
+                key,
+                (k, entry) -> {
+                    closeQuietly(k, entry.sandbox, reason);
+                    return null;
+                });
     }
 
     private Sandbox createAndStart(Key key) {
         DockerSandboxClientOptions options = new DockerSandboxClientOptions();
         WorkspaceSpec ws = buildWorkspaceSpec(key);
-        Sandbox sandbox = client.create(ws, new NoopSnapshotSpec(), options);
+        // Docker generates a fresh session ID on every create. The workspace belongs to the key.
+        SandboxSnapshotSpec spec =
+                snapshots == null
+                        ? new NoopSnapshotSpec()
+                        : ignored -> snapshots.build(key.snapshotId());
+        Sandbox sandbox = client.create(ws, spec, options);
         try {
             sandbox.start();
         } catch (Exception startErr) {
@@ -308,6 +340,19 @@ public final class UserSandboxRegistry {
         public Key {
             Objects.requireNonNull(userId, "userId");
             Objects.requireNonNull(agentId, "agentId");
+        }
+
+        // Length-prefix the first field so delimiters in either ID cannot alias another tenant.
+        // Only the fixed-length digest is used as a filename.
+        private String snapshotId() {
+            String seed = userId.length() + ":" + userId + agentId;
+            try {
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                return HexFormat.of()
+                        .formatHex(digest.digest(seed.getBytes(StandardCharsets.UTF_8)));
+            } catch (NoSuchAlgorithmException e) {
+                throw new IllegalStateException("SHA-256 unavailable", e);
+            }
         }
     }
 

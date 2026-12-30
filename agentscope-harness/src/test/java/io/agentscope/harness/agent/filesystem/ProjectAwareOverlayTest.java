@@ -474,6 +474,7 @@ class ProjectAwareOverlayTest {
         assertTrue(overlay.isWorkspacePath(rc, "tools.json"));
         assertTrue(overlay.isWorkspacePath(rc, "subagents/researcher.md"));
         assertTrue(overlay.isWorkspacePath(rc, "plans/plan.md"));
+        // Legacy index files remain hidden from the project view after index removal.
         assertTrue(overlay.isWorkspacePath(rc, ".index/workspace.db"));
         assertTrue(overlay.isWorkspacePath(rc, ".skills-cache/cached"));
         assertTrue(overlay.isWorkspacePath(rc, "large_tool_results/agent/call1"));
