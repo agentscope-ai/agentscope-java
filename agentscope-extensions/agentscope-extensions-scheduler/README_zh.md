@@ -141,7 +141,7 @@ Agent 会在自己的 Toolkit 上安装或复用 Core 运行时加载器，调�
 
 如果加载器被路由到外部、属于任何工具组（包括已启用的组），或预设了上述任一参数，任务会在读取 Repository 或调用模型前失败。混用静态 `SkillHook`、静态 `SkillBox` 加载器或同名自定义工具（包括 Hook 提供的工具）也会导致相同的错误。请移除冲突的注册项或重命名自定义工具。
 
-Repository 读取失败只记录警告并跳过，任务仍可能在没有 Skill 提示的情况下执行完成。定时调用不包含调用方的用户或会话上下文，Repository 返回的 Skill 默认全部可见；`SkillFilter`、`dynamicSkillsEnabled` 和 `skillCodeExecutionEnabled` 沿用 `ReActAgent` 默认值。
+Repository 读取失败只记录警告并跳过，任务仍可能在没有 Skill 提示的情况下执行完成。定时调用不包含调用方的用户或会话上下文。context 仓库（`RuntimeContextSkillRepository`）每次执行按请求读取其目录；plain 仓库只服务显式的 `SkillFilter.only(...)` 选择，而调度器不设置过滤器，因此请使用 context 仓库提供定时技能。`SkillFilter`、`dynamicSkillsEnabled` 和 `skillCodeExecutionEnabled` 沿用 `ReActAgent` 默认值。
 
 > **注意**：注册后，需要在 XXL-Job 管理控制台中配置该 Agent 的调度策略（CRON 表达式、执行频率等），Agent 名称 `MyScheduledAgent` 将作为 JobHandler 名称在控制台中显示。
 
